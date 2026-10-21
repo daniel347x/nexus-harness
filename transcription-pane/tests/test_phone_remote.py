@@ -253,7 +253,8 @@ class PhoneRemoteTests(unittest.TestCase):
 
         def run():
             runs.append(1)
-            return {'claude': {'ok': True, 'plan': 'max', 'windows': [{'label': 'five-hour', 'kind': 'session', 'percent': 23, 'resets_at': '2026-10-19T03:00:00Z'}]},
+            return {'claude': {'ok': True, 'plan': 'max', 'windows': [{'label': 'five-hour', 'kind': 'session', 'percent': 23, 'resets_at': '2026-10-19T03:00:00Z'}],
+                               'reset_credits': [], 'reset_credits_error': None},
                     'chatgpt': {'ok': True, 'plan': 'pro', 'windows': [{'label': 'weekly', 'percent': 41, 'resets_at': 1792400000}],
                                 'models': {'astra': {'available': True, 'available_at': None}}, 'account_key': 'a' * 64,
                                 'observed_at': 1000.0, 'age_seconds': 0, 'stale': False,
@@ -276,6 +277,7 @@ class PhoneRemoteTests(unittest.TestCase):
             self.assertEqual(data['claude']['windows'][0]['percent'], 23)
             self.assertEqual(data['chatgpt']['models'], {'astra': {'available': True, 'available_at': None}})
             self.assertNotIn('account_key', data['chatgpt'])
+            self.assertEqual(data['claude']['reset_credits'], [])
             self.assertEqual(data['chatgpt']['reset_credits'], [{'expires_at': 1792700640.0, 'granted_at': 1790108640.0, 'title': 'Rate limit reset'}])
         self.assertEqual(len(runs), 1, 'a fresh cached reading never re-reads the providers')
         self.assertEqual(self.request(route + '?refresh=1', self.headers())[0], 200)

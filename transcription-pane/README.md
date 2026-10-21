@@ -1536,12 +1536,16 @@ session across a page reload.
 (e.g. `412K / 1M`) for every live Manager and the selected one (marked), then Dan's
 subscription allotments: Claude Max's five-hour, weekly and Fable weekly windows (with Fable's
 share of the weekly total) and ChatGPT's windows and model availability (Astra), each with its
-percent and when it resets. **Banked resets** follows: per source (ChatGPT/Codex today, from the
-reading's `reset_credits`, i.e. `wham/rate-limit-reset-credits`), how many are available and one
+percent and when it resets. **Banked resets** follows: per source (Claude, then ChatGPT/Codex; each
+reading's `reset_credits`: Anthropic's limit resets from `/api/oauth/usage?cedar_ember=1`, sent with
+Claude Code's CLI User-Agent, and `wham/rate-limit-reset-credits`), how many are available and one
 line each, soonest first, with its expiry in the phone's local time to the minute (`Thu 10-22
 15:24`) and a countdown (`in 21h 40m`); one expiring within 24 h turns red with *use it within
-24 h or lose it*. A failed read says so (never zero); a stale reading's list is marked *as of the
-last reading*. Another source (Anthropic) would join `BANKED_SOURCES` in `m.js`. A Manager's figure is the desktop's own `contextReadout` (the last
+24 h or lose it*. A Claude grant also names what it clears (`clears 5-hour + weekly`), its count
+when it holds several (`2× …`) and *held · not usable right now* when paused. A failed read says
+so, with its reason (never zero): for Claude, only `no_grant` is a verified *none banked*; a
+`surface` refusal or a missing block is *could not be read*. A stale reading's list is marked *as
+of the last reading*. Sources are `BANKED_SOURCES` in `m.js`. A Manager's figure is the desktop's own `contextReadout` (the last
 completed model call, never a guess); the view reads it every 10 s from an exact-execution
 `/api/claude/events` page that starts past the last row, so no rows travel, and the open
 conversation's own pages keep the selected Manager's figure fresh. A newer unknown read keeps the

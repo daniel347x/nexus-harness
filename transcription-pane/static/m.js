@@ -1534,10 +1534,11 @@ const phoneManager = (() => {
     const key=nodes.map(n=>n.outerHTML).join('');
     if (container.renderKey !== key) { container.replaceChildren(...nodes); container.renderKey=key; }
   }
-  // Banked rate-limit resets, one entry per source that reports them; a second source (Anthropic)
-  // joins this list with its own reading of the same shape.
-  const BANKED_SOURCES=[{name:'ChatGPT',reading:u=>u?.chatgpt}];
+  // Banked rate-limit resets, one entry per source that reports them, each reading carrying a
+  // reset_credits list of the same shape (a Claude grant adds count and clears).
+  const BANKED_SOURCES=[{name:'Claude',reading:u=>u?.claude},{name:'ChatGPT',reading:u=>u?.chatgpt}];
   const WEEKDAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  const CLEARS={five_hour:'5-hour',seven_day:'weekly'};
   // "Thu 10-22 15:24": the phone's local time, to the minute.
   function minuteStamp(seconds) {
     const d=new Date(seconds*1000), two=n=>String(n).padStart(2,'0');
@@ -1547,23 +1548,27 @@ const phoneManager = (() => {
   //   id=opc-pane@bankedResetNodes,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Context view's Banked resets section: per source (ChatGPT's reset_credits from /api/usage today), how many are available and each one's local expiry to the minute with a countdown, soonest first; one within 24 h is flagged urgent; a failed or missing read says so, never zero; a stale reading's list is marked as such.,
+  //   comment=Context view's Banked resets section: per source (Claude's and ChatGPT's reset_credits from /api/usage), how many are available and each one's local expiry to the minute with a countdown, soonest first, plus the limits a Claude grant clears; one within 24 h is flagged urgent; a failed or missing read says so (with its reason), never zero; a stale reading's list is marked as such.,
   // ]
   function bankedResetNodes(u, now, waiting) {
-    const nodes=[], at=c=>Number.isFinite(c?.expires_at) ? c.expires_at : Infinity;
+    const nodes=[], at=c=>Number.isFinite(c?.expires_at) ? c.expires_at : Infinity, count=c=>Number.isInteger(c.count) && c.count > 0 ? c.count : 1;
     for (const source of BANKED_SOURCES) {
       const r=source.reading(u), credits=r?.reset_credits, stale=!!r?.stale;
       if (!r) { nodes.push(noteNode(source.name+': '+waiting)); continue; }
       if (!Array.isArray(credits)) {
-        nodes.push(noteNode(source.name+': banked resets '+(r.ok || stale ? 'could not be read' : 'unknown · '+(r.error || 'reading unavailable')),'error'));
+        nodes.push(noteNode(source.name+': banked resets '+(r.ok || stale ? 'could not be read' : 'unknown · '+(r.error || 'reading unavailable'))+
+          (r.reset_credits_error ? ' · '+r.reset_credits_error : ''),'error'));
         continue;
       }
-      const live=credits.filter(c=>c && at(c) > now).sort((a,b)=>at(a)-at(b));
-      nodes.push(noteNode(source.name+' · '+(live.length ? live.length+' available' : 'none banked')+(stale ? ' · as of the last reading' : ''),stale ? 'warn' : ''));
+      const live=credits.filter(c=>c && at(c) > now).sort((a,b)=>at(a)-at(b)), total=live.reduce((n,c)=>n+count(c),0);
+      nodes.push(noteNode(source.name+' · '+(total ? total+' available' : 'none banked')+(stale ? ' · as of the last reading' : ''),stale ? 'warn' : ''));
       for (const c of live) {
         const known=at(c) !== Infinity, left=known ? at(c)-now : null, urgent=known && left < 86400;
-        nodes.push(meterNode({dot:urgent ? 'urgent' : true,label:known ? minuteStamp(at(c)) : 'expiry unknown',percent:known ? 'in '+span(left) : '',
-          sub:urgent ? '⚠ use it within 24 h or lose it' : '',flag:urgent ? 'urgent' : stale ? 'stale' : '',
+        const clears=Array.isArray(c.clears) && c.clears.length ? 'clears '+c.clears.map(k=>CLEARS[k] || String(k).replace(/_/g,' ')).join(' + ') : '';
+        const held=c.paused || c.usable_now === false ? 'held · not usable right now' : '';
+        nodes.push(meterNode({dot:urgent ? 'urgent' : true,label:(count(c) > 1 ? count(c)+'× ' : '')+(known ? minuteStamp(at(c)) : 'expiry unknown'),
+          percent:known ? 'in '+span(left) : '',
+          sub:[urgent ? '⚠ use it within 24 h or lose it' : '',clears,held],flag:urgent ? 'urgent' : stale ? 'stale' : '',
           title:source.name+' banked reset'+(c.title ? ' · '+c.title : '')+(known ? ' · expires '+new Date(at(c)*1000).toString() : '')+
             (Number.isFinite(c.granted_at) ? ' · granted '+minuteStamp(c.granted_at) : '')}));
       }

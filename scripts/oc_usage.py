@@ -8,7 +8,8 @@ Spends no model quota on either side:
   • Claude Max: GET https://api.anthropic.com/api/oauth/usage (what Claude Code's /usage screen reads) with Claude
     Code's own OAuth token from ~/.claude/.credentials.json → five-hour, weekly (all models) and every model-scoped
     weekly limit (Fable today). If that call is impossible, it falls back to the host's last native rate-limit frame
-    (oc_backend.quota_line: five-hour and seven-day only, no Fable).
+    (oc_backend.quota_line: five-hour and seven-day only, no Fable). Banked limit resets come from a second GET,
+    ?cedar_ember=1&skip_spend=1, sent with Claude Code's CLI User-Agent (any other agent is refused as "surface").
   • ChatGPT plan: GET https://chatgpt.com/backend-api/wham/usage with ~/.codex/auth.json. Its access token renews
     automatically within five minutes of expiry (or once on HTTP 401), using Codex's OAuth refresh flow. The complete
     Codex-format file is replaced atomically, with a private auth.json.usage.bak backup. OpenCode's credentials are
@@ -30,6 +31,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -50,6 +52,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_RESETS_URL = CLAUDE_USAGE_URL + "?cedar_ember=1&skip_spend=1"  # banked limit resets ("cedar_ember"), [ap:9YSIGI]
+CLAUDE_VERSIONS = Path.home() / ".local/share/claude/versions"
+CLAUDE_CLI_VERSION_FALLBACK = "2.1.300"
 CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CHATGPT_RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -251,8 +256,50 @@ def jwt_exp(token: str) -> float | None:
 
 # ------------------------------------------------------------------------------------ Claude Max
 
-def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS, now: float | None = None) -> dict:
-    """{"ok": True, plan, windows: [{label, percent, resets_at}], opus_separate} or {"ok": False, "error": …}."""
+def claude_cli_version(versions: Path = CLAUDE_VERSIONS) -> str:
+    """The newest installed Claude Code version (its folder name), else a known-good one."""
+    try:
+        found = [p.name for p in versions.iterdir() if re.fullmatch(r"\d+(\.\d+)+", p.name)]
+        return max(found, key=lambda v: tuple(int(n) for n in v.split("."))) if found else CLAUDE_CLI_VERSION_FALLBACK
+    except OSError:
+        return CLAUDE_CLI_VERSION_FALLBACK
+
+
+def _claude_resets(data: Any, now: float) -> tuple[list[dict] | None, str | None]:
+    """Banked limit resets from the cedar_ember block: (grants still held, soonest expiry first, None) or (None, why
+    unreadable). Only "no_grant" with no grants is a verified zero; "surface", a missing or malformed block is not."""
+    block = data.get("cedar_ember") if isinstance(data, dict) else None
+    if not isinstance(block, dict) or not isinstance(block.get("grants"), list):
+        return None, "no cedar_ember block in the response"
+    reason, grants = block.get("ineligible_reason"), block["grants"]
+    if reason == "surface":
+        return None, "refused for this client (ineligible_reason: surface)"
+    if not grants and reason != "no_grant" and not block.get("eligible"):
+        return None, f"not readable (ineligible_reason: {reason})"
+    out = []
+    for g in grants:
+        left = g.get("resets_left") if isinstance(g, dict) else None
+        if not isinstance(left, int) or isinstance(left, bool):
+            return None, "malformed grant in the response"
+        exp = _epoch(g.get("ends_at")) if g.get("ends_at") is not None else None
+        if left <= 0 or (exp is not None and exp <= now):
+            continue
+        clears = [c for c in g["clears"] if isinstance(c, str)] if isinstance(g.get("clears"), list) else []
+        out.append({"expires_at": exp, "granted_at": _epoch(g.get("starts_at")) if g.get("starts_at") else None,
+                    "title": g.get("label"), "count": left, "clears": clears,
+                    "usable_now": g.get("usable_now"), "paused": bool(g.get("paused"))})
+    return sorted(out, key=lambda c: c["expires_at"] if c["expires_at"] is not None else float("inf")), None
+
+
+# @beacon[
+#   id=oc-usage@claude_usage,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Reads Claude Max quota (five-hour, weekly, model-scoped weekly) with Claude Code's OAuth token; a second GET (?cedar_ember=1, Claude Code's CLI User-Agent) lists banked limit resets as reset_credits, None with reset_credits_error when unreadable (surface refusal, malformed, HTTP failure) and never spoiling the quota reading; never prints the token.,
+# ]
+def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS, now: float | None = None,
+                 cli_version: str | None = None) -> dict:
+    """{"ok": True, plan, windows: [{label, percent, resets_at}], opus_separate, reset_credits} or {"ok": False, "error": …}."""
     now = time.time() if now is None else now
     try:
         oauth = json.loads(creds_path.read_text())["claudeAiOauth"]
@@ -263,11 +310,18 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS
     if isinstance(expires, (int, float)) and expires / 1000 <= now:
         return {"ok": False, "error": f"Claude Code's OAuth token expired at {when(expires / 1000)} "
                                       "(Claude Code renews it on its next call)"}
-    try:
-        data = fetch(CLAUDE_USAGE_URL, {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
-                                        "User-Agent": "claude-code/2.1", "Content-Type": "application/json"})
+    headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
+               "Accept": "application/json", "Content-Type": "application/json"}
+    try:  # banked resets: their own GET (skip_spend omits the spend ledger the quota read keeps); the CLI's agent
+        resets, resets_error = _claude_resets(fetch(CLAUDE_RESETS_URL, {
+            **headers, "User-Agent": f"claude-cli/{cli_version or claude_cli_version()} (external, cli)"}), now)
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"usage endpoint: {e}"}
+        resets, resets_error = None, f"read failed ({e if isinstance(e, UsageHTTPError) else type(e).__name__})"
+    banked = {"reset_credits": resets, **({"reset_credits_error": resets_error} if resets_error else {})}
+    try:
+        data = fetch(CLAUDE_USAGE_URL, {**headers, "User-Agent": "claude-code/2.1"})
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"usage endpoint: {e}", **banked}
     windows = []
     shares = {s.get("limit_index"): s for s in data.get("weekly_scoped_shares") or [] if isinstance(s, dict)}
     for i, lim in enumerate(data.get("limits") or []):
@@ -299,7 +353,7 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS
     opus_scoped = any("opus" in w["label"].lower() for w in windows)
     return {"ok": True, "plan": oauth.get("rateLimitTier") or oauth.get("subscriptionType"), "windows": windows,
             "opus_separate": bool(data.get("seven_day_opus")) or opus_scoped,
-            "extra_usage_enabled": bool((data.get("extra_usage") or {}).get("is_enabled"))}
+            "extra_usage_enabled": bool((data.get("extra_usage") or {}).get("is_enabled")), **banked}
 
 
 def claude_frame_line() -> str | None:
@@ -468,6 +522,24 @@ def _as_of(reading: dict) -> str:
     return f"as of {datetime.fromtimestamp(at).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} ({age_text} old)"
 
 
+CLEARS = {"five_hour": "five-hour", "seven_day": "weekly"}
+
+
+def _banked_line(credits: list[dict]) -> str:
+    """'banked resets   2   next expires Thu 10-22 15:24 EDT  (then …)'; a grant may hold several (count) and name
+    the limits it clears (Claude)."""
+    def _exp(c: dict) -> str:
+        at = c.get("expires_at")
+        stamp = datetime.fromtimestamp(at).astimezone().strftime("%a %m-%d %H:%M %Z") if isinstance(at, (int, float)) else "?"
+        clears = " + ".join(CLEARS.get(k, k) for k in c.get("clears") or [])
+        return stamp + (f" ×{c['count']}" if (c.get("count") or 1) > 1 else "") + (f" (clears {clears})" if clears else "")
+    if not credits:
+        return "   banked resets   0"
+    total = sum(c.get("count") or 1 for c in credits)
+    rest = ", ".join(_exp(c) for c in credits[1:])
+    return f"   banked resets {total:>3}   next expires {_exp(credits[0])}" + (f"  (then {rest})" if rest else "")
+
+
 def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[str]:
     lines = []
     if claude.get("ok"):
@@ -484,6 +556,10 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
         lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}")
         if frame_line:
             lines.append(f"   last host frame (no Fable limit): {frame_line}")
+    if isinstance(claude.get("reset_credits"), list):
+        lines.append(_banked_line(claude["reset_credits"]))
+    elif claude.get("reset_credits_error"):
+        lines.append(f"   banked resets   unavailable: {claude['reset_credits_error']}")
     if chatgpt.get("ok") or chatgpt.get("stale"):
         exp = chatgpt.get("token_expires_at")
         lines.append(f"🔋 ChatGPT plan ({chatgpt.get('plan') or '?'})"
@@ -507,18 +583,8 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
             if chatgpt.get("stale"):
                 state = "historical availability only; current state unknown"
             lines.append(f"   {name}: {state} (no separate % reported)")
-        credits = chatgpt.get("reset_credits")
-        if isinstance(credits, list) and not chatgpt.get("stale"):
-            def _exp(c: dict) -> str:
-                at = c.get("expires_at")
-                return (datetime.fromtimestamp(at).astimezone().strftime("%a %m-%d %H:%M %Z")
-                        if isinstance(at, (int, float)) else "?")
-            if credits:
-                rest = ", ".join(_exp(c) for c in credits[1:])
-                lines.append(f"   banked resets {len(credits):>3}   next expires {_exp(credits[0])}"
-                             + (f"  (then {rest})" if rest else ""))
-            else:
-                lines.append("   banked resets   0")
+        if isinstance(chatgpt.get("reset_credits"), list) and not chatgpt.get("stale"):
+            lines.append(_banked_line(chatgpt["reset_credits"]))
     else:
         lines.append(f"🔋 ChatGPT plan: unavailable: {chatgpt.get('error')}")
     for note in chatgpt.get("notes", []):
@@ -530,7 +596,7 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc.sh usage`: Claude Max OAuth quota with frame fallback and ChatGPT wham quota with automatic Codex renewal and explicit source/age or stale snapshot; --json and --refresh-codex; never prints tokens or changes OpenCode credentials.,
+#   comment=`oc.sh usage`: Claude Max OAuth quota with frame fallback and ChatGPT wham quota with automatic Codex renewal and explicit source/age or stale snapshot, each with its banked resets line; --json and --refresh-codex; never prints tokens or changes OpenCode credentials.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],

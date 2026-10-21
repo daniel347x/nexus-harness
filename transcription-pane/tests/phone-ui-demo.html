@@ -37,7 +37,7 @@
     const readouts={[A.executionId]:readout(412345),[B.executionId]:readout(233000,{measured_at:now-90000}),[C.executionId]:readout(781200)};
     const iso=s=>new Date(s*1000).toISOString();
     const usage={schemaVersion:1,backend:'usage',now,status:'ready',refreshing:false,observedAt:now-70,ageSeconds:70,error:null,chatgptAgeSeconds:70,
-      claude:{ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[
+      claude:{ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,reset_credits:[],windows:[
         {label:'five-hour',kind:'session',percent:41,resets_at:iso(now+9060)},
         {label:'weekly',kind:'weekly_all',percent:63,resets_at:iso(now+50400)},
         {label:'Fable weekly',kind:'weekly_scoped',percent:40,resets_at:iso(now+50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]},

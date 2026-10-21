@@ -420,7 +420,8 @@
     phoneFixture.usage={schemaVersion:1,backend:'usage',status:'ready',refreshing:false,observedAt:nowSeconds()-70,ageSeconds:70,error:null,chatgptAgeSeconds:70,
       claude:{ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[{label:'five-hour',kind:'session',percent:41,resets_at:iso(9060)},
         {label:'weekly',kind:'weekly_all',percent:45,resets_at:iso(50400)},
-        {label:'Fable weekly',kind:'weekly_scoped',percent:40,resets_at:iso(50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]},
+        {label:'Fable weekly',kind:'weekly_scoped',percent:40,resets_at:iso(50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}],
+        reset_credits:[{expires_at:nowSeconds()+3*86400+7200,granted_at:nowSeconds()-27*86400,title:'Opus launch',count:2,clears:['five_hour','seven_day'],usable_now:true,paused:false}]},
       chatgpt:{ok:true,plan:'promax',windows:[{label:'weekly',percent:39,resets_at:nowSeconds()+4.5*86400}],models:{'gpt-6-astra':{available:true,available_at:null}},
         limit_reached:false,stale:false,age_seconds:0,observed_at:nowSeconds()-70,notes:[],
         reset_credits:[{expires_at:nowSeconds()+8*86400+3600,granted_at:nowSeconds()-22*86400,title:'Rate limit reset'},
@@ -453,12 +454,15 @@
     const stamp=s=>{const t=new w.Date(s*1000),two=n=>String(n).padStart(2,'0');
       return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][t.getDay()]+' '+two(t.getMonth()+1)+'-'+two(t.getDate())+' '+two(t.getHours())+':'+two(t.getMinutes());};
     const bankedText=()=>meters('banked').map(n=>n.querySelector('.m-meter-label').textContent+' '+n.querySelector('.m-meter-percent').textContent+' '+(n.dataset.flag||'-')).join('|');
-    check('Banked resets: how many, each one’s local expiry to the minute with a countdown, soonest first, an expired one dropped, one within 24 h flagged urgent ['+bankedText()+']',
-      el('banked').querySelector('.m-note')?.textContent==='ChatGPT · 2 available'&&
-      bankedText()===stamp(nowSeconds()+21*3600+40*60)+' in 21h 40m urgent|'+stamp(nowSeconds()+8*86400+3600)+' in 8d 1h -'&&
-      /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d-\d\d \d\d:\d\d$/.test(meters('banked')[0].querySelector('.m-meter-label').textContent)&&
-      meters('banked')[0].querySelector('.m-dot-state').dataset.on==='urgent'&&
-      meters('banked')[0].querySelector('.m-meter-sub').textContent==='⚠ use it within 24 h or lose it'&&!meters('banked')[1].querySelector('.m-meter-sub'));
+    const bankedNotes=()=>[...el('banked').querySelectorAll('.m-note')].map(n=>n.textContent+(n.dataset.flag ? ' ['+n.dataset.flag+']' : '')).join('|');
+    const bankedSubs=i=>[...meters('banked')[i].querySelectorAll('.m-meter-sub')].map(n=>n.textContent).join('|');
+    check('Banked resets: how many per source (Claude first, a grant’s count included), each one’s local expiry to the minute with a countdown, soonest first, an expired one dropped, one within 24 h flagged urgent, a Claude grant’s limits named ['+bankedNotes()+' · '+bankedText()+']',
+      bankedNotes()==='Claude · 2 available|ChatGPT · 2 available'&&
+      bankedText()==='2× '+stamp(nowSeconds()+3*86400+7200)+' in 3d 2h -|'+stamp(nowSeconds()+21*3600+40*60)+' in 21h 40m urgent|'+stamp(nowSeconds()+8*86400+3600)+' in 8d 1h -'&&
+      bankedSubs(0)==='clears 5-hour + weekly'&&
+      /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d-\d\d \d\d:\d\d$/.test(meters('banked')[1].querySelector('.m-meter-label').textContent)&&
+      meters('banked')[1].querySelector('.m-dot-state').dataset.on==='urgent'&&
+      bankedSubs(1)==='⚠ use it within 24 h or lose it'&&!meters('banked')[2].querySelector('.m-meter-sub'));
     phoneFixture.usage={...phoneFixture.usage,ageSeconds:900,error:'usage tool exited 1 without a JSON reading',chatgptAgeSeconds:10800,
       claude:{ok:false,error:'usage endpoint: HTTP 500'},claudeFrameLine:'5h 41% · 7d 45%',
       chatgpt:{...phoneFixture.usage.chatgpt,ok:false,stale:true,error:'usage endpoint returned no rate-limit object',age_seconds:10730,
@@ -472,13 +476,25 @@
       el('chatgpt').querySelector('.m-note[data-flag=warn]')?.textContent==='Stale: last reading 3 h ago · current reading unavailable: usage endpoint returned no rate-limit object'&&
       meters('chatgpt')[0].dataset.flag==='stale'&&meters('chatgpt')[0].querySelector('.m-meter-sub').textContent.startsWith('recorded reset ')&&
       meters('chatgpt')[1].querySelector('.m-meter-sub').textContent==='historical availability only');
-    check('a stale reading’s banked resets stay listed, marked as of the last reading',
-      el('banked').querySelector('.m-note[data-flag=warn]')?.textContent==='ChatGPT · 2 available · as of the last reading'&&
+    check('a stale reading’s banked resets stay listed, marked as of the last reading; a failed Claude reading leaves its resets unknown ['+bankedNotes()+']',
+      bankedNotes()==='Claude: banked resets unknown · usage endpoint: HTTP 500 [error]|ChatGPT · 2 available · as of the last reading [warn]'&&
       meters('banked').length===2&&meters('banked')[0].dataset.flag==='urgent'&&meters('banked')[1].dataset.flag==='stale');
-    phoneFixture.usage={...phoneFixture.usage,chatgpt:{...phoneFixture.usage.chatgpt,ok:true,stale:false,reset_credits:null}};
-    el('usage-refresh').click();await settle('banked resets unreadable',()=>el('banked').querySelector('.m-note[data-flag=error]'));
-    check('a failed banked-reset read says so, never zero',
-      el('banked').querySelector('.m-note[data-flag=error]').textContent==='ChatGPT: banked resets could not be read'&&meters('banked').length===0);
+    const claudeOk={ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[]};
+    phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:null,reset_credits_error:'refused for this client (ineligible_reason: surface)'},
+      chatgpt:{...phoneFixture.usage.chatgpt,ok:true,stale:false,reset_credits:null}};
+    el('usage-refresh').click();await settle('banked resets unreadable',()=>bankedNotes().includes('ChatGPT: banked resets could not be read'));
+    check('a failed banked-reset read says so, with its reason, never zero ['+bankedNotes()+']',
+      bankedNotes()==='Claude: banked resets could not be read · refused for this client (ineligible_reason: surface) [error]|ChatGPT: banked resets could not be read [error]'&&
+      meters('banked').length===0);
+    phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:[{expires_at:nowSeconds()+5*3600,granted_at:null,title:'Thanks',count:1,
+      clears:['seven_day'],usable_now:false,paused:true}]},chatgpt:{...phoneFixture.usage.chatgpt,reset_credits:[]}};
+    el('usage-refresh').click();await settle('a Claude grant within 24 h',()=>bankedNotes().startsWith('Claude · 1 available'));
+    check('a Claude grant within 24 h turns red with the limits it clears and that it is held but not usable now; an empty list is none banked ['+bankedNotes()+' · '+bankedText()+']',
+      bankedNotes()==='Claude · 1 available|ChatGPT · none banked'&&bankedText()===stamp(nowSeconds()+5*3600)+' in 5h urgent'&&
+      bankedSubs(0)==='⚠ use it within 24 h or lose it|clears weekly|held · not usable right now');
+    phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:[]}};
+    el('usage-refresh').click();await settle('a verified Claude zero',()=>bankedNotes().startsWith('Claude · none banked'));
+    check('a verified Claude zero (no grant) reads none banked, not an error',bankedNotes()==='Claude · none banked|ChatGPT · none banked'&&meters('banked').length===0);
     phoneFixture.readouts[A.executionId]={state:'unavailable',reason:'no matching-generation host call and the generation cutoff is unknown'};
     phoneFixture.now+=11000;await api.readContexts();
     check('a newer unknown read keeps the last measured figure, marked as last known (the desktop gauge’s rule)',

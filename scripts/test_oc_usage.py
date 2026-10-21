@@ -60,7 +60,7 @@ def test_both_providers_render_fable_opus_and_astra(tmp_path):
     assert [w["label"] for w in claude["windows"]] == ["five-hour", "weekly", "Fable weekly"]
     assert claude["windows"][2]["allowance_percent_of_weekly"] == 50 and not claude["opus_separate"]
     assert chatgpt["windows"] == [{"label": "weekly", "percent": 17, "resets_at": 1792682884}]
-    assert seen[1][1]["ChatGPT-Account-Id"] == "acct"
+    assert [h for u, h in seen if "chatgpt" in u][0]["ChatGPT-Account-Id"] == "acct"
     text = "\n".join(oc_usage.render(claude, chatgpt))
     assert "Fable weekly" in text and "9%" in text and "Opus: no separate limit" in text
     assert "weekly" in text and "17%" in text and "gpt-6-astra: available now" in text
@@ -159,6 +159,98 @@ def test_banked_resets_soonest_first_and_failure_is_quiet():
     reading = {"ok": True, "plan": "pro", "windows": [], "models": {}, "reset_credits": credits}
     assert any("banked resets   2" in line for line in oc_usage.render({"ok": False, "error": "x"}, reading))
     assert oc_usage._reset_credits({"unexpected": 1}, NOW) == []
+
+
+def _cedar(**block):
+    return {"cedar_ember": {"eligible": False, "ineligible_reason": "no_grant", "grants": [],
+                            "weekly_resets_at": "2026-10-26T16:00:00+00:00", **block}}
+
+
+def test_claude_banked_resets_second_get_with_the_cli_agent_and_verified_zero(tmp_path):
+    claude_path, _ = _files(tmp_path, NOW + 3600)
+    seen = []
+
+    def fetch(url, headers):
+        seen.append((url, headers))
+        return _cedar() if "cedar_ember=1" in url else CLAUDE_PAYLOAD
+
+    claude = oc_usage.claude_usage(fetch, claude_path, now=NOW, cli_version="2.1.300")
+    agents = {url: h["User-Agent"] for url, h in seen}
+    assert agents == {oc_usage.CLAUDE_RESETS_URL: "claude-cli/2.1.300 (external, cli)",
+                      oc_usage.CLAUDE_USAGE_URL: "claude-code/2.1"}
+    assert oc_usage.CLAUDE_RESETS_URL.endswith("?cedar_ember=1&skip_spend=1")
+    assert all(h["anthropic-beta"] == "oauth-2025-04-20" and h["Accept"] == "application/json" for _, h in seen)
+    assert claude["ok"] and claude["reset_credits"] == [] and "reset_credits_error" not in claude
+    lines = oc_usage.render(claude, {"ok": False, "error": "x"})
+    assert "   banked resets   0" in lines and not any("c-tok" in line for line in lines)
+
+
+def test_claude_banked_resets_list_grants_soonest_first_with_clears_and_count(tmp_path):
+    claude_path, _ = _files(tmp_path, NOW + 3600)
+    day = 86400
+    grants = [
+        {"id": "g1", "label": "Opus launch", "resets_total": 2, "resets_left": 2, "starts_at": "2026-09-22T16:00:00+00:00",
+         "ends_at": oc_usage.datetime.fromtimestamp(NOW + 9 * day, oc_usage.timezone.utc).isoformat(),
+         "clears": ["five_hour", "seven_day"], "paused": False, "usable_now": True},
+        {"id": "g2", "label": "Thanks", "resets_left": 1, "ends_at": oc_usage.datetime.fromtimestamp(NOW + 3600, oc_usage.timezone.utc).isoformat(),
+         "clears": ["seven_day"], "paused": True, "usable_now": False},
+        {"id": "g3", "label": "Spent", "resets_left": 0, "ends_at": None, "clears": ["five_hour"]},
+        {"id": "g4", "label": "Gone", "resets_left": 1, "ends_at": "2026-01-01T00:00:00+00:00", "clears": []},
+    ]
+    claude = oc_usage.claude_usage(lambda url, h: _cedar(eligible=True, ineligible_reason=None, grants=grants)
+                                   if "cedar_ember" in url else CLAUDE_PAYLOAD, claude_path, now=NOW, cli_version="9.9.9")
+    credits = claude["reset_credits"]
+    assert [c["title"] for c in credits] == ["Thanks", "Opus launch"]
+    assert credits[0] == {"expires_at": NOW + 3600, "granted_at": None, "title": "Thanks", "count": 1, "clears": ["seven_day"],
+                          "usable_now": False, "paused": True}
+    assert credits[1]["count"] == 2 and credits[1]["clears"] == ["five_hour", "seven_day"] and credits[1]["granted_at"]
+    line = [x for x in oc_usage.render(claude, {"ok": False, "error": "x"}) if "banked resets" in x][0]
+    assert line.startswith("   banked resets   3   next expires ") and "(clears weekly)" in line
+    assert "×2 (clears five-hour + weekly)" in line
+
+
+@pytest.mark.parametrize("answer, why", [
+    (_cedar(ineligible_reason="surface"), "surface"),
+    ({"cedar_ember": None}, "no cedar_ember block"),
+    (_cedar(grants=[{"id": "g", "resets_left": "one"}]), "malformed"),
+    (_cedar(ineligible_reason="mystery"), "mystery"),
+    (oc_usage.UsageHTTPError(503), "HTTP 503"),
+    (OSError("secret c-tok"), "OSError"),
+])
+def test_claude_banked_resets_unreadable_is_unavailable_never_zero_and_spares_the_quota(tmp_path, answer, why):
+    claude_path, _ = _files(tmp_path, NOW + 3600)
+
+    def fetch(url, headers):
+        if "cedar_ember" not in url:
+            return CLAUDE_PAYLOAD
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    claude = oc_usage.claude_usage(fetch, claude_path, now=NOW, cli_version="2.1.300")
+    assert claude["ok"] and len(claude["windows"]) == 3  # the quota reading is untouched
+    assert claude["reset_credits"] is None and why in claude["reset_credits_error"]
+    text = "\n".join(oc_usage.render(claude, {"ok": False, "error": "x"}))
+    assert "banked resets   unavailable: " in text and "banked resets   0" not in text and "c-tok" not in text
+
+
+def test_claude_banked_resets_survive_a_failed_quota_read(tmp_path):
+    claude_path, _ = _files(tmp_path, NOW + 3600)
+
+    def fetch(url, headers):
+        if "cedar_ember" in url:
+            return _cedar()
+        raise oc_usage.UsageHTTPError(500)
+
+    claude = oc_usage.claude_usage(fetch, claude_path, now=NOW, cli_version="2.1.300")
+    assert not claude["ok"] and claude["reset_credits"] == []
+
+
+def test_claude_cli_version_is_the_newest_installed_folder(tmp_path):
+    for name in ("2.1.99", "2.1.300", "2.1.299", "notes"):
+        (tmp_path / name).mkdir()
+    assert oc_usage.claude_cli_version(tmp_path) == "2.1.300"
+    assert oc_usage.claude_cli_version(tmp_path / "missing") == oc_usage.CLAUDE_CLI_VERSION_FALLBACK == "2.1.300"
 
 
 def test_repeated_401_does_not_rotate_again(tmp_path):
