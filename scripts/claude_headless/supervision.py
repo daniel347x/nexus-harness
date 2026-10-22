@@ -471,6 +471,14 @@ class Supervisor:
             self.incident(record, 'recovery_withheld', 'retain', incident['cursor'], mids,
                           {'reason': 'usage-limit lockout halt: no automatic continuation', 'would_be': reason})
             return None
+        if record.get('role') == 'Manager':
+            # Dan's ruling (Manager-Session-208): a Manager is NEVER continued automatically after a crash, lockout or
+            # restart. Only Dan knows what changed meanwhile; an automatic `continue` acts on stale context. His next
+            # Send reconnects it.
+            self.incident(record, 'recovery_withheld', 'escalate', incident['cursor'], mids,
+                          {'reason': 'Managers are never continued automatically (Dan); his next Send reconnects it',
+                           'would_be': reason}, True)
+            return None
         # One automatic continuation per recovery lineage. A second failing recovery blocks loudly.
         source_receipts = [self.store.get('receipts', sid, mid) for mid in mids]
         if any(r and r.get('recovery_id') for r in source_receipts) or record.get('recovery_attempt_failed'):
@@ -651,6 +659,18 @@ class Supervisor:
             return
         sid = recovery['execution_id'][3:]
         record = self.host.state(sid)
+        if record.get('role') == 'Manager':
+            # Never run, even if scheduled before Dan's ruling (Manager-Session-208): cancel it, journaled.
+            recovery.update(status='cancelled', operator_disposition='Managers are never continued automatically (Dan)')
+            self.store.put('recoveries', sid, recovery, recovery['recovery_id'])
+            if record.get('pending_recovery') == recovery['recovery_id']:
+                live = self.host.sessions.get(sid)
+                if live:
+                    live.update(pending_recovery=None)
+                else:
+                    record['pending_recovery'] = None
+                    self.store.put('sessions', sid, record)
+            return
         if (record.get('native_retry_active') or record.get('background_unsettled') or quota_halt_active(record)
                 or recovery_escalations(self.store, record, recovery) or record.get('infrastructure_error')):
             return

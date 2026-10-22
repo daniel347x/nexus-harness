@@ -44,7 +44,7 @@ def test_retry_metadata_and_conservative_delay():
     assert retry_due({'retry_after_ms': float('nan')},100) == (3700,'conservative_one_hour')
 
 
-async def setup(tmp_path, role='Manager', parent=None, launch_builder=builder):
+async def setup(tmp_path, role='conductor', parent=None, launch_builder=builder):
     clock = [1000.0]
     host = Host(tmp_path/'state', tmp_path/'host.sock', launch_builder, auth, clock=lambda:clock[0])
     row = await host.launch(native_uuid=str(uuid.uuid4()), cwd=str(tmp_path), model='haiku', effort='low',
@@ -112,6 +112,38 @@ def test_capacity_only_after_terminal_and_one_journaled_continue(tmp_path):
             assert 'ORIGINAL PRIVATE INPUT' not in users[1]['message']['content']
             receipt = host.store.get('receipts',session.sid,action['action_uuid'])
             assert receipt['recovery_id']==action['recovery_id'] and receipt['results'][0]['task_acceptance']=='unjudged'
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_a_manager_is_never_continued_automatically(tmp_path):
+    # Dan's ruling (Manager-Session-208): the terminal capacity error that schedules a `continue` for a Conductor
+    # schedules nothing for a Manager (a withheld escalation for Dan instead), and a recovery scheduled for a Manager
+    # before the ruling is cancelled, never sent.
+    async def scenario():
+        host, session, clock = await setup(tmp_path, role='Manager')
+        try:
+            mid = await held(session)
+            before = session.store.path(session.sid,1,'stdin').read_bytes()
+            frame(session, {'type':'result','uuid':'capacity-result','subtype':'success','is_error':True,
+                'result':'API Error: 529 INERT MOCK','user_message_uuid':mid,'retry_after_seconds':2,'result_index':0})
+            assert not host.store.records('recoveries')
+            withheld = [i for i in host.store.records('incidents', session.sid)
+                        if i.get('category') == 'recovery_withheld']
+            assert withheld and 'never continued automatically' in json.dumps(withheld[-1])
+            # A recovery scheduled before the ruling (old code) is cancelled at its due time, never sent.
+            rid = 'pre-ruling'
+            host.store.put('recoveries', session.sid, {'recovery_id': rid, 'execution_id': 'cc-' + session.sid,
+                'generation': 1, 'reason': 'terminal_error', 'source_message_uuids': [mid], 'due_at': clock[0],
+                'action_uuid': str(uuid.uuid4()), 'submitted': 'continue', 'status': 'scheduled'}, rid)
+            session.update(pending_recovery=rid)
+            clock[0] += 5
+            for _ in range(3):
+                await host.supervisor.tick()
+            assert host.store.get('recoveries', session.sid, rid)['status'] == 'cancelled'
+            assert session.record.get('pending_recovery') is None
+            assert session.store.path(session.sid,1,'stdin').read_bytes() == before
         finally:
             await cleanup(host)
     asyncio.run(scenario())

@@ -262,6 +262,14 @@ A result that an authorized interrupt ended clears `native_retry_active` whateve
 background or task-notification wake-up turn included), so it no longer holds Send, `close_input` or
 the setters until process exit.
 
+### A Manager is never continued automatically
+
+Dan's rule: after a crash, a lockout, an interrupt or a host restart, a **Manager** gets no automatic
+`continue`. Only Dan knows what changed meanwhile (another Manager, a sub-session, a ruling), so an automatic
+continuation acts on stale context. `Supervisor.schedule` withholds it (`recovery_withheld`, escalated to Dan)
+and `Supervisor.consider_recovery` cancels one scheduled earlier. Dan's next Send reconnects the Manager.
+Conductors, seats and workers keep the one journaled automatic continuation.
+
 ### Usage-limit lockout: halted, never woken at the reset
 
 Dan's rule (2026-10-22): when the account is out of its usage window, nothing sleeps until the reset
