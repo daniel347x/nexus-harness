@@ -1,7 +1,8 @@
 /* ------------------------------------------------------------------ outdoor glare mode (phone pages)
    One switch (glare.js: data-glare="on" on <html>, the ☀ button on /m) for reading in the sun: every dim grey
    turns bright, near white, and the small print grows; backgrounds, layout and colour meanings stay as they are.
-   Loaded after the phone pages' own sheets: /m (m.css) and its Programs frame (sessions.css + m-programs.css).
+   Loaded after the phone pages' own sheets: /m (m.css), its Programs frame (sessions.css + m-programs.css) and the
+   View page (glimpse.css, standalone or in /m's View frame).
    1 · the colours: both sheets' own theme variables, so every widget that uses them follows (the frame's sidebar
        is themed entirely through variables, sessions.css :root);
    2 · the few greys and the small print /m sets literally (m.css), selector by selector;
@@ -88,3 +89,8 @@
 /* Shared diff reader: all dim text / gutters / comments and its 14px type scale. */
 :root[data-glare="on"] .opc-diff { --diff-fg: #fff; --diff-dim: #eef3fb; --diff-comment: #e1e9f5; --diff-border: #8796ad; --diff-green: #c0ffd0; --diff-red: #ffd0d0; font-size: 15px; }
 :root[data-glare="on"] .opc-diff-cell { font-size: 15px; }
+
+/* 4 · the View page (glimpse.html): its small print, and the document container's base text. The shared renderer's
+   own rules and the document's HTML are not restyled. */
+:root[data-glare="on"] :is(#g-catalog-status, #g-catalog-errors, #g-status, #g-count, #g-more, .g-pick-body label, #g-options legend) { font-size: 14.5px; }
+:root[data-glare="on"] #g-doc { color: #fff; font-size: 16.5px; }

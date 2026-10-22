@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 
-from run_browser_checks import SUITES, FixtureFiles
+from run_browser_checks import SUITES, FixtureFiles, check_nexus_md
 
 
 def main():
@@ -29,6 +29,8 @@ def main():
     receipt = args.receipt_dir.resolve()
     receipt.relative_to(repo / 'tmp')
     receipt.mkdir(parents=True, exist_ok=True)
+    if 'glimpse-view' in args.suites:
+        check_nexus_md()
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(FixtureFiles, directory=str(repo)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     time.sleep(2)  # WSL -> Windows loopback forwarding startup

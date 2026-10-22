@@ -8,20 +8,57 @@ import functools
 import html
 import http.server
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import threading
 import time
+from urllib.parse import unquote, urlsplit
 import uuid
 
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
           'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-glare', 'opencode-conversations',
-          'teams-break', 'diff-view')
+          'teams-break', 'diff-view', 'glimpse-view')
 
 
-class FixtureFiles(http.server.SimpleHTTPRequestHandler):
+def nexus_md_root():
+    """Test-only: the NEXUS checkout whose workflowy-glimpse-cache/ the pane serves at /nexus-md/ (server.py's B2 route).
+
+    NEXUS_MD_CHECKOUT overrides; otherwise the pane's own startup setting (pane-glimpse.json), else NEXUS main.
+    """
+    checkout = os.environ.get('NEXUS_MD_CHECKOUT')
+    if not checkout:
+        try:
+            checkout = json.loads((Path.home() / '.config/opencode-companion/pane-glimpse.json').read_text())['nexus_checkout']
+        except FileNotFoundError:
+            checkout = '/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools'
+    return (Path(checkout) / 'workflowy-glimpse-cache').resolve()
+
+
+def check_nexus_md():
+    """Say loudly when the shared renderer is absent: glimpse-view then fails on its asset checks, never on a copy."""
+    root = nexus_md_root()
+    if not (root / 'glimpse-md-render.js').is_file():
+        print(f'NEXUS renderer missing: {root}/glimpse-md-render.js; set NEXUS_MD_CHECKOUT to a checkout that has it '
+              '(glimpse-view and the glimpse shots will fail)', file=sys.stderr, flush=True)
+    return root
+
+
+class NexusMdAlias:
+    """Serve /nexus-md/<file> as the exact bytes of the configured NEXUS checkout (never a checked-in copy)."""
+    def translate_path(self, path):
+        clean = urlsplit(path).path
+        if clean.startswith('/nexus-md/'):
+            root = nexus_md_root()
+            target = (root / unquote(clean[len('/nexus-md/'):])).resolve()
+            return str(target) if root in target.parents else str(root / 'not-allowed')
+        return super().translate_path(path)
+
+
+class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
@@ -47,6 +84,7 @@ def main():
     receipt = args.receipt_dir.resolve()
     receipt.relative_to(repo / 'tmp')
     receipt.mkdir(parents=True, exist_ok=True)
+    check_nexus_md()
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(FixtureFiles, directory=str(repo)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     time.sleep(2)  # Fixture-only: WSL's Windows loopback port forwarding startup.
