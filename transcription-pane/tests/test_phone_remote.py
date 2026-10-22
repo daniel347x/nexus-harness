@@ -409,6 +409,10 @@ class PhoneRemoteTests(unittest.TestCase):
             self.assertEqual(json.loads(snapshot['input']), inp)
             self.assertIn('9007199254740993', snapshot['input'])
             self.assertEqual(snapshot['output'], out)
+            self.assertEqual(snapshot['diff'], {'files':[], 'source':'unavailable', 'complete':False,
+                'reason':'Shell command; no structured edit diff recorded (it may have edited files).'})
+            self.assertEqual((snapshot['inputBytes'],snapshot['outputBytes']),
+                             (len(snapshot['input'].encode()),len(out.encode())))
             self.assertEqual(mailbox.snapshot(), before)
             self.assertNotIn('Access-Control-Allow-Origin', headers)
         self.assertEqual(self.host.writes, [])

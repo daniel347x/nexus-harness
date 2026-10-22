@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from urllib.parse import quote, urlencode
 
 from opencode_programs import SESSION_ID, Unavailable, default_request
+from tool_diff import opencode_diff
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 from claude_headless.lexical import ReaderError, parse_record, preview_data  # noqa: E402
@@ -782,7 +783,7 @@ class OpenCodeConversation:
     #   id=opc-pane@OpenCodeConversation.snapshot,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The phone's direct read of one OpenCode tool body (GET /api/opencode/tool-record): finds callRef in the current index (the tail revalidated as events does), re-checks its session/message/unique tool slot as witness does, and returns snapshot_text in the Claude snapshot's shape (exact text with lone surrogates, TextEncoder byte counts, the row's call status, times, live/terminal); never the inspector mailbox.,
+    #   comment=The phone's direct read of one OpenCode tool body (GET /api/opencode/tool-record): revalidates callRef and its session/message/unique tool witness then returns exact snapshot_text with separate recorded diff evidence and unchanged byte counts/status/times; never the inspector mailbox.,
     # ]
     def snapshot(self, *, id, callRef, fileEpoch):
         if not isinstance(id, str) or SESSION_ID.fullmatch(id) is None:
@@ -813,6 +814,7 @@ class OpenCodeConversation:
             started, ended = call_times(m, p, status)
             terminal = status in ("stored", "error") or settled(m)
             return {"schemaVersion": 1, "backend": "opencode", "source": "opencode", "sessionRef": id,
+                    "diff": opencode_diff(p.get("name"), state),
                     "callRef": callRef, "fileEpoch": index.epoch, "toolName": string_value(p.get("name")) or "unknown tool",
                     "input": snap["input"] if snap["hasInput"] else None, "output": snap["output"] if stored else None,
                     "inputBytes": snap["inputBytes"], "outputBytes": snap["outputBytes"], "status": status,

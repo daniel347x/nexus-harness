@@ -33,6 +33,32 @@ def saturation_records(count=400):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_snapshot_recorded_diff_is_separate_from_exact_raw_and_optional_failures(self):
+        from test_tool_diff import claude_fixture
+        from tool_diff import claude_diff
+        f = claude_fixture()
+        for mode in ("edit", "missing", "malformed", "pending", "error"):
+            with self.subTest(mode=mode):
+                rows = self.pair(f["input"], "raw output 雪\n", **({"is_error": True} if mode == "error" else {}))
+                rows[0]["message"]["content"][0]["name"] = "Edit"
+                meta = f["toolUseResult"] if mode != "malformed" else {"structuredPatch":"bad"}
+                if mode != "missing": rows[1]["toolUseResult"] = meta
+                if mode == "pending": rows = rows[:1]
+                self.write(rows)
+                self.reader = cr.ClaudeReader([{"id":"test", "root":str(self.root)}])
+                snap = self.snapshot()
+                self.assertEqual(snap["diff"], claude_diff("Edit",f["input"],meta if mode != "missing" else None,snap["status"]))
+                self.assertEqual(snap["input"],json.dumps(f["input"],ensure_ascii=False))
+                self.assertEqual(snap["inputBytes"],len(snap["input"].encode()))
+                self.assertEqual(snap["output"],None if mode == "pending" else "raw output 雪\n")
+                self.assertEqual(snap["outputBytes"],None if mode == "pending" else len("raw output 雪\n".encode()))
+                if mode == "edit":
+                    self.assertEqual(snap["diff"]["files"][0]["hunks"][0]["oldStart"],124)
+                    self.assertTrue(snap["diff"]["complete"])
+                else:
+                    self.assertFalse(snap["diff"]["complete"])
+                self.assertTrue(all("diff" not in c for e in self.events()["events"] for c in e["calls"]))
+
     def test_summary_cap_is_256mib_and_other_source_body_page_record_bounds_unchanged(self):
         self.assertEqual(cr.INDEX_SUMMARY_BYTES,256*1024*1024)
         self.assertEqual((cr.SOURCE_LIMIT,cr.BODY_LIMIT,cr.PAGE_LIMIT,cr.PAGE_EVENTS,cr.INDEX_RECORDS),

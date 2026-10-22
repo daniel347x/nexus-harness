@@ -20,6 +20,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
+from tool_diff import claude_diff, recorded_value
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / "scripts")
 if _SCRIPTS not in sys.path:
@@ -1870,11 +1871,12 @@ class ClaudeReader:
             block = root.members()["message"].members()["content"].children[number].members()
             inp = projection(text, block.get("input"))
             status, result = self._join(index, record, call, selected)
-            out, artifact, result_time = None, None, None
+            out, artifact, result_time, diff_metadata = None, None, None, None
             if result:
                 rr, rb = result
                 result_time = getattr(rr, "time", None)  # display only: how long the call took
                 wire, tree = self._read(index, rr)
+                diff_metadata = recorded_value(wire, tree.members().get("toolUseResult"))
                 resultblock = tree.members()["message"].members()["content"].children[rb["block"]].members()
                 out = result_projection(wire, resultblock.get("content"))
                 # Synthetic-v1 metadata is policy evidence only; no undocumented native regex.
@@ -1890,6 +1892,7 @@ class ClaudeReader:
             if sum(v or 0 for v in counts) > BODY_LIMIT:
                 raise ReaderError(413, "body-limit", "combined stored snapshot exceeds 8 MiB; not cropped")
             return envelope(callRef=callRef, fileEpoch=epoch, input=inp, output=out,
+                            diff=claude_diff(call["name"], recorded_value(text, block.get("input")), diff_metadata, status),
                             inputBytes=counts[0], outputBytes=counts[1], status=status,
                             inputAvailability="stored" if inp is not None else "missing",
                             outputAvailability="stored" if out is not None else status,

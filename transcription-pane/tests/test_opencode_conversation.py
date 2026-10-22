@@ -327,6 +327,29 @@ class EnvelopeRunningCallTests(unittest.TestCase):
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_direct_snapshot_normalizes_recorded_files_without_changing_raw_contract(self):
+        from test_tool_diff import opencode_fixture
+        from tool_diff import opencode_diff
+        f = opencode_fixture()
+        for status in ('completed','pending','error'):
+            with self.subTest(status=status):
+                state = {**f['state'],'status':status}
+                if status == 'error': state['error'] = 'failure'
+                part = {'type':'tool','id':'prt_diff','name':'patch','state':state}
+                wire = Wire([message(1,'assistant',text='',content=[part])])
+                reader = oc.OpenCodeConversation(wire.request)
+                page = reader.events(id=SID); call = page['events'][0]['calls'][0]
+                snap = reader.snapshot(id=SID,callRef=call['callRef'],fileEpoch=page['fileEpoch'])
+                self.assertEqual(snap['diff'],opencode_diff('patch',state))
+                raw_state = oc.raw_members(oc.raw_members(wire.messages[0])['content'])[0]
+                raw_state = oc.raw_members(raw_state)['state']
+                raw = oc.snapshot_text(raw_state)
+                self.assertEqual([snap[k] for k in ('input','inputBytes','outputBytes')],[raw[k] for k in ('input','inputBytes','outputBytes')])
+                self.assertEqual(snap['output'],raw['output'])
+                self.assertNotIn('diff',raw); self.assertNotIn('diff',call)
+                if status == 'completed': self.assertEqual(snap['diff']['files'][0]['hunks'][1]['newStart'],900)
+                else: self.assertFalse(snap['diff']['complete'])
+
     def test_actual_packaged_js_differential_corpus(self):
         corpus = (HERE / "opencode-snapshot-corpus.jsonl").read_text().splitlines()
         self.assertEqual([oc.snapshot_text(raw) for raw in corpus], node_snapshots(corpus))

@@ -261,6 +261,26 @@ class ClaudeMailboxTests(unittest.TestCase):
 
 
 class MailboxTests(unittest.TestCase):
+    def test_mailbox_normalizes_diff_beside_part_and_keeps_optional_errors_local(self):
+        from test_tool_diff import opencode_fixture
+        from tool_diff import opencode_diff
+        f = opencode_fixture()
+        part = self.message['content'][1]
+        part.update(name='patch',state=f['state'])
+        chosen = selection(toolName='patch')
+        chosen['association']['toolName'] = 'patch'
+        self.box.accept(chosen)
+        for malformed in (False,True):
+            if malformed: part['state']['metadata']['files'].append({'file':'bad','patch':'@@ wrong'})
+            before = copy.deepcopy(part)
+            result = self.read()
+            self.assertEqual(result['part'],before)
+            self.assertEqual(result.wire,json.dumps(before,ensure_ascii=False,separators=(',',':')))
+            self.assertEqual(result['diff'],opencode_diff('patch',part['state']))
+            self.assertEqual(result['diff']['complete'],not malformed)
+            self.assertEqual(result['diff']['files'][0]['hunks'][0]['oldStart'],124)
+        self.assertEqual(self.calls,[SESSION_PATH,MESSAGE_PATH,MESSAGE_PATH])
+
     def setUp(self):
         clock = patch.object(pane.time, "time", return_value=1000)
         clock.start()
@@ -511,6 +531,23 @@ class MailboxTests(unittest.TestCase):
 
 
 class InspectorHTTPTests(unittest.TestCase):
+    def test_final_mailbox_wire_bound_includes_diff_and_preserves_part_splice(self):
+        # Exercise the serializer's existing 16 MiB allowance using a small injected
+        # threshold, not a new production limit or an expensive fixture body.
+        part = self.message['content'][1]
+        wire = json.dumps(part,separators=(',',':'))
+        held = pane.WireRecord({'selection':{'backend':'opencode'},'part':part,'diff':{'reason':'雪'*100}},wire)
+        sent = []
+        fake = type('Capture',(),{'_send':lambda _,code,body,**kw:sent.append((code,body))})()
+        pane.Handler._json(fake,200,held)
+        self.assertEqual(pane.wire_members(sent[0][1].decode())['part'],wire)
+        size = len(sent[0][1])
+        with patch.object(pane,'TOOL_UPSTREAM_LIMIT',size): pane.Handler._json(fake,200,held)
+        with patch.object(pane,'TOOL_UPSTREAM_LIMIT',size-1), self.assertRaises(pane.ToolError) as caught:
+            pane.Handler._json(fake,200,held)
+        self.assertEqual(caught.exception.code,413)
+        self.assertIn('not cropped',str(caught.exception))
+
     @classmethod
     def setUpClass(cls):
         cls.received = []

@@ -31,6 +31,31 @@ def browser_decode(body):
 
 
 class ApiTests(unittest.TestCase):
+    def test_recorded_diff_exact_equality_direct_phone_and_mailbox_preserves_raw_wire(self):
+        from test_tool_diff import opencode_fixture
+        from tool_diff import opencode_diff
+        f = opencode_fixture()
+        self.wire = Wire([message(1,'assistant',text='',content=[{'type':'tool','id':'prt_diff','name':'patch','state':f['state']}])])
+        self.server.opencode_conversation = oc.OpenCodeConversation()
+        page = self.page(); call = page['events'][0]['calls'][0]
+        code, direct, _, _ = self.tool_record(page,call)
+        self.assertEqual(code,200)
+        self.assertEqual(direct['diff'],opencode_diff('patch',f['state']))
+        code, ack, _, _ = self.http('/api/opencode/inspect',method='POST',data=self.click(page))
+        self.assertEqual(code,200)
+        code, held, raw, _ = self.http('/api/tool-record?'+urlencode({k:ack[k] for k in ('epoch','revision')}),origin=False)
+        self.assertEqual(code,200)
+        self.assertEqual(held['diff'],direct['diff'])
+        self.assertEqual(held['diff']['files'][0]['hunks'][0]['oldStart'],124)
+        part_wire = pane.wire_members(raw.decode())['part']
+        original = pane.wire_members(pane.wire_members(self.wire.messages[0])['content'])[0]
+        self.assertEqual(part_wire,original)
+        state_wire = pane.wire_members(part_wire)['state']
+        expected = node_snapshots([state_wire])[0]
+        self.assertEqual([direct[k] for k in ('input','output','inputBytes','outputBytes')],
+                         [expected[k] for k in ('input','output','inputBytes','outputBytes')])
+        self.assertEqual(len(self.upstream_calls),len([c for c in self.upstream_calls if c[0]=='GET']))
+
     def setUp(self):
         self.wire = Wire()
         self.upstream_calls = []

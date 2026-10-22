@@ -56,10 +56,11 @@ class DiffTests(unittest.TestCase):
 
     def test_recorded_rename_and_empty_file(self):
         state = opencode_fixture()["state"]
-        state["metadata"]["files"] = [{"file":"new", "oldPath":"old", "status":"modified", "patch":"", "additions":0,"deletions":0}]
-        d = opencode_diff("apply_patch", state)
-        self.assertEqual(d["files"], [{"path":"new","oldPath":"old","status":"modified","additions":0,"deletions":0,"hunks":[]}])
-        self.assertTrue(d["complete"])
+        for status, patch in (("modified",""),("added","Index: new\n===\n--- new\n+++ new\n"),("deleted","--- new\n+++ new\n")):
+            state["metadata"]["files"] = [{"file":"new", "oldPath":"old", "status":status, "patch":patch, "additions":0,"deletions":0}]
+            d = opencode_diff("apply_patch", state)
+            self.assertEqual(d["files"], [{"path":"new","oldPath":"old","status":status,"additions":0,"deletions":0,"hunks":[]}])
+            self.assertTrue(d["complete"])
 
     def test_write_is_not_an_empty_old_file_claim(self):
         d = opencode_diff("write", {"status":"completed","input":{"path":"file","content":"new 雪\n"}})
@@ -107,7 +108,7 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(d["files"][0]["hunks"][0]["oldStart"],124)
 
     def test_malformed_counts_prefixes_and_headers_are_incomplete(self):
-        for patch in ("@@ -5,2 +5 @@\n-old\n+new\n", "@@ -x +5 @@\n+a", "@@ -1 +1 @@\nbad\n", "@@ -0 +1 @@\n-old\n+new\n"):
+        for patch in ("@@ -5,2 +5 @@\n-old\n+new\n", "@@ -x +5 @@\n+a", "@@ -1 +1 @@\nbad\n", "@@ -0 +1 @@\n-old\n+new\n", "@@ -"+"1"*5000+" +5 @@\n-old\n+new\n"):
             state = opencode_fixture()["state"]
             state["metadata"]["files"][0]["patch"] = patch
             d = opencode_diff("edit",state)

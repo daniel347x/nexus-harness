@@ -101,7 +101,9 @@ def claude_diff(tool_name, input_value, result_metadata, status):
         content = meta.get("content")
         if not isinstance(content, str):
             return _unavailable("Missing or malformed recorded creation content")
-        return _result([_new_content(path, content, "added")], "claude-structured-patch")
+        reasons = (["Malformed recorded creation structuredPatch"] if
+                   "structuredPatch" in meta and meta["structuredPatch"] != [] else [])
+        return _result([_new_content(path, content, "added")], "claude-structured-patch", reasons)
     patches = meta.get("structuredPatch")
     if not isinstance(patches, list):
         return _unavailable("Missing or malformed recorded structuredPatch (aggregate MultiEdit shapes are unverified)")
@@ -136,9 +138,13 @@ def _unified(patch):
         if match:
             finish()
             a, b, c, d = match.groups()
-            current = dict(zip(COORDS, (int(a), int(b) if b is not None else 1,
-                                        int(c), int(d) if d is not None else 1)))
-            current["lines"] = []
+            try:
+                current = dict(zip(COORDS, (int(a), int(b) if b is not None else 1,
+                                            int(c), int(d) if d is not None else 1)))
+                current["lines"] = []
+            except ValueError:
+                current = None
+                reasons.append("Malformed unified hunk integer")
         elif line.startswith("@@"):
             finish()
             current = None
@@ -192,8 +198,6 @@ def opencode_diff(tool_name, state):
             reasons.append("Missing or malformed recorded file path, status or patch")
             continue
         hunks, errors = _unified(patch)
-        if not hunks and patch and not errors:
-            errors.append("No recorded unified hunks")
         reasons.extend(path + ": " + error for error in errors)
         value = _file(path, status, hunks)
         for key in ("additions", "deletions"):

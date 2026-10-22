@@ -114,6 +114,32 @@ def charge_replay_time(host, clock, seconds):
 
 
 class LiveTests(unittest.TestCase):
+    def test_host_recorded_diff_reaches_snapshot_and_mailbox_with_exact_raw(self):
+        from test_tool_diff import claude_fixture
+        from tool_diff import claude_diff
+        f = claude_fixture()
+        self.host.frame('assistant',[{'type':'tool_use','id':'diff-call','name':'Edit','input':f['input']}], 'diff-in')
+        self.host.frame('user',[{'type':'tool_result','tool_use_id':'diff-call','content':'raw result 雪\n'}],
+                        'diff-out',tool_use_result=f['toolUseResult'])
+        page = self.page(self.address()); call = next(c for e in page['events'] for c in e['calls'])
+        snap = self.reader.snapshot(call['callRef'], page['fileEpoch'])
+        self.assertEqual(snap['diff'],claude_diff('Edit',f['input'],f['toolUseResult'],'stored'))
+        self.assertEqual(snap['diff']['files'][0]['hunks'][0]['oldStart'],124)
+        self.assertEqual((snap['input'],snap['output']),(json.dumps(f['input'],ensure_ascii=False),'raw result 雪\n'))
+        self.assertEqual((snap['inputBytes'],snap['outputBytes']),tuple(len(snap[k].encode()) for k in ('input','output')))
+        _, result = self.inspect(page,call)
+        self.assertEqual(result['snapshot']['diff'],snap['diff'])
+        self.assertTrue(all('diff' not in c for e in page['events'] for c in e['calls']))
+
+    def test_host_malformed_optional_diff_does_not_lose_raw_snapshot(self):
+        self.host.frame('assistant',[{'type':'tool_use','id':'diff-call','name':'Edit','input':{}}],'diff-in')
+        self.host.frame('user',[{'type':'tool_result','tool_use_id':'diff-call','content':'still readable'}],
+                        'diff-out',tool_use_result={'filePath':'file','structuredPatch':[{'oldStart':False}]})
+        page = self.page(self.address()); call = next(c for e in page['events'] for c in e['calls'])
+        snap = self.reader.snapshot(call['callRef'],page['fileEpoch'])
+        self.assertFalse(snap['diff']['complete']); self.assertTrue(snap['diff']['reason'])
+        self.assertEqual((snap['output'],snap['outputBytes']),('still readable',14))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.host = InertHost()

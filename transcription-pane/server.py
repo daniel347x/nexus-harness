@@ -59,6 +59,7 @@ from claude_glance import ClaudeGlance  # noqa: E402
 import claude_launch  # noqa: E402
 from opencode_programs import OpenCodePrograms  # noqa: E402
 from opencode_conversation import OpenCodeConversation, PROVIDER_FIELDS, safe_ref  # noqa: E402
+from tool_diff import opencode_diff  # noqa: E402
 from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
 
@@ -691,6 +692,7 @@ class ToolMailbox:
                 if len(serialized) > TOOL_PART_LIMIT:
                     raise ToolError(413, "selected tool part exceeds 8 MiB; not cropped")
                 result = {"epoch": epoch, "revision": revision, "selection": selected, "part": part,
+                          "diff": opencode_diff(part.get("name"), part.get("state")),
                           "messageCompleted": bool(message["time"].get("completed")),
                           "fetchedAt": int(time.time() * 1000)}
                 current()
@@ -903,10 +905,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._json,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Serialize JSON and selected OpenCode tool envelopes without continuation fields; escape lone surrogates only for pane OpenCode selections and forward operational state wire verbatim.,
+    #   comment=Serialize JSON and selected OpenCode tool envelopes with separate recorded diff and the final 16 MiB wire bound; escape lone surrogates only for OpenCode selections and forward operational state wire verbatim.,
     # ]
     def _json(self, code: int, obj, cors: bool | str = False):
-        """Preserve selected OpenCode UTF-16 strings and state wire; other serializers stay strict."""
+        """Preserve selected OpenCode UTF-16 strings/state wire and bound its enlarged envelope."""
         if isinstance(obj, WireRecord):
             # One part, not a duplicate escaped copy of its potentially large body.
             # Only the outer envelope is projected: a tool input key/string named
@@ -921,7 +923,10 @@ class Handler(BaseHTTPRequestHandler):
             text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
         selected = obj.get("selection") if isinstance(obj, dict) else None
         opencode = isinstance(selected, dict) and selected.get("backend") == "opencode"
-        self._send(code, text.encode("utf-8", "backslashreplace" if opencode else "strict"), cors=cors)
+        body = text.encode("utf-8", "backslashreplace" if opencode else "strict")
+        if isinstance(obj, WireRecord) and len(body) > TOOL_UPSTREAM_LIMIT:
+            raise ToolError(413, "selected tool response exceeds 16 MiB; not cropped")
+        self._send(code, body, cors=cors)
 
     def _body(self) -> bytes:
         n = int(self.headers.get("Content-Length") or 0)

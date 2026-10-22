@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import sys
+from tool_diff import claude_diff, recorded_value
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
@@ -2613,6 +2614,7 @@ class ClaudeFacade:
                 self._refresh(idx)
                 idx, row, call = self._call_row(callRef, fileEpoch)
             cache = {}
+            input_value = None
             if call['input_path'] == 'stream':
                 pieces = []
                 for cursor in call['partial']:
@@ -2625,10 +2627,12 @@ class ClaudeFacade:
                 text, root = self._validated_raw(call['frame'], call.get('frame_hash', row['frame_hash']), cache)
                 block = root.members()['message'].members()['content'].children[call.get('source_block', call['block'])].members()
                 inp = projection(text, block.get('input'))
+                input_value = recorded_value(text, block.get('input'))
             status, output = join_status(call)
-            out, result_time = None, None
+            out, result_time, diff_metadata = None, None, None
             if output:
                 text, root = self._validated_raw(output['frame'], output['frame_hash'], cache)
+                diff_metadata = recorded_value(text, root.members().get('tool_use_result'))
                 block = root.members()['message'].members()['content'].children[output['block']].members()
                 out = result_projection(text, block.get('content'))
                 result_time = self._result_time(idx, output)
@@ -2640,6 +2644,7 @@ class ClaudeFacade:
                        state.get('state') in ('ownership_unknown', 'infrastructure_error') or
                        bool(state.get('infrastructure_error')))
             return envelope(callRef=callRef, fileEpoch=fileEpoch, input=inp, output=out,
+                diff=claude_diff(call['name'], input_value, diff_metadata, status),
                 rowSource='host' if isinstance(idx, RowsIndex) else 'fallback',
                 inputBytes=counts[0], outputBytes=counts[1], status=status,
                 inputAvailability='stored' if inp is not None else 'missing',
