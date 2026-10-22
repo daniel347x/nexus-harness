@@ -83,3 +83,7 @@
 :root[data-glare="on"] :is(.glance-msg, .glance-call) { border-left-width: 3px; }
 :root[data-glare="on"] .glance-call-name { font-size: 14.5px; }
 :root[data-glare="on"] .glance-call-preview { font-size: 13px; color: #f1f4f9; }
+
+/* Shared diff reader: all dim text / gutters / comments and its 14px type scale. */
+:root[data-glare="on"] .opc-diff { --diff-fg: #fff; --diff-dim: #eef3fb; --diff-comment: #e1e9f5; --diff-border: #8796ad; --diff-green: #c0ffd0; --diff-red: #ffd0d0; font-size: 15px; }
+:root[data-glare="on"] .opc-diff-cell { font-size: 15px; }

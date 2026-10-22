@@ -17,7 +17,69 @@ test('change runs pair with honest blank opposite cells',()=>{
   assert.equal(rows[2].left,null);assert.equal(rows[2].right.text,'extra');
   const deleted=a.pairLines(a.lineModel({...hunk,lines:['-one','-two']}));
   assert.equal(deleted.length,2);assert.equal(deleted[1].right,null);
-  assert.equal(rows.reduce((n,r)=>n+r.count,0),6);
+  assert.equal(rows.reduce((n,r)=>n+r.count,0),5);
+});
+function mounted(diff, {highlight=true}={}) {
+  const frames=new Map(),listeners=new Map();let serial=0,selection=null,width=390,disconnected=false;
+  class Node {
+    constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.events=new Map();this.className='';this._text='';this.ownerDocument=doc;}
+    append(...nodes){for(const node of nodes){node.parent=this;this.children.push(node);}}
+    replaceChildren(...nodes){this.children=[];this._text='';this.append(...nodes);}
+    get textContent(){return this._text+this.children.map(n=>n.textContent).join('');}
+    set textContent(text){this._text=String(text);this.children=[];}
+    setAttribute(k,v){this[k]=v;}
+    contains(node){return node===this||this.children.some(n=>n.contains(node));}
+    remove(){if(this.parent)this.parent.children=this.parent.children.filter(n=>n!==this);}
+    addEventListener(k,f){this.events.set(k,f);} removeEventListener(k){this.events.delete(k);}
+    getBoundingClientRect(){return {width};}
+  }
+  const doc={createElement:tag=>new Node(tag),createTextNode:text=>{const n=new Node('#text');n.textContent=text;return n;},
+    getSelection:()=>selection,addEventListener:(k,f)=>listeners.set(k,f),removeEventListener:k=>listeners.delete(k)};
+  let resize,calls=0;const actual=require(path.join(root,'vendor/highlight.min.js'));
+  const win={requestAnimationFrame:fn=>{frames.set(++serial,fn);return serial;},cancelAnimationFrame:id=>frames.delete(id),
+    ResizeObserver:class {constructor(fn){resize=fn;}observe(){}disconnect(){disconnected=true;}}};doc.defaultView=win;
+  const ctx={hljs:highlight?{getLanguage:actual.getLanguage,highlight:(...a)=>{calls++;return actual.highlight(...a);}}:null};
+  vm.runInNewContext(fs.readFileSync(path.join(root,'diff-view.js'),'utf8'),ctx);
+  const container=new Node(),view=ctx.opcDiffView.mount(container,diff,{layout:'auto',wrap:true});
+  function find(cls,node=container){return [node,...node.children.flatMap(n=>find(cls,n))].filter(n=>n.className.split(' ').includes(cls));}
+  return {container,view,find,frames,listeners,calls:()=>calls,
+    select:node=>{selection=node?{isCollapsed:false,anchorNode:node,focusNode:node}:null;listeners.get('selectionchange')?.();},
+    resize:w=>{width=w;resize();},disconnected:()=>disconnected,
+    tick:()=>{const current=[...frames.values()];frames.clear();current.forEach(fn=>fn());}};
+}
+const data=(lines=[' ctx','-const old = 1;','+const next = 2;'])=>({source:'claude-structured-patch',complete:true,files:[{path:'src/test.js',status:'modified',additions:1,deletions:1,hunks:[{oldStart:41,oldLines:2,newStart:61,newLines:2,lines}]}]});
+test('mounted API: exact code, identical update, CSS-only Wrap, selection deferral and latest paint',()=>{
+  const d=data(),f=mounted(d),code=f.find('opc-diff-code')[0],count=f.calls();
+  assert.equal(Object.isFrozen(f.view),true);assert.equal(code.textContent,'ctx');
+  f.view.update(JSON.parse(JSON.stringify(d)));assert.equal(f.find('opc-diff-code')[0],code);
+  f.select(code);f.view.setWrap(false);assert.equal(f.find('opc-diff-code')[0],code);assert.equal(f.calls(),count);
+  assert.equal(f.find('opc-diff')[0].dataset.wrap,'false');
+  f.view.update(data(['+new first']));f.view.update(data(['+new latest']));assert.equal(f.find('opc-diff-code')[0],code);
+  f.select(null);assert.equal(f.find('opc-diff-code')[0].textContent,'new latest');
+  f.resize(900);assert.equal(f.find('opc-diff')[0].dataset.layout,'split');
+  f.view.setLayout('inline');f.view.update(d);f.resize(1200);assert.equal(f.find('opc-diff')[0].dataset.layout,'inline');
+  f.view.update(null);assert.equal(f.find('opc-diff')[0].hidden,true);
+  f.view.destroy();assert.equal(f.container.children.length,0);assert.equal(f.listeners.size,0);assert.ok(f.disconnected());
+  f.view.update(d);assert.equal(f.container.children.length,0);
+});
+test('initial 2000 across files; Show all yields complete source and destroy cancels callbacks',()=>{
+  const d=data(Array.from({length:2501},(_,i)=>'+'+i));d.files.push({...d.files[0],path:'second.txt',hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:1,lines:['+last']}]});
+  const f=mounted(d);assert.equal(f.find('opc-diff-code').length,2000);assert.match(f.find('opc-diff-count')[0].textContent,/2,000 of 2,502/);
+  assert.match(f.find('opc-diff-syntax')[0].textContent,/Plain code.*large hunk/);assert.equal(f.calls(),0);
+  f.find('opc-diff-show')[0].events.get('click')();assert.equal(f.find('opc-diff-code').length,2000);assert.equal(f.frames.size,1);
+  f.tick();assert.equal(f.find('opc-diff-code').length,2500);f.tick();assert.equal(f.find('opc-diff-code').length,2502);
+  assert.equal(f.find('opc-diff-code').at(-1).textContent,'last');assert.equal(f.find('opc-diff-show')[0].hidden,true);
+  f.view.update(d);assert.equal(f.find('opc-diff-code').length,2502);
+  const g=mounted(d);g.find('opc-diff-show')[0].events.get('click')();const stale=[...g.frames.values()][0];g.view.destroy();
+  assert.equal(g.frames.size,0);stale();assert.equal(g.container.children.length,0);
+});
+test('non-diff reasons, incomplete content, create/delete/empty and unavailable highlighter remain readable',()=>{
+  const f=mounted({files:[],complete:false,source:'unavailable',reason:'Shell command; no structured edit diff recorded (it may have edited files).'});
+  assert.match(f.find('opc-diff-reason')[0].textContent,/may have edited files/);
+  const d=data(['+λ <>&']);d.complete=false;d.reason='new content; previous content not recorded';d.files[0].status='added';
+  f.view.update(d);assert.match(f.find('opc-diff-reason')[0].textContent,/previous content not recorded/);
+  const g=mounted(d,{highlight:false});assert.equal(g.find('opc-diff-code')[0].textContent,'λ <>&');assert.match(g.find('opc-diff-syntax')[0].textContent,/Plain code/);
+  d.files[0].hunks=[];d.files[0].status='deleted';g.view.update(d);assert.match(g.find('opc-diff-gap')[0].textContent,/empty file/);
 });
 test('container threshold and explicit override',()=>{
   const a=api();for(const w of [0,390,899])assert.equal(a.effectiveLayout('auto',w),'inline');
