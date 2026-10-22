@@ -90,6 +90,8 @@ test('whole-side highlighting preserves multiline tokens and exact code; absent/
   const a=api(),hl=require(path.join(root,'vendor/highlight.min.js'));
   assert.equal(a.languageForPath('src/foo.ts',hl),'typescript');assert.equal(a.languageForPath('foo.unknown',hl),null);
   const texts=['/* first','second */','const x = "λ";'];let calls=0;
+  const lexical=a.highlightSide(texts,'javascript',hl);
+  assert.ok(lexical.lines[1].some(t=>t.classes.includes('hljs-comment')),'multiline comment continuation must retain syntax scope');
   const spy={highlight:(...args)=>{calls++;assert.equal(args[0],texts.join('\n'));return hl.highlight(...args);}};
   const out=a.highlightSide(texts,'javascript',spy);assert.equal(calls,1);assert.equal(out.colored,true);
   assert.ok(out.lines[1].some(t=>t.classes.includes('hljs-comment')));
