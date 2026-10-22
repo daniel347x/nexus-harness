@@ -11,10 +11,10 @@
   const fullShot=new URLSearchParams(location.search).get('shot')||'chat',glare=fullShot.startsWith('glare-'),shot=glare?fullShot.slice(6):fullShot;
   const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
   const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-  const [html,css,marked,purify,markdown,defaults,core,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs,refineView,glareCss,glareJs]=await Promise.all([
+  const [html,css,marked,purify,markdown,defaults,core,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs,refineView,glareCss,glareJs,seenLatest]=await Promise.all([
     read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),
     read('refine-core.js'),read('m.js'),read('tool-record-text.js',shared),read('tool-preview-core.js',shared),read('tool-reading.js'),
-    read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('refine-view.js'),read('glare.css'),read('glare.js')]);
+    read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('refine-view.js'),read('glare.css'),read('glare.js'),read('seen-latest.js')]);
   const safe=text=>text.replace(/<\/script/gi,'<\\/script');
   const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
     .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -113,7 +113,7 @@
       ev(3,'assistant','Three screenshots are there: **conductor**, **worker** and **opencode**.')];
     // ＋ New Manager: a launch is listed at once, still starting, with no message yet.
     const launched=[],managers=()=>[A,B,C,...launched];
-    window.demo={store,A,B,C,calls,events,usage,launched};
+    window.demo={store,A,B,C,calls,events,usage,launched,ev,delta:[]};
     window.fetch=async(url,options={})=>{url=String(url);
       if(url==='https://openrouter.ai/api/v1/chat/completions')return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'Please also show the running programs on the phone, read-only, as a second view.'}}]}));
       const u=new URL(url,'http://phone.fixture/'),q=Object.fromEntries(u.searchParams);let data;
@@ -133,7 +133,7 @@
           inputAvailability:'stored',outputAvailability:'stored',status:'stored',live:true,terminal:true,inputFinal:true,time:now-300,resultTime:now-298};}
       else if(u.pathname==='/api/claude/events'){const t=managers().find(t=>t.sessionRef===q.sessionRef);
         data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:t.executionId,generation:1,fileEpoch:'epoch',
-          events:q.fromSeq==='0'&&t===A?opening:q.cursor||q.fromSeq||launched.includes(t)?[]:t===A?events:events.slice(0,1),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',contextReadout:readouts[t.executionId]});}
+          events:q.fromSeq==='0'&&t===A?opening:q.cursor&&t===A&&window.demo.delta.length?window.demo.delta.shift():q.cursor||q.fromSeq||launched.includes(t)?[]:t===A?events:events.slice(0,1),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',contextReadout:readouts[t.executionId]});}
       else if(u.pathname==='/api/claude/tool-record'){const c=Object.values(calls).find(c=>c.callRef===q.callRef);
         data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:c.input,output:c.output,inputAvailability:'stored',outputAvailability:c.output===null?'missing':'stored',
           inputBytes:c.inputBytes,outputBytes:c.outputBytes,status:c.status,live:c.status==='pending-or-missing',terminal:c.status!=='pending-or-missing',inputFinal:true,
@@ -217,7 +217,7 @@
       return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});};
   `;
   const frame=document.getElementById('phone');
-  frame.srcdoc=inline(html,[css,glareCss],[mock,glareJs,marked,purify,markdown,records,previews,reading,defaults,core,refineView,app+'\nwindow.demo.api=phoneManager;']);
+  frame.srcdoc=inline(html,[css,glareCss],[mock,glareJs,marked,purify,markdown,records,previews,reading,defaults,core,refineView,seenLatest,app+'\nwindow.demo.api=phoneManager;']);
   await new Promise(r=>frame.onload=r);
   const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms)),el=id=>d.getElementById('m-'+id);
   const until=async fn=>{for(let i=0;i<300;i++){try{if(fn())return true;}catch(_){}await sleep(10);}return false;};
@@ -257,6 +257,12 @@
     check('view rendered',!!d.querySelector('#m-rv-body .rv-history .rv-text')&&!!d.querySelector('#m-rv-body .rv-after .rv-text'));
     if(shot==='refine-view-prompt'){d.querySelector('#m-rv-body .rv-switch [data-mode="prompt"]').click();await sleep(30);check('prompt shown',!d.querySelector('#m-rv-body .rv-prompt').hidden);}
   }
+  // Scrolled up while the Manager writes on: two new turns below, the Latest badge's accent "2 new ↓", pulsing.
+  if(shot==='chat-new'){conversation.scrollTop=Math.max(0,conversation.scrollHeight-conversation.clientHeight*2.2);conversation.dispatchEvent(new w.Event('scroll'));await sleep(30);
+    const last=Math.max(...w.demo.events.map(e=>e.seq));
+    w.demo.delta.push([w.demo.ev(last+1,'assistant','Both views now say whether anything below is **new**: a turn counts as seen once its end has been on screen.'),
+      w.demo.ev(last+2,'assistant','The badge pulses for about five seconds whenever something new arrives while you are scrolled up.')]);
+    await api.readChat();await sleep(30);check('accent "2 new ↓" offered',el('latest').textContent==='2 new ↓'&&el('latest').dataset.unseen==='true');}
   if(shot==='first'){el('first').click();
     check('⤒ First shows the conversation\u2019s opening page at the top',await until(()=>el('messages').textContent.includes('startup')||el('messages').firstElementChild?.textContent.includes('[ap:XZVOYO]')));
     check('↓ Latest offered',!el('latest').hidden&&el('conversation').scrollTop===0);}

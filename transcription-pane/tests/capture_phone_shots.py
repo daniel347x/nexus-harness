@@ -15,12 +15,12 @@ import threading
 import time
 import uuid
 
-VIEWS = ('chat', 'chat-board', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
+VIEWS = ('chat', 'chat-new', 'chat-board', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
          'refine-view', 'refine-view-prompt', 'first', 'new-manager', 'new-manager-options', 'new-manager-started', 'context', 'programs', 'programs-max',
          'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune', 'programs-glance', 'glance-large')
 # Any view as glare-‹view›: outdoor glare mode on (the ☀ switch tapped first), its text swept for anything left dim.
 GLARE = tuple('glare-' + view for view in VIEWS)
-DEFAULT = VIEWS + tuple('glare-' + view for view in ('chat', 'tool', 'thinking', 'more-menu', 'context', 'programs', 'programs-glance', 'glance-large', 'viewer-worker', 'tune'))
+DEFAULT = VIEWS + tuple('glare-' + view for view in ('chat', 'chat-new', 'tool', 'thinking', 'more-menu', 'context', 'programs', 'programs-glance', 'glance-large', 'viewer-worker', 'tune'))
 SHOTS = VIEWS + GLARE
 
 

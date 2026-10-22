@@ -2356,24 +2356,56 @@
     //   id=opc-pane@setClaudeFollow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Follow toggle: on pins the newest turn (jumping to latest first) and stays pinned to the last pixel; off never moves the reading position. A deliberate scroll up or a text selection pauses it visibly; scrolling back to the bottom, clearing the selection or leaving the frame resumes.,
+    //   comment=Follow toggle: on pins the newest turn (jumping to latest first) and stays pinned to the last pixel, and counts everything as seen; off never moves the reading position. A deliberate scroll up or a text selection pauses it visibly; scrolling back to the bottom, clearing the selection or leaving the frame resumes.,
     // ]
     function setFollow(on,{byScroll=false}={}) {
       state.follow=!!on;state.followPaused=!on && byScroll;state.selectionPause=false;
-      if(on){state.newCount=0;if(!byScroll && state.session)void latest();else stickToLatest();}
+      if(on){state.newCount=0;seen().seenAll();if(!byScroll && state.session)void latest();else stickToLatest();}
       ribbon();
+    }
+    // The rows' seen-ness (seen-latest.js): one tracker for the conversation viewport.
+    function seen() {
+      return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('history-viewport'),{onChange:()=>ribbon()}) ||
+        {enabled:false,track:()=>false,seenAll(){},below:()=>0});
+    }
+    // live: the rows came from the live tail while paused; answers whether new material arrived.
+    function trackRows(rows,live) {
+      let arrived=false;
+      for(const row of rows)if(state.rows.get(row.key)===row)arrived=seen().track(row.node,{live,version:row.signature})||arrived;
+      return arrived;
+    }
+    // Any part of the last displayed row's last block on screen: nothing is below.
+    function lastInView() {
+      const shows=node=>!node.hidden && !node.classList?.contains('seen-end') && node.getClientRects().length>0;
+      let row=null;for(let i=state.order.length-1;i>=0 && !row;i--){const node=state.rows.get(state.order[i])?.node;if(node && shows(node))row=node;}
+      if(!row)return true;
+      const last=[...row.children].filter(shows).at(-1) || row,r=last.getBoundingClientRect(),v=$('history-viewport').getBoundingClientRect();
+      return r.bottom-v.top>1 && v.bottom-r.top>1;
+    }
+    // @beacon[
+    //   id=opc-pane@historyLatestBadge,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The floating ↓ Latest badge at the bottom right of the conversation (the phone's, on the desktop): shown while paused with the last row wholly off screen or newer rows not loaded; plain when all below has been seen, the accent "N new ↓" (seen-latest.js) while unseen rows end below the view, pulsing on each arrival; the same count feeds the Paused label. Click = the Follow toggle's jump.,
+    // ]
+    function latestBadge() {
+      const tracker=seen();state.unseenBelow=tracker.enabled?tracker.below():state.newCount;
+      const badge=$('history-latest-badge');if(typeof badge?.getClientRects!=='function')return; // no layout (a test double): nothing to place
+      badge.hidden=!state.session || !state.order.length || state.follow || (loadState()!=='behind' && lastInView());
+      if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?0:state.unseenBelow,'↓ Latest');
     }
     function ribbon() {
       const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
       if(again){again.disabled=!!state.reconnecting;again.dataset.attention=String(stale);text(again,state.reconnecting?'⟳ Reconnecting …':'⟳ Reconnect');}
       const button=$('history-follow');if(!button)return;
+      latestBadge();
       // Following lit means pinned to the newest turn the server has: a view that stopped updating
       // (an expired handle, a refused read) never shows it, whatever the toggle was.
       button.setAttribute('aria-pressed',String(state.follow && !stale));
       if(stale)button.dataset.state='stale';else delete button.dataset.state;
       const suffix={newer:' · loading newer',older:' · loading older','still-loading':' · still loading',reconnecting:' · reconnecting'}[loading] || '';
       text($('history-follow-label'),stale?'Not updating':state.follow?'Following'+suffix:
-        (state.selectionPause?'Paused · text selected':'Paused')+(state.newCount?` · ${state.newCount} new ↓`:'')+(behind?' · newer below':''));
+        (state.selectionPause?'Paused · text selected':'Paused')+(state.unseenBelow?` · ${state.unseenBelow} new ↓`:'')+(behind?' · newer below':''));
       button.title=stale?'This conversation stopped updating: '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) reloads it at its newest turn.':
         state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
         'Paused: new turns are added below without moving your view. Click to jump to the newest turn and follow it'+(state.followPaused?'; scrolling to the bottom also resumes.':'.');
@@ -2869,11 +2901,12 @@
     //   comment=Release deferred live row text only after browser selection ends; preserve mounted prose/thinking/tool nodes, focus and viewport while keeping inspector snapshots independent.,
     // ]
     function flushRepaints() {
-      const saved=anchor();let changed=false;
+      const saved=anchor(),changed=[];
       for(const row of state.rows.values())if(row.deferred && !selected(row.node) && !removesFocusedTool(row,row.deferred.event)) {
-        const {event,epoch}=row.deferred;updateRow(row,event,epoch);state.used-=row.size;row.size=2*bytes(row.signature);state.used+=row.size;changed=true;
+        const {event,epoch}=row.deferred;updateRow(row,event,epoch);state.used-=row.size;row.size=2*bytes(row.signature);state.used+=row.size;changed.push(row);
       }
-      if(changed){classify();if(state.follow)stickToLatest();else restoreAnchor(saved);mark();controls();}
+      // A row held for Dan's text selection is the one he was reading: it stays seen.
+      if(changed.length){classify();if(state.follow)stickToLatest();else restoreAnchor(saved);trackRows(changed,false);mark();controls();}
     }
     // @beacon[
     //   id=opc-pane@placeNewRows,
@@ -2897,10 +2930,10 @@
     //   id=opc-pane@reconcileHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reconcile record and UUID-scope keys without duplicate mounts: refresh resident OpenCode Inspect bindings and deferred epochs even for unchanged JSON without repainting bodies; selected partial-final text stays deferred, new rows extend the contiguous run, then trim from an end; preserve the pixel anchor and never transfer an old-epoch highlight.,
+    //   comment=Reconcile record and UUID-scope keys without duplicate mounts: refresh resident OpenCode Inspect bindings and deferred epochs even for unchanged JSON without repainting bodies; selected partial-final text stays deferred, new rows extend the contiguous run, then trim from an end; preserve the pixel anchor and never transfer an old-epoch highlight. Live-tail rows (a delta read while paused) go to the seen tracker as possibly new; rows filled in above never are.,
     // ]
     function reconcile(events, mode, epoch, checkpoint=null, from=null) {
-      const saved=anchor(), fresh=[];let updated=0;
+      const saved=anchor(), fresh=[], repainted=[];let updated=0;
       for(const event of events) {
         if(!event || !ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity schema');
         const calls=event.calls || [];
@@ -2924,7 +2957,7 @@
           if(twin)Object.assign(twin,{event,signature,size,identity:identity || twin.identity});else fresh.push({event,key,identity,signature,size});
           continue;
         }
-        state.used-=old.size;if(held)old.deferred={event,epoch};else{updateRow(old,event,epoch);updated++;}
+        state.used-=old.size;if(held)old.deferred={event,epoch};else{updateRow(old,event,epoch);updated++;repainted.push(old);}
         // A host final can supply a native UUID where its streaming row previously
         // carried a synthetic one. The unchanged record witness owns that swap.
         if(old.identity && old.identity!==identity)state.identities.delete(old.identity);
@@ -2935,12 +2968,14 @@
         state.used+=old.size;
       }
       const {head,tail}=placeNew(fresh,mode),mounted=[...head,...tail];
+      // For the seen tracker: rows filled in above are never new; rows extending the tail may be.
+      const touched=[...repainted],above=[];
       for(const f of mounted) {
         const row=makeRow(f.event,epoch);
         Object.assign(row,{signature:f.signature,size:f.size,key:f.key,identity:f.identity,seq:Number.isSafeInteger(f.event.seq)?f.event.seq:null,from,time:f.event.time});
         if(checkpoint)row.page=checkpoint; // the page this row is read from (older-page lookup)
         if(f.identity)state.identities.set(f.identity,f.key);
-        state.rows.set(f.key,row);state.used+=row.size;
+        state.rows.set(f.key,row);state.used+=row.size;(head.includes(f)?above:touched).push(row);
       }
       state.order=[...head.map(f=>f.key),...state.order,...tail.map(f=>f.key)];
       const host=$('history-events');
@@ -2955,7 +2990,10 @@
       // Following implies no live selection (selecting pauses it), so nothing else holds it;
       // an older page filled in above a following view keeps it on the newest pixel too.
       if(state.follow ||(mode==='latest' && !selected(host) && !contains(host,doc.activeElement)))stickToLatest();else restoreAnchor(saved);
+      trackRows(above,false);
+      const arrived=trackRows(touched,!state.follow && (mode==='delta' || (mode==='summary' && state.loadingMode==='delta')));
       mark(); controls();
+      const badge=$('history-latest-badge');if(arrived && badge?.dataset.unseen)opcSeenLatest.pulseBadge(badge);
       return added;
     }
     function summaryUpdates(updates) {
@@ -3076,7 +3114,7 @@
       const generation=state.generation;state.newCount=0;
       // Yield between bounded pages. No first-N/age cutoff; evicted history stays reloadable.
       while(state.next && !state.blocked && generation===state.generation){const next=state.next;await pageWhenIdle(next,'latest');if(generation!==state.generation)return;if(state.next===next){message('history-status','Paging did not advance or is unavailable; last page retained. Reload/reselect before continuing.',true);break;}await new Promise(resolve=>setTimeout(resolve,0));}
-      if(generation===state.generation){$('history-viewport').scrollTop=$('history-viewport').scrollHeight;
+      if(generation===state.generation){$('history-viewport').scrollTop=$('history-viewport').scrollHeight;seen().seenAll();ribbon();
         $('history-status').textContent=$('history-status').textContent.replace(/\b[0-9]+ new events/,'0 new events');}
     }
     // ---------------------------------------------------------- earlier / later history
@@ -3451,6 +3489,7 @@
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();
+      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(true);
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
       // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
       if($('history-follow'))$('history-follow').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(!state.follow);
@@ -3476,6 +3515,8 @@
       if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();});
         observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
+        // The floating ↓ Latest badge follows every scroll, the viewer's own included (a few unseen rows measured).
+        const unseen=state.unseenBelow;latestBadge();if(state.unseenBelow!==unseen)ribbon();
         if(Date.now()-state.scrollIntent>1500)return;
         const at=atLatest();
         if(state.follow && !at)setFollow(false,{byScroll:true});

@@ -597,7 +597,9 @@ const phoneManager = (() => {
       row.head.hidden=!['m-user','m-final','m-mid'].includes(kind);
     }
   }
+  // Answers the rows it created or repainted, for the seen tracker (trackRows).
   function applyEvents(chat, events, summaries=[]) {
+    const touched=new Set();
     for (const event of [...events,...summaries.filter(update=>Array.isArray(update.calls))]) {
       const key=event.uuid ? (event.scope || 'main')+':'+event.uuid : event.recordRef || chat.fileEpoch+':'+event.seq;
       let row=chat.rows.get(key) || [...chat.rows.values()].find(r=>r.event.recordRef && r.event.recordRef === event.recordRef);
@@ -615,6 +617,7 @@ const phoneManager = (() => {
       text(row.time,clockTime(event.time));
       toolViews(chat,row,event); thinkingViews(row,event);
       place(row.node,[row.head,...[...row.thinking.values()].map(b=>b.node),row.body,...[...row.calls.values()].map(c=>c.node)]);
+      touched.add(row);
     }
     // The desktop reader can finish an older call through metadata alone; never
     // fetch a collapsed body just to update its status or size.
@@ -626,7 +629,7 @@ const phoneManager = (() => {
       row.event={...row.event,calls:(row.event.calls || []).map(call=>call.id === update.id && call.block === update.block ? {...call,...update} : call)};
       changed.add(row);
     }
-    for (const row of changed) toolViews(chat,row,row.event);
+    for (const row of changed) { toolViews(chat,row,row.event); touched.add(row); }
     const ordered=[...chat.rows.values()].sort((a,b)=>a.event.seq-b.event.seq);
     // Keep the recent-prose window, including the tools between its turns.
     // A tool-only tail must not evict the latest readable exchange. ⤒ First keeps the opening 80 instead.
@@ -638,6 +641,7 @@ const phoneManager = (() => {
     place($('messages'),kept.map(row=>row.node));
     for (const row of kept) for (const call of row.calls.values())
       if (call.node.open && (call.refresh || call.snapshot?.live && !call.snapshot.terminal)) phoneReadTool(chat,call);
+    return [...touched].filter(row=>chat.rows.has(row.key));
   }
   // @beacon[
   //   id=opc-pane@phoneFirst,
@@ -658,21 +662,46 @@ const phoneManager = (() => {
   }
   function phoneLatest() {
     if (shown()?.start && rebindShown()) { void phoneReadChat(); return; }
-    const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();
+    const n=$('conversation'); n.scrollTop=n.scrollHeight; seen().seenAll(); followCheck();
   }
   function followCheck() {
     const n=$('conversation'); state.follow=n.scrollHeight-n.clientHeight-n.scrollTop<32;
+    if (state.follow) seen().seenAll(); // reaching the end has shown everything
     offerLatest(shown());
   }
-  // ↓ Latest means "something below you has not been seen": offered only while every part of the
+  // The rows' seen-ness (seen-latest.js), one tracker for the conversation scroller whatever it shows.
+  function seen() {
+    return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('conversation'),{onChange:()=>offerLatest(shown())}) ||
+      {track:()=>false,seenAll(){},below:()=>0});
+  }
+  // Rows a read created or repainted. live: they came from the live tail (the delta) while Dan is
+  // scrolled up, so a new row (or a seen row that grew) whose end is off screen is new; everything
+  // else (the opening read, continuation pages, earlier history filled in above, any read while
+  // following) is born seen. Answers whether new material arrived.
+  function trackRows(rows, live) {
+    let arrived=false;
+    for (const row of rows) arrived=seen().track(row.node,{live,version:JSON.stringify(row.event)}) || arrived;
+    return arrived;
+  }
+  // @beacon[
+  //   id=opc-pane@offerLatest,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The ↓ Latest badge: offered only while every part of the last item is off screen (or after ⤒ First); lit plain "↓ Latest" when all below has been seen, and the accent "N new ↓" (seen-latest.js paintBadge) while unseen rows end below the view, pulsing about 5 s whenever new material arrives (trackRows).,
+  // ]
+  // ↓ Latest means "something below you": offered only while every part of the
   // last item (the last visible block of the last row: a message, its thinking or its last tool
   // call) is off screen, so a view parked just above the end does not offer it, and anything new
   // arriving below brings it back. After ⤒ First the newest window is not loaded, so it stays offered.
+  // Whether what is below is NEW (not yet seen) turns it into the accent "N new ↓".
   function offerLatest(chat) {
-    $('latest').hidden=!chat?.rows.size || (!chat.start && (state.follow || lastInView()));
+    const badge=$('latest');
+    badge.hidden=!chat?.rows.size || (!chat.start && (state.follow || lastInView()));
+    const unseen=seen().below(); // also marks unseen rows whose end is on screen now
+    if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden || chat.start ? 0 : unseen,'↓ Latest');
   }
   function lastInView() {
-    const shows=node=>!node.hidden && node.getClientRects().length > 0;
+    const shows=node=>!node.hidden && !node.classList.contains('seen-end') && node.getClientRects().length > 0;
     let row=$('messages').lastElementChild;
     while (row && !shows(row)) row=row.previousElementSibling;
     if (!row) return true;
@@ -684,7 +713,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the conversation on screen through its reader (READERS: the Manager's exact execution, a viewed Claude session or a viewed OpenCode session): tail/delta/continuations and preceding prose behind tool-only tails (or, after ⤒ First, the one opening page from fromSeq 0, then holds still until ↓ Latest); keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill (offered only while the last item is wholly off screen: offerLatest), summary-only tool completions and same-conversation stale recovery; a Manager page's context figure also feeds the Context view, a viewed page's busy state its state line.,
+  //   comment=Reads the conversation on screen through its reader (READERS: the Manager's exact execution, a viewed Claude session or a viewed OpenCode session): tail/delta/continuations and preceding prose behind tool-only tails (or, after ⤒ First, the one opening page from fromSeq 0, then holds still until ↓ Latest); keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill (offered only while the last item is wholly off screen: offerLatest; "N new ↓" for live-tail rows not yet seen: trackRows), summary-only tool completions and same-conversation stale recovery; a Manager page's context figure also feeds the Context view, a viewed page's busy state its state line.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -699,6 +728,9 @@ const phoneManager = (() => {
       }
       else if (chat.delta) params.cursor=chat.delta;
       if (chat.fileEpoch) params.fileEpoch=chat.fileEpoch;
+      // The live tail: the delta, and the continuation pages of a delta that had more.
+      const fromTail=!chat.start && params.fromSeq === undefined && params.cursor !== undefined &&
+        (params.cursor === chat.delta || (chat.tailChain && params.cursor === chat.next));
       const data=await request(chat.reader.events(chat,params),undefined,{backend:chat.reader.backend});
       if (shown() !== chat) return;
       if (!chat.reader.same(chat,data)) throw new Error('Conversation '+(chat.viewer ? '' : 'Manager ')+'identity mismatch');
@@ -711,8 +743,9 @@ const phoneManager = (() => {
       }
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
+      chat.tailChain=fromTail && !!chat.next;
       const scroll=$('conversation'), top=scroll.scrollTop;
-      applyEvents(chat,[...data.events,...(data.eventUpdates || [])],data.summaryUpdates || []);
+      const touched=applyEvents(chat,[...data.events,...(data.eventUpdates || [])],data.summaryUpdates || []);
       const positions=data.events.map(e=>e.seq).filter(Number.isSafeInteger);
       const previousLo=chat.lo;
       if (positions.length) chat.lo=Math.min(chat.lo ?? Infinity,...positions);
@@ -726,7 +759,9 @@ const phoneManager = (() => {
       // The opening page is read once; an index still being built is read again on the next poll.
       chat.loaded=!chat.start || chat.rows.size > 0 || data.status !== 'indexing';
       if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight; else scroll.scrollTop=top;
+      const arrived=trackRows(touched,fromTail && !state.follow);
       offerLatest(chat);
+      if (arrived && $('latest').dataset.unseen) opcSeenLatest.pulseBadge($('latest'));
       notice(chat.start && chat.rows.size ? 'First messages · ↓ Latest returns to the newest.' : chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
         chat.rows.size ? '' : 'No prose messages in this conversation yet.',false,'read-status');
       // Keep the cold path quick, including a tail made entirely of tools. Yield between pages.

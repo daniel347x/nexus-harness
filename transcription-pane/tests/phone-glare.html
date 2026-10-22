@@ -51,11 +51,21 @@
     const normal={view:cs('#m-view-programs','color'),lines:cs('.m-lines','fontSize'),caption:cs('.m-caption','fontSize'),prose:null};
     check('without glare the page keeps its own colours and sizes',normal.view==='rgb(184, 194, 212)'&&normal.lines==='13px'&&normal.caption==='13px'&&
       cs(':root','color')==='rgb(228, 232, 239)');
+    // The Latest badge's accent "N new ↓" (seen-latest.js sets data-unseen; m.js is not loaded here).
+    const latest=$('m-latest'),accent=on=>{latest.hidden=!on;latest.textContent=on?'2 new ↓':'↓ Latest';if(on)latest.dataset.unseen='true';else delete latest.dataset.unseen;};
+    accent(true);
+    check('the Latest badge\'s accent "N new ↓": amber with white text, apart from the plain blue',cs(latest,'backgroundColor')==='rgb(138, 82, 0)'&&cs(latest,'color')==='rgb(255, 255, 255)'&&
+      cs(latest,'fontSize')==='13px');
+    accent(false);
     button().click();await sleep(10);
     check('one tap: glare on, ☀ pressed and lit, the choice kept as pane_m_v1:glare',on(d)&&button().getAttribute('aria-pressed')==='true'&&
       fx.store.get(KEY)==='on'&&cs(button(),'backgroundColor')==='rgb(255, 215, 94)');
     check('the dim greys turn near white and the small print grows',cs('#m-view-programs','color')==='rgb(241, 244, 249)'&&cs(':root','color')==='rgb(255, 255, 255)'&&
       cs('.m-lines','fontSize')==='14px'&&cs('.m-caption','fontSize')==='14px');
+    accent(true);
+    check('in glare the accent badge keeps its amber and white text, its print grown like the rest',cs(latest,'backgroundColor')==='rgb(138, 82, 0)'&&
+      cs(latest,'color')==='rgb(255, 255, 255)'&&cs(latest,'fontSize')==='14px');
+    accent(false);
     // The Programs page in the phone's frame follows the page around it and never keeps anything itself.
     const programs=$('m-programs-frame'),frameLoaded=new Promise(r=>programs.onload=r);programs.srcdoc=programsPage;await frameLoaded;
     const pd=programs.contentDocument,pw=programs.contentWindow,aside=()=>pw.getComputedStyle(pd.querySelector('aside')).fontSize;

@@ -106,6 +106,10 @@ selection on the newest turn (it traverses later pages like Jump to latest) and 
 every arrival or growth into view (new rows, streaming rows, subagent groups gaining entries);
 scrolling up by hand pauses it, and scrolling back to the
 bottom resumes it. Paused never moves the reading position and counts new turns.
+While paused with the last turn wholly off screen (or newer turns not loaded), a floating **↓ Latest**
+badge sits at the bottom right of the conversation, as on the phone (same seen rule and states, below);
+clicking it does what the toggle does: the newest turn, Following. The Paused label's *N new ↓* is
+the same unseen count.
 Turns are told apart: your messages green, final answers (assistant prose with no tool
 call before the next user turn) red, prose inside a tool-using round an orange bar on a
 dim red ground, tool calls a gentle blue. Hovering a block lights its left bar bright blue. Claude Code stores every tool result as a `user` record whose
@@ -1434,7 +1438,16 @@ then the call's date and time and, when stored, how long it took, exactly as the
 **Thinking** disclosures; blocks with no stored text are not shown. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to
 the newest message, and is offered only while every part of the last item (message, thinking or
-tool call) is off screen, so it appears exactly when something below has not been seen. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
+tool call) is off screen. It also says whether anything below is **new**: a row counts as seen once
+its end has been on screen (a zero-height `.seen-end` marker at each row's end, watched by one
+IntersectionObserver; `static/seen-latest.js`). Rows that arrive from the live tail while you are
+scrolled up are new; everything the view loads otherwise (the opening page after a load, a
+conversation switch or a reconnect, which opens at the newest; continuation pages; earlier
+history filled in above) counts as seen. A seen row that grows past the view while you are scrolled
+up (a streaming reply, a tool result filling in) is new again until its new end has been on screen.
+All of it seen: the plain blue **↓ Latest**. Something unseen below: amber **N new ↓**, with a ~5 s
+pulse each time new material arrives; it stays amber until you have seen it, scroll to the end or
+tap it. The same on the desktop viewer, in ☀ glare mode, and with no layout shift. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page, its first
 80 prose messages) and holds it still at the top, so the startup prompt can be copied with its ⧉;
 it never follows that page's continuation, and **↓ Latest** reopens the live newest window.

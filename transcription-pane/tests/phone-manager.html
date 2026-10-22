@@ -8,9 +8,9 @@
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records,desktop]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records,desktop,seenLatest]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html'].map(read));
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html','seen-latest.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -154,7 +154,7 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineView,coreProbe,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineView,coreProbe,seenLatest,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -252,7 +252,7 @@
     el('latest').click();check('↓ Latest returns to the newest message and resumes following',el('latest').hidden&&api.state.follow&&
       conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2);
     // Dan: Latest means "something new below"; parked over any part of the last item there is nothing to fetch.
-    const lastPiece=()=>[...el('messages').lastElementChild.children].filter(n=>!n.hidden&&n.getClientRects().length).at(-1);
+    const lastPiece=()=>[...el('messages').lastElementChild.children].filter(n=>!n.hidden&&!n.classList.contains('seen-end')&&n.getClientRects().length).at(-1);
     const park=gap=>{conversation.scrollTop+=lastPiece().getBoundingClientRect().top-(conversation.getBoundingClientRect().bottom-gap);conversation.dispatchEvent(new w.Event('scroll'));};
     phoneFixture.eventQueue.push({events:[event(18,'assistant','LONG_LAST answer line. '.repeat(120))]});await api.readChat();
     park(20);
@@ -267,6 +267,54 @@
     phoneFixture.eventQueue.push({events:[],eventUpdates:[event(19,'assistant','')]});await api.readChat();
     check('once that item is gone again, the visible last item withdraws ↓ Latest',!el('messages').textContent.includes('NEW_BELOW')&&el('latest').hidden);
     phoneFixture.eventQueue.push({events:[],eventUpdates:[event(18,'assistant','')]});await api.readChat();
+    el('latest').click();
+    {
+    // Dan: "what matters isn't that I'm not at the bottom, but whether there's anything NEW beyond what I've looked at".
+    // A row is seen once its end has been on screen; rows arriving from the live tail while scrolled up are new.
+    const badge=el('latest'),frames=()=>sleep(60);
+    const seenRow=marker=>[...el('messages').children].find(n=>n.textContent.includes(marker));
+    const endOf=marker=>seenRow(marker).querySelector(':scope > .seen-end');
+    const scrolled=async top=>{conversation.scrollTop=top;conversation.dispatchEvent(new w.Event('scroll'));await frames();};
+    check('every row carries one zero-height end marker as its last child, not a visible block',[...el('messages').children].every(n=>n.lastElementChild?.classList.contains('seen-end')&&
+      n.querySelectorAll('.seen-end').length===1&&n.lastElementChild.getBoundingClientRect().height===0));
+    await scrolled(0);
+    check('scrolled up over rows that were loaded where the view opened: material below, all of it seen, is today\'s plain ↓ Latest',
+      !badge.hidden&&badge.textContent==='↓ Latest'&&!badge.dataset.unseen&&!badge.dataset.pulse);
+    const plainBg=w.getComputedStyle(badge).backgroundColor,plainBox=badge.getBoundingClientRect();
+    phoneFixture.eventQueue.push({events:[event(20,'assistant','NEW_ONE first new turn. '.repeat(30)),event(21,'assistant','NEW_TWO second new turn. '.repeat(30))]});await api.readChat();await frames();
+    check('two turns arriving from the live tail while scrolled up: the accent "2 new ↓" with its attention pulse, the view unmoved',
+      badge.textContent==='2 new ↓'&&badge.dataset.unseen==='true'&&badge.dataset.pulse==='on'&&conversation.scrollTop===0&&
+      w.getComputedStyle(badge).backgroundColor!==plainBg&&w.getComputedStyle(badge).animationName==='m-new-pulse'&&/2 new below/.test(badge.getAttribute('aria-label')));
+    const accentBox=badge.getBoundingClientRect();
+    check('the accent state floats in place: same bottom-right anchor, no layout shift of the conversation',Math.abs(accentBox.right-plainBox.right)<1&&Math.abs(accentBox.bottom-plainBox.bottom)<1&&
+      el('conversation').getBoundingClientRect().height>0&&w.opcSeenLatest.PULSE_MS===5000);
+    const viewBottom=()=>conversation.getBoundingClientRect().bottom;
+    await scrolled(conversation.scrollTop+endOf('NEW_ONE').getBoundingClientRect().top-viewBottom()+2);
+    check('scrolling until the first new turn has ended on screen counts it seen: "1 new ↓"',badge.textContent==='1 new ↓'&&!badge.hidden&&badge.dataset.unseen==='true');
+    api.state.chat.seek=true;
+    phoneFixture.eventQueue.push({events:[event(5,'user','OLDER_ABOVE an earlier message of yours.'),event(6,'assistant','OLDER_REPLY an earlier reply. '.repeat(20))]});
+    await api.readChat();await frames();
+    check('the history loader filling older turns in above never counts as new: still "1 new ↓"',
+      el('messages').firstElementChild.textContent.includes('OLDER_ABOVE')&&badge.textContent==='1 new ↓');
+    delete badge.dataset.pulse;
+    const grown=event(20,'assistant','NEW_ONE first new turn. '.repeat(30)+'\n\nSTREAMED_MORE '.repeat(80));
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[grown]});await api.readChat();await frames();
+    check('a turn already seen that grows past the view (a streaming reply, a tool result filling in) is new again, pulsing: "2 new ↓"',
+      endOf('NEW_ONE').getBoundingClientRect().top>viewBottom()&&badge.textContent==='2 new ↓'&&badge.dataset.pulse==='on');
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[{...grown,partial:false,time:1}]});await api.readChat();await frames();
+    check('a repaint that adds nothing new to a row still counted keeps the count, no second pulse is needed',badge.textContent==='2 new ↓');
+    badge.click();await frames();
+    check('the jump clears it: at the newest message, following, the badge hidden',badge.hidden&&api.state.follow&&!badge.dataset.unseen&&!badge.dataset.pulse);
+    await scrolled(0);
+    check('scrolling up again after the jump: everything below has been seen, plain ↓ Latest',!badge.hidden&&badge.textContent==='↓ Latest'&&!badge.dataset.unseen);
+    phoneFixture.eventQueue.push({events:[event(22,'assistant','NEW_THREE a third. '.repeat(30))]});await api.readChat();await frames();
+    check('another arrival while scrolled up: "1 new ↓"',badge.textContent==='1 new ↓');
+    conversation.scrollTop=conversation.scrollHeight;conversation.dispatchEvent(new w.Event('scroll'));await frames();
+    check('scrolling to the end by hand clears it too',api.state.follow&&badge.hidden);
+    await scrolled(0);
+    check('and back up, nothing is new: plain ↓ Latest',!badge.hidden&&badge.textContent==='↓ Latest'&&!badge.dataset.unseen);
+    }
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[5,6,20,21,22].map(n=>event(n,n===5?'user':'assistant',''))});await api.readChat();
     el('latest').click();
     phoneFixture.toolInput='{"file_path":"/tmp/雪.txt","old_string":"a\\nb","new_string":"c","replace_all":false}';refreshTool(tool);
     await until(()=>ios()[0].querySelector('.inspector-document'));

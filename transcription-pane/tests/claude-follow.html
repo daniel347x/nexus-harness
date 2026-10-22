@@ -10,7 +10,7 @@
   const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,js,css,md]=await Promise.all(['sessions.html','sessions.js','sessions.css','message-markdown.js'].map(read));
+    const [html,js,css,md,seenLatest]=await Promise.all(['sessions.html','sessions.js','sessions.css','message-markdown.js','seen-latest.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const [marked,purify]=await Promise.all(['vendor/marked.umd.js','vendor/purify.min.js'].map(read));
@@ -36,7 +36,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(seenLatest)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');
     let w,d,api;
     const load=async()=>{frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(200);w=frame.contentWindow;d=w.document;api=w.fixture.api;};
@@ -85,6 +85,39 @@
     check('scrolling up by hand pauses (the toggle says so)',!following()&&el('history-follow-label').textContent.startsWith('Paused'));
     const held=v.scrollTop;api.state.scrollIntent=0;await grow(ref());
     check('paused never moves the reading position',v.scrollTop===held&&/new/.test(el('history-follow-label').textContent));
+    {
+      // The floating badge (the phone's, on the desktop): NEW = not yet seen, not merely "you are above the end".
+      const badge=el('history-latest-badge'),end=key=>api.state.rows.get(key).node.querySelector(':scope > .seen-end');
+      const quiet=async top=>{api.state.scrollIntent=0;v.scrollTop=top;v.dispatchEvent(new w.Event('scroll'));await sleep(80);};
+      const newest='r'+(n-1);
+      check('desktop: the turn that arrived while paused lights the floating badge "1 new ↓", pulsing; the Paused label says the same',
+        !badge.hidden&&badge.textContent==='1 new ↓'&&badge.dataset.unseen==='true'&&badge.dataset.pulse==='on'&&/Paused · 1 new ↓/.test(el('history-follow-label').textContent));
+      const bb=badge.getBoundingClientRect(),vb=v.getBoundingClientRect();
+      check('desktop: it floats at the bottom right inside the conversation, taking no layout space',bb.right<=vb.right&&bb.right>vb.right-40&&bb.bottom<=vb.bottom&&
+        bb.bottom>vb.bottom-40&&el('history-latest-dock').getBoundingClientRect().height===0&&w.getComputedStyle(badge).animationName==='latest-new-pulse');
+      api.reconcile([w.fixture.event(-7,'older paused history '.repeat(100))],'older','epoch-1');await sleep(50);
+      check('desktop: older history filled in above while paused never counts as new: still "1 new ↓"',el('history-events').firstElementChild.textContent.includes('older paused history')&&
+        badge.textContent==='1 new ↓');
+      await grow(ref());await sleep(50);
+      check('desktop: a second arrival: "2 new ↓"',badge.textContent==='2 new ↓');
+      await quiet(v.scrollTop+end(newest).getBoundingClientRect().top-v.getBoundingClientRect().bottom+2);
+      check('desktop: scrolling until the first new turn has ended on screen counts it seen: "1 new ↓"',!badge.hidden&&badge.textContent==='1 new ↓');
+      const at=w.fixture.events[ref()].findIndex(e=>e.recordRef===newest),was=w.fixture.events[ref()][at];delete badge.dataset.pulse;
+      w.fixture.events[ref()][at]={...was,text:was.text+'\n\nStreamed on. '.repeat(120)};api.state.nextPoll=0;await until(()=>el('history-events').textContent.includes('Streamed on.'));await sleep(50);
+      check('desktop: a seen turn growing past the view is new again, pulsing: "2 new ↓"',badge.textContent==='2 new ↓'&&badge.dataset.pulse==='on');
+      badge.click();await until(()=>following());await sleep(80);
+      check('desktop: the badge jumps to the newest turn and resumes Following; nothing is new any more',following()&&gap()<=1&&badge.hidden&&!badge.dataset.unseen);
+      api.state.scrollIntent=Date.now();v.scrollTop=100;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
+      check('desktop: scrolled up again, everything below has been seen: plain ↓ Latest, plain Paused label',!following()&&!badge.hidden&&badge.textContent==='↓ Latest'&&
+        !badge.dataset.unseen&&el('history-follow-label').textContent==='Paused');
+      api.state.scrollIntent=0;await grow(ref());await sleep(50);
+      check('desktop: another arrival: "1 new ↓"',badge.textContent==='1 new ↓');
+      api.state.scrollIntent=Date.now();v.scrollTop=v.scrollHeight;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
+      check('desktop: scrolling to the end by hand clears it and resumes Following',following()&&badge.hidden);
+      api.state.scrollIntent=Date.now();v.scrollTop=100;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
+      check('desktop: and back up, nothing is new',badge.textContent==='↓ Latest'&&!badge.dataset.unseen);
+      api.state.scrollIntent=0;
+    }
     await open('Manager-Session-182');
     check('session switch: the other conversation opens Following on its last pixel',following()&&gap()<=1&&ref()==='s182');
     await grow('s182');
@@ -107,6 +140,12 @@
     check('page reload: opens Following on the last pixel',following()&&gap()<=1);
     await grow(ref());
     check('page reload: growth stays pinned',following()&&gap()<=1);
+    api.state.scrollIntent=Date.now();el('history-viewport').scrollTop=100;el('history-viewport').dispatchEvent(new w.Event('scroll'));await sleep(80);
+    check('page reload: what the view opened on counts as seen: scrolled up, the badge is the plain ↓ Latest',!following()&&!el('history-latest-badge').hidden&&
+      el('history-latest-badge').textContent==='↓ Latest'&&!el('history-latest-badge').dataset.unseen);
+    api.state.scrollIntent=0;await grow(ref());await sleep(50);
+    check('page reload: a turn arriving after it, while scrolled up, is new',el('history-latest-badge').textContent==='1 new ↓');
+    el('history-latest-badge').click();await until(()=>following());
 
     // Context gauge: a pie at the left of the status bar, colored by fill, exact on hover.
     const measured=(tokens,window)=>({state:'measured',occupancy_tokens:tokens,window_tokens:window,measured_at:1792000000,source:'native-transcript',label:'fixture'});

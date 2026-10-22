@@ -10,10 +10,10 @@
   try {
     const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),read('refine-core.js'),
       read('m.js'),read('tool-reading.js'),read('refine-view.js'),read('tool-preview-core.js',shared),read('tool-record-text.js',shared),
-      read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js')]);
+      read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('seen-latest.js')]);
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -91,7 +91,7 @@
         throw new Error('No real transport permitted: '+url);
       };`;
     const frame=document.getElementById('phone');
-    frame.srcdoc=inline(html,[css],[transport,marked,purify,markdown,records,previews,reading,defaults,core,refineView,app+'\nwindow.top.viewerFixture.api=phoneManager;']);
+    frame.srcdoc=inline(html,[css],[transport,marked,purify,markdown,records,previews,reading,defaults,core,refineView,seenLatest,app+'\nwindow.top.viewerFixture.api=phoneManager;']);
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow;d=w.document;api=fx.api;
     const el=id=>d.getElementById('m-'+id),box=el('draft'),text=()=>el('messages').textContent,reqs=path=>fx.requests.filter(([u])=>u.startsWith(path));
