@@ -12,7 +12,7 @@
     const base = new URL('../static/', location.href);
     const read = async name => (await fetch(new URL(name, base))).text();
     const [html, app, defaults, refineCore, inspector, marked, purify, markdown] = await Promise.all(['index.html', 'app.js', 'refine-defaults.js', 'refine-core.js', 'tool-inspector.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js'].map(read));
-    const reading = await read('tool-reading.js');
+    const reading = await read('tool-reading.js'), [highlighter, diffView] = await Promise.all(['vendor/highlight.min.js', 'diff-view.js'].map(read));
     const shared = await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js', base))).text();
     const mock = `
       window.fixture = { revision: 1, readCount: 0, sendCalls: 0, refineCalls: 0, copied: [],
@@ -23,7 +23,7 @@
       window.fetch = async (url, opts) => {
         let data;
         if (url === '/api/tool-selection') data = {epoch:'fixture', revision:fixture.revision, selection:fixture.selection};
-        else if (url.startsWith('/api/tool-record')) { fixture.readCount++; data = fixture.nativeRecord || {epoch:'fixture', revision:fixture.revision, part:{id:fixture.selection.partId,type:'tool',state:fixture.state},fetchedAt:Date.now()}; }
+        else if (url.startsWith('/api/tool-record')) { fixture.readCount++; data = fixture.nativeRecord || {epoch:'fixture', revision:fixture.revision, part:{id:fixture.selection.partId,type:'tool',state:fixture.state},diff:fixture.diff,fetchedAt:Date.now()}; }
         else if (url.startsWith('/api/claude/artifact?')) { fixture.artifactReads=(fixture.artifactReads||0)+1; data=fixture.artifact; }
         else if (url === '/api/tool-selection/clear') { fixture.revision++; fixture.selection=null; data={ok:true}; }
         else if (url.startsWith('/api/claude/events?')) {
@@ -40,7 +40,7 @@
     const safe = text => text.replace(/<\/script/gi, '<\\/script');
     const markup = html.replace('<head>', `<head><base href="${base.href}">`)
       .replace(/  <script src="[^"]+"><\/script>/g, '')
-      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nfixture.targetAPI={state,setBackend,handleTargetMessage,send,refine}; send = () => fixture.sendCalls++; refine = () => fixture.refineCalls++; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(markdown)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nfixture.targetAPI={state,setBackend,handleTargetMessage,send,refine}; send = () => fixture.sendCalls++; refine = () => fixture.refineCalls++; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(markdown)}<\/script><script>${safe(reading)}<\/script><script>${safe(highlighter)}<\/script><script>${safe(diffView)}<\/script><script>${safe(inspector)}<\/script></body>`);
     frame.srcdoc = markup;
     await new Promise(resolve => { frame.onload = resolve; }); await sleep(100);
     const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id);
@@ -253,6 +253,81 @@
     check('native missing output shows unknown, disables Copy and invents no zero', el('inspector-copy-output').disabled && el('inspector-output-label').textContent.includes('—') && !el('inspector-output-label').textContent.includes('0 KiB'));
     w.fixture.nativeRecord.snapshot.callRef = 'another-call'; el('inspector-retry').click(); await sleep(100);
     check('a read error stays visible with the details folded', !el('inspector-details').open && el('inspector-note').classList.contains('error') && getComputedStyle(el('inspector-note')).display !== 'none');
+    // A3 · the recorded diff: real highlight.js + diff-view.js/.css mounted by the inspector above Input/Output.
+    const region = el('inspector-diff'), rows = () => region.querySelectorAll('.opc-diff-row'), root = () => region.querySelector('.opc-diff');
+    const texts = selector => [...region.querySelectorAll(selector)].map(n => n.textContent);
+    const pyDiff = {files:[{path:'/fixture/app.py',status:'modified',additions:2,deletions:1,hunks:[{oldStart:10,oldLines:4,newStart:10,newLines:5,
+      lines:[' def load(path):','-    return open(path).read()','+    """Read the whole file."""','+    return open(path, encoding="utf-8").read()',' ',' # trailing comment']}]}],source:'claude-structured-patch',complete:true};
+    const opencodeSelection = partId => ({origin:'http://127.0.0.1:9899',instanceId:'fixture',sessionId:'ses_origin',messageId:'msg_origin',partId,toolName:'edit',sessionTitle:'Original session'});
+    const select = async (selection, state, diff) => { w.fixture.nativeRecord = null; w.fixture.state = state; w.fixture.diff = diff; w.fixture.revision++; w.fixture.selection = selection; await reread(); };
+    // A read now (the panel's own refresh), not the next 700 ms poll: Chrome's virtual-time budget is shared by the whole suite.
+    async function reread() { const before = w.fixture.readCount; el('inspector-retry').click();
+      for (let i = 0; i < 60 && w.fixture.readCount === before; i++) await sleep(20); await sleep(40); }
+    const editState = {status:'completed',input:{filePath:'/fixture/app.py',oldString:'    return open(path).read()',newString:'    """Read the whole file."""\n    return open(path, encoding="utf-8").read()'},output:'Edit applied successfully.'};
+    frame.style.width = '1100px'; await sleep(30);
+    check('before any diff the Diff region is hidden and takes no room', region.hidden && getComputedStyle(region).display === 'none');
+    await select(opencodeSelection('prt_diff'), editState, pyDiff);
+    const wide = region.getBoundingClientRect().width;
+    check(`a completed edit opens on its Diff, above Input and Output, side by side in a ${Math.round(wide)}px inspector (Auto at ≥900px)`, !region.hidden && root() &&
+      region.getBoundingClientRect().bottom <= input.getBoundingClientRect().top && wide >= 900 && root().dataset.layout === 'split' && el('inspector-content').getBoundingClientRect().height > 60);
+    check('true recorded line numbers: context 10/10, deletion old 11, additions new 11–12, then 12/13 and 13/14', rows().length === 5 &&
+      rows()[0].querySelector('[data-side="old"] .opc-diff-old').textContent === '10' && rows()[0].querySelector('[data-side="next"] .opc-diff-new').textContent === '10' &&
+      texts('.opc-diff-del .opc-diff-old').join() === '11' && texts('.opc-diff-add .opc-diff-new').join() === '11,12' &&
+      rows()[3].querySelector('[data-side="next"] .opc-diff-new').textContent === '13' && rows()[4].querySelector('[data-side="old"] .opc-diff-old').textContent === '13');
+    check('file header, counts and Python syntax colors come from the shared component', region.querySelector('.opc-diff-path').textContent === '/fixture/app.py' &&
+      region.querySelector('.opc-diff-add-count').textContent === '+2' && region.querySelector('.opc-diff-del-count').textContent === '−1' &&
+      region.querySelector('.opc-diff-code .hljs-keyword')?.textContent === 'def' && region.querySelector('.opc-diff-code .hljs-comment')?.textContent === '# trailing comment');
+    const layoutChoice = region.querySelector('select.opc-diff-layout');
+    layoutChoice.value = 'inline'; layoutChoice.dispatchEvent(new w.Event('change', {bubbles:true}));
+    check('the Auto / Inline / Side-by-side toggle is reachable inside the Diff; Inline is chosen at any width', root().dataset.layout === 'inline' && [...layoutChoice.options].map(o => o.textContent).join('|') === 'Auto|Inline|Side-by-side');
+    const diffInputCopy = JSON.stringify(editState.input), diffLabels = [el('inspector-input-label').textContent, el('inspector-output-label').textContent];
+    el('inspector-copy-input').click(); el('inspector-copy-output').click(); await sleep(10);
+    check('raw Copy is the exact stored input/output while the Diff shows', w.fixture.copied.slice(-2).join('|') === diffInputCopy + '|Edit applied successfully.');
+    const firstCode = region.querySelector('.opc-diff-code'), wrapNow = el('inspector-wrap-input').checked;
+    check('the Diff starts on Input\'s Word wrap choice', root().dataset.wrap === String(wrapNow));
+    wrapping('input', !wrapNow); await sleep(10);
+    check('Input Word wrap also wraps the Diff, CSS only (same code nodes)', root().dataset.wrap === String(!wrapNow) && region.querySelector('.opc-diff-code') === firstCode);
+    wrapping('output', !el('inspector-wrap-output').checked); await sleep(10);
+    check('Output Word wrap leaves the Diff alone', root().dataset.wrap === String(!wrapNow));
+    wrapping('input', true); wrapping('output', true);
+    const mountedRoot = root(), mountedRow = rows()[1]; await reread();
+    check('an unchanged re-read keeps the mounted component, its rows and the manual layout choice', root() === mountedRoot && rows()[1] === mountedRow && root().dataset.layout === 'inline');
+    w.fixture.diff = undefined; await reread();
+    check('a snapshot without a diff hides the region; captions and Copy are byte-for-byte the same as with it', region.hidden && !root() &&
+      el('inspector-input-label').textContent === diffLabels[0] && el('inspector-output-label').textContent === diffLabels[1]);
+    el('inspector-copy-input').click(); await sleep(10); check('… and raw Copy is unchanged', w.fixture.copied.at(-1) === diffInputCopy);
+    frame.style.width = '520px'; await sleep(30);
+    await select(opencodeSelection('prt_narrow'), editState, pyDiff);
+    check(`a narrow ${Math.round(region.getBoundingClientRect().width)}px inspector shows the Diff inline (Auto), inside the page`, root()?.dataset.layout === 'inline' && region.getBoundingClientRect().width < 900 &&
+      d.documentElement.scrollWidth <= frame.clientWidth && region.getBoundingClientRect().right <= panel.getBoundingClientRect().right + 0.5 && input.clientHeight >= 20 && output.clientHeight >= 20);
+    const live = {...editState, status:'running'}, codeNode = region.querySelectorAll('.opc-diff-code')[0].firstChild.firstChild;
+    w.fixture.state = live; await reread();
+    const hold = d.createRange(); hold.setStart(codeNode, 0); hold.setEnd(codeNode, 3); w.getSelection().removeAllRanges(); w.getSelection().addRange(hold);
+    const changed = JSON.parse(JSON.stringify(pyDiff)); changed.files[0].hunks[0].lines[2] = '+    """Read the file, whole."""';
+    w.fixture.diff = changed; await reread();
+    check('a changed diff arriving while Dan holds a selection in it waits; his selection survives', w.getSelection().toString() === 'def' && !region.textContent.includes('the file, whole'));
+    w.getSelection().removeAllRanges(); await sleep(60);
+    check('… and appears once the selection ends', region.textContent.includes('Read the file, whole.'));
+    const shell = {files:[],source:'unavailable',complete:false,reason:'Shell command; no structured edit diff recorded (it may have edited files).'};
+    await select({...opencodeSelection('prt_shell'), toolName:'bash'}, {status:'completed',input:{command:'sed -i s/a/b/ notes.txt'},output:''}, shell);
+    check('a new selection replaces the old call\'s Diff; a shell call shows A1\'s honest reason, never an empty diff', region.querySelector('.opc-diff-reason')?.textContent === shell.reason &&
+      !region.querySelector('.opc-diff-reason').hidden && rows().length === 0 && !region.textContent.includes('app.py'));
+    const big = {files:[{path:'/fixture/big.js',status:'added',additions:2600,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:2600,
+      lines:Array.from({length:2600},(_, i) => '+const v' + i + ' = ' + i + ';')}]}],source:'claude-structured-patch',complete:true};
+    await select(opencodeSelection('prt_big'), {status:'completed',input:{filePath:'/fixture/big.js'},output:'ok'}, big);
+    const counter = region.querySelector('.opc-diff-count'), show = region.querySelector('.opc-diff-show');
+    check(`a large diff shows its visible bound (${counter?.textContent}) and Show all`, counter?.textContent === 'Showing 2,000 of 2,600 lines' && !show.hidden && rows().length === 2000);
+    show.click(); for (let i = 0; i < 100 && rows().length < 2600; i++) await sleep(30);
+    check(`Show all reaches every recorded line (${rows().length}; last new ${rows()[rows().length - 1]?.querySelector('.opc-diff-new')?.textContent})`, rows().length === 2600 &&
+      rows()[2599].querySelector('.opc-diff-new').textContent === '2600' && counter.textContent === 'Showing 2,600 of 2,600 lines' && show.hidden);
+    const nativeEdit = {schemaVersion:1,backend:'claude',identity,provenance:'recorded-jsonl',fetchedAt:Date.now(),snapshot:{schemaVersion:1,backend:'claude',callRef:identity.callRef,
+      fileEpoch:identity.fileEpoch,input:'{"file_path":"/fixture/app.py"}',output:'updated',inputBytes:31,outputBytes:7,inputAvailability:'stored',outputAvailability:'stored',
+      status:'stored',artifactRef:null,provenance:'recorded-jsonl',diff:pyDiff}};
+    w.fixture.revision++; w.fixture.selection = {schemaVersion:1,backend:'claude',identity,callRef:identity.callRef,fileEpoch:identity.fileEpoch,toolName:'Edit',sessionTitle:'Native',workspaceName:'fixture',source:'windows-history'};
+    w.fixture.nativeRecord = {...nativeEdit, epoch:'fixture', revision:w.fixture.revision, selection:w.fixture.selection}; await reread();
+    check('a native Claude Edit carries snapshot.diff through the same component: no Show all left over from the last call', region.querySelector('.opc-diff-path')?.textContent === '/fixture/app.py' &&
+      rows().length === 5 && region.querySelector('.opc-diff-show').hidden && texts('.opc-diff-add .opc-diff-new').join() === '11,12');
+    check('Diff wiring raised no page errors: ' + w.fixture.errors.join('; '), w.fixture.errors.length === 0);
     document.body.dataset.testPassed = 'true';
   } catch (error) {
     results.push({error:String(error), stack:error.stack}); document.body.dataset.testPassed = 'false';

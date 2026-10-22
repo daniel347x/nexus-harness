@@ -8,9 +8,10 @@
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records,desktop,seenLatest]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records,desktop,seenLatest,highlighter,diffView,diffCss]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html','seen-latest.js'].map(read));
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html','seen-latest.js',
+      'vendor/highlight.min.js','diff-view.js','diff-view.css'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -92,7 +93,7 @@
           if(fixture.deferTool)await new Promise(resolve=>fixture.toolRelease=resolve);
           data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:fixture.toolInput??'{"command":"TOOL_SECRET TOOL_INPUT","n":9007199254740993}',
             output:fixture.toolOutput??'TOOL_OUTPUT <img src=x onerror=bad()>\\n雪',inputAvailability:'stored',outputAvailability:'stored',
-            status:fixture.toolLive?'pending-or-missing':'stored',live:true,terminal:!fixture.toolLive,...(fixture.toolTimes||{})});
+            status:fixture.toolLive?'pending-or-missing':'stored',live:true,terminal:!fixture.toolLive,...(fixture.toolTimes||{}),...(fixture.toolDiff!==undefined?{diff:fixture.toolDiff}:{})});
         }else if(u.pathname==='/api/claude/state'){data=live(q);fixture.afterState?.(q);}
         else if(u.pathname==='/api/claude/launch-defaults')data=env({name:'Manager-Session-186',model:'claude-opus-5-5',effort:'high',
           models:['claude-opus-5-5','claude-fable-5-1'],efforts:['low','medium','high','xhigh','max']});
@@ -153,8 +154,8 @@
     let w,d,api,box;
     const frame=document.getElementById('phone');
     const mount=async()=>{
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineView,coreProbe,seenLatest,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+diffCss+'</style></head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,coreProbe,seenLatest,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -163,6 +164,8 @@
     await mount();
     check('actual production script order; four row buttons: Paste, Refine, ⋯ (What Refine sends, Re-check settings), Send last',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/refine-view')&&html.indexOf('/refine-view')<html.indexOf('/m.js')&&
       html.indexOf('/message-markdown')<html.indexOf('/tool-record-text')&&html.indexOf('/tool-record-text')<html.indexOf('/tool-preview-core')&&html.indexOf('/tool-preview-core')<html.indexOf('/tool-reading')&&html.indexOf('/tool-reading')<html.indexOf('/m.js')&&
+      html.indexOf('/vendor/highlight.min.js')>0&&html.indexOf('/vendor/highlight.min.js')<html.indexOf('/diff-view.js')&&html.indexOf('/diff-view.js')<html.indexOf('/m.js')&&
+      html.indexOf('/m.css')<html.indexOf('/diff-view.css')&&html.indexOf('/diff-view.css')<html.indexOf('/glare.css')&&
       [...el('actions').querySelectorAll('button')].map(n=>n.id).join('|')==='m-paste|m-refine|m-more|m-send'&&el('recheck').title.startsWith('Re-check settings')&&
       el('more-menu').contains(el('recheck'))&&el('more-menu').hidden&&el('more').getBoundingClientRect().width<el('refine').getBoundingClientRect().width);
     check('cold without key completes Manager pagination newest first, no workers/history ['+el('managers').textContent+'; '+el('list-status').textContent+'; '+phoneFixture.errors.join('; ')+']',el('managers').children.length===2&&el('managers').children[0].textContent.includes('Newest Manager')&&
@@ -359,7 +362,73 @@
       el('messages').classList.contains('m-nowrap')&&!api.state.wrap&&style(wide,'whiteSpace')==='pre'&&wide.scrollWidth>wide.clientWidth+50&&
       [...el('messages').querySelectorAll('.m-wrap')].every(b=>b.getAttribute('aria-pressed')==='false')&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
     wrapButton.click();check('Wrap on again',style(wide,'whiteSpace')==='pre-wrap'&&api.state.wrap);
-    tool.querySelector('summary').click();phoneFixture.toolInput=null;phoneFixture.toolOutput=null;
+    // A3 · the recorded diff: the real shared reader (highlight.js + diff-view.js/.css) first in the opened tool, above Input and Output.
+    const realDiffView=w.opcDiffView,diffStats={mounts:0,updates:0,destroys:0,wraps:[]};
+    w.opcDiffView=Object.freeze({...realDiffView,mount:(...args)=>{const r=realDiffView.mount(...args);diffStats.mounts++;
+      return {update:v=>{diffStats.updates++;r.update(v);},setLayout:r.setLayout,setWrap:v=>{diffStats.wraps.push(v);r.setWrap(v);},destroy:()=>{diffStats.destroys++;r.destroy();}};}});
+    const diffHost=()=>tool.querySelector('.m-diff'),diffRoot=()=>tool.querySelector('.m-diff .opc-diff'),diffRows=()=>tool.querySelectorAll('.m-diff .opc-diff-row');
+    const diffTexts=sel=>[...tool.querySelectorAll('.m-diff '+sel)].map(n=>n.textContent);
+    const reread=async()=>{const n=phoneFixture.toolReads.length;refreshTool(tool);await until(()=>phoneFixture.toolReads.length>n&&st(tool).state!=='reading');await sleep(20);};
+    const jsDiff={files:[{path:'/repo/transcription-pane/static/m.js',status:'modified',additions:2,deletions:1,hunks:[{oldStart:481,oldLines:4,newStart:481,newLines:5,
+      lines:['  function setToolWrap(on) {','-    state.wrap=on;','+    state.wrap=on; // one Wrap for every view','+    for (const call of diffCalls) call.diffReader?.setWrap(on);','   }',' ']}]}],
+      source:'claude-structured-patch',complete:true};
+    phoneFixture.toolInput='{"file_path":"/repo/transcription-pane/static/m.js","old_string":"    state.wrap=on;","new_string":"    state.wrap=on; // one Wrap"}';
+    phoneFixture.toolOutput='The file /repo/transcription-pane/static/m.js has been updated successfully.';phoneFixture.toolDiff=undefined;await reread();
+    const plainSizes=[...tool.querySelectorAll('.m-io-size')].map(n=>n.textContent),plainCaptions=[...captions()].map(n=>n.textContent);
+    check('a tool snapshot without a diff shows no Diff place and mounts nothing',diffHost().hidden&&!diffRoot()&&diffStats.mounts===0);
+    phoneFixture.toolDiff=jsDiff;await reread();
+    const hostBox=diffHost().getBoundingClientRect();
+    check('a completed Edit opens on its Diff: after the status/Wrap/Refresh row, before Input, inline at 390 px',!diffHost().hidden&&diffRoot()?.dataset.layout==='inline'&&
+      tool.querySelector('.m-tool-top').compareDocumentPosition(diffHost())&w.Node.DOCUMENT_POSITION_FOLLOWING&&
+      diffHost().compareDocumentPosition(tool.querySelector('.m-io-head'))&w.Node.DOCUMENT_POSITION_FOLLOWING&&hostBox.bottom<=tool.querySelector('.m-io-head').getBoundingClientRect().top&&diffStats.mounts===1);
+    check('true recorded line numbers in the rendered rows: context 481/481, deletion old 482, additions new 482–483, then 483/484',diffRows().length===5&&
+      diffRows()[0].querySelector('.opc-diff-old').textContent==='481'&&diffRows()[0].querySelector('.opc-diff-new').textContent==='481'&&
+      diffTexts('.opc-diff-del .opc-diff-old').join()==='482'&&diffTexts('.opc-diff-add .opc-diff-new').join()==='482,483'&&
+      diffRows()[3].querySelector('[data-side="old"] .opc-diff-old').textContent==='483'&&diffRows()[3].querySelector('[data-side="old"] .opc-diff-new').textContent==='484');
+    check('JavaScript syntax colors, its path and +2 −1 counts',tool.querySelector('.m-diff .opc-diff-code .hljs-keyword')?.textContent==='function'&&
+      tool.querySelector('.m-diff .opc-diff-path').textContent.endsWith('/static/m.js')&&diffTexts('.opc-diff-add-count').join()==='+2'&&diffTexts('.opc-diff-del-count').join()==='−1');
+    const layoutChoice=tool.querySelector('.m-diff select.opc-diff-layout'),showAll=()=>tool.querySelector('.m-diff .opc-diff-show');
+    check('no page-wide scroll; the Diff stays inside the tool; its Layout choice keeps the page\'s 16 px (no iOS zoom) and touch-sized controls',
+      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&hostBox.right<=tool.getBoundingClientRect().right+0.5&&
+      style(layoutChoice,'fontSize')==='16px'&&layoutChoice.getBoundingClientRect().height>=44&&layoutChoice.getBoundingClientRect().right<=hostBox.right+0.5);
+    check('Input/Output sizes, captions and Copy are byte-for-byte what they were without the diff',
+      [...tool.querySelectorAll('.m-io-size')].map(n=>n.textContent).join('|')===plainSizes.join('|')&&[...captions()].map(n=>n.textContent).join('|')===plainCaptions.join('|'));
+    phoneFixture.clipboardWrites.length=0;copies[0].click();copies[1].click();await until(()=>phoneFixture.clipboardWrites.length===2);
+    check('… Copy puts the exact stored input and output on the clipboard',phoneFixture.clipboardWrites.join('|')===phoneFixture.toolInput+'|'+phoneFixture.toolOutput);
+    const firstDiffRow=diffRows()[1],firstDiffRoot=diffRoot();await reread();
+    check('an unchanged re-read keeps the same component and rows (no remount)',diffRoot()===firstDiffRoot&&diffRows()[1]===firstDiffRow&&diffStats.mounts===1);
+    const codeNode=tool.querySelector('.m-diff .opc-diff-code');wrapButton.click();
+    check('the page\'s one Wrap reaches the Diff too, CSS only (same code nodes)',diffRoot().dataset.wrap==='false'&&tool.querySelector('.m-diff .opc-diff-code')===codeNode&&diffStats.wraps.at(-1)===false);
+    wrapButton.click();check('… and back on',diffRoot().dataset.wrap==='true');
+    layoutChoice.value='split';layoutChoice.dispatchEvent(new w.Event('change',{bubbles:true}));
+    check('Side-by-side can be chosen on the phone too; it scrolls inside the Diff, never the page',diffRoot().dataset.layout==='split'&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    layoutChoice.value='auto';layoutChoice.dispatchEvent(new w.Event('change',{bubbles:true}));
+    const shell={files:[],source:'unavailable',complete:false,reason:'Shell command; no structured edit diff recorded (it may have edited files).'};
+    phoneFixture.toolDiff=shell;await reread();
+    check('a shell call shows A1\'s honest reason in place, updated in the same reader',tool.querySelector('.m-diff .opc-diff-reason')?.textContent===shell.reason&&diffRows().length===0&&diffStats.mounts===1);
+    phoneFixture.toolDiff=null;await reread();
+    check('null hides the Diff place and stops its reader',diffHost().hidden&&!diffRoot()&&diffStats.destroys===1);
+    phoneFixture.toolLive=true;phoneFixture.toolDiff={files:[],source:'unavailable',complete:false,reason:'Pending call: no result recorded yet.'};await reread();
+    check('a pending call says so (never an applied preview)',st(tool).state==='pending'&&tool.querySelector('.m-diff .opc-diff-reason')?.textContent==='Pending call: no result recorded yet.'&&diffStats.mounts===2);
+    phoneFixture.toolLive=false;phoneFixture.toolDiff=jsDiff;await api.readChat();await until(()=>st(tool).state==='stored'&&diffRows().length===5);
+    check('the live call settles into its recorded diff in the same reader',diffStats.mounts===2&&tool.querySelector('.m-diff .opc-diff-reason').hidden);
+    const big={files:[{path:'/repo/big.py',status:'added',additions:2600,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:2600,
+      lines:Array.from({length:2600},(_,i)=>'+value_'+i+' = '+i)}]}],source:'claude-structured-patch',complete:true};
+    phoneFixture.toolDiff=big;await reread();
+    const counter=tool.querySelector('.m-diff .opc-diff-count');
+    check('a large diff shows its visible bound with Show all, scrolling inside its own height ('+counter.textContent+')',counter.textContent==='Showing 2,000 of 2,600 lines'&&!showAll().hidden&&
+      diffRows().length===2000&&diffHost().clientHeight<=d.documentElement.clientHeight*.7+1&&diffHost().scrollHeight>diffHost().clientHeight&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    showAll().click();await until(()=>diffRows().length===2600);
+    check('Show all reaches every recorded line',diffRows()[2599].querySelector('.opc-diff-new').textContent==='2600'&&counter.textContent==='Showing 2,600 of 2,600 lines'&&showAll().hidden);
+    phoneFixture.toolDiff={...big,files:[{...big.files[0],path:'/repo/big2.py'}]};await reread();showAll().click();
+    phoneFixture.toolDiff=null;await reread();await sleep(60);
+    check('stopping the reader during Show all leaves nothing running and no error ['+phoneFixture.errors.join('; ')+']',diffHost().hidden&&!diffRoot()&&diffStats.mounts===2&&diffStats.destroys===2&&phoneFixture.errors.length===0);
+    phoneFixture.toolDiff=jsDiff;await reread();
+    tool.querySelector('summary').click();const closedDiffReads=phoneFixture.toolReads.length;await api.readChat();
+    check('a closed tool keeps its Diff without fetching anything',!tool.open&&phoneFixture.toolReads.length===closedDiffReads&&diffStats.mounts===3&&diffStats.destroys===2);
+    tool.querySelector('summary').click();await until(()=>st(tool).state==='stored');
+    check('reopening reuses the mounted reader',diffStats.mounts===3&&diffRows().length===5);
+    tool.querySelector('summary').click();phoneFixture.toolInput=null;phoneFixture.toolOutput=null;phoneFixture.toolDiff=undefined;
     phoneFixture.eventQueue.push({eventUpdates:[{...phoneFixture.events[2],thinking:[{blockIndex:0,availability:'stored',streaming:true,text:'Updated thinking summary 雪'}]}]});await api.readChat();
     check('streamed thinking replacement preserves the mounted disclosure and open state',mixed.querySelector('.m-thinking')===thinking&&thinking.open&&
       thinking.querySelector('summary').textContent.includes('streaming')&&thinking.querySelector('pre').textContent==='Updated thinking summary 雪');
@@ -409,6 +478,7 @@
     await api.selectManager(A.executionId);await until(()=>el('messages').textContent.includes('Earlier latest answer.'));
     check('tool-only cold tail seeks preceding latest prose without rescanning the seen tail',phoneFixture.requests.some(([u])=>u.includes('fromSeq=100'))&&
       el('messages').querySelectorAll('article').length===3&&el('messages').querySelector('.m-tool-preview').textContent.includes('ONLY_TOOL_TAIL')&&!api.state.chat.next);
+    check('a chat switch stops the readers of the bars it removed',diffStats.destroys===3&&!tool.isConnected);
     const oldTool=el('messages').querySelector('.m-tool');phoneFixture.deferTool=true;phoneFixture.toolRelease=null;
     oldTool.querySelector('summary').click();await until(()=>phoneFixture.toolRelease);
     await api.selectManager(B.executionId);phoneFixture.toolOutput='OLD_MANAGER_TOOL_RESULT';phoneFixture.toolRelease();await sleep(1);phoneFixture.deferTool=false;

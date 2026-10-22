@@ -10,14 +10,21 @@
   try {
     const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest,highlighter,diffView,diffCss]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),read('refine-core.js'),
       read('m.js'),read('tool-reading.js'),read('refine-view.js'),read('tool-preview-core.js',shared),read('tool-record-text.js',shared),
-      read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('seen-latest.js')]);
+      read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css')]);
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
-    const fx=window.viewerFixture={requests:[],programRequests:[],posts:[],errors:[],stale:new Set(),mismatch:false,writes:[]};
+    const fx=window.viewerFixture={requests:[],programRequests:[],posts:[],errors:[],stale:new Set(),mismatch:false,writes:[],
+      // A1's normalized diffs as the two tool-record routes serve them: a Claude Write creation and an OpenCode multi-file patch.
+      claudeDiff:{files:[{path:'/repo/docs/viewer.md',status:'added',additions:2,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:2,lines:['+# Viewer','+Read-only, from Programs.']}]}],
+        source:'claude-structured-patch',complete:true},
+      ocDiff:{files:[{path:'/fixture/code.py',status:'modified',additions:2,deletions:2,hunks:[{oldStart:124,oldLines:3,newStart:124,newLines:3,lines:[' before','-old','+new 雪',' after']},
+        {oldStart:900,oldLines:1,newStart:900,newLines:1,lines:['-tail','\\ No newline at end of file','+TAIL','\\ No newline at end of file']}]},
+        {path:'/fixture/new.txt',status:'added',additions:1,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:1,lines:['+hello']}]},
+        {path:'/fixture/deleted.txt',status:'deleted',additions:0,deletions:1,hunks:[{oldStart:1,oldLines:1,newStart:0,newLines:0,lines:['-goodbye']}]}],source:'opencode-unified-patch',complete:true}};
     // One inert transport for both frames: the phone page (/m) and its Programs sidebar (/m-programs.html).
     const transport=`
       const fx=window.top.viewerFixture,inPrograms=document.body.classList.contains('phone-programs');
@@ -71,7 +78,7 @@
           return json(env({sessionRef:key,scopeRef:q.scopeRef,fileEpoch:'epoch-'+key,events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',...who}));
         }
         if(u.pathname==='/api/claude/tool-record')return json(env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:'{"command":"ls"}',output:'CLAUDE_TOOL_OUTPUT',
-          inputAvailability:'stored',outputAvailability:'stored',status:'stored',live:true,terminal:true}));
+          inputAvailability:'stored',outputAvailability:'stored',status:'stored',live:true,terminal:true,diff:fx.claudeDiff}));
         if(u.pathname==='/api/claude/state')return json(env({targetRef:q.targetRef,executionId:q.executionId,generation:1,uuid:A.uuid,source:'host',role:'Manager',
           capabilities:A.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false}}));
         if(u.pathname==='/api/claude/send'){const b=fx.posts.at(-1)[1];
@@ -88,13 +95,17 @@
               ev(2,'assistant','OpenCode · unknown part · future\\n**OC_META_NOT_BOLD**',{isMeta:true}),ev(3,'assistant','OPENCODE_ANSWER **bold**')]}));
         }
         if(u.pathname==='/api/opencode/tool-record')return json(ocv({callRef:q.callRef,fileEpoch:q.fileEpoch,input:'{"command":"ls"}',output:'OC_TOOL_OUTPUT 雪',
-          inputBytes:16,outputBytes:17,inputAvailability:'stored',outputAvailability:'stored',status:'stored',live:true,terminal:true}));
+          inputBytes:16,outputBytes:17,inputAvailability:'stored',outputAvailability:'stored',status:'stored',live:true,terminal:true,diff:fx.ocDiff}));
         throw new Error('No real transport permitted: '+url);
       };`;
     const frame=document.getElementById('phone');
-    frame.srcdoc=inline(html,[css],[transport,marked,purify,markdown,records,previews,reading,defaults,core,refineView,seenLatest,app+'\nwindow.top.viewerFixture.api=phoneManager;']);
+    frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,app+'\nwindow.top.viewerFixture.api=phoneManager;']);
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow;d=w.document;api=fx.api;
+    // Count the shared reader's lifetimes: every bar a chat switch removes must stop its reader.
+    const realDiffView=w.opcDiffView,diffStats={mounts:0,destroys:0};
+    w.opcDiffView=Object.freeze({...realDiffView,mount:(...args)=>{const r=realDiffView.mount(...args);diffStats.mounts++;return {...r,destroy:()=>{diffStats.destroys++;r.destroy();}};}});
+    const lines=(tool,sel)=>[...tool.querySelectorAll('.m-diff '+sel)].map(n=>n.textContent);
     const el=id=>d.getElementById('m-'+id),box=el('draft'),text=()=>el('messages').textContent,reqs=path=>fx.requests.filter(([u])=>u.startsWith(path));
     await until(()=>el('managers').children.length===1&&!api.state.listBusy,'Manager list');
     await api.selectManager('cc-'+'a'.repeat(8)+'-aaaa-4aaa-8aaa-'+'a'.repeat(12));
@@ -133,6 +144,10 @@
     const tool=el('messages').querySelector('.m-tool');tool.querySelector('summary').click();
     await until(()=>tool.querySelectorAll('pre.m-io')[1]?.textContent==='CLAUDE_TOOL_OUTPUT','Conductor tool');
     check('its tool opens through the Claude tool-record by callRef and fileEpoch',reqs('/api/claude/tool-record?callRef=call-conductor&fileEpoch=epoch-session-c').length===1);
+    await until(()=>tool.querySelector('.m-diff .opc-diff-row'),'Claude diff');
+    check('a viewed session\'s Claude Write shows its recorded creation first: added, new lines 1–2, no old numbers, inline at 390 px',
+      lines(tool,'.opc-diff-status').join()==='added'&&lines(tool,'.opc-diff-add .opc-diff-new').join()==='1,2'&&lines(tool,'.opc-diff-old').every(t=>t==='')&&
+      tool.querySelector('.m-diff .opc-diff').dataset.layout==='inline'&&diffStats.mounts===1);
     el('first').click();await until(()=>text().includes('CONDUCTOR_FIRST_PROMPT'),'viewer First');
     check('⤒ First reads the viewed conversation’s opening page; ↓ Latest returns to its newest',reqs('/api/claude/events?sessionRef=session-c&scopeRef=main-c&fromSeq=0').length===1&&
       (el('latest').click(),true));
@@ -153,6 +168,7 @@
     check('Read › on a native subagent views it by its transcript handle; its prompt reads Prompt',api.state.viewing.label==='Subagent'&&!api.state.viewing.executionId&&
       [...el('messages').querySelectorAll('.m-role')].map(n=>n.textContent).join('|')==='Prompt|Subagent'&&el('managers').querySelectorAll('.m-viewer').length===1&&
       el('state').textContent==='Read-only · Subagent: Read the sidebar renderer · activity unknown');
+    check('switching chats stopped the Conductor tool\'s diff reader',diffStats.mounts===1&&diffStats.destroys===1&&!tool.isConnected);
     // OpenCode: the 💬 glance's Read conversation ›.
     el('view-programs').click();pd.querySelector('.oc-item .session-open').click();
     await until(()=>pd.querySelector('.oc-glance .glance-read'),'OpenCode glance');
@@ -168,6 +184,21 @@
     await until(()=>ocTool.querySelectorAll('pre.m-io')[1]?.textContent==='OC_TOOL_OUTPUT 雪','OpenCode tool');
     check('its tool body comes from the OpenCode tool-record route by id, callRef and fileEpoch',
       reqs('/api/opencode/tool-record?id=ses_viewoc0001&callRef=occall_1&fileEpoch=oc_epoch').length===1&&ocTool.querySelector('.m-tool-status').dataset.state==='stored'&&ocTool.querySelector('.m-tool-mark').textContent==='✅');
+    await until(()=>ocTool.querySelectorAll('.m-diff .opc-diff-file').length===3,'OpenCode diff');
+    check('an OpenCode patch shows every file it recorded: paths, statuses, true starts 124 and 900, no number on the no-newline marker',
+      lines(ocTool,'.opc-diff-path').join('|')==='/fixture/code.py|/fixture/new.txt|/fixture/deleted.txt'&&lines(ocTool,'.opc-diff-status').join()==='modified,added,deleted'&&
+      lines(ocTool,'.opc-diff-hunk').join('|')==='@@ −124,3 +124,3 @@|@@ −900,1 +900,1 @@|@@ −0,0 +1,1 @@|@@ −1,1 +0,0 @@'&&
+      lines(ocTool,'.opc-diff-del .opc-diff-old').join()==='125,900,1'&&lines(ocTool,'.opc-diff-add .opc-diff-new').join()==='125,900,1'&&
+      lines(ocTool,'.opc-diff-marker').length===2&&[...ocTool.querySelectorAll('.m-diff .opc-diff-marker')].every(n=>!n.querySelector('.opc-diff-number')));
+    const ocCopy=[...ocTool.querySelectorAll('.m-io-head button')].filter(b=>b.textContent==='Copy');
+    check('its Input and Output stay below with their sizes and Copy',ocTool.querySelector('.m-diff').compareDocumentPosition(ocTool.querySelector('.m-io-head'))&w.Node.DOCUMENT_POSITION_FOLLOWING&&
+      ocCopy.length===2&&ocTool.querySelectorAll('.m-io-size')[1].textContent!==''&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    fx.ocDiff={files:[{path:'/fixture/notes.md',status:'modified',additions:2,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:2,lines:['+# Notes','+kept']}]}],
+      source:'recorded-new-content',complete:false,reason:'new content; previous content not recorded'};
+    [...ocTool.querySelectorAll('.m-tool-top button')].find(b=>b.textContent==='Refresh').click();
+    await until(()=>ocTool.querySelector('.m-diff .opc-diff-reason')?.textContent==='new content; previous content not recorded','OpenCode write');
+    check('an OpenCode write over a file says its previous content was not recorded, beside the new content',!ocTool.querySelector('.m-diff .opc-diff-reason').hidden&&
+      lines(ocTool,'.opc-diff-add .opc-diff-new').join()==='1,2'&&diffStats.mounts===2);
     fx.runningCalls=[{callRef:'run-a',id:'a',name:'shell',status:'pending-or-missing',time:Date.now()/1000-12,resultTime:null},
       {callRef:'run-b',id:'b',name:'shell',status:'pending-or-missing',time:Date.now()/1000-3,resultTime:null}];
     await api.readChat();
@@ -194,6 +225,7 @@
     check('tapping the Manager chip leaves the viewer: the same Manager, selection and draft, its composer back',!el('managers').querySelector('.m-viewer')&&
       held.getAttribute('aria-pressed')==='true'&&held.dataset.held==='false'&&api.state.selected===selected&&api.state.selectionRevision===revision&&
       box.value==='My unsent draft for the Manager 雪'&&el('readonly').hidden&&w.getComputedStyle(box).display!=='none'&&el('state').textContent.startsWith('Live'));
+    check('leaving the viewer stopped every diff reader it had',diffStats.destroys===diffStats.mounts&&diffStats.mounts===2);
     await api.send();
     check('Send then goes to the Manager once, exactly as before',fx.posts.length===1&&fx.posts[0][0]==='/api/claude/send'&&fx.posts[0][1].executionId===selected&&
       fx.posts[0][1].original==='My unsent draft for the Manager 雪'&&box.value==='');

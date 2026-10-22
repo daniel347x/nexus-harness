@@ -848,3 +848,127 @@ test('a numbered Workflowy note read renders its body without row numbers; other
   assert.equal(source.textContent, read);
   await f.el('inspector-copy-output').onclick(); assert.equal(f.copies.at(-1), read);
 });
+
+// A3 · the recorded diff (A1's normalized `diff`) mounted in the held inspector through the ONE shared reader (diff-view.js).
+// A recorder stands in for opcDiffView: these tests pin the host adapter (what it passes, when it mounts, updates,
+// wraps and destroys); tests/tool-inspector.html renders the real component's rows and line numbers.
+const editDiff = () => ({files:[{path:'/fixture/code.py',status:'modified',additions:1,deletions:1,hunks:[{oldStart:124,oldLines:3,newStart:124,newLines:3,
+  lines:[' before','-old','+new 雪',' after']}]}],source:'claude-structured-patch',complete:true});
+const patchDiff = () => ({files:[{path:'/fixture/code.py',status:'modified',additions:1,deletions:1,hunks:[{oldStart:900,oldLines:1,newStart:900,newLines:1,
+  lines:['-tail','\\ No newline at end of file','+TAIL','\\ No newline at end of file']}]},{path:'/fixture/new.txt',status:'added',additions:1,deletions:0,
+  hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:1,lines:['+hello']}]}],source:'opencode-unified-patch',complete:true});
+const shellDiff = () => ({files:[],source:'unavailable',complete:false,reason:'Shell command; no structured edit diff recorded (it may have edited files).'});
+function diffReaders(f) {
+  const log = { mounts: [], updates: [], wraps: [], destroys: 0 };
+  f.ctx.opcDiffView = { mount(container, diff, options) {
+    const reader = { container, diff, options, alive: true, update(value) { log.updates.push(value); this.diff = value; },
+      setLayout() {}, setWrap(value) { log.wraps.push(value); }, destroy() { this.alive = false; log.destroys++; } };
+    log.mounts.push(reader); return reader;
+  } };
+  f.el('inspector-diff').hidden = true; // index.html's markup state
+  return log;
+}
+
+test('A3: native snapshot.diff reaches ONE shared reader above Input/Output; raw Copy/counts unchanged under every toggle', async () => {
+  const f = fixture(), log = diffReaders(f), raw = '{"file_path":"/fixture/code.py","old_string":"old","new_string":"new 雪"}';
+  const data = nativeRecord(raw, 'The file has been updated.'); data.snapshot.diff = editDiff();
+  f.mailbox(nativeMail()); f.response(data); await f.api.pollInspection();
+  assert.equal(log.mounts.length, 1); const reader = log.mounts[0];
+  assert.equal(reader.container, f.el('inspector-diff')); assert.equal(f.el('inspector-diff').hidden, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(reader.diff)), editDiff());
+  assert.deepEqual(JSON.parse(JSON.stringify(reader.options)), { layout: 'auto', wrap: true });
+  assert.equal(f.api.state().snapshot.diff, reader.diff); // carried as served, never rebuilt
+  const count = f.api.state().snapshot.inputBytes, label = f.el('inspector-input-label').textContent;
+  for (const pretty of [false,true]) for (const readable of [false,true]) for (const wrap of [false,true]) {
+    for (const kind of ['input','output']) {
+      f.el('inspector-pretty-'+kind).checked = pretty; f.el('inspector-pretty-'+kind).onchange();
+      f.el('inspector-readable-'+kind).checked = readable; f.el('inspector-readable-'+kind).onchange();
+      f.el('inspector-wrap-'+kind).checked = wrap; f.el('inspector-wrap-'+kind).onchange();
+      await f.el('inspector-copy-'+kind).onclick();
+    }
+    assert.deepEqual(f.copies.slice(-2), [raw, 'The file has been updated.']);
+    assert.equal(f.api.state().snapshot.inputBytes, count);
+  }
+  assert.equal(f.el('inspector-input-label').textContent, label);
+  assert.equal(log.mounts.length, 1); assert.equal(log.updates.length, 0); assert.equal(log.destroys, 0);
+  // The Diff's Wrap follows Input's Word wrap only; Output's stays independent.
+  assert.deepEqual(log.wraps, [false, true, false, true, false, true, false, true]);
+  assert.match(f.el('inspector-wrap-input').title, /Diff/); assert.doesNotMatch(f.el('inspector-wrap-output').title, /Diff/);
+});
+
+test('A3: OpenCode takes the diff the server put BESIDE the part, never part.diff or anything derived from the part', async () => {
+  const f = fixture(), log = diffReaders(f), state = { status: 'completed', input: { patchText: '*** Begin Patch' }, output: 'Success',
+    metadata: { files: [{ file: '/fixture/code.py', patch: '@@ -900 +900 @@\n-tail\n+TAIL' }] } };
+  f.response({ ...record(state), diff: patchDiff() }); await f.api.pollInspection();
+  assert.equal(log.mounts.length, 1); assert.deepEqual(JSON.parse(JSON.stringify(log.mounts[0].diff)), patchDiff());
+  assert.equal(f.api.state().snapshot.input, JSON.stringify(state.input)); // toolSnapshotText still owns raw text
+  // A part that merely carries metadata/patches (or a stray part.diff) is never a diff source.
+  const g = fixture(), none = diffReaders(g), part = record(state); part.part.diff = patchDiff();
+  g.response(part); await g.api.pollInspection();
+  assert.equal(none.mounts.length, 0); assert.equal(g.el('inspector-diff').hidden, true); assert.equal(g.el('inspector-diff').textContent, '');
+  assert.equal(g.api.state().snapshot.diff, null);
+});
+
+test('A3: the same diff data in the native and OpenCode branches reaches the reader identically', async () => {
+  const seen = [];
+  for (const native of [true, false]) {
+    const f = fixture(), log = diffReaders(f);
+    if (native) { const d = nativeRecord('{}', 'ok'); d.snapshot.diff = editDiff(); f.mailbox(nativeMail()); f.response(d); }
+    else f.response({ ...record({ status: 'completed', input: {}, output: 'ok' }), diff: editDiff() });
+    await f.api.pollInspection(); seen.push(JSON.stringify(log.mounts[0].diff));
+  }
+  assert.equal(seen[0], seen[1]); assert.equal(seen[0], JSON.stringify(editDiff()));
+});
+
+test('A3: live polls update the one mounted reader in place (no remount); unchanged renders pass nothing again', async () => {
+  const f = fixture(), log = diffReaders(f), pending = { files: [], source: 'unavailable', complete: false, reason: 'pending: no result recorded yet' };
+  const first = hostRecord('{"file_path":"/fixture/code.py"}', null); first.snapshot.diff = pending;
+  f.mailbox({ ...nativeMail(), selection: first.selection }); f.response(first); await f.api.pollInspection();
+  assert.equal(log.mounts.length, 1); assert.equal(log.mounts[0].diff.reason, 'pending: no result recorded yet');
+  const again = hostRecord('{"file_path":"/fixture/code.py"}', null); again.snapshot.diff = pending;
+  f.response(again); f.advance(); await f.api.pollInspection();
+  assert.equal(log.mounts.length, 1); assert.equal(log.updates.length, 1); // the reader itself skips unchanged data
+  for (let i = 0; i < 5; i++) { f.api.render(); f.listeners.get('selectionchange')(); }
+  assert.equal(log.updates.length, 1);
+  const done = hostRecord('{"file_path":"/fixture/code.py"}', 'updated', { terminal: true, inputFinal: true }); done.snapshot.diff = editDiff();
+  f.response(done); f.advance(); await f.api.pollInspection();
+  assert.equal(log.mounts.length, 1); assert.deepEqual(JSON.parse(JSON.stringify(log.updates.at(-1))), editDiff());
+  assert.equal(log.destroys, 0); assert.equal(f.api.state().terminal, true);
+});
+
+test('A3: a new selection drops the old call\'s reader; an old read arriving late never mounts under the new call', async () => {
+  const f = fixture(), log = diffReaders(f);
+  f.response({ ...record({ status: 'completed', input: {}, output: 'ok' }), diff: editDiff() }); await f.api.pollInspection();
+  assert.equal(log.mounts.length, 1);
+  f.api.selectInspection(mail(2, 'prt_b'));
+  assert.equal(log.destroys, 1); assert.equal(log.mounts[0].alive, false);
+  assert.equal(f.el('inspector-diff').hidden, true); assert.equal(f.el('inspector-diff').textContent, '');
+  f.response(record({ status: 'completed', input: 'plain', output: 'no diff' }, 2, 'prt_b')); await f.api.readInspection();
+  assert.equal(log.mounts.length, 1); assert.equal(f.el('inspector-diff').hidden, true);
+  let release; f.hook(() => new Promise(resolve => { release = resolve; }));
+  f.api.selectInspection(mail(3, 'prt_c')); const late = f.api.readInspection(); await new Promise(setImmediate);
+  f.api.selectInspection(mail(4, 'prt_d'));
+  release({ ...record({ status: 'completed', input: {}, output: 'late' }, 3, 'prt_c'), diff: patchDiff() }); await late;
+  assert.equal(log.mounts.length, 1); assert.equal(f.api.state().snapshot, null); assert.equal(f.el('inspector-diff').hidden, true);
+});
+
+test('A3: honest reasons are passed through; null hides; a vanished diff clears the region', async () => {
+  const f = fixture(), log = diffReaders(f);
+  f.response({ ...record({ status: 'completed', input: { command: 'sed -i s/a/b/ f' }, output: '' }), diff: shellDiff() }); await f.api.pollInspection();
+  assert.deepEqual(JSON.parse(JSON.stringify(log.mounts[0].diff)), shellDiff()); assert.equal(f.el('inspector-diff').hidden, false);
+  f.response({ ...record({ status: 'completed', input: {}, output: '' }), diff: null }); f.el('inspector-retry').onclick(); await new Promise(setImmediate);
+  assert.equal(log.destroys, 1); assert.equal(f.el('inspector-diff').hidden, true);
+});
+
+test('A3: without the reader script, or when it throws on an odd shape, raw Input/Output stay usable under a visible note', async () => {
+  const f = fixture(); f.el('inspector-diff').hidden = true;
+  f.response({ ...record({ status: 'completed', input: 'kept input', output: 'kept output' }), diff: editDiff() }); await f.api.pollInspection();
+  assert.match(f.el('inspector-diff').textContent, /^Diff display unavailable \(diff-view\.js did not load\)/);
+  assert.equal(f.el('inspector-diff').hidden, false); assert.equal(f.el('inspector-output').textContent, 'kept output');
+  await f.el('inspector-copy-input').onclick(); assert.equal(f.copies.at(-1), 'kept input');
+  const g = fixture(); g.el('inspector-diff').hidden = true;
+  g.ctx.opcDiffView = { mount() { throw new Error('files is not iterable'); } };
+  g.response({ ...record({ status: 'completed', input: 'odd', output: 'shape' }), diff: { files: 7 } }); await g.api.pollInspection();
+  assert.match(g.el('inspector-diff').textContent, /Diff display unavailable: files is not iterable/);
+  assert.equal(g.el('inspector-output').textContent, 'shape'); assert.equal(g.api.state().snapshot.diff.files, 7);
+});
