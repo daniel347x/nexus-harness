@@ -61,7 +61,12 @@ def main():
         # remain unknown; restart reconciles witnesses and never blindly respawns.
         return 130
     except Exception as error:
-        print(f'{type(error).__name__}: host operation failed; inspect private state/receipt', file=sys.stderr)
+        # The host's own refusal reason (e.g. "cannot close input with unsettled work: native retry active") is
+        # what the operator needs in an emergency; it carries no message bodies. Capped so a long one stays readable.
+        reason = str(error).strip()
+        reason = reason if len(reason) <= 2000 else reason[:2000] + ' …'
+        print(f'{type(error).__name__}: host operation failed: {reason or "(no reason given)"}; '
+              'inspect private state/receipt for detail', file=sys.stderr)
         return 1
     return 0
 
