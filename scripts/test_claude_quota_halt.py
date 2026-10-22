@@ -127,6 +127,31 @@ def test_capacity_429_keeps_its_native_retry(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("info,retry", [
+    (REAL, False),                                    # a rejected frame no 429 retry follows: the turn carries on
+    ({**REAL, "resetsAt": int(NOW) - 60}, True),      # a stale rejection (its reset has passed)
+    ({**REAL, "overageStatus": "allowed"}, True),     # overage pays for more
+])
+def test_no_halt_without_a_current_lockout_during_a_429_retry(tmp_path, info, retry):
+    async def scenario():
+        host, session, clock = await setup(tmp_path, role="worker")
+        try:
+            clock[0] = NOW
+            mid = await held(session)
+            frame(session, {"type": "rate_limit_event", "rate_limit_info": info})
+            if retry:
+                frame(session, {"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 15,
+                                "retry_delay_ms": 1000, "error_status": 429, "error": "rate_limit"})
+                assert session.record["native_retry_active"] is True
+            frame(session, {"type": "result", "uuid": "carried-on", "subtype": "success", "is_error": False,
+                            "result": "done", "user_message_uuid": mid, "result_index": 0})
+            assert session.record.get("quota_halt") is None and not incidents(host, "quota_halt")
+            assert not [c for c in host.store.records("controls", session.sid) if c.get("subtype") == "interrupt"]
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
 def test_terminal_lockout_error_halts_instead_of_scheduling_a_continue(tmp_path):
     async def scenario():
         host, session, clock = await setup(tmp_path, role="worker")
@@ -216,6 +241,54 @@ def test_send_to_a_halted_live_process_is_never_refused(tmp_path):
             for _ in range(3):
                 await host.supervisor.tick()
             assert session.process.returncode is None   # cleared: nothing closes it any more
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("role", ["Manager", "worker"])
+def test_send_to_a_halted_live_process_halts_again_without_a_repeated_rejection(tmp_path, role):
+    # Claude Code repeats an unchanged rejection at most every 30 s, so a Send to the halted process right after the
+    # halt meets only the 429 retry. The rejected window the Send kept must halt it again, never let it sleep.
+    async def scenario():
+        host, session, clock = await setup(tmp_path, role=role)
+        try:
+            await session.send(str(uuid.uuid4()), "lockout", "ORIGINAL")
+            # No supervisor tick here, so the halted process is not closed yet: the Send reaches it.
+            await until(lambda: (session.record.get("quota_halt") or {}).get("status") == "halted")
+            first = session.record["quota_halt"]
+            assert session.process.returncode is None
+            mid = str(uuid.uuid4())
+            await session.send(mid, "lockout-throttled", "ORIGINAL")
+            assert session.record["last_rate_limit_info"]["status"] == "rejected"
+            await until(lambda: host.store.get("receipts", session.sid, mid)["completed"])
+            second = session.record["quota_halt"]
+            assert second["halt_id"] != first["halt_id"] and second["status"] == "halted"
+            assert session.record["native_retry_active"] is False
+            interrupts = [c for c in host.store.records("controls", session.sid) if c.get("subtype") == "interrupt"]
+            assert len(interrupts) == 2
+            await halted(host, session)
+            clock[0] += 86400
+            for _ in range(3):
+                await host.supervisor.tick()
+            assert not host.store.records("recoveries") and session.sid not in host.sessions
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_send_after_the_reset_drops_the_old_window_so_a_capacity_429_keeps_retrying(tmp_path):
+    async def scenario():
+        host, session, clock = await setup(tmp_path, role="worker")
+        try:
+            await session.send(str(uuid.uuid4()), "lockout", "ORIGINAL")
+            await until(lambda: (session.record.get("quota_halt") or {}).get("status") == "halted")
+            clock[0] = session.record["quota_halt"]["resets_at"] + 60       # the window has reset
+            await session.send(str(uuid.uuid4()), "capacity-429", "ORIGINAL")
+            assert session.record.get("last_rate_limit_info") is None
+            await until(lambda: session.record.get("native_retry_active"))
+            assert session.record.get("quota_halt") is None
+            assert len([c for c in host.store.records("controls", session.sid) if c.get("subtype") == "interrupt"]) == 1
         finally:
             await cleanup(host)
     asyncio.run(scenario())

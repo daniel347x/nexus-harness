@@ -293,7 +293,10 @@ carries no rejected window and keeps the unbounded native retry of the launch pr
 4. Every few seconds the supervisor closes a halted process's input once it is provably idle (the
    operator-close holds, plus no wake-up due; an unknown task level is read back first exactly as
    the guarded restart does): `close_reason:"quota_halt"`, status `closing` → `closed`. A background
-   task keeps it open until the task ends; a wake-up turn that hits the limit again is halted the same way.
+   task keeps it open until the task ends; a wake-up turn that hits the limit again is halted the same way,
+   and so is a Send that reaches it while still open: a rejected window still ahead survives the Send (the
+   process keeps the login it started with, and Claude Code repeats an unchanged rejection at most every
+   30 s, so that turn may bring only the 429 retry).
 5. The way back is any ordinary operator action: the Manager's pane Send reconnects as a new
    generation, a seat's `oc_seat resume` / `oc.sh claude follow-up` resumes it (closing a still-open
    halted process first), both on whatever login is current. A new generation carries no

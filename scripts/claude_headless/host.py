@@ -16,7 +16,7 @@ import uuid
 
 from .store import Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
-from .supervision import Supervisor, clear_stale_native_markers, user_origin
+from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, user_origin
 from .settlement import RECONNECT_POLICY, native_turn_over
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page
 
@@ -1186,7 +1186,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer joins it through native next-step queuing (a native retry included). Any primary result naming a human input settles it regardless of origin; recovery actions keep their old rule and every other gate holds for both. An accepted new input ends a usage-limit halt (clear_quota_halt).,
+    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer joins it through native next-step queuing (a native retry included). Any primary result naming a human input settles it regardless of origin; recovery actions keep their old rule and every other gate holds for both. An accepted new input ends a usage-limit halt (clear_quota_halt) but keeps a rejected usage window still ahead (the process keeps its login), so the next 429 retry halts again instead of sleeping to the reset.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False):
         mid = native_id(mid)
@@ -1269,9 +1269,15 @@ class NativeSession:
             # last_input_uuid names the newest accepted input (a recovery continue included), so a
             # seat script's wait can read that input's receipt and result without local state.
             # A steer that joins the open turn keeps that turn's retry/rate-limit evidence: a terminal
-            # error of the same turn still schedules its recovery from it.
+            # error of the same turn still schedules its recovery from it. A rejected usage window whose
+            # reset is still ahead is kept across any input: this process keeps the login it started with,
+            # and Claude Code repeats an unchanged rejection at most every 30 s, so a Send to a halted live
+            # process may get only the 429 retry, which must halt again rather than sleep to the reset.
+            rate_info = self.record.get('last_rate_limit_info')
+            if not usage_lockout(rate_info, self.host.supervisor.clock()):
+                rate_info = None
             self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
-                        **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': None}),
+                        **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': rate_info}),
                         last_input_uuid=mid, last_input_at=time.time(),
                         **({'pending_recovery': None} if superseded else {}))
             if superseded:

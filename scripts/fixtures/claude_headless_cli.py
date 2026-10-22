@@ -130,12 +130,15 @@ for line in sys.stdin.buffer:
                 continue
         emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'started'})
         emit({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'role': 'user', 'content': text}})
-        if text in ('lockout', 'lockout-wake', 'capacity-429'):
+        if text in ('lockout', 'lockout-wake', 'lockout-throttled', 'capacity-429'):
             # The real 2026-10-22 frames: a rejected five-hour window, then one 429 retry sleeping to the reset.
+            # lockout-throttled: a later turn of the same process within 30 s of that rejection, which Claude Code
+            # does not repeat (unchanged, throttled), so only the 429 retry arrives.
             held_mid = mid
             reset = int(time.time()) + 3 * 3600
             if text != 'capacity-429':
                 lockout_mid, lockout_wake = mid, text == 'lockout-wake'
+            if text in ('lockout', 'lockout-wake'):
                 emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', 'resetsAt': reset,
                       'rateLimitType': 'five_hour', 'overageStatus': 'rejected',
                       'overageDisabledReason': 'org_level_disabled', 'isUsingOverage': False,
