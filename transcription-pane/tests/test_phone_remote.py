@@ -145,6 +145,45 @@ class PhoneRemoteTests(unittest.TestCase):
                     self.assertNotIn('Access-Control-Allow-Origin', headers)
         self.assertEqual(self.host.writes, [])
 
+    def test_glimpse_routes_files_and_reserved_pages_reuse_same_serve_policy(self):
+        from test_glimpse_routes import FakeClient
+        client = FakeClient()
+        self.httpd.glimpse_client_factory = lambda: client
+        self.httpd.nexus_checkout = Path(self.temp.name)
+        assets = Path(self.temp.name) / 'workflowy-glimpse-cache'
+        assets.mkdir()
+        (assets / 'marked.min.js').write_bytes(b'/*! marked v15.0.12 */')
+        pages = Path(self.temp.name) / 'static'
+        pages.mkdir()
+        for name in server.GLIMPSE_PAGES:
+            (pages / name).write_bytes(b'B3 placeholder fixture, not a production page')
+        routes = [("/api/glimpse/render", "POST", {"kind": "parcel", "value": {"node": "abcd1234"}}),
+                  ("/api/glimpse/catalog", "GET", None), ("/api/glimpse/cache-refresh", "POST", {}),
+                  ("/nexus-md/marked.min.js", "GET", None),
+                  *[("/" + name, "GET", None) for name in server.GLIMPSE_PAGES]]
+        with patch.object(server, 'STATIC', pages):
+            for route, method, data in routes:
+                with self.subTest(route=route, policy='off'):
+                    before = len(client.calls)
+                    self.assertEqual(self.request(route, self.headers(), method, data)[0], 403)
+                    self.assertEqual(len(client.calls), before)
+                    self.httpd.glimpse_refresh_attempt = None
+                    self.assertEqual(self.request(route, [('Host', f'127.0.0.1:{self.port}')], method, data)[0], 200)
+            self.enable()
+            for route, method, data in routes:
+                with self.subTest(route=route, policy='on'):
+                    self.httpd.glimpse_refresh_attempt = None
+                    code, headers, _ = self.request(route, self.headers(), method, data)
+                    self.assertEqual(code, 200)
+                    self.assertNotIn('Access-Control-Allow-Origin', headers)
+                    for fields in (self.headers(login=None), self.headers(login='wrong'),
+                                   self.headers(origin='https://foreign.invalid'), self.headers(site='cross-site')):
+                        before = len(client.calls)
+                        self.assertEqual(self.request(route, fields, method, data)[0], 403)
+                        self.assertEqual(len(client.calls), before)
+                    self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+        self.assertEqual(self.host.writes, [])
+
     def test_phone_page_is_refused_with_remote_off_and_loopback_still_loads(self):
         for route in ('/m', '/m/', '/m.html'):
             with self.subTest(route=route):

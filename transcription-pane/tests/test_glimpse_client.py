@@ -48,6 +48,8 @@ class Stub(BaseHTTPRequestHandler):
                 result = {"structuredContent": {"result": self.server.markdown}}
             if mode == "catalog":
                 result = {"structuredContent": {"groups": [{"id": "grp-1", "name": "One"}]}}
+            if mode == "structured-error":
+                result = {"structuredContent": {"success": False, "error": "failed secret-stub"}}
         message = {"jsonrpc": "2.0", "id": body["id"], "result": result}
         if method == "tools/call" and mode.startswith("sse"):
             self.send_response(200)
@@ -57,6 +59,8 @@ class Stub(BaseHTTPRequestHandler):
                     'data: {"id":999,"result":{}}\n\n'
                     'data: ' + json.dumps(message)[:1] + '\n'
                     'data: ' + json.dumps(message)[1:] + '\n\n')
+            if mode == "sse-short":
+                data = 'data: {"jsonrpc":"2.0","method":"notice"}\n\n'
             self.wfile.write(data.encode())
             self.wfile.flush()
             # Socket remains open beyond the client's timeout. Matching event must return first.
@@ -101,6 +105,7 @@ class ClientTests(unittest.TestCase):
         seen = self.stub.seen
         self.assertEqual([x[0]["method"] for x in seen], ["initialize", "notifications/initialized", "tools/call"])
         self.assertNotIn("id", seen[1][0])
+        self.assertEqual(seen[0][0]["params"]["protocolVersion"], "2025-11-25")
         self.assertEqual(seen[2][0]["params"], {"name": "glimpse", "arguments": {"verb": "run", "params": {"render_spec": {"node": "abcd1234"}, "as_markdown": True}}})
         headers = {k.lower(): v for k, v in seen[2][1].items()}
         self.assertEqual(headers["mcp-session-id"], "stub-session")
@@ -124,7 +129,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.client.call("slice_group", "list", {"detail": "full"}), {"groups": [{"id": "grp-1", "name": "One"}]})
 
     def test_errors_and_secret_redaction(self):
-        for mode in ("init-error", "rpc-error", "tool-error", "malformed", "short", "timeout"):
+        for mode in ("init-error", "rpc-error", "tool-error", "structured-error", "malformed", "short", "sse-short", "timeout"):
             with self.subTest(mode=mode):
                 self.stub.mode = mode
                 self.client._ready = False

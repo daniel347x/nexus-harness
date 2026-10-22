@@ -12,7 +12,7 @@ import urllib.request
 from oc_view import _mcp_url, _token
 
 WIRE_LIMIT = 16 * 1024 * 1024
-PROTOCOL_VERSION = "2025-03-26"
+PROTOCOL_VERSION = "2025-11-25"
 
 
 class GlimpseError(Exception):
@@ -84,9 +84,11 @@ class GlimpseClient:
                         raise GlimpseError("Workflowy reply has no matching JSON-RPC result")
                 return result
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+            code = exc.code
+            exc.close()
+            if code == 404:
                 raise _SessionLost() from None
-            raise GlimpseError(f"Workflowy MCP HTTP {exc.code}") from None
+            raise GlimpseError(f"Workflowy MCP HTTP {code}") from None
         except (socket.timeout, TimeoutError):
             raise GlimpseError("Workflowy MCP timed out") from None
         except (urllib.error.URLError, OSError, http.client.HTTPException):
@@ -152,8 +154,21 @@ class GlimpseClient:
                          if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)]
                 if result.get("isError"):
                     raise GlimpseError(self.safe_error("\n".join(texts) or "Workflowy tool failed"))
+                structured = result.get("structuredContent")
+                if isinstance(structured, dict) and set(structured) == {"result"}:
+                    structured = structured["result"]
+                if isinstance(structured, dict) and (structured.get("success") is False or structured.get("status") == "error"):
+                    raise GlimpseError(self.safe_error(structured.get("error") or "Workflowy tool failed"))
                 if texts:
-                    return "\n".join(texts)
+                    text = "\n".join(texts)
+                    if (family, verb) == ("system", "cache.refresh"):
+                        try:
+                            status = json.loads(text)
+                        except ValueError:
+                            status = None
+                        if isinstance(status, dict) and (status.get("success") is False or status.get("error")):
+                            raise GlimpseError(self.safe_error(status.get("error") or "Workflowy cache refresh failed"))
+                    return text
                 if "structuredContent" in result:
                     structured = result["structuredContent"]
                     return structured["result"] if isinstance(structured, dict) and set(structured) == {"result"} else structured

@@ -30,9 +30,11 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
 from __future__ import annotations
 
 import copy
+import datetime
 from email.header import decode_header, make_header
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import pathlib
@@ -54,6 +56,7 @@ sys.path.insert(0, str(HERE))
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
+from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
 from claude_live import ClaudeFacade  # noqa: E402
 from claude_glance import ClaudeGlance  # noqa: E402
 import claude_launch  # noqa: E402
@@ -290,6 +293,168 @@ def load_remote_policy(path=None):
     except (OSError, UnicodeError, ValueError) as error:
         print(f"pane remote access OFF: {path}: {error}", file=sys.stderr, flush=True)
         return None
+
+
+DEFAULT_NEXUS_CHECKOUT = pathlib.Path("/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools")
+NEXUS_MD_FILES = frozenset(("glimpse-md-render.js", "glimpse-md-render.css", "marked.min.js",
+                          "marked-katex-init.js", "katex-overrides.css", "katex/katex.min.js", "katex/katex.min.css"))
+GLIMPSE_PAGES = ("glimpse.html", "glimpse.js", "glimpse.css")
+NO_GLIMPSE_TAB = ("Open a Workflowy tab with the NEXUS extension on the PC; groups/Docks/symbols need its settings. "
+                  "Raw node/subtree works without it.")
+
+
+# @beacon[
+#   id=opc-pane@load_glimpse_settings,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Read startup-only pane-glimpse.json checkout override; absent uses NEXUS main and invalid settings name their file without fallback.,
+# ]
+def load_glimpse_settings(path=None):
+    """Load the one external asset checkout; invalid configuration is not a fallback."""
+    path = pathlib.Path(path) if path is not None else pathlib.Path.home() / ".config/opencode-companion/pane-glimpse.json"
+    try:
+        config = strict_json(path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or set(config) != {"nexus_checkout"}:
+            raise ValueError("expected an object containing only nexus_checkout")
+        value = config["nexus_checkout"]
+        if not isinstance(value, str) or not value or not pathlib.Path(value).is_absolute():
+            raise ValueError("nexus_checkout must be an absolute checkout path")
+        return pathlib.Path(value).resolve()
+    except FileNotFoundError:
+        return DEFAULT_NEXUS_CHECKOUT
+    except (OSError, UnicodeError, ValueError):
+        # Do not echo config contents: even a mistakenly pasted credential stays private.
+        raise ValueError(f"{path}: invalid pane glimpse configuration; expected only nexus_checkout with an absolute path") from None
+
+
+def glimpse_options(options):
+    """Validate only the public view overrides; never silently drop an option."""
+    if not isinstance(options, dict) or set(options) - {"headings_only", "sort_by", "sort_direction", "recent", "recent_by", "ancestor_notes"}:
+        raise ToolError(400, "invalid glimpse options")
+    for key, value in options.items():
+        if key in ("headings_only", "ancestor_notes"):
+            valid = isinstance(value, bool)
+        elif key == "sort_by":
+            valid = value in ("none", "created", "modified")
+        elif key == "sort_direction":
+            valid = value in ("asc", "desc")
+        elif key == "recent_by":
+            valid = value in (None, "created", "modified")
+        else:
+            valid = isinstance(value, str) and bool(value.strip())
+        if not valid:
+            raise ToolError(400, f"invalid glimpse option: {key}")
+    if "sort_direction" in options and options.get("sort_by") not in ("created", "modified"):
+        raise ToolError(400, "sort_direction requires explicit created/modified sort_by")
+    return options
+
+
+def validate_glimpse_value(value, *, estate=False):
+    """Inspect public parcel/spec structure for read-only scope; daemon composes it.
+
+    JSON-string forms are inspected too, without rewriting the forwarded value.
+    This is not a local render-spec interpreter or tree composer.
+    """
+    forbidden = {"output_file", "push_to_modal", "target_tab", "operation", "operations", "verb", "method", "tool", "tool_name"}
+
+    def inspect(item):
+        if isinstance(item, dict):
+            for key, child in item.items():
+                lens_algebra = (key == "operation" and item.get("kind") == "merge" and
+                                child in ("union", "intersection", "difference") and isinstance(item.get("inputs"), list))
+                if (key in forbidden and not lens_algebra) or (key == "mode" and child == "tabs"):
+                    raise ToolError(400, "write/modal/tool directive is not permitted in a glimpse read")
+                if key == "kind" and child in ("dom", "live_dom"):
+                    raise ToolError(400, "live-DOM is not an explicit read scope")
+                inspect(child)
+        elif isinstance(item, list):
+            for child in item:
+                inspect(child)
+
+    parsed = value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ToolError(400, "value must name an explicit parcel or estate")
+        if text == "modal":
+            raise ToolError(400, "modal/live-DOM mirror is not an explicit read scope")
+        if text.startswith(("{", "[", '"')) and not text.startswith("[ap:"):
+            try:
+                parsed = strict_json(text)
+            except ValueError:
+                raise ToolError(400, "invalid JSON render specification") from None
+        else:
+            return  # A group name or handle; the daemon resolves its identity.
+    if isinstance(parsed, str) and parsed.strip():
+        validate_glimpse_value(parsed, estate=estate)
+        return
+    inspect(parsed)
+    if isinstance(parsed, list):
+        if not estate or not parsed:
+            raise ToolError(400, "multiple parcels require kind estate and a nonempty JSON array string")
+        for entry in parsed:
+            validate_glimpse_value(entry)
+        return
+    if not isinstance(parsed, dict) or not parsed:
+        raise ToolError(400, "value must be a parcel, render specification or estate handle")
+    simple = {"group", "dock", "node", "subtree", "tags", "symbols", "lens"}.intersection(parsed)
+    if simple:
+        if len(simple) != 1:
+            raise ToolError(400, "parcel must select exactly one scope")
+        key = next(iter(simple))
+        allowed = {key, "alias", "title"} | ({"root"} if key in ("tags", "symbols") else set()) | ({"descend", "recursive"} if key == "dock" else set())
+        if set(parsed) - allowed:
+            raise ToolError(400, "unknown parcel fields")
+        if key in ("tags", "symbols"):
+            if not isinstance(parsed[key], list) or not parsed[key] or not all(isinstance(v, str) and v for v in parsed[key]) or not isinstance(parsed.get("root"), str) or not parsed["root"]:
+                raise ToolError(400, "tags/symbols require a nonempty list and explicit root")
+        elif key != "lens" and (not isinstance(parsed[key], str) or not parsed[key].strip()):
+            raise ToolError(400, "parcel scope must be a nonempty string")
+        for field in ("descend", "recursive"):
+            if field in parsed and not isinstance(parsed[field], bool):
+                raise ToolError(400, f"{field} must be boolean")
+        return
+    if "ref" in parsed:
+        if (set(parsed) - {"ref", "kind", "how", "descend", "alias", "title"} or
+                parsed.get("kind") not in ("dock", "node", "slice_group") or not isinstance(parsed["ref"], str) or not parsed["ref"]):
+            raise ToolError(400, "invalid qualified parcel")
+        if "descend" in parsed and (parsed["kind"] != "dock" or not isinstance(parsed["descend"], bool)):
+            raise ToolError(400, "descend requires a Dock and boolean")
+        if "how" in parsed and (parsed["kind"] != "node" or parsed["how"] not in ("note", "subtree")):
+            raise ToolError(400, "how requires a node and note/subtree")
+        return
+    if "spec" in parsed:
+        if set(parsed) - {"spec", "alias", "title", "url"}:
+            raise ToolError(400, "unknown formal entry fields")
+        validate_glimpse_value(parsed["spec"])
+        return
+    fields = {"kind", "root_uuid", "group_id", "group_name", "lightning", "focus", "match_scope", "descend_policy", "sort_by", "sort_direction", "since", "headings_only", "ancestor_notes", "as_markdown", "content_format", "tree_mode"}
+    if set(parsed) - fields:
+        raise ToolError(400, "unknown render specification fields")
+    scoped = bool(parsed.get("root_uuid") or parsed.get("group_id") or parsed.get("group_name") or parsed.get("lightning"))
+    if not scoped or parsed.get("kind") not in (None, "raw_root", "slice", "slice_override", "lightning_rod"):
+        raise ToolError(400, "render specification requires an explicit scope")
+
+
+def glimpse_catalog_rows(result, key):
+    """Normalize daemon inventories without changing their visual order."""
+    if isinstance(result, str):
+        result = strict_json(result)
+    if isinstance(result, dict) and result.get("success") is False:
+        raise GlimpseError(str(result.get("error") or "Workflowy inventory failed"))
+    source_key = "slice_groups" if key == "groups" else "docks"
+    if not isinstance(result, dict) or not isinstance(result.get(source_key), list):
+        raise GlimpseError(f"Workflowy {key} inventory has an unexpected shape")
+    rows = []
+    for item in result[source_key]:
+        if not isinstance(item, dict):
+            raise GlimpseError(f"Workflowy {key} inventory row has an unexpected shape")
+        handle = item.get("id") or item.get("dock_handle")
+        name = item.get("name") or item.get("topic")
+        if not isinstance(handle, str) or not isinstance(name, str):
+            raise GlimpseError(f"Workflowy {key} inventory row lacks handle/name")
+        rows.append({"handle": handle, "name": name})
+    return rows
 
 
 def safe_segment(value):
@@ -879,7 +1044,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel serves both conversation viewers, fast timestamped OpenCode activity and existing call snapshots under the shared origin policy; observation remains separate from the desktop inspector mailbox and from Send/control.,
+#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads and exact shared renderer files; observation remains separate from the inspector mailbox and Send/control.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -1555,8 +1720,154 @@ class Handler(BaseHTTPRequestHandler):
         except ReaderError as e:
             return self._json(e.code, {"error": str(e)})
 
+    # @beacon[
+    #   id=opc-pane@Handler._glimpse_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Guarded finite NEXUS read funnels preserve daemon Markdown; catalog is partial and only explicit cache-refresh attempts are throttled for thirty seconds.,
+    # ]
+    def _glimpse_route(self, path, query):
+        """Read-only browser boundary; no tab-health prerequisite or local composer."""
+        try:
+            self._claude_origin()
+            methods = {"/api/glimpse/render": "POST", "/api/glimpse/catalog": "GET", "/api/glimpse/cache-refresh": "POST"}
+            if path not in methods:
+                raise ToolError(404, "unknown glimpse route")
+            if self.command != methods[path]:
+                raise ToolError(405, "method not allowed for glimpse route")
+            if query:
+                raise ToolError(400, "glimpse routes take no query parameters")
+            factory = getattr(self.server, "glimpse_client_factory", GlimpseClient)
+            now = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+            if path.endswith("catalog"):
+                response = {"schemaVersion": 1, "groups": [], "docks": [], "errors": []}
+                for key, family, verb, params in (("groups", "slice_group", "list", {"detail": "full"}),
+                                                 ("docks", "anchor", "dock.list", {"detail": "full", "favorites_only": True})):
+                    try:
+                        if "client" not in locals():
+                            client = factory()
+                        response[key] = glimpse_catalog_rows(client.call(family, verb, params), key)
+                    except (GlimpseError, ValueError, TypeError) as error:
+                        detail = str(error) if isinstance(error, GlimpseError) else "Malformed Workflowy inventory reply"
+                        if "client" in locals() and hasattr(client, "safe_error"):
+                            detail = client.safe_error(detail)
+                        response["errors"].append({"source": key, "error": NO_GLIMPSE_TAB + " " + detail})
+                response["readAt"] = now()
+                return self._glimpse_json(200, response)
+            if self.headers.get_content_type() != "application/json":
+                raise ToolError(400, "glimpse POST requires application/json")
+            data = self._bounded_json(TOOL_PART_LIMIT)
+            if path.endswith("cache-refresh"):
+                if data != {}:
+                    raise ToolError(400, "cache-refresh requires an empty JSON object")
+                monotonic = time.monotonic()
+                last = getattr(self.server, "glimpse_refresh_attempt", None)
+                if last is not None and monotonic - last < 30:
+                    return self._glimpse_json(429, {"schemaVersion": 1, "status": "throttled", "retryAfterSeconds": math.ceil(30 - (monotonic - last))})
+                self.server.glimpse_refresh_attempt = monotonic
+                attempted = now()
+                try:
+                    factory().call("system", "cache.refresh", {})
+                except GlimpseError as error:
+                    return self._glimpse_json(502, {"schemaVersion": 1, "status": "daemon", "error": str(error), "attemptedAt": attempted})
+                return self._glimpse_json(200, {"schemaVersion": 1, "attemptedAt": attempted, "completedAt": now()})
+            if not isinstance(data, dict) or set(data) - {"kind", "value", "options"} or data.get("kind") not in ("parcel", "estate") or "value" not in data:
+                raise ToolError(400, "expected kind parcel/estate, value, and optional options")
+            options = glimpse_options(data.get("options", {}))
+            value = data["value"]
+            if not isinstance(value, (str, dict)):
+                raise ToolError(400, "value must be a string or object; estate arrays use a JSON string")
+            validate_glimpse_value(value, estate=data["kind"] == "estate")
+            # Arrays are an estate JSON-string form in the daemon's public handle grammar.
+            if data["kind"] == "estate":
+                family, verb = "glimpse", "estate"
+                params = {"handle": value, "mode": "output", "as_markdown": True, **options}
+            else:
+                parcel = value
+                if isinstance(value, str) and value.lstrip().startswith("{"):
+                    parcel = strict_json(value)
+                explicit_dock = isinstance(parcel, dict) and ("dock" in parcel or (parcel.get("kind") == "dock" and "ref" in parcel))
+                if explicit_dock:
+                    family, verb = "anchor", "dock.render"
+                    params = {"dock_handle": parcel.get("dock", parcel.get("ref")), "as_markdown": True,
+                              "descend_policy": "all" if parcel.get("descend", False) else "stop_at_child_anchors", **options}
+                    if "recursive" in parcel:
+                        params["recursive"] = parcel["recursive"]
+                else:
+                    family, verb = "glimpse", "run"
+                    params = {"render_spec": value, "as_markdown": True, **options}
+            try:
+                markdown = factory().call(family, verb, params)
+            except GlimpseError as error:
+                message = str(error)
+                if any(term in message.lower() for term in ("no live workflowy tab", "no workflowy tab", "connected tab", "no tab", "browser storage", "no connected workflowy")):
+                    message = NO_GLIMPSE_TAB + " " + message
+                raise GlimpseError(message) from None
+            if not isinstance(markdown, str):
+                raise GlimpseError("Workflowy render did not return Markdown text")
+            return self._glimpse_json(200, {"schemaVersion": 1, "markdown": markdown, "bytes": len(markdown.encode("utf-8")),
+                                          "renderedAt": now(), "request": {"kind": data["kind"], "value": value, "options": options}})
+        except ReaderError as error:
+            return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
+        except ToolError as error:
+            return self._glimpse_json(error.code, {"schemaVersion": 1, "status": "request", "error": str(error)})
+        except GlimpseError as error:
+            return self._glimpse_json(502, {"schemaVersion": 1, "status": "daemon", "error": str(error)})
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return self._glimpse_json(400, {"schemaVersion": 1, "status": "request", "error": "invalid glimpse request or UTF-8 text"})
+
+    def _glimpse_json(self, code, response):
+        """Apply the existing 16 MiB final-wire convention without altering _json's splice."""
+        raw = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(raw) > TOOL_UPSTREAM_LIMIT:
+            return self._json(413, {"schemaVersion": 1, "status": "size", "error": "glimpse response exceeds 16 MiB wire limit"})
+        return self._send(code, raw)
+
+    # @beacon[
+    #   id=opc-pane@Handler._nexus_md_file,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Serve exact live NEXUS renderer and marked15/KaTeX bytes through the existing origin guard and fixed allowlist with resolved containment; never fall back to pane assets.,
+    # ]
+    def _nexus_md_file(self, path):
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "NEXUS files are GET only")
+            rel = path.removeprefix("/nexus-md/")
+            font = re.fullmatch(r"katex/fonts/[^/\\%]+", rel)
+            if rel not in NEXUS_MD_FILES and not font:
+                raise ToolError(404, "NEXUS file not allowlisted")
+            checkout = getattr(self.server, "nexus_checkout", DEFAULT_NEXUS_CHECKOUT)
+            root = (checkout / "workflowy-glimpse-cache").resolve()
+            file = (root / rel).resolve()
+            if root not in file.parents:
+                raise ToolError(404, "NEXUS file outside configured renderer root")
+            if not file.is_file():
+                raise ToolError(404, f"Missing NEXUS asset {rel} in checkout {checkout}; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane")
+            ctype = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype.endswith("javascript"):
+                ctype += "; charset=utf-8"
+            return self._send(200, file.read_bytes(), ctype)
+        except ReaderError as error:
+            return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
+        except ToolError as error:
+            return self._glimpse_json(error.code, {"schemaVersion": 1, "status": "request", "error": str(error)})
+        except OSError:
+            return self._glimpse_json(404, {"schemaVersion": 1, "status": "file", "error": "Cannot read NEXUS asset; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane"})
+
     def _dispatch(self):
         parsed = urlsplit(self.path)
+        if parsed.path.startswith("/api/glimpse/"):
+            return self._glimpse_route(parsed.path, parsed.query)
+        if parsed.path.startswith("/nexus-md/"):
+            return self._nexus_md_file(parsed.path)
+        if parsed.path.lstrip("/") in GLIMPSE_PAGES and self.command != "GET":
+            try:
+                self._claude_origin()
+            except ReaderError as error:
+                return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
+            return self._json(405, {"schemaVersion": 1, "status": "request", "error": "glimpse pages are GET only"})
         if parsed.path in ("/api/pane-quiet", "/api/pane-activity"):
             return self._activity_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/claude/"):
@@ -1603,7 +1914,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
         rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
-        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html", "m-programs.html"):
+        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html", "m-programs.html", *GLIMPSE_PAGES):
             try:
                 self._claude_origin()
             except ReaderError as e:
@@ -1632,6 +1943,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, f.read_bytes(), ctype)
 
     def do_OPTIONS(self):
+        path = urlsplit(self.path).path
+        if path.startswith(("/api/glimpse/", "/nexus-md/")) or path.lstrip("/") in GLIMPSE_PAGES:
+            return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "glimpse grants no cross-origin preflight"})
         if urlsplit(self.path).path in ("/sessions", "/sessions.html", "/sessions.js", "/sessions.css"):
             return self._json(403, {"error": "history page grants no cross-origin preflight"})
         if urlsplit(self.path).path == "/tool-preview-core.js":
@@ -1664,8 +1978,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    try:
+        nexus_checkout = load_glimpse_settings()
+    except ValueError as error:
+        print(error, file=sys.stderr, flush=True)
+        return 1
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     httpd.remote_origin_policy = load_remote_policy()
+    httpd.nexus_checkout = nexus_checkout
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)
     try:
         httpd.serve_forever()
