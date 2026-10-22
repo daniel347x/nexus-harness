@@ -1,6 +1,8 @@
 """Guarded NEXUS boundary, with mock tools and exact live-file fixtures only."""
+import contextlib
 import datetime
 import http.client
+import io
 import json
 import pathlib
 import sys
@@ -248,6 +250,32 @@ class RouteTests(unittest.TestCase):
         for name in ("private.txt", "../outside", "katex/fonts/../katex.min.js", "katex/fonts/sub/a.woff2", "katex/fonts/%2e%2e", "glimpse-md-render.js"):
             self.assertEqual(self.request("/nexus-md/" + name, method="GET")[0], 404, name)
 
+    def test_invalid_startup_setting_disables_only_renderer_files(self):
+        reason = (f"{self.checkout / 'pane-glimpse.json'}: invalid pane glimpse configuration; "
+                  "expected only nexus_checkout with an absolute path")
+        phone_before = self.request("/m", method="GET")
+        self.httpd.nexus_checkout_error = reason
+        # Both the configured checkout and a would-be default contain real fixture bytes.
+        with patch.object(server, "DEFAULT_NEXUS_CHECKOUT", self.checkout):
+            for checkout in (self.checkout, None):
+                self.httpd.nexus_checkout = checkout
+                for path, method in (("marked.min.js", "GET"),
+                                     ("katex/fonts/KaTeX_Main-Regular.woff2", "GET"),
+                                     ("not-allowlisted", "GET"), ("marked.min.js", "POST")):
+                    with self.subTest(checkout=checkout, path=path, method=method):
+                        code, _, result = self.request("/nexus-md/" + path, method=method)
+                        self.assertGreaterEqual(code, 400)
+                        self.assertIsInstance(result, dict)
+                        self.assertEqual(result["schemaVersion"], 1)
+                        self.assertTrue(result["status"])
+                        self.assertIn(reason, result["error"])
+                        self.assertIn("fix it and restart the pane", result["error"])
+                        self.assertNotIn("fixture", result["error"])
+            self.assertEqual(self.request("/nexus-md/marked.min.js", method="GET",
+                                          headers={"Origin": "https://foreign.invalid"})[0], 403)
+        self.assertEqual(phone_before[0], 200)
+        self.assertEqual(self.request("/m", method="GET"), phone_before)
+
     def test_large_document_not_cropped_or_refused_below_existing_limits(self):
         self.client.markdown = "雪" * (1024 * 1024)
         code, _, result = self.render({"node": "abcd1234"})
@@ -274,6 +302,33 @@ class RouteTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_main_starts_with_invalid_glimpse_settings(self):
+        scratch = pathlib.Path(__file__).resolve().parents[2] / "tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as temp:
+            home = pathlib.Path(temp)
+            path = home / ".config/opencode-companion/pane-glimpse.json"
+            path.parent.mkdir(parents=True)
+            for text in ('{', '[]', '{}', '{"nexus_checkout":null}', '{"nexus_checkout":""}',
+                         '{"nexus_checkout":"relative"}', '{"nexus_checkout":"/a","extra":"PRIVATE-CONTENTS"}'):
+                with self.subTest(text=text):
+                    path.write_text(text)
+                    stderr = io.StringIO()
+                    with patch.object(pathlib.Path, "home", return_value=home), \
+                            patch.object(server, "ThreadingHTTPServer") as constructor, \
+                            contextlib.redirect_stderr(stderr):
+                        result = server.main()
+                    constructor.assert_called_once_with((server.HOST, server.PORT), server.Handler)
+                    self.assertNotEqual(result, 1)
+                    httpd = constructor.return_value
+                    httpd.serve_forever.assert_called_once_with()
+                    reason = (f"{path}: invalid pane glimpse configuration; "
+                              "expected only nexus_checkout with an absolute path")
+                    self.assertEqual(httpd.nexus_checkout_error, reason)
+                    self.assertIsNone(httpd.nexus_checkout)
+                    self.assertEqual(stderr.getvalue(), reason + "\n")
+                    self.assertNotIn("PRIVATE-CONTENTS", stderr.getvalue())
+
     def test_missing_valid_and_invalid_settings(self):
         scratch = pathlib.Path(__file__).resolve().parents[2] / "tmp"
         scratch.mkdir(exist_ok=True)

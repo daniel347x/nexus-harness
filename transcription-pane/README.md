@@ -1408,8 +1408,7 @@ At startup, `~/.config/opencode-companion/pane-glimpse.json` may select their ch
 
 That is tonight's B1 worktree setting; merging NEXUS first is unnecessary. **Absent file**
 defaults to `/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools`.
-Invalid configuration names its file/reason and stops startup rather than silently
-selecting another checkout. Missing renderer assets name the checkout/file and say
+Invalid configuration lets the pane start, while View's renderer files report the settings file and reason without using another checkout. Missing renderer assets name the checkout/file and say
 “set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane”.
 There is no local renderer or marked18 fallback. After NEXUS is merged, the setting can
 point to main (or be removed) before another pane restart.

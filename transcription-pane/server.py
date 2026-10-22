@@ -1827,11 +1827,15 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._nexus_md_file,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Serve exact live NEXUS renderer and marked15/KaTeX bytes through the existing origin guard and fixed allowlist with resolved containment; never fall back to pane assets.,
+    #   comment=Serve exact live NEXUS renderer and marked15/KaTeX bytes through the existing origin guard and fixed allowlist with resolved containment; report invalid startup settings by file and reason without serving a file; never fall back to pane assets.,
     # ]
     def _nexus_md_file(self, path):
         try:
             self._claude_origin()
+            setting_error = getattr(self.server, "nexus_checkout_error", None)
+            if setting_error:
+                return self._glimpse_json(503, {"schemaVersion": 1, "status": "configuration",
+                                               "error": f"{setting_error}; fix it and restart the pane"})
             if self.command != "GET":
                 raise ToolError(405, "NEXUS files are GET only")
             rel = path.removeprefix("/nexus-md/")
@@ -1978,14 +1982,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    nexus_checkout = None
+    nexus_checkout_error = None
     try:
         nexus_checkout = load_glimpse_settings()
     except ValueError as error:
         print(error, file=sys.stderr, flush=True)
-        return 1
+        nexus_checkout_error = str(error)
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     httpd.remote_origin_policy = load_remote_policy()
     httpd.nexus_checkout = nexus_checkout
+    httpd.nexus_checkout_error = nexus_checkout_error
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)
     try:
         httpd.serve_forever()
