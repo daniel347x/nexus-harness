@@ -286,7 +286,7 @@ def reader_operation(fn):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Durable streaming beside independent child transcripts; exact-generation registered Managers alone Send and control, ended sessions retain archived Refine authority, and optional Manager inventory is host-only and newest-created across lifecycle.,
+#   comment=Durable streaming beside independent child transcripts with recorded diff evidence in tool snapshots; exact-generation registered Managers alone Send/control and ended sessions retain archived Refine authority; Manager inventory stays host-only and newest-created.,
 # ]
 class ClaudeFacade:
     def __init__(self, history, host_client=None, *, command_client=None,

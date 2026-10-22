@@ -412,7 +412,7 @@ def tool_backend_json(path):
 #   id=opc-pane@ToolMailbox,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One held-call mailbox for CodeNomad and both pane viewers: reader-owned Claude/OpenCode witnesses share click/close revisions and the unchanged bounded selected-record reader, never bodies.,
+#   comment=One held-call mailbox for CodeNomad and both pane viewers: reader-owned witnesses share click/close revisions; selected-record reads carry normalized diff beside exact raw text/part wire without retaining bodies.,
 # ]
 class ToolMailbox:
     def __init__(self):

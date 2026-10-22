@@ -453,7 +453,7 @@ class FileIndex:
 #   id=opc-pane@ClaudeReader,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Contained main and parent-labelled native subagent transcripts; isolated scopes, display-only thinking and lexical tool snapshots never confer child Send/context authority.,
+#   comment=Contained main and parent-labelled native subagent transcripts; isolated scopes and lexical tool snapshots with separate recorded diff evidence never confer child Send/context authority.,
 # ]
 class ClaudeReader:
     def __init__(self, stores=None, *, scan_bytes=SCAN_BYTES, index_files=INDEX_FILES,
