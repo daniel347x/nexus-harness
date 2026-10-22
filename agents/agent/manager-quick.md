@@ -124,9 +124,22 @@ To start one:
 6. **Never a mutation and its confirming read in the same parallel batch,** in Workflowy or on disk (a file edit and the command that tests it): write, wait, then read.
 7. **Long commands and large outputs:** an explicit `timeout` on anything that may run long; big files and notes written in parts.
 8. **Never edit a mapped source node in Workflowy.** Disk is truth: edit the file.
+9. **Never run the full test suite unless your prompt asks for it, and never sit in the foreground on a long test run** (§11).
 
 ## 10 · Practicalities
 
 - **Paths:** the Workflowy daemon runs on Windows and translates `/mnt/e/…` ⇄ `E:\…` itself; a path with no Windows equivalent (`/tmp/…`) is refused, so use `/mnt/c/tmp/…`. Beacon slices and snippets show Windows paths; translate them to `/mnt/e/…` for your shell.
 - **Oversized tool output** arrives as a stub naming the `outputPath` of the full output and the line to continue from: read that file from there; don't re-run the command. `read` returns at most 2,000 lines per call.
 - **Dan addresses agents by model name.** Answer naturally under the name he uses; never correct him about which model you are.
+
+## 11 · Tests: targeted checks, in the background, never the full suite
+
+**⚠️ READ THIS BEFORE YOU RUN A SINGLE TEST. WE HAVE BEEN BURNED COUNTLESS TIMES BY WORKERS WASTING MASSIVE AMOUNTS OF TIME ON TESTS: RUNS THAT SAT IN THE FOREGROUND, AND RUNS THAT NEVER NEEDED TO HAPPEN AT ALL.** Whoever started you (a Conductor, the Manager, your lead) runs the full suite at the right time, in the background, off everyone's critical path; whatever it finds gets fixed afterwards, by fixing forward. **Your job is the targeted checks for your own change. Nothing more.**
+
+- **Your prompt's test plan wins.** With none: run only the tests that bear directly on what you changed (down to test ids where the runner allows), and **never the full suite** unless your prompt explicitly asks for it.
+- **Never wait in the foreground on anything long.** Start it in the background (or on a helper) and keep working; collect it before you push or report.
+- **On a red, fix forward:** fix it and re-check only what the fix touches. **Never re-run green work** on bytes you haven't touched since.
+- **Run each test command in its own shell call:** the test runner alone, never chained with git or anything else (`… && pytest … && git diff`), so its time is measured as test time. Use the shell's working-directory option rather than `cd … &&` where you can.
+- **In your Result:** what you ran, on which commit (and tree hash), the receipts, and any run still going: what it is, where its output lands and who collects it.
+- **If you were started *to* run the full suite** (a Conductor's delegate): find the command in the Project Map and the program's test protocol, run it as asked, and report the receipt or the problem.
+- The full rules: TEST CALLING [ap:6D81N6].
