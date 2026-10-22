@@ -150,6 +150,8 @@ class GlimpseClient:
                 if not isinstance(result, dict):
                     raise GlimpseError("Malformed Workflowy tool result")
                 content = result.get("content", [])
+                if not isinstance(content, list):
+                    raise GlimpseError("Malformed Workflowy tool content")
                 texts = [part["text"] for part in content
                          if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)]
                 if result.get("isError"):

@@ -1763,7 +1763,7 @@ class Handler(BaseHTTPRequestHandler):
                 monotonic = time.monotonic()
                 last = getattr(self.server, "glimpse_refresh_attempt", None)
                 if last is not None and monotonic - last < 30:
-                    return self._glimpse_json(429, {"schemaVersion": 1, "status": "throttled", "retryAfterSeconds": math.ceil(30 - (monotonic - last))})
+                    return self._glimpse_json(429, {"schemaVersion": 1, "status": "throttled", "error": "Cache refresh was attempted within the last 30 seconds", "retryAfterSeconds": math.ceil(30 - (monotonic - last))})
                 self.server.glimpse_refresh_attempt = monotonic
                 attempted = now()
                 try:

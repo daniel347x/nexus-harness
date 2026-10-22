@@ -50,6 +50,8 @@ class Stub(BaseHTTPRequestHandler):
                 result = {"structuredContent": {"groups": [{"id": "grp-1", "name": "One"}]}}
             if mode == "structured-error":
                 result = {"structuredContent": {"success": False, "error": "failed secret-stub"}}
+            if mode == "malformed-content":
+                result = {"content": None}
         message = {"jsonrpc": "2.0", "id": body["id"], "result": result}
         if method == "tools/call" and mode.startswith("sse"):
             self.send_response(200)
@@ -129,7 +131,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.client.call("slice_group", "list", {"detail": "full"}), {"groups": [{"id": "grp-1", "name": "One"}]})
 
     def test_errors_and_secret_redaction(self):
-        for mode in ("init-error", "rpc-error", "tool-error", "structured-error", "malformed", "short", "sse-short", "timeout"):
+        for mode in ("init-error", "rpc-error", "tool-error", "structured-error", "malformed-content", "malformed", "short", "sse-short", "timeout"):
             with self.subTest(mode=mode):
                 self.stub.mode = mode
                 self.client._ready = False

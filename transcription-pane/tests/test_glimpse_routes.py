@@ -166,6 +166,7 @@ class RouteTests(unittest.TestCase):
                     code, _, result = self.request(REFRESH, data={})
                 self.assertEqual(code, 429)
                 self.assertEqual(result["retryAfterSeconds"], 29)
+                self.assertIn("30 seconds", result["error"])
                 self.assertEqual(len(self.client.calls), 1)
                 with patch("server.time.monotonic", return_value=130):
                     self.request(REFRESH, data={})
@@ -253,6 +254,10 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(result["markdown"], self.client.markdown)
         self.assertEqual(result["bytes"], 3 * 1024 * 1024)
+        self.client.markdown = "x" * (9 * 1024 * 1024)
+        code, _, result = self.render({"node": "abcd1234"})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["markdown"], self.client.markdown)
         self.client.markdown = "x" * (16 * 1024 * 1024)
         self.assertEqual(self.render({"node": "abcd1234"})[0], 413)
 
