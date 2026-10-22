@@ -401,21 +401,35 @@ def cursor_seq(cursor: Any) -> int:
 #   id=oc-backend@quota_snapshot,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The freshest native Max rate-limit frame across host records (by durable cursor): five-hour/seven-day utilization, reset times, exhausted status; a window whose reset has passed counts as reset.,
+#   comment=The freshest native Max rate-limit frame across host records (by time, cursor as tie-break), ignoring frames recorded before the current Claude login (an account switch): five-hour/seven-day utilization, reset times, exhausted status; a window whose reset has passed counts as reset.,
 # ]
-def quota_snapshot(records: list[dict], now: float | None = None) -> dict:
+def claude_login_time() -> float | None:
+    """When the current Claude login was written (the credentials file's mtime), or None if unknown."""
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    try:
+        return (base / ".credentials.json").stat().st_mtime
+    except OSError:
+        return None
+
+
+def quota_snapshot(records: list[dict], now: float | None = None, login_at: float | None = None) -> dict:
     """{"known": False} when no record carries a rate-limit frame, else the freshest one's windows.
 
     Freshest by wall-clock time (`last_rate_limit_at`) first, the cursor sequence only as a tie-break: cursor
     sequences are per session, so after an account switch an old session's high sequence would otherwise keep
-    the dead account's exhausted frame in charge and refuse every new seat on the new account."""
+    the dead account's exhausted frame in charge and refuse every new seat on the new account. For the same
+    reason a frame recorded before the current login (`login_at`, default the credentials file's time) is
+    ignored: it may describe another account. With none left the quota is unknown, which warns and passes."""
     now = time.time() if now is None else now
+    login_at = claude_login_time() if login_at is None else login_at
     best, best_key = None, None
     for r in records:
         info = r.get("last_rate_limit_info")
         if not isinstance(info, dict) or not info:
             continue
         at = r.get("last_rate_limit_at")
+        if isinstance(login_at, (int, float)) and isinstance(at, (int, float)) and at < login_at:
+            continue
         key = (at if isinstance(at, (int, float)) else float("-inf"), cursor_seq(r.get("last_rate_limit_cursor")))
         if best is None or key > best_key:
             best, best_key = r, key

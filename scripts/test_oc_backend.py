@@ -203,8 +203,11 @@ def test_quota_snapshot_prefers_the_newest_frame_in_time_after_an_account_switch
     # new login has a low cursor but a later timestamp. The newer frame must win, or every new seat is refused.
     old = rec(1, info=frame(1.0, .93), cursor="id:5000", last_rate_limit_at=NOW - 3600)
     new = rec(2, info=frame(.03, .0), cursor="id:7", last_rate_limit_at=NOW - 60)
-    snap = B.quota_snapshot([old, new], now=NOW)
+    snap = B.quota_snapshot([old, new], now=NOW, login_at=NOW - 7200)
     assert snap["source"] == "cc-2" and snap["windows"]["five_hour"]["utilization"] == .03
+    # Only the dead account's frame exists, recorded before the current login: it is ignored, the quota is unknown
+    # (which warns and passes), so the new account can start seats at once.
+    assert B.quota_snapshot([old], now=NOW, login_at=NOW - 1800) == {"known": False}
 
 
 def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():
