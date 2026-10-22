@@ -233,6 +233,36 @@ class OpenCodeGlanceCall(unittest.TestCase):
         fake.messages = [{"id": "msg_u", "type": "user", "text": "hi", "time": {"created": int(NOW * 1000)}}]
         self.assertIsNone(OpenCodePrograms(request=fake).glance('ses_seat0000001')["call"])
 
+    def test_the_glance_lists_every_open_sibling_and_keeps_the_legacy_call(self):
+        ms = lambda s: int(s * 1000)
+        first = {"id": "prt_parallel_a", "type": "tool", "name": "shell",
+                 "state": {"status": "running", "input": {"command": "long parallel shell"}},
+                 "time": {"created": ms(NOW - 30)}}
+        second = {"id": "prt_parallel_b", "type": "tool", "name": "read",
+                  "state": {"status": "running", "input": {"filePath": "/x"}},
+                  "time": {"created": ms(NOW - 29)}}
+        step = {"id": "msg_parallel", "type": "assistant", "time": {"created": ms(NOW - 31)},
+                "content": [{"type": "text", "text": "running the tests"}, first, second]}
+        fake = FakeOpenCode(SESSIONS, busy={'ses_seat0000001'}, messages=[step])
+        got = OpenCodePrograms(request=fake).glance('ses_seat0000001')
+        self.assertEqual((got["busy"], got["toolStatus"]), (True, "complete"))
+        self.assertEqual([call["id"] for call in got["runningCalls"]], ["prt_parallel_a", "prt_parallel_b"])
+        self.assertEqual(got["runningCalls"][0]["command"], "long parallel shell")
+        self.assertEqual(got["call"]["name"], "read")            # legacy: the last open sibling
+        # The last sibling finishing first leaves the earlier long call in runningCalls (and in the legacy call).
+        second["state"] = {"status": "completed", "input": {}, "output": "done"}
+        got = OpenCodePrograms(request=fake).glance('ses_seat0000001')
+        self.assertEqual([call["id"] for call in got["runningCalls"]], ["prt_parallel_a"])
+        self.assertEqual(got["call"]["name"], "shell")
+        # Busy is required for a running claim; the legacy call remains for compatibility.
+        fake.busy = set()
+        got = OpenCodePrograms(request=fake).glance('ses_seat0000001')
+        self.assertEqual((got["busy"], got["runningCalls"]), (False, []))
+        self.assertEqual(got["call"]["name"], "shell")
+        # A malformed busy map makes the whole glance unavailable, never idle.
+        fake.active_answer = {"data": []}
+        self.assertEqual(OpenCodePrograms(request=fake).glance('ses_seat0000001')["status"], "unavailable")
+
 
 class GlanceRoute(unittest.TestCase):
     def setUp(self):

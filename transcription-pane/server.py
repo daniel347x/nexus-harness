@@ -24,6 +24,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/telemetry?program=CORE | ?sid=ID[&sid=ID…]
                                   oc.sh telemetry's numbers for the program views' session rows (pane_telemetry.py);
                                   same origin policy as /m, read-only, local records only
+  GET  /api/opencode/activity      the sidebar's fast busy map (OpenCode's /api/session/active) and every busy
+                                  session's still-open tool calls; same origin policy as /m, read-only, cached ~1 s
 """
 from __future__ import annotations
 
@@ -875,7 +877,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel preserves OpenCode and contained history; the shared origin policy serves phone chat/program pages, previews and read-only existing call snapshots without changing the desktop inspector mailbox.,
+#   comment=Pane HTTP funnel serves both conversation viewers, fast timestamped OpenCode activity and existing call snapshots under the shared origin policy; observation remains separate from the desktop inspector mailbox and from Send/control.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -1319,7 +1321,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Same-origin OpenCode reads (the /m policy, _claude_origin) with full events and the phone's one-call tool-record using the reader's lone-surrogate-preserving JSON bytes; POST Inspect alone admits a witnessed tool to the shared mailbox; never Send or control.,
+    #   comment=Same-origin OpenCode reads (the /m policy, _claude_origin) with full events, the fast activity busy map, glance/turns/programs and the phone's one-call tool-record using the reader's lone-surrogate-preserving JSON bytes; POST Inspect alone admits a witnessed tool to the shared mailbox; never Send or control.,
     # ]
     def _opencode_route(self, path, query):
         """Serve whole OpenCode rows with the same bytes used for fitting; Inspect is view-only."""
@@ -1374,6 +1376,11 @@ class Handler(BaseHTTPRequestHandler):
                 if query:
                     raise ReaderError(400, "schema", "programs takes no query")
                 return self._json(200, programs.programs())
+            if path == "/api/opencode/activity":
+                if query:
+                    raise ReaderError(400, "schema", "activity takes no query")
+                from opencode_conversation import encoded
+                return self._send(200, encoded(programs.activity()))
             if path in ("/api/opencode/glance", "/api/opencode/turns"):
                 try:
                     q = parse_qs(query, strict_parsing=True, max_num_fields=2)

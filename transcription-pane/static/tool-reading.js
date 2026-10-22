@@ -311,6 +311,63 @@
     return ms < 10000 ? (ms / 1000).toFixed(1) + 's' : s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + two(s % 60) + 's' :
       Math.floor(s / 3600) + 'h ' + two(Math.floor(s / 60) % 60) + 'm ' + two(s % 60) + 's';
   }
+  // @beacon[
+  //   id=opc-pane@elapsedText,
+  //   slice_labels=opc-pane,opc-codenomad-tools,
+  //   kind=ast,
+  //   comment=A call still running's elapsed time at whole-second resolution ("0s", "12s", "1m 05s", "1h 02m 03s"), never negative or invented: an unknown start or a clock reading before it is empty. A finished call's duration stays callDuration's.,
+  // ]
+  function elapsedText(startMs, nowMs) {
+    if (!Number.isFinite(startMs) || startMs <= 0 || !Number.isFinite(nowMs) || nowMs < startMs) return '';
+    const s = Math.floor((nowMs - startMs) / 1000), two = n => String(n).padStart(2, '0');
+    return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + two(s % 60) + 's' :
+      Math.floor(s / 3600) + 'h ' + two(Math.floor(s / 60) % 60) + 'm ' + two(s % 60) + 's';
+  }
+  // Call states that may still be running: the conversation's own V2 running/streaming states and a live
+  // record's plain "running". A terminal status (stored/error/completed/…) never qualifies.
+  const RUNNING_STATUS = new Set(['running', 'pending', 'pending-or-missing', 'not-final-fragment', 'streaming']);
+  function isRunningStatus(status) { return RUNNING_STATUS.has(status); }
+  // @beacon[
+  //   id=opc-pane@runningTools,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The desktop and phone's current-tool strip above history: every open parallel call stays visible even above the reading window; keyed rows tick in place, source freshness stops stale timers, and terminal calls never inherit a session spinner.,
+  // ]
+  function runningTools(container, doc=container?.ownerDocument) {
+    const rows=new Map();let title;
+    function update(calls,busy,observedAt,error,now=Date.now()) {
+      if(!container || !doc)return;
+      const fresh=Number.isFinite(observedAt) && now-observedAt<=15000 && !error;
+      container.hidden=busy!==true || !fresh;
+      if(container.hidden){rows.clear();container.replaceChildren();title=null;return;}
+      if(!title){title=doc.createElement('div');title.className='running-tools-title';container.append(title);}
+      const known=Array.isArray(calls),open=(known?calls:[]).filter(c=>c && isRunningStatus(c.status) && c.resultTime==null);
+      const heading=!known?'Busy · running tool details unavailable':open.length?'Running tools · '+open.length:'Busy · no running tool recorded';
+      if(title.textContent!==heading)title.textContent=heading;
+      const keep=new Set();
+      for(const c of open) {
+        const key=c.callRef || c.id;if(!key)continue;keep.add(key);
+        let row=rows.get(key);
+        if(!row) {
+          const node=doc.createElement('div'),name=doc.createElement('span'),time=doc.createElement('span'),preview=doc.createElement('span');
+          node.className='running-tool';name.className='running-tool-name';time.className='running-tool-time';preview.className='running-tool-preview';
+          node.append(name,time,preview);container.append(node);row={node,name,time,preview};rows.set(key,row);
+        }
+        const name=String(c.name || 'tool');if(row.name.textContent!==name)row.name.textContent=name;
+        const signature=JSON.stringify(c.previewData);
+        if(signature!==row.signature) {
+          row.signature=signature;
+          try{row.preview.textContent=globalThis.opcToolPreview?.preview?.(c.previewData,c.name,{descriptor:true}) || '';}
+          catch(_){row.preview.textContent='Preview unavailable';}
+        }
+        const start=Number.isFinite(c.time)?c.time*1000:NaN,elapsed=elapsedText(start,now),value=elapsed?elapsed+' so far':'start time unknown';
+        if(row.time.textContent!==value)row.time.textContent=value;
+        row.node.title='Current in-flight call, independent of the history scroll position. '+(elapsed?'Elapsed '+elapsed:'Start time unavailable');
+      }
+      for(const [key,row] of rows)if(!keep.has(key)){row.node.remove();rows.delete(key);}
+    }
+    return {update};
+  }
   globalThis.opcToolReading = Object.freeze({ prettyJSON, markdownLike, numberedNote, readingView, snapshotViews, regionView,
-    paint, forget: element => painted.delete(element), readerSelecting, callTimeText, callDuration });
+    paint, forget: element => painted.delete(element), readerSelecting, callTimeText, callDuration, elapsedText, isRunningStatus, runningTools });
 })();

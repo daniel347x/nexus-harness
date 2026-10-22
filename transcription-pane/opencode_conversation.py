@@ -14,6 +14,7 @@ import pathlib
 import re
 import sys
 import threading
+import time
 import uuid
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
@@ -32,6 +33,8 @@ SESSION_LIMIT = 64 * 1024 * 1024
 CACHE_LIMIT = 128 * 1024 * 1024
 CACHE_SESSIONS = 4
 PAGE_ROWS = 100
+RUNNING_FIELDS = ("callRef", "id", "messageId", "partIndex", "name", "status",
+                  "previewData", "inputBytes", "outputBytes", "time", "resultTime")
 PROVIDER_FIELDS = frozenset(("reasoningEncryptedContent", "providerState", "providerResultState", "providerContext"))
 FLAGS = frozenset(("compaction", "agent-switched", "model-switched", "location-switched"))
 
@@ -190,6 +193,23 @@ class Message:
         return cls(data, wire)
 
 
+def page_messages(raw, page, enveloped):
+    """Message objects from a raw message page, keeping each row's exact wire; None when rows do not line up.
+
+    The page's parsed `data` rows and the raw lexemes must be one-for-one: a mismatch is an unreadable page, never a
+    guessed mapping (the glance and the activity detail call this, and both are display only)."""
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+        wire = raw_members(text).get("data") if enveloped else text
+        wires = list(raw_members(wire).values()) if isinstance(wire, str) else []
+        if (not isinstance(page, list) or len(wires) != len(page) or
+                any(not isinstance(message, dict) for message in page)):
+            return None
+        return [Message(message, source) for message, source in zip(page, wires)]
+    except (ValueError, UnicodeError, RecursionError, IndexError, TypeError, AttributeError):
+        return None
+
+
 def event(message, slot, kind, text="", *, part=None, **facts):
     mid = message["id"]
     times = object_value(message.get("time"))
@@ -225,6 +245,31 @@ def call_times(message, part, status):
     terminal = status in ("stored", "error") or settled(message)
     return (started / 1000 if started is not None else None,
             ended / 1000 if ended is not None and terminal else None)
+
+
+def call_summary(session_id, message, part, index, state_wire):
+    """One tool part's compact call facts, shared by the conversation row, a running call and the glance.
+
+    `state_wire` is that part's exact stored state lexeme, so the preview and byte counts are the row's own."""
+    state = object_value(part.get("state"))
+    snapshot = snapshot_text(state_wire)
+    status = call_status(state)
+    child = object_value(state.get("metadata")).get("sessionID") if part.get("name") == "subagent" else None
+    started, ended = call_times(message, part, status)
+    return {"callRef": call_ref(session_id, message["id"], index, part["id"]), "block": index, "id": part["id"],
+            "name": string_value(part.get("name")) or "unknown tool", "status": status,
+            "previewData": input_preview(state_wire), "inputBytes": snapshot["inputBytes"],
+            "outputBytes": snapshot["outputBytes"], "time": started, "resultTime": ended,
+            "messageId": message["id"], "partIndex": index,
+            "childSessionId": child if isinstance(child, str) and SESSION_ID.fullmatch(child) else None}
+
+
+def shell_command(part):
+    """The full stored shell command for wait recognition, not a cropped preview; None for other calls."""
+    if string_value(part.get("name")) != "shell":
+        return None
+    command = object_value(object_value(part.get("state")).get("input")).get("command")
+    return command if isinstance(command, str) and command else None
 
 
 def input_preview(state_wire):
@@ -266,16 +311,8 @@ def message_rows(session_id, source):
             elif typ == "tool" and isinstance(p.get("id"), str) and p["id"] and ids[p["id"]] == 1:
                 state = object_value(p.get("state"))
                 state_wire = raw_members(wire_parts[i]).get("state", "{}")
-                snapshot = snapshot_text(state_wire)
-                status = call_status(state)
-                child = object_value(state.get("metadata")).get("sessionID") if p.get("name") == "subagent" else None
-                started, ended = call_times(m, p, status)
-                row.update(partial=state.get("status") in ("streaming", "running"), calls=[{
-                    "callRef": call_ref(session_id, mid, i, p["id"]), "block": i, "id": p["id"],
-                    "name": string_value(p.get("name")) or "unknown tool", "status": status,
-                    "previewData": input_preview(state_wire), "inputBytes": snapshot["inputBytes"],
-                    "outputBytes": snapshot["outputBytes"], "time": started, "resultTime": ended, "messageId": mid, "partIndex": i,
-                    "childSessionId": child if isinstance(child, str) and SESSION_ID.fullmatch(child) else None}])
+                row.update(partial=state.get("status") in ("streaming", "running"),
+                           calls=[call_summary(session_id, m, p, i, state_wire)])
             else:
                 label = "malformed tool · no unique part id" if typ == "tool" else "unknown part · " + str(typ or "unknown")
                 text = "OpenCode · " + label + "\n" + detail(item)
@@ -321,6 +358,45 @@ def message_rows(session_id, source):
     text = "OpenCode · " + label + "\n" + detail({k: v for k, v in m.items() if k not in ("id", "time", "type")})
     return [event(m, "m", string_value(kind) or "unknown", text, originKind=string_value(kind) or "unknown",
                   partial=False)]
+
+
+# @beacon[
+#   id=opc-pane@running_calls,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Current-turn running/streaming tool parts only, after the latest idle receipt in unsettled steps and only while busy is positively true; all parallel siblings retain their row facts and full shell command for wait recognition, independent of the history window, while unknown/terminal states and prior-turn orphans never claim running.,
+# ]
+def running_calls(session_id, messages, busy, *, newest_first=False):
+    """Every still-open tool call in the turn after the latest idle message, or [] unless busy is true."""
+    if busy is not True:
+        return []
+    if newest_first:
+        messages = list(reversed(messages))
+    last_idle = max((i for i, source in enumerate(messages) if source.data.get("type") == "idle"), default=-1)
+    calls = []
+    for source in messages[last_idle + 1:]:
+        m = source.data
+        if m.get("type") != "assistant" or settled(m):
+            continue
+        content = m.get("content") if isinstance(m.get("content"), list) else []
+        wire_parts = raw_members(raw_members(source.wire).get("content", "[]"))
+        ids = Counter(p.get("id") for p in content if isinstance(p, dict) and isinstance(p.get("id"), str))
+        for i, item in enumerate(content):
+            p = object_value(item)
+            pid = p.get("id")
+            if p.get("type") != "tool" or not isinstance(pid, str) or not pid or ids[pid] != 1:
+                continue
+            status = call_status(object_value(p.get("state")))
+            if status not in ("pending-or-missing", "not-final-fragment"):
+                continue
+            state_wire = raw_members(wire_parts.get(i, "{}")).get("state", "{}")
+            call = call_summary(session_id, m, p, i, state_wire)
+            summary = {key: call[key] for key in RUNNING_FIELDS}
+            command = shell_command(p)
+            if command is not None:
+                summary["command"] = command
+            calls.append(summary)
+    return calls
 
 
 # @beacon[
@@ -397,6 +473,8 @@ class Index:
     retained: int
     raw_bytes: int
     busy: bool | None
+    running: list
+    observed_at: float | None = None
 
 
 def topology_same(old, messages, rows):
@@ -424,10 +502,10 @@ def topology_same(old, messages, rows):
 #   id=opc-pane@OpenCodeConversation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Authenticated GET-only whole-session reader with lone-surrogate-preserving JSON accounting, TextEncoder tool sizes, byte-accounted LRU, tail revalidation, cursors and reader-owned Inspect witnesses.,
+#   comment=Authenticated GET-only conversation reader with exact wire snapshots, tail revalidation and reader-owned Inspect witnesses; every page also carries all current in-flight tool summaries and the actual busy-observation timestamp, independent of the history window.,
 # ]
 class OpenCodeConversation:
-    """Read every stored row, including lone surrogates, with exact wire sizes and Inspect facts."""
+    """Read stored rows and current open calls with exact wire sizes, Inspect facts and observation provenance."""
 
     def __init__(self, request=None, *, response_limit=RESPONSE_LIMIT, upstream_limit=UPSTREAM_LIMIT,
                  session_limit=SESSION_LIMIT, cache_limit=CACHE_LIMIT, cache_sessions=CACHE_SESSIONS):
@@ -472,7 +550,7 @@ class OpenCodeConversation:
     def _busy(self, sid):
         try:
             data, _, _ = self._get("/api/session/active")
-            return sid in data if isinstance(data, dict) else None
+            return sid in data if isinstance(data, dict) and all(isinstance(key, str) and SESSION_ID.fullmatch(key) for key in data) else None
         except ReaderError:
             return None
 
@@ -506,15 +584,16 @@ class OpenCodeConversation:
             raise ReaderError(502, "read-failure", "OpenCode page ranges overlap inconsistently")
         return result if order == "asc" else list(reversed(result))
 
-    def _project(self, session, messages, busy, meta_bytes, old=None):
+    def _project(self, session, messages, busy, meta_bytes, old=None, observed_at=None):
         rows = build_rows(session["id"], messages)
+        running = running_calls(session["id"], messages, busy)
         same = old is not None and topology_same(old, messages, rows)
         changed = old is not None and not same
         epoch = old.epoch if same else "oc_" + uuid.uuid4().hex
         # Use the actual envelope, including its real cursor lengths. There is
         # no separate prose cap or guessed reserve that could hide a fitting row.
         revision = old.revision + 1 if same else 1
-        sizing_index = Index(session, messages, rows, [], epoch, revision, 0, 0, busy)
+        sizing_index = Index(session, messages, rows, [], epoch, revision, 0, 0, busy, running, observed_at)
         for i, row in enumerate(rows):
             size = len(encoded(row))
             envelope_bytes = len(encoded(self._envelope(session["id"], sizing_index, [], [], i + 1, False)))
@@ -525,12 +604,12 @@ class OpenCodeConversation:
         raw_bytes = meta_bytes + sum(len(m.wire.encode("utf-8")) for m in messages)
         # Serialized accounting units include the retained parsed records too,
         # not just their wire and browser projection. No middle-record eviction.
-        retained = raw_bytes + meta_bytes + sum(len(encoded(m.data)) for m in messages) + sum(len(encoded(row)) for row in rows)
+        retained = raw_bytes + meta_bytes + sum(len(encoded(m.data)) for m in messages) + sum(len(encoded(row)) for row in rows) + len(encoded(running))
         if retained > self.session_limit or retained > self.cache_limit:
             raise ReaderError(413, "session-limit", f"OpenCode session exceeds {min(self.session_limit, self.cache_limit)} retained wire-plus-projection bytes; not cropped")
         revision = old.revision + 1 if same and rows != old.rows else old.revision if same else 1
         stamps = [old.stamps[i] if same and i < len(old.rows) and old.rows[i] == row else revision for i, row in enumerate(rows)]
-        return Index(session, messages, rows, stamps, epoch, revision, retained, raw_bytes, busy), changed
+        return Index(session, messages, rows, stamps, epoch, revision, retained, raw_bytes, busy, running, observed_at), changed
 
     def _publish(self, sid, index):
         self.cache[sid] = index
@@ -542,6 +621,7 @@ class OpenCodeConversation:
         old = self.cache.get(sid)
         session, meta_bytes = self._metadata(sid)
         busy = self._busy(sid)
+        observed_at = time.time() if busy is not None else None
         if old is None or full:
             messages = self._pages(sid, "asc", 100)
         else:
@@ -577,7 +657,7 @@ class OpenCodeConversation:
                                 raise
                             messages = self._pages(sid, "asc", 100)
                             break
-        index, changed = self._project(session, messages, busy, meta_bytes, old)
+        index, changed = self._project(session, messages, busy, meta_bytes, old, observed_at)
         self._publish(sid, index)
         if changed:
             raise ReaderError(409, "changed-index", "OpenCode conversation order/slots changed; resync this session")
@@ -611,6 +691,7 @@ class OpenCodeConversation:
                 "leafRef": None, "targetRef": None, "indexLimit": None, "branches": [], "traces": [],
                 "summaryUpdates": [], "subagentActivity": [], "eventUpdates": updates, "diagnostics": [],
                 "status": "complete", "change": "append" if delta else "snapshot", "busy": index.busy,
+                "runningCalls": index.running, "observedAt": index.observed_at,
                 "sessionInfo": {"id": sid, "title": string_value(session.get("title")) or sid,
                     "agent": string_value(session.get("agent")), "model": string_value(object_value(session.get("model")).get("id")),
                     "directory": string_value(object_value(session.get("location")).get("directory")),

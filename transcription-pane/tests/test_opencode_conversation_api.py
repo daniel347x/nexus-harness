@@ -398,6 +398,10 @@ class ApiTests(unittest.TestCase):
         self.wire.fail=lambda path: path=="/api/session/active"
         page=self.page()
         self.assertIsNone(page["busy"]); self.assertGreater(len(page["events"]),0)
+        self.assertEqual(page["runningCalls"], [])
+        self.wire.fail=None; self.wire.active=[]
+        page=self.page()
+        self.assertIsNone(page["busy"]); self.assertEqual(page["runningCalls"], [])   # malformed: unknown, not idle
 
 
 if __name__ == "__main__": unittest.main()

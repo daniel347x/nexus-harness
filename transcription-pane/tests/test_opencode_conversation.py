@@ -125,6 +125,7 @@ class MappingTests(unittest.TestCase):
         with patch.object(oc.uuid,"uuid4",return_value=types.SimpleNamespace(hex="1"*32)):
             current=reader.events(id=SID,fromSeq=0)
         frozen=json.loads((HERE/"opencode-conversation-events.json").read_text())
+        self.assertIsInstance(current.pop("observedAt"), float)  # live observation clock, not frozen history
         self.assertEqual(current,frozen)
 
     def test_complete_envelope_and_every_source_slot(self):
@@ -240,6 +241,89 @@ class MappingTests(unittest.TestCase):
         cursor = self.reader._cursor("ses_" + "z" * 64, "oc_" + "f" * 32, oc.SAFE_INTEGER, "d", oc.SAFE_INTEGER)
         self.assertTrue(oc.safe_ref(cursor)); self.assertLessEqual(len(cursor), 256)
         self.assertEqual(self.reader._decode("ses_" + "z" * 64, cursor, "oc_" + "f" * 32), (oc.SAFE_INTEGER, "d", oc.SAFE_INTEGER))
+
+
+class RunningCallTests(unittest.TestCase):
+    def assistant(self, n, parts, **extra):
+        return oc.Message.read(json.dumps(message(n, "assistant", content=parts, **extra)))
+
+    def part(self, tool_id, status="running", name="shell", command="pytest -q"):
+        state = {"status": status, "input": ({"command": command} if command else {})}
+        if status in ("completed", "error"):
+            state["output"] = "stored output that is never reported"
+        return {"type": "tool", "id": tool_id, "name": name, "state": state}
+
+    def test_parallel_siblings_survive_the_last_one_finishing_and_only_visible_facts_are_reported(self):
+        first, second = self.part("call_shell", command="long parallel shell"), self.part("call_read", name="read", command=None)
+        messages = [self.assistant(0, [first, second])]
+        calls = oc.running_calls(SID, messages, True)
+        self.assertEqual([call["id"] for call in calls], ["call_shell", "call_read"])
+        self.assertEqual({key: calls[0][key] for key in ("name", "status", "resultTime", "outputBytes", "command")},
+                         {"name": "shell", "status": "pending-or-missing", "resultTime": None,
+                          "outputBytes": None, "command": "long parallel shell"})
+        self.assertNotIn("command", calls[1])
+        self.assertNotIn("output", calls[0])
+        self.assertEqual(set(calls[0]), set(oc.RUNNING_FIELDS) | {"command"})
+        # The last sibling finishes first: the earlier long call is still the current turn's open call.
+        second["state"] = {"status": "completed", "input": {}, "output": "done"}
+        self.assertEqual([call["id"] for call in oc.running_calls(SID, [self.assistant(0, [first, second])], True)],
+                         ["call_shell"])
+        # A completed tool is never mapped (its output body is not even parsed).
+        with patch.object(oc, "snapshot_text", wraps=oc.snapshot_text) as snapshot:
+            self.assertEqual(len(oc.running_calls(SID, [self.assistant(0, [first, second])], True)), 1)
+        self.assertEqual(snapshot.call_count, 1)
+        self.assertEqual(oc.running_calls(SID, [self.assistant(0, [first], finish="tool-calls")], True), [])
+        for status in ("completed", "error"):
+            calls = oc.running_calls(SID, [self.assistant(0, [self.part("call_done", status)])], True)
+            self.assertEqual(calls, [])
+
+    def test_busy_must_be_true_and_the_latest_idle_starts_a_new_turn(self):
+        old, idle = self.assistant(0, [self.part("call_old")]), oc.Message.read(json.dumps(message(1, "idle")))
+        new = self.assistant(2, [self.part("call_new")])
+        for busy in (False, None):
+            self.assertEqual(oc.running_calls(SID, [old, idle, new], busy), [])
+        self.assertEqual(oc.running_calls(SID, [old, idle], True), [])
+        self.assertEqual([call["id"] for call in oc.running_calls(SID, [old, idle, new], True)], ["call_new"])
+        self.assertEqual([call["id"] for call in oc.running_calls(
+            SID, [old, idle, oc.Message.read(json.dumps(message(3, "user"))), new], True)], ["call_new"])
+
+    def test_streaming_is_current_activity_and_long_commands_keep_wait_identity(self):
+        streaming = self.part("call_stream", "streaming", command="")
+        calls = oc.running_calls(SID, [self.assistant(0, [streaming])], True)
+        self.assertEqual((calls[0]["status"], calls[0]["inputBytes"], calls[0]["outputBytes"]),
+                         ("not-final-fragment", 2, None))       # "{}" is two stored UTF-8 bytes
+        full_command = "x" * 2500 + "; bash /scripts/oc_seat.sh wait ses_longwait01 --max 540"
+        command = self.part("call_long", command=full_command)
+        calls = oc.running_calls(SID, [self.assistant(0, [command])], True)
+        self.assertEqual(calls[0]["command"], full_command)
+
+    def test_a_descending_page_is_read_chronologically(self):
+        old, idle = self.assistant(0, [self.part("call_old")]), oc.Message.read(json.dumps(message(1, "idle")))
+        new = self.assistant(2, [self.part("call_new")])
+        page = [new, idle, old]                                    # the API's order=desc page
+        self.assertEqual([call["id"] for call in oc.running_calls(SID, page, True)], ["call_old"])  # an ascending read would pick the closed turn
+        self.assertEqual([call["id"] for call in oc.running_calls(SID, page, True, newest_first=True)], ["call_new"])
+
+
+class EnvelopeRunningCallTests(unittest.TestCase):
+    def test_the_events_envelope_carries_the_current_turn_and_follows_busy(self):
+        reader = oc.OpenCodeConversation(Wire().request)
+        page = reader.events(id=SID, fromSeq=0)
+        self.assertTrue(page["busy"])
+        self.assertEqual([call["id"] for call in page["runningCalls"]], ["prt_running"])
+        self.assertEqual(page["runningCalls"][0]["command"], "work")
+        self.assertEqual(page["runningCalls"], reader.cache[SID].running)
+        reader = oc.OpenCodeConversation(Wire().request)
+        with patch.object(reader, "_busy", return_value=None):
+            page = reader.events(id=SID, fromSeq=0)
+        self.assertIsNone(page["busy"])
+        self.assertEqual(page["runningCalls"], [])
+        # A malformed /api/session/active shape is unknown, never an idle claim.
+        wire = Wire()
+        wire.active = []
+        page = oc.OpenCodeConversation(wire.request).events(id=SID, fromSeq=0)
+        self.assertIsNone(page["busy"])
+        self.assertEqual(page["runningCalls"], [])
 
 
 class SnapshotTests(unittest.TestCase):

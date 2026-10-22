@@ -102,7 +102,7 @@ test('summary-only and full-event summaryUpdates reconcile selected tools, input
 });
 test('every server call status, including not-final-fragment, survives summary updates; future cosmetic metadata is unknown',async()=>{
   for(const status of ['not-final-fragment','streaming','stored','error','pending-or-missing','ambiguous','future-status']) {
-    let delta=false;const f=fixture(()=>delta?page([event(2)],{summaryUpdates:[{recordRef:'r1',block:0,id:'tool1',status,outputBytes:status==='future-status'?'unknown':null,inputBytes:'cosmetic'}],incidents:'future',traces:{},diagnostics:'future',branches:{}}):page([tool(1)]));
+    let delta=false;const f=fixture(()=>delta?page([event(2)],{summaryUpdates:[{recordRef:'r1',block:0,id:'tool1',status,outputBytes:status==='future-status'?'unknown':null,inputBytes:'cosmetic'}],incidents:'future',traces:{},diagnostics:'future',branches:{}}):page([tool(1)],{liveState:{state:'ready',activity:{state:'tool',tool:'fixture'}}}));
     await f.api.browse(host);const row=f.api.state.rows.get('r1');delta=true;await f.api.page('delta','delta');
     assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.failures,0);assert.equal(f.el('history-status').dataset.error,'false');assert.equal(f.api.state.rows.size,2);
     assert.equal(f.api.state.rows.get('r1'),row);

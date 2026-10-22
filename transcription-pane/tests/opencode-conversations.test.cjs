@@ -50,7 +50,7 @@ function ocServer(sessions) {
 const fixturePage=()=>({rows:clone(PAGE.events),epoch:EPOCH,busy:true,updates:[],title:PAGE.sessionInfo.title,agent:'quick-worker',model:'recorded-session-model',directory:'/fixture/workspace',parentId:'ses_parent00001'});
 const ocRow=(id,extra={})=>({id,program:null,kind:'seat',quick:true,title:'⚡ quick worker · '+id,busy:true,model:'openrouter/deepseek/deepseek-v4.1-flash',cost:0.01,agent:'quick-worker',directory:'/fixture/workspace',createdAt:1000,...extra});
 
-function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance}={}) {
+function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity}={}) {
   const elements=new Map(),requests=[],messages=[],timers=new Map();let time=100000,timerId=0;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v,removeProperty:k=>delete this.attributes[k]};
@@ -78,6 +78,7 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance}={}) {
       const body=options?.body?JSON.parse(options.body):null;requests.push([url,options?.method || 'GET',body]);
       let data;
       if(url==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:ocRows};
+      else if(url==='/api/opencode/activity')data=await activity?.() ?? {schemaVersion:1,backend:'opencode',status:'complete',observedAt:time/1000,active:ocRows.filter(r=>r.busy).map(r=>r.id),sessions:[]};
       else if(url.startsWith('/api/opencode/glance?'))data=glance?.(url) ?? {schemaVersion:1,backend:'opencode',status:'complete',id:new URL(url,'http://p').searchParams.get('id'),messages:[]};
       else if(url.startsWith('/api/opencode/'))data=await oc?.handle(url,body);
       else data=await claude?.(url,body);
@@ -500,6 +501,149 @@ test('Claude-path matrix: from a live targeted Manager with gauge, host evidence
   assert.ok(f.requests.slice(back).some(([u])=>u.startsWith('/api/claude/events?sessionRef=mgr')));assert.equal(f.api.state.target,'target-mgr');
   assert.ok(f.messages.slice(posted).some(m=>m.type==='hello'),'the Claude auto-target path runs again');assert.equal(f.el('context-gauge').dataset.known,'true');
   assert.equal(f.el('oc-header').hidden,true);assert.equal(resident(f)[0].node.children[0].children[0].textContent,'Claude · answer');
+});
+
+// ---------------------------------------------------------------- 9 · live elapsed call timers
+// Dan: while tools execute he must see them and how long, not just a spinner and the last completed
+// call. The timer ticks once a second in place, freezes the stored total on completion, and stops
+// claiming running when the evidence is idle, unknown or stale.
+const timerCall=(id,time,{status='pending-or-missing',resultTime=null,name='shell'}={})=>({id,block:0,callRef:'call_'+id,name,status,time,resultTime,
+  previewData:{schemaVersion:1,status:'available',value:{kind:'string',characters:1,jsonCharacters:3,head:'x',tail:'x'}},inputBytes:1,outputBytes:null});
+const timerRow=(seq,calls,extra={})=>({recordRef:'tr'+seq,uuid:'tr'+seq,seq,kind:'assistant',status:'stored',text:'',calls,...extra});
+const timerPage=(rows,busy=true)=>({rows,epoch:EPOCH,busy,updates:[],title:'timer fixture',agent:'quick-worker',model:null,directory:'/fixture',parentId:null});
+const timerNode=(row,id)=>row.calls.find(c=>c.id===id)?.node.children[2].children[0];
+const timerRunning=rows=>rows.flatMap(r=>r.calls).filter(c=>c.node.classList.contains('running')).map(c=>c.id);
+
+test('concurrent calls after the last receipt tick once a second in place, freeze their stored total on completion; idle, unknown and a stale busy fact stop claiming running',async()=>{
+  const page=timerPage([
+    timerRow(0,[timerCall('a',90)]),                    // before the last receipt: never running
+    {...timerRow(1,[]),kind:'result'},                  // end of the previous turn (the receipt barrier)
+    timerRow(2,[timerCall('b',95),timerCall('c',99)]),  // both pending after it
+  ]);
+  const f=fixture({oc:ocServer({[SID]:page})});
+  await f.api.openOpenCode(SID);await f.flush();        // the fake clock opens at 100000 ms = 100 s
+  const rows=resident(f),elapsed=start=>f.ctx.opcToolReading.elapsedText(start*1000,f.now());
+  assert.deepEqual(timerRunning(rows),['b','c'],'both concurrent calls after the last receipt are yellow; the one before it is not');
+  assert.equal(timerNode(rows[2],'b').textContent,elapsed(95)+' so far');
+  assert.equal(timerNode(rows[2],'c').textContent,elapsed(99)+' so far');
+  assert.equal(timerNode(rows[2],'b').dataset.running,'true');
+  // The clock tick repaints the same time cell only: no row rebuild, no scroll move, no read.
+  const b= timerNode(rows[2],'b'),row=rows[2].node,scroll=f.el('history-viewport').scrollTop,reads=f.requests.length;
+  f.advance(3000);f.api.tickCallTimers();
+  assert.equal(timerNode(rows[2],'b'),b,'the same time cell ticks');
+  assert.equal(b.textContent,elapsed(95)+' so far');assert.equal(timerNode(rows[2],'c').textContent,elapsed(99)+' so far');
+  assert.equal(rows[2].node,row,'no body rebuild');assert.equal(f.el('history-viewport').scrollTop,scroll,'ticking never moves the reading position');
+  assert.equal(f.requests.length,reads,'ticking never makes a read');
+  assert.match(b.title,/^Running for /);
+  // Completion: the stored call → its frozen total from the stored timestamps; the other keeps running.
+  const done=clone(page.rows[2]);done.calls[0]={...done.calls[0],status:'stored',resultTime:99,outputBytes:0};page.updates.push(done);
+  f.advance();await f.api.poll();await f.flush();
+  assert.deepEqual(timerRunning(rows),['c'],'a completed call is no longer running');
+  assert.equal(timerNode(rows[2],'b').textContent,'4.0s');assert.equal(timerNode(rows[2],'b').hidden,false);
+  assert.equal(timerNode(rows[2],'b').dataset.running,'false');
+  f.advance(30000);f.api.tickCallTimers();
+  assert.equal(timerNode(rows[2],'b').textContent,'4.0s','a finished call never keeps ticking');
+  assert.equal(timerNode(rows[2],'c').textContent,'','the clock itself stops a stale running claim without waiting for classify');
+  // Idle: no running claim, and a call with no stored result shows no invented duration.
+  page.busy=false;f.advance();await f.api.poll();await f.flush();
+  assert.deepEqual(timerRunning(rows),[]);assert.equal(timerNode(rows[2],'c').textContent,'');assert.equal(timerNode(rows[2],'c').hidden,true);
+  // Unknown busy is unknown, never busy.
+  page.busy=null;f.advance();await f.api.poll();await f.flush();
+  assert.deepEqual(timerRunning(rows),[]);assert.match(f.el('history-activity').textContent,/activity unknown/);
+  // A busy fact older than its read window is stale evidence.
+  page.busy=true;f.advance();await f.api.poll();await f.flush();assert.deepEqual(timerRunning(rows),['c']);
+  f.advance(16000);f.api.classify();assert.deepEqual(timerRunning(rows),[],'a stale busy fact stops the clock');
+  // A failed observation never keeps a call yellow.
+  page.busy=true;f.advance();await f.api.poll();await f.flush();assert.deepEqual(timerRunning(rows),['c']);
+  f.api.state.observationError='fixture read failed';f.api.classify();
+  assert.deepEqual(timerRunning(rows),[],'a failed read is unknown, not running');
+});
+
+test('a running call with a missing or unusable start stays yellow but never invents elapsed time; a stored total with no stored start stays blank',async()=>{
+  const page=timerPage([timerRow(0,[timerCall('nostart',null),timerCall('future',200)])]);
+  const f=fixture({oc:ocServer({[SID]:page})});await f.api.openOpenCode(SID);await f.flush(); // now 100 s: before the 200 s start
+  const rows=resident(f);
+  assert.deepEqual(timerRunning(rows),['nostart','future'],'status and busy still make both yellow');
+  for(const [id,title] of [['nostart',/start time is not recorded/],['future',/elapsed time is unavailable/]]) {
+    const node=timerNode(rows[0],id);
+    assert.equal(node.textContent,'');assert.equal(node.hidden,true,'no number without a usable start');assert.match(node.title,title);
+  }
+  // A stored total cannot be computed from a start the records do not carry.
+  const done=clone(page.rows[0]);done.calls[0]={...done.calls[0],status:'stored',resultTime:250};page.updates.push(done);
+  f.advance();await f.api.poll();await f.flush();
+  const stored=timerNode(rows[0],'nostart');assert.equal(stored.textContent,'');assert.equal(stored.hidden,true);assert.equal(stored.title,'');
+});
+
+test('current-tool strip lists every open parallel call even outside the resident window and survives a last-sibling completion',async()=>{
+  const earlier=timerCall('earlier',90),last=timerCall('last',99),page=timerPage([timerRow(5,[last])]);
+  page.extra={runningCalls:[earlier,last]};
+  const f=fixture({oc:ocServer({[SID]:page})});await f.api.openOpenCode(SID);await f.flush();
+  const strip=f.el('running-tools');assert.equal(strip.hidden,false);assert.equal(find(strip,'running-tool').length,2);
+  assert.match(strip.textContent,/10s so far/);assert.equal(resident(f).length,1,'current summary does not inject history rows');
+  const first=find(strip,'running-tool')[0];f.advance(2000);f.api.tickCallTimers();assert.equal(find(strip,'running-tool')[0],first);assert.match(first.textContent,/12s so far/);
+  page.extra.runningCalls=[earlier];page.updates=[timerRow(5,[{...last,status:'stored',resultTime:101}])];
+  f.advance();await f.api.poll();await f.flush();assert.equal(find(strip,'running-tool').length,1);assert.equal(find(strip,'running-tool')[0],first);
+  page.busy=false;page.extra.runningCalls=[];f.advance();await f.api.poll();await f.flush();assert.equal(strip.hidden,true);
+});
+
+// Independent OpenCode activity and foreground helper badges (desktop and phone Programs).
+test('current activity remains visible while the conversation history read is unavailable',async()=>{
+  const c=timerCall('independent',95),f=fixture({activity:()=>({schemaVersion:1,backend:'opencode',status:'complete',observedAt:f.now()/1000,
+    active:[SID],sessions:[{id:SID,toolStatus:'complete',runningCalls:[c]}]})});
+  f.api.state.session=f.api.openCodeSession(SID);f.api.state.observationError='history index is still loading';
+  await f.api.pollOpenCodeActivity();f.api.tickCallTimers();f.api.activity();
+  assert.equal(f.el('running-tools').hidden,false);assert.match(f.el('running-tools').textContent,/5s so far/);
+  assert.match(f.el('history-activity').textContent,/OpenCode · busy/);assert.equal(ocReads(f).length,0);
+});
+test('fast activity beats stale inventory, names every blocking helper and links without targeting; completed waits disappear',async()=>{
+  const lead='ses_waitlead001',a='ses_waithelperA',b='ses_waithelperB';
+  const ocRows=[ocRow(lead,{busy:false,title:'lead'}),ocRow(a,{kind:'helper',parentSeat:lead,title:'helper A',socket:'[ap:HELPAA]'}),ocRow(b,{kind:'helper',parentSeat:lead,title:'helper B'})];
+  let calls=[{name:'shell',status:'pending-or-missing',time:95,command:`set +e; bash '/work/oc_seat.sh' wait '${a}' --max 540`},
+    {name:'shell',status:'pending-or-missing',time:96,command:`env -u TOKEN timeout 600 bash /work/oc.sh seat wait "${b}" --max 540`},
+    {name:'shell',status:'pending-or-missing',time:96,command:`printf '%s' 'bash /work/oc_seat.sh wait ses_notawait1'; # oc.sh seat wait ses_comment1`}],active=[lead,a,b];
+  const f=fixture({ocRows,oc:ocServer({[a]:fixturePage()}),activity:()=>({schemaVersion:1,backend:'opencode',status:'complete',observedAt:f.now()/1000,active,sessions:[{id:lead,runningCalls:calls,toolStatus:'complete'}]})});
+  await f.api.ocList();await f.api.pollOpenCodeActivity();
+  const leadRow=()=>find(f.el('sessions-list'),'oc-item').find(n=>n.children[0].title.includes(lead));
+  assert.equal(leadRow().classList.contains('active'),true,'fast active map wins over cached busy=false');
+  const flag=find(leadRow(),'waiting-flag')[0];assert.equal(flag.textContent,'🔔 Waiting on helper');
+  assert.match(flag.title,/helper A/);assert.match(flag.title,/helper B/);assert.match(flag.title,/socket \[ap:HELPAA\]/);
+  assert.match(flag.title,/blocking foreground wait/);assert.doesNotMatch(flag.title,/not blocking/);
+  assert.doesNotMatch(flag.title,/ses_notawait1|ses_comment1/,'quoted examples/comments are not executing waits');
+  const links=find(leadRow(),'wait-target');assert.equal(links.length,2);links[0].onclick();await f.flush();
+  assert.equal(f.api.state.session.id,a);assert.equal(f.api.state.target,null);
+  calls=[];f.advance(2000);await f.api.pollOpenCodeActivity();
+  assert.equal(find(leadRow(),'waiting-flag').length,0,'wait badge gone as soon as calls settle, even if model continues');
+  assert.equal(leadRow().classList.contains('active'),true);
+  active=[];f.advance(2000);await f.api.pollOpenCodeActivity();
+  assert.equal(leadRow().classList.contains('active'),false);assert.match(leadRow().textContent,/idle/);
+});
+
+test('activity failure and stale cache say unknown, never idle or a timeless spinner; newer conversation evidence can still win',async()=>{
+  const sid='ses_statuslead1';let response,fail=false;
+  const f=fixture({ocRows:[ocRow(sid)],activity:()=>{if(fail)throw new Error('backend down');return response;}});
+  response={schemaVersion:1,backend:'opencode',status:'complete',observedAt:f.now()/1000,active:[sid],sessions:[]};
+  await f.api.ocList();await f.api.pollOpenCodeActivity();
+  assert.equal(f.api.ocEvidence({id:sid}).busy,true);
+  f.advance(16000);f.api.inventory();assert.equal(f.api.ocEvidence({id:sid}).busy,null);
+  let row=find(f.el('sessions-list'),'oc-item')[0];assert.match(row.textContent,/activity unknown/);assert.doesNotMatch(row.textContent,/ · idle/);
+  response.observedAt=f.now()/1000;response.stale=true;response.error='refresh failed';await f.api.pollOpenCodeActivity();
+  assert.equal(f.api.ocEvidence({id:sid}).busy,null,'server stale flag beats a recently received response');
+  delete response.stale;delete response.error;await f.api.pollOpenCodeActivity();assert.equal(f.api.ocEvidence({id:sid}).busy,true);
+  fail=true;await f.api.pollOpenCodeActivity();assert.equal(f.api.ocEvidence({id:sid}).busy,null);
+  f.api.state.session={backend:'opencode',id:sid};f.api.state.ocObservedAt=f.now()+1;f.api.state.ocBusyFact=false;
+  assert.equal(f.api.ocEvidence({id:sid}).busy,false,'newer independent conversation read wins');
+});
+
+test('Refresh requests fast activity immediately and repeats a click during its in-flight read; phone helper links open read-only Chat',async()=>{
+  const lead='ses_phonewait01',helper='ses_phonehelp01';let release,requests=0;
+  const response=()=>({schemaVersion:1,backend:'opencode',status:'complete',observedAt:f.now()/1000,active:[lead],sessions:[{id:lead,toolStatus:'complete',runningCalls:[{command:'bash /a/oc_seat.sh wait '+helper}]}]});
+  const f=fixture({phone:true,ocRows:[ocRow(lead),ocRow(helper,{kind:'helper',parentSeat:lead,title:'named helper'})],activity:()=>{requests++;return requests===1?new Promise(resolve=>release=()=>resolve(response())):response();}});
+  await f.api.ocList();const first=f.api.pollOpenCodeActivity();await f.flush();
+  await f.api.pollOpenCodeActivity(true);assert.equal(requests,1);release();await first;await f.flush();assert.equal(requests,2);
+  const row=find(f.el('sessions-list'),'oc-item').find(n=>n.children[0].title.includes(lead)),link=find(row,'wait-target')[0];
+  assert.match(link.textContent,/named helper/);link.onclick();
+  assert.equal(f.messages.at(-1).type,'open-session');assert.equal(f.messages.at(-1).session.id,helper);
+  assert.equal(f.api.state.session,null);assert.equal(f.requests.some(([u])=>u.includes('/inspect') || u.includes('/send')),false);
 });
 
 // ---------------------------------------------------------------- 8 · the phone stays as it was

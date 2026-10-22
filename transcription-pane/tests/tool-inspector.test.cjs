@@ -397,6 +397,26 @@ test('round 9a: the head row shows the call date and time in ET and how long it 
   h.mailbox(nativeMail()); h.response(timed); await h.api.pollInspection();
   assert.equal(h.el('inspector-time').textContent, '· 2026-10-15 16:10:03 ET · took 2h 05m 10s');
 });
+test('an unsettled inspector record labels elapsed since call, not process liveness, then freezes its stored total', async () => {
+  const f = fixture(), start = Date.UTC(2026, 9, 15, 20, 10, 3);
+  f.advance(start - 10000 + 5000); // the fake clock is five seconds after the part's stored start
+  f.response(record({ status: 'running', input: {}, output: null, time: { start } })); await f.api.pollInspection();
+  assert.equal(f.api.state().terminal, false);
+  assert.equal(f.el('inspector-time').textContent, '· 2026-10-15 16:10:03 ET · 5s since call · no result recorded');
+  const reads = f.reads.length;
+  f.advance(2000); f.api.render(); // the once-a-second tick repaints this one line only
+  assert.equal(f.el('inspector-time').textContent, '· 2026-10-15 16:10:03 ET · 7s since call · no result recorded');
+  assert.equal(f.reads.length, reads, 'the elapsed tick never reads the record again');
+  // The part's own stored end freezes the total; a terminal call never ticks.
+  f.response(record({ status: 'completed', input: {}, output: 'x', time: { start, end: start + 65000 } })); await f.api.readInspection();
+  assert.equal(f.api.state().terminal, true);
+  assert.equal(f.el('inspector-time').textContent, '· 2026-10-15 16:10:03 ET · took 1m 05s');
+  f.advance(30000); f.api.render();
+  assert.equal(f.el('inspector-time').textContent, '· 2026-10-15 16:10:03 ET · took 1m 05s', 'a finished call keeps its stored total');
+  // An unknown start keeps the line blank, as before.
+  const g = fixture(); g.response(record({ status: 'running', input: {} })); await g.api.pollInspection();
+  assert.equal(g.el('inspector-time').textContent, '', 'no start is no invented time');
+});
 test('callTimeText: Eastern date and time (EST in winter), durations from tenths of a second to hours, no duration without a sane end', () => {
   const { api } = fixture(), t = Date.UTC(2026, 0, 2, 3, 4, 5), say = (end) => api.callTimeText(t, end);
   assert.equal(say(null), '2026-01-01 22:04:05 ET');

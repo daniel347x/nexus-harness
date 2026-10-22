@@ -11,7 +11,7 @@
   const sourceChoice = { input: new Set(), output: new Set() };
   const { rawMembers, toolSnapshotText, bytes, size, SIZE_NOTE, emphasizeToolSize } = opcToolText;
   // Pretty JSON, Readable text, Markdown and the painter, shared with the phone page.
-  const { snapshotViews, regionView, paint, forget } = opcToolReading;
+  const { snapshotViews, regionView, paint, forget, callTimeText, elapsedText, isRunningStatus } = opcToolReading;
   const sizeLabels = new WeakMap();
   let cursor = null, selected = null, snapshot = null, generation = 0;
   let polling = false, nextRead = 0, failures = 0, terminal = false, disconnected = false;
@@ -53,6 +53,19 @@
     $('inspector-note').textContent = text;
     $('inspector-note').classList.toggle('error', error);
   }
+  // The call's own time (the time the conversation shows) in Eastern time, then how long it took when
+  // the stored records carry its result's time. An unsettled record gets elapsed-since-call, explicitly
+  // not a process-liveness claim: a crash can leave a stored running part without its terminal event.
+  function paintTime(now = Date.now()) {
+    if (!snapshot) return;
+    const stamp = callTimeText(snapshot.time, NaN);
+    const running = !terminal && !disconnected && !failures && now-snapshot.observedAt<=15000 && isRunningStatus(snapshot.status);
+    const elapsed = running ? elapsedText(snapshot.time, now) : '';
+    const line = stamp ? (running ? stamp + (elapsed ? ' · ' + elapsed + ' since call · no result recorded' : '') :
+      callTimeText(snapshot.time, snapshot.endTime)) : '';
+    const shown = line && '· ' + line;
+    if ($('inspector-time').textContent !== shown) $('inspector-time').textContent = shown;
+  }
   function render() {
     if (!snapshot) return;
     for (const kind of ['input', 'output']) {
@@ -77,10 +90,7 @@
       $('inspector-pretty-' + kind).title = pretty[kind] ? `Showing ${reason}; copy always uses original text` : 'Showing original text; copy always uses original text';
     }
     $('inspector-artifact-read').hidden = snapshot.backend !== 'claude' || !snapshot.artifactRef;
-    // The call's own time (the time the conversation shows) in Eastern time, and how long it took when
-    // the stored records carry its result's time too; unknown stays blank.
-    const time = opcToolReading.callTimeText(snapshot.time, snapshot.endTime);
-    if ($('inspector-time').textContent !== (time && '· ' + time)) $('inspector-time').textContent = time && '· ' + time;
+    paintTime();
   }
 
   function sameNativeIdentity(a, b) {
@@ -197,7 +207,7 @@
   //   id=opc-pane@readInspection,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Read exact raw snapshots/shared UTF-8 sizes with bounded cached views; only explicit host-live selected calls poll through partial/final, history and settled calls stop.,
+  //   comment=Read exact snapshots/shared UTF-8 sizes with cached views; explicit host-live calls poll through partial/final and history/settled calls stop. Timestamp each good read for the qualified elapsed-since-call caption: an unsettled record is not proof of live process execution.,
   // ]
   async function readInspection() {
     if (!selected || disconnected || terminal || Date.now() < nextRead || recordController) return;
@@ -216,7 +226,7 @@
       const inputText = rawSnapshot.input, outputText = rawSnapshot.output;
       if (new TextEncoder().encode(inputText + outputText).length > SNAPSHOT_LIMIT) throw new Error('Selected input/output exceeds the 8 MiB snapshot limit; nothing cropped');
       // Views budgeted for every pretty/readable/raw combination, computed once per snapshot.
-      snapshot = { ...rawSnapshot, views: snapshotViews(inputText, outputText) };
+      snapshot = { ...rawSnapshot, observedAt:Date.now(), views: snapshotViews(inputText, outputText) };
       // Only explicit host projection permits polling a selected live call.
       // Missing transcript output never implies native activity; history stops.
       terminal = native ? (!rawSnapshot.live || rawSnapshot.terminal) :
@@ -317,5 +327,7 @@
   document.addEventListener('selectionchange', render);
   document.addEventListener('visibilitychange', () => { void pollInspection(); });
   setInterval(() => { void pollInspection(); }, 700);
+  // The head row's live elapsed time ticks once a second in place, independent of reads.
+  setInterval(() => { if (!document.hidden) paintTime(); }, 1000);
   void pollInspection();
 })();

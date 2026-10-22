@@ -211,7 +211,7 @@
     // Its refresh: only open glances, one read each, and an unchanged answer redraws nothing.
     const glanceNode=cg();api.state.glanceNextPoll=0;await api.pollGlances();
     check('glance parity: the open glance re-reads on its own; an unchanged answer (its read timing aside) leaves the drawn glance in place',
-      claudeGlances.length===2&&cg()===glanceNode&&api.state.glanceNextPoll>Date.now()+10000);
+      claudeGlances.length===2&&cg()===glanceNode&&api.state.glanceNextPoll>Date.now()+3000);
     w.fixture.claudeGlance={...w.fixture.claudeGlance,lastAt:2030,read:{mode:'growth',bytes:900,window:1900,size:4000900,ms:0.4},
       call:{name:'Edit',status:'pending-or-missing',open:true,time:Date.now()/1000-65,resultTime:null,previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['file_path',{kind:'string',characters:6,jsonCharacters:8,head:'/a.txt',tail:'/a.txt'}]]}}}};
     await api.pollGlances();
@@ -226,6 +226,8 @@
     leadItem().querySelector(':scope > .session-glance-chip').click();await sleep(50);
     check('glance parity: the 💬 closes it, and a closed glance is never read again',!cg()&&(api.state.glanceNextPoll=0,await api.pollGlances(),claudeGlances.length===3));
     // The OpenCode glance shows its call the same way (its busy fact decides running).
+    // This assertion exercises a pre-activity server's legacy glance shape; fast activity is tested separately.
+    api.state.ocActivity=null;api.state.ocActivityNextPoll=Date.now()+60000;
     const ocCallFetch=w.fetch;w.fetch=async(url,opts)=>String(url).startsWith('/api/opencode/glance')?new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'complete',id:'ses_glance0001',busy:true,
       messages:[{role:'assistant',time:2006,chars:9,text:'all done.'}],call:{name:'bash',status:'pending-or-missing',open:true,time:Date.now()/1000-8.2,resultTime:null,
       previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['command',{kind:'string',characters:9,jsonCharacters:11,head:'pytest -q',tail:'pytest -q'}]]}}}})):ocCallFetch(url,opts);
@@ -233,7 +235,7 @@
     const ocCall=d.querySelector('.oc-glance .glance-call');
     check('glance parity: the OpenCode glance shows its running call the same way, its time so far',
       ocCall?.dataset.state==='running'&&ocCall.querySelector('.glance-call-name').textContent==='bash'&&ocCall.querySelector('.glance-call-preview').textContent.includes('pytest -q')&&
-      /^8\.\ds so far$/.test(ocCall.querySelector('.glance-call-time').textContent));
+      /^8s so far$/.test(ocCall.querySelector('.glance-call-time').textContent));
     w.fetch=oldFetch;
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);

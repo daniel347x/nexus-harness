@@ -383,6 +383,27 @@
       !took.hidden&&took.textContent==='1m 23s'&&tookBox.className==='m-tool-sizes'&&tookBox.firstElementChild===took&&
       took.getBoundingClientRect().right<=inSize.getBoundingClientRect().left&&Math.abs(took.getBoundingClientRect().top-inSize.getBoundingClientRect().top)<2&&
       w.getComputedStyle(took).fontSize==='11.5px'&&inSize.textContent.startsWith('in '));
+    // Dan: while a tool executes on the phone he must see it and how long, not only its spinner.
+    phoneFixture.live={native_session_state:'running',primary_turn_open:true};await api.observeState();
+    const runStart=(phoneFixture.now-5000)/1000;
+    const runEvent=event(900,'assistant','A tool is running now.',{calls:[{...call('tick-tool','TICK_INPUT'),time:runStart}]});
+    phoneFixture.eventQueue.push({events:[runEvent]});await api.readChat();await sleep(60);
+    const runArticle=el('messages').lastElementChild,runTool=runArticle.querySelector('.m-tool'),runTook=runTool.querySelector('.m-took');
+    check('a pending call in a working Manager is yellow on the phone too, with its elapsed time so far',
+      runTool.classList.contains('running')&&!runTook.hidden&&runTook.textContent==='5s so far'&&
+      w.getComputedStyle(runTool).backgroundColor==='rgba(233, 196, 121, 0.16)');
+    phoneFixture.now+=2000;await sleep(1100);
+    check('the elapsed time ticks once a second in place on the same row, without touching the scroll position',
+      el('messages').lastElementChild===runArticle&&runArticle.querySelector('.m-tool')===runTool&&runTook.textContent==='7s so far'&&api.state.follow);
+    phoneFixture.live={native_session_state:'idle',primary_turn_open:false};await api.observeState();await api.readChat();
+    check('a Manager that goes idle stops claiming the call runs and shows no invented duration',
+      !runTool.classList.contains('running')&&runTook.hidden&&runTook.textContent==='');
+    phoneFixture.live={native_session_state:'running',primary_turn_open:true};await api.observeState();await api.readChat();
+    check('busy again restores the yellow row and its elapsed time',runTool.classList.contains('running')&&runTook.textContent==='7s so far');
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[{...runEvent,calls:[{...runEvent.calls[0],status:'stored',outputBytes:3,resultTime:runStart+4}]}]});await api.readChat();
+    check('a completed call freezes its stored total and drops the yellow treatment',
+      !runTool.classList.contains('running')&&!runTook.hidden&&runTook.textContent==='4.0s');
+    phoneFixture.live={native_session_state:'idle',primary_turn_open:false};await api.observeState();
     phoneFixture.eventQueue.push({events:[event(200,'assistant','',{calls:[call('tool','ONLY_TOOL_TAIL')]})]},
       {events:[event(198,'user','Earlier latest question.'),event(199,'assistant','Earlier latest **answer**.')],hasMore:true,nextCursor:'already-seen-tail'});
     await api.selectManager(A.executionId);await until(()=>el('messages').textContent.includes('Earlier latest answer.'));
@@ -404,7 +425,7 @@
     phoneFixture.firstPage={events:[event(0,'user','FIRST_PROMPT: you are the **Manager**.'),event(1,'assistant','First reply.')],hasMore:true,nextCursor:'after-first-page'};
     const beforeFirst=phoneFixture.requests.length;firstButton.click();await until(()=>el('messages').textContent.includes('FIRST_PROMPT'));
     const firstReads=phoneFixture.requests.slice(beforeFirst).filter(([u])=>u.startsWith('/api/claude/events')&&!u.includes('9007199254740991'));
-    check('⤒ First reads one page from fromSeq 0 with no cursor and shows the very first message, scrolled to the top ['+firstReads.map(([u])=>u).join(' | ')+']',
+    check('⤒ First reads one page from fromSeq 0 with no cursor and shows the very first message, scrolled to the top ['+firstReads.map(([u])=>u).join(' | ')+'] '+JSON.stringify({rows:el('messages').querySelectorAll('article').length,top:el('conversation').scrollTop,pressed:firstButton.getAttribute('aria-pressed'),latestHidden:el('latest').hidden,follow:api.state.follow,next:api.state.chat.next,status:el('read-status').textContent}),
       firstReads.length===1&&firstReads[0][0].includes('fromSeq=0')&&!firstReads[0][0].includes('cursor=')&&el('messages').querySelectorAll('article').length===2&&
       el('messages').firstElementChild.textContent.includes('FIRST_PROMPT')&&el('conversation').scrollTop===0&&firstButton.getAttribute('aria-pressed')==='true'&&
       !el('latest').hidden&&!api.state.follow&&!api.state.chat.next&&el('read-status').textContent.startsWith('First messages'));

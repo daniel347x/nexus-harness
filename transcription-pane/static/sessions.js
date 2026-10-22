@@ -11,9 +11,11 @@
   // Program tree: PROGRAM_PAGE programs per group behind its "show more"; expander choices (program,
   // Conductor, seat) persist by stable key; OpenCode program rows refresh every OC_POLL_MS on their own.
   const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 1000, OC_POLL_MS = 15000;
+  // Busy/tool evidence must not wait for the full inventory's background scan.
+  const OC_ACTIVITY_MS = 2000, OC_EVIDENCE_MS = 15000;
   // A row's glance (💬, either backend) is read when it opens, then again every GLANCE_POLL_MS while it stays open (at
   // most GLANCE_POLL_MAX open glances, one read at a time); never as part of the list's own reads.
-  const GLANCE_POLL_MS = 15000, GLANCE_POLL_MAX = 8, CLAUDE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+  const GLANCE_POLL_MS = 5000, GLANCE_POLL_MAX = 8, CLAUDE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   const SIDEBAR_SECTIONS = 'pane_sidebar_sections';
   // "Open in CodeNomad": the request's state is read every FOCUS_POLL_MS until it is done, failed or expired.
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
@@ -47,6 +49,7 @@
     const sidebarOnly=doc.body?.dataset?.view === 'programs';
     const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
     const origin = view?.origin || view?.location?.origin;
+    const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),doc);
     const state = { session:null, scope:null, leaf:null, epoch:null, target:null, generation:0, listGeneration:0,
       listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false, startKey:undefined, abort:null, loading:false, loadingMode:null,
       pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, rowsAhead:null, indexingContinuation:null, firstCursor:null,
@@ -56,10 +59,11 @@
       inventory:[], listWindowDays:null, liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
-      hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0,
+      hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
+      ocActivity:null, ocActivityBusy:false, ocActivityNextPoll:0, ocActivityAgain:false,
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
@@ -214,17 +218,17 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Selected-session activity and ticking event age from explicit host observations only, with the bounded last-call context figure attached; history/offline stay unknown and silence never drives controls. An OpenCode conversation shows only its page's busy fact (OpenCode · busy / idle / activity unknown), the age of the last good read and a failed read; no host state is inferred.,
+    //   comment=Selected-session activity and last-observation age; OpenCode uses its timestamped busy fact only while fresh and readable, otherwise explicit unknown with the last read age. Claude keeps its host-observed activity/context, and no display state drives controls.,
     // ]
     function activity(now=Date.now()) {
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
       if(isOpenCode(row)) {
-        const busy=state.ocBusyFact,at=state.ocObservedAt;
+        const fact=ocEvidence(row),at=fact.at ?? state.ocObservedAt,busy=fact.busy;
         const age=Number.isFinite(at)?Math.max(0,Math.floor((now-at)/1000))+' s ago':'not read yet';
         const label='OpenCode · '+(busy===true?'busy':busy===false?'idle':'activity unknown')+
-          (state.observationError?' · last read failed: '+String(state.observationError).slice(0,160)+' · last good read '+age:' · read '+age)+' · view only';
-        text(banner,label);banner.dataset.state=state.observationError?'unknown':busy===true?'busy':busy===false?'idle':'unknown';
+          (fact.error?' · last read failed: '+String(fact.error).slice(0,160)+' · last good read '+age:' · read '+age)+' · view only';
+        text(banner,label);banner.dataset.state=busy===true?'busy':busy===false?'idle':'unknown';
         contextGauge();banner.dataset.context='none';banner.title='OpenCode reports only busy or idle; following reads it every '+(busy===true?'second':'3 seconds')+'.';
         return;
       }
@@ -273,7 +277,8 @@
     function sessionStatus(row,inProgram=false) {
       if(isOpenCode(row))return 'opencode · '+(row.busy===true?'busy':row.busy===false?'idle':'activity unknown')+' · view only';
       return `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`+
-        (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for Manager-Session-'+row.managerSession:'');
+        (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for Manager-Session-'+row.managerSession:'')+
+        (hostActivityFailure(row)?' · activity last known (host read failed)':'');
     }
     // A row's name without the title prefixes the oc_* scripts write ("[ap:CORE]-001 ▸ ⚡ quick worker ·", a
     // programless quick fork's "Manager-Session-NNN ▸ ⚡ quick fork worker ·"): the tree, the breadcrumb or
@@ -296,7 +301,7 @@
     function nameLine(roleName,name,waiting=null,waitingText='waiting') {
       const line=element('span',undefined,'session-name'),word=element('span',(ROLE_BADGE[roleName] || 'Unknown')+':','role-word');
       word.dataset.role=roleName;line.append(word,element('span',name,'name-text'));
-      // Waiting: its turn is closed but something it started is still running; distinct from the busy spinner.
+      // Background Waiting is distinct from busy; a foreground helper-wait flag can accompany the spinner.
       if(waiting){const flag=element('span',waitingText,'waiting-flag');flag.title=waiting;line.append(flag);}
       return line;
     }
@@ -436,6 +441,12 @@
           state.parentLive && (state.parentLiveAt||0)>=at)return {...listed,...state.parentLive};
       return listed;
     }
+    function hostActivityFailure(row) {
+      const failed=state.hostActivityFailure;if(row?.source!=='host' || !failed)return null;
+      const selected=state.session?.sessionRef===row.sessionRef?state.liveStateAt || 0:0;
+      const parent=identityOf(state.childParent)===identityOf(row)?state.parentLiveAt || 0:0;
+      return Math.max(state.inventoryAt || 0,state.hostActivity.get(row.executionId)?.at || 0,selected,parent)>failed.at?null:failed.error;
+    }
     // @beacon[
     //   id=opc-pane@activeNow,
     //   slice_labels=opc-pane,
@@ -470,31 +481,115 @@
     //   id=opc-pane@WAIT_RECOGNISERS,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Recorded-command wait recognisers: one line per script; waitsOf reads the same fresh host registry as the background count, never descriptions.,
+    //   comment=Owned-script wait recognisers shared by Claude background tasks and OpenCode foreground calls; commandWaits follows literal executable argv and common shell/env/timeout wrappers (not echoed examples), quoted paths/IDs work, and foreground helper waits stay busy rather than claiming a nonblocking doorbell.,
     // ]
     const WAIT_RECOGNISERS=Object.freeze([
-      {kind:'doorbell', flag:'🔔 Doorbell', pattern:/\boc(?:_seat\.sh\s+wait|\.sh\s+seat\s+wait)\s+((?:cc-|ses_)[A-Za-z0-9_-]+)/, note:'not blocking: wakes when that session stops'},
-      {kind:'map-refresh', flag:'🗺️ Map refresh', pattern:/\boc_map_refresh\.sh\s+["']?([0-9A-Fa-f-]{8,36})/, note:'the governed source-map refresh'},
+      {kind:'doorbell', flag:'🔔 Doorbell', pattern:/\boc(?:_seat\.(?:sh|py)["']?\s+wait|\.sh["']?\s+seat\s+wait)\s+["']?((?:cc-|ses_)[A-Za-z0-9_-]+)/, note:'not blocking: wakes when that session stops'},
+      {kind:'map-refresh', flag:'🗺️ Map refresh', pattern:/\boc_map_refresh\.sh["']?\s+["']?([0-9A-Fa-f-]{8,36})/, note:'the governed source-map refresh'},
     ]);
+    // Identify our executable argv, not an echoed command or a test fixture string. This is a
+    // display recogniser, not a shell evaluator: dynamic variables simply have no named target.
+    function commandWaits(command) {
+      const found=[],segments=[];let words=[],word='',quote=null,started=false;
+      const token=()=>{if(started)words.push(word);word='';started=false;};
+      const segment=()=>{token();if(words.length)segments.push(words);words=[];};
+      for(let i=0;i<command.length;i++) {
+        const c=command[i];
+        if(c==='\\' && quote!=="'" && i+1<command.length){word+=command[++i];started=true;continue;}
+        if(quote){if(c===quote)quote=null;else word+=c;continue;}
+        if(c==='"' || c==="'"){quote=c;started=true;continue;}
+        if(c==='#' && !started){while(i<command.length && command[i]!=='\n')i++;segment();continue;}
+        if(';|&()\n'.includes(c)){segment();continue;}
+        if(/\s/.test(c)){token();continue;}
+        word+=c;started=true;
+      }
+      segment();
+      const base=s=>String(s || '').split(/[\\/]/).at(-1),assignment=s=>/^[A-Za-z_]\w*=/.test(s || '');
+      for(let args of segments) {
+        args=[...args];while(assignment(args[0]) || ['do','then','exec','command'].includes(args[0]))args.shift();
+        if(base(args[0])==='env') {
+          args.shift();while(args.length && (args[0].startsWith('-') || assignment(args[0]))) {
+            const flag=args.shift();if(['-u','--unset','-C','--chdir'].includes(flag))args.shift();
+          }
+        }
+        if(base(args[0])==='timeout') {
+          args.shift();while(args[0]?.startsWith('-')){const flag=args.shift();if(['-s','--signal','-k','--kill-after'].includes(flag))args.shift();}
+          args.shift();
+        }
+        if(['bash','sh','python','python3'].includes(base(args[0]))) {
+          args.shift();let nested=false;
+          while(args[0]?.startsWith('-')){const flag=args.shift();if(/^-[a-z]*c[a-z]*$/.test(flag)){nested=true;break;}}
+          if(nested){if(args[0] && args[0]!==command)found.push(...commandWaits(args[0]));continue;}
+        }
+        const executable=base(args[0]);if(!['oc.sh','oc_seat.sh','oc_seat.py','oc_map_refresh.sh'].includes(executable))continue;
+        const invocation=[executable,...args.slice(1)].join(' ');
+        for(const recogniser of WAIT_RECOGNISERS){const match=invocation.match(recogniser.pattern);if(match)found.push({recogniser,match});}
+      }
+      return found;
+    }
     function waitsOf(row) {
       if(row?.source!=='host')return [];
       const tasks=liveOf(row).background_tasks;
       if(!tasks || typeof tasks!=='object' || Array.isArray(tasks) || tasks.status)return [];
       return Object.values(tasks).map(task=>{
         const command=typeof task?.tool_input?.command==='string'?task.tool_input.command:'';
-        const recogniser=WAIT_RECOGNISERS.find(r=>r.pattern.test(command)) || null;
-        return {task,recogniser,match:recogniser?command.match(recogniser.pattern):null};
+        const recognised=commandWaits(command)[0];
+        return {task,recogniser:recognised?.recogniser || null,match:recognised?.match || null};
       });
     }
-    // OpenCode knows only busy/idle (/api/session/active): a parent reads idle while its subagents
-    // run, so its "waiting" is a best guess from a busy session under it.
-    function ocBusy(it) { return it.row.busy===true && !state.oc.stale; }
+    // Newer evidence wins, never the completion time of the slow inventory request. Unknown is
+    // not idle: keep the last observation available on hover, but don't spin it forever.
+    function ocEvidence(row) {
+      const a=state.ocActivity,now=Date.now();let fact=null;
+      if(a){const detail=a.sessions.get(row.id);fact={busy:a.active.has(row.id),at:a.observedAt,error:a.error,calls:detail?.toolStatus==='unavailable'?null:detail?.runningCalls || [],toolStatus:detail?.toolStatus};}
+      if(ocSelected(row.id) && Number.isFinite(state.ocObservedAt) && (!fact || state.ocObservedAt>=fact.at))
+        fact={busy:state.ocBusyFact,at:state.ocObservedAt,error:state.observationError,calls:state.ocRunningCalls || []};
+      if(!fact){const error=ocSelected(row.id) && state.observationError || state.oc.error;
+        return {busy:state.oc.stale || error?null:typeof row.busy==='boolean'?row.busy:null,calls:[],at:null,error};}
+      const stale=!!fact.error || !Number.isFinite(fact.at) || now-fact.at>OC_EVIDENCE_MS;
+      return {...fact,busy:stale?null:fact.busy,calls:stale?[]:fact.calls,stale};
+    }
+    function ocBusy(it) { return ocEvidence(it.row).busy===true; }
+    function blockingWaits(row) {
+      const fact=ocEvidence(row);
+      if(fact.busy!==true)return [];
+      return (Array.isArray(fact.calls)?fact.calls:[]).flatMap(call=>typeof call.command==='string'?commandWaits(call.command).map(wait=>({...wait,call,blocking:true})):[]);
+    }
+    function waitTarget(sid) {
+      const oc=state.oc.rows.find(r=>r.id===sid),row=state.inventory.find(r=>r.executionId===sid) || oc;
+      return {row,oc,name:row?(oc?shortTitle(row.title) || row.title || sid:displayName(row)):sid};
+    }
+    function waitDescription(wait) {
+      const {recogniser,match}=wait;
+      if(recogniser.kind==='map-refresh')return '🗺️ map refresh of folder '+match[1].slice(0,8)+(wait.blocking?' · blocking foreground call':'')+' · since '+(clock(wait.call?.time ?? wait.task?.started_at) || 'not recorded');
+      const sid=match[1],{row,oc,name}=waitTarget(sid),word=row?(oc?ROLE_BADGE[nodeRole({backend:'opencode',row})]:roleLabel(row)):'not listed';
+      const core=row?.lineage?.program || row?.program,free=!!state.tree?.byId.get(sid)?.home.forest;
+      return '🔔 waits on '+(row || wait.blocking?name:'not listed')+' · '+word+(wait.blocking?' · '+sid:'')+' · '+(core?'[ap:'+core+']':free?'no program':'program not recorded')+' · '+
+        (row?.socket?'socket '+row.socket:'socket not recorded')+' — '+(wait.blocking?'blocking foreground wait: this session stays busy until the command returns':recogniser.note);
+    }
+    // Separate links below the row, not interactive controls nested inside its open button.
+    function waitLinks(waits) {
+      const seen=new Set(),box=element('div',undefined,'session-waits');
+      for(const wait of waits) {
+        if(wait.recogniser?.kind!=='doorbell' || seen.has(wait.match[1]))continue;
+        const sid=wait.match[1];seen.add(sid);const {row,oc,name}=waitTarget(sid);
+        const link=element('span','↳ '+name,'wait-target');link.title=waitDescription(wait);
+        const open=sid.startsWith('ses_')?{backend:'opencode',id:sid,title:row?.title || sid,label:'OpenCode'}:row?claudeOpen(row,displayName(row)):null;
+        if(sidebarOnly && open) {
+          const chip=readChip(open,'↳ '+name,'wait-target');chip.title=link.title;box.append(chip);
+        } else {
+          if(open)pressable(link,()=>sid.startsWith('ses_')?void openOpenCode(oc || sid):void browse(row));
+          box.append(link);
+        }
+      }
+      return seen.size?box:null;
+    }
     const OC_WAITING_NOTE='OpenCode reports only busy or idle (/api/session/active): a parent can read idle while its background subagents run, so this "waiting" is a best guess from a busy session started under it.';
     // @beacon[
     //   id=opc-pane@sidebarActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Fresh per-render activity for every program, member, freestanding tree node, flat root and native child; visits children before parents and is the sole model for sidebar busy/waiting marks and hidden-descendant counts.,
+    //   comment=Fresh per-render activity for every program and session; OpenCode uses independent timestamped activity evidence (foreground waits stay busy), Claude uses host turn/task evidence; only a known-idle OpenCode parent may get the labelled child-wait inference.,
     // ]
     function sidebarActivity(tree,roots) {
       const map=new Map(),parents=new Set();
@@ -514,7 +609,7 @@
       };
       const visit=it=>{
         for(const child of it.children)visit(child);
-        const own=it.backend==='opencode' ? (ocBusy(it)?'busy':it.children.some(c=>c.backend==='opencode' && map.get(c.key).own!=='quiet')?'waiting':'quiet') :
+        const own=it.backend==='opencode' ? (ocBusy(it)?'busy':ocEvidence(it.row).busy===false && it.children.some(c=>map.get(c.key).own!=='quiet')?'waiting':'quiet') :
           activeNow(it.row)?'busy':waitingNow(it.row)?'waiting':'quiet';
         map.set(it.key,entry(own,sumKids(it.children),it.backend==='claude'?nativeAgents(it.row):0));
       };
@@ -935,6 +1030,32 @@
       inventory();
     }
     // @beacon[
+    //   id=opc-pane@pollOpenCodeActivity,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Two-second busy and foreground-call observations independent of the slow inventory; source timestamps prevent stale-cache spinners, failures say unknown, unchanged displayed facts do not rebuild the list, and a deliberate Refresh during an in-flight read is replayed once.,
+    // ]
+    async function pollOpenCodeActivity(force=false) {
+      if(state.ocActivityBusy){if(force)state.ocActivityAgain=true;return;}
+      state.ocActivityBusy=true;
+      const signature=()=>JSON.stringify(state.oc.rows.map(r=>{const f=ocEvidence(r);return [r.id,f.busy,f.calls,f.toolStatus,f.error || null];}));
+      const before=state.ocActivityShown ?? signature();
+      try {
+        const data=await json('/api/opencode/activity');
+        if(data?.schemaVersion!==1 || data.backend!=='opencode' || data.status!=='complete' || !Array.isArray(data.active) ||
+            !Array.isArray(data.sessions) || !Number.isFinite(data.observedAt))throw new Error(data?.error || 'OpenCode activity unavailable');
+        const at=data.observedAt*1000;
+        if(!state.ocActivity || at>=state.ocActivity.observedAt)state.ocActivity={active:new Set(data.active),
+          sessions:new Map(data.sessions.filter(r=>typeof r?.id==='string').map(r=>[r.id,r])),observedAt:at,error:data.stale?(data.error || 'OpenCode activity refresh failed'):null};
+      } catch(e) {
+        state.ocActivity={...(state.ocActivity || {active:new Set(),sessions:new Map(),observedAt:0}),error:String(e.message || e)};
+      } finally {
+        state.ocActivityBusy=false;state.ocActivityNextPoll=Date.now()+OC_ACTIVITY_MS;
+        const after=signature();state.ocActivityShown=after;if(force || before!==after)inventory();
+        if(state.ocActivityAgain){state.ocActivityAgain=false;void pollOpenCodeActivity();}
+      }
+    }
+    // @beacon[
     //   id=opc-pane@openCodeGlance,
     //   slice_labels=opc-pane,
     //   kind=ast,
@@ -954,8 +1075,8 @@
       try {
         const data=await json(claude?'/api/claude/glance?'+new URLSearchParams({uuid:id,...(prior.cwd?{cwd:prior.cwd}:{})}):'/api/opencode/glance?'+new URLSearchParams({id}));
         if(!data || data.schemaVersion!==1 || data.backend!==backend || (claude?data.uuid:data.id)!==id || (data.status==='complete' && !Array.isArray(data.messages)))throw new Error('invalid '+(claude?'Claude':'OpenCode')+' glance');
-        next=data.status==='complete'?{data}:{data:prior.data,error:data.error || 'unavailable'};
-      } catch(e) {next={data:prior.data,error:e.message};}
+        next=data.status==='complete'?{data,readAt:Date.now()}:{data:prior.data,readAt:prior.readAt,error:data.error || 'unavailable'};
+      } catch(e) {next={data:prior.data,readAt:prior.readAt,error:e.message};}
       finally {state.glanceBusy.delete(id);}
       const current=state.glances.get(id);if(!current)return; // closed meanwhile
       next.cwd=prior.cwd;state.glances.set(id,next);
@@ -990,7 +1111,8 @@
       }
       if(g.error)head.append(element('span',(claude?'Transcript unavailable: ':'OpenCode unavailable: ')+g.error+(d?' · showing the last glance':''),'glance-error'));
       else if(g.loading && !d)head.append(element('span','loading …'));
-      const busy=claude?who?.activity==='busy':d?.busy===true;
+      const current=!claude && state.ocActivity?ocEvidence({id}):null;
+      const busy=!g.error && (claude?who?.activity==='busy':current?current.busy===true:d?.busy===true);
       if(d)head.append(element('span',(claude?[who?.activity==='quiet' || !who?.activity?'idle':who.activity,modelName(d.model),d.lastAt?'latest record '+clock(d.lastAt):null]:
         [d.busy?'busy':'idle',d.outcome?'outcome '+d.outcome:null,d.agent,shortModel(d.model),dollars(d.cost),d.idleAt && !d.busy?'idle since '+clock(d.idleAt):null]).filter(Boolean).join(' · ')));
       box.append(head);
@@ -1004,7 +1126,10 @@
         if(!d.messages.length)list.append(element('div','(no text messages yet)','glance-who'));
         if(d.partial)list.append(element('div','(any earlier ones lie further back than a glance reads)','glance-who'));
         box.append(list);
-        if(d.call && typeof d.call==='object')box.append(glanceCall(d.call,busy));
+        const currentCalls=!claude && current?current.calls:!claude && Array.isArray(d.runningCalls)?d.runningCalls:null;
+        const calls=currentCalls?.length?currentCalls.map(c=>({...c,open:true})):d.call?[d.call]:[];
+        for(const call of calls)box.append(glanceCall(call,busy && (current?Array.isArray(currentCalls) && currentCalls.length>0:currentCalls===null || currentCalls.length>0),current?.at ?? g.readAt,id,!!current));
+        if(current?.toolStatus==='unavailable')box.append(element('div','Running tool details unavailable · busy/idle was read separately','glance-error'));
       }
       if(!sidebarOnly && !claude)box.append(focusLine(id,d));
       const foot=element('div',undefined,'glance-foot'),copy=element('span','⧉','glance-copy'),refresh=element('button','refresh','link');
@@ -1052,21 +1177,32 @@
     // The glance's tool call, either backend: the running one, else the latest; its name, the conversation row's own compact
     // preview (opcToolPreview) and its time as the row says it (opcToolReading.callDuration): the total for a finished
     // call, the time so far for one running now (no result yet while the session is busy), nothing when unknown.
-    function glanceCall(c,busy) {
+    function glanceCall(c,busy,readAt=Date.now(),glanceId=null,activity=false) {
       const box=element('div',undefined,'glance-call'),running=c.open===true && busy;
       const start=Number.isFinite(c.time)?c.time*1000:NaN,end=running?Date.now():Number.isFinite(c.resultTime)?c.resultTime*1000:NaN;
-      const took=globalThis.opcToolReading?.callDuration?.(start,end) || '',error=c.status==='error';
+      const took=(running?globalThis.opcToolReading?.elapsedText?.(start,end):globalThis.opcToolReading?.callDuration?.(start,end)) || '',error=c.status==='error';
       box.dataset.state=running?'running':c.open?'open':error?'error':'done';
       box.append(element('span',(running?'tool call running':'latest tool call')+(clock(c.time)?' · '+clock(c.time):''),'glance-who'));
       const bar=element('span',undefined,'glance-call-bar');bar.append(element('span',String(c.name || 'tool'),'glance-call-name'));
       const time=running?(took?took+' so far':''):c.open?'no result yet':[error?'error':null,took].filter(Boolean).join(' · ');
-      if(time)bar.append(element('span',time,'glance-call-time'));
+      if(time) {
+        const label=element('span',time,'glance-call-time');
+        if(running){label.dataset.start=String(start);label.dataset.readAt=String(readAt);if(glanceId)label.dataset.glanceId=glanceId;label.dataset.activity=String(activity);}
+        bar.append(label);
+      }
       box.append(bar);
       let preview='';try{preview=globalThis.opcToolPreview?.preview?.(c.previewData,c.name,{descriptor:true}) || '';}catch(_){preview='';}
       if(preview)box.append(element('span',preview,'glance-call-preview'));
       box.title=running?'Running now: '+(took?took+' so far, ':'')+'from the call to this read':c.open?'No result recorded yet':
         took?'Took '+took+': from the call to its stored result':'Its time is not recorded';
       return box;
+    }
+    function tickGlanceTimes(now=Date.now()) {
+      for(const node of doc.querySelectorAll?.('.glance-call-time[data-start]') || []) {
+        const g=state.glances.get(node.dataset.glanceId),a=node.dataset.activity==='true'?ocEvidence({id:node.dataset.glanceId}):null;
+        const start=Number(node.dataset.start),at=a?.at ?? g?.readAt ?? Number(node.dataset.readAt),fresh=!(a?.error || g?.error) && Number.isFinite(at) && now-at<=OC_EVIDENCE_MS;
+        text(node,fresh?(globalThis.opcToolReading?.elapsedText?.(start,now) || '')+' so far':'last observation stale');
+      }
     }
     // The glance's "Open in CodeNomad" button and what became of the latest request for this session.
     function focusLine(id,d) {
@@ -1325,19 +1461,23 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One OpenCode sidebar row (busy/idle, outcome, model, cost, turn times; its telemetry under them, one line per run: teleSpan). Desktop: a click opens its whole conversation in the shared viewer (openOpenCode) and the row is outlined while it is on screen; its 💬 chip alone toggles the glance. Phone sidebar-only page: the row is the glance (or its tree, with the glance on the chip), and the glance's Read conversation › opens the conversation read-only in the phone's Chat.,
+    //   comment=OpenCode sidebar row uses fresh busy/unknown evidence independently of inventory, with named clickable foreground helper waits beside its spinner; desktop opens the conversation, phone opens its glance/tree and read-only helper links.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
-      const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale,entry=activityOf(it.key);
+      const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',entry.own==='busy');item.classList.toggle('glancing',open);
       const button=element('button',undefined,'session-open');button.type='button';button.dataset.anchor=it.key;
-      const line=nameLine(roleName,nodeName(it),entry.own==='waiting'?'Waiting (best effort): idle, while a session started under it is busy. '+OC_WAITING_NOTE:null);
+      const waitText=waits.length?waits.map(waitDescription).join('\n'):entry.own==='waiting'?'Waiting (best effort): idle, while a session started under it is busy. '+OC_WAITING_NOTE:null;
+      const line=nameLine(roleName,nodeName(it),waitText,waits.length?(waits.some(w=>w.recogniser.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):'waiting');
       const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
       const meta=element('span',undefined,'session-meta');
       // A freestanding row has no program row above it to name its Manager Session, so it names it itself.
       const forManager=it.home.forest && typeof r.managerSession==='string'?'for Manager-Session-'+r.managerSession:null;
-      meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':entry.own==='busy'?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost),forManager].filter(Boolean).join(' · '),'meta-status'));
+      const status=fact.busy===null?(state.oc.stale?'OpenCode unavailable (last known) · ':'')+'activity unknown (last observation stale/unavailable)':entry.own==='busy'?'busy':'idle';
+      const statusNode=element('span',' '+[status,fact.toolStatus==='unavailable'?'running tool details unavailable':null,r.outcome,shortModel(r.model),dollars(r.cost),forManager].filter(Boolean).join(' · '),'meta-status');
+      statusNode.title=[fact.at?'Busy/idle observed '+clock(fact.at/1000):'Busy/idle from the session inventory',fact.error,state.oc.stale?'Session names/metadata are last known; inventory unavailable':null].filter(Boolean).join('\n');
+      meta.append(backendChip('opencode'),statusNode);
       // Its own first and latest turn last on the line, once read (the same read as the hover); its telemetry under it.
       teleWant(r.id);
       const tele=teleSpan(r.id,entry.own!=='quiet');
@@ -1378,6 +1518,7 @@
         button.onclick=()=>void openOpenCode(r);
         item.append(button,glanceChip());
       }
+      const links=waitLinks(waits);if(links)item.append(links);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
       if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
       return item;
@@ -1551,16 +1692,9 @@
         const name=node?nodeName(node):displayName(row),background=backgroundCount(row);
         const waits=entry.own==='waiting'?waitsOf(row):[],recogniser=waits[0]?.recogniser;
         const waitingText=recogniser && waits.every(w=>w.recogniser===recogniser)?recogniser.flag:'waiting';
-        const waitLines=waits.map(({task,recogniser,match})=>{
-          if(recogniser?.kind==='doorbell') {
-            const oc=state.oc.rows.find(r=>r.id===match[1]),target=state.inventory.find(r=>r.executionId===match[1]) || oc;
-            const name=target?(oc?shortTitle(target.title) || target.title || target.id:displayName(target)):'not listed';
-            const word=target?(oc?ROLE_BADGE[nodeRole({backend:'opencode',row:target})]:roleLabel(target)):'not listed';
-            const core=target?.lineage?.program || target?.program,freestandingTarget=!!tree.byId.get(match[1])?.home.forest;
-            return '🔔 waits on '+name+' · '+word+' · '+(core?'[ap:'+core+']':freestandingTarget?'no program':'program not recorded')+' · '+
-              (target?.socket?'socket '+target.socket:'socket not recorded')+' — '+recogniser.note;
-          }
-          if(recogniser?.kind==='map-refresh')return '🗺️ map refresh of folder '+match[1].slice(0,8)+' · since '+(clock(task.started_at) || 'not recorded');
+        const waitLines=waits.map(wait=>{
+          const {task,recogniser}=wait;
+          if(recogniser)return waitDescription(wait);
           if(task?.tool_input && typeof task.tool_input==='object') {
             const {command,description,name}=task.tool_input;
             return globalThis.opcToolPreview.preview({command,description},name);
@@ -1590,9 +1724,10 @@
         if(node?.note)open.append(element('span',node.note,'session-note'));
         if(crumb)open.append(element('span',crumb,'session-crumb'));
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
-        open.title=[claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note].filter(Boolean).join('\n');
+        open.title=[claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;open.setAttribute('aria-pressed',String(isSelected(row)));
         if(!sidebarOnly)open.onclick=()=>void browse(row);item.append(open);
+        const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
         if(readable(row)){item.classList.add('readable');item.append(readChip(claudeOpen(row,displayName(row))));}
@@ -1860,7 +1995,9 @@
     // unlisted child its title and folder); there is no host, incident, target or context state to keep.
     function ocDisclosure(data) {
       const s=state.session;
-      if(Object.hasOwn(data,'busy')){state.ocBusyFact=typeof data.busy==='boolean'?data.busy:null;state.ocObservedAt=Date.now();s.busy=state.ocBusyFact;}
+      if(Object.hasOwn(data,'busy')){state.ocBusyFact=typeof data.busy==='boolean'?data.busy:null;state.ocObservedAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();s.busy=state.ocBusyFact;}
+      if(Object.hasOwn(data,'runningCalls'))state.ocRunningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
+      const current=ocEvidence(s);runningStrip?.update(current.calls,current.busy,current.at,current.error);
       const info=data.sessionInfo;
       if(info && typeof info==='object' && info.id===s.id) {
         const fact=v=>typeof v==='string' && v?v:null;
@@ -1978,7 +2115,7 @@
     //   id=opc-pane@pollHostActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Refresh listed Claude sessions' activity every ten visible seconds through the existing host-only inventory query, independently of the whole native-history scan. Complete paged observations only; failure or a missing row keeps its prior evidence, never guesses idle; no session controls or membership changes.,
+    //   comment=Refresh Claude activity every ten visible seconds independently of history scanning; complete observations win by timestamp, failures preserve prior evidence but label it last-known on each affected row, never guess idle or change controls.,
     // ]
     async function pollHostActivity() {
       const store=state.hostStoreRef || state.inventory.find(row=>row.source==='host')?.storeRef;
@@ -1996,8 +2133,11 @@
           if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
         } while(cursor);
         for(const row of rows)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at});
-        inventory();
-      } catch(_) { /* An observer failure never turns a previously running session idle. */ }
+        state.hostActivityFailure=null;inventory();
+      } catch(e) {
+        // Keep the last host facts, but never silently pass them off as a current observation.
+        state.hostActivityFailure={at:Date.now(),error:String(e.message || e)};inventory();
+      }
       finally {state.hostActivityBusy=false;state.hostActivityNextPoll=Date.now()+10000;}
     }
     function reset() {
@@ -2008,7 +2148,7 @@
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
-      state.ocBusyFact=null;state.ocObservedAt=null;
+      state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;runningStrip?.update(null,false,null,null);
       state.resync=null;state.resyncWarn=null;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
@@ -2564,21 +2704,22 @@
         let call=row.calls.find(x=>x.id===c.id && x.block===c.block);
         if(!call){
           const button=element('button',undefined,'tool-bar');button.type='button';
-          // How long it took, then its stored input and output sizes.
+          // How long it took (or its elapsed time while it runs), then its stored input and output sizes.
           const sizes=element('span',undefined,'tool-sizes');
-          sizes.append(element('span',undefined,'tool-time'),element('span',undefined,'tool-size'),element('span',undefined,'tool-size'));
+          const time=element('span',undefined,'tool-time');
+          sizes.append(time,element('span',undefined,'tool-size'),element('span',undefined,'tool-size'));
           button.append(element('span',undefined,'tool-title'),element('span',undefined,'tool-preview'),sizes);
-          call={node:button};
+          call={node:button,time};
         }
-        const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,name:c.name,status:c.status});
+        const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,name:c.name,status:c.status,
+          startMs:Number.isFinite(c.time)&&c.time>0?c.time*1000:null,endMs:Number.isFinite(c.resultTime)?c.resultTime*1000:null});
         const status=callStatus(c.status);
         button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
         text(button.children[0],`${c.name} · ${status}`);
         const previewSignature=JSON.stringify([c.name,c.previewData]);
         if(call.previewSignature!==previewSignature){text(button.children[1],opcToolPreview.preview(c.previewData,c.name,{descriptor:true}));call.previewSignature=previewSignature;}
-        // The call's total time, as its opened view says it (callDuration): none while it runs or when unknown.
-        const took=Number.isFinite(c.time) && Number.isFinite(c.resultTime)?globalThis.opcToolReading?.callDuration?.(c.time*1000,c.resultTime*1000) || '':'';
-        const time=button.children[2].children[0];text(time,took);time.hidden=!took;time.title=took?'Took '+took+': from the call to its stored result':'';
+        // Its stored total time now; markRunning replaces it with a ticking elapsed time while it runs.
+        paintCallTime(call);
         for(const [i,name,value] of [[1,'In',c.inputBytes],[2,'Out',c.outputBytes]]) {
           const caption=button.children[2].children[i],known=count(value,name+' bytes');text(caption,name+' stored: '+opcToolText.size(known));
           caption.title='KiB = 1024 UTF-8 bytes of retained raw Copy, not tokens or lost originals';opcToolText.emphasizeToolSize(caption,known);
@@ -2694,6 +2835,12 @@
     // One color per subagent, by its index among the Manager's subagents (cycling).
     const PALETTE=['#e6a23c','#4fc3f7','#ce93d8','#81c784','#ff8a65','#f48fb1','#c5e1a5','#9fa8da','#4db6ac','#fff176'];
     const RUNNING=['pending-or-missing','not-final-fragment','streaming'];
+    // Host activity states that evidence work actually in flight. Absent/unknown activity is not a
+    // running claim: only a recorded working state is (idle never is).
+    const WORKING_ACTIVITY=new Set(['thinking','writing','tool','retrying','permission']);
+    // An OpenCode busy fact older than this is no longer evidence of anything running (a visible page
+    // reads it every second while busy, and a failed read names itself in observationError).
+    const BUSY_FACT_MS=15000;
     function agentInfo(agent) {return state.agents.get(agent) || null;}
     function agentColor(agent) {const i=agentInfo(agent)?.index;const n=Number.isSafeInteger(i)?i:[...state.agents.keys()].indexOf(agent);return PALETTE[((n%PALETTE.length)+PALETTE.length)%PALETTE.length];}
     function agentName(agent) {const info=agentInfo(agent);return info?.description || info?.subagentType || 'subagent';}
@@ -2853,14 +3000,46 @@
       markRunning(child);
     }
     // @beacon[
+    //   id=opc-pane@paintCallTime,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One conversation call's time cell in place: the stored total (callDuration, from the call's stored time and its result's stored resultTime) once finished, else a whole-second elapsed time ("12s so far", elapsedText) while it is marked running; an unknown start, a clock reading before it or a missing stored end stays blank, never a guessed number. Text and title only, so a once-a-second tick never rebuilds a row, moves scroll or reads anything.,
+    // ]
+    function paintCallTime(call, now=Date.now()) {
+      const node=call.time;if(!node)return;
+      const start=Number.isFinite(call.startMs)?call.startMs:null,running=call.running===true;
+      const took=running?(start!==null?globalThis.opcToolReading?.elapsedText?.(start,now) || '':''):
+        start!==null&&Number.isFinite(call.endMs)?globalThis.opcToolReading?.callDuration?.(start,call.endMs) || '':'';
+      // "so far" keeps a live number from reading as a finished duration.
+      text(node,running&&took?took+' so far':took);node.hidden=!took;
+      node.title=running?(took?'Running for '+took+': from the call to now':start===null?'Running now: its start time is not recorded':'Running now: its elapsed time is unavailable'):
+        took?'Took '+took+': from the call to its stored result':'';
+      node.dataset.running=String(running);
+    }
+    // @beacon[
+    //   id=opc-pane@tickCallTimers,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Once-a-second running-tool strip and elapsed cells: recheck evidence freshness on every tick (even without a page/classify update), then repaint only classes and time text in place, never bodies, scrolling or requests.,
+    // ]
+    function tickCallTimers(now=Date.now()) {
+      const current=isOpenCode(state.session)?ocEvidence(state.session):null;
+      runningStrip?.update(current?.calls,current?.busy,current?.at,current?.error,now);
+      markRunning(role(state.session || {})==='subagent',now);
+    }
+    // @beacon[
     //   id=opc-pane@markRunningCalls,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Yellow conversation call from host signals only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it, activity not idle), or a subagent's result-less call while its watched parent's host task registry says it runs. An OpenCode call is yellow only while its page says busy and it is pending or streaming after the last end-of-turn receipt; idle or unknown busy never marks one, and a background subagent's own status is not consulted.,
+    //   comment=Yellow conversation call plus its ticking elapsed time, from evidence only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it; the host must record a working activity state — unknown, idle or an offline read never claims one), or a subagent's result-less call while its watched parent's host task registry says it runs. An OpenCode call is yellow only while its page says busy (a fresh fact, not a failed read) and it is pending or streaming after the last end-of-turn receipt; idle, unknown and stale busy never mark one, and a background subagent's own status is not consulted.,
     // ]
-    function markRunning(child) {
+    function markRunning(child,now=Date.now()) {
       const session=state.session || {},host=session.source==='host' && role(session)==='manager' && !ended(session);
-      const busy=isOpenCode(session)?state.ocBusyFact===true:host && state.liveState?.activity?.state!=='idle';
+      let busy=false;
+      if(isOpenCode(session)) {
+        const at=state.ocObservedAt,age=Number.isFinite(at)?now-at:Infinity;
+        busy=state.ocBusyFact===true && !state.observationError && age<=BUSY_FACT_MS;
+      } else if(host) busy=!state.observationError && WORKING_ACTIVITY.has(state.liveState?.activity?.state);
       const childRunning=child && typeof session.agentId==='string' && runningAgents(state.childParent).has(session.agentId);
       let open=true;
       for(let i=state.order.length-1;i>=0;i--) {
@@ -2868,9 +3047,10 @@
         if(row.facts.result)open=false;
         for(const call of row.calls) {
           const running=RUNNING.includes(call.status) && (child?childRunning:busy && open);
-          call.node.classList.toggle('running',running);
+          call.running=running;call.node.classList.toggle('running',running);
           const title=call.node.children?.[0];
           if(title)text(title,call.name+' · '+(running && call.status==='pending-or-missing'?'running now':callStatus(call.status)));
+           paintCallTime(call,now);
         }
       }
     }
@@ -3368,7 +3548,7 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Refresh the shared inventory, independent host-only activity and OpenCode tree while visible, and any open glances on their own cadence (pollGlances); a slow native-history scan never holds Claude running marks stale. Sidebar-only phone views do no conversation/target/mailbox polling, and the desktop keeps its tail indexing and viewport guards.,
+    //   comment=Visible-page refreshes keep inventory, Claude host activity, fast OpenCode busy/call facts and open glances on independent cadences; neither a slow history scan nor a cached tree delays OpenCode activity. Phone Programs remains sidebar-only; desktop conversation paging and viewport guards are unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
@@ -3378,7 +3558,8 @@
         if(!state.inventoryBusy && !state.renaming && Date.now()>=state.inventoryNextPoll)void list();
         if(!state.hostActivityBusy && Date.now()>=state.hostActivityNextPoll)void pollHostActivity();
         // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
-        if(!state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
+         if(!state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
+         if(!state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
         // Open glances on their own modest cadence, only while open: never part of the reads above.
         if(state.glances.size && !state.glancePolling && Date.now()>=state.glanceNextPoll)void pollGlances();
         if(sidebarOnly)return;
@@ -3483,7 +3664,7 @@
         setTimeout(()=>{state.listHint=null;if(state.inventoryDirty && !state.renaming)inventory(true);},0);},true);
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
-      $('sessions-refresh').onclick=()=>{void list();void ocList();};
+      $('sessions-refresh').onclick=()=>{void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
       if($('sessions-expand'))$('sessions-expand').onclick=()=>setAllPrograms(true);
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
@@ -3491,6 +3672,7 @@
       $('sessions-role').onchange=inventory;
       // The phone's outdoor glare mode (glare.js) resizes the rows' text: redraw at once, so their telemetry is fitted again.
       if(sidebarOnly)view?.addEventListener?.('opc-glare',()=>inventory(true));
+      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))tickGlanceTimes();},1000);
       if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
@@ -3551,8 +3733,9 @@
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
         event.data?.type==='browse-session' && typeof event.data.uuid==='string')void browseUuid(event.data.uuid);});
       controls();activity();
-      // Clock-only; polling remains independently throttled and pauses when hidden.
-      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')){activity();enforceFollow();}},1000);
+      // Clock-only; polling remains independently throttled and pauses when hidden. The call timers
+      // repaint their own time cell in place once a second, never the row bodies.
+      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')){activity();enforceFollow();tickCallTimers();}},1000);
       // Observe selected/watched-parent mark inputs between list reads; every rebuild derives
       // all sidebar marks from a fresh activity map, never from streamed activity or an age guess.
       setInterval(()=>{
@@ -3561,8 +3744,8 @@
         if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
       },2000);
     }
-    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
-      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
+      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});

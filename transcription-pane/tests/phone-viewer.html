@@ -78,11 +78,12 @@
           return json(env({targetRef:b.targetRef,executionId:b.executionId,generation:b.generation,uuid:A.uuid,source:'host',role:'Manager',
             receipt:{execution_id:b.executionId,generation:b.generation,message_uuid:b.messageUuid,original:b.original,submitted:b.submitted,durable:true,acknowledged:true,status:'acknowledged'}}));}
         if(u.pathname==='/api/opencode/programs')return json(ocv({status:'complete',error:null,sessions:[O]}));
+        if(u.pathname==='/api/opencode/activity')return json(ocv({status:'complete',observedAt:Date.now()/1000,active:fx.ocIdle?[]:[O.id],sessions:[{id:O.id,toolStatus:'complete',runningCalls:fx.runningCalls || []}]}));
         if(u.pathname==='/api/opencode/turns')return json(ocv({status:'complete',id:q.id,firstAt:now,lastAt:now+50}));
         if(u.pathname==='/api/opencode/glance')return json(ocv({status:'complete',id:q.id,busy:true,agent:'build',model:O.model,messages:[{role:'assistant',time:now,chars:4,text:'busy'}]}));
         if(u.pathname==='/api/opencode/events'){
           if(fx.stale.has(q.id)){fx.stale.delete(q.id);return json(ocv({status:'stale-epoch',error:'OpenCode index discarded/rebuilt'}),409);}
-          return json(ocv({source:'opencode',sessionRef:q.id,scopeRef:'main',fileEpoch:'oc_epoch',busy:true,hasMore:false,status:'complete',deltaCursor:'oc-delta',eventUpdates:[],
+          return json(ocv({source:'opencode',sessionRef:q.id,scopeRef:'main',fileEpoch:'oc_epoch',busy:fx.ocIdle?false:true,observedAt:Date.now()/1000,runningCalls:fx.runningCalls || [],hasMore:false,status:'complete',deltaCursor:'oc-delta',eventUpdates:[],
             events:q.cursor?[]:[ev(0,'user','OPENCODE_PROMPT'),ev(1,'assistant','',{calls:[call('prt_1','shell','occall_1')]}),
               ev(2,'assistant','OpenCode · unknown part · future\\n**OC_META_NOT_BOLD**',{isMeta:true}),ev(3,'assistant','OPENCODE_ANSWER **bold**')]}));
         }
@@ -151,7 +152,7 @@
     await until(()=>text().includes('SUBAGENT_ANSWER'),'subagent view');
     check('Read › on a native subagent views it by its transcript handle; its prompt reads Prompt',api.state.viewing.label==='Subagent'&&!api.state.viewing.executionId&&
       [...el('messages').querySelectorAll('.m-role')].map(n=>n.textContent).join('|')==='Prompt|Subagent'&&el('managers').querySelectorAll('.m-viewer').length===1&&
-      el('state').textContent==='Read-only · Subagent: Read the sidebar renderer');
+      el('state').textContent==='Read-only · Subagent: Read the sidebar renderer · activity unknown');
     // OpenCode: the 💬 glance's Read conversation ›.
     el('view-programs').click();pd.querySelector('.oc-item .session-open').click();
     await until(()=>pd.querySelector('.oc-glance .glance-read'),'OpenCode glance');
@@ -167,6 +168,19 @@
     await until(()=>ocTool.querySelectorAll('pre.m-io')[1]?.textContent==='OC_TOOL_OUTPUT 雪','OpenCode tool');
     check('its tool body comes from the OpenCode tool-record route by id, callRef and fileEpoch',
       reqs('/api/opencode/tool-record?id=ses_viewoc0001&callRef=occall_1&fileEpoch=oc_epoch').length===1&&ocTool.querySelector('.m-tool-status').dataset.state==='stored'&&ocTool.querySelector('.m-tool-mark').textContent==='✅');
+    fx.runningCalls=[{callRef:'run-a',id:'a',name:'shell',status:'pending-or-missing',time:Date.now()/1000-12,resultTime:null},
+      {callRef:'run-b',id:'b',name:'shell',status:'pending-or-missing',time:Date.now()/1000-3,resultTime:null}];
+    await api.readChat();
+    check('phone current-tool strip shows both outstanding calls independently of the last completed history row',
+      !el('running-tools').hidden&&el('running-tools').querySelectorAll('.running-tool').length===2&&el('running-tools').textContent.includes('so far'));
+    const liveStripRow=el('running-tools').querySelector('.running-tool');fx.runningCalls.pop();await api.readChat();
+    check('a last-sibling completion leaves the earlier in-flight call mounted',el('running-tools').querySelectorAll('.running-tool').length===1&&el('running-tools').querySelector('.running-tool')===liveStripRow);
+    api.state.viewing.chat.readError='history index unavailable';api.state.viewing.busyAt=Date.now()-20000;api.state.ocActivityNext=0;
+    const beforeFast=reqs('/api/opencode/events').length;await api.openCodeActivity();
+    check('phone fast activity shows the running call while history is unavailable, without another history read',
+      !el('running-tools').hidden&&el('running-tools').querySelectorAll('.running-tool').length===1&&reqs('/api/opencode/events').length===beforeFast&&el('state').textContent.endsWith('Working'));
+    api.state.viewing.activity=null;
+    fx.ocIdle=true;fx.runningCalls=[];await api.readChat();check('phone current-tool strip clears on idle',el('running-tools').hidden);fx.ocIdle=false;
     fx.stale.add('ses_viewoc0001');const ocReads=reqs('/api/opencode/events').length;api.state.viewing.chat.delta=null;await api.readChat();
     await until(()=>reqs('/api/opencode/events').length>ocReads+1&&text().includes('OPENCODE_ANSWER'),'OpenCode resync');
     check('a rebuilt OpenCode index rereads the same ses_ tail, with no session list read',api.state.viewing.sessionRef==='ses_viewoc0001'&&

@@ -2,6 +2,7 @@
 
 const phoneManager = (() => {
   const $ = id => document.getElementById('m-' + id);
+  const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
   const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
@@ -16,7 +17,7 @@ const phoneManager = (() => {
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0,
     // A non-Manager session opened read-only from Programs (Read ›): it owns the conversation panel while
     // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
-    viewing:null,
+    viewing:null, ocActivityBusy:false, ocActivityNext:0,
     // Press and hold a Manager chip: its model/thinking sheet (tune) and the latest control per execution.
     tune:null, controls:new Map(), controlBusy:new Set()};
 
@@ -156,9 +157,10 @@ const phoneManager = (() => {
   }
   function renderViewerState() {
     const v=state.viewing;
-    $('title').textContent=v.title; $('state').dataset.busy=String(v.busy === true);
+    const working=viewerActivity().busy;
+    $('title').textContent=v.title; $('state').dataset.busy=String(working === true);
     // The chip is narrow on a phone; the state line carries the whole name.
-    $('state').textContent='Read-only · '+v.label+': '+v.title+(v.busy === true ? ' · Working' : v.busy === false ? ' · idle' : '');
+    $('state').textContent='Read-only · '+v.label+': '+v.title+(working === true ? ' · Working' : working === false ? ' · idle' : ' · activity unknown');
   }
   function renderState(data) {
     // A viewed session's composer is one line; the draft and its buttons wait for the Manager.
@@ -332,7 +334,7 @@ const phoneManager = (() => {
       const data=envelope(await request('/api/claude/state?'+query(t)),t);
       if (revision !== state.selectionRevision || state.target?.targetRef !== t.targetRef) return;
       if (data.source !== 'host' || data.role !== 'Manager') throw new Error('not a host Manager');
-      state.target={...t,capabilities:data.capabilities,lifecycle:data.lifecycle,liveState:data.liveState}; renderState(data);
+      state.target={...t,capabilities:data.capabilities,lifecycle:data.lifecycle,liveState:data.liveState,liveStateAt:Date.now()}; renderState(data);
     } catch (e) {
       if (revision !== state.selectionRevision) return;
       if (RESYNC.has(e.code)) await resync(e.message);
@@ -361,6 +363,9 @@ const phoneManager = (() => {
   const PENDING=new Set(['not-final-fragment','streaming','pending-or-missing']);
   const MAXIMIZE='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const RESTORE='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  // A busy fact older than this is no longer evidence of anything running: the conversation and the
+  // Manager's state are each read about once a second while visible, and an absent read is unknown.
+  const BUSY_FACT_MS=15000;
   function clockTime(seconds) {
     if (!Number.isFinite(seconds)) return '';
     const date=new Date(seconds*1000), today=new Date(Date.now()).toDateString() === date.toDateString();
@@ -536,12 +541,13 @@ const phoneManager = (() => {
       if (call.data?.callRef !== data.callRef || call.data?.status !== data.status || call.data?.outputBytes !== data.outputBytes) call.refresh=true;
       if (call.data && call.data.callRef !== data.callRef) call.timeText=undefined;
       call.data=data;
+      call.startMs=Number.isFinite(data.time) && data.time > 0 ? data.time*1000 : null;
+      call.endMs=Number.isFinite(data.resultTime) ? data.resultTime*1000 : null;
       text(call.name,data.name || 'Tool');
       text(call.flag,data.status === 'stored' ? '' : CALL_FLAGS[data.status] || data.status || 'unknown');
       call.node.classList.toggle('pending',PENDING.has(data.status)); call.node.classList.toggle('failed',data.status === 'error');
-      // Its total time, as its opened view says it (callDuration): none while it runs or when unknown.
-      const took=Number.isFinite(data.time) && Number.isFinite(data.resultTime) ? opcToolReading.callDuration(data.time*1000,data.resultTime*1000) : '';
-      text(call.took,took); call.took.hidden=!took;
+      // Its stored total now; refreshToolRunning replaces it with a ticking elapsed time while it runs.
+      paintToolTime(call);
       sizeLabel(call.inSize,'in',data.inputBytes); sizeLabel(call.outSize,'out',data.outputBytes);
       const signature=JSON.stringify([data.name,data.previewData]);
       if (signature !== call.previewSignature) { call.preview.replaceChildren(...previewNodes(data)); call.previewSignature=signature; }
@@ -549,6 +555,76 @@ const phoneManager = (() => {
     }
     for (const [key,call] of row.calls) if (!calls.has(key)) call.node.remove();
     row.calls=calls;
+  }
+  // The shown conversation's running evidence, the same fact its state line reads: a viewed session's
+  // own page busy flag (OpenCode busy/idle; a Claude viewer its live state), else the Manager's host live
+  // state. Unknown, a sleeping Manager, an absent live state or a fact older than its read window is
+  // never busy.
+  function chatWorking() {
+    if(state.viewing)return viewerActivity().busy===true;
+    if(shown()?.readError)return false;
+    const fresh=at=>!Number.isFinite(at) || Date.now()-at <= BUSY_FACT_MS;
+    const t=state.target;
+    return !!t && t.lifecycle !== 'sleeping' && busy(t.liveState) && fresh(t.liveStateAt);
+  }
+  // One collapsed call's time cell in place: its stored total once finished, or a whole-second elapsed
+  // time while it runs ("12s so far"); an unknown start, a clock before it or a missing stored end stays
+  // blank. Text and title only: no body rebuild, scroll move or read.
+  function paintToolTime(call, now=Date.now()) {
+    const node=call.took; if (!node) return;
+    const start=Number.isFinite(call.startMs) ? call.startMs : null, running=call.running === true;
+    const took=running ? start !== null ? opcToolReading.elapsedText(start,now) : '' :
+      start !== null && Number.isFinite(call.endMs) ? opcToolReading.callDuration(start,call.endMs) : '';
+    text(node,running && took ? took+' so far' : took); node.hidden=!took;
+    node.title=running ? (took ? 'Running for '+took+': from the call to now' : start !== null ? 'Running now: its elapsed time is unavailable' :
+      'Running now: its start time is not recorded') : took ? 'Took '+took+': from the call to its stored result' : '';
+  }
+  // @beacon[
+  //   id=opc-pane@refreshPhoneToolRunning,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone current-tool strip and yellow elapsed-time rows use fresh busy evidence plus pending/streaming state after the last receipt; idle, unknown, failed reads and terminal calls never claim running. Ticks change only classes/time cells, not bodies, scroll or requests.,
+  // ]
+  function refreshToolRunning(now=Date.now()) {
+    const shownChat=shown();
+    if(state.viewing)renderViewerState();
+    const current=state.viewing?viewerActivity(now):null;
+    runningStrip?.update(current?.calls,shownChat?.reader?.backend==='opencode'?current?.busy:false,current?.at,current?.error,now);
+    if (state.view !== 'chat') return;
+    const chat=shown(); if (!chat) return;
+    const working=chatWorking(), receipt=Number.isInteger(chat.receiptSeq) ? chat.receiptSeq : null;
+    for (const row of chat.rows.values()) for (const call of row.calls.values()) {
+      const data=call.data, seq=row.event?.seq;
+      const running=!!data && PENDING.has(data.status) && working &&
+        (receipt === null || (Number.isInteger(seq) && seq > receipt));
+      call.running=running; call.node.classList.toggle('running',running);
+      paintToolTime(call,now);
+    }
+  }
+  function viewerActivity(now=Date.now()) {
+    const v=state.viewing;if(!v)return {busy:null};
+    const fast=v.activity,latest=fast && (!Number.isFinite(v.busyAt) || fast.at>v.busyAt)?fast:
+      {busy:v.busy,at:v.busyAt,calls:v.chat?.runningCalls,error:v.chat?.readError};
+    return {...latest,busy:latest.error || !Number.isFinite(latest.at) || now-latest.at>BUSY_FACT_MS?null:latest.busy};
+  }
+  // @beacon[
+  //   id=opc-pane@phoneOpenCodeActivity,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone Chat reads the fast OpenCode busy/current-call snapshot independently of history loading; exact selected conversation identity and source timestamps win, stale failures say unknown, and no call body or Send state is touched.,
+  // ]
+  async function phoneOpenCodeActivity() {
+    const v=state.viewing;
+    if(state.view!=='chat' || v?.chat?.reader?.backend!=='opencode' || state.ocActivityBusy || Date.now()<state.ocActivityNext)return;
+    state.ocActivityBusy=true;
+    try {
+      const d=await request('/api/opencode/activity',undefined,{backend:'opencode'});
+      if(state.viewing!==v)return;
+      if(d.status!=='complete' || !Array.isArray(d.active) || !Array.isArray(d.sessions) || !Number.isFinite(d.observedAt))throw new Error(d.error || 'OpenCode activity unavailable');
+      const row=d.sessions.find(r=>r.id===v.sessionRef);
+      v.activity={busy:d.active.includes(v.sessionRef),at:d.observedAt*1000,calls:row?.toolStatus==='unavailable'?null:row?.runningCalls || [],error:d.stale?(d.error || 'activity refresh failed'):null};
+    } catch(e) {if(state.viewing===v)v.activity={...(v.activity || {at:0,busy:null}),error:e.message};}
+    finally {state.ocActivityBusy=false;state.ocActivityNext=Date.now()+2000;if(state.viewing===v)refreshToolRunning();}
   }
   // Thinking summaries Dan can open; blocks with no stored text stay out of the way.
   function thinkingViews(row, event) {
@@ -601,6 +677,9 @@ const phoneManager = (() => {
   function applyEvents(chat, events, summaries=[]) {
     const touched=new Set();
     for (const event of [...events,...summaries.filter(update=>Array.isArray(update.calls))]) {
+      // The end-of-turn receipt barrier: a call before the newest result row is not running, whatever
+      // its stored status says. The row itself stays out of the conversation (as on the desktop).
+      if (event.kind === 'result' && Number.isInteger(event.seq)) chat.receiptSeq=Math.max(chat.receiptSeq ?? -1,event.seq);
       const key=event.uuid ? (event.scope || 'main')+':'+event.uuid : event.recordRef || chat.fileEpoch+':'+event.seq;
       let row=chat.rows.get(key) || [...chat.rows.values()].find(r=>r.event.recordRef && r.event.recordRef === event.recordRef);
       const visible=event.kind === 'user' ? prose(event) : event.kind === 'assistant' && (prose(event) || !!event.calls?.length || hasThinking(event));
@@ -639,6 +718,7 @@ const phoneManager = (() => {
     const kept=ordered.filter(row=>chat.rows.has(row.key));
     classify(kept,chat);
     place($('messages'),kept.map(row=>row.node));
+    refreshToolRunning();
     for (const row of kept) for (const call of row.calls.values())
       if (call.node.open && (call.refresh || call.snapshot?.live && !call.snapshot.terminal)) phoneReadTool(chat,call);
     return [...touched].filter(row=>chat.rows.has(row.key));
@@ -665,7 +745,7 @@ const phoneManager = (() => {
     const n=$('conversation'); n.scrollTop=n.scrollHeight; seen().seenAll(); followCheck();
   }
   function followCheck() {
-    const n=$('conversation'); state.follow=n.scrollHeight-n.clientHeight-n.scrollTop<32;
+    const n=$('conversation'); state.follow=!shown()?.start && n.scrollHeight-n.clientHeight-n.scrollTop<32;
     if (state.follow) seen().seenAll(); // reaching the end has shown everything
     offerLatest(shown());
   }
@@ -713,7 +793,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the conversation on screen through its reader (READERS: the Manager's exact execution, a viewed Claude session or a viewed OpenCode session): tail/delta/continuations and preceding prose behind tool-only tails (or, after ⤒ First, the one opening page from fromSeq 0, then holds still until ↓ Latest); keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill (offered only while the last item is wholly off screen: offerLatest; "N new ↓" for live-tail rows not yet seen: trackRows), summary-only tool completions and same-conversation stale recovery; a Manager page's context figure also feeds the Context view, a viewed page's busy state its state line.,
+  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll, while First holds one opening page. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, and reading never changes Send targeting.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -736,11 +816,14 @@ const phoneManager = (() => {
       if (!chat.reader.same(chat,data)) throw new Error('Conversation '+(chat.viewer ? '' : 'Manager ')+'identity mismatch');
       if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { await resyncChat(chat,'conversation epoch changed'); return; }
       if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
+      chat.readError=null;
       if (!chat.viewer) rememberContext(chat.executionId,data.contextReadout);
       else {
         state.viewing.busy=chat.reader.backend === 'opencode' ? (typeof data.busy === 'boolean' ? data.busy : null) : data.liveState ? busy(data.liveState) : null;
+        state.viewing.busyAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();
         renderViewerState();
       }
+      if(chat.reader.backend==='opencode')chat.runningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
       chat.tailChain=fromTail && !!chat.next;
@@ -770,6 +853,7 @@ const phoneManager = (() => {
       if (progressed && (chat.next || (chat.seek && chat.lo > 0))) setTimeout(()=>phoneReadChat(),0);
     } catch (e) {
       if (shown() !== chat) return;
+      chat.readError=e.message;refreshToolRunning();
       if (RESYNC.has(e.code)) await resyncChat(chat,e.message);
       else notice('Conversation unavailable: '+e.message+' · retrying',true,'read-status');
     } finally { chat.busy=false; }
@@ -1885,13 +1969,15 @@ const phoneManager = (() => {
       phoneOpenSession(event.data);
     });
     document.addEventListener('visibilitychange',()=>{if (!document.hidden) { state.nextList=0; poll(); }});
-    setInterval(()=>{if (!document.hidden) poll();},1000);
+    // The clock: the visible tool rows' elapsed times tick once a second in place, then the ordinary
+    // poll (its own cadence is unchanged).
+    setInterval(()=>{if (!document.hidden) { refreshToolRunning(); void phoneOpenCodeActivity(); poll(); }},1000);
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,
-    openSession:phoneOpenSession,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,state};
+    openSession:phoneOpenSession,openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,state};
 })();
 
 phoneManager.start();

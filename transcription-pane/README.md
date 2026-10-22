@@ -384,7 +384,8 @@ subagent) whose conversation is on screen. The whole list refreshes ten seconds 
 scan finishes while visible, and after an observed launch/readiness transition. Claude running/waiting
 marks refresh independently every ten seconds through the same API's host-only `storeRef` query:
 they never wait for the native-history pages to finish. A slow scan finishing later cannot overwrite
-that newer activity; failed or missing observations never guess a session idle. This is shared by the
+that newer activity; failed or missing observations never guess a session idle. A failed host-only read
+labels affected rows **activity last known (host read failed)** until newer evidence arrives. This is shared by the
 desktop sidebar and phone Programs view. A **divider** between the list and the
 conversation sets the list's width (drag it, or focus it and use Left/Right, Home/End; 16–70 % of
 the page, default 34 %, remembered in this browser).
@@ -462,8 +463,15 @@ hover for each background task's shared compact command preview and “waiting, 
 “not blocking: wakes when that session stops”); `oc_map_refresh.sh` shows **🗺️ Map refresh** (folder's first
 eight characters and observed start time). Mixed waits keep **waiting**; missing commands or provenance
 say not recorded / not listed. Commands begin with tasks started after the host's guarded activation restart.
-OpenCode
-rows know only busy/idle (`/api/session/active`): an idle OpenCode parent with a busy session under it is
+**OpenCode foreground waits:** every two seconds, `/api/opencode/activity` reads busy/idle and running
+tools independently of the slower inventory. A running `oc_seat.sh wait SID` / `oc.sh seat wait SID`
+(quoted paths/IDs included; OpenCode or Claude target) shows **🔔 Waiting on helper** beside the busy
+spinner, with each helper's name, role, program and socket on hover and a read-only conversation link
+below the row. This is a **blocking foreground wait**, not the nonblocking Claude background **Doorbell**.
+Map-refresh commands have their own flag. Failed activity reads or observations older than 15 seconds
+say **activity unknown**, never idle or an indefinitely spinning old fact. Refresh asks for this fast
+activity read immediately (and repeats a click made during an in-flight read); it need not wait for the
+full inventory refresh. A known-idle OpenCode parent with active children is
 flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟** beside the Show filter is the phone's two-state Collapse / Show running control, its state read from what is drawn open: while any program row or freestanding tree is open, a click closes those top-level rows (inner open states kept) and every home section, keeping **Running now** open; with nothing open, a click opens only what is busy or waiting (each program's fold-to-active rule) and only the sections that draw it. Its tooltip says which comes next. **⊞** still opens programs, tree nodes and quiet-Conductor folds without reopening sections (choices remembered like the expanders). Each program's dim ⊟ / ⊞ folds to the minimal subtree showing everything busy or waiting, or opens everything; quiet runs of two or more numbered Conductors become a thin clickable `Conductors -001 – -008` line, except selected or pointer-held rows, and an open fold keeps its ribbon available to close immediately on click even under the pointer. Clicking anywhere on a section header collapses or expands the group; its independent **active only** control (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
 same tree, and freestanding ones the quick-worker forest, with an **OpenCode** flag (Claude rows in a tree say **Claude Code**), a busy spinner,
@@ -473,7 +481,13 @@ preview and In/Out sizes, prose and end-of-turn receipts (outcome, the turn's co
 tokens including reasoning); empty or encrypted reasoning is one quiet line, and unusual rows
 (synthetic, system, skill, shell, an unknown type) are labelled, never hidden. Text and reasoning
 follow per stored block (no token streaming) and tool states live, about every second while busy and
-every 3 s idle; ⤒ First reads its first row and every row in between pages in. It is view only: never a
+every 3 s idle. **Running tools** above the history on desktop and phone lists every current open call,
+even an earlier parallel call above the reading window while the last sibling has finished. Each has its
+preview and a live `12s so far` timer. Tool rows also tick in place once a second; completion freezes their
+stored duration. The strip and busy banner also read the fast activity snapshot independently, so a slow
+or failed history-index read cannot hide current tools on either page. Failed/stale/idle activity evidence
+stops the running claim. This is a display clock, not telemetry.
+⤒ First reads its first row and every row in between pages in. It is view only: never a
 Send, Refine or control target, and a tool click uses the shared inspector. A `subagent` call's **Open
 child conversation** link opens that child the same way, listed or not. The conversation's header
 shows OpenCode, its title (else the bare id), the `ses_…` id with copy and **Open in CodeNomad**. The
@@ -488,11 +502,12 @@ model and newest record, its UUID with copy, and on the phone **Read conversatio
 transcript's **tail** (`claude_glance.ClaudeGlance`, `/api/claude/glance`): the last MiB first, earlier MiBs only while
 too few messages were found (at most 8 MiB and 1.5 s), then only what the file grew by (its identity, offset and a
 witness of the bytes before it); never the history reader's lock and never the inventory's history walk, so a glance
-cannot slow the list. The **tool call**, both backends, is the session's running call if one is running, else its
+cannot slow the list. An OpenCode glance shows **all current running calls**, using the fast activity
+observation when available; once none are open it shows the latest call. The **tool call** on Claude is its running call if one is running, else its
 latest (the newest step's call still without a result, else its last call): its name, the conversation tool row's
 own compact preview (`opcToolPreview`) and its time as the row says it (`opcToolReading.callDuration`): the total for
 a finished call, `… so far` for one running now (no result yet while the session is busy), `no result yet` when the
-session is not busy. A glance is read when it opens and again every 15 s while it stays open (at most eight open
+session is not busy. A glance is read when it opens and again every 5 s while it stays open (at most eight open
 glances, one read at a time, the list redrawn only when what a glance shows changed); a closed glance is never read,
 and no glance is ever part of the inventory, activity or telemetry reads. The glance's (and the header's) **Open in CodeNomad** (round 8) shows that session in the CodeNomad page
 beside the pane: the pane server holds one request (`codenomad_focus.FocusRequests`), and our Chrome
@@ -547,10 +562,18 @@ handling; no cross-origin OPTIONS grant; no-store):
   display-only `socket` (the job Anchor Point it works for). Past 8 s the last answer is served at once while one background
   refresh (up to 120 s) runs, so a slow OpenCode never empties the tree; only the very first read waits
   (10 s). OpenCode down answers `status:"unavailable"` with the reason.
+- `GET /api/opencode/activity` — no query; independent fast `active` session IDs, source `observedAt`
+  (epoch seconds), and each active session's `runningCalls` plus `toolStatus`. One-second cache, single
+  refresh in flight; cached replies disclose `refreshing`/`stale`, never reset the observation clock.
+  An active-map failure is unavailable, not an empty/idle map; a tool-detail failure keeps busy known
+  and labels the details unavailable. Details read newest message pages, paging past notifications to
+  the latest assistant/idle boundary, eight reads in parallel within one nine-second observer deadline.
+  Full shell commands reach the wait recogniser (not cropped preview strings); no tool output does.
+  This read never waits for the full inventory. It neither controls a session nor changes telemetry.
 - `GET /api/opencode/glance` — exactly one `id=ses_…`; one session's status, outcome, model, cost,
   its last five text messages (text parts only, 1200 characters each) and `call` (its running or latest
   tool call: `name`, `status`, `previewData`, `time`, `resultTime`, `open`, as its conversation row has them;
-  `null` when none), all from one page of its newest 24 messages; never a write. Rows and
+  `null` when none), plus `runningCalls`/`toolStatus`, all from one page of its newest 24 messages; never a write. Rows and
   glances carry the session's `directory` (OpenCode's `location.directory`).
 - `GET /api/claude/glance` — exactly one `uuid` (a Claude session UUID) and optionally one absolute `cwd`
   (only a hint for finding the transcript); the same glance for a Claude session: `messages`, `call`,
@@ -565,7 +588,8 @@ handling; no cross-origin OPTIONS grant; no-store):
   OpenCode down answers `status:"unavailable"`.
 - `GET /api/opencode/events` — `id=ses_…`, optional `fileEpoch`, and either a server `cursor` (needs the
   epoch) or `fromSeq` (a position; `0` is the first row); neither reads the newest ≤100 rows. Schema-1
-  pages of whole rows (≤100 events, 8 MiB) with `busy` and `sessionInfo`; a larger page or session is a
+  pages of whole rows (≤100 events, 8 MiB) with `busy`, `observedAt`, `runningCalls` and `sessionInfo`; the
+  current-tool summary is independent of the requested history window. A larger page or session is a
   visible 413 (`response-limit` / `session-limit`), an oversized row a placeholder at its own position.
   The epoch is index-local: after a pane-server restart or cache eviction an old epoch answers 409
   `stale-epoch` and the viewer re-reads the same `ses_…` by position (rows that no longer match reload that
@@ -953,8 +977,9 @@ the next click replaces the call. Its thin head row names the tool and the call'
 `2026-10-18 23:52:07 ET` (OpenCode `state.time.start`, Claude record time), then `· took 1m 23s` when the
 stored records carry its end too (OpenCode `state.time.end`; Claude: its result's record time, on the host
 feed the arrival of the frame carrying its result, so measured from the call's shown time, which on the host is
-its message's start); a call still running shows no duration (`opcToolReading.callTimeText`, shared with the
-phone). The same duration (`callDuration`) stands on every collapsed tool bar, desktop and phone, just left of
+its message's start); an unsettled selected call shows a ticking `… since call · no result recorded`
+instead (stored state alone is not proof that its process still runs). The stored duration
+(`opcToolReading.callDuration`) stands on every completed collapsed tool bar, desktop and phone, just left of
 its In/Out sizes: each call in a conversation page carries `time`/`resultTime` exactly as its snapshot states
 them (Claude reader, host feed from the rows in hand, OpenCode part times), so no bar reads a snapshot for it.
 Unfolding it shows the source details, read status and **refresh**.

@@ -324,6 +324,9 @@ body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.p
 .child-list > button.active { background:var(--running-bg); }
 @keyframes pane-spin { to { transform:rotate(360deg); } }
 .session-item .session-bg { display:block; color:var(--running-text); font-size:var(--fs-micro); opacity:.8; }
+.session-waits { display:flex; flex-direction:column; gap:3px; padding:0 28px 5px 12px; font-size:var(--fs-micro); }
+.session-waits .wait-target { color:var(--running-text); overflow-wrap:anywhere; }
+.session-waits .wait-target[role=button] { cursor:pointer; text-decoration:underline; text-underline-offset:2px; }
 .session-item.live .session-name::after { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-left:6px; border-radius:50%; background:var(--side-live); vertical-align:1px; }
 .session-toggle,.session-copy { position:absolute; top:4px; cursor:pointer; user-select:none; color:var(--thinking-marker); font-size:11px; line-height:18px; width:16px; text-align:center; border-radius:3px; }
 .session-toggle { left:2px; }
@@ -412,6 +415,13 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 
 #history-viewport { flex:1; min-height:200px; overflow:auto; overflow-anchor:none; border:1px solid var(--line); border-radius:5px; background:var(--bg); }
 #history-events { padding:2px 0 10px; }
+#running-tools { flex:none; max-height:25vh; overflow:auto; margin-bottom:4px; padding:5px 9px; background:var(--running-bg); border-left:3px solid var(--running-border); font-size:var(--fs-small); }
+.running-tools[hidden] { display:none; }
+.running-tools-title { font-weight:600; color:var(--running-text); }
+.running-tool { display:grid; grid-template-columns:auto 1fr; gap:2px 10px; padding-top:4px; }
+.running-tool-name,.running-tool-time { color:var(--running-text); }
+.running-tool-time { text-align:right; font-variant-numeric:tabular-nums; }
+#running-tools .running-tool-preview { grid-column:1/-1; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--text-2); max-height:3.9em; overflow:auto; }
 /* The floating ↓ Latest badge: a zero-height strip stuck to the viewport's bottom (no layout shift). Accent "N new ↓"
    while something below has not been seen (seen-latest.js), pulsing about 5 s as new material arrives. */
 #history-latest-dock { position:sticky; bottom:0; height:0; pointer-events:none; }
@@ -550,8 +560,10 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .tool-title { grid-column:1; grid-row:1; overflow-wrap:anywhere; font-size:var(--fs-small); color:var(--tool-title); font-weight:600; }
 .tool-preview { grid-column:1 / -1; grid-row:2; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:var(--preview-lines,3); overflow:hidden; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.4 var(--mono); color:var(--tool-preview); }
 .tool-sizes { grid-column:2; grid-row:1; display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; align-items:baseline; }
-/* The call's total time, left of its sizes, in their size and their cold color. */
+/* The call's total time, left of its sizes, in their size and their cold color; while it runs,
+   its elapsed time in the row's running color. */
 .tool-time { font-size:var(--size-fs); color:var(--size-cold); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.tool-bar.running .tool-time { color:var(--running-text); }
 .tool-size { font-size:calc(var(--size-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); color:color-mix(in srgb,var(--size-cold), var(--size-hot) var(--tool-size-warmth,0%)); white-space:nowrap; }
 .tool-size[data-tier=large] { font-size:calc(var(--size-large-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:650; }
 .tool-size[data-tier=huge] { font-size:calc(var(--size-huge-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:750; background:var(--size-huge-bg); padding:0 5px; border-radius:3px; }

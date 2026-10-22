@@ -175,8 +175,9 @@ class ProgramRows(unittest.TestCase):
 
 
 class FakeOpenCode:
-    def __init__(self, sessions=(), busy=(), messages=(), fail=None):
+    def __init__(self, sessions=(), busy=(), messages=(), fail=None, active_answer=None):
         self.sessions, self.busy, self.messages, self.fail, self.calls = list(sessions), set(busy), list(messages), fail, []
+        self.active_answer = active_answer
 
     def __call__(self, path, timeout, *, raw=False):
         self.calls.append(path)
@@ -189,7 +190,7 @@ class FakeOpenCode:
         if path.startswith('/api/session?'):
             return {'data': self.sessions, 'cursor': {}}
         if path == '/api/session/active':
-            return {'data': {sid: {'type': 'busy'} for sid in self.busy}}
+            return self.active_answer if self.active_answer is not None else {'data': {sid: {'type': 'busy'} for sid in self.busy}}
         if path.endswith('/message?order=desc&limit=24'):
             return {'data': self.messages}
         sid = path.rsplit('/', 1)[1]
@@ -209,6 +210,13 @@ class Reader(unittest.TestCase):
         fake.fail = 'OpenCode unreachable: refused'
         down = reader.programs()
         self.assertEqual((down['status'], down['error'], down['sessions']), ('unavailable', 'OpenCode unreachable: refused', []))
+
+    def test_a_malformed_busy_map_is_unavailable_not_an_idle_list(self):
+        for answer in ({'data': []}, {'data': 'not a map'}, []):
+            with self.subTest(answer=answer):
+                got = OpenCodePrograms(request=FakeOpenCode(SESSIONS, active_answer=answer)).programs()
+                self.assertEqual((got['status'], got['sessions']), ('unavailable', []))
+                self.assertIn('unexpected shape', got['error'])
 
     def test_a_glance_is_text_only_newest_five_clipped_and_needs_an_exact_id(self):
         messages = [{'type': 'assistant', 'time': {'created': (NOW - i) * 1000},

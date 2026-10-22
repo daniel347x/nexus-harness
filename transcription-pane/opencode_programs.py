@@ -13,6 +13,7 @@ as `unavailable`, never as an empty program.
 from __future__ import annotations
 
 import json
+import queue
 import re
 import threading
 import time
@@ -34,6 +35,13 @@ GLANCE_TEXT = 1200                   # characters per glance message
 TURN_PAGE = 20                       # messages read from each end for the first/last turn times
 TURN_CACHE = 2500                    # sessions whose turn times are kept (8 s each)
 TURN_TYPES = ("user", "assistant", "synthetic")  # turns; idle and agent/model-switch markers are not
+ACTIVITY_SECONDS = 1.0               # the busy map is served for this long before one background refresh
+ACTIVITY_RETRY = 3.0                 # after a failure, do not start another activity read sooner than this
+ACTIVITY_TOTAL = 9.0                 # whole activity read (active map + every detail), below the browser's 12 s
+ACTIVITY_ACTIVE_TIMEOUT = 5.0        # the one /api/session/active read
+ACTIVITY_CALL_TIMEOUT = 3.0          # one session's newest message page
+ACTIVITY_FANOUT = 8                  # session detail reads in flight at once
+ACTIVITY_MESSAGES = 4                # small tail pages; continue past notifications to the newest assistant/idle
 SESSION_ID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
 CLAUDE_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
@@ -298,6 +306,13 @@ class OpenCodePrograms:
         self.cached: tuple[float, dict] | None = None
         self.refreshing = False
         self.turn_cache: dict[str, tuple[float, dict]] = {}
+        # The fast busy map lives beside, never inside, the 8 s/120 s inventory.
+        self.activity_cond = threading.Condition()
+        self.activity_cached: tuple[float, dict] | None = None
+        self.activity_refreshing = False
+        self.activity_loading = False
+        self.activity_attempted_at: float | None = None
+        self.activity_last_error: str | None = None
 
     def _list(self, limit: float = LIST_TIMEOUT) -> list:
         sessions, cursor, deadline = [], None, time.monotonic() + limit
@@ -315,10 +330,16 @@ class OpenCodePrograms:
             if not cursor or len(page) < 500 or len(sessions) >= MAX_SESSIONS:
                 return sessions[:MAX_SESSIONS]
 
-    def _busy(self, timeout) -> set:
+    def _active_map(self, timeout) -> dict:
+        """OpenCode's busy sessions, strictly shaped: a malformed map is unavailable, never an empty (idle) one."""
         parsed = self.request("/api/session/active", timeout)
         data = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
-        return {sid for sid in (data if isinstance(data, dict) else {}) if isinstance(sid, str)}
+        if not isinstance(data, dict) or not all(isinstance(sid, str) and SESSION_ID.fullmatch(sid) for sid in data):
+            raise Unavailable("OpenCode session activity has an unexpected shape")
+        return data
+
+    def _busy(self, timeout) -> set:
+        return set(self._active_map(timeout))
 
     def _read(self, limit: float) -> dict:
         try:
@@ -366,10 +387,193 @@ class OpenCodePrograms:
             return self.cached[1]
 
     # @beacon[
+    #   id=opc-pane@OpenCodePrograms.activity,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/opencode/activity: the sidebar's fast busy map from /api/session/active alone (no inventory wait), every busy session id and, for each, the newest messages' still-open tool calls (running_calls) read fanout-bounded within one deadline; a detail failure keeps the busy fact and says toolStatus unavailable, a malformed active map is unavailable (never fabricated idle), and the last good answer is served for 1 s / while a single background refresh runs, with observedAt/refreshing/stale disclosure.,
+    # ]
+    def activity(self) -> dict:
+        """Busy session ids and their running tool calls, cached ~1 s with one refresh in flight."""
+        now = self.clock()
+        work, result = None, None
+        with self.activity_cond:
+            cached = self.activity_cached
+            if cached is not None:
+                if now - cached[0] < ACTIVITY_SECONDS:
+                    return dict(cached[1])
+                retry = (self.activity_last_error is None or self.activity_attempted_at is None or
+                         now - self.activity_attempted_at >= ACTIVITY_RETRY)
+                if not self.activity_refreshing and retry:
+                    self.activity_refreshing = True
+                    work = self._activity_refresh
+                result = dict(cached[1])
+                if self.activity_refreshing:
+                    result["refreshing"] = True
+                if self.activity_last_error:
+                    result["stale"] = True
+                    result["error"] = self.activity_last_error
+            else:
+                if (self.activity_last_error is not None and self.activity_attempted_at is not None and
+                        now - self.activity_attempted_at < ACTIVITY_RETRY):
+                    return self._activity_failure(self.activity_last_error)
+                while self.activity_loading:
+                    # Nothing to serve yet: one first read is in flight; wait for it, bounded.
+                    if not self.activity_cond.wait(timeout=ACTIVITY_TOTAL + 1):
+                        return self._activity_failure("OpenCode activity read is still in progress")
+                    now = self.clock()
+                    cached = self.activity_cached
+                    if cached is not None:
+                        return dict(cached[1])
+                    if (self.activity_last_error is not None and self.activity_attempted_at is not None and
+                            now - self.activity_attempted_at < ACTIVITY_RETRY):
+                        return self._activity_failure(self.activity_last_error)
+                self.activity_loading = True
+        if work is not None:
+            try:
+                self.spawn(work)
+            except Exception as error:  # noqa: BLE001 -- a failed thread start is a named failure, not a stuck flag
+                with self.activity_cond:
+                    self.activity_refreshing = False
+                    self.activity_last_error = str(error)[:200] or "OpenCode activity refresh did not start"
+                    self.activity_attempted_at = self.clock()
+                result["refreshing"] = False
+                result["stale"] = True
+                result["error"] = self.activity_last_error
+            return result
+        if result is not None:
+            return result
+        try:
+            result = self._activity_read(ACTIVITY_TOTAL)
+        except Exception as error:  # noqa: BLE001 -- a first read never takes the pane down
+            result = self._activity_failure(str(error)[:200] or "OpenCode activity unavailable")
+        with self.activity_cond:
+            self.activity_loading = False
+            self.activity_attempted_at = self.clock()
+            if result.get("status") == "complete":
+                self.activity_cached = (self.clock(), result)
+                self.activity_last_error = None
+            else:
+                self.activity_last_error = result.get("error") or "OpenCode activity unavailable"
+            self.activity_cond.notify_all()
+        return result
+
+    @staticmethod
+    def _activity_failure(error: str) -> dict:
+        return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "error": error}
+
+    def _activity_detail(self, sid: str, timeout: float) -> dict:
+        """Newest tool state, paging past queued/synthetic messages to the latest assistant or idle boundary.
+
+        A long foreground wait can outlive many notifications. Do not call its details complete merely
+        because the first page held no assistant; finish this tail read within the same deadline or say unavailable.
+        """
+        from opencode_conversation import page_messages, running_calls  # imports this module: loaded late
+        base = "/api/session/" + urllib.parse.quote(sid, safe="") + "/message?"
+        query, seen, messages = {"order": "desc", "limit": ACTIVITY_MESSAGES}, set(), []
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Unavailable("OpenCode running-call tail is still unread; activity deadline reached")
+            raw = self.request(base + urllib.parse.urlencode(query), remaining, raw=True)
+            if not isinstance(raw, (bytes, bytearray)):
+                raise Unavailable("OpenCode answered without a raw message page")
+            try:
+                parsed = json.loads(raw) if raw else None
+            except (ValueError, UnicodeError):
+                raise Unavailable("OpenCode answered with invalid JSON") from None
+            enveloped = isinstance(parsed, dict) and "data" in parsed
+            page = parsed.get("data") if enveloped else parsed
+            if not isinstance(page, list):
+                raise Unavailable("OpenCode message list has an unexpected shape")
+            chunk = page_messages(raw, page, enveloped)
+            if chunk is None:
+                raise Unavailable("OpenCode message page is unreadable")
+            messages = chunk  # newer pages held only notifications/queued inputs, never tool evidence
+            if any(m.data.get("type") in ("assistant", "idle") for m in chunk):
+                break
+            cursor = (parsed.get("cursor") or {}).get("next") if enveloped else None
+            if not page or not cursor:
+                break
+            if not isinstance(cursor, str) or cursor in seen:
+                raise Unavailable("OpenCode running-call tail cursor did not advance")
+            seen.add(cursor)
+            query = {"cursor": cursor, "limit": ACTIVITY_MESSAGES}
+        return {"id": sid, "toolStatus": "complete",
+                "runningCalls": running_calls(sid, messages, True, newest_first=True)}
+
+    def _activity_sessions(self, ids: list, deadline: float) -> list:
+        """One detail per active id, at most ACTIVITY_FANOUT in flight, all inside the one deadline."""
+        outcome, tasks, done = {}, queue.Queue(), queue.Queue()
+        for sid in ids:
+            tasks.put(sid)
+
+        def worker():
+            while True:
+                try:
+                    sid = tasks.get_nowait()
+                except queue.Empty:
+                    return
+                remaining = deadline - time.monotonic()
+                try:
+                    if remaining <= 0:
+                        raise Unavailable("OpenCode call detail was not read within the activity deadline")
+                    value = self._activity_detail(sid, min(ACTIVITY_CALL_TIMEOUT, remaining))
+                except Unavailable as error:
+                    value = {"id": sid, "toolStatus": "unavailable", "error": str(error), "runningCalls": []}
+                except Exception as error:  # noqa: BLE001 -- detail is display only
+                    value = {"id": sid, "toolStatus": "unavailable", "error": str(error)[:200], "runningCalls": []}
+                done.put((sid, value))
+
+        for _ in range(min(ACTIVITY_FANOUT, len(ids))):
+            threading.Thread(target=worker, daemon=True, name="opencode-activity-detail").start()
+        wanted = len(ids)
+        while len(outcome) < wanted:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                sid, value = done.get(timeout=remaining)
+            except queue.Empty:
+                break
+            outcome[sid] = value
+        missed = {"toolStatus": "unavailable", "runningCalls": [],
+                  "error": "OpenCode call detail was not read within the activity deadline"}
+        for sid in ids:
+            outcome.setdefault(sid, {"id": sid, **missed})
+        return [outcome[sid] for sid in ids]
+
+    def _activity_read(self, limit: float) -> dict:
+        deadline = time.monotonic() + limit
+        try:
+            active = self._active_map(min(ACTIVITY_ACTIVE_TIMEOUT, limit))
+            ids = sorted(active)
+            return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
+                    "observedAt": self.clock(), "active": ids,
+                    "sessions": self._activity_sessions(ids, deadline)}
+        except Unavailable as error:
+            return self._activity_failure(str(error))
+
+    def _activity_refresh(self) -> None:
+        try:
+            result = self._activity_read(ACTIVITY_TOTAL)
+        except Exception as error:  # noqa: BLE001 -- the last good map stays, with the failure named
+            result = self._activity_failure(str(error)[:200] or "OpenCode activity unavailable")
+        with self.activity_cond:
+            self.activity_attempted_at = self.clock()
+            if result.get("status") == "complete":
+                self.activity_cached = (self.clock(), result)
+                self.activity_last_error = None
+            else:
+                self.activity_last_error = result.get("error") or "OpenCode activity unavailable"
+            self.activity_refreshing = False
+            self.activity_cond.notify_all()
+
+    # @beacon[
     #   id=opc-pane@OpenCodePrograms.glance,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/glance?id=ses_…: one OpenCode session's busy/idle, outcome, model, cost, its last few text messages (glance_messages: text parts only, each clipped) and its running or latest tool call (glance_call: the conversation row's own name, preview data and times), from one bounded page of its newest 24 messages read server-side; never a transcript, never a write.,
+    #   comment=GET /api/opencode/glance?id=ses_…: one OpenCode session's busy/idle, outcome, model, cost, its last few text messages (glance_messages: text parts only, each clipped), its running or latest tool call (glance_call: the conversation row's own name, preview data and times) and every still-open call of the same newest-24 page (running_calls, with toolStatus disclosing an unreadable detail page), from one bounded page read server-side; never a transcript, never a write.,
     # ]
     def glance(self, sid: str) -> dict:
         if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
@@ -408,22 +612,21 @@ class OpenCodePrograms:
                 "cost": round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
                 "updatedAt": _ms(times.get("updated")), "idleAt": _ms(times.get("idle")),
                 "messages": messages,
-                "call": self._glance_call(sid, raw, page, isinstance(parsed, dict) and "data" in parsed)}
+                **self._glance_calls(sid, raw, page, isinstance(parsed, dict) and "data" in parsed, busy)}
 
     @staticmethod
-    def _glance_call(sid: str, raw, page: list, enveloped: bool):
-        """The glance's tool call from the page already read (opencode_conversation.glance_call); None when there is
-        none or it cannot be read. Optional: it never fails the glance."""
+    def _glance_calls(sid: str, raw, page: list, enveloped: bool, busy: bool):
+        """The glance's legacy call, every still-open call and the detail read's availability from its page."""
         try:
-            from opencode_conversation import Message, glance_call, raw_members  # imports this module: loaded late
-            text = raw.decode("utf-8")
-            wire = raw_members(text).get("data") if enveloped else text
-            wires = list(raw_members(wire).values()) if isinstance(wire, str) else []
-            if len(wires) != len(page):
-                return None
-            return glance_call(sid, [Message(m, w) for m, w in zip(page, wires) if isinstance(m, dict)])
+            from opencode_conversation import glance_call, page_messages, running_calls  # imports this module: loaded late
+            messages = page_messages(raw, page, enveloped)
+            if messages is None:
+                return {"call": None, "runningCalls": [], "toolStatus": "unavailable"}
+            return {"call": glance_call(sid, messages),
+                    "runningCalls": running_calls(sid, messages, busy, newest_first=True),
+                    "toolStatus": "complete"}
         except Exception:  # noqa: BLE001 -- display only
-            return None
+            return {"call": None, "runningCalls": [], "toolStatus": "unavailable"}
 
     def _turn_page(self, sid: str, order: str, timeout: float) -> list:
         parsed = self.request("/api/session/" + urllib.parse.quote(sid, safe="") + "/message?" +

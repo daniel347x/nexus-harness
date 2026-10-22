@@ -95,6 +95,8 @@
           }else data=env({sessions:[manager,conductor,worker,helper,...fixture.extra],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
         }else if(u.pathname==='/api/opencode/programs'){
           fixture.ocReads++;data=ocv({status:'complete',error:null,sessions:[ocHelper,ocFreeWorker,ocFreeHelper]});
+        }else if(u.pathname==='/api/opencode/activity'){
+          data=ocv({status:'complete',observedAt:Date.now()/1000,active:[ocHelper,ocFreeWorker,ocFreeHelper].filter(r=>r.busy).map(r=>r.id),sessions:[]});
         }else if(u.pathname==='/api/opencode/glance'){
           fixture.glanceReads.push(q.id);
           const row=[ocHelper,ocFreeWorker,ocFreeHelper].find(r=>r.id===q.id)||{};
@@ -541,7 +543,7 @@
       $('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'));
 
     await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
-    const allowed=new Set(['/api/claude/sessions','/api/opencode/programs','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance']);
+    const allowed=new Set(['/api/claude/sessions','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance']);
     check('every request the phone made was a read-only GET from the seven shared endpoints — no events, context, mailbox, send, rename, control, target or focus work',
       fx.requests.length>=6&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
       !fx.requests.some(([url])=>/events|context|mailbox|tool-selection|inspect|rename|send|control|reconnect|focus|launch/.test(url))&&
