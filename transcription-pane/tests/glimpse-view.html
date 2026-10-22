@@ -261,6 +261,19 @@
     check('the painter focused the list itself, and nothing scrolled the page',d.activeElement===list&&d.documentElement.scrollTop===0&&d.body.scrollTop===0);
     rowEls()[1].click();await settled();
     check('the other occurrence of the same uuid sends its own ancestor_path and occurrence and selects its own row',JSON.stringify(last().value.focus)===JSON.stringify({mode:'row',uuid:asc.rows[1].uuid,ancestor_path:asc.rows[1].ancestor_path,occurrence:0})&&JSON.stringify(sel())==='[1]');
+    // W1: the real phone default must be echoed, not masked by a recorded full spec.
+    const compact=env('raw_root_created_asc');compact.render_spec.headings_only=true;
+    fx.renderReply=body=>reply(body,body.value.focus?env('raw_root_created_asc_tap'):compact);
+    await pick('dock',0);
+    const compactHeld=api.state.held,compactSpec=JSON.stringify(compactHeld.spec);
+    check('W1 cold compact base still has its row list and Full',last().options.headings_only===true&&rowEls().length===7&&!g('compact').hidden&&!g('full').hidden);
+    rowEls()[5].click();await settled();
+    check('W1 phone compact tap posts headings_only false; only focus and headings_only change; held spec unchanged',last().value.headings_only===false&&
+      JSON.stringify(last())===JSON.stringify({kind:'parcel',value:{...JSON.parse(compactSpec),focus:wantFocus,headings_only:false},options:{include_rows:true}})&&JSON.stringify(compactHeld.spec)===compactSpec);
+    check('W1 full focused note has its body and truthful status/compact bar',g('doc').textContent.includes('Cache body')&&/ · full · /.test(g('asof').textContent)&&
+      !/headings only/.test(g('asof').textContent)&&g('compact').hidden&&g('headings').checked);
+    const focusedRequest=JSON.stringify(last());g('refresh').click();await settled();
+    check('W1 Refresh repeats the exact full focused request',JSON.stringify(last())===focusedRequest);
     // §7: taps A then B, replies in both orders
     for(const order of [['A','B'],['B','A']]){
       const queue=[];fx.renderReply=body=>new Promise(r=>queue.push({body,r}));

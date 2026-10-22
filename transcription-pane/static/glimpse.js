@@ -140,7 +140,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRows,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paints the held reply's daemon rows above the document with GlimpseMd.renderRowList only (the held spec's sort for timestamps and day lines; the rendered focus selected by its full uuid/ancestor_path/occurrence identity); no list without rows or without the shared export. Every row is painted; past 200 the later rows are hidden with a counted Show all (display only, no fetch). A tap renders that row's focus through the same render.,
+  //   comment=Paints the held reply's daemon rows above the document with GlimpseMd.renderRowList only (the held spec's sort for timestamps and day lines; the rendered focus selected by its full uuid/ancestor_path/occurrence identity); no list without rows or without the shared export. Every row is painted; past 200 the later rows are hidden with a counted Show all (display only, no fetch). A tap renders that row's focus through the same render and asks for its body on a phone's default compact view; hand-ticked Headings only or a wide page keeps the spec's setting.,
   // ]
   function paintRows(keepScroll = false) {
     const held = state.held, box = $('rows-box'), list = $('rows'), painter = globalThis.GlimpseMd?.renderRowList;
@@ -166,16 +166,19 @@ const glimpseView = (() => {
     $('rows-all').textContent = state.rowsAll ? 'Show first ' + fmt(ROW_BOUND) : 'Show all';
   }
   function toggleAllRows() { state.rowsAll = !state.rowsAll; boundRows(); }
-  // A tap: the held spec, deep-copied, with only its focus replaced by the row's occurrence identity (the daemon's own
-  // triple), sent through the same render; the reply brings the focused document and the whole list again.
+  // A tap: deep-copy the held spec and replace focus with the daemon's occurrence triple. A phone's default compact
+  // view also asks for the body; hand-ticked Headings only or a wide page keeps the spec's setting. Same render and list.
   function tapRow(held, index) {
     const row = held.rows[index];
     if (!row) return;
     if (!held.spec) { note('This list came without a render specification, so a row cannot be opened from it.', true); return; }
     const focus = JSON.parse(JSON.stringify({mode: 'row', uuid: row.uuid, ancestor_path: row.ancestor_path, occurrence: row.occurrence}));
     const value = JSON.parse(JSON.stringify(held.spec)); value.focus = focus;
+    if (narrowPage() && state.headingsChoice !== true) value.headings_only = false;
+    // Labels describe the focused request; the checkbox remains the chosen base document's option.
+    const view = {...held.view, headings_only: value.headings_only};
     const base = held.selection.base || held.selection, name = String(row.name ?? row.text ?? '').trim() || '(untitled)';
-    void render({label: base.label + ' › ' + name, kind: 'parcel', value: base.value, body: base.body, base, focus, view: held.view},
+    void render({label: base.label + ' › ' + name, kind: 'parcel', value: base.value, body: base.body, base, focus, view},
       {kind: 'parcel', value, options: {include_rows: true}});
   }
 

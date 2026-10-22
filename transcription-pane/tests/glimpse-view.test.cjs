@@ -307,6 +307,47 @@ test('a tap sends a deep copy of the held spec with only focus replaced, through
   assert.deepEqual(p.log.renders.at(-1),{kind:'parcel',value:{dock:'[ap:DOCK01]'},options:{headings_only:true,sort_by:'created',sort_direction:'desc',include_rows:true}});
 });
 
+test('W1 phone default: a compact echoed spec opens the note body, labels it full and Refresh repeats it',async()=>{
+  for(const opts of [{}, {narrow:false,embedded:true}]){
+    const p=page(opts);await flush();
+    const compact=envelope('raw_root_created_asc');compact.render_spec.headings_only=true;
+    p.setReply(body=>ok(body,body.value.focus?envelope('raw_root_created_asc_tap'):compact));
+    p.pick('dock',0);await flush();
+    const held=p.api.state.held,before=JSON.stringify(held.spec),row=held.rows[5];
+    assert.equal(p.log.renders.at(-1).options.headings_only,true);
+    assert.equal(p.el('g-compact').hidden,false);
+    tapRow(p,5);await flush();
+    const sent=p.log.renders.at(-1);
+    assert.equal(sent.value.headings_only,false);
+    assert.deepEqual(sent,{kind:'parcel',value:{...JSON.parse(before),headings_only:false,
+      focus:{mode:'row',uuid:row.uuid,ancestor_path:row.ancestor_path,occurrence:row.occurrence}},options:{include_rows:true}});
+    assert.equal(JSON.stringify(held.spec),before,'the held compact spec is not mutated');
+    assert.notEqual(sent.value.focus.ancestor_path,row.ancestor_path);
+    assert.match(p.el('g-asof').textContent,/ · full · /);
+    assert.doesNotMatch(p.el('g-asof').textContent,/headings only/);
+    assert.equal(p.el('g-compact').hidden,true);
+    assert.equal(p.el('g-headings').checked,true,'checkbox remains the base document option');
+    assert.equal(p.log.renders.length,2,'one fetch per tap');
+    p.el('g-refresh').click();await flush();assert.deepEqual(p.log.renders.at(-1),sent);
+    p.el('g-full').click();await flush();
+    assert.deepEqual(p.log.renders.at(-1),{kind:'parcel',value:{dock:'[ap:DOCK01]'},options:{headings_only:false,include_rows:true}},'Full still returns to the base');
+  }
+});
+
+test('W1 explicit headings-only and wide pages keep the echoed spec setting on a tap',async()=>{
+  for(const narrow of [true,false]){
+    const p=page({narrow});await flush();
+    const compact=envelope('raw_root_created_asc');compact.render_spec.headings_only=true;
+    p.setReply(body=>ok(body,compact));p.pick('dock',0);await flush();
+    if(narrow){p.el('g-headings').checked=true;p.el('g-headings').fire('change');await flush();assert.equal(p.api.state.headingsChoice,true);}
+    const held=p.api.state.held,row=held.rows[5];tapRow(p,5);await flush();
+    assert.deepEqual(p.log.renders.at(-1).value,{...held.spec,focus:{mode:'row',uuid:row.uuid,ancestor_path:row.ancestor_path,occurrence:row.occurrence}});
+    assert.equal(p.log.renders.at(-1).value.headings_only,true);
+    assert.match(p.el('g-asof').textContent,/ · headings only · /);
+    assert.equal(p.el('g-compact').hidden,false);
+  }
+});
+
 test('repeated uuids: the tapped occurrence reaches the daemon unchanged, and selection follows identity in the new order',async()=>{
   const p=page();await flush();
   const asc=envelope('raw_root_created_asc'),desc=envelope('raw_root_modified_desc');

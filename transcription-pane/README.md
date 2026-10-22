@@ -1447,7 +1447,8 @@ Open it from the desktop pane's **📄 View** link (a new tab; dictation stays p
 - **Compact on a phone:** in `/m` or on a narrow screen a Dock, group, subtree, spec or estate
   starts with **Headings only** (the daemon's own option), labelled *Compact view* with **Full**,
   which renders the same scope without headings-only or a recent window. A node or symbols render
-  their body. The desktop opens full. A ticked/unticked **Headings only** holds for later choices.
+  their body. A row tap on the phone's default compact view also shows the note's full text.
+  The desktop opens full. A ticked/unticked **Headings only** holds for later choices.
   **Options** (Headings only, Document order / By created / By modified with a direction, recent)
   re-render the current document at once.
 - **Rendered | Source**, **Find in source** (the dock's grammar: words, "quoted phrases", `*`/`?`
@@ -1461,8 +1462,10 @@ Open it from the desktop pane's **📄 View** link (a new tab; dictation stays p
 - **Rows** (above the document): the dock's row list, its table of contents, painted by the
   extension's own `GlimpseMd.renderRowList` from the daemon's rows: the same names, indent, guides,
   order, hover times and day lines (under a date sort) as the dock. **Tap a row** to read that
-  occurrence alone: the held render spec goes back to the daemon with only its focus set to the row
-  (a repeated node's other occurrence is its own row), and the whole list returns with it, the tapped
+  occurrence alone: the held render spec goes back to the daemon with its focus set to the row;
+  on the phone's default compact view it also sets `headings_only:false` to read the body. A hand-ticked
+  **Headings only** or a wide page keeps the spec's setting. A repeated node's other occurrence is its
+  own row, and the whole list returns with it, the tapped
   row marked. Options and Full then apply to the chosen document again; Refresh repeats the focused
   view. The region folds to one line; on a phone it scrolls inside a short band so the document stays
   readable. Past 200 rows it shows the first 200 with *Showing 200 of N rows* and **Show all** (and
