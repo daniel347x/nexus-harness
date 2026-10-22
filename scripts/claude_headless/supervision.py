@@ -655,12 +655,13 @@ class Supervisor:
 
     def consider_recovery(self, recovery, now):
         key = (recovery['execution_id'], recovery['recovery_id'])
-        if recovery['status'] != 'scheduled' or recovery['due_at'] > now or key in self.actions:
+        if recovery['status'] != 'scheduled' or key in self.actions:
             return
         sid = recovery['execution_id'][3:]
         record = self.host.state(sid)
         if record.get('role') == 'Manager':
-            # Never run, even if scheduled before Dan's ruling (Manager-Session-208): cancel it, journaled.
+            # Never run, even if scheduled before Dan's ruling (Manager-Session-208): cancel it at once, journaled,
+            # not only when it falls due (a pending recovery would otherwise hold close/restart until then).
             recovery.update(status='cancelled', operator_disposition='Managers are never continued automatically (Dan)')
             self.store.put('recoveries', sid, recovery, recovery['recovery_id'])
             if record.get('pending_recovery') == recovery['recovery_id']:

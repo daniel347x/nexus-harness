@@ -132,10 +132,11 @@ def test_a_manager_is_never_continued_automatically(tmp_path):
             withheld = [i for i in host.store.records('incidents', session.sid)
                         if i.get('category') == 'recovery_withheld']
             assert withheld and 'never continued automatically' in json.dumps(withheld[-1])
-            # A recovery scheduled before the ruling (old code) is cancelled at its due time, never sent.
+            # A recovery scheduled before the ruling (old code), due hours ahead at a reset, is cancelled at once
+            # (not when it falls due), never sent.
             rid = 'pre-ruling'
             host.store.put('recoveries', session.sid, {'recovery_id': rid, 'execution_id': 'cc-' + session.sid,
-                'generation': 1, 'reason': 'terminal_error', 'source_message_uuids': [mid], 'due_at': clock[0],
+                'generation': 1, 'reason': 'terminal_error', 'source_message_uuids': [mid], 'due_at': clock[0] + 9000,
                 'action_uuid': str(uuid.uuid4()), 'submitted': 'continue', 'status': 'scheduled'}, rid)
             session.update(pending_recovery=rid)
             clock[0] += 5
