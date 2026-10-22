@@ -1687,6 +1687,63 @@ const phoneManager = (() => {
     style.setProperty('--m-viewport-height',height+'px');
     style.setProperty('--m-viewport-top',(viewport?.offsetTop || 0)+'px');
     document.body.dataset.keyboard=String(window.innerHeight-height > 120);
+    splitThumb();
+  }
+  // Where the thumb strip's chat zone ends: the chat's bottom edge, within the strip (its grips follow it).
+  function splitThumb() {
+    if (document.body.dataset.thumb !== 'on') return;
+    const strip=$('thumb'), r=strip.getBoundingClientRect(), chat=$('chat').getBoundingClientRect();
+    const split=Math.max(0,Math.min(r.height,(chat.height ? chat.bottom : r.top)-r.top));
+    strip.style.setProperty('--m-thumb-split',split+'px'); strip.style.setProperty('--m-thumb-rest',(r.height-split)+'px');
+  }
+  // @beacon[
+  //   id=opc-pane@phoneThumbStrip,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The combined view's thumb strip, shown while the text box has focus (the keyboard is up): a fixed strip on the right edge over the visible viewport, beside the chat, the text box, its buttons and the setup below (they narrow, so it covers nothing). A tap blurs the editor (hides the keyboard: iOS will not on its own); a drag scrolls what it started beside, the conversation beside the chat and the page below it, gliding on after a flick. The press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
+  // ]
+  function wireThumbStrip() {
+    const strip=$('thumb'), box=$('draft');
+    let drag=null, glide=0;
+    const show=on=>{ document.body.dataset.thumb=on && !state.viewing ? 'on' : ''; splitThumb(); };
+    box.addEventListener('focus',()=>show(true)); box.addEventListener('blur',()=>{ show(false); drag=null; cancelAnimationFrame(glide); });
+    window.addEventListener('scroll',splitThumb,{passive:true});
+    if (window.ResizeObserver) new ResizeObserver(splitThumb).observe($('chat'));
+    strip.addEventListener('pointerdown',event=>{
+      event.preventDefault();  // a press must not move focus: the editor keeps its keyboard and range until a tap
+      cancelAnimationFrame(glide);
+      const chat=$('chat').getBoundingClientRect(), page=document.scrollingElement || document.documentElement;
+      const target=chat.height && event.clientY < chat.bottom ? $('conversation') : page;
+      drag={id:event.pointerId,start:event.clientY,y:event.clientY,target,pos:target.scrollTop,moved:false,samples:[[event.timeStamp,event.clientY]]};
+      try { strip.setPointerCapture(event.pointerId); } catch {}
+      strip.dataset.pressed='true';
+    });
+    strip.addEventListener('pointermove',event=>{
+      if (!drag || event.pointerId !== drag.id) return;
+      if (!drag.moved && Math.abs(event.clientY-drag.start) < 8) return;
+      drag.moved=true; drag.pos+=drag.y-event.clientY; drag.y=event.clientY; drag.target.scrollTop=drag.pos;
+      if (Math.abs(drag.target.scrollTop-drag.pos) > 1) drag.pos=drag.target.scrollTop;  // at an end: reversing moves at once
+      drag.samples.push([event.timeStamp,event.clientY]); if (drag.samples.length > 8) drag.samples.shift();
+    });
+    const end=(event,cancelled)=>{
+      if (!drag || event.pointerId !== drag.id) return;
+      const done=drag; drag=null; delete strip.dataset.pressed;
+      if (cancelled) return;
+      if (!done.moved) { box.blur(); return; }
+      // A flick glides on, slowing like a native scroll, until it stops or meets the scroller's end.
+      const recent=done.samples.filter(([t])=>event.timeStamp-t <= 100), [t0,y0]=recent[0] || [event.timeStamp,event.clientY];
+      let speed=event.timeStamp > t0 ? (y0-event.clientY)/(event.timeStamp-t0) : 0, pos=done.target.scrollTop, last=performance.now();
+      const step=now=>{
+        const dt=Math.min(32,now-last); last=now; pos+=speed*dt; speed*=Math.pow(.996,dt);
+        done.target.scrollTop=pos;
+        if (Math.abs(done.target.scrollTop-pos) > 1 || Math.abs(speed) < .03) return;
+        glide=requestAnimationFrame(step);
+      };
+      if (Math.abs(speed) > .15) glide=requestAnimationFrame(step);
+    };
+    strip.addEventListener('pointerup',event=>end(event,false)); strip.addEventListener('pointercancel',event=>end(event,true));
+    // Belt and braces for WebKit: the strip's own touch never pans the page underneath (its drags are routed above).
+    strip.addEventListener('touchmove',event=>event.preventDefault(),{passive:false});
   }
   // @beacon[
   //   id=opc-pane@phoneMaximize,
@@ -1764,7 +1821,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments) and independent keyboard-aware maximize controls; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments) and independent keyboard-aware maximize controls with the combined view's thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
   // ]
   async function phoneStart() {
     try {
@@ -1780,6 +1837,7 @@ const phoneManager = (() => {
     for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
     // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.
     $('draft-margin').addEventListener('click',()=>$('draft').blur());
+    wireThumbStrip();  // the combined view's equivalent, over the whole screen while the text box has focus
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
     $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend);

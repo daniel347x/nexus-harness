@@ -1595,6 +1595,16 @@ view, which has extra room below its buttons. That is the way out when something
 the page covers the buttons, such as the iPad's bar for a minimized floating keyboard. Outside
 maximize, the text box grows with its text up to about a third of the screen.
 
+The combined view has the same way out over the whole screen. While the text box has focus (the
+keyboard is up), a thumb-wide strip runs down the right edge of the visible screen, beside the
+chat, the text box, its buttons and the setup below; the page narrows so the strip covers nothing,
+and gains extra room at the bottom. A tap on the strip hides the keyboard, and the strip goes with
+it. A drag scrolls what it starts beside: beside the chat it scrolls the conversation, below the
+chat (the text box, buttons and setup) it scrolls the page, and a flick glides on. A grip line marks
+each zone, with a divider at the chat's bottom edge. Pressing the strip never moves the cursor or
+the selection. The maximized text box keeps its own margin instead, and maximized chat or Programs
+has no strip (the keyboard is down there).
+
 Dictate/type in the box, then use the button row, **Paste · Refine · ⋯ · Send**, with the text
 box's maximize icon after it. Send is last, and the small ⋯ keeps it away from Refine. ⋯ opens a
 small menu above the row with the two rarely used actions, **What Refine sends** and **Re-check
@@ -1710,7 +1720,8 @@ Refine → journaled Send → exact clear, failure/cancel/edit safety, uncertain
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
 the ⋯ menu with read-only Re-check and What Refine sends (opened at the bottom, the draft panes,
 a Full prompt equal to the request Refine then sends, a failed context read), the three maximize
-views and the Context view (the sliding view row, gauges
+views, the combined view's thumb strip (shown only with the text box focused, covering nothing, a drag
+scrolling the conversation or the page by zone, a flick's glide, a tap blurring) and the Context view (the sliding view row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
 last-known context rule), and ＋ New Manager (its place beside maximize, the defaults form, a
 refused launch, the exact launch request, the new Manager selected before any message, a first

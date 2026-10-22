@@ -457,6 +457,49 @@
     check('restoring drops the margin and the panel scroll',!margin.getClientRects().length&&composer.scrollTop===0&&w.getComputedStyle(composer).overflowY==='visible');
     check('the same minimize icon restores the combined view without changing draft or range',api.state.maximized===null&&box.value==='Maximize keeps this exact draft 雪'&&
       box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&w.getComputedStyle(el('chat')).display!=='none'&&el('setup').getClientRects().length>0);
+    // The combined view's thumb strip: while the text box has focus, a strip on the right edge of the whole visible screen.
+    await sleep(40);const jThumb=el('thumb'),jConv=el('conversation'),jPage=d.scrollingElement,jConvRight=jConv.getBoundingClientRect().right;
+    check('the combined view has no thumb strip while the text box is not focused',d.activeElement!==box&&!jThumb.getClientRects().length);
+    box.focus();await sleep(20);
+    const jTr=jThumb.getBoundingClientRect(),jTx=jTr.left+jTr.width/2,jCovered=['views','glare','managers','new','chat-max','conversation','draft','actions','draft-max','setup']
+      .filter(id=>el(id).getBoundingClientRect().right>jTr.left+.5);
+    check('focused: a thumb-wide strip on the right edge over the whole visible screen, beside the chat, the text box, its buttons and setup, covering none of them'+(jCovered.length?' [covers '+jCovered+']':''),
+      jTr.width>=44&&jTr.width<=56&&Math.abs(jTr.right-d.documentElement.clientWidth)<=1&&Math.abs(jTr.top)<=1&&Math.abs(jTr.height-w.innerHeight)<=1&&!jCovered.length&&
+      jConv.getBoundingClientRect().right<jConvRight-40&&d.elementFromPoint(jTx,jTr.top+jTr.height/2)===jThumb&&jThumb.getAttribute('aria-hidden')==='true');
+    phoneFixture.viewport.height=540;phoneFixture.viewport.offsetTop=20;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
+    check('the strip follows the keyboard-visible visual viewport',Math.abs(jThumb.getBoundingClientRect().top-20)<=1&&Math.abs(jThumb.getBoundingClientRect().height-540)<=1);
+    phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
+    const jSplit=parseFloat(jThumb.style.getPropertyValue('--m-thumb-split')),chatBottom=el('chat').getBoundingClientRect().bottom;
+    check('its two zones split at the chat\'s bottom edge ['+Math.round(jSplit)+']',Math.abs(jSplit-(chatBottom-jThumb.getBoundingClientRect().top))<=1&&jSplit>100&&jSplit<w.innerHeight-100);
+    const jPtr=(type,y,id=31)=>jThumb.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:id,pointerType:'touch',isPrimary:true,clientX:jTx,clientY:y}));
+    el('messages').style.paddingBottom='2000px';jConv.scrollTop=200;jConv.dispatchEvent(new w.Event('scroll'));await sleep(20);
+    const convAt=jConv.scrollTop,pageAt=jPage.scrollTop,chatY=el('chat').getBoundingClientRect().top+jSplit/2;
+    jPtr('pointerdown',chatY);jPtr('pointermove',chatY-60);jPtr('pointermove',chatY-120);await sleep(150);jPtr('pointerup',chatY-120);
+    check('a drag beside the chat scrolls the conversation by the drag, not the page, and keeps the keyboard and range ['+[convAt,jConv.scrollTop,jPage.scrollTop]+']',
+      Math.abs(jConv.scrollTop-convAt-120)<=1&&jPage.scrollTop===pageAt&&d.activeElement===box&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]);
+    el('messages').style.paddingBottom='';
+    const pageY=el('actions').getBoundingClientRect().top+10,jActionsTop=el('actions').getBoundingClientRect().top,convNow=jConv.scrollTop;
+    jPtr('pointerdown',pageY);jPtr('pointermove',pageY-50);jPtr('pointermove',pageY-100);await sleep(150);jPtr('pointerup',pageY-100);
+    check('a drag beside the text box and buttons scrolls the page: the buttons rise (the runway below setup gives the room) ['+[pageAt,jPage.scrollTop]+']',
+      Math.abs(jPage.scrollTop-pageAt-100)<=1&&Math.abs(jActionsTop-100-el('actions').getBoundingClientRect().top)<=1&&jConv.scrollTop===convNow&&d.activeElement===box&&
+      jPage.scrollHeight-jPage.clientHeight>=pageAt+250);
+    // This headless fixture paints no frames (requestAnimationFrame never fires here): frames come from a 16 ms timer for the glide.
+    const jRaf=[w.requestAnimationFrame,w.cancelAnimationFrame];w.requestAnimationFrame=cb=>w.setTimeout(()=>cb(w.performance.now()),16);w.cancelAnimationFrame=id=>w.clearTimeout(id);
+    const flickY=el('actions').getBoundingClientRect().top+10;
+    jPtr('pointerdown',flickY);jPtr('pointermove',flickY-20);await sleep(16);jPtr('pointermove',flickY-40);await sleep(16);jPtr('pointermove',flickY-60);jPtr('pointerup',flickY-60);
+    const released=jPage.scrollTop;await sleep(400);[w.requestAnimationFrame,w.cancelAnimationFrame]=jRaf;
+    check('a flick glides on after the thumb lifts ['+[released,jPage.scrollTop]+']',jPage.scrollTop>released+20&&d.activeElement===box);
+    jPtr('pointerdown',pageY);jPtr('pointermove',pageY+3);jPtr('pointerup',pageY+3);
+    check('a tap on the strip blurs the editor (hides the keyboard), and the strip goes with it; draft and range kept, the content widens back',d.activeElement!==box&&
+      !jThumb.getClientRects().length&&box.value==='Maximize keeps this exact draft 雪'&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&
+      Math.abs(jConv.getBoundingClientRect().right-jConvRight)<=1);
+    w.scrollTo(0,0);box.focus();el('draft-max').click();await sleep(20);
+    check('maximized text box: no strip, its own margin instead (unchanged)',!jThumb.getClientRects().length&&margin.getClientRects().length&&d.activeElement===box);
+    el('draft-max').click();await sleep(20);
+    check('restored with the keyboard still up: the strip is back',jThumb.getClientRects().length&&d.activeElement===box);
+    el('chat-max').click();await sleep(20);
+    check('maximized conversation (read-only): no strip',!jThumb.getClientRects().length&&d.activeElement!==box);
+    el('chat-max').click();await sleep(40);w.scrollTo(0,0);
     el('chat-max').click();
     check('chat has its own independent screen-filling maximize and the same mounted conversation',api.state.maximized==='chat'&&el('messages')===mountedMessages&&
       el('chat').getBoundingClientRect().height>=w.innerHeight-1&&el('conversation').clientHeight>w.innerHeight-150&&w.getComputedStyle(el('composer')).display==='none');
