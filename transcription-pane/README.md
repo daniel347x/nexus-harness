@@ -1563,8 +1563,11 @@ below; the Manager chips, setup and chat stay hidden until you restore. Chat can
 fill the screen, as can Programs. The same icon (now four inward corners) returns to the normal
 combined view. Nothing is remounted or cleared, and maximizing never opens the keyboard by
 itself. The maximized text box follows the keyboard-visible viewport, keeping its buttons above
-the iPhone keyboard. Outside maximize, the text box grows with its text up to about a third of
-the screen.
+the iPhone keyboard. Beside it, on the right edge, is a thumb-wide margin with a grip line that is
+not part of the editor: a tap there hides the keyboard, and a drag there scrolls the maximized
+view, which has extra room below its buttons. That is the way out when something iOS floats over
+the page covers the buttons, such as the iPad's bar for a minimized floating keyboard. Outside
+maximize, the text box grows with its text up to about a third of the screen.
 
 Dictate/type in the box, then use the button row, **Paste · Refine · ⋯ · Send**, with the text
 box's maximize icon after it. Send is last, and the small ⋯ keeps it away from Refine. ⋯ opens a

@@ -380,6 +380,8 @@
     check('the Programs sidebar is lazy until its view button is tapped',phoneFixture.programLoads.length===0&&el('programs').hidden&&!el('chat-view').hidden);
     edit('Maximize keeps this exact draft 雪');box.focus();box.setSelectionRange(9,14);const mountedBox=box,mountedMessages=el('messages');
     const ranges=[box.selectionStart,box.selectionEnd],beforeViews=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length];
+    const margin=el('draft-margin'),composer=el('composer');
+    check('outside maximize there is no thumb margin and the composer does not scroll',!margin.getClientRects().length&&w.getComputedStyle(composer).overflowY==='visible');
     el('draft-max').click();
     check('text maximize fills the screen with the same edit box and compact four-action row, hiding picker/settings/chat',api.state.maximized==='draft'&&
       box===mountedBox&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&el('draft-max').getAttribute('aria-pressed')==='true'&&
@@ -390,7 +392,21 @@
     phoneFixture.viewport.height=540;phoneFixture.viewport.offsetTop=20;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
     check('the maximized editor and action row follow the keyboard-visible visual viewport',Math.abs(el('composer').getBoundingClientRect().top-20)<=1&&
       Math.abs(el('composer').getBoundingClientRect().height-540)<=1&&el('actions').getBoundingClientRect().bottom<=560&&box.clientHeight>430);
-    phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));el('draft-max').click();
+    phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
+    // The escape from the iPad's floating keyboard bar: a thumb-wide margin beside the editor, outside the textarea, out to the screen edge.
+    const mr=margin.getBoundingClientRect(),br=box.getBoundingClientRect(),hit=d.elementFromPoint(mr.left+mr.width/2,mr.top+mr.height/2);
+    check('maximized: a thumb-wide margin to the right of the editor, outside the textarea, reaching the screen edge (the full-width panel\'s edge)',mr.width>=44&&mr.width<=56&&
+      mr.left>=br.right&&Math.abs(mr.right-composer.getBoundingClientRect().left-composer.clientLeft-composer.clientWidth)<=1&&Math.abs(mr.top-br.top)<=1&&Math.abs(mr.bottom-br.bottom)<=1&&
+      hit===margin&&margin.getAttribute('aria-hidden')==='true');
+    const actionsTop=el('actions').getBoundingClientRect().top;composer.scrollTop=150;
+    check('a drag on it scrolls the maximized panel: the buttons rise (the runway below them gives the room)',w.getComputedStyle(composer).overflowY==='auto'&&
+      composer.scrollHeight>=composer.clientHeight+150&&composer.scrollTop===150&&Math.abs(actionsTop-150-el('actions').getBoundingClientRect().top)<=1);
+    check('the editor still had the keyboard before the tap',d.activeElement===box);
+    margin.click();
+    check('a tap on it blurs the editor (hides the keyboard), leaving the draft and its range',d.activeElement!==box&&box.value==='Maximize keeps this exact draft 雪'&&
+      box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&api.state.maximized==='draft');
+    el('draft-max').click();
+    check('restoring drops the margin and the panel scroll',!margin.getClientRects().length&&composer.scrollTop===0&&w.getComputedStyle(composer).overflowY==='visible');
     check('the same minimize icon restores the combined view without changing draft or range',api.state.maximized===null&&box.value==='Maximize keeps this exact draft 雪'&&
       box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&w.getComputedStyle(el('chat')).display!=='none'&&el('setup').getClientRects().length>0);
     el('chat-max').click();

@@ -1657,7 +1657,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMaximize,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view.,
+  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view. The maximized text box scrolls as a panel (a runway below its buttons) and has a thumb margin beside the editor: a drag there scrolls, a tap blurs the editor (the escape from the iPad's floating keyboard bar).,
   // ]
   function setMaximized(kind) {
     const previous=state.maximized;
@@ -1669,6 +1669,7 @@ const phoneManager = (() => {
       $(panels[name]).classList.toggle('m-maximized-panel',on); button.innerHTML=on ? RESTORE : MAXIMIZE;
       button.setAttribute('aria-pressed',String(on)); button.setAttribute('aria-label',label); button.title=label;
     }
+    if (kind !== 'draft') $('composer').scrollTop=0;
     updatePhoneViewport();
     // Maximizing never opens the keyboard by itself; tap into the text to type.
     if (kind && kind !== 'draft') $('draft').blur();
@@ -1742,6 +1743,8 @@ const phoneManager = (() => {
     for (const view of ['chat','programs','context']) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
     $('usage-refresh').addEventListener('click',()=>void phoneReadUsage(true));
     for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
+    // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.
+    $('draft-margin').addEventListener('click',()=>$('draft').blur());
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
     $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend);

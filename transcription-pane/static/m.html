@@ -55,23 +55,28 @@
         </section>
         <section id="m-composer" aria-label="Message">
           <div id="m-readonly" role="status" hidden>Read-only · Send goes to Managers</div>
-          <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
-          <div class="m-compose-footer">
-            <div id="m-actions">
-              <button id="m-paste" type="button">Paste</button>
-              <button id="m-refine" type="button">Refine</button>
-              <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: what Refine sends, Re-check settings" title="More: what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
-              <button id="m-send" type="button">Send</button>
+          <div id="m-composer-body">
+            <div id="m-draft-row">
+              <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
+              <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
             </div>
-            <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
-            <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
-              <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
-              <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
-              <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
+            <div class="m-compose-footer">
+              <div id="m-actions">
+                <button id="m-paste" type="button">Paste</button>
+                <button id="m-refine" type="button">Refine</button>
+                <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: what Refine sends, Re-check settings" title="More: what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+                <button id="m-send" type="button">Send</button>
+              </div>
+              <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
+              <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
+                <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
+                <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
+                <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
+              </div>
             </div>
+            <div id="m-status" role="status" aria-live="polite"></div>
+            <div id="m-release"></div>
           </div>
-          <div id="m-status" role="status" aria-live="polite"></div>
-          <div id="m-release"></div>
         </section>
       </div>
       <section id="m-programs" aria-label="Programs and sessions" hidden>
