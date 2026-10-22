@@ -336,6 +336,14 @@ const glimpseView = (() => {
     const name = {node: 'Node', subtree: 'Subtree', dock: 'Dock'}[how];
     return choose({label: name + ' · ' + handle, kind: 'parcel', value: {[how]: handle}, body: how === 'node'});
   }
+  // A clicked handle (handle-links.js) or ?handle=…&how=…: into the handle box, read as Node unless told otherwise.
+  function openHandle(handle, how = 'node') {
+    const h = String(handle || '').trim();
+    if (!h) return Promise.resolve(false);
+    state.how = ['node', 'subtree', 'dock'].includes(how) ? how : 'node';
+    $('handle').value = h; radio($('handle-form'), 'how', state.how);
+    return renderHandle();
+  }
   function bodyParcel(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     if (value.ref && value.kind === 'node' && value.how !== 'subtree') return true;
@@ -356,7 +364,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working) and wires the chooser, options, Rendered/Source, Source find, Copy MD, Refresh, Refresh cache, Full, the document's Show all and the row list's Show all. No polling and no automatic render or cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working) and wires the chooser, options, Rendered/Source, Source find, Copy MD, Refresh, Refresh cache, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock] in the URL (a clicked handle on the desktop) is rendered at once, as Node by default. No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -387,10 +395,13 @@ const glimpseView = (() => {
     $('show-all').addEventListener('click', () => void showAll());
     $('rows-all').addEventListener('click', toggleAllRows);
     showFind(); showStatus();
+    const search = globalThis.location?.search || '', asked = search ? new URLSearchParams(search) : null;
+    if (asked?.get('handle')) void openHandle(asked.get('handle'), asked.get('how') || 'node');
     return readCatalog();
   }
   return {start: glimpseStart, state, choose, render, refresh, full, refreshCache, copy, setView, setFind, navigate, showAll, readCatalog,
-    renderHandle, renderSpec, toggleAllRows, BOUND, BATCH, ROW_BOUND};
+    renderHandle, openHandle, renderSpec, toggleAllRows, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;
+globalThis.opcOpenInView = handle => glimpseView.openHandle(handle);  // a handle clicked on this page renders here
 glimpseView.start();

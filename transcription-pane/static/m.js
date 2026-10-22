@@ -273,6 +273,19 @@ const phoneManager = (() => {
     $('managers').querySelector('.m-viewer')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
     void phoneReadChat();
   }
+  // @beacon[
+  //   id=opc-pane@phoneOpenInView,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A handle tapped anywhere on /m (handle-links.js; the Programs frame calls it through its parent) opens in the View tab as Node: a View frame not loaded yet starts at /glimpse.html?handle=…, a loaded one gets opcGlimpseView.openHandle, one still loading gets it on load. Chat, the draft and the Manager stay as they are.,
+  // ]
+  function phoneOpenInView(handle) {
+    const frame=$('glimpse-frame'), view=()=>{ try { return frame.contentWindow?.opcGlimpseView || null; } catch (_) { return null; } };
+    if (!frame.getAttribute('src')) frame.src='/glimpse.html?handle='+encodeURIComponent(handle);
+    else if (view()) void view().openHandle(handle);
+    else frame.addEventListener('load',()=>void view()?.openHandle(handle),{once:true});
+    showPhoneView('glimpse');
+  }
   function bindViewer() {
     const v=state.viewing;
     v.chat={revision:(v.chat?.revision || 0)+1,rows:new Map(),reader:READERS[v.backend],viewer:true,label:v.label,you:v.agentId ? 'Prompt' : 'You',
@@ -2133,7 +2146,8 @@ const phoneManager = (() => {
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,
-    openSession:phoneOpenSession,openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,state};
+    openSession:phoneOpenSession,openInView:phoneOpenInView,openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,state};
 })();
+globalThis.opcOpenInView=handle=>phoneManager.openInView(handle);  // handle-links.js: a tapped handle opens in the View tab
 
 phoneManager.start();

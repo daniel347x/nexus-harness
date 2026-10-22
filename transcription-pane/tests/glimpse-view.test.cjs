@@ -36,7 +36,7 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='none';el('g-direction').value='desc';el('g-direction').hidden=true;
   const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[]},pending=[];
@@ -66,7 +66,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
   const win={document,fetch,console,setTimeout,clearTimeout,performance,Promise,JSON,Number,Math,Date,Object,String,Array,RegExp,Error,Set,Map,
     navigator:{clipboard:{writeText:t=>{log.clipboard.push(t);return Promise.resolve();}}},
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
-    marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{})};
+    marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{})};
   win.window=win;win.globalThis=win;win.parent=embedded?{}:win;
   vm.runInNewContext(source,win);
   return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},
@@ -471,4 +471,19 @@ test('glimpse.js has no row builder, timestamp formatter or day-line logic of it
   assert.doesNotMatch(source,/createElement\(['"]div['"]\)[^\n]*dock-row|glimpse-md-dock-(row|daysep|marker|indent|label)|toLocale(Date|Time)?String\(undefined|getTimezoneOffset|86400000/);
   assert.equal((source.match(/renderRowList\(/g)||[]).length,0,'called through the held export, never redefined');
   assert.match(source,/painter\(list, rows, \{/);
+});
+
+test('a clicked handle (handle-links.js): openHandle and ?handle= render it as Node by default, Subtree/Dock when asked; the page registers itself as the opener',async()=>{
+  const p=page({narrow:false});await flush();
+  await p.api.openHandle('[ap:X8TYWJ]');
+  assert.deepEqual(p.log.renders.at(-1),{kind:'parcel',value:{node:'[ap:X8TYWJ]'},options:{headings_only:false,include_rows:true}});
+  assert.equal(p.el('g-handle').value,'[ap:X8TYWJ]');assert.equal(p.api.state.how,'node');
+  await p.api.openHandle('9e210387','dock');assert.deepEqual(p.log.renders.at(-1).value,{dock:'9e210387'});
+  await p.api.openHandle('  ');assert.equal(p.log.renders.length,2);
+  await p.win.opcOpenInView('20261022');await flush();assert.deepEqual(p.log.renders.at(-1).value,{node:'20261022'});
+  const q=page({narrow:false,search:'?handle=%5Bap%3AK7M2QF%5D'});await flush();await flush();
+  assert.deepEqual(q.log.renders.map(r=>r.value),[{node:'[ap:K7M2QF]'}]);
+  const s=page({narrow:false,search:'?handle=25a49a99&how=subtree'});await flush();await flush();
+  assert.deepEqual(s.log.renders.map(r=>r.value),[{subtree:'25a49a99'}]);
+  const none=page({narrow:false,search:'?x=1'});await flush();assert.equal(none.log.renders.length,0);
 });

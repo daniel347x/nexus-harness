@@ -1489,6 +1489,31 @@ Open it from the desktop pane's **📄 View** link (a new tab; dictation stays p
   View is the document alone, without an error.
   Evidence so far is offline Chrome fixtures; the iPhone and the live daemon are Dan's first try.
 
+### Clickable handles: open any Anchor Point or short UUID in View
+
+Every Workflowy handle the pane shows is clickable, on all five pages (`index.html`, `sessions.html`, `m.html`,
+`m-programs.html`, `glimpse.html`): conversation prose, thinking, tool bars and opened tools (Readable, Pretty, Raw,
+Diff), the sidebar and Programs, the inspector and View itself. `static/handle-links.js` does it in the browser only:
+it never rewrites a renderer's DOM. Handles get a faint tint and a dotted underline (CSS Custom Highlight API,
+`::highlight(opc-handle)`, brighter in glare mode), and the handle under a press is found from the text at that
+point, so selection, copying a whole message, streaming repaints and the readers' selection rules are unchanged.
+
+- **What counts:** `[ap:XXXXXX]` always; a whole lowercase UUID; any standalone 8-character lowercase-hex token,
+  digits-only included (so a date like `20261022` lights up too; opening a non-handle shows View's "did not resolve").
+  Not when glued to `ses_`, `cc-`, `#`, `0x`, a path, URL, `=`, `@` or `:`, nor followed by a word character, hyphen
+  or `.ext`; never inside a link, a text box, uppercase hex or a 7- or 40-character SHA.
+- **Desktop:** a left-click opens the handle in View: one reused **View** tab, `/glimpse.html?handle=…` (read as
+  Node; View's Node / Subtree / Dock switch changes it). The click does not also open the tool bar or row under it;
+  a drag-selection or a Ctrl/Cmd/Shift/Alt-click is left alone. **Right-click** or a **press-and-hold** (450 ms)
+  opens a small menu: **Open in View** · **Copy**. The pointer turns into a hand over a handle.
+- **Phone (`/m`):** a tap opens it in the View tab (from Chat or Programs; Chat and the draft stay as they are);
+  inside View it renders in place. A **press-and-hold** opens the same menu; for that press only the text under the
+  finger has selection and the iOS callout turned off (nothing permanent, nothing blocked on `touchstart`), so a
+  scroll that starts on a handle still scrolls.
+- **Limits:** decoration stops at 5,000 handles per page and skips single text nodes over 1 MiB (the gesture still
+  works there); a handle split across syntax-highlight tokens is not found; browsers without the Highlight API
+  (before Chrome 105 / iOS 17.2) show no tint but the gesture works.
+
 ### Remote Claude access through Tailscale Serve (optional; OFF by default)
 
 The pane still binds only to `127.0.0.1:9911`. To reach its guarded Claude APIs, `/sessions`
@@ -1902,7 +1927,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains all eighteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all nineteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -1910,7 +1935,7 @@ covers user/assistant tables/lists/code, malicious HTML/links, plain streaming t
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
 `fen` game boards (and unreadable `fen` blocks staying code) and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
-the other seventeen retained suites keep their existing virtual-time runner. `teams-break.html` drives
+the other eighteen retained suites keep their existing virtual-time runner. `teams-break.html` drives
 the actual pane and phone pages with real keyboard events (Ctrl+M, Enter, Ctrl+Enter, 1–9, arrows, undo) and
 inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
@@ -1954,7 +1979,15 @@ reaching the frames at once, another tab's change followed, and a reload startin
 real Read › / Read conversation › taps open a Conductor, a native subagent and an OpenCode session
 read-only (their readers and role labels, tool bodies from each backend's tool-record, ⤒ First /
 ↓ Latest, a refused other-execution page, the resync after re-issued handles, a message from anywhere
-else ignored; a Claude Write's and an OpenCode multi-file patch's Diff, an OpenCode write's label), while the Manager's draft, selection and Send stay untouched until its chip brings it back.
+else ignored; a Claude Write's and an OpenCode multi-file patch's Diff, an OpenCode write's label), while the Manager's draft, selection and Send stay untouched until its chip brings it back; a handle tapped in Chat
+and one opened from the Programs frame open the View tab (first load by `?handle=`, a loading or loaded View page asked to render it).
+`handle-links.html` runs the actual `handle-links.js` on pane markup (prose from the actual message renderer under
+`sessions.css`, a tool-bar `<button>`, a `<summary>`, a `<pre>`, highlight.js tokens, a pressable row, a link, a text box):
+exactly the handles decorated, the rendered DOM unchanged, hits at each handle and none past a line's end, a click/tap
+opening View with the bar, `<summary>` or row under it not acting, a plain tap unchanged, drag/scroll/selection/modifier
+left alone, the hold menu (press-only selection lock, the swallowed click, Copy, Open in View), right-click and Escape, the
+hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 MiB output capped at 5,000 ranges.
+`handle-links.test.cjs` pins the matching rule.
 `glimpse-view.html` loads the actual View page (`static/glimpse.html`/`.js`/`.css`) with the extension's actual
 marked 15, KaTeX, initializer and `glimpse-md-render.js/.css`, which the fixture server's test-only `/nexus-md/` alias
 serves from the NEXUS checkout in `NEXUS_MD_CHECKOUT`, else `pane-glimpse.json`, else NEXUS main (it says so loudly

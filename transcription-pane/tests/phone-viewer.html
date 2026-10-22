@@ -10,10 +10,10 @@
   try {
     const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest,highlighter,diffView,diffCss]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest,highlighter,diffView,diffCss,handleLinks]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),read('refine-core.js'),
       read('m.js'),read('tool-reading.js'),read('refine-view.js'),read('tool-preview-core.js',shared),read('tool-record-text.js',shared),
-      read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css')]);
+      read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css'),read('handle-links.js')]);
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -99,7 +99,7 @@
         throw new Error('No real transport permitted: '+url);
       };`;
     const frame=document.getElementById('phone');
-    frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,app+'\nwindow.top.viewerFixture.api=phoneManager;']);
+    frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow;d=w.document;api=fx.api;
     // The View tab's frame is recorded, not loaded (glimpse-view.html covers the page itself).
@@ -116,7 +116,7 @@
     const selected=api.state.selected,revision=api.state.selectionRevision,draftRevision=api.state.draftRevision;
     // Programs: the actual sidebar page in the phone's own frame, so its chips post to the actual listener.
     const programs=el('programs-frame');
-    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,sessionsJs]);
+    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,sessionsJs,handleLinks]);
     el('view-programs').click();
     const item=t=>[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.querySelector('.role-word')?.textContent===t);
     await until(()=>(pd=programs.contentDocument)&&item('Conductor:')&&item('Quick worker:')&&pd.querySelector('.oc-item'),'Programs list');
@@ -246,6 +246,28 @@
     check('✕ also returns to the Manager',api.state.selected===selected&&api.state.selectionRevision===revision);
     el('view-programs').click();item('Manager:').querySelector(':scope > .session-read').click();await sleep(30);
     check('Read › on a listed Manager opens it as itself (its chip and composer), never as a viewer',!api.state.viewing&&api.state.view==='chat'&&api.state.selected===selected);
+    // Clickable handles (handle-links.js in both frames): a handle opens in the View tab as Node, from Chat and from Programs.
+    const para=d.createElement('p');para.textContent='Socket: [ap:TAPME1] for this run';el('messages').append(para);para.scrollIntoView({block:'center'});
+    await sleep(120);
+    const hr=d.createRange(),tn=para.firstChild;hr.setStart(tn,8);hr.setEnd(tn,19);const hb=hr.getBoundingClientRect(),hx=hb.left+hb.width/2,hy=hb.top+hb.height/2;
+    const tap=(type,extra={})=>d.elementFromPoint(hx,hy).dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,clientX:hx,clientY:hy,pointerId:7,isPrimary:true,pointerType:'touch',button:0,buttons:type==='pointerup'?0:1,...extra}));
+    check('Chat: the handle is decorated (opc-handle highlight) and a tap on it hits it',w.opcHandleLinks.handleAt(hx,hy)?.handle==='[ap:TAPME1]'&&
+      (await until(()=>[...w.CSS.highlights.get('opc-handle')].some(r=>r.startContainer===tn),'decorated'),true));
+    const loadsBefore=fx.viewLoads.length,frameG=el('glimpse-frame'),opened=[];
+    tap('pointerdown');tap('pointerup');
+    await sleep(60);  // the recorded frame's about:blank has settled
+    frameG.contentWindow.opcGlimpseView={openHandle:h=>{opened.push(h);return Promise.resolve(true);}};
+    const waiting=opened.length;frameG.dispatchEvent(new w.Event('load'));
+    check('Chat: a tap on a handle opens the View tab (the Manager kept); a View page still loading is asked to render it once loaded, no second load',
+      api.state.view==='glimpse'&&!el('glimpse').hidden&&el('chat-view').hidden&&waiting===0&&opened.join()==='[ap:TAPME1]'&&fx.viewLoads.length===loadsBefore&&
+      api.state.selected===selected&&!api.state.viewing);
+    el('view-programs').click();
+    pw.opcHandleLinks.openInView('9e210387');
+    check('Programs: a handle opens through the page around the frame: View shown, the loaded View page renders it',
+      opened.join()==='[ap:TAPME1],9e210387'&&api.state.view==='glimpse');
+    frameG.removeAttribute('src');api.openInView('[ap:FIRST1]');
+    check('a View never opened before starts at /glimpse.html?handle=… (its first load reads it)',fx.viewLoads.at(-1)==='/glimpse.html?handle=%5Bap%3AFIRST1%5D'&&opened.length===2);
+    el('view-chat').click();
     check('only phone and sidebar reads were made, all GET but the one Send; no inspector, context, control or /oc/ route; no errors ['+fx.errors.join('; ')+']',
       fx.errors.length===0&&[...fx.requests,...fx.programRequests].every(([u,m])=>m==='GET'||u==='/api/claude/send')&&
       ![...fx.requests,...fx.programRequests].some(([u])=>/\/oc\/|inspect|tool-selection|\/api\/tool-record|context|control|reconnect|focus/.test(u))&&

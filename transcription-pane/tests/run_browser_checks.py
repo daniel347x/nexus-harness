@@ -21,7 +21,7 @@ import uuid
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
           'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-glare', 'opencode-conversations',
-          'teams-break', 'diff-view', 'glimpse-view')
+          'teams-break', 'diff-view', 'glimpse-view', 'handle-links')
 
 
 def nexus_md_root():
@@ -79,7 +79,10 @@ def main():
     parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
     parser.add_argument('--real-time-markdown', action='store_true',
                         help='Run Markdown via Windows Node/Chrome CDP without virtual time for real timing receipts')
+    parser.add_argument('--suite', action='append', choices=SUITES,
+                        help='Run only this suite (repeatable); default: every suite')
     args = parser.parse_args()
+    suites = tuple(args.suite or SUITES)
     repo = Path(__file__).resolve().parents[2]
     receipt = args.receipt_dir.resolve()
     receipt.relative_to(repo / 'tmp')
@@ -90,7 +93,7 @@ def main():
     time.sleep(2)  # Fixture-only: WSL's Windows loopback port forwarding startup.
     results = []
     try:
-        for suite in SUITES:
+        for suite in suites:
             profile = repo / 'tmp' / ('chrome-pane-check-' + uuid.uuid4().hex)
             if suite == 'message-markdown' and args.real_time_markdown:
                 windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
@@ -130,7 +133,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    return 0 if len(results) == len(SUITES) and all(r['passed'] for r in results) else 1
+    return 0 if len(results) == len(suites) and all(r['passed'] for r in results) else 1
 
 
 if __name__ == '__main__':

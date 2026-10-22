@@ -60,7 +60,7 @@
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     // The page's own pane files from transcription-pane/static (the fixture serves the repository, not the pane's routes).
     const page=(rewrite=t=>t)=>rewrite(html).replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|glare|handle-links)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     const frame=document.getElementById('page');
     const load=async(rewrite)=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page(rewrite);await loaded;w=frame.contentWindow;d=w.document;
       api=w.opcGlimpseView;await until(()=>api&&fx.catalogReads>0&&!/Reading/.test(g('catalog-status').textContent),'catalog');};
