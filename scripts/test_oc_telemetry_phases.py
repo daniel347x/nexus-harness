@@ -295,10 +295,10 @@ def test_idle_and_other_join_the_phase_line_only_when_non_trivial(monkeypatch):
     first, second = (seg["stream"] for seg in entry["segments"])
     assert first["shares"]["idle"] >= T.PANE_OTHER_SHOWN and " · idle " in first["line"]
     assert first["shares"]["other"] < T.PANE_OTHER_SHOWN and " · other " not in first["line"]
-    assert second["shares"]["other"] < T.PANE_OTHER_SHOWN and "other" not in second["line"]
+    assert second["shares"]["other"] < T.PANE_OTHER_SHOWN and " · other " not in second["line"]
 
 
-def test_claude_deepseek_and_other_sessions_get_no_phase_line(monkeypatch):
+def test_transcript_only_claude_is_explicitly_unavailable_while_other_models_are_unchanged(monkeypatch):
     monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
     others = [dict(GPT, sid="ses_ds", agent="quick-ds41-flash", model="openrouter/deepseek/deepseek-v4.1-flash"),
               dict(GPT, sid="cc-00000001", backend="claude", agent="quick-opus55-high", model="claude-opus-5-5"),
@@ -306,7 +306,12 @@ def test_claude_deepseek_and_other_sessions_get_no_phase_line(monkeypatch):
     inv = PaneInventory(others)
     for s in others:
         entry = T.pane_session(inv, s["sid"])
-        assert entry["streamPhases"] is False and all("stream" not in seg for seg in entry["segments"]), s["sid"]
+        if s["backend"] == "claude":
+            assert entry["streamPhases"] is True
+            assert all(seg["stream"]["available"] is False and "no host stream recording" in seg["stream"]["line"]
+                       for seg in entry["segments"])
+        else:
+            assert entry["streamPhases"] is False and all("stream" not in seg for seg in entry["segments"]), s["sid"]
     assert T.is_gpt(dict(backend="opencode", model="", agent="quick-astra-max"))
     assert not T.is_gpt(dict(backend="opencode", model="", agent="conductor"))
 
@@ -393,7 +398,8 @@ def test_mixed_wait_and_test_command_is_flagged_not_wholly_attributed_to_helpers
     p = wait_tool(1500, 1800, 2300, cmd="bash oc_seat.sh wait ses_helper; pytest tests/test_foo.py")
     r = T.phase_step(step([reasoning(1100, 1500), p]))
     assert r["ms"]["execution"] == 500 and r["ms"]["helpers"] == 0
-    assert r["flags"] == ["mixed_helper_wait"]
+    assert set(r["flags"]) == {"mixed_helper_wait", "mixed_test_work"}
+    assert r["tool_execution"] == dict(tests=0, other=500, overlap_ms=0)
 
 
 def background_run():
@@ -485,3 +491,70 @@ def test_parallel_background_waits_never_multiply_gaps_and_unrelated_jobs_stay_i
     own[0] = step([wait_tool(1100, 1200, 1210, job="sh_wait", cmd="pytest tests/test_wait.py")], end=1400)
     _steps, unrelated = T.phase_measure(own)
     assert unrelated["helper_wait_ms"]["background"] == 0
+
+
+@pytest.mark.parametrize("cmd", [
+    "pytest scripts/test_one.py", "python3 -m pytest scripts -q",
+    "PYTHONDONTWRITEBYTECODE=1 /repo/.venv/bin/python -X utf8 -m pytest scripts -q",
+    "timeout 600 env A=1 python3 /repo/scripts/run_tests.py --tier base",
+    "cd /repo && python3 scripts/run_tests.py --files tests/test_one.py > run.log; rc=$?; tail -8 run.log; exit $rc",
+    "node --test tests/*.test.cjs", "node --trace-warnings --test tests/test.cjs",
+    "npm test", "npm run test:unit", "bash -lc 'pytest scripts -q | tee test.log'",
+    "uv run --project /repo python -m pytest scripts", "python3 -m py_compile script.py",
+    "python3 build_agent_kit.py --check",
+    "pytest tests > run.log 2>&1; rc=$?; tail -8 run.log; grep -E '^(FAILED|ERROR)' run.log || true; exit $rc",
+])
+def test_executed_test_runners_and_bookkeeping_are_pure(cmd):
+    assert T.test_work_kind(cmd) == "pure"
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'pytest scripts'", "cat <<'EOF'\npytest scripts\nEOF", "python3 -c \"print('pytest')\"",
+    "python3 -c \"print('x')\" -m pytest", "node -e 'console.log(\"--test\")'",
+    "git show HEAD:scripts/test_pytest.py", "npm run build", "bash oc_seat.sh wait ses_helper",
+])
+def test_test_runner_mentions_or_other_executed_programs_are_not_tests(cmd):
+    assert T.test_work_kind(cmd) == ""
+
+
+@pytest.mark.parametrize("cmd", [
+    "pytest scripts; git diff --check", "pytest scripts && python3 edit_files.py",
+    "python3 setup.py; python3 scripts/run_tests.py --tier base",
+    "pytest tests; bash oc_seat.sh wait ses_helper", "pytest tests && cat source.py",
+    "pytest tests > run.log; grep -E pattern source.py", "pytest tests > run.log; cat source.py",
+])
+def test_test_plus_productive_work_stays_other_tools_and_is_flagged(cmd):
+    assert T.test_work_kind(cmd) == "mixed"
+    p = tool(1300, 1500, 2300)
+    p["state"]["input"]["command"] = cmd
+    r = T.phase_step(step([p]))
+    assert "mixed_test_work" in r["flags"]
+    assert r["tool_execution"] == dict(tests=0, other=800, overlap_ms=0)
+
+
+def test_test_and_other_tool_union_split_is_exclusive_and_helpers_stay_separate():
+    test = tool(1300, 1500, 2100)
+    test["state"]["input"]["command"] = "pytest scripts/test_x.py"
+    r = T.phase_step(step([reasoning(1100, 1300), test, tool(1400, 1800, 2300), wait_tool(1300, 1400, 2300)]))
+    assert r["ms"]["execution"] == 800
+    assert r["tool_execution"] == dict(tests=600, other=200, overlap_ms=300)
+    assert r["ms"]["helpers"] == 0
+    _, total = T.phase_measure([step([reasoning(1100, 1300), test, tool(1400, 1800, 2300)])])
+    assert total["tool_execution"] == r["tool_execution"]
+    assert total["tool_execution"]["tests"] + total["tool_execution"]["other"] == total["ms"]["execution"]
+    assert T.phase_sum([total, total])["tool_execution"] == dict(tests=1200, other=400, overlap_ms=600)
+
+
+def test_test_split_is_additive_without_changing_existing_gpt_phase_totals():
+    baseline = T.phase_measure(two_runs())[1]
+    changed = two_runs()
+    for s in changed:
+        if s["k"] == "assistant":
+            for p in s["clock"]["parts"]:
+                if p["type"] == "tool":
+                    p["test_work"] = "pure"
+    measured = T.phase_measure(changed)[1]
+    for key in ("wall_ms", "ms", "shares", "active_ms", "active_shares", "helper_wait_ms", "overlap_ms"):
+        assert measured[key] == baseline[key]
+    assert measured["tool_execution"]["tests"] == measured["ms"]["execution"]
+    assert measured["tool_execution"]["other"] == 0

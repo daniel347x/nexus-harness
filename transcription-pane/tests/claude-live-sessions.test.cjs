@@ -2094,7 +2094,8 @@ test('active-only Quick workers hides quiet entries and keeps a once-active free
   sectionControl(f,QUICK_LABEL,'section-active').onclick({stopPropagation(){}});
   assert.equal(names().length,7,'turning it off restores the whole section');
 });
-test('Dan: a GPT (OpenCode) session shows a phase line under each run (wait · think · write · tools, other only when non-trivial), one per run, from the moments\' column; a Claude session none',async()=>{
+test('Dan: a GPT (OpenCode) session shows a phase line under each run (wait · think · write · tools, other only when non-trivial), one per run, from the moments\' column',async()=>{
+  const LEGACY_GPT_LEGEND='GPT · each run\'s second line = minutes and shares of wall time (oc.sh telemetry --phases over that run alone): wait = for the first output · think = thinking · write = writing tool calls · tools = own tool execution · helpers = blocking seat waits + idle gaps tied to a helper-wait completion · idle = unmatched gaps · other = inside-step text, tails and unknown time (idle/other shown from 5%). Active shares below exclude helpers and idle; concurrent own work is never helper idle.';
   const fu=(n,full,short,over={})=>teleSeg(full,short,{key:'k#'+n,segment:n,kind:'follow_up',label:'+'+n+' follow-up',line:'+'+n+' follow-up · '+full,...over});
   const stream=(line,full)=>({line,full,cli:'oc.sh telemetry --sid ses_x --phases'});
   const GPT1='wall · wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 1.4m 4% · helpers 24m 75%',GPT2='wall · wait 15m 10% · think 23m 15% · write 13m 9% · tools 95m 65% · helpers 0.1m 0% · idle 9.0m 6%';
@@ -2110,10 +2111,68 @@ test('Dan: a GPT (OpenCode) session shows a phase line under each run (wait · t
    assert.deepEqual(find(gpt,'tele-phases').map(n=>[n.textContent,n.dataset.run]),[[GPT1,'0'],[GPT2,'1']]);
     assert.deepEqual(find(find(gpt,'tele-phases')[1],'tele-phase').map(n=>n.textContent),['wall','wait 15m 10%','think 23m 15%','write 13m 9%','tools 95m 65%','helpers 0.1m 0%','idle 9.0m 6%'],'one unbreakable part per phase, including helpers and unmatched idle');
    assert.equal(gpt.attributes['--tele-cols'],'9','the phase lines add no grid columns');
-    assert.match(gpt.title,/\nGPT · each run's second line = minutes and shares of wall time/);
+    assert.equal(gpt.title.split('\n').find(l=>l.startsWith('GPT ·')),LEGACY_GPT_LEGEND,'the GPT legend is byte-identical to the one before Claude had a line');
     assert.match(gpt.title,/Active shares below exclude helpers and idle/);
    assert.match(gpt.title,/\n.*1\/12\/—\/19 min · ⚑0\n  phases · wall 31\.5 min · first run in full\n.*\n  phases · wall 147\.7 min · second run in full/);
-  const claude=find(p.row('U01'),'session-tele')[0];
-   assert.equal(find(claude,'tele-phases').length,0,'a Claude session: no phase line');
-   assert.doesNotMatch(claude.title,/GPT ·/);
+  const noStream=find(p.row('U01'),'session-tele')[0];
+   assert.equal(find(noStream,'tele-phases').length,0,'a run with no stream record (this Claude entry declares none): no phase line');
+   assert.doesNotMatch(noStream.title,/GPT ·|Claude ·/);
+});
+// A Claude run's second line comes from its host's retained stream records: the same per-run layout and splitter, the
+// backend's own honest labels (never GPT's), its own legend, and every buffered/missing/native clock named in the long form.
+test('Dan: a Claude session shows its own phase line under each run from the host stream, with its own legend and the buffered/native clocks in the full tooltip',async()=>{
+  const line='wall · wait 0.2m 1% · think 3.2m 18% · write 0.4m 2% · tools 12.0m 66% · helpers 1.2m 7%';
+  const full='phases · wall 18.2 min · wait for first output 0.3 min (1.6% wall) · thinking 3.2 min (17.6% wall) · writing tool calls 0.4 min (2.2% wall) · tool execution 12.0 min (65.9% wall) · helpers: blocking 1.2 min, matched background idle 0.0 min · active 16.7 min: wait 1.8%, think 19.2%, write 2.4%, tools 76.6% · 5/6 steps complete · native transcript clock for 1 result (no host span) · buffered writing burst at step 4 (the wait may hide it) · = oc.sh telemetry --sid '+cc(2)+' --phases';
+  const sessions={[cc(2)]:teleEntry(cc(2),[teleSeg(IMPL_FULL,IMPL_SHORT,{stream:{line,full,cli:'oc.sh telemetry --sid '+cc(2)+' --phases'}})],{streamPhases:true})};
+  const caveats=/\n  phases · wall 18\.2 min · .*native transcript clock for 1 result \(no host span\) · buffered writing burst at step 4 \(the wait may hide it\)/;
+  const p=teleProgram(()=>teleAnswer(sessions)),f=p.f;
+  await f.api.list();await f.flush();await f.flush();await f.flush();
+  const tele=find(p.row('U01'),'session-tele')[0],phases=find(tele,'tele-phases')[0];
+   assert.deepEqual(tele.children.map(n=>n.className),['tele-run','tele-phases'],'the phase line sits directly under its own run, through the same renderer as GPT');
+   assert.equal(phases.textContent,line);
+   assert.deepEqual(find(phases,'tele-phase').map(n=>n.textContent),['wall','wait 0.2m 1%','think 3.2m 18%','write 0.4m 2%','tools 12.0m 66%','helpers 1.2m 7%'],'the backend\'s Claude labels arrive unchanged; the UI adds none of its own');
+   assert.equal(tele.attributes['--tele-cols'],'9','the grid keeps its columns: mark, four moments, three arrows, ⚑');
+   assert.match(tele.title,/\nClaude · each run's second line = minutes and shares of wall time from the host's retained stream records/);
+   assert.match(tele.title,/think = the native thinking window \(a thinking block's open to close, narration excluded: a span, not pure compute\)/);
+   assert.match(tele.title,/write = observed tool-block start to input stop \(a buffered burst can hide earlier generation\)/);
+   assert.match(tele.title,/tools = tool dispatch to result/);
+   assert.doesNotMatch(tele.title,/GPT ·/,'a Claude session never gets the GPT legend');
+   assert.match(tele.title,caveats,'the native-transcript and buffered clocks are named in the long form, not guessed');
+  // Phone: the same long form is the tap view's text, so the caveats are never hover-only.
+  const q=teleProgram(()=>teleAnswer(sessions),{sidebarOnly:true}),g=q.f;
+  await g.api.list();await g.flush();await g.flush();await g.flush();
+  find(q.row('U01'),'session-tele')[0].onclick({stopPropagation(){}});
+  const detail=find(q.row('U01'),'tele-detail')[0];
+   assert.match(detail.textContent,caveats);
+   assert.match(detail.textContent,/\nClaude · each run's second line =/);
+});
+test('Dan: a transcript-only Claude run says its phases are unavailable in place of the line, and hover/tap explains why instead of inventing starts',async()=>{
+  const line='phases unavailable · no host stream recording';
+  const full='phases unavailable · this run has no host stream recording (its transcript is the only record): waiting for the first output, thinking, writing and tool time are not measured, not guessed.';
+  const sessions={[cc(2)]:teleEntry(cc(2),[teleSeg(IMPL_FULL,IMPL_SHORT,{stream:{line,full,cli:'oc.sh telemetry --sid '+cc(2)+' --phases',available:false}})],{streamPhases:true})};
+  const p=teleProgram(()=>teleAnswer(sessions)),f=p.f;
+  await f.api.list();await f.flush();await f.flush();await f.flush();
+  const tele=find(p.row('U01'),'session-tele')[0],phases=find(tele,'tele-phases')[0];
+   assert.equal(phases.textContent,line);
+   assert.deepEqual(find(phases,'tele-phase').map(n=>n.textContent),['phases unavailable','no host stream recording']);
+   assert.equal(phases.dataset.available,'false','the line marks an absence, never a measurement');
+   assert.match(tele.title,/\n  phases unavailable · this run has no host stream recording \(its transcript is the only record\): waiting for the first output, thinking, writing and tool time are not measured, not guessed\./);
+   assert.match(tele.title,/\nClaude · each run's second line =/);
+  const q=teleProgram(()=>teleAnswer(sessions),{sidebarOnly:true}),g=q.f;
+  await g.api.list();await g.flush();await g.flush();await g.flush();
+  find(q.row('U01'),'session-tele')[0].onclick({stopPropagation(){}});
+   assert.match(find(q.row('U01'),'tele-detail')[0].textContent,/\n  phases unavailable · this run has no host stream recording/);
+});
+test('Claude resume generations draw separate phase lines and preserve the tests/other tool chip and both CLI commands',async()=>{
+  const runs=[1,2].map(n=>({generation:n,line:'g'+n+' · wall · wait 0.2m 2% · think window 2.0m 20% · write stream 1.0m 10% · tools elapsed 6.0m 60% (tests 5.0m; other 1.0m)',full:'Claude g'+n+' · native_buffered_tool_input · mixed_test_work · tools split: tests 5.0 min, other tools 1.0 min · = oc.sh telemetry --sid '+cc(2)+' --phases --since generation-'+n,cli:'oc.sh telemetry --sid '+cc(2)+' --phases --since generation-'+n}));
+  const sessions={[cc(2)]:teleEntry(cc(2),[teleSeg(IMPL_FULL,IMPL_SHORT,{stream:{runs,line:runs[0].line,full:'outer summary is not drawn twice'}})],{streamPhases:true})};
+  const p=teleProgram(()=>teleAnswer(sessions)),f=p.f;
+  await f.api.list();await f.flush();await f.flush();await f.flush();
+  const tele=find(p.row('U01'),'session-tele')[0],lines=find(tele,'tele-phases');
+  assert.deepEqual(lines.map(n=>n.textContent),runs.map(r=>r.line));
+  assert.deepEqual(lines.map(n=>n.dataset.generation),['1','2']);
+  assert.deepEqual(lines.map(n=>find(n,'tele-phase').at(-1).textContent),['tools elapsed 6.0m 60% (tests 5.0m; other 1.0m)','tools elapsed 6.0m 60% (tests 5.0m; other 1.0m)']);
+  assert.match(tele.title,/generation-1/);assert.match(tele.title,/generation-2/);
+  assert.match(tele.title,/Mixed test\/work shells stay other tools and are flagged/);
+  assert.doesNotMatch(tele.title,/outer summary is not drawn twice/);
 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc_telemetry.py — job-context phases, or measured stream/tool timing for every OpenCode role.
+"""oc_telemetry.py — job-context phases, or measured OpenCode/Claude stream and tool windows.
 
     oc.sh telemetry --sid SID                 one session (ses_… prefix, or cc- + ≥8 hex), cut-down line per job segment
     oc.sh telemetry "[ap:PROG]"               every implementer job of a program, one line per job segment
@@ -9,7 +9,7 @@
                                               table, growth by activity, largest items, helpers, every flag
         --json                                the same data for a machine (one record per job segment + a roll-up)
         --no-cache                            read every message again and leave the cache alone
-    oc.sh telemetry --sid SID --phases         stream/tool timing for ANY OpenCode role (not job-context phases)
+    oc.sh telemetry --sid SID --phases         stream/tool timing for ANY role, either backend (not job-context phases)
     oc.sh telemetry "[ap:PROG]" --phases       per session, total and by role; --role filters without asserting a role
         --since ISO --until ISO                select steps by request start, inclusive/exclusive; keep whole steps
         --full                                also show each step, with the same indexes as peek --index
@@ -29,7 +29,10 @@ only gaps with no step to helpers, otherwise gaps stay idle. Active shares exclu
 text, tails and unknown time. Missing clocks are flagged; streamed is NOT a text
 item's first byte. Multiple calls without reasoning cannot separate buffered writing from the observed wait.
 Tools can execute while later calls stream, so phase shares are non-exclusive and overlap is shown separately.
-Program/role totals sum session time; elapsed is shown separately. Native Claude lacks these stream/item clocks.
+Program/role totals sum session time; elapsed is shown separately. Native Claude uses the host's retained stream
+frames: per-attempt TTFT, native thinking windows (not pure compute; narration excluded), observed tool-argument
+streaming and dispatch-to-result tools (not tool-body-only). Retry gaps stay separate; bursts/clock differences are
+flagged. Transcript-only sessions without a host stream recording report unavailable, never invented item starts.
 
 Context at a boundary = input + cache read + cache write of the model response that issues the boundary call, exact on
 both backends. `#N` is the message index `oc.sh peek --sid … --at N` takes. The rules are the feasibility study's
@@ -47,7 +50,7 @@ repeat call reads only new messages.
 
 The Transcription Pane's program views use the same rules in-process (pane_program / pane_session, below): these
 records for implementer jobs, and for every other session only its context at each job segment's first and last
-response and its wall clock; a GPT session's runs also carry their --phases totals (pane_stream_phases).
+response and its wall clock; GPT and Claude runs also carry their --phases totals (pane_stream_phases).
 """
 from __future__ import annotations
 
@@ -76,7 +79,7 @@ from oc_search import to_wsl_path  # noqa: E402
 
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
-EXTRACT_VERSION = 10          # bump when the compact message format changes: every cache entry is rebuilt
+EXTRACT_VERSION = 12          # compact executed-test facts + native host phase cache
 SCHEMA = "oc-telemetry/1"     # the --json schema; additive changes keep the name
 RECENT_MS = 15 * 60 * 1000    # a session active this recently may still be running: its numbers are "so far"
 CMD_CAP = 64_000              # shell command characters kept (classification parses the whole command)
@@ -201,7 +204,7 @@ def _json_head(out: str) -> dict:
 
 
 def compact_call(name: str | None, inp) -> dict:
-    """Compact input and executed seat-wait classification (finish_call adds the output half)."""
+    """Compact input plus executed seat-wait/test-runner classification (finish_call adds the output half)."""
     tool = norm_tool(name)
     inp = inp if isinstance(inp, dict) else {}
     c: dict = {"tool": tool, "in_len": len(json.dumps(inp, ensure_ascii=False, default=str).encode())}
@@ -236,6 +239,9 @@ def compact_call(name: str | None, inp) -> dict:
         wait_kind = helper_wait_kind(cmd)
         if wait_kind:
             c["helper_wait"] = wait_kind
+        test_kind = test_work_kind(cmd)
+        if test_kind:
+            c["test_work"] = test_kind
         wd = str(inp.get("workdir") or inp.get("cwd") or "")
         if wd:
             c["wd"] = wd
@@ -308,7 +314,7 @@ def tool_output(state: dict) -> str:
 
 
 def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
-    """Compact stored message: stream/item clocks, seat-wait facts and synthetic shell-ID receipts, not tool bodies."""
+    """Compact stored message: stream clocks, executed wait/test facts and synthetic shell-ID receipts, not bodies."""
     if mtype != "assistant":
         text = data.get("text") if isinstance(data.get("text"), str) else ""
         rec = {"i": pos, "id": mid, "k": mtype, "t": created or 0, "text": text[:2000]}
@@ -338,6 +344,8 @@ def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
             part["helper_wait"] = call["helper_wait"]
         if call.get("background_job"):
             part["background_job"] = call["background_job"]
+        if call.get("test_work"):
+            part["test_work"] = call["test_work"]
     return {"i": pos, "id": mid, "k": "assistant", "t": created or 0,
             "occ": (tk.get("input") or 0) + (cache.get("read") or 0) + (cache.get("write") or 0),
             "calls": calls, "clock": clock}
@@ -434,7 +442,7 @@ class ClaudeParser:
             pos = self.mids.get(mid)
             if pos is None:
                 pos = self.mids[mid] = len(self.steps)
-                self.steps.append({"i": pos, "k": "assistant", "t": at, "occ": 0, "calls": []})
+                self.steps.append({"i": pos, "id": mid, "k": "assistant", "t": at, "occ": 0, "calls": []})
             step = self.steps[pos]
             for b in content if isinstance(content, list) else []:
                 if isinstance(b, dict) and b.get("type") == "tool_use":
@@ -497,6 +505,301 @@ def load_claude(path: Path, cached: dict | None) -> tuple[dict, str]:
                 continue
     how = "read" if not ok else f"+{offset - start:,} B"
     return {"backend": "claude", "ident": ident, "offset": offset, **parser.state()}, how
+
+
+# @beacon[
+#   id=oc-telemetry@ClaudePhaseParser,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Incrementally decodes only this session's retained host frames into request/block/dispatch clocks and executed test/wait facts; native TTFT/thinking durations are preserved, narration/children stay separate, and helper completions require generation/task/run witnesses. No Store import or host writes.,
+# ]
+class ClaudePhaseParser:
+    """Compact, JSON-serializable host stream state, independent of copied native transcript history.
+
+    Epoch timestamps are pipe arrivals. Native TTFT/durations are retained separately, never inferred from text
+    length. A request remains incomplete until its stream and every foreground tool result have actually arrived.
+    """
+
+    def __init__(self, state: dict | None = None):
+        state = state or {}
+        self.steps = state.get("steps", [])
+        self.open = state.get("open", {})
+        self.tools = state.get("tools", {})
+        self.permissions = state.get("permissions", {})
+        self.tasks = state.get("tasks", {})
+        self.retry = state.get("retry", {})
+        self.pending_flags = state.get("pending_flags", {})
+        self.seen = set(state.get("seen", []))
+        self.streams = state.get("streams", 0)
+
+    def state(self) -> dict:
+        return {k: getattr(self, k) for k in ("steps", "open", "tools", "permissions", "tasks", "retry",
+                                             "pending_flags", "streams")} | {"seen": sorted(self.seen)}
+
+    def part(self, ref):
+        return self.steps[ref[0]]["clock"]["parts"][ref[1]] if ref is not None else None
+
+    def finish(self, pos):
+        step = self.steps[pos]
+        clock = step["clock"]
+        tools = [p for p in clock["parts"] if p["type"] == "tool"]
+        end = clock.get("streamed")
+        clock["completed"] = max([end] + [p["completed"] for p in tools]) if end is not None and all(
+            p.get("completed") is not None for p in tools) else None
+
+    def feed(self, row: dict, frame: dict | None = None) -> None:
+        gen = str(row["generation"])
+        at, seq, kind = round(row["time"] * 1000), row["seq"], row["kind"]
+        detail = row.get("detail") or {}
+        if isinstance(detail, str):
+            detail = json.loads(detail)
+        if kind == "process_started":
+            self.steps.append({"i": seq, "k": "generation", "t": at, "generation": int(gen)})
+            return
+        if kind in ("raw_reconciliation_gap", "malformed_frame", "unsupported_frame", "raw_resync_fragment"):
+            self.pending_flags.setdefault(gen, []).append("native_recording_gap")
+            if gen in self.open:
+                self.steps[self.open[gen]]["clock"].setdefault("flags", []).append("native_recording_gap")
+            return
+        if kind == "stdin_written" and detail.get("intent_kind") == "permission":
+            ref = self.permissions.get(gen + ":" + str(detail.get("request_id")))
+            if ref is not None:
+                self.part(ref)["ran"] = at
+                self.part(ref)["dispatch_source"] = "permission_reply"
+            return
+        if not isinstance(frame, dict) or frame.get("parent_tool_use_id") or frame.get("isSidechain"):
+            return
+        typ = frame.get("type")
+        request = frame.get("request") or {}
+        if typ == "control_request" and request.get("subtype") == "can_use_tool":
+            if request.get("agent_id"):
+                return
+            ref = self.tools.get(gen + ":" + str(request.get("tool_use_id")))
+            if ref is not None:
+                self.permissions[gen + ":" + str(frame.get("request_id"))] = ref
+                self.part(ref)["permission_requested"] = at
+            return
+        identity = str(frame.get("uuid") or "")
+        if identity and typ in ("stream_event", "assistant", "user", "system"):
+            key = gen + ":" + identity
+            if key in self.seen:
+                return
+            self.seen.add(key)
+        if typ == "system":
+            sub = frame.get("subtype")
+            if sub == "api_retry":
+                self.retry.setdefault(gen, at)
+            elif sub in ("task_started", "task_notification"):
+                task = str(frame.get("task_id") or "")
+                run = str(frame.get("run_id") or "")
+                key = f"{gen}:{task}:{run}"
+                if sub == "task_started" and frame.get("task_type") == "local_bash" and frame.get("is_backgrounded"):
+                    ref = self.tools.get(gen + ":" + str(frame.get("tool_use_id")))
+                    if ref is not None and task:
+                        self.tasks[key] = ref
+                        self.part(ref)["background_job"] = key
+                elif sub == "task_notification" and key in self.tasks:
+                    code = frame.get("exit_code")
+                    if type(code) is not int:
+                        m = re.search(r"\bexit code\s+(-?\d+)\b", str(frame.get("summary") or ""))
+                        code = int(m[1]) if m else None
+                    self.steps.append({"i": seq, "k": "synthetic", "t": at, "generation": int(gen),
+                                       "wake": {"shellID": key, "state": frame.get("status"), "exit": code}})
+            return
+        msg = frame.get("message") if isinstance(frame.get("message"), dict) else {}
+        if typ == "user":
+            content = msg.get("content")
+            results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
+                if isinstance(content, list) else []
+            for block in results:
+                ref = self.tools.get(gen + ":" + str(block.get("tool_use_id")))
+                if ref is not None:
+                    part = self.part(ref)
+                    part["completed"] = at
+                    call = self.steps[ref[0]]["calls"][part["call_index"]]
+                    finish_call(call, result_text(block.get("content")), not block.get("is_error"))
+                    self.finish(ref[0])
+            if not results and not frame.get("isSynthetic"):
+                # A replay is an acknowledgement, not another run. Repeated original UUIDs across generations
+                # must not submit the old prompt again in the phase history.
+                user_key = "user:" + identity
+                if not identity or user_key not in self.seen:
+                    if identity:
+                        self.seen.add(user_key)
+                    self.steps.append({"i": seq, "k": "user", "t": at, "generation": int(gen),
+                                       "text": result_text(content)[:2000]})
+            return
+        if typ == "result":
+            start = self.retry.pop(gen, None)
+            if start is not None:
+                self.steps.append({"i": seq, "id": f"retry:{seq}", "k": "assistant", "t": start, "calls": [],
+                    "clock": {"backend": "claude", "generation": int(gen), "created": start,
+                              "request_started": start, "completed": at, "parts": [], "retry_only": True,
+                              "retry": [[start, at]], "flags": ["native_retry_window"]}})
+            return
+        if typ == "stream_event":
+            event = frame.get("event") or {}
+            sub = event.get("type")
+            if sub == "message_start":
+                old = self.open.get(gen)
+                if old is not None and self.steps[old]["clock"].get("streamed") is None:
+                    self.steps[old]["clock"].setdefault("flags", []).append("native_unclosed_stream")
+                ttft = frame.get("ttft_ms")
+                good = type(ttft) in (int, float) and 0 <= ttft < float("inf")
+                started = at - round(ttft) if good else at
+                retry = self.retry.pop(gen, None)
+                flags = self.pending_flags.pop(gen, [])
+                if not good:
+                    flags.append("native_missing_ttft")
+                intervals = [[retry, started]] if retry is not None and retry <= started else []
+                if retry is not None:
+                    flags.append("native_retry_window")
+                self.open[gen] = len(self.steps)
+                self.streams += 1
+                self.steps.append({"i": seq, "id": (event.get("message") or {}).get("id"), "k": "assistant",
+                    "t": started, "calls": [], "clock": {"backend": "claude", "generation": int(gen),
+                        "created": min(started, retry) if intervals else started, "request_started": started,
+                        "first_output": at, "ttft_ms": round(ttft) if good else None, "parts": [],
+                        "retry": intervals, "flags": flags, "source_event": seq}})
+                return
+            pos = self.open.get(gen)
+            if pos is None:
+                return
+            step, clock = self.steps[pos], self.steps[pos]["clock"]
+            index = event.get("index")
+            part = next((p for p in clock["parts"] if p.get("block") == index), None)
+            if sub == "content_block_start":
+                block = event.get("content_block") or {}
+                btype = block.get("type")
+                if part is not None:
+                    clock["flags"].append("native_recording_gap")
+                    return
+                part = {"type": "tool" if btype == "tool_use" else "reasoning" if btype in (
+                    "thinking", "redacted_thinking") else btype, "native_type": btype, "block": index,
+                    "created": at, "input_chars": 0, "delta_count": 0}
+                clock["parts"].append(part)
+                if btype == "tool_use":
+                    call = compact_call(block.get("name"), block.get("input"))
+                    part.update(tool_use_id=block.get("id"), call_index=len(step["calls"]), input_json="")
+                    step["calls"].append(call)
+                    self.tools[gen + ":" + str(block.get("id"))] = [pos, len(clock["parts"]) - 1]
+            elif sub == "content_block_delta" and part is not None:
+                delta = event.get("delta") or {}
+                if delta.get("type") == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                    part["delta_count"] += 1
+                    part["input_chars"] += len(delta["partial_json"])
+                    if not part.get("final_received"):
+                        part["input_json"] = part.get("input_json", "") + delta["partial_json"]
+            elif sub == "content_block_stop" and part is not None:
+                if part["type"] == "tool":
+                    part["input_completed"] = at
+                    part.setdefault("ran", part.get("final_at", at))
+                    self._input(step, part)
+                else:
+                    part["completed"] = at
+            elif sub == "message_delta":
+                usage = event.get("usage") or {}
+                step["thinking_tokens"] = (usage.get("output_tokens_details") or {}).get("thinking_tokens")
+                step["occ"] = sum(usage.get(k) or 0 for k in (
+                    "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            elif sub == "message_stop":
+                clock["streamed"] = at
+                self.finish(pos)
+            return
+        if typ != "assistant" or gen not in self.open:
+            return
+        pos = self.open[gen]
+        step, clock = self.steps[pos], self.steps[pos]["clock"]
+        if msg.get("id") != step.get("id"):
+            return
+        for n, block in enumerate(msg.get("content") or []):
+            btype = block.get("type")
+            part = next((p for p in clock["parts"] if not p.get("final_received") and p.get("native_type") == btype
+                         and (btype != "tool_use" or p.get("tool_use_id") == block.get("id"))), None)
+            if part is None:
+                clock["flags"].append("native_recording_gap")
+                continue
+            part.update(final_received=True, final_at=at)
+            if btype == "thinking":
+                part["native_duration_ms"] = frame.get("thinking_duration_ms")
+                part["thinking_display"] = frame.get("thinking_display")
+                part["narration"] = n in (frame.get("narration_block_indexes") or [])
+            elif btype == "tool_use":
+                self._input(step, part, block.get("input"))
+                part.setdefault("ran", at)
+
+    def _input(self, step, part, inp=None):
+        if inp is None and "input_json" not in part:
+            return  # the completed assistant already supplied/classified the exact input
+        if inp is None and "input_json" in part:
+            try:
+                inp = json.loads(part["input_json"])
+            except ValueError:
+                inp = {}
+        old = step["calls"][part["call_index"]]
+        call = compact_call(old["tool"], inp)
+        step["calls"][part["call_index"]] = call
+        if call.get("helper_wait"):
+            part["helper_wait"] = call["helper_wait"]
+        if call.get("test_work"):
+            part["test_work"] = call["test_work"]
+        if isinstance(inp, dict) and inp.get("run_in_background"):
+            part.setdefault("background_job", f"{step['clock']['generation']}:unmatched:{part.get('tool_use_id')}")
+        if part.get("final_received"):
+            part.pop("input_json", None)
+
+
+# @beacon[
+#   id=oc-telemetry@claude_phase_steps,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Read-only incremental Claude phase loader over host SQLite event cursors and exact stdout byte ranges; caches compact parser state separately from transcript/job-context history, never imports Store or copied base turns, and reports absent stream recordings explicitly.,
+# ]
+def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
+    """(own host steps, unavailable reason); no host IPC/migration/configuration or token-rate inference."""
+    path = Path(s["host_db"]) if s.get("host_db") else None
+    if path is None or not path.exists():
+        return [], "no host stream recording (native transcript alone has no argument/dispatch start clocks)"
+    sid = (s.get("record") or {}).get("native_uuid") or s["sid"].removeprefix("cc-")
+    cache_key = s["sid"] + "-claude-phases"
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as con:
+        con.row_factory = sqlite3.Row
+        head = con.execute("select coalesce(max(seq),0) from events where sid=?", (sid,)).fetchone()[0]
+        if not head:
+            return [], "no host stream recording for this session (transcript-only history)"
+        identity = [str(path), path.stat().st_ino]
+        cached = cache_get(cache_key) if use_cache else None
+        valid = cached and cached.get("host_ident") == identity and cached.get("max_seq", 0) <= head
+        if valid and cached["max_seq"] == head:
+            return cached["steps"], None if cached.get("streams") else "host recording has no partial stream clocks"
+        parser = ClaudePhaseParser(cached if valid else None)
+        after = cached["max_seq"] if valid else 0
+        files = {}
+        try:
+            for row in con.execute("select seq,generation,time,kind,detail,offset,length,stream from events "
+                                   "where sid=? and seq>? and seq<=? order by seq", (sid, after, head)):
+                event = dict(row)
+                frame = None
+                if row["kind"] in ("native_frame", "unknown_frame") and row["stream"] == "stdout":
+                    gen = row["generation"]
+                    if gen not in files:
+                        files[gen] = (path.parent / sid / f"g{gen:06d}" / "stdout.bin").open("rb")
+                    files[gen].seek(row["offset"])
+                    raw = files[gen].read(row["length"])
+                    if len(raw) != row["length"]:
+                        raise OSError(f"incomplete host raw frame at event {row['seq']}")
+                    try:
+                        frame = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        event["kind"] = "malformed_frame"
+                parser.feed(event, frame)
+        finally:
+            for file in files.values():
+                file.close()
+    state = {**parser.state(), "host_ident": identity, "max_seq": head}
+    if use_cache:
+        cache_put(cache_key, state)
+    return parser.steps, None if parser.streams else "host recording has no partial stream clocks"
 
 
 # ---------------------------------------------------------------------------------------------- cache
@@ -592,6 +895,7 @@ class Inventory:
 
     def __init__(self, oc_db: Path = OC_DB, host_db: Path = HOST_DB):
         self.con = open_ro(oc_db)
+        self.host_db = host_db
         self.host = {}
         if host_db.exists():
             try:
@@ -625,7 +929,7 @@ class Inventory:
                 "socket": r.get("socket"), "kind": labels.get("kind") or r.get("role"),
                 "host_role": r.get("role"), "parent": r.get("parent") or labels.get("parent_seat"),
                 "created": int((r.get("first_launched_at") or 0) * 1000),
-                "updated": int((r.get("last_activity_at") or 0) * 1000), "record": r}
+                "updated": int((r.get("last_activity_at") or 0) * 1000), "record": r, "host_db": str(self.host_db)}
 
     def program(self, prog: str) -> list[dict]:
         out = [s for s in self._oc("where instr(title, ?) > 0 or instr(metadata, ?) > 0", [prog, prog])
@@ -1642,7 +1946,8 @@ def unsupported_lines(items: list[dict]) -> list[str]:
 
 def probe(inv: Inventory, s: dict) -> tuple | None:
     """A session's change signature without reading a message: OpenCode (rows, last seq, last update), Claude
-    (transcript inode, size); None when its records are missing. Unchanged = load_steps would answer from its cache."""
+    (transcript inode/size AND retained host event head); native partial streams invalidate the pane before a final
+    transcript block is appended. None when both sources are missing."""
     try:
         if s["backend"] == "opencode":
             if inv.con is None:
@@ -1650,10 +1955,14 @@ def probe(inv: Inventory, s: dict) -> tuple | None:
             return tuple(inv.con.execute("select count(*), coalesce(max(seq), -1), coalesce(max(time_updated), 0) "
                                          "from session_message where session_id=?", (s["sid"],)).fetchone())
         path = transcript_path(s["sid"], s.get("record"))
-        if path is None:
-            return None
-        st = os.stat(path)
-        return st.st_ino, st.st_size
+        st = os.stat(path) if path is not None else None
+        host = Path(s["host_db"]) if s.get("host_db") else None
+        head = None
+        if host is not None and host.exists():
+            with sqlite3.connect(f"file:{host}?mode=ro", uri=True) as con:
+                head = con.execute("select max(seq) from events where sid=?", (
+                    (s.get("record") or {}).get("native_uuid") or s["sid"].removeprefix("cc-"),)).fetchone()[0]
+        return (st.st_ino if st else None, st.st_size if st else None, str(host), head) if st or head else None
     except (OSError, sqlite3.Error):
         return None
 
@@ -1728,9 +2037,9 @@ def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict]
                steps: list[dict] | None = None) -> dict:
     """One session for the pane: its role, whether its phases were classified, and per run (job segment: the fresh
     start, then each follow-up, oldest first) the row line (short), the long form (full), the CLI-style line (label
-    first) and every ⚑ flag and note text. A GPT session (is_gpt) with its steps also gets each run's measured
-    stream/tool phases (`stream`, pane_stream_phases: exactly `--phases` over that run's window); any other, none."""
-    stream = pane_stream_phases(s, steps) if steps is not None and is_gpt(s) else None
+    first) and every ⚑ flag and note text. GPT and Claude runs get the same --phases window calculation;
+    native resume generations can add individual stream.runs, and absent host recordings say unavailable."""
+    stream = pane_stream_phases(s, steps) if steps is not None and (is_gpt(s) or s.get("backend") == "claude") else None
     segs = []
     for r in recs:
         full, short = pane_texts(r)
@@ -1786,7 +2095,7 @@ def program_signature(inv: Inventory, prog: str) -> tuple:
 #   id=oc-telemetry@pane_program,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The pane's program views, in-process: every session of a program — implementer jobs exactly as `oc.sh telemetry PROG` classifies them (row texts in two lengths from the CLI's own fields), every other role only context at each segment's first/last response and its wall clock; a GPT session's runs also carry their measured stream/tool phases (pane_stream_phases); memo = {sid: (probe, entry)} so an unchanged non-implementer session is not read again.,
+#   comment=The pane's program views, in-process: implementer jobs use the CLI's own context fields; other roles get per-run context/wall. GPT and Claude runs also carry shared phase_measure totals (native host clocks or explicit unavailability); memo probes include native event heads so live partials invalidate promptly.,
 # ]
 def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict | None = None) -> dict:
     """Every session of a program for the pane's rows: {program, sessions: {sid: entry}, rollup, problems, timing_ms}."""
@@ -1847,7 +2156,26 @@ PHASE_FLAGS = {
     "interleaved_reasoning": "last reasoning ends after the last tool input; writing cannot be separated",
     "unseparable": "multiple tool calls without reasoning: observed wait may hide buffered writing; writing is unknown",
     "mixed_helper_wait": "shell mixes a seat wait with other work; its execution cannot be split from stored clocks",
+    "mixed_test_work": "shell mixes a test runner with other work; its whole elapsed call stays in other tools",
 }
+CLAUDE_EXTRA_PHASES = {"retry": "observed retry gaps"}
+CLAUDE_PHASE_FLAGS = {
+    "native_missing_ttft": "message_start lacks native per-attempt ttft_ms; request wait is unknown",
+    "native_thinking_arrival_clock": "native thinking duration missing; using the observed block-arrival window",
+    "native_unobserved_thinking": "usage reports reasoning tokens but no complete thinking window was observed",
+    "native_clock_disagreement": "native thinking duration differs from the host-arrival block span by >50 ms; native duration is used, not silently stretched",
+    "native_buffered_tool_input": "possible buffered/burst tool input (<0.1 s delivery); observed writing is not the hidden generation time",
+    "native_dispatch_fallback": "no permission-reply dispatch witness; tools start at arguments-complete and include scheduling/approval/delivery",
+    "native_missing_tool_input": "tool input lacks a complete observed start/stop window; writing is a lower bound",
+    "native_retry_window": "observed native retry interval, separate from successful-attempt TTFT; may include retry-attempt work",
+    "native_recording_gap": "host recording has missing/malformed/unsupported frames; missing time is not reconstructed",
+    "native_unclosed_stream": "another response began before this stream closed; no duration extrapolated",
+    "native_redacted_thinking": "redacted thinking block: only its observed window, never reconstructed content",
+}
+CLAUDE_PHASE_NOTE = ("Claude: thinking = native thinking-block window, not pure compute; witnessed narration is excluded. "
+                     "Writing = observed argument streaming, not hidden buffered generation. Tools = dispatch-to-result "
+                     "(arguments-complete fallback flagged), not tool-body-only; retries are separate. "
+                     "Native TTFT measures the successful attempt, not first readable summary/text.")
 
 
 def merge_spans(spans: list) -> list[list[int]]:
@@ -1930,10 +2258,99 @@ def helper_wait_kind(cmd: str) -> str:
 
 
 # @beacon[
+#   id=oc-telemetry@test_work_kind,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Classifies executed test-runner argv using the shared shell lexer and SH_TEST_RX vocabulary, never quoted mentions or heredoc text; setup/output plumbing is allowed, but tests mixed with productive work stay other tools with an explicit flag.,
+# ]
+def test_work_kind(cmd: str) -> str:
+    """pure | mixed | empty: the test subset of tool elapsed time, without executing shell or Python.
+
+    A runner's full call is the measurable unit; no guessed split of tests plus edits/git/builds in one shell.
+    """
+    commands, _scripts = shell_commands(re.sub(r"(?<!\S)\d*[<>]&(?:\d+|-)(?=\s|[;|]|$)", "", cmd))
+    # Reading/filtering this call's own redirected runner log is result plumbing, not another work unit.
+    # A source-file cat/grep still makes the call mixed. No log content or shell expression is executed.
+    logs = set(SH_REDIRECT_RX.findall(re.sub(r"\d*[<>]&\d+", "", cmd)))
+    kinds = []
+    for words in commands:
+        words = list(words)
+        if words[:1] == ["for"] and len(words) >= 3 and words[2] == "in":
+            continue
+        if words[:1] == ["do"]:
+            words = words[1:]
+        while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
+            words.pop(0)
+        words = shell_argv(words)
+        if not words or words == ["done"]:
+            continue
+        name, args = words[0].rsplit("/", 1)[-1], words[1:]
+        if name in ("bash", "sh", "zsh") and len(args) >= 2 and args[0] in ("-c", "-lc"):
+            kinds.append(test_work_kind(args[1]) or "work")
+            continue
+        if name == "uv" and args[:1] == ["run"]:
+            args = args[1:]
+            while args and args[0].startswith("-"):
+                flag = args.pop(0)
+                if flag in ("--project", "--directory", "--python", "--with") and args:
+                    args.pop(0)
+            if args:
+                name, args = args[0].rsplit("/", 1)[-1], args[1:]
+        runner = name == "pytest" or name == "run_tests.py"
+        if PYTHON_RX.fullmatch(name):
+            rest = list(args)
+            while rest and rest[0].startswith("-") and rest[0] not in ("-m", "-c", "-"):
+                flag = rest.pop(0)
+                if flag in ("-X", "-W") and rest:
+                    rest.pop(0)
+            runner = bool(rest and (rest[0].rsplit("/", 1)[-1] == "run_tests.py" or
+                rest[:2] in (["-m", "pytest"], ["-m", "py_compile"]) or
+                rest[0].rsplit("/", 1)[-1] == "build_agent_kit.py" and "--check" in rest[1:]))
+        elif name == "node":
+            runner = "--test" in args and "-e" not in args and "--eval" not in args
+        elif name == "npm":
+            runner = bool(args and (args[0] == "test" or args[0] == "run" and len(args) > 1
+                                   and (args[1] == "test" or args[1].startswith("test:"))))
+        elif name == "build_agent_kit.py":
+            runner = "--check" in args
+        # Reuse the maintained runner vocabulary, but only after validating which argv actually runs it.
+        vocabulary = "node --test" if runner and name == "node" else "npm test" if runner and name == "npm" \
+            else " ".join([name, *args])
+        if runner and SH_TEST_RX.search(vocabulary):
+            kinds.append("pure")
+        elif name in ("tail", "cat", "grep", "rg"):
+            rest = list(args)
+            while rest and rest[0].startswith("-"):
+                flag = rest.pop(0)
+                if name == "tail" and flag in ("-n", "-c", "--lines", "--bytes") and rest:
+                    rest.pop(0)
+                elif name in ("grep", "rg") and flag in ("-e", "--regexp", "-f", "--file"):
+                    kinds.append("work")  # extra pattern sources/complex grep forms stay other, not inferred
+                    rest = []
+                    break
+            if name in ("grep", "rg") and rest:
+                rest.pop(0)  # the one literal pattern; all remaining argv must be this call's logs
+            if rest and not all(p in logs for p in rest):
+                kinds.append("work")
+        elif name not in ("set", "cd", "tee", "echo", "printf", "exit", "wait", "true", ":"):
+            kinds.append("work")
+    if "pure" not in kinds and "mixed" not in kinds:
+        return ""
+    return "pure" if all(k == "pure" for k in kinds) and "$(" not in cmd and "`" not in cmd else "mixed"
+
+
+def tool_execution_split(spans: dict) -> dict:
+    """Exclusive tests/other sub-buckets of the tool union; tests own overlap, which is disclosed separately."""
+    tests, other = span_ms(spans["tests"]), span_ms(spans["other"])
+    execution = span_ms(spans["tests"] + spans["other"])
+    return {"tests": tests, "other": execution - tests, "overlap_ms": tests + other - execution}
+
+
+# @beacon[
 #   id=oc-telemetry@phase_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Measured stream phases and own-tool unions from stored clocks; pure seat waits split into helpers only where no own tool or model work overlaps. Mixed commands and missing/buffered clocks are flagged rather than guessed.,
+#   comment=The shared step measurement dispatch: OpenCode part clocks or Claude native/arrival windows; tools keep their elapsed union and split pure executed tests from other tools (mixed shells flagged), while pure waits count as helpers only without concurrent own work. Buffered/missing clocks stay explicit.,
 # ]
 def phase_step(step: dict) -> dict:
     """[ap:H8JUSO] §2: created=request, reasoning=endpoints, tool ran=arguments complete, completed=tool finish.
@@ -1942,11 +2359,15 @@ def phase_step(step: dict) -> dict:
     Missing clocks are unknown (None), not zero. The remainder includes text, tails and unknown inside-step time.
     """
     c = step.get("clock") or {}
+    if c.get("backend") == "claude":
+        return claude_phase_step(step)
     start, end = c.get("created"), c.get("completed")
     flags = []
     spans = {key: [] for key in STEP_PHASES if key != "other"}
+    tool_spans = {"tests": [], "other": []}
     rec = {"idx": step["i"], "id": step.get("id"), "start": start, "end": end, "wall_ms": None,
-           "ms": dict.fromkeys(STEP_PHASES), "shares": dict.fromkeys(STEP_PHASES), "flags": flags, "_spans": spans}
+           "ms": dict.fromkeys(STEP_PHASES), "shares": dict.fromkeys(STEP_PHASES), "flags": flags, "_spans": spans,
+           "_tool_spans": tool_spans, "tool_execution": dict.fromkeys(("tests", "other", "overlap_ms"))}
 
     def stamp(t):
         return isinstance(t, (int, float)) and not isinstance(t, bool) and 0 < t < float("inf")
@@ -1979,6 +2400,12 @@ def phase_step(step: dict) -> dict:
         flags.append("missing_reasoning_time")
     spans["execution"] = [[p["ran"], p["completed"]] for p in tools if valid(p, "ran", "completed")
                           and not (p.get("helper_wait") == "pure" and not p.get("background_job"))]
+    for part in tools:
+        if valid(part, "ran", "completed") and not (part.get("helper_wait") == "pure" and not part.get("background_job")):
+            tool_spans["tests" if part.get("test_work") == "pure" else "other"].append([part["ran"], part["completed"]])
+    if any(part.get("test_work") == "mixed" for part in tools):
+        flags.append("mixed_test_work")
+    rec["tool_execution"] = tool_execution_split(tool_spans)
     helper_spans = [[p["ran"], p["completed"]] for p in tools if valid(p, "ran", "completed")
                     and p.get("helper_wait") == "pure" and not p.get("background_job")]
     if any(p.get("helper_wait") == "mixed" for p in tools):
@@ -2012,6 +2439,108 @@ def phase_step(step: dict) -> dict:
     return rec
 
 
+# @beacon[
+#   id=oc-telemetry@claude_phase_step,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Measures native TTFT, native thinking windows excluding narration, observed argument streams and dispatch-to-result tools; tests/other and helper waits use interval unions, retries stay separate, and buffered inputs or native/arrival disagreements remain explicit flags rather than compute-time claims.,
+# ]
+def claude_phase_step(step: dict) -> dict:
+    """Native stream windows, not a claim of pure reasoning compute or tool-body duration.
+
+    Native monotonic thinking duration is anchored at observed block stop; any disagreement with the pipe-arrival
+    span is explicit. The same interval-union/helper-priority arithmetic as OpenCode is applied afterwards.
+    """
+    c = step["clock"]
+    start, end = c.get("created"), c.get("completed")
+    keys = {**STEP_PHASES, **CLAUDE_EXTRA_PHASES}
+    flags = list(dict.fromkeys(c.get("flags", [])))
+    spans = {key: [] for key in keys if key != "other"}
+    tool_spans = {"tests": [], "other": []}
+    rec = {"idx": step["i"], "id": step.get("id"), "backend": "claude", "generation": c["generation"],
+           "source_event": c.get("source_event", step["i"]), "thinking_tokens": step.get("thinking_tokens"),
+           "start": start, "end": end, "wall_ms": None, "ms": dict.fromkeys(keys),
+           "shares": dict.fromkeys(keys), "flags": flags, "_spans": spans, "_tool_spans": tool_spans,
+           "tool_execution": dict.fromkeys(("tests", "other", "overlap_ms"))}
+
+    def stamp(t):
+        return type(t) in (int, float) and 0 < t < float("inf")
+
+    def valid(a, b):
+        return stamp(a) and stamp(b) and start <= a <= b <= end
+
+    if not stamp(start) or (end is not None and (not stamp(end) or end < start)):
+        rec.update(start=start if stamp(start) else None, end=end if stamp(end) else None)
+        flags.append("missing_step_time")
+        return rec
+    if end is None:
+        flags.append("incomplete")
+        return rec
+    rec["wall_ms"] = end - start
+    spans["retry"] = [p for p in c.get("retry", []) if valid(*p)]
+    if not c.get("retry_only"):
+        if c.get("ttft_ms") is not None and valid(c.get("request_started"), c.get("first_output")):
+            spans["wait"] = [[c["request_started"], c["first_output"]]]
+        elif "native_missing_ttft" not in flags:
+            flags.append("native_missing_ttft")
+    reasoning = [p for p in c["parts"] if p["type"] == "reasoning" and not p.get("narration")]
+    for part in reasoning:
+        a, b, duration = part.get("created"), part.get("completed"), part.get("native_duration_ms")
+        if part.get("native_type") == "redacted_thinking":
+            flags.append("native_redacted_thinking")
+        if type(duration) in (int, float) and 0 < duration < float("inf") and stamp(b):
+            if valid(a, b) and abs(b - a - duration) > 50:
+                flags.append("native_clock_disagreement")
+                rec.setdefault("native_clock_delta_ms", []).append(b - a - duration)
+            a = b - round(duration)
+        else:
+            flags.append("native_thinking_arrival_clock")
+        if valid(a, b):
+            spans["thinking"].append([a, b])
+        else:
+            flags.append("missing_reasoning_time")
+    if step.get("thinking_tokens") and not reasoning:
+        flags.append("native_unobserved_thinking")
+    helper_spans = []
+    for part in (p for p in c["parts"] if p["type"] == "tool"):
+        a, b = part.get("created"), part.get("input_completed")
+        if valid(a, b):
+            spans["writing"].append([a, b])
+            if b - a < 100 and part.get("input_chars"):
+                flags.append("native_buffered_tool_input")
+        else:
+            flags.append("native_missing_tool_input")
+        a, b = part.get("ran"), part.get("completed")
+        if part.get("dispatch_source") != "permission_reply":
+            flags.append("native_dispatch_fallback")
+        if valid(a, b):
+            if part.get("helper_wait") == "pure" and not part.get("background_job"):
+                helper_spans.append([a, b])
+            else:
+                spans["execution"].append([a, b])
+                tool_spans["tests" if part.get("test_work") == "pure" else "other"].append([a, b])
+        else:
+            flags.append("missing_tool_time")
+        if part.get("helper_wait") == "mixed":
+            flags.append("mixed_helper_wait")
+        if part.get("test_work") == "mixed":
+            flags.append("mixed_test_work")
+    rec["tool_execution"] = tool_execution_split(tool_spans)
+    spans["helpers"] = subtract_spans(helper_spans, [x for xs in spans.values() for x in xs])
+    rec["ms"] = {key: span_ms(xs) for key, xs in spans.items()}
+    rec["ms"]["other"] = end - start - span_ms([x for xs in spans.values() for x in xs])
+    rec["overlap_ms"] = sum(rec["ms"].values()) - rec["wall_ms"]
+    flags[:] = list(dict.fromkeys(flags))
+    for key, missing in (("wait", "native_missing_ttft"), ("thinking", "missing_reasoning_time"),
+                         ("thinking", "native_unobserved_thinking"), ("writing", "native_missing_tool_input"),
+                         ("execution", "missing_tool_time")):
+        if missing in flags:
+            rec["ms"][key] = None
+    rec["shares"] = {k: v / rec["wall_ms"] if v is not None and rec["wall_ms"] else None
+                     for k, v in rec["ms"].items()}
+    return rec
+
+
 def phase_totals(steps: list[dict], background: list | None = None, occupied: list | None = None) -> dict:
     """Elapsed unions: blocking helper-only time plus matched background waits in gaps; unmatched gaps stay idle.
 
@@ -2024,8 +2553,10 @@ def phase_totals(steps: list[dict], background: list | None = None, occupied: li
     if end is not None and background:
         end = max(end, max(b for _a, b in background))
     wall = end - start if start is not None else 0
-    spans = {key: [x for r in done for x in r["_spans"][key]] for key in STEP_PHASES if key != "other"}
-    own_work = [x for k in ("wait", "thinking", "writing", "execution") for x in spans[k]]
+    native = any(r.get("backend") == "claude" for r in steps)
+    keys = {**STEP_PHASES, **CLAUDE_EXTRA_PHASES} if native else STEP_PHASES
+    spans = {key: [x for r in done for x in r["_spans"].get(key, [])] for key in keys if key != "other"}
+    own_work = [x for k in ("wait", "thinking", "writing", "execution", "retry") for x in spans.get(k, [])]
     spans["helpers"] = subtract_spans(spans["helpers"], own_work)
     blocking = span_ms(spans["helpers"])
     occupied = occupied if occupied is not None else [[r["start"], r["end"]] for r in done]
@@ -2035,9 +2566,12 @@ def phase_totals(steps: list[dict], background: list | None = None, occupied: li
     spans["idle"] = subtract_spans(gaps, bg)
     ms = {key: span_ms(xs) for key, xs in spans.items()}
     ms["other"] = wall - span_ms([x for xs in spans.values() for x in xs])
-    counts = {flag: sum(flag in r["flags"] for r in steps) for flag in PHASE_FLAGS}
+    flag_names = {**PHASE_FLAGS, **CLAUDE_PHASE_FLAGS} if native else PHASE_FLAGS
+    counts = {flag: sum(flag in r["flags"] for r in steps) for flag in flag_names}
     active = wall - ms["helpers"] - ms["idle"]
+    tool_spans = {k: [x for r in done for x in r.get("_tool_spans", {}).get(k, [])] for k in ("tests", "other")}
     return {"start": start, "end": end, "wall_ms": wall, "ms": ms,
+            "tool_execution": tool_execution_split(tool_spans),
             "shares": {key: v / wall if wall else None for key, v in ms.items()},
             "active_ms": active, "active_shares": {k: v / active if active and k not in ("helpers", "idle") else None
                                                     for k, v in ms.items()},
@@ -2049,7 +2583,8 @@ def phase_window(own: list[dict], since: int | None = None, until: int | None = 
     """The assistant steps whose request started in [since, until) (request start = its created clock, else the
     message time): the one selection behind --phases --since/--until and the pane's per-run phase lines."""
     def at(step):
-        return (step.get("clock") or {}).get("created") or step["t"]
+        c = step.get("clock") or {}
+        return c.get("request_started") or c.get("created") or step["t"]
     return [step for step in own if step["k"] == "assistant"
              and (since is None or at(step) >= since) and (until is None or at(step) < until)]
 
@@ -2058,7 +2593,7 @@ def phase_window(own: list[dict], since: int | None = None, until: int | None = 
 #   id=oc-telemetry@phase_measure,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The CLI/pane phase funnel: whole request-start windows, pure seat-wait launches paired to successful synthetic shellID receipts; only no-step gaps become background helper waits, never concurrent own work or unmatched idle.,
+#   comment=The CLI/pane phase funnel for both backends: whole request-start windows and elapsed tool unions with tests/other sub-buckets; pure seat-wait launches match successful shell or native generation/task/run receipts, and only no-step gaps become helpers, never concurrent own work or unmatched idle.,
 # ]
 def phase_measure(own: list[dict], since: int | None = None, until: int | None = None) -> tuple[list[dict], dict]:
     """One CLI/pane funnel: pair background seat waits with successful shellID wakeups, then count only idle gaps.
@@ -2088,15 +2623,20 @@ def phase_measure(own: list[dict], since: int | None = None, until: int | None =
 def phase_sum(rows: list[dict]) -> dict:
     """Summed session-time totals (NOT a program's elapsed duration); parallel sessions remain separate."""
     wall = sum(r["wall_ms"] for r in rows)
-    ms = {key: sum(r["ms"][key] for r in rows) for key in STEP_PHASES}
+    native = any("retry" in r["ms"] for r in rows)
+    keys = {**STEP_PHASES, **CLAUDE_EXTRA_PHASES} if native else STEP_PHASES
+    ms = {key: sum(r["ms"].get(key, 0) for r in rows) for key in keys}
     active = sum(r["active_ms"] for r in rows)
     return {"wall_ms": wall, "ms": ms, "shares": {key: v / wall if wall else None for key, v in ms.items()},
+            "tool_execution": {k: sum((r.get("tool_execution") or {}).get(k, 0) for r in rows)
+                               for k in ("tests", "other", "overlap_ms")},
             "active_ms": active, "active_shares": {k: v / active if active and k not in ("helpers", "idle") else None
                                                     for k, v in ms.items()},
             "helper_wait_ms": {k: sum(r["helper_wait_ms"][k] for r in rows) for k in ("blocking", "background")},
             "overlap_ms": sum(r["overlap_ms"] for r in rows), "steps": sum(r["steps"] for r in rows),
             "completed": sum(r["completed"] for r in rows),
-            "counts": {key: sum(r["counts"][key] for r in rows) for key in PHASE_FLAGS}}
+            "counts": {key: sum(r["counts"].get(key, 0) for r in rows)
+                       for key in ({**PHASE_FLAGS, **CLAUDE_PHASE_FLAGS} if native else PHASE_FLAGS)}}
 
 
 def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
@@ -2119,22 +2659,29 @@ def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
 #   id=oc-telemetry@phase_run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Role-independent OpenCode phases through the shared phase_measure funnel: own work vs blocking/helper-wakeup idle waits, per session and role with wall and active shares, copied-history exclusion and explicit missing/ambiguous clocks; native Claude remains unavailable.,
+#   comment=Role-independent phase_measure totals for OpenCode stored parts and Claude retained host streams: own work vs foreground/background helper waits, per session/role with wall/active shares. Native TTFT/thinking/observed argument/dispatch windows preserve ambiguity; transcript-only clocks remain explicitly unavailable.,
 # ]
 def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since: int | None = None,
               until: int | None = None, role: str | None = None) -> dict:
-    """Every role, from the same read-only/incremental loader; step indexes remain peek-compatible."""
+    """Every role, read-only: OpenCode keeps peek indexes; Claude exposes exact host event pins/generations."""
     sessions, unsupported, problems = [], [], []
     for s in targets:
-        if s["backend"] != "opencode":
-            unsupported.append({"sid": s["sid"], "reason": "native Claude transcripts do not store these stream/item clocks"})
-            continue
         try:
-            loaded, _how = load_steps(inv, s, use_cache)
-        except (RuntimeError, OSError, sqlite3.Error) as e:
+            if s["backend"] == "claude":
+                own, reason = claude_phase_steps(s, use_cache)
+                if reason:
+                    unsupported.append({"sid": s["sid"], "reason": reason})
+                    continue
+                try:
+                    loaded, _how = load_steps(inv, s, use_cache)
+                except (RuntimeError, OSError, sqlite3.Error):
+                    loaded = own  # phase clocks remain usable when the separate native transcript is absent
+            else:
+                loaded, _how = load_steps(inv, s, use_cache)
+                own = own_steps(s, loaded)
+        except (RuntimeError, OSError, sqlite3.Error, ValueError, TypeError, AttributeError, KeyError) as e:
             problems.append({"sid": s["sid"], "error": str(e)[:200]})
             continue
-        own = own_steps(s, loaded)
         ctx = analyze_session(s, loaded)["ctx"]
         found_role, source = session_role(s, ctx)
         found_role = found_role or "UNKNOWN"
@@ -2145,7 +2692,8 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
             continue
         measured, summary = phase_measure(own, since, until)
         sessions.append({"sid": s["sid"], "title": s["title"], "role": found_role, "role_source": source or None,
-                         **summary, "step_details": [{k: v for k, v in r.items() if k != "_spans"} for r in measured]})
+                         **({"backend": "claude", "method": CLAUDE_PHASE_NOTE} if s["backend"] == "claude" else {}),
+                          **summary, "step_details": [{k: v for k, v in r.items() if not k.startswith("_")} for r in measured]})
     starts = [r["start"] for r in sessions if r["start"] is not None]
     ends = [r["end"] for r in sessions if r["end"] is not None]
     return {"sessions": sessions, "total": phase_sum(sessions),
@@ -2157,10 +2705,18 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
 def phase_report(res: dict, full: bool = False) -> list[str]:
     """Minutes, wall/active shares and blocking/background helper split; session/role rows and optional step pins."""
     total = res["total"]
+    native = "retry" in total["ms"]
+    labels = {**STEP_PHASES, **CLAUDE_EXTRA_PHASES} if native else STEP_PHASES
 
     def values(r):
-        return " · ".join(f"{minutes(r['ms'][k], 1)} ({100 * r['ms'][k] / r['wall_ms']:.1f}%)"
-                          if r["wall_ms"] and r["ms"][k] is not None else "—" for k in STEP_PHASES)
+        parts = []
+        for k in labels:
+            value = f"{minutes(r['ms'].get(k, 0), 1)} ({100 * r['ms'].get(k, 0) / r['wall_ms']:.1f}%)" \
+                if r["wall_ms"] and r["ms"].get(k, 0) is not None else "—"
+            if k == "execution" and "tool_execution" in r:
+                value += f" [tests {minutes(r['tool_execution']['tests'], 1)}; other {minutes(r['tool_execution']['other'], 1)}]"
+            parts.append(value)
+        return " · ".join(parts)
 
     def counts(r):
         c = r["counts"]
@@ -2171,11 +2727,17 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
              f"Wall: {minutes(total['wall_ms'], 1)} min summed session time · elapsed: {minutes(res['elapsed_ms'], 1)} min",
              f"Active: {minutes(total['active_ms'], 1)} min (wall minus helper waits and idle gaps; includes inside-step other)",
              f"{'phase':<25} {'minutes':>8} {'share of wall':>14} {'share of active':>16}"]
-    for key, name in STEP_PHASES.items():
+    for key, name in labels.items():
         share = total["shares"][key]
         active_share = total["active_shares"][key]
         lines.append(f"{name:<25} {minutes(total['ms'][key], 1):>8} {f'{100 * share:.1f}%' if share is not None else '—':>14} "
                      f"{f'{100 * active_share:.1f}%' if active_share is not None else '—':>16}")
+        if key == "execution":
+            for k, label in (("tests", "  tests"), ("other", "  other tools")):
+                v = total["tool_execution"][k]
+                wall_share = f"{100 * v / total['wall_ms']:.1f}%" if total["wall_ms"] else "—"
+                active_share = f"{100 * v / total['active_ms']:.1f}%" if total["active_ms"] else "—"
+                lines.append(f"{label:<25} {minutes(v, 1):>8} {wall_share:>14} {active_share:>16}")
     lines += [counts(total),
               f"Helpers: blocking {minutes(total['helper_wait_ms']['blocking'], 1)} min · "
               f"background idle {minutes(total['helper_wait_ms']['background'], 1)} min (matched successful shellID wakeups only).",
@@ -2184,11 +2746,18 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
               "Helpers exclude concurrent own work; mixed wait/work shells remain tools and are flagged, never guessed.",
               "Unseparable = multiple calls without reasoning: observed wait may include buffered writing; no split guessed.",
               "Session / role · wall / active min · wait / thinking / writing / execution / helpers / idle / other min (wall share)"]
+    if native:
+        lines.append(CLAUDE_PHASE_NOTE)
+        lines.append("Claude rows append observed retry minutes; --full pins native steps by host event, not copied transcript index.")
+    lines.append(f"Tools split: pure executed test runners vs other tools; mixed test/work shells stay other and are flagged. "
+                 f"Tests own concurrent test/other tool wall time ({minutes(total['tool_execution']['overlap_ms'], 2)} min overlap); "
+                 "tests + other = tool elapsed union, not summed process/CPU time.")
     for s in res["sessions"]:
         lines.append(f"{s['sid']} · {s['role']} · {minutes(s['wall_ms'], 1)} / {minutes(s['active_ms'], 1)} · {values(s)} · {counts(s)}")
         if full:
             for step in s["step_details"]:
-                lines.append(f"  #{step['idx']} {hms(step['start'])}–{hms(step['end'])} · "
+                pin = f"event #{step['source_event']} g{step['generation']}" if step.get("backend") == "claude" else f"#{step['idx']}"
+                lines.append(f"  {pin} {hms(step['start'])}–{hms(step['end'])} · "
                              f"{minutes(step['wall_ms'], 2)} min · {values(step)}"
                              + (" · ⚑ " + ", ".join(step["flags"]) if step["flags"] else ""))
     lines.append("By role (summed session time):")
@@ -2196,14 +2765,14 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
         lines.append(f"  {role} · {minutes(r['wall_ms'], 1)} / {minutes(r['active_ms'], 1)} · {values(r)} · {counts(r)}")
     for flag, n in total["counts"].items():
         if n:
-            lines.append(f"⚑ {flag} ({n} steps): {PHASE_FLAGS[flag]}")
+            lines.append(f"⚑ {flag} ({n} steps): {PHASE_FLAGS.get(flag, CLAUDE_PHASE_FLAGS.get(flag, flag))}")
     if res["unsupported"]:
-        lines.append(f"Unavailable: {len(res['unsupported'])} native Claude session(s) lack these item clocks (--full lists them).")
+        lines.append(f"Unavailable: {len(res['unsupported'])} Claude session(s) have no retained host stream recording (--full lists them).")
         if full:
             for r in res["unsupported"]:
                 lines.append(f"  unavailable · {r['sid']} · {r['reason']}")
     if not total["steps"]:
-        lines.append("(no OpenCode steps in this selection)")
+        lines.append("(no recorded steps in this selection)" if native or res["unsupported"] else "(no OpenCode steps in this selection)")
     for r in res["problems"]:
         lines.append(f"unreadable · {r['sid']} · {r['error']}")
     return lines
@@ -2211,7 +2780,7 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
 
 # ---------------------------------------------------------------------------------------------- the pane's phase lines
 #
-# The Transcription Pane's program views show, for a GPT session only, one more line under each run's: that run's
+# The Transcription Pane's program views show, for GPT and Claude sessions, one more line under each run's: that run's
 # --phases totals. A run's window is its job segment's: from its follow-up message (none for the first run) to the
 # next run's message (none for the last), so `oc.sh telemetry --sid SID --phases --since … --until …` over that window
 # gives the same numbers (phase_window is the one selection; the window's own command travels with the numbers).
@@ -2239,11 +2808,13 @@ def pane_minutes(ms: int) -> str:
 #   id=oc-telemetry@pane_stream_phases,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=GPT per-run phases through the CLI's phase_measure funnel: row minutes and wall shares for wait/think/write/own tools/helpers, idle/other from 5%; hover adds active shares excluding helpers/idle, blocking/background split, flags and the exact window command.,
+#   comment=GPT and Claude per-run phases through the CLI's phase_measure funnel, with tests/other tools on both; native host streams add honest window/stream/elapsed labels, retry and ambiguity flags, separate resume generations, or explicit recording unavailability. Hover carries active shares, helper split and the exact CLI window.,
 # ]
 def pane_stream_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
     """{segment index: the run's --phases totals, row line (`line`), long form (`full`) and CLI command (`cli`)}; a run
     with no completed step yet is None. Incomplete steps are never extrapolated, so a live run's numbers are so far."""
+    if s.get("backend") == "claude":
+        return claude_pane_phases(s, steps)
     own = own_steps(s, steps)
     out: dict[int, dict | None] = {}
     for n, (a, b) in enumerate(segment_bounds(own)):
@@ -2254,7 +2825,9 @@ def pane_stream_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
             out[n] = None
             continue
         ms, shares = tot["ms"], tot["shares"]
-        parts = [f"{label} {pane_minutes(ms[key])}m {round(100 * shares[key])}%" for key, label in PANE_PHASE_LABELS]
+        parts = [f"{label} {pane_minutes(ms[key])}m {round(100 * shares[key])}%" + (
+            f" (tests {pane_minutes(tot['tool_execution']['tests'])}m; other {pane_minutes(tot['tool_execution']['other'])}m)"
+            if key == "execution" else "") for key, label in PANE_PHASE_LABELS]
         if ms["helpers"]:
             parts.append(f"helpers {pane_minutes(ms['helpers'])}m {round(100 * shares['helpers'])}%")
         for key in ("idle", "other"):
@@ -2271,12 +2844,95 @@ def pane_stream_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
                 + f" · active {minutes(tot['active_ms'], 1)} min (excludes helpers and idle gaps; includes inside-step other): "
                 + ", ".join(f"{label} {100 * tot['active_shares'][k]:.1f}%" for k, label in PANE_PHASE_LABELS
                             if tot['active_shares'][k] is not None)
-                + f" · {tot['completed']}/{tot['steps']} steps complete" + (f" · {unknown}" if unknown else "")
-                + f" · = {cli}")
+                 + f" · {tot['completed']}/{tot['steps']} steps complete" + (f" · {unknown}" if unknown else "")
+                 + f" · tools split: tests {minutes(tot['tool_execution']['tests'], 1)} min, other tools "
+                   f"{minutes(tot['tool_execution']['other'], 1)} min; tests own test/other overlap "
+                   f"{minutes(tot['tool_execution']['overlap_ms'], 2)} min; mixed test/work shells stay other tools"
+                 + f" · = {cli}")
         out[n] = {"since": since, "until": until, "wall_ms": tot["wall_ms"], "ms": ms, "shares": shares,
                   "overlap_ms": tot["overlap_ms"], "steps": tot["steps"], "completed": tot["completed"], "counts": c,
                   "active_ms": tot["active_ms"], "active_shares": tot["active_shares"], "helper_wait_ms": tot["helper_wait_ms"],
+                  "tool_execution": tot["tool_execution"],
                   "line": "wall · " + " · ".join(parts), "full": full, "cli": cli}
+    return out
+
+
+# @beacon[
+#   id=oc-telemetry@claude_pane_phases,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Formats each Claude job/run from the exact CLI phase_measure windows; resume generations split into individual lines with native window/stream/elapsed semantics, test/other sub-buckets, helper/retry clocks and full caveats, while transcript-only history explicitly reports recording unavailability.,
+# ]
+def claude_pane_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
+    """The same native phase_measure windows as CLI; a context-job segment can contain several resume generations.
+
+    Keep those generations as separate `runs` (the browser draws each under its context segment). Transcript-only
+    history gets an explicit unavailable line rather than guessed starts or a false zero phase total.
+    """
+    own = own_steps(s, steps)
+    bounds = segment_bounds(own)
+    if not bounds:
+        return {}
+    try:
+        native, reason = claude_phase_steps(s)
+    except (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError, AttributeError, KeyError) as error:
+        native, reason = [], f"host stream recording unreadable: {error}"
+    if reason:
+        missing = {"available": False, "backend": "claude", "line": "phases unavailable · no host stream recording",
+                   "full": reason, "cli": f"oc.sh telemetry --sid {s['sid']} --phases"}
+        return {n: dict(missing) for n in range(len(bounds))}
+    generations = {}
+    for step in native:
+        gen = (step.get("clock") or {}).get("generation") or step.get("generation")
+        if gen is not None and step.get("t"):
+            generations[gen] = min(generations.get(gen, step["t"]), step["t"])
+    gen_starts = sorted(generations.items(), key=lambda p: (p[1], p[0]))
+    windows = {g: (t, gen_starts[i + 1][1] if i + 1 < len(gen_starts) else None)
+               for i, (g, t) in enumerate(gen_starts)}
+    out = {}
+    for n, (a, b) in enumerate(bounds):
+        since = (own[a]["t"] or None) if n else None
+        until = (own[b]["t"] or None) if b < len(own) else None
+        selected = phase_window(native, since, until)
+        gens = sorted({x["clock"]["generation"] for x in selected})
+        runs = []
+        for gen in gens:
+            g0, g1 = windows[gen]
+            lo = max(since or 0, g0) if gen != gen_starts[0][0] or since else None
+            hi = min(x for x in (until, g1) if x is not None) if until is not None or g1 is not None else None
+            _measured, total = phase_measure(native, lo, hi)
+            if not total["completed"] or not total["wall_ms"]:
+                continue
+            ms, shares = total["ms"], total["shares"]
+            labels = (("wait", "wait"), ("thinking", "think window"), ("writing", "write stream"),
+                      ("execution", "tools elapsed"))
+            parts = [f"{label} {pane_minutes(ms[k])}m {round(100 * shares[k])}%" + (
+                f" (tests {pane_minutes(total['tool_execution']['tests'])}m; other {pane_minutes(total['tool_execution']['other'])}m)"
+                if k == "execution" else "") for k, label in labels]
+            for key in ("helpers", "retry", "idle", "other"):
+                if ms[key] and (key in ("helpers", "retry") or shares[key] >= PANE_OTHER_SHOWN):
+                    parts.append(f"{key} {pane_minutes(ms[key])}m {round(100 * shares[key])}%")
+            cli = f"oc.sh telemetry --sid {s['sid']} --phases" + (f" --since {ms_to_iso(lo)}" if lo else "") \
+                + (f" --until {ms_to_iso(hi)}" if hi else "")
+            flag_text = "; ".join(f"{k} ({v}): {PHASE_FLAGS.get(k, CLAUDE_PHASE_FLAGS.get(k, k))}"
+                                  for k, v in total["counts"].items() if v)
+            full = (f"Claude g{gen} · wall {minutes(total['wall_ms'], 1)} min · "
+                    + " · ".join(f"{key} {minutes(ms[key], 1)} min ({100 * shares[key]:.1f}% wall)" for key in ms)
+                    + f" · active {minutes(total['active_ms'], 1)} min (excludes helpers and idle gaps; includes inside-step other): "
+                    + ", ".join(f"{label} {100 * total['active_shares'][k]:.1f}%" for k, label in labels
+                                if total['active_shares'][k] is not None)
+                    + f" · helpers: blocking {minutes(total['helper_wait_ms']['blocking'], 1)} min, "
+                      f"matched background idle {minutes(total['helper_wait_ms']['background'], 1)} min"
+                    + f" · overlap {minutes(total['overlap_ms'], 2)} min · {total['completed']}/{total['steps']} steps complete"
+                    + f" · tools split: tests {minutes(total['tool_execution']['tests'], 1)} min, other tools "
+                      f"{minutes(total['tool_execution']['other'], 1)} min; tests own test/other overlap "
+                      f"{minutes(total['tool_execution']['overlap_ms'], 2)} min; mixed test/work shells stay other tools"
+                    + f" · {CLAUDE_PHASE_NOTE}" + (f" · {flag_text}" if flag_text else "") + f" · = {cli}")
+            runs.append({**total, "available": True, "backend": "claude", "generation": gen, "since": lo,
+                         "until": hi, "line": f"g{gen} · wall · " + " · ".join(parts), "full": full, "cli": cli})
+        out[n] = None if not runs else runs[0] if len(runs) == 1 else {
+            "available": True, "backend": "claude", "runs": runs, "line": runs[0]["line"],
+            "full": "\n".join(r["full"] for r in runs), "cli": runs[0]["cli"]}
     return out
 
 
@@ -2324,14 +2980,14 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Implementer job-context telemetry by default; --phases separates own stream/tool work, blocking helper waits and matched background-wakeup idle waits, with wall/active shares and explicit ambiguity. Read-only incremental cache; pane GPT runs use the same window funnel.,
+#   comment=Implementer context telemetry by default; --phases measures OpenCode clocks or Claude retained windows with native TTFT/thinking, observed arguments, elapsed tools split into tests/other, separate retries/helpers and explicit ambiguity. Read-only incremental cache; pane runs share phase_measure windows.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("program", nargs="?", help='program root handle, e.g. "[ap:Z362II]"')
     ap.add_argument("--sid", help="one session: ses_… (unique prefix) or cc-… (≥8 hex)")
-    ap.add_argument("--phases", action="store_true", help="stream/tool phase timing for any OpenCode role (not job-context phases)")
+    ap.add_argument("--phases", action="store_true", help="stream/tool windows for any role, OpenCode or Claude host recordings (not job-context phases)")
     ap.add_argument("--since", help="with --phases: ISO timestamp, request start >= this (offset recommended)")
     ap.add_argument("--until", help="with --phases: ISO timestamp, request start < this; whole steps retained")
     ap.add_argument("--role", help="IMPLEMENTER (default; the only role classified). With --sid it also asserts the role "

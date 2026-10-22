@@ -1339,21 +1339,28 @@
       if(changed)inventory();
     }
     const ROLE_TITLE=role=>String(role).toLowerCase().replace(/^./,c=>c.toUpperCase());
+    // A phase line's legend, per backend. The OpenCode (GPT) text is unchanged; a Claude run's line comes from its host's
+    // own stream records, so its labels are the host's honest clocks, and the last sentence names what may be a bound.
+    const STREAM_LEGEND_GPT='GPT · each run\'s second line = minutes and shares of wall time (oc.sh telemetry --phases over that run alone): wait = for the first output · think = thinking · write = writing tool calls · tools = own tool execution · helpers = blocking seat waits + idle gaps tied to a helper-wait completion · idle = unmatched gaps · other = inside-step text, tails and unknown time (idle/other shown from 5%). Active shares below exclude helpers and idle; concurrent own work is never helper idle.';
+    const STREAM_LEGEND_CLAUDE='Claude · each run\'s second line = minutes and shares of wall time from the host\'s retained stream records over that run alone: wait = the successful attempt\'s first output (retries separate) · think = the native thinking window (a thinking block\'s open to close, narration excluded: a span, not pure compute) · write = observed tool-block start to input stop (a buffered burst can hide earlier generation) · tools = tool dispatch to result, not tool-body-only · helpers = blocking seat waits + idle gaps tied to a successful native task/run completion · idle = unmatched gaps · other = inside-step text, tails and unknown time (idle/other shown from 5%). Active shares below exclude helpers and idle; concurrent own work is never helper idle. The long form names buffering, missing clocks and native-versus-arrival clock disagreements; a run with no host stream recording says so in place of the line. Resume generations have separate phase lines.';
+    const STREAM_TOOLS_NOTE='Tools split: tests = pure executed test-runner calls; other = other tool elapsed time. Mixed test/work shells stay other tools and are flagged. Tests own concurrent test/other tool wall time (overlap disclosed in the long form), so tests + other equals the tools union, not process CPU time.';
+    const teleStreams=seg=>Array.isArray(seg.stream?.runs)&&seg.stream.runs.length?seg.stream.runs:seg.stream?[seg.stream]:[];
     function teleText(entry,live) {
       const lines=['Telemetry · oc.sh telemetry --sid '+entry.sid+' (--full for message indexes) · context in KT (kilo-tokens)'+
         (live?'\nso far: running now, or active in the last 15 minutes; these numbers can still grow':'')];
       const resumed=entry.segments.some(seg=>seg.kind==='follow_up')?' · a follow-up\'s carried = the context it already held when it arrived, src@ = at its first source read':'';
       lines.push(entry.phases?(entry.unit?entry.unit+' · ':'')+'implementer · start-up = context at the first source read · edit@ = at the first edit · report@ = at the first own-socket write after the last edit · end = at the last response'+resumed+' · minutes = loading/recon/implementation/finalization · ⚑ = review flags (listed below)':
         (entry.role==='unknown'?'No role named in its records':ROLE_TITLE(entry.role))+': phases are not classified for this role yet; context at its first and last response and the wall clock only');
-      if(entry.streamPhases)lines.push('GPT · each run\'s second line = minutes and shares of wall time (oc.sh telemetry --phases over that run alone): wait = for the first output · think = thinking · write = writing tool calls · tools = own tool execution · helpers = blocking seat waits + idle gaps tied to a helper-wait completion · idle = unmatched gaps · other = inside-step text, tails and unknown time (idle/other shown from 5%). Active shares below exclude helpers and idle; concurrent own work is never helper idle.');
-      for(const seg of entry.segments){if(seg.line)lines.push(seg.line);if(seg.stream?.full)lines.push('  '+seg.stream.full);for(const f of seg.flags || [])lines.push('  ⚑ '+f);for(const n of seg.notes || [])lines.push('  · '+n);}
+      if(entry.streamPhases)lines.push(entry.backend==='claude'?STREAM_LEGEND_CLAUDE:STREAM_LEGEND_GPT);
+      if(entry.streamPhases)lines.push(STREAM_TOOLS_NOTE);
+      for(const seg of entry.segments){if(seg.line)lines.push(seg.line);for(const stream of teleStreams(seg))if(stream.full)lines.push('  '+stream.full);for(const f of seg.flags || [])lines.push('  ⚑ '+f);for(const n of seg.notes || [])lines.push('  · '+n);}
       return lines.join('\n');
     }
     // @beacon[
     //   id=opc-pane@teleSpan,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One gray telemetry grid per session, one line per run (▶️ fresh; ↪️ follow-up): implementer moment KT and each phase's minutes, live phase in parentheses, unreached moments dashed, then ⚑; other roles show context first→last and minutes. GPT runs add the shared oc_telemetry phase line directly underneath: labelled wall shares for wait/think/write/own tools/helpers, idle/other from 5%, wrapping only between parts from the moments' column. All run cells align in one grid (teleFit wraps narrow rows between moments); "so far" ends the live run alone. Hover/tap includes every run's long form, active shares excluding helpers/idle, blocking/background helper split, flags and command.,
+    //   comment=Shared gray telemetry grid: context moments per job plus GPT/Claude phase lines (native resume generations separately), with tests/other tools, helper waits and honest recording-unavailable lines. Phase chips wrap from the moments' column; hover/tap preserves each exact run's active shares, clock/buffering/mixed-work flags and CLI command.,
     // ]
     function teleSpan(sid,busy) {
       const entry=state.tele.get(sid),segs=Array.isArray(entry?.segments)?entry.segments:[];
@@ -1375,11 +1382,13 @@
         if(now){const unit=element('span',undefined,'tele-unit');unit.append(element('span',' so far','tele-tail'));body.append(unit);}
         cols=Math.max(cols,2*moments.length+(flag?1:0));
         block.append(run);
-        // A GPT run's phase line (oc_telemetry pane_stream_phases) under its own line, from the moments' column to the
-        // row's end; it wraps between its parts, never inside one.
-        if(typeof seg.stream?.line==='string' && seg.stream.line) {
+        // A GPT or Claude run's phase line (oc_telemetry pane_stream_phases) under its own line, from the moments'
+        // column to the row's end; it wraps between its parts, never inside one.
+        for(const stream of teleStreams(seg))if(typeof stream.line==='string' && stream.line) {
           const phases=element('span',undefined,'tele-phases');phases.dataset.run=run.dataset.run;
-          seg.stream.line.split(' · ').forEach((part,i)=>{if(i)phases.append(element('span',' · ','tele-sep'));phases.append(element('span',part,'tele-phase'));});
+          if(stream.available===false)phases.dataset.available='false';
+          if(stream.generation!=null)phases.dataset.generation=String(stream.generation);
+          stream.line.split(' · ').forEach((part,i)=>{if(i)phases.append(element('span',' · ','tele-sep'));phases.append(element('span',part,'tele-phase'));});
           block.append(phases);
         }
       });
@@ -1396,7 +1405,7 @@
     //   id=opc-pane@teleFit,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Fits each drawn row's telemetry grid (teleSpan) to its row: a grid wider than the row wraps instead (tele-wrap: each run's moments flow onto the lines they need, between moments, every cell keeping its grid column's width, so the runs still line up), and goes back to the grid once the row is wide enough (a GPT run's phase line is indented by the mark column's width). Reads, then writes; run on every list redraw before the reading position is restored, and when the list's width changes; a list not laid out (the phone's hidden Programs frame) is fitted on its first frame on screen (an animation frame, or the width observer).,
+    //   comment=Fits each drawn row's telemetry grid (teleSpan) to its row: a grid wider than the row wraps instead (tele-wrap: each run's moments flow onto the lines they need, between moments, every cell keeping its grid column's width, so the runs still line up), and goes back to the grid once the row is wide enough (a GPT or Claude run's phase line is indented by the mark column's width). Reads, then writes; run on every list redraw before the reading position is restored, and when the list's width changes; a list not laid out (the phone's hidden Programs frame) is fitted on its first frame on screen (an animation frame, or the width observer).,
     // ]
     function teleFit(retry=false) {
       // A list not laid out (the phone's Programs frame hidden behind Chat) cannot be measured. It is fitted on its first
@@ -1420,7 +1429,7 @@
         block.classList.toggle('tele-wrap',!!widths);
         if(widths)block.dataset.gridWidth=String(grid);else delete block.dataset.gridWidth;
         for(const run of block.children)leaves(run).forEach((n,i)=>{n.style.minWidth=widths?.[i]?widths[i]+'px':'';});
-        // A GPT run's phase line starts where the moments do: past the mark column's width.
+        // A GPT or Claude run's phase line starts where the moments do: past the mark column's width.
         for(const phases of block.querySelectorAll('.tele-phases'))phases.style.paddingLeft=widths?.[0]?widths[0]+'px':'';
       }
     }
@@ -1442,7 +1451,9 @@
       ['p',[['b','⚑ and a number:'],' how many of these moments were placed by a best guess rather than read straight off a clear step. Tap the line (phone) or point at it (computer) to see which, and why.']],
       ['p',[['b','The long form'],' (in that same tap or pointer view) says the same thing with labels: ',['code','start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min'],'. Its minutes come as one group, in order: loading, reading the code, making the changes, writing the report; a dash there means that stretch never began, and the one before it ran on.']],
       ['p',[['b','GPT sessions'],' have a second line under each run: minutes and shares of ',['b','wall time'],', e.g. ',['code','wall · wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 1.4m 4% · helpers 24m 75%'],'. ',['b','wait'],' is waiting for the model\'s first output, ',['b','think'],' its thinking, ',['b','write'],' writing its tool calls, ',['b','tools'],' its own tools running. ',['b','helpers'],' separates blocking seat waits and idle gaps tied by shell ID to a successful background seat-wait completion; concurrent own work is never helper idle. ',['b','idle'],' (unmatched gaps) and ',['b','other'],' (inside-step text, tails, unknown time) appear from 5%. Hover/tap adds shares of ',['b','active time'],' (wall minus helpers and idle, including inside-step other), the blocking/background split and the exact ',['code','oc.sh telemetry --sid … --phases'],' command. Mixed wait/work shells cannot be split and remain tools with a flag; missing completion receipts stay idle. Running steps are not extrapolated.']],
-      ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show only ',['code','context A → B KT · N min'],' on each run\'s line: the context at that run\'s first and last reply, and how long it ran. Their phases are not measured yet. A fork starts at its own launch message: A includes the base material it inherited, but its minutes and growth exclude the base\'s work.']]];
+      ['p',[['b','Claude sessions'],' have the same second line, measured from retained host streams: ',['b','wait'],' is the successful attempt\'s first output, with retries separate; ',['b','think window'],' is the native thinking-block interval, excluding witnessed narration, not pure compute; ',['b','write stream'],' is observed tool-block start to input stop (buffering can hide earlier generation); ',['b','tools elapsed'],' is dispatch to result, not tool-body-only. Resume generations have separate lines. Missing host recordings show ',['code','phases unavailable · no host stream recording'],'. Hover/tap names native/arrival clock disagreements and other ambiguities.']],
+      ['p',[['b','Tests and other tools'],': ',STREAM_TOOLS_NOTE]],
+      ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show ',['code','context A → B KT · N min'],' on each run\'s context line. Their worker job-context phases are not classified; supported GPT/Claude stream timing is the second line. A fork starts at its own launch message: A includes the base material it inherited, but its minutes and growth exclude the base\'s work.']]];
     function teleKey() {
       const box=$('telemetry-key');if(!box || box.children?.length)return;
       const runs=(node,parts)=>{for(const part of typeof parts==='string'?[parts]:parts)node.append(typeof part==='string'?element('span',part):element(part[0],part[1]));return node;};

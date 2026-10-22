@@ -358,7 +358,23 @@ the run's own `oc.sh telemetry --sid … --phases` totals (`oc_telemetry.pane_st
 the run's window; the hover/tap view adds the long form, step counts and the exact command). It spans from the moments'
 column (`.tele-phases`), wrapping between its parts. A step still running is not extrapolated; a matched background
 completion can add observed helper idle through its notification even after the last completed step, so a live
-run's line grows with each telemetry refresh. Claude and other models' sessions show none. `so far` ends the live run's line alone (after the ⚑, in the running color), while the row is busy or waiting or the session was
+run's line grows with each telemetry refresh. **A Claude session** has the same second line, measured from the host's
+retained stream records (`host.sqlite3`'s `events` and the `stdout.bin` byte ranges they name) over that run's own
+window, through the same `pane_stream_phases` funnel: **wait** is each attempt's own first output (`message_start`
+`ttft_ms`, retries kept apart), **think** is the native thinking window between a thinking block's open and close
+(narration blocks excluded, so it is a span and not pure compute), **write** is observed `tool_use` block start to
+input stop (a buffered burst can hide earlier generation, and is flagged rather than guessed), **tools** is
+permission-reply dispatch to result, with a flagged arguments-complete fallback when no dispatch witness exists—not
+tool-body-only. Helpers/idle/other and active time follow the GPT rules above. Where a clock is buffered, missing,
+or the native thinking duration disagrees with its host-arrival span, the hover/tap view names it rather
+than guessing, and a transcript-only run (no host recording) shows
+`phases unavailable · no host stream recording` in place of its line. Fork generations count only their own events;
+resume generations have individual phase lines even inside one job-context segment, each with its own CLI window.
+On **both** backends, tools retain their total and add `(tests …m; other …m)`: only pure executed test-runner calls
+count as tests; quoted mentions do not. Test/work mixtures stay wholly in other tools with `mixed_test_work`.
+Tests own concurrent test/other elapsed time (the hover discloses the overlap), so the sub-buckets sum to the tools
+union, not CPU/process time. Helper waits remain separate.
+Other models' sessions still show none. `so far` ends the live run's line alone (after the ⚑, in the running color), while the row is busy or waiting or the session was
 active in the last 15 minutes. Hover (desktop) or a tap on it (phone) gives every run's labelled long form, the CLI's
 own fields (`start-up 50.3 KT · edit@57.2 KT · … · 0/0/96/14 min · ⚑2`; a follow-up's `carried … · src@…`), with its ⚑
 flags and notes. Each page's collapsed **list info · key to the telemetry** block (top of the list) holds a

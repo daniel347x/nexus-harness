@@ -176,11 +176,11 @@ reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cache
 feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest scripts/test_oc_telemetry.py -q`
 (frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze [SID ...]`, see the test's docstring).
 
-**Stream/tool timing, for any OpenCode role:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
+**Stream/tool timing, for any role on either backend:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
 shares for **wait for first output / thinking / writing tool calls / own tool execution / helper waits / idle gaps / other**. A program handle
 instead of `--sid` includes every labelled program session and its OpenCode descendants, with per-session and
 by-role totals; `--role "PROMPT AUTHOR"` (or any recorded role) filters without asserting a different role.
-This is a separate view, not the four job-context phases above. **The pane** shows it for GPT sessions only, one
+This is a separate view, not the four job-context phases above. **The pane** shows it for GPT and Claude sessions, one
 line per run under that run's own line (`oc_telemetry.pane_stream_phases`): each run's window runs from its
 follow-up message to the next one's, through the same selection (`phase_window`), so the pane's numbers equal
 `--phases --since … --until …` over that window (the exact command is in the row's hover/tap view).
@@ -197,7 +197,14 @@ steps by request start**, inclusive/exclusive, not clipped intervals. `--full` a
 
 Timing uses OpenCode's stored event clocks, not token-rate estimates: wait = step created→first item created;
 thinking = union of reasoning created→completed; writing = last reasoning end (else first tool created)→last tool
-ran (arguments complete); own execution = union of non-wait tool ran→completed. **Helper waits** separate pure
+ran (arguments complete); own execution = union of non-wait tool ran→completed. **Tools split into tests and other
+tools** in CLI/JSON and pane lines/hover: pure executed `run_tests.py`, pytest, `node --test`, `npm test` and the
+job classifier's other test-runner forms count as tests; quoted mentions do not. Directory/env setup and output/exit
+plumbing remain with the runner, including reading its own redirected log. A shell mixing tests with other work
+stays wholly in other tools with `mixed_test_work`, not a guessed allocation. Tests take concurrent test/other tool
+wall time; `tool_execution.overlap_ms` discloses that overlap, and `tests + other` equals the tool interval union.
+Background test launches measure only their observed launch call, not unobserved background CPU time.
+**Helper waits** separate pure
 `oc_seat.sh wait`, `oc.sh seat wait`, `oc_seat wait` and Python/Claude-seat equivalents (including simple shell
 wrappers and tail/tee pipelines). Foreground waits move out of tools; overlapping own work takes priority, so
 parallel waits do not multiply time or erase real work. A shell mixing waits with tests/other work cannot be split
@@ -214,9 +221,21 @@ byte**, so that wait stays unknown. Missing clocks and incomplete steps are coun
 Multiple calls with no reasoning are counted as **unseparable**: their observed wait can hide server-buffered
 writing, and writing is unknown, not guessed. Tools can run while later calls stream: overlap is disclosed and
 shares are non-exclusive. Program/role totals are **summed session time**, with elapsed duration shown separately;
-parallel sessions are not mistaken for serial elapsed time. Native Claude transcripts lack these item clocks and
-are reported unavailable (the existing job-context view still supports both backends). Method: [ap:H8JUSO] §2.
-Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
+parallel sessions are not mistaken for serial elapsed time.
+
+**Claude** reads its own retained host `events` and exact `stdout.bin` frame ranges, read-only and incrementally;
+copied fork transcript history is never timed. Request wait uses the per-attempt `message_start.ttft_ms`, **not**
+the final result's `ttft_ms` (which can include a completed first tool block). Observed retry intervals stay separate.
+Thinking is the native thinking-block window, excluding witnessed `narration_block_indexes`, not pure compute;
+writing is observed `tool_use` start→stop; tools are permission-reply dispatch→model-facing result, or an explicitly
+flagged arguments-complete fallback—not tool-body-only. Buffered input bursts, missing clocks and native-duration
+versus host-arrival disagreements are flagged; native thinking duration is retained rather than stretched to the
+arrival span. Host pipe timestamps include CLI/network batching. Native resume generations have separate pane
+phase lines and exact CLI windows, including when a job-context segment spans several generations. Pure background
+seat waits require matching generation/task/run and successful exit receipts; timeout/unmatched gaps stay idle.
+Transcript-only history explicitly says `phases unavailable · no host stream recording`; no starts are invented.
+Method: [ap:H8JUSO] §2 (OpenCode); the native clocks use the same `phase_measure` accounting funnel.
+Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry_claude_phases.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
 
 ## Quick-run model selection
 
