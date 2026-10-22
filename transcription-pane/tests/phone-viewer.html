@@ -7,6 +7,7 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<800;i++){try{if(fn())return;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
   let api,d,pd;
+  const uuid8=n=>n+n+n+n+n+n+n+n+'-'+n+n+n+n+'-4'+n+n+n+'-8'+n+n+n+'-'+n.repeat(12);
   try {
     const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
@@ -266,7 +267,18 @@
     check('Programs: a handle opens through the page around the frame: View shown, the loaded View page renders it',
       opened.join()==='[ap:TAPME1],9e210387'&&api.state.view==='glimpse');
     frameG.removeAttribute('src');api.openInView('[ap:FIRST1]');
-    check('a View never opened before starts at /glimpse.html?handle=… (its first load reads it)',fx.viewLoads.at(-1)==='/glimpse.html?handle=%5Bap%3AFIRST1%5D'&&opened.length===2);
+    check('a View never opened before starts at /glimpse.html?handle=…&from=outside&where=Chat (its first load reads it as a fresh root)',fx.viewLoads.at(-1)==='/glimpse.html?handle=%5Bap%3AFIRST1%5D&from=outside&where=Chat'&&opened.length===2);
+    // View's root widget asks the page around: where a socket sits (the Programs frame's own tree) and "show it in Programs".
+    fx.rows.W.socket='[ap:SOCKW1]';
+    pw.document.getElementById('sessions-refresh').click();
+    await until(()=>pw.opcSidebar.position('[ap:SOCKW1]'),'socket listed');
+    const where=await w.opcProgramPosition('[ap:SOCKW1]','cc-'+uuid8('e'));
+    check('opcProgramPosition answers from the Programs frame\'s tree: the worker\'s card, active, under its Conductor',where?.kind==='socket'&&where.cards[0].active&&
+      where.cards[0].chain.map(l=>l.role).join('>')==='Conductor>Quick worker'&&where.cards[0].chain[0].handle==='[ap:VIEW01]-001');
+    el('view-glimpse').click();
+    const shown=await w.opcRevealSession('s:cc-'+uuid8('e'));
+    check('opcRevealSession brings Programs up and shows that row there (opened, in view, flashed)',api.state.view==='programs'&&shown===true&&
+      !!pd.querySelector('.session-item.reveal-flash')?.textContent.includes('the Read chips'));
     el('view-chat').click();
     check('only phone and sidebar reads were made, all GET but the one Send; no inspector, context, control or /oc/ route; no errors ['+fx.errors.join('; ')+']',
       fx.errors.length===0&&[...fx.requests,...fx.programRequests].every(([u,m])=>m==='GET'||u==='/api/claude/send')&&

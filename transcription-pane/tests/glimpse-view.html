@@ -60,7 +60,7 @@
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     // The page's own pane files from transcription-pane/static (the fixture serves the repository, not the pane's routes).
     const page=(rewrite=t=>t)=>rewrite(html).replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare|handle-links)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     const frame=document.getElementById('page');
     const load=async(rewrite)=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page(rewrite);await loaded;w=frame.contentWindow;d=w.document;
       api=w.opcGlimpseView;await until(()=>api&&fx.catalogReads>0&&!/Reading/.test(g('catalog-status').textContent),'catalog');};
@@ -81,8 +81,8 @@
     check('the shared module loaded: GlimpseMd frozen with its four functions, and the extension\'s marked (not the pane\'s)',Object.isFrozen(w.GlimpseMd)&&
       ['toHtml','sourceHtml','compileSourceSearch','escapeHtml'].every(k=>typeof w.GlimpseMd[k]==='function')&&typeof w.marked?.parse==='function'&&g('assets').hidden&&
       ![...d.scripts].some(s=>/vendor\/marked|purify/.test(s.src)));
-    check('embedded: a glare follower (no ☀ of its own, no storage), compact by default',d.documentElement.hasAttribute('data-glare-follow')&&cs('#g-glare','display')==='none'&&
-      fx.storage.every(([op])=>op!=='set'));
+    check('embedded: a glare follower (no ☀ of its own, no glare storage), compact by default',d.documentElement.hasAttribute('data-glare-follow')&&cs('#g-glare','display')==='none'&&
+      fx.storage.every(([op,k])=>op!=='set'||k.startsWith('pane_view_history_v1:')));
     // --- a favorite Dock on a phone: compact (headings only), visibly labelled, with Full
     const t0=performance.now();
     await pick('dock',0);
@@ -224,7 +224,7 @@
     w.opcGlare.apply(false);await sleep(10);
     check('and off again',!d.documentElement.dataset.glare&&cs('#g-asof','fontSize')==='13px');
     fx.glare=true;await load();
-    check('a View opened while glare is on starts lit, before its first paint, storing nothing',d.documentElement.dataset.glare==='on'&&fx.storage.every(([op])=>op!=='set'));
+    check('a View opened while glare is on starts lit, before its first paint, storing nothing but its history',d.documentElement.dataset.glare==='on'&&fx.storage.every(([op,k])=>op!=='set'||k.startsWith('pane_view_history_v1:')));
     fx.glare=false;
     // --- the row list: the daemon's rows (S1's real replies), the extension's painter, a tap's focused view, the bound
     const ENV=(await (await fetch('/transcription-pane/tests/fixtures/glimpse-rows/envelopes.json')).json()).records,env=n=>JSON.parse(JSON.stringify(ENV[n].structuredContent));

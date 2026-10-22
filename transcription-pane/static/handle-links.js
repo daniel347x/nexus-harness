@@ -8,7 +8,8 @@
 const handleLinks = (() => {
   const HOLD_MS = 450, SLOP = 10, SWALLOW_MS = 500;      // hold below iOS's own ~500 ms long-press; finger slop in px
   const MAX_TEXT = 1 << 20, MAX_RANGES = 5000;           // decoration caps (the gesture works past them)
-  const SKIP = 'a[href], textarea, input, select, [contenteditable]:not([contenteditable="false"]), script, style, noscript, .opc-handle-menu';
+  // [data-opc-no-handles]: a region whose whole card is one target (View's history strip and sheet), never a handle.
+  const SKIP = 'a[href], textarea, input, select, [contenteditable]:not([contenteditable="false"]), script, style, noscript, .opc-handle-menu, [data-opc-no-handles]';
   // [ap:…] always; a lowercase-hex 8-token (digits-only too) or a whole UUID only standing alone: not glued to a
   // prefix (ses_, cc-, #, 0x, a path or URL, =, @, :) and not followed by a word character, a hyphen or a .ext.
   const SOURCE = '\\[ap:[A-Za-z0-9]{3,16}\\]|(?<![0-9A-Za-z_\\-./#=@:\\\\])[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?(?![0-9A-Za-z_\\-]|\\.\\w)';
@@ -113,14 +114,15 @@ const handleLinks = (() => {
     return null;
   }
 
-  // ---- Open in View: this page's own View (glimpse.js, or /m's View tab), else the page around this frame (the
-  // Programs frame inside /m), else one reused View tab on the desktop
-  function openInView(handle) {
-    const own = globalThis.opcOpenInView;
-    if (typeof own === 'function') return void own(handle);
+  // ---- Open in View: this page's own View opener (glimpse.js, m.js, the sidebar's sessions.js, the desktop pane), else
+  // the page around this frame, else one reused View tab. The opener also gets {node}: the element the handle was
+  // pressed in, so it can tell where the tap came from (a session row's socket, Chat, View's own document).
+  function openInView(handle, hit = null) {
+    const own = globalThis.opcOpenInView, context = {node: hit?.node?.parentElement || null};
+    if (typeof own === 'function') return void own(handle, context);
     try {
       const up = window.parent !== window ? window.parent.opcOpenInView : null;
-      if (typeof up === 'function') return void up(handle);
+      if (typeof up === 'function') return void up(handle, {node: null});
     } catch (_) { /* not our origin */ }
     window.open('/glimpse.html?handle=' + encodeURIComponent(handle), 'opc-view');
   }
@@ -138,14 +140,14 @@ const handleLinks = (() => {
   // ---- the menu: Open in View · Copy, at the finger or the pointer
   let menu = null;
   function closeMenu() { menu?.remove(); menu = null; }
-  function openMenu(handle, x, y, touch = false) {
+  function openMenu(handle, x, y, touch = false, hit = null) {
     closeMenu();
     const box = document.createElement('div'), label = document.createElement('div');
     box.className = 'opc-handle-menu'; box.setAttribute('role', 'menu'); box.dataset.handle = handle;
     label.className = 'opc-handle-menu-label'; label.textContent = handle;
     const item = (text, act) => { const b = document.createElement('button'); b.type = 'button'; b.setAttribute('role', 'menuitem'); b.dataset.act = act; b.textContent = text; return b; };
     const view = item('Open in View', 'view'), clip = item('Copy', 'copy');
-    view.addEventListener('click', () => { closeMenu(); openInView(handle); });
+    view.addEventListener('click', () => { closeMenu(); openInView(handle, hit); });
     clip.addEventListener('click', () => void copy(handle).then(ok => {
       clip.textContent = ok ? '✓ Copied' : 'Copy failed'; setTimeout(() => { if (menu === box) closeMenu(); }, 700);
     }));
@@ -169,13 +171,13 @@ const handleLinks = (() => {
     const p = press; if (!p) return;
     p.fired = true;
     if (p.type !== 'mouse') { try { navigator.vibrate?.(10); } catch (_) { /* optional */ } getSelection()?.removeAllRanges(); }
-    openMenu(p.hit.handle, p.x, p.y, p.type !== 'mouse');
+    openMenu(p.hit.handle, p.x, p.y, p.type !== 'mouse', p.hit);
   }
   // @beacon[
   //   id=opc-pane@handlePointerDown,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts a handle press (capture phase, primary button, no modifier): a hit arms a 450 ms hold timer (the menu) and, for a finger, turns off text selection and the iOS callout on that one element for the press only. pointerup before the hold opens the handle in View (a mouse only with no text selected) and swallows the click that follows, so the tool bar, <summary> or row under it does not also toggle; movement past 10 px or pointercancel (a scroll) cancels. A press elsewhere closes an open menu.,
+  //   comment=Starts a handle press (capture phase, primary button, no modifier): a hit arms a 450 ms hold timer (the menu) and, for a finger, turns off text selection and the iOS callout on that one element for the press only. pointerup before the hold opens the handle in View (a mouse only with no text selected; the opener also gets the element pressed, so it knows where the tap came from) and swallows the click that follows, so the tool bar, <summary> or row under it does not also toggle; movement past 10 px or pointercancel (a scroll) cancels. A press elsewhere closes an open menu.,
   // ]
   function onPointerDown(event) {
     if (menu?.contains(event.target)) return;
@@ -199,7 +201,7 @@ const handleLinks = (() => {
     if (p.fired) { swallowUntil = performance.now() + SWALLOW_MS; if (p.type !== 'mouse') getSelection()?.removeAllRanges(); return; }
     if (p.type === 'mouse' && getSelection() && !getSelection().isCollapsed) return;  // drag-selecting stays selecting
     swallowUntil = performance.now() + SWALLOW_MS;
-    openInView(p.hit.handle);
+    openInView(p.hit.handle, p.hit);
   }
   function onClick(event) {
     if (menu?.contains(event.target) || performance.now() > swallowUntil) return;
@@ -211,7 +213,7 @@ const handleLinks = (() => {
     const hit = handleAt(event.clientX, event.clientY);
     if (!hit) return;
     event.preventDefault(); release();
-    openMenu(hit.handle, event.clientX, event.clientY, false);
+    openMenu(hit.handle, event.clientX, event.clientY, false, hit);
   }
   // Desktop hover: a pointer cursor while over a handle (inline on its element, restored as soon as it leaves it).
   let hoverAt = null, hoverTimer = 0;

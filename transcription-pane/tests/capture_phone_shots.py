@@ -20,7 +20,8 @@ from run_browser_checks import NexusMdAlias, check_nexus_md
 VIEWS = ('chat', 'chat-new', 'chat-board', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'tool-diff', 'tool-diff-large', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
          'refine-view', 'refine-view-prompt', 'first', 'new-manager', 'new-manager-options', 'new-manager-started', 'context', 'programs', 'programs-max',
          'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune', 'programs-glance', 'glance-large',
-         'glimpse', 'glimpse-compact', 'glimpse-rows', 'glimpse-source', 'glimpse-large', 'glimpse-wide')
+         'glimpse', 'glimpse-compact', 'glimpse-rows', 'glimpse-source', 'glimpse-large', 'glimpse-wide',
+         'glimpse-history', 'glimpse-history-sheet', 'glimpse-root')
 # Any view as glare-‹view›: outdoor glare mode on (the ☀ switch tapped first), its text swept for anything left dim.
 GLARE = tuple('glare-' + view for view in VIEWS)
 DEFAULT = VIEWS + tuple('glare-' + view for view in ('chat', 'chat-new', 'tool', 'tool-diff', 'thinking', 'more-menu', 'context', 'programs', 'programs-glance', 'glance-large', 'viewer-worker', 'tune',

@@ -852,6 +852,130 @@
       return [it.home.forest?'Quick workers':'[ap:'+it.home.core+']',...chain.map(a=>a.lin.kind==='conductor'?'-'+String(a.lin.conductorN || '?').padStart(3,'0'):
         (ROLE_BADGE[nodeRole(a)] || 'Session')+' '+nodeName(a).slice(0,40))].join(' ▸ ')+' ▸';
     }
+    // A tree row's own handle: a seat's or helper's socket, a Conductor's program core with its number ([ap:CORE]-NNN:
+    // a Conductor has no socket; it works on its program's root).
+    function treeHandle(it) {
+      if(it.lin.kind==='conductor'){if(it.home.forest)return null;const n=Number.isSafeInteger(it.lin.conductorN) && it.lin.conductorN>0?'-'+String(it.lin.conductorN).padStart(3,'0'):'';return '[ap:'+it.home.core+']'+n;}
+      return typeof it.row.socket==='string' && it.row.socket.trim()?it.row.socket.trim():null;
+    }
+    // Line 1's name with that handle at its left, where the name does not already carry it: Dan's flow starts from a tap on it.
+    function handleName(name,handle) {
+      if(!handle || String(name).includes(handle))return name;
+      const number=/^\[ap:[A-Z0-9]+\](-\d{3})$/.exec(handle)?.[1];
+      if(number && String(name).startsWith(number))return handle+String(name).slice(number.length);
+      return handle+' · '+name;
+    }
+    // ---- where a socket sits (View's root widget asks; the tree is the sidebar's own, nothing is read for it)
+    // One identity for a handle: an Anchor Point by its core, a UUID by its first 8 hex (a socket is stored either way).
+    function handleKey(handle) {
+      const text=String(handle || '').trim(),ap=/^\[ap:([A-Za-z0-9]{3,16})\]$/.exec(text);if(ap)return 'ap:'+ap[1].toUpperCase();
+      const hex=/^([0-9a-f]{8})(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i.exec(text);return hex?'hex:'+hex[1].toLowerCase():null;
+    }
+    function positionLine(it) {
+      const handle=treeHandle(it),own=activityOf(it.key).own;let name=nodeName(it);
+      const number=handle && /-(\d{3})$/.exec(handle)?.[0];
+      if(number && name.startsWith(number))name=name.slice(number.length);else if(handle && name.startsWith(handle))name=name.slice(handle.length);
+      name=name.replace(/^\s*·\s*/,'').trim();
+      const models=it.backend==='claude'?factsParts(it.row.turnFacts)?.models:shortModel(it.row.model);
+      return {id:it.id,key:it.key,role:ROLE_BADGE[nodeRole(it)] || 'Session',handle,name:name.slice(0,300),
+        status:[it.backend==='claude'?'Claude Code':'OpenCode',own==='busy'?'running now':own==='waiting'?'waiting':null,models].filter(Boolean).join(' · ')};
+    }
+    function positionProgram(home) {
+      if(home.forest)return {key:null,forest:true,title:'Quick workers and helpers'};
+      return {key:home.key,core:home.core,title:home.title,kind:home.kind,managerSession:home.managerSession,count:home.count,
+        conductors:home.members.filter(m=>m.lin.kind==='conductor').length};
+    }
+    // @beacon[
+    //   id=opc-pane@programPosition,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Where a handle sits in the sidebar's program tree, for View's root widget: every listed session whose socket is this handle (an Anchor Point by its core, a UUID by its 8 hex), and for a program's root [ap:CORE] its Conductors; one card per session, its branch from the top of its tree (Conductor → seat → helper …) with each line's role word, handle, name and status, the active session (the one tapped) first, then newest Conductor first; at most 12 cards (8 for a program root) with the total. null when no listed session matches. Reads nothing: the tree is the one the list draws.,
+    // ]
+    function programPosition(handle,active=null) {
+      const key=handleKey(handle),tree=state.tree;if(!key || !tree)return null;
+      const nodes=[...tree.byId.values()],sessions=nodes.filter(it=>it.lin.kind!=='conductor' && handleKey(it.row.socket)===key);
+      const program=key.startsWith('ap:')?tree.programs.find(p=>'ap:'+p.core===key) || null:null;
+      const members=[...new Set([...sessions,...(program?program.members.filter(it=>it.lin.kind==='conductor'):[])])];
+      if(!members.length)return null;
+      const conductorOf=it=>{for(let at=it;at;at=at.parent)if(at.lin.kind==='conductor')return Number.isSafeInteger(at.lin.conductorN)?at.lin.conductorN:0;return 0;};
+      members.sort((a,b)=>Number(b.id===active)-Number(a.id===active) || conductorOf(b)-conductorOf(a) || b.created-a.created);
+      const chain=it=>{const lines=[];for(let at=it;at;at=at.parent)lines.unshift(positionLine(at));return lines;};
+      return {handle:String(handle),kind:sessions.length?'socket':'program',program:program?positionProgram(program):null,total:members.length,
+        cards:members.slice(0,sessions.length?12:8).map(it=>({id:it.id,active:it.id===active,program:positionProgram(it.home),
+          manager:it.lin.managerSession || it.row.managerSession || null,chain:chain(it)}))};
+    }
+    // The same, once the list can answer: at once when it already holds the tapped session (or any match with none
+    // tapped), else after the first complete walk of both backends (at most waitMs), then whatever it holds.
+    async function positionWhenReady(handle,active=null,waitMs=25000) {
+      const started=Date.now();
+      for(;;) {
+        const found=programPosition(handle,active),ready=!!state.tree && !!state.inventoryAt && state.oc.status!=='loading';
+        if(ready || (found && (!active || found.cards.some(c=>c.id===active))) || Date.now()-started>waitMs)return found;
+        await new Promise(resolve=>setTimeout(resolve,250));
+      }
+    }
+    // ---- "show it in Programs / the sidebar": open only its ancestors, scroll it into view, flash it (never its glance)
+    const REVEAL_MS=20000,FLASH_MS=2400;
+    const revealing=key=>!!state.reveal?.keys?.has(key) && Date.now()-state.reveal.at<REVEAL_MS;
+    const flashing=key=>state.reveal?.key===key && Date.now()-state.reveal.at<FLASH_MS;
+    function revealOpen() {
+      const r=state.reveal,tree=state.tree;if(!r || !tree)return false;
+      const it=r.key.startsWith('s:')?tree.byId.get(r.key.slice(2)):null,p=!it && r.key.startsWith('p:')?tree.programs.find(x=>x.key===r.key):null;
+      if(!it && !p)return false;
+      const home=it?it.home:p,ancestors=it?tree.ancestors.get(it.key) || []:[];
+      r.keys=new Set([r.key,...ancestors]);
+      for(const g of [home.forest?QUICK_SECTION.key:'programs:'+home.kind,'programs:running'])state.sections.collapsed.delete(g);
+      storeSections();
+      // A forest tree's own key is its top session's; a program's is the program row.
+      const top=it?(home.forest?[...ancestors,it.key][0]:home.key):p.key;
+      if(ancestors.length)setLineageOpen(ancestors,true);
+      for(const overlay of state.activeOnly.values()){overlay.shown.add(top);for(const k of ancestors)overlay.open.set(k,true);}
+      r.opened=true;return true;
+    }
+    function revealScroll() {
+      const r=state.reveal,scroller=$('sessions-scroll'),list=$('sessions-list');if(!r || r.done || !scroller?.clientHeight || !list)return false;
+      const nodes=[...list.querySelectorAll('[data-anchor]')].filter(n=>n.dataset.anchor===r.key);
+      const node=nodes.find(n=>n.closest('.session-group')?.dataset.group==='programs:running') || nodes[0];if(!node)return false;
+      const box=(node.closest('.session-item') || node).getBoundingClientRect(),top=scroller.getBoundingClientRect().top;
+      scroller.scrollTop=Math.max(0,Math.round(scroller.scrollTop+box.top-top-(scroller.clientHeight-box.height)/2));
+      r.done=true;rememberList();return true;
+    }
+    // @beacon[
+    //   id=opc-pane@revealInList,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Shows one session (s:id) or program (p:CORE) in the list for View's root widget: the Show filter back to every session, its home section and Running now unfolded, only its ancestors opened (stored like a tap; an active-only section shows it), a quiet Conductor fold or a group's show-more limit never hides it, then it is scrolled to the middle of the list and flashed; never its glance, never the conversation. A session the list does not hold yet (a later page, a hidden frame) is shown by the inventory redraw that first draws it, within 20 s.,
+    // ]
+    function revealInList(key) {
+      if(typeof key!=='string' || !/^[sp]:/.test(key))return false;
+      state.reveal={key,at:Date.now(),keys:new Set([key]),opened:false,done:false};
+      if(($('sessions-role').value || 'all')!=='all')$('sessions-role').value='all';
+      revealOpen();inventory(true);  // its redraw scrolls to the row once it is drawn (revealScroll)
+      return state.reveal.done || revealScroll();
+    }
+    // A handle tapped on this page (handle-links.js): where it came from, for View. A session row's own handle (its socket,
+    // a Conductor's [ap:CORE]-NNN, a program row's [ap:CORE]) is a Programs root with that session active and its
+    // position already worked out; any other handle here is a root from elsewhere.
+    function originOf(handle,node) {
+      const where=sidebarOnly?'Programs':node?.closest?.('#history, #oc-header')?'the conversation':'the sidebar';
+      const anchor=node?.closest?.('[data-anchor]')?.dataset.anchor || '',key=handleKey(handle),tree=state.tree;
+      const id=/^s:(.+?)(?::glance|:tele)?$/.exec(anchor)?.[1],it=id?tree?.byId.get(id):null;
+      if(it && key && handleKey(String(treeHandle(it) || '').replace(/-\d{3}$/,''))===key)return {from:'programs',active:it.id,where,position:programPosition(handle,it.id)};
+      const core=/^p:([A-Z0-9]{6})$/.exec(anchor)?.[1];
+      if(core && key==='ap:'+core)return {from:'programs',active:null,where,position:programPosition(handle,null)};
+      return {from:'outside',where};
+    }
+    // @beacon[
+    //   id=opc-pane@sidebarOpenInView,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=This page's Open in View (handle-links.js calls it with the element pressed): works out where the tap came from (originOf: a session row's socket or a Conductor's or program row's core → a Programs root, that session active, its position attached; anything else → from elsewhere) and hands it to the page around this frame (/m's View tab on the phone, the desktop pane's View), else one reused View tab.,
+    // ]
+    function openInView(handle,context=null) {
+      const origin=originOf(handle,context?.node || null);
+      try{const up=view?.parent && view.parent!==view?view.parent.opcOpenInView:null;if(typeof up==='function')return void up(handle,origin);}catch(_){/* not our origin */}
+      view?.open?.('/glimpse.html?handle='+encodeURIComponent(handle),'opc-view');
+    }
     function lineageOpen(key,fallback) { return state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
     function setLineageOpen(key,open) {
       for(const k of typeof key==='string'?[key]:key){state.lineageOpen.delete(k);state.lineageOpen.set(k,!!(typeof open==='function'?open(k):open));}
@@ -894,7 +1018,7 @@
     // because its own members were drawn. An explicit fold click releases just its own held rows.
     function conductorRuns(p) {
       const selected=it=>(it.backend==='claude' && (isSelected(it.row) || (state.session && role(state.session)==='subagent' && state.childParent && identityOf(state.childParent)===identityOf(it.row)))) ||
-        (it.backend==='opencode' && ocSelected(it.row.id)) || it.children.some(selected);
+        (it.backend==='opencode' && ocSelected(it.row.id)) || revealing(it.key) || it.children.some(selected);
       const runs=[];let run=[],expanded=false;
       const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run});run=[];expanded=false;};
       for(const it of p.top) {
@@ -1479,7 +1603,8 @@
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',entry.own==='busy');item.classList.toggle('glancing',open);
       const button=element('button',undefined,'session-open');button.type='button';button.dataset.anchor=it.key;
       const waitText=waits.length?waits.map(waitDescription).join('\n'):entry.own==='waiting'?'Waiting (best effort): idle, while a session started under it is busy. '+OC_WAITING_NOTE:null;
-      const line=nameLine(roleName,nodeName(it),waitText,waits.length?(waits.some(w=>w.recogniser.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):'waiting');
+      item.classList.toggle('reveal-flash',flashing(it.key));
+      const line=nameLine(roleName,handleName(nodeName(it),treeHandle(it)),waitText,waits.length?(waits.some(w=>w.recogniser.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):'waiting');
       const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
       const meta=element('span',undefined,'session-meta');
@@ -1630,6 +1755,7 @@
       // Sessions with launch edges (Claude host rows, OpenCode's rows) form one tree per program, plus the
       // freestanding forest of quick workers and helpers outside any program.
       const tree=lineageTree(primaries,state.oc.rows,state.listWindowDays),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
+      if(state.reveal && !state.reveal.opened && Date.now()-state.reveal.at<REVEAL_MS)revealOpen(); // a session drawn for the first time
       for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
       const roots=rows.filter(row=>!inTree.has(row) && !(filter==='all' && role(row)==='subagent' && parentOf(row)) && twins.get(row.uuid)!==row);
       state.activity=sidebarActivity(tree,roots);
@@ -1700,7 +1826,8 @@
         item.classList.toggle('selected',isSelected(row));item.classList.toggle('live',writable(row));item.classList.toggle('active',entry.own==='busy');
         item.classList.toggle('in-active-program',inActive);
         const open=element(sidebarOnly?'div':'button',undefined,'session-open');open.type='button';
-        const name=node?nodeName(node):displayName(row),background=backgroundCount(row);
+        item.classList.toggle('reveal-flash',flashing(activityKey));
+        const name=handleName(node?nodeName(node):displayName(row),node?treeHandle(node):typeof row.socket==='string'?row.socket.trim():null),background=backgroundCount(row);
         const waits=entry.own==='waiting'?waitsOf(row):[],recogniser=waits[0]?.recogniser;
         const waitingText=recogniser && waits.every(w=>w.recogniser===recogniser)?recogniser.flag:'waiting';
         const waitLines=waits.map(wait=>{
@@ -1837,7 +1964,7 @@
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
         head.append(toggle,title,meta);
         head.title=hover+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
-        head.setAttribute('aria-expanded',String(open));head.dataset.anchor=p.key;pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
+        head.setAttribute('aria-expanded',String(open));head.dataset.anchor=p.key;head.classList.toggle('reveal-flash',flashing(p.key));pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
         box.append(head);
         if(open){const kids=element('div',undefined,'tree-children'),byFirst=new Map(runs.map(run=>[run.members[0].key,run]));
           for(let i=0;i<p.top.length;i++){
@@ -1854,8 +1981,8 @@
         return box;
       }
       const memberSelected=it=>it.backend==='claude'?isSelected(it.row):ocSelected(it.row.id);
-      const selectedIn=p=>p.members.some(memberSelected);
-      const entrySelected=entry=>entry.row?isSelected(entry.row):(entry.crumb?[entry.node]:subtree(entry.node)).some(memberSelected);
+      const selectedIn=p=>revealing(p.key) || p.members.some(it=>memberSelected(it) || revealing(it.key));
+      const entrySelected=entry=>entry.row?isSelected(entry.row):(entry.crumb?[entry.node]:subtree(entry.node)).some(it=>memberSelected(it) || revealing(it.key));
       function foot(group,total,limit,page,unit) {
         if(!(total>limit || limit>page))return null;
         const node=element('div',undefined,'group-foot'),hidden=Math.max(0,total-limit);node.dataset.anchor='foot:'+group.key;
@@ -1927,6 +2054,7 @@
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
       $('sessions-list').replaceChildren(fragment);
       teleFit();restoreList(reading);rememberList();
+      if(state.reveal?.opened && !state.reveal.done && Date.now()-state.reveal.at<REVEAL_MS)revealScroll();
       if(block && !placed){block.hidden=!watched || !!watchedRow;block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
       collapseLabel();
@@ -3757,11 +3885,15 @@
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
-      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header};
+      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
     if(globalThis.frameElement?.id==='claude-sessions-frame' || new URLSearchParams(globalThis.location?.search || '').get('embedded')==='1')document.body.classList.add('embedded');
     const history=createClaudeHistory();void history.list();setInterval(()=>void history.poll(),600);
+    // View's root widget asks this list where a socket sits and to show a session (through /m, or the desktop pane).
+    globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList});
+    globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
   }
 })();

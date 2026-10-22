@@ -7,6 +7,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const root=path.join(__dirname,'../static');
 const source=fs.readFileSync(path.join(root,'glimpse.js'),'utf8');
+const historySource=fs.readFileSync(path.join(root,'view-history.js'),'utf8');  // loaded before glimpse.js, as on the page
 const pageHtml=fs.readFileSync(path.join(root,'glimpse.html'),'utf8');
 // The daemon's real include_rows replies (S1's code), shared with test_glimpse_routes.py.
 const ENVELOPES=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/glimpse-rows/envelopes.json'),'utf8')).records;
@@ -68,7 +69,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
     marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{})};
   win.window=win;win.globalThis=win;win.parent=embedded?{}:win;
-  vm.runInNewContext(source,win);
+  vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(source,win);
   return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},
     settle:()=>new Promise(r=>setTimeout(r,5)),
     pick:(id,i)=>{el('g-'+id).value=String(i);el('g-'+id).fire('change');}};

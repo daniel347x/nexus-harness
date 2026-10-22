@@ -573,3 +573,6 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 @media(forced-colors:active) { .tool-size { color:CanvasText; } .tool-bar.accepted { border-left-color:Highlight; } }
 /* The same component embedded in the Claude pane needs no second-tab chrome. */
 body.embedded > header { display: none; }
+/* View's root widget showed this row ("show it in Programs / the sidebar"): a short flash, then the row as it was. */
+@keyframes opc-reveal-flash { 0%, 40% { background: rgba(154,195,255,.32); box-shadow: inset 0 0 0 2px #9ac3ff; } 100% { background: transparent; box-shadow: inset 0 0 0 0 transparent; } }
+.reveal-flash { animation: opc-reveal-flash 1.2s ease-out 2; border-radius: 8px; }

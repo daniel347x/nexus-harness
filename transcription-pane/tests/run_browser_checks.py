@@ -21,7 +21,7 @@ import uuid
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
           'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-glare', 'opencode-conversations',
-          'teams-break', 'diff-view', 'glimpse-view', 'handle-links')
+          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history')
 
 
 def nexus_md_root():

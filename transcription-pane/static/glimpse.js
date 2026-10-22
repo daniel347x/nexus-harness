@@ -4,6 +4,8 @@
 // painted by the extension's shared renderer (GlimpseMd, served at /nexus-md/). This page holds only the request,
 // the Markdown it got back, the daemon's rows and render spec with it, and the view/find state; it has no parser,
 // escaper, search compiler, row builder or row painter of its own (the row list is GlimpseMd.renderRowList).
+// What is shown is one entry of its history (view-history.js): a root from outside View or its pickers, then the
+// handles tapped in the document.
 const glimpseView = (() => {
   const BOUND = 200, BATCH = 200;   // top-level rendered blocks mounted at first, and per Show all step
   const ROW_BOUND = 200;            // rows shown at first in the row list (display only; every row is painted and held)
@@ -11,12 +13,17 @@ const glimpseView = (() => {
   const state = {view: 'rendered', how: 'node', specKind: 'parcel', headingsChoice: null, selection: null, current: null, held: null,
     error: null, seq: 0, busy: false, find: {query: '', regex: null, error: '', count: 0, current: -1},
     painted: '', paintMs: 0, rest: null, total: 0, mountToken: null, catalog: null, rowsAll: false};
+  let history = null;  // view-history.js, created at start
   const fmt = n => Number(n || 0).toLocaleString('en-US');
   const clock = iso => { const t = new Date(iso); return Number.isNaN(t.getTime()) ? String(iso) : t.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}); };
   const pause = () => new Promise(resolve => setTimeout(resolve, 0));
   function note(text, error = false) { const n = $('note'); n.textContent = text || ''; n.dataset.error = String(!!error); }
-  // A phone (narrow screen) or the /m frame: broad scopes open compact.
-  function narrowPage() { return window.parent !== window || !!window.matchMedia?.('(max-width: 700px)').matches; }
+  // A phone (narrow screen) or the /m frame: broad scopes open compact. The desktop View pane is a frame too, but wide.
+  const embed = document.documentElement?.dataset?.viewEmbed || (window.parent !== window ? 'framed' : 'page');
+  function narrowPage() { return (window.parent !== window && embed !== 'desktop') || !!window.matchMedia?.('(max-width: 700px)').matches; }
+  // The page around this frame (/m, the desktop sessions page) answers where a socket sits and shows a session in its list.
+  const around = (() => { try { return window.parent !== window ? window.parent : null; } catch (_) { return null; } })();
+  const aroundFn = name => { try { return typeof around?.[name] === 'function' ? around[name].bind(around) : null; } catch (_) { return null; } };
 
   // ---- the request: one of B2's {kind, value, options}; the daemon resolves and composes it
   function options() {
@@ -67,6 +74,7 @@ const glimpseView = (() => {
       rows: Array.isArray(data.rows) ? data.rows : null, spec: data.render_spec && typeof data.render_spec === 'object' ? data.render_spec : null};
     held.view = selection.view || held.request.options || {};
     state.held = held; state.error = null; state.busy = false;
+    if (selection.entry) history?.rendered(selection.entry, held);
     if (data.markdown.length > 512 * 1024) { note('Painting ' + fmt(data.bytes) + ' bytes…'); await pause(); if (seq !== state.seq) return false; }
     note('');
     $('doc').dataset.busy = 'false'; $('rows').dataset.busy = 'false';
@@ -323,26 +331,50 @@ const glimpseView = (() => {
 
   // ---- the chooser: catalog picks render at once; a pasted handle reads as Node, Subtree or Dock; a spec is
   // sent as the Parcel or the Estate chosen here (never guessed)
+  // A pick from the catalog starts a fresh history rooted at it (its root card names the Dock or the group).
   function pick(id) {
     const select = $(id), row = (id === 'dock' ? state.catalog?.docks : state.catalog?.groups)?.[Number(select.value)];
     if (select.value === '' || !row) return;
     $(id === 'dock' ? 'group' : 'dock').value = '';
-    void choose(id === 'dock' ? {label: 'Dock · ' + row.name, kind: 'parcel', value: {dock: row.handle}, body: false}
-      : {label: 'Group · ' + row.name, kind: 'parcel', value: {group: row.handle}, body: false});
+    void history.reroot({pick: id, selection: id === 'dock' ? {label: 'Dock · ' + row.name, kind: 'parcel', value: {dock: row.handle}, body: false}
+      : {label: 'Group · ' + row.name, kind: 'parcel', value: {group: row.handle}, body: false}});
   }
+  // One history entry on screen: a pick's own selection, or a handle read as Node, Subtree or Dock (into the handle box).
+  function renderEntry(entry) {
+    if (entry.selection) return choose({...entry.selection, entry: entry.id});
+    const how = ['node', 'subtree', 'dock'].includes(entry.how) ? entry.how : 'node';
+    state.how = how; $('handle').value = entry.handle; radio($('handle-form'), 'how', how);
+    return choose({label: {node: 'Node', subtree: 'Subtree', dock: 'Dock'}[how] + ' · ' + entry.handle, kind: 'parcel', value: {[how]: entry.handle}, body: how === 'node', entry: entry.id});
+  }
+  // The handle box (a pasted handle): a fresh history rooted at it.
   function renderHandle() {
-    const handle = $('handle').value.trim(), how = state.how;
+    const handle = $('handle').value.trim();
     if (!handle) { note('Paste a handle first.'); return Promise.resolve(false); }
-    const name = {node: 'Node', subtree: 'Subtree', dock: 'Dock'}[how];
-    return choose({label: name + ' · ' + handle, kind: 'parcel', value: {[how]: handle}, body: how === 'node'});
+    return history.reroot({handle, how: state.how, origin: {from: 'pasted'}});
   }
-  // A clicked handle (handle-links.js) or ?handle=…&how=…: into the handle box, read as Node unless told otherwise.
-  function openHandle(handle, how = 'node') {
+  // @beacon[
+  //   id=opc-pane@glimpseOpenHandle,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…): a fresh history rooted at it, read as Node unless told otherwise; origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket, {from:'outside', where} otherwise; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead.,
+  // ]
+  function openHandle(handle, how = 'node', origin = null) {
     const h = String(handle || '').trim();
     if (!h) return Promise.resolve(false);
-    state.how = ['node', 'subtree', 'dock'].includes(how) ? how : 'node';
-    $('handle').value = h; radio($('handle-form'), 'how', state.how);
-    return renderHandle();
+    const read = ['node', 'subtree', 'dock'].includes(how) ? how : 'node';
+    if (origin?.from === 'view') return history.push(h, read);
+    return history.reroot({handle: h, how: read, origin: origin || {from: 'outside'}});
+  }
+  // A handle tapped on this page (handle-links.js): in the root's pop-up a new root (its card's session the active one;
+  // the root's own handle just shows the root again), anywhere else in View a new entry.
+  function openFromPage(handle, context = null) {
+    const node = context?.node || null;
+    if (history.inPosition(node)) {
+      const root = history.root(), key = opcViewHistory.handleKey;
+      if (root && !root.selection && key(root.handle) && key(root.handle) === key(handle)) return history.go(0);
+      return history.reroot({handle, how: 'node', origin: {from: 'position', active: history.positionSession(node)}});
+    }
+    return history.push(handle, 'node');
   }
   function bodyParcel(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -356,7 +388,8 @@ const glimpseView = (() => {
     let value = text;
     if (text.startsWith('{')) { try { const parsed = JSON.parse(text); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed; } catch (_) { /* sent as typed; the pane says what is wrong */ } }
     const short = text.length > 60 ? text.slice(0, 57) + '…' : text;
-    return choose({label: (kind === 'estate' ? 'Estate · ' : 'Parcel · ') + short, kind, value, body: kind === 'parcel' && bodyParcel(value)});
+    return history.reroot({pick: kind === 'estate' ? 'estate' : 'parcel',
+      selection: {label: (kind === 'estate' ? 'Estate · ' : 'Parcel · ') + short, kind, value, body: kind === 'parcel' && bodyParcel(value)}});
   }
   function radio(group, attr, value) { for (const b of group.querySelectorAll('[role="radio"]')) b.setAttribute('aria-checked', String(b.dataset[attr] === value)); }
 
@@ -364,10 +397,13 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working) and wires the chooser, options, Rendered/Source, Source find, Copy MD, Refresh, Refresh cache, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock] in the URL (a clicked handle on the desktop) is rendered at once, as Node by default. No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers) and wires the chooser, options, Rendered/Source, Source find, Copy MD, Refresh, Refresh cache, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
+    const position = aroundFn('opcProgramPosition'), reveal = aroundFn('opcRevealSession');
+    history = opcViewHistory.create({doc: document, storageKey: 'pane_view_history_v1:' + embed, render: renderEntry, position, reveal,
+      revealPlace: embed === 'desktop' ? 'the sidebar' : 'Programs'});
     $('dock').addEventListener('change', () => pick('dock'));
     $('group').addEventListener('change', () => pick('group'));
     $('handle-form').addEventListener('submit', event => { event.preventDefault(); void renderHandle(); });
@@ -396,12 +432,16 @@ const glimpseView = (() => {
     $('rows-all').addEventListener('click', toggleAllRows);
     showFind(); showStatus();
     const search = globalThis.location?.search || '', asked = search ? new URLSearchParams(search) : null;
-    if (asked?.get('handle')) void openHandle(asked.get('handle'), asked.get('how') || 'node');
+    if (asked?.get('handle')) {
+      const origin = {from: asked.get('from') || 'outside'};
+      for (const k of ['active', 'where']) if (asked.get(k)) origin[k] = asked.get(k);
+      void openHandle(asked.get('handle'), asked.get('how') || 'node', origin);
+    } else { const again = history.restore(); if (again) void renderEntry(again); }
     return readCatalog();
   }
   return {start: glimpseStart, state, choose, render, refresh, full, refreshCache, copy, setView, setFind, navigate, showAll, readCatalog,
-    renderHandle, openHandle, renderSpec, toggleAllRows, BOUND, BATCH, ROW_BOUND};
+    renderHandle, openHandle, openFromPage, renderSpec, toggleAllRows, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;
-globalThis.opcOpenInView = handle => glimpseView.openHandle(handle);  // a handle clicked on this page renders here
+globalThis.opcOpenInView = (handle, context) => glimpseView.openFromPage(handle, context);  // a handle tapped on this page: an entry, or a new root from the pop-up
 glimpseView.start();

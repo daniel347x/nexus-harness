@@ -589,7 +589,7 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   assert.equal(find(find(head,'program-meta')[0],'meta-status')[0].textContent,'[ap:UHZREM] · from Manager-Session-184 · 4 sessions');
   assert.ok(program.classList.contains('live'),'a busy OpenCode member keeps the program live (open)');
   const words=find(program,'role-word').map(n=>n.textContent);assert.deepEqual(words,['Conductor:','Lead seat:','Helper:','Worker:']);
-  const names=find(program,'name-text').map(n=>n.textContent);assert.deepEqual(names.slice(1),['-001','[ap:VRF26N]','[ap:WB93JF]','recheck (d)']);
+  const names=find(program,'name-text').map(n=>n.textContent);assert.deepEqual(names.slice(1),['[ap:UHZREM]-001','[ap:VRF26N]','[ap:WB93JF]','recheck (d)']);
   const chips=find(program,'backend-chip').map(n=>n.textContent);assert.deepEqual(chips,['Claude Code','Claude Code','OpenCode','OpenCode']);
   // The lead's tree-node holds the OpenCode helper; the Conductor's holds the lead and the OpenCode worker.
   const conductorNode=program.children[1].children[0],leadNode=conductorNode.children.at(-1).children[0];
@@ -1775,7 +1775,7 @@ test('T3.2: quiet numbered Conductor runs fold on the first complete render, spl
   const f=fixture(sessionsOf(...cs));await f.api.list();
   assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/sessions')).length,1);
   assert.deepEqual(find(programOf(f,core),'conductor-fold').map(n=>n.textContent),['▸ Conductors -001 – -008','▸ Conductors -010 – -011']);
-  assert.equal(sidebarItems(f).length,1);assert.match(sidebarItems(f)[0].textContent,/Conductor:-009/);
+  assert.equal(sidebarItems(f).length,1);assert.match(sidebarItems(f)[0].textContent,/Conductor:\[ap:U3RUNS\]-009/);
   find(programOf(f,core),'conductor-fold')[0].onclick();
   assert.equal(find(programOf(f,core),'conductor-fold')[0].textContent,'▾');assert.equal(sidebarItems(f).length,9);
   assert.ok(cs.slice(0,9).every(c=>f.api.state.unfolded.has('s:'+c.executionId)));assert.ok(!f.api.state.unfolded.has('s:'+cs[9].executionId));
@@ -1996,13 +1996,13 @@ test('freestanding quick workers of both backends form one forest in Quick worke
   const section=sidebarGroup(f,QUICK_LABEL);
   // Newest first: the OpenCode worker's tree, the flat transcript, the Claude lead's tree, the orphan helper.
   assert.deepEqual(section.children.slice(1).map(n=>[n.className,find(n,'name-text')[0].textContent]),
-    [['tree-node','Research: Sol vs Astra'],['session-item','old quick transcript'],['tree-node','Claude lead'],['tree-node','legacy']]);
+    [['tree-node','[ap:SOCKOC] · Research: Sol vs Astra'],['session-item','old quick transcript'],['tree-node','[ap:SOCKCC] · Claude lead'],['tree-node','legacy']]);
   assert.deepEqual(find(section,'role-word').map(n=>n.textContent),['Quick worker:','Helper:','Quick worker:','Quick worker:','Helper:','Helper:','Helper:']);
   assert.deepEqual(find(section,'backend-chip').map(n=>n.textContent),['OpenCode','OpenCode','Claude Code','Claude Code','OpenCode','OpenCode'],'tree nodes name their backend; the flat transcript row does not');
   const row=name=>find(section,'session-item').find(n=>find(n,'name-text')[0]?.textContent===name);
-  assert.match(row('Claude lead').textContent,/host · ended · history \/ context only · for Manager-Session-193/,'no program row above it names the Manager Session');
+  assert.match(row('[ap:SOCKCC] · Claude lead').textContent,/host · ended · history \/ context only · for Manager-Session-193/,'no program row above it names the Manager Session');
   // The row's own line (its 💬 glance chip sits beside it since U2).
-  assert.match(row('Research: Sol vs Astra').children[0].textContent,/OpenCode idle · succeeded · deepseek-v4.1-flash#max · \$0.001 · for Manager-Session-193$/);
+  assert.match(row('[ap:SOCKOC] · Research: Sol vs Astra').children[0].textContent,/OpenCode idle · succeeded · deepseek-v4.1-flash#max · \$0.001 · for Manager-Session-193$/);
   assert.equal(find(row('legacy'),'session-note')[0].textContent,'started by ses_gonegonegone…, not listed');
   assert.equal(sidebarItems(f).length,3,'each Claude row once: the lead, its helper, the transcript');
   assert.equal(f.el('sessions-filter-status').textContent,'7 shown · 7 listed · 3 in the whole inventory · OpenCode: 4 sessions');
@@ -2012,7 +2012,7 @@ test('a busy freestanding helper lifts its lead\'s whole tree into Running now w
   const f=forestFixture(r);await f.api.list();await f.api.ocList();
   const running=sidebarGroup(f,'Running now');assert.ok(running);
   assert.equal(headingText(running.children[0]),'Running now · 5 sessions');
-  assert.deepEqual(running.children.slice(1).map(n=>find(n,'name-text')[0].textContent),['Research: Sol vs Astra','Claude lead']);
+  assert.deepEqual(running.children.slice(1).map(n=>find(n,'name-text')[0].textContent),['[ap:SOCKOC] · Research: Sol vs Astra','[ap:SOCKCC] · Claude lead']);
   const home=sidebarGroup(f,QUICK_LABEL);
   assert.deepEqual(find(home,'session-stub').map(n=>n.textContent),['↑ Research: Sol vs Astra · shown at top','↑ Claude lead · shown at top']);
   assert.equal(headingText(home.children[0]),QUICK_LABEL+' · 7','home counts do not change with activity');
@@ -2030,7 +2030,7 @@ test('the role filter flattens freestanding nodes in their own section under a Q
     'Quick workers ▸ Quick worker Claude lead ▸','Quick workers ▸ Quick worker Claude lead ▸','Quick workers ▸']);
   assert.match(sidebarItems(f).find(n=>/Claude sweep/.test(n.textContent)).textContent,/for Manager-Session-193/);
   f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();
-  assert.deepEqual(find(f.el('sessions-list'),'name-text').map(n=>n.textContent),['Research: Sol vs Astra','old quick transcript','Claude lead']);
+  assert.deepEqual(find(f.el('sessions-list'),'name-text').map(n=>n.textContent),['[ap:SOCKOC] · Research: Sol vs Astra','old quick transcript','[ap:SOCKCC] · Claude lead']);
   assert.equal(sidebarGroup(f,'Running now'),undefined);
 });
 test('a freestanding OpenCode quick worker\'s 💬 chip opens its glance with Open in CodeNomad for its folder; the conversation view never changes',async()=>{
@@ -2040,7 +2040,7 @@ test('a freestanding OpenCode quick worker\'s 💬 chip opens its glance with Op
     return sessionsOf(...r.claude)(url);};
   const f=forestFixture(r,{transport,opencode:url=>url.startsWith('/api/opencode/glance?')?glance:ocEnv(r.oc)});
   await f.api.list();await f.api.ocList();const before={session:f.api.state.session,generation:f.api.state.generation};
-  find(find(f.el('sessions-list'),'oc-item').find(n=>find(n,'name-text')[0].textContent==='Research: Sol vs Astra'),'oc-glance-chip')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
+  find(find(f.el('sessions-list'),'oc-item').find(n=>find(n,'name-text')[0].textContent==='[ap:SOCKOC] · Research: Sol vs Astra'),'oc-glance-chip')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
   assert.deepEqual(f.ocRequests.filter(u=>u.startsWith('/api/opencode/glance')),['/api/opencode/glance?id='+r.ocWorker.id]);
   const button=find(f.el('sessions-list'),'focus-open')[0];assert.equal(button.disabled,false);
   button.onclick({stopPropagation(){}});await f.flush();await f.flush();
@@ -2090,7 +2090,7 @@ test('active-only Quick workers hides quiet entries and keeps a once-active free
   assert.deepEqual(find(home(),'session-stub').map(n=>n.textContent),['↑ Claude lead · shown at top'],'the active tree is in Running now');
   assert.deepEqual(names(),[],'quiet entries are hidden');
   r.ocHelper.busy=false;await f.api.ocList();
-  assert.deepEqual(names(),['Claude lead','Claude sweep','OpenCode sweep'],'once shown it stays, opened as first shown');
+  assert.deepEqual(names(),['[ap:SOCKCC] · Claude lead','Claude sweep','OpenCode sweep'],'once shown it stays, opened as first shown');
   sectionControl(f,QUICK_LABEL,'section-active').onclick({stopPropagation(){}});
   assert.equal(names().length,7,'turning it off restores the whole section');
 });

@@ -382,7 +382,7 @@
           return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:new Date().toISOString(),request:body,...rowList});}
         throw new Error('offline fixture: '+url);};`;
     const viewPage=viewHtml.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|glare|view-history|handle-links)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     let view=el('glimpse-frame');
     if(wide){view=frame;frame.style.width='1280px';frame.style.height='900px';}
     const viewed=new Promise(r=>view.onload=r);view.srcdoc=viewPage;if(!wide)el('view-glimpse').click();await viewed;
@@ -404,7 +404,24 @@
         check('a tapped row: its focused view, the row selected in the whole list',await until(()=>!gapi.state.busy&&/› ⚖️ RESULT · S · Leg 3/.test(gapi.state.held.label)&&
           gd.querySelector('#g-rows .glimpse-md-dock-row.selected')?.textContent.includes('Leg 3')));}
       if(shot==='glimpse-source'){const f=g('find');f.value='Dan';f.dispatchEvent(new gw.Event('input'));
-        check('Source with find: count and current ('+g('count').textContent+')',gapi.state.view==='source'&&/^1 \/ \d+$/.test(g('count').textContent));}}
+        check('Source with find: count and current ('+g('count').textContent+')',gapi.state.view==='source'&&/^1 \/ \d+$/.test(g('count').textContent));}
+      // History: a lead seat's socket tapped in Programs (resumed under a later Conductor: two sessions on one socket),
+      // then two handles tapped in its document; the strip, the sheet, or the root's pop-up.
+      if(shot.startsWith('glimpse-history')||shot==='glimpse-root'){
+        const prog={key:'p:Z362II',core:'Z362II',title:'MCI · single server',kind:'full',managerSession:'207',count:40,conductors:32};
+        const ln=(id,role,handle,name,status='')=>({id,key:'s:'+id,role,handle,name,status});
+        const position={handle:'[ap:2IWU76]',kind:'socket',total:2,cards:[
+          {id:'cc-seat-31',active:true,program:prog,manager:'207',chain:[ln('cc-c31','Conductor','[ap:Z362II]-031',''),ln('cc-seat-31','Lead seat','[ap:2IWU76]','RECON · Pre-pass · Waypoint 2 CLEAN wave-end instrument','Claude Code · Opus 5.5')]},
+          {id:'cc-seat-32',active:false,program:prog,manager:'207',chain:[ln('cc-c32','Conductor','[ap:Z362II]-032','resumed'),ln('cc-seat-32','Lead seat','[ap:2IWU76]','RECON · Pre-pass · Waypoint 2 CLEAN wave-end instrument','Claude Code · running now')]}]};
+        await gapi.openHandle('[ap:2IWU76]','node',{from:'programs',active:'cc-seat-31',where:'Programs',position});await until(()=>!gapi.state.busy);
+        await gapi.openFromPage('[ap:BPQUKH]',{node:g('doc')});await until(()=>!gapi.state.busy);
+        await gapi.openFromPage('[ap:XGEX2E]',{node:g('doc')});await until(()=>!gapi.state.busy);
+        g('back').click();await until(()=>!gapi.state.busy);
+        check('the history strip: the root widget and ‹ 2/3 ›',!g('hist').hidden&&!g('hist-nav').hidden&&g('now').textContent.startsWith('2/3'));
+        if(shot==='glimpse-history-sheet'){g('hist-open').click();check('the sheet lists three cards',gd.querySelectorAll('#g-hist-list .g-hcard').length===3);}
+        if(shot==='glimpse-root'){g('root').click();check('the root\u2019s pop-up: two cards, the tapped one first',gd.querySelectorAll('#g-pos-body .g-pos-card').length===2&&
+          gd.querySelector('#g-pos-body .g-pos-card').classList.contains('g-pos-active'));}
+      }}
     if(glare)check('the View frame follows the page\u2019s glare mode',gd.documentElement.dataset.glare==='on');
     glimpseFrame=view;
   }

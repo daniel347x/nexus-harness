@@ -277,14 +277,42 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneOpenInView,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A handle tapped anywhere on /m (handle-links.js; the Programs frame calls it through its parent) opens in the View tab as Node: a View frame not loaded yet starts at /glimpse.html?handle=…, a loaded one gets opcGlimpseView.openHandle, one still loading gets it on load. Chat, the draft and the Manager stay as they are.,
+  //   comment=A handle tapped anywhere on /m (handle-links.js; the Programs frame calls it through its parent with where the tap came from) opens in the View tab as Node, a fresh root of View's history: origin {from:'programs', active, position} for a session row's socket, else {from:'outside', where:'Chat'}. A View frame not loaded yet starts at /glimpse.html?handle=…&from=…&active=…&where=…, a loaded one gets opcGlimpseView.openHandle, one still loading gets it on load. Chat, the draft and the Manager stay as they are.,
   // ]
-  function phoneOpenInView(handle) {
+  function phoneOpenInView(handle,origin={from:'outside',where:'Chat'}) {
     const frame=$('glimpse-frame'), view=()=>{ try { return frame.contentWindow?.opcGlimpseView || null; } catch (_) { return null; } };
-    if (!frame.getAttribute('src')) frame.src='/glimpse.html?handle='+encodeURIComponent(handle);
-    else if (view()) void view().openHandle(handle);
-    else frame.addEventListener('load',()=>void view()?.openHandle(handle),{once:true});
+    if (!frame.getAttribute('src')) {
+      const query=new URLSearchParams({handle});
+      for (const key of ['from','active','where']) if (typeof origin?.[key] === 'string' && origin[key]) query.set(key,origin[key]);
+      frame.src='/glimpse.html?'+query;
+    }
+    else if (view()) void view().openHandle(handle,'node',origin);
+    else frame.addEventListener('load',()=>void view()?.openHandle(handle,'node',origin),{once:true});
     showPhoneView('glimpse');
+  }
+  // The Programs frame's list (sessions.js opcSidebar) for View's root widget, its frame loaded in the background if
+  // Programs was never opened (the same reads Programs makes); null if it is not up within waitMs.
+  async function programsSidebar(waitMs=20000) {
+    const frame=$('programs-frame'), started=Date.now();
+    if (!frame.getAttribute('src') && !frame.hasAttribute('srcdoc')) frame.src='/m-programs.html';
+    for (;;) {
+      try { const api=frame.contentWindow?.opcSidebar; if (api) return api; } catch (_) { return null; }
+      if (Date.now()-started > waitMs) return null;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+  }
+  // View asks where a socket sits (its root widget's cards) …
+  async function phoneProgramPosition(handle,active=null) { const api=await programsSidebar(); return api ? api.positionWhenReady(handle,active) : null; }
+  // @beacon[
+  //   id=opc-pane@phoneRevealSession,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=View's root widget: a line tapped (not its handle) shows that session or program in Programs: the Programs tab comes up and its list opens only the ancestors needed, scrolls the row into view and flashes it (sessions.js reveal); View stays as it was for the way back.,
+  // ]
+  async function phoneRevealSession(key) {
+    showPhoneView('programs');
+    const api=await programsSidebar(); if (!api) return false;
+    return api.reveal(key);  // the frame is on screen now; a list not drawn yet shows it on the redraw that draws it
   }
   function bindViewer() {
     const v=state.viewing;
@@ -2167,8 +2195,13 @@ const phoneManager = (() => {
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,
-    openSession:phoneOpenSession,openInView:phoneOpenInView,openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,state};
+    openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,
+    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,state};
 })();
-globalThis.opcOpenInView=handle=>phoneManager.openInView(handle);  // handle-links.js: a tapped handle opens in the View tab
+// handle-links.js: a handle tapped here (Chat) opens in the View tab; the Programs frame passes its own origin.
+globalThis.opcOpenInView=(handle,origin)=>phoneManager.openInView(handle,origin?.from ? origin : {from:'outside',where:'Chat'});
+// View's root widget (its frame): where a socket sits, and show a session in Programs.
+globalThis.opcProgramPosition=(handle,active)=>phoneManager.programPosition(handle,active);
+globalThis.opcRevealSession=key=>phoneManager.revealSession(key);
 
 phoneManager.start();

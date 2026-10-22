@@ -1514,6 +1514,55 @@ point, so selection, copying a whole message, streaming repaints and the readers
   works there); a handle split across syntax-highlight tokens is not found; browsers without the Highlight API
   (before Chrome 105 / iOS 17.2) show no tint but the gesture works.
 
+### View history and the root widget
+
+View keeps a **history** (`static/view-history.js`), browser-style:
+- **A fresh root:** any handle opened from **outside** View (a session row's socket in Programs or the sidebar, a handle
+  tapped in Chat or a conversation) or chosen in View's own pickers (a favorite Dock, a slice group, a pasted handle, a
+  spec) starts a fresh history, one entry, that root.
+- **Entries:** a handle tapped **inside** the rendered document adds an entry, named by the node's full Workflowy name,
+  tags and all (the reply's first heading, or the daemon's first row).
+- **Moving around:** ‹ › and the history sheet re-render an earlier entry from the daemon without dropping the later
+  ones; only a new handle opened from there cuts them. The handle already on screen is never a second entry.
+- **Storage:** up to 50 entries, the root kept, in `localStorage` under `pane_view_history_v1:‹phone|desktop|page|framed›`
+  (one per page context). A reload shows the same entry again, with one render.
+
+**The strip** sits above Choose:
+- **row 1** is the root widget, with ⤢ (the whole history, near full screen);
+- **row 2** is ‹ the current entry ›, shown once there is more than the root.
+
+Strip and sheet cards are whole targets: handles inside them are not decorated (`[data-opc-no-handles]`).
+
+**The root widget** says what the root is, by kind:
+- **A session's socket** (from Programs, or found to be one): where it sits, `⌂ [ap:…] · Lead seat · 2 sessions`.
+- **A program's root:** `[ap:CORE]`, which every Conductor works on; the Conductor rows show it as `[ap:CORE]-NNN`.
+- **A plain handle:** its id (a UUID as its 8 hex) and the node's name.
+- **A pick:** what was chosen (Dock, Slice group, Parcel or Estate).
+
+**Tapping the root widget opens its pop-up.**
+- **Show** returns to the root, history kept.
+- **For a socket,** the pop-up is the sidebar's own tree pruned to the sessions on that socket: the program line once,
+  then one card per session, each its branch (Conductor → seat → helper …). The session tapped in Programs comes first,
+  outlined, "you came from here".
+- **A handle in a card** is a new root there, with that card's session active; the root's own handle just shows the root.
+- **A line elsewhere** shows that session (or program) in Programs (phone) or the sidebar: the Show filter back to every
+  session, only its ancestors opened, scrolled to the middle and flashed, never its glance.
+
+**Where the cards come from:** View asks the page around it, and nothing is read for them.
+- The page answers through `opcProgramPosition` and `opcRevealSession` (`m.js`); the sidebar's `opcSidebar`
+  (`programPosition`, `positionWhenReady`, `revealInList` in `sessions.js`) answers from the tree the list already
+  draws, matching `socket` (an AP-ID by its core, a UUID by its 8 hex).
+- On the phone, a lookup loads the Programs frame in the background if Programs was never opened.
+- A session past the inventory's list window is not listed; its socket reads as a plain handle.
+
+**How a tap carries its origin:**
+- `handle-links.js` passes the pressed element to the page's opener.
+- `sessions.js` (`originOf`) turns a row's own handle into `{from:'programs', active, position}`.
+- `/m` hands it to View, through `?handle=…&from=…&active=…&where=…` on View's first load.
+
+**Every tree row shows its own handle at its left:** its socket, or `[ap:CORE]-NNN` on a Conductor, where the scripts'
+title did not already show it.
+
 ### Remote Claude access through Tailscale Serve (optional; OFF by default)
 
 The pane still binds only to `127.0.0.1:9911`. To reach its guarded Claude APIs, `/sessions`
@@ -1988,6 +2037,22 @@ opening View with the bar, `<summary>` or row under it not acting, a plain tap u
 left alone, the hold menu (press-only selection lock, the swallowed click, Copy, Open in View), right-click and Escape, the
 hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 MiB output capped at 5,000 ranges.
 `handle-links.test.cjs` pins the matching rule.
+`view-history.html` loads the actual View page in a frame named as /m's, with a scripted page around it. It covers:
+- **roots:** a Programs root with its cards; a root from Chat looked up; a plain handle; a pasted UUID; a Dock; a spec;
+  a program root;
+- **entries:** added by real taps in the document, never a duplicate; ‹ › and the sheet keep the later ones; a new
+  handle cuts them;
+- **the strip and the sheet:** no handles inside them;
+- **the pop-up:** two cards, the tapped one first; a live handle rerooting with its session active; a line asking to be
+  shown in Programs; Show;
+- **storage and reload:** a reload restoring the same entry; a `?handle=…&from=…&active=…` start; the 50-entry bound;
+  a corrupt store set aside;
+- **layout:** 390 px and glare.
+
+`view-history.test.cjs` pins its handle identity, entry names and position cleaning. `phone-programs.html` and
+`phone-viewer.html` add each row's handle at its left, `programPosition` (two sessions on one socket, a program root,
+the forest), where a tap came from, the reveal (filter reset, ancestors, in view, flash, no glance), and `/m` answering
+both through its Programs frame.
 `glimpse-view.html` loads the actual View page (`static/glimpse.html`/`.js`/`.css`) with the extension's actual
 marked 15, KaTeX, initializer and `glimpse-md-render.js/.css`, which the fixture server's test-only `/nexus-md/` alias
 serves from the NEXUS checkout in `NEXUS_MD_CHECKOUT`, else `pane-glimpse.json`, else NEXUS main (it says so loudly

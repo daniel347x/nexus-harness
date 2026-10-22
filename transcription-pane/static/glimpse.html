@@ -8,7 +8,11 @@
   <script>
     // Inside /m's View frame the page follows the phone page's ☀ glare (glare.js reads this before it starts);
     // opened on its own, it keeps the usual stored choice. Asset failures are named on a plain status line.
+    // data-view-embed names the page around it (phone /m, the desktop View pane), for its history key and layout.
     if (window.parent !== window) document.documentElement.setAttribute('data-glare-follow', '');
+    let viewEmbed = window.parent !== window ? 'framed' : 'page';
+    try { const f = window.frameElement?.id; if (f === 'm-glimpse-frame') viewEmbed = 'phone'; else if (f === 'desktop-view-frame') viewEmbed = 'desktop'; } catch (_) { /* not our origin */ }
+    document.documentElement.setAttribute('data-view-embed', viewEmbed);
     window.glimpseAssetFailures = [];
     function glimpseAssetFailed(node) { window.glimpseAssetFailures.push(node.getAttribute('src') || node.getAttribute('href')); }
   </script>
@@ -28,6 +32,19 @@
       <button id="g-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print, for reading in the sun"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
     </header>
     <div id="g-assets" role="alert" hidden></div>
+    <!-- History (view-history.js): the root widget, then ‹ the current entry ›, and ⤢ the whole list. Whole cards are the
+         targets here, never the handles inside them (data-opc-no-handles). -->
+    <section id="g-hist" aria-label="History" data-opc-no-handles hidden>
+      <div id="g-hist-row">
+        <button id="g-root" type="button" class="g-hcard g-hroot" aria-haspopup="dialog"></button>
+        <button id="g-hist-open" type="button" aria-haspopup="dialog" aria-label="The whole history" title="The whole history">⤢<span id="g-hist-count"></span></button>
+      </div>
+      <div id="g-hist-nav" hidden>
+        <button id="g-back" type="button" aria-label="Back" title="Back (nothing is dropped)">‹</button>
+        <button id="g-now" type="button" aria-haspopup="dialog" title="The whole history"></button>
+        <button id="g-fwd" type="button" aria-label="Forward" title="Forward">›</button>
+      </div>
+    </section>
     <details id="g-pick" open>
       <summary><span class="g-pick-label">Choose</span> <span id="g-current">nothing rendered yet</span></summary>
       <div class="g-pick-body">
@@ -94,11 +111,26 @@
       <div id="g-doc" class="glimpse-md-render"></div>
       <div id="g-more" hidden><span id="g-more-text"></span> <button id="g-show-all" type="button">Show all</button></div>
     </div>
+    <section id="g-hist-sheet" class="g-sheet" role="dialog" aria-modal="true" aria-labelledby="g-hist-title" data-opc-no-handles hidden>
+      <div class="g-sheet-panel">
+        <div class="g-sheet-head"><h2 id="g-hist-title">History</h2><button id="g-hist-close" type="button">Close</button></div>
+        <div id="g-hist-list"></div>
+      </div>
+    </section>
+    <!-- The root's pop-up: what the root is; for a session's socket, where it sits (a handle here is a new root). -->
+    <section id="g-pos" class="g-sheet" role="dialog" aria-modal="true" aria-labelledby="g-pos-title" hidden>
+      <div class="g-sheet-panel">
+        <div class="g-sheet-head"><h2 id="g-pos-title">Root</h2><button id="g-pos-close" type="button">Close</button></div>
+        <button id="g-pos-show" type="button" class="g-go">Show</button>
+        <div id="g-pos-body"></div>
+      </div>
+    </section>
   </main>
   <script src="/nexus-md/marked.min.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/katex/katex.min.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/marked-katex-init.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/glimpse-md-render.js" onerror="glimpseAssetFailed(this)"></script>
+  <script src="/view-history.js"></script>
   <script src="/glimpse.js" onerror="document.getElementById('g-catalog-status').textContent='The View page script did not load: /glimpse.js (reload the page; the pane serves it from transcription-pane/static)'"></script>
   <script src="/handle-links.js"></script>
 </body>

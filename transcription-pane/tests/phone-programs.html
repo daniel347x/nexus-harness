@@ -722,6 +722,60 @@
       runningHas('first page of a walk that fails later')&&/List unavailable/.test($('sessions-status').textContent));
     fx.laterPageFails=false;
     check('no error or rejection across the scroll-holding redraws',fx.errors.length===0);
+    // --- View's root widget: every tree row's own handle at its left, where a socket sits, where a tap came from, and
+    // "show it in Programs" (sessions.js treeHandle/handleName, programPosition, originOf, reveal)
+    fx.rows.freeWorker.socket='[ap:SOCKFW]';fx.rows.ocHelper.socket='[ap:SOCKOC]';
+    const resumedTitle='[ap:TREE01]-002 · ⚡ Phone programs: one sidebar renderer';
+    const resumed=seat2(41,{role:'conductor',displayRole:'conductor',title:resumedTitle,createdAt:1300,
+      lineage:{program:'TREE01',kind:'conductor',conductorN:2,quickProgram:true,managerSession:'184',entryAction:'resume',title:resumedTitle}});
+    const resumedSeat=seat2(42,{displayRole:'quick-worker',socket:'[ap:SOCKOC]',createdAt:1301,title:'[ap:TREE01]-002 ▸ ⚡ quick worker · the same socket, resumed',
+      lineage:{program:'TREE01',kind:'seat',quick:true,conductorN:2,parentSeat:resumed.executionId,title:'[ap:TREE01]-002 ▸ ⚡ quick worker · the same socket, resumed'}});
+    fx.extra.push(resumed,resumedSeat);
+    $('sessions-refresh').click();
+    await until(()=>w.opcSidebar.position('[ap:SOCKOC]')?.total===2&&w.opcSidebar.position('[ap:SOCKFW]'));
+    const two=w.opcSidebar.position('[ap:SOCKOC]','ses_treehelp1'),chain=c=>c.chain.map(l=>l.role+' '+(l.handle||'—')).join(' → ');
+    check('two sessions on one socket: two cards, the tapped one first and active, each its branch from its Conductor ['+two.cards.map(chain).join(' | ')+']',
+      two.kind==='socket'&&two.total===2&&two.cards[0].id==='ses_treehelp1'&&two.cards[0].active&&!two.cards[1].active&&
+      chain(two.cards[0])==='Conductor [ap:TREE01]-001 → Quick worker — → Helper [ap:SOCKOC]'&&chain(two.cards[1])==='Conductor [ap:TREE01]-002 → Quick worker [ap:SOCKOC]'&&
+      two.cards[0].program.core==='TREE01'&&two.cards[0].program.title.startsWith('Phone programs: one sidebar renderer')&&two.cards[1].chain[1].name==='the same socket, resumed'&&
+      two.cards[0].chain[2].status.startsWith('OpenCode'));
+    const untapped=w.opcSidebar.position('[ap:SOCKOC]');
+    check('with no session tapped: no active card, newest Conductor first',untapped.cards.every(c=>!c.active)&&untapped.cards[0].id===resumedSeat.executionId);
+    const prog=w.opcSidebar.position('[ap:TREE01]',resumed.executionId);
+    check('a program\'s root [ap:CORE]: its Conductors, the tapped one first, the program named',prog.kind==='program'&&prog.total===2&&prog.cards[0].id===resumed.executionId&&prog.cards[0].active&&
+      prog.cards.every(c=>c.chain.length===1&&c.chain[0].role==='Conductor')&&prog.program.core==='TREE01'&&prog.program.conductors===2);
+    const free=w.opcSidebar.position('[ap:sockfw]');
+    check('a freestanding quick worker (matched by core, any case): the forest, its Manager Session; an unknown handle is null',free.cards[0].program.forest===true&&
+      free.cards[0].chain.length===1&&free.cards[0].chain[0].handle==='[ap:SOCKFW]'&&w.opcSidebar.position('[ap:NOPE00]')===null&&w.opcSidebar.position('3f3754e2')===null);
+    await until(()=>itemOf('the same socket, resumed'));
+    const nameOf=text=>itemOf(text)?.querySelector('.name-text')?.textContent;
+    check('every tree row shows its handle at its left: a freestanding worker its socket, a helper its socket, a Conductor [ap:CORE]-NNN',
+      nameOf('freestanding, outside any program')==='[ap:SOCKFW] · freestanding, outside any program'&&ocHelperRow().querySelector('.name-text').textContent==='[ap:SOCKOC] · an OpenCode row under the program worker'&&
+      nameOf('the same socket, resumed')==='[ap:SOCKOC] · the same socket, resumed'&&[...d.querySelectorAll('.session-item .name-text')].some(n=>n.textContent==='[ap:TREE01]-002 · resumed'));
+    const opened=[];window.opcOpenInView=(handle,origin)=>opened.push([handle,origin]);
+    const freeName=itemOf('freestanding, outside any program').querySelector('.name-text');
+    w.opcOpenInView('[ap:SOCKFW]',{node:freeName});
+    w.opcOpenInView('[ap:TREE01]',{node:[...d.querySelectorAll('.session-item .name-text')].find(n=>n.textContent==='[ap:TREE01]-002 · resumed')});
+    w.opcOpenInView('[ap:OTHER1]',{node:freeName});w.opcOpenInView('[ap:SOCKFW]',{node:null});
+    check('a tap passes where it came from to the page around: a row\'s own socket or a Conductor\'s core is a Programs root with that session active and its position; anything else is from elsewhere',
+      opened.length===4&&opened[0][1].from==='programs'&&opened[0][1].active===fx.rows.freeWorker.executionId&&opened[0][1].position.cards[0].active&&
+      opened[1][1].from==='programs'&&opened[1][1].active===resumed.executionId&&opened[1][1].position.kind==='program'&&
+      opened[2][1].from==='outside'&&opened[2][1].where==='Programs'&&opened[3][1].from==='outside');
+    // show it in Programs: everything folded and filtered first
+    $('sessions-role').value='helper';$('sessions-role').onchange();await sleep(30);
+    const glancesBefore=d.querySelectorAll('.oc-glance, .claude-glance').length;
+    w.opcSidebar.reveal('s:'+resumedSeat.executionId);
+    await until(()=>itemOf('the same socket, resumed')?.classList.contains('reveal-flash'));
+    const seatRow=itemOf('the same socket, resumed'),sr=seatRow.getBoundingClientRect(),vb=scroller.getBoundingClientRect();
+    check('reveal: the filter back to every session, only its ancestors opened, scrolled into the middle of the list and flashed; no glance opened',
+      $('sessions-role').value==='all'&&sr.top>=vb.top&&sr.bottom<=vb.bottom&&Math.abs((sr.top+sr.bottom)/2-(vb.top+vb.bottom)/2)<vb.height/3&&
+      d.querySelectorAll('.oc-glance, .claude-glance').length===glancesBefore&&!seatRow.classList.contains('glancing'));
+    fx.history.state.reveal.at-=3000;await redraw(()=>true);  // past the 2.4 s flash without spending the page's virtual-time budget
+    check('the flash is short: a later redraw draws the row as it was',!itemOf('the same socket, resumed')?.classList.contains('reveal-flash'));
+    w.opcSidebar.reveal('p:TREE02');await sleep(30);
+    const progHead=[...d.querySelectorAll('.program-head')].find(n=>n.dataset.anchor==='p:TREE02'&&n.classList.contains('reveal-flash'));
+    check('reveal of a program row: its head flashed, in view',!!progHead&&progHead.getBoundingClientRect().top>=vb.top&&progHead.getBoundingClientRect().bottom<=vb.bottom);
+    check('no error or rejection across the root widget\'s answers and reveals',fx.errors.length===0);
   } catch(e) {
     checks.push({name:e.message,passed:false});
     try{diagnostics={status:d?d.getElementById('sessions-status')?.textContent:null,filter:d?d.getElementById('sessions-filter-status')?.textContent:null,
