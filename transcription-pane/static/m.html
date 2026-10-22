@@ -14,115 +14,123 @@
 </head>
 <body>
   <main id="m-page">
-    <div id="m-app">
-      <header id="m-top">
-        <h1 class="m-sr">Managers · Claude Code</h1>
-        <div id="m-views" role="group" aria-label="Phone views">
-          <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
-          <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
-          <button id="m-view-context" type="button" aria-pressed="false">Context</button>
-          <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
-        </div>
-        <button id="m-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print everywhere, for reading in the sun. Stays on until you tap it again."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
-      </header>
-      <div id="m-chat-view">
-        <section id="m-chat" aria-labelledby="m-title">
-          <h2 id="m-title" class="m-sr">Choose a Manager</h2>
-          <div class="m-bar">
-            <nav aria-label="Managers"><div id="m-managers"></div></nav>
-            <button id="m-first" type="button" aria-pressed="false" aria-label="First message" title="⤒ First: show this conversation's very first message and the ones after it (one page; ↓ Latest returns to the newest)">⤒</button>
-            <button id="m-new" type="button" aria-expanded="false" aria-controls="m-new-form" aria-label="New Manager" title="New Manager: start a fresh, named Manager conversation and select it. The current Manager keeps running; nothing is sent."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>
-            <button id="m-chat-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize chat" title="Maximize chat"></button>
-            <form id="m-new-form" aria-label="New Manager" hidden>
-              <div class="m-new-head"><strong>New Manager</strong><button id="m-new-close" type="button" class="m-small">Close</button></div>
-              <label for="m-new-name">Name</label>
-              <input id="m-new-name" type="text" maxlength="80" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="Manager-Session-NNN">
-              <details id="m-new-options">
-                <summary>Model and thinking · <span id="m-new-choice">claude-opus-5-5 · high</span></summary>
-                <div class="m-new-fields">
-                  <label for="m-new-model">Model</label>
-                  <input id="m-new-model" type="text" list="m-new-models" value="claude-opus-5-5" maxlength="128" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" title="Any Claude model the host accepts: claude-‹family›-N (e.g. claude-opus-5-5, or a newer release) or a family alias (opus, fable). Paid-context/provider routes are refused by the host.">
-                  <datalist id="m-new-models"><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-haiku-5-5">Haiku 5.5</option></datalist>
-                  <label for="m-new-effort">Thinking</label>
-                  <select id="m-new-effort"><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option><option value="medium">medium</option><option value="low">low</option></select>
+    <!-- The page's content: a plain block, except while the text box has the keyboard, when it is the scroller
+         inside the keyboard shell (m.css; m.js wireThumbStrip). -->
+    <div id="m-scroll">
+      <div id="m-app">
+        <header id="m-top">
+          <h1 class="m-sr">Managers · Claude Code</h1>
+          <div id="m-views" role="group" aria-label="Phone views">
+            <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
+            <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
+            <button id="m-view-context" type="button" aria-pressed="false">Context</button>
+            <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
+          </div>
+          <button id="m-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print everywhere, for reading in the sun. Stays on until you tap it again."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
+        </header>
+        <div id="m-chat-view">
+          <section id="m-chat" aria-labelledby="m-title">
+            <h2 id="m-title" class="m-sr">Choose a Manager</h2>
+            <div class="m-bar">
+              <nav aria-label="Managers"><div id="m-managers"></div></nav>
+              <button id="m-first" type="button" aria-pressed="false" aria-label="First message" title="⤒ First: show this conversation's very first message and the ones after it (one page; ↓ Latest returns to the newest)">⤒</button>
+              <button id="m-new" type="button" aria-expanded="false" aria-controls="m-new-form" aria-label="New Manager" title="New Manager: start a fresh, named Manager conversation and select it. The current Manager keeps running; nothing is sent."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>
+              <button id="m-chat-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize chat" title="Maximize chat"></button>
+              <form id="m-new-form" aria-label="New Manager" hidden>
+                <div class="m-new-head"><strong>New Manager</strong><button id="m-new-close" type="button" class="m-small">Close</button></div>
+                <label for="m-new-name">Name</label>
+                <input id="m-new-name" type="text" maxlength="80" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="Manager-Session-NNN">
+                <details id="m-new-options">
+                  <summary>Model and thinking · <span id="m-new-choice">claude-opus-5-5 · high</span></summary>
+                  <div class="m-new-fields">
+                    <label for="m-new-model">Model</label>
+                    <input id="m-new-model" type="text" list="m-new-models" value="claude-opus-5-5" maxlength="128" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" title="Any Claude model the host accepts: claude-‹family›-N (e.g. claude-opus-5-5, or a newer release) or a family alias (opus, fable). Paid-context/provider routes are refused by the host.">
+                    <datalist id="m-new-models"><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-haiku-5-5">Haiku 5.5</option></datalist>
+                    <label for="m-new-effort">Thinking</label>
+                    <select id="m-new-effort"><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option><option value="medium">medium</option><option value="low">low</option></select>
+                  </div>
+                </details>
+                <button id="m-new-start" type="submit">Start</button>
+                <div id="m-new-status" role="status"></div>
+              </form>
+            </div>
+            <div class="m-lines"><span id="m-list-status" role="status">Loading Managers…</span><span id="m-state" role="status"></span><span id="m-read-status" role="status"></span></div>
+            <div id="m-running-tools" class="running-tools" aria-label="Current running tools" hidden></div>
+            <div id="m-conversation" tabindex="0" aria-label="Recent messages"><div id="m-messages"></div></div>
+            <button id="m-latest" type="button" hidden>↓ Latest</button>
+          </section>
+          <section id="m-composer" aria-label="Message">
+            <div id="m-readonly" role="status" hidden>Read-only · Send goes to Managers</div>
+            <div id="m-composer-body">
+              <div id="m-draft-row">
+                <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
+                <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
+              </div>
+              <div class="m-compose-footer">
+                <div id="m-actions">
+                  <button id="m-paste" type="button">Paste</button>
+                  <button id="m-refine" type="button">Refine</button>
+                  <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: what Refine sends, Re-check settings" title="More: what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+                  <button id="m-send" type="button">Send</button>
                 </div>
-              </details>
-              <button id="m-new-start" type="submit">Start</button>
-              <div id="m-new-status" role="status"></div>
-            </form>
-          </div>
-          <div class="m-lines"><span id="m-list-status" role="status">Loading Managers…</span><span id="m-state" role="status"></span><span id="m-read-status" role="status"></span></div>
-          <div id="m-running-tools" class="running-tools" aria-label="Current running tools" hidden></div>
-          <div id="m-conversation" tabindex="0" aria-label="Recent messages"><div id="m-messages"></div></div>
-          <button id="m-latest" type="button" hidden>↓ Latest</button>
+                <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
+                <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
+                  <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
+                  <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
+                  <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
+                  <button id="m-strip-log" type="button" role="menuitem" title="Strip diagnostics: record what the thumb strip and the screen do, then copy it for the Manager">Strip diagnostics<small>Record the thumb strip for the Manager</small></button>
+                </div>
+              </div>
+              <div id="m-status" role="status" aria-live="polite"></div>
+              <div id="m-release"></div>
+            </div>
+          </section>
+        </div>
+        <section id="m-programs" aria-label="Programs and sessions" hidden>
+          <div class="m-bar"><span class="m-caption">Programs and sessions · live, read-only</span>
+            <button id="m-programs-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize programs" title="Maximize programs"></button></div>
+          <iframe id="m-programs-frame" title="Programs and sessions (the desktop sidebar, read-only)"></iframe>
         </section>
-        <section id="m-composer" aria-label="Message">
-          <div id="m-readonly" role="status" hidden>Read-only · Send goes to Managers</div>
-          <div id="m-composer-body">
-            <div id="m-draft-row">
-              <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
-              <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
-            </div>
-            <div class="m-compose-footer">
-              <div id="m-actions">
-                <button id="m-paste" type="button">Paste</button>
-                <button id="m-refine" type="button">Refine</button>
-                <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: what Refine sends, Re-check settings" title="More: what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
-                <button id="m-send" type="button">Send</button>
-              </div>
-              <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
-              <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
-                <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
-                <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
-                <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
-              </div>
-            </div>
-            <div id="m-status" role="status" aria-live="polite"></div>
-            <div id="m-release"></div>
-          </div>
+        <!-- View: the whole /glimpse.html page in a same-origin frame (loaded on the first tap; a page container, not a sandbox). -->
+        <section id="m-glimpse" aria-label="View: NEXUS documents" hidden>
+          <iframe id="m-glimpse-frame" title="View: NEXUS documents (the extension's own renderer)"></iframe>
+        </section>
+        <section id="m-context" aria-label="Context and allotments" hidden>
+          <h2 class="m-section">Manager context</h2>
+          <div id="m-context-managers" class="m-meters"></div>
+          <h2 class="m-section">Claude Max <span id="m-claude-plan" class="m-plan"></span></h2>
+          <div id="m-claude" class="m-meters"></div>
+          <h2 class="m-section">ChatGPT <span id="m-chatgpt-plan" class="m-plan"></span></h2>
+          <div id="m-chatgpt" class="m-meters"></div>
+          <h2 class="m-section">Banked resets</h2>
+          <div id="m-banked" class="m-meters"></div>
+          <div class="m-usage-foot"><span id="m-usage-status" role="status"></span>
+            <button id="m-usage-refresh" type="button" class="m-small" title="Read the allotments again now">Refresh</button></div>
         </section>
       </div>
-      <section id="m-programs" aria-label="Programs and sessions" hidden>
-        <div class="m-bar"><span class="m-caption">Programs and sessions · live, read-only</span>
-          <button id="m-programs-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize programs" title="Maximize programs"></button></div>
-        <iframe id="m-programs-frame" title="Programs and sessions (the desktop sidebar, read-only)"></iframe>
-      </section>
-      <!-- View: the whole /glimpse.html page in a same-origin frame (loaded on the first tap; a page container, not a sandbox). -->
-      <section id="m-glimpse" aria-label="View: NEXUS documents" hidden>
-        <iframe id="m-glimpse-frame" title="View: NEXUS documents (the extension's own renderer)"></iframe>
-      </section>
-      <section id="m-context" aria-label="Context and allotments" hidden>
-        <h2 class="m-section">Manager context</h2>
-        <div id="m-context-managers" class="m-meters"></div>
-        <h2 class="m-section">Claude Max <span id="m-claude-plan" class="m-plan"></span></h2>
-        <div id="m-claude" class="m-meters"></div>
-        <h2 class="m-section">ChatGPT <span id="m-chatgpt-plan" class="m-plan"></span></h2>
-        <div id="m-chatgpt" class="m-meters"></div>
-        <h2 class="m-section">Banked resets</h2>
-        <div id="m-banked" class="m-meters"></div>
-        <div class="m-usage-foot"><span id="m-usage-status" role="status"></span>
-          <button id="m-usage-refresh" type="button" class="m-small" title="Read the allotments again now">Refresh</button></div>
+      <section id="m-extras" aria-label="Refine setup and recovery">
+        <details id="m-setup">
+          <summary>Refine setup (only Refine needs a key)</summary>
+          <p>Saved in this browser. Reading and Send already work. Paste your PC settings below to bring your key, model and dictionary here.</p>
+          <label for="m-provider">Provider</label>
+          <select id="m-provider"><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="deepinfra">DeepInfra</option></select>
+          <label for="m-key">API key</label><input id="m-key" type="password" autocomplete="off">
+          <label for="m-model">Refine model</label><input id="m-model" type="text" autocapitalize="none" spellcheck="false">
+          <label for="m-thinking">Thinking</label><select id="m-thinking"><option>low</option><option selected>medium</option><option>high</option></select>
+          <label for="m-dictionary">Dictionary (JSON array of spellings)</label><textarea id="m-dictionary" rows="3" spellcheck="false"></textarea>
+          <label for="m-import">Import settings JSON (contains your API key)</label><textarea id="m-import" rows="3" autocapitalize="none" spellcheck="false" placeholder="Paste the PC export; leaving this field imports it"></textarea>
+          <div id="m-setup-status" role="status"></div>
+        </details>
+        <details id="m-original-details"><summary>Last original (copy to recover)</summary><textarea id="m-original" rows="5" readonly aria-label="Full last original"></textarea></details>
+        <details><summary>Send receipts</summary><div id="m-receipts"></div></details>
+        <div id="m-unreadable"></div>
+        <!-- ⋯ → Strip diagnostics: the recorded log, also here to select and copy by hand. -->
+        <details id="m-strip-log-box" hidden><summary>Strip diagnostics</summary><textarea id="m-strip-log-text" rows="8" readonly spellcheck="false" aria-label="Thumb strip diagnostics"></textarea></details>
       </section>
     </div>
-    <section id="m-extras" aria-label="Refine setup and recovery">
-      <details id="m-setup">
-        <summary>Refine setup (only Refine needs a key)</summary>
-        <p>Saved in this browser. Reading and Send already work. Paste your PC settings below to bring your key, model and dictionary here.</p>
-        <label for="m-provider">Provider</label>
-        <select id="m-provider"><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="deepinfra">DeepInfra</option></select>
-        <label for="m-key">API key</label><input id="m-key" type="password" autocomplete="off">
-        <label for="m-model">Refine model</label><input id="m-model" type="text" autocapitalize="none" spellcheck="false">
-        <label for="m-thinking">Thinking</label><select id="m-thinking"><option>low</option><option selected>medium</option><option>high</option></select>
-        <label for="m-dictionary">Dictionary (JSON array of spellings)</label><textarea id="m-dictionary" rows="3" spellcheck="false"></textarea>
-        <label for="m-import">Import settings JSON (contains your API key)</label><textarea id="m-import" rows="3" autocapitalize="none" spellcheck="false" placeholder="Paste the PC export; leaving this field imports it"></textarea>
-        <div id="m-setup-status" role="status"></div>
-      </details>
-      <details id="m-original-details"><summary>Last original (copy to recover)</summary><textarea id="m-original" rows="5" readonly aria-label="Full last original"></textarea></details>
-      <details><summary>Send receipts</summary><div id="m-receipts"></div></details>
-      <div id="m-unreadable"></div>
-    </section>
-    <!-- The combined view's thumb strip while the text box has the keyboard: a tap hides it, a drag scrolls the page. -->
-    <div id="m-thumb" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll the page"></div>
+    <!-- The combined view's thumb strip while the text box has the keyboard, a fixed part of the keyboard shell: a tap hides
+         the keyboard, a drag scrolls the whole view (the conversation's history included) as one. -->
+    <div id="m-thumb" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll through the conversation and back to the text box"></div>
     <section id="m-refine-sheet" role="dialog" aria-modal="true" aria-labelledby="m-rv-title" hidden>
       <div class="m-bar"><h2 id="m-rv-title">What Refine sends</h2><span id="m-rv-for" class="m-caption"></span>
         <button id="m-rv-close" type="button" class="m-small">Close</button></div>

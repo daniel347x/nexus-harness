@@ -331,21 +331,32 @@ body[data-maximized="draft"] #m-composer:not([data-readonly="true"])::after { co
 #m-composer.m-maximized-panel #m-actions button { height: 38px; font-size: 14px; }
 #m-composer.m-maximized-panel .m-max { height: 38px; }
 
-/* The combined view's thumb strip, the maximized margin for the whole screen: while the text box has the keyboard,
-   a fixed strip on the right edge over the visible viewport (visualViewport, like the maximized panels), not part of
-   anything editable. The page narrows beside it so it covers nothing, and gains a runway below its setup so a drag
-   can lift the buttons above a bar iOS floats over the page. One strip, one grip that never moves (centred, like the
-   maximized margin's): a drag anywhere on it scrolls the page (m.js), so it always brings the text box back; a tap
-   hides the keyboard. */
+/* The combined view's keyboard shell and thumb strip (m.js wireThumbStrip). While the text box has the keyboard the
+   document never scrolls: under the iOS keyboard a scrolling document moves the visual viewport against the layout
+   viewport, and anything fixed to the screen then jumps (round 1's strip shook and flipped to the top). Instead #m-page
+   becomes a fixed frame over exactly the visible screen (visualViewport, as the maximized panels are) and #m-scroll
+   scrolls inside it: the views, the chat exactly one screen tall (its conversation scrolling inside), the text box and
+   its buttons, the setup and a runway below it (room to lift the buttons above a bar iOS floats over the page). The
+   strip is an ordinary part of the frame on its right edge, outside everything editable: nothing a drag scrolls can move
+   it, and the content narrows beside it so it covers nothing. One grip that never moves (centred, like the maximized
+   margin's); a drag scrolls the whole view as one, the conversation's history included; a tap hides the keyboard. */
 #m-thumb { display: none; }
-body[data-thumb="on"]:not(.m-maximized) #m-thumb { display: block; position: fixed; z-index: 20; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
+body[data-thumb="on"]:not(.m-maximized) { overflow: hidden; }
+body[data-thumb="on"]:not(.m-maximized) #m-page { position: fixed; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
+  padding-top: 0; padding-bottom: 0; padding-right: calc(52px + env(safe-area-inset-right, 0px)); }
+body[data-thumb="on"]:not(.m-maximized) #m-scroll { height: 100%; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+body[data-thumb="on"]:not(.m-maximized) #m-scroll::-webkit-scrollbar { display: none; }
+body[data-thumb="on"]:not(.m-maximized) #m-app { height: auto; min-height: 0; }
+body[data-thumb="on"]:not(.m-maximized) #m-chat { flex: none; height: var(--m-viewport-height, 100svh); min-height: 0; }
+body[data-thumb="on"]:not(.m-maximized) #m-extras { padding-bottom: max(160px, 35svh); }
+body[data-thumb="on"]:not(.m-maximized) #m-thumb { display: block; position: absolute; z-index: 20; top: 0; bottom: 0; right: 0;
   width: 46px; padding-right: env(safe-area-inset-right, 0px); box-sizing: content-box; cursor: grab; touch-action: none; overscroll-behavior: contain;
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
   border-left: 1px solid var(--line);
   background: linear-gradient(var(--faint), var(--faint)) 21px 50% / 4px 56px no-repeat, rgba(145,186,255,.07); }
 body[data-thumb="on"]:not(.m-maximized) #m-thumb[data-pressed="true"] { background-color: rgba(145,186,255,.16); }
-body[data-thumb="on"]:not(.m-maximized) #m-page { padding-right: max(10px, env(safe-area-inset-right), calc(52px + env(safe-area-inset-right, 0px) - max(0px, (100vw - 900px) / 2))); }
-body[data-thumb="on"]:not(.m-maximized) #m-extras { padding-bottom: max(160px, 35svh); }
+/* ⋯ → Strip diagnostics: the recorded log, below the setup. */
+#m-strip-log-text { font: 11px/1.35 var(--mono); white-space: pre; overflow-wrap: normal; }
 
 /* What Refine sends (⋯ menu): the shared refine-view.js body as a full-screen sheet over every
    view; the chat history fills it, an empty draft side is one line, Close returns. */

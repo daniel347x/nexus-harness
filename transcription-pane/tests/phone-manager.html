@@ -551,69 +551,119 @@
     check('restoring drops the margin and the panel scroll',!margin.getClientRects().length&&composer.scrollTop===0&&w.getComputedStyle(composer).overflowY==='visible');
     check('the same minimize icon restores the combined view without changing draft or range',api.state.maximized===null&&box.value==='Maximize keeps this exact draft 雪'&&
       box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&w.getComputedStyle(el('chat')).display!=='none'&&el('setup').getClientRects().length>0);
-    // The combined view's thumb strip: while the text box has focus, a strip on the right edge of the whole visible screen.
-    await sleep(40);const jThumb=el('thumb'),jConv=el('conversation'),jPage=d.scrollingElement,jConvRight=jConv.getBoundingClientRect().right;
-    check('the combined view has no thumb strip while the text box is not focused',d.activeElement!==box&&!jThumb.getClientRects().length);
+    // The combined view's keyboard shell and thumb strip. While the text box has focus the document never scrolls (under the iOS
+    // keyboard a scrolling document moves the viewport, and round 1's fixed strip, chasing it, shook): a fixed shell over the
+    // visible screen scrolls inside instead, and the strip is part of that shell.
+    await sleep(40);const jThumb=el('thumb'),jConv=el('conversation'),jView=el('scroll'),jShell=el('page'),jDoc=d.scrollingElement,jConvRight=jConv.getBoundingClientRect().right;
+    check('the combined view has no thumb strip while the text box is not focused, and the page is an ordinary scrolling document',d.activeElement!==box&&!jThumb.getClientRects().length&&
+      w.getComputedStyle(jShell).position==='static'&&w.getComputedStyle(jView).overflowY==='visible'&&w.getComputedStyle(d.body).overflowY!=='hidden');
     box.focus();await sleep(20);
     const jTr=jThumb.getBoundingClientRect(),jTx=jTr.left+jTr.width/2,jCovered=['views','glare','managers','new','chat-max','conversation','draft','actions','draft-max','setup']
-      .filter(id=>el(id).getBoundingClientRect().right>jTr.left+.5);
-    check('focused: a thumb-wide strip on the right edge over the whole visible screen, beside the chat, the text box, its buttons and setup, covering none of them'+(jCovered.length?' [covers '+jCovered+']':''),
+      .filter(id=>el(id).getBoundingClientRect().right>jTr.left+.5),jHit=d.elementFromPoint(jTx,jTr.top+jTr.height/2);
+    check('focused: a thumb-wide strip on the right edge over the whole visible screen, beside the chat, the text box, its buttons and setup, covering none of them'+(jCovered.length?' [covers '+jCovered+']':'')+
+      ' ['+[jTr.left,jTr.width,jTr.right,d.documentElement.clientWidth,jTr.top,jTr.height,w.innerHeight,jConv.getBoundingClientRect().right,jConvRight,jHit?.id].map(v=>typeof v==='number'?Math.round(v):v)+']',
       jTr.width>=44&&jTr.width<=56&&Math.abs(jTr.right-d.documentElement.clientWidth)<=1&&Math.abs(jTr.top)<=1&&Math.abs(jTr.height-w.innerHeight)<=1&&!jCovered.length&&
-      jConv.getBoundingClientRect().right<jConvRight-40&&d.elementFromPoint(jTx,jTr.top+jTr.height/2)===jThumb&&jThumb.getAttribute('aria-hidden')==='true');
+      jConv.getBoundingClientRect().right<=jTr.left-4&&jHit===jThumb&&jThumb.getAttribute('aria-hidden')==='true');
+    const jMax=n=>n.scrollHeight-n.clientHeight,jChatAt=()=>jView.scrollTop+el('chat').getBoundingClientRect().top-jView.getBoundingClientRect().top;
+    const jAtHome=()=>Math.abs(el('composer').getBoundingClientRect().bottom+8-jView.getBoundingClientRect().bottom)<=1;
+    check('the keyboard shell: the document cannot scroll; a fixed frame covers exactly the visible screen and scrolls inside, the strip a part of it; the chat is one screen tall; it opens at home, the text box and its buttons at the bottom ['+
+      [jDoc.scrollHeight,jDoc.clientHeight,Math.round(jShell.getBoundingClientRect().height),Math.round(el('chat').getBoundingClientRect().height),jView.clientHeight,Math.round(jView.scrollTop),
+        Math.round(el('composer').getBoundingClientRect().bottom),Math.round(jView.getBoundingClientRect().bottom)]+']',
+      w.getComputedStyle(d.body).overflowY==='hidden'&&jDoc.scrollHeight<=jDoc.clientHeight+1&&w.getComputedStyle(jShell).position==='fixed'&&
+      Math.abs(jShell.getBoundingClientRect().top)<=1&&Math.abs(jShell.getBoundingClientRect().height-w.innerHeight)<=1&&w.getComputedStyle(jView).overflowY==='auto'&&
+      jThumb.parentElement===jShell&&w.getComputedStyle(jThumb).position==='absolute'&&Math.abs(el('chat').getBoundingClientRect().height-jView.clientHeight)<=1&&
+      jAtHome()&&jView.scrollTop>0&&d.activeElement===box);
     phoneFixture.viewport.height=540;phoneFixture.viewport.offsetTop=20;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
-    check('the strip follows the keyboard-visible visual viewport',Math.abs(jThumb.getBoundingClientRect().top-20)<=1&&Math.abs(jThumb.getBoundingClientRect().height-540)<=1);
+    check('the keyboard arriving: the shell and its strip follow the keyboard-visible visual viewport, the chat is still one screen tall, the text box and its buttons stay at home',
+      Math.abs(jShell.getBoundingClientRect().top-20)<=1&&Math.abs(jThumb.getBoundingClientRect().top-20)<=1&&Math.abs(jThumb.getBoundingClientRect().height-540)<=1&&
+      Math.abs(el('chat').getBoundingClientRect().height-540)<=1&&jAtHome());
     phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
     const jBg=()=>{const s=w.getComputedStyle(jThumb);return [(s.backgroundImage.match(/gradient/g)||[]).length,s.backgroundPosition,s.backgroundSize].join('|');},jBgAt=jBg();
     check('one strip, one grip: a single centred grip line, no divider or second zone ['+jBgAt+']',jBgAt.startsWith('1|')&&jBgAt.includes('50%')&&
-      !jThumb.style.getPropertyValue('--m-thumb-split'));
-    const jPtr=(type,y,id=31)=>jThumb.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:id,pointerType:'touch',isPrimary:true,clientX:jTx,clientY:y}));
-    // Dan's stranding: the conversation fills the whole visible strip (keyboard up), the text box and buttons out of view below.
-    el('messages').style.paddingBottom='2000px';jConv.scrollTop=200;jConv.dispatchEvent(new w.Event('scroll'));await sleep(20);
-    const jVh=Math.min(300,el('chat').getBoundingClientRect().height-20);
-    phoneFixture.viewport.height=jVh;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
-    // iOS lets the keyboard-up page scroll until its bottom clears the keyboard; this desktop Chrome stops a layout viewport short.
-    el('extras').style.paddingBottom='calc(max(160px, 35svh) + '+(w.innerHeight-jVh)+'px)';
-    w.scrollTo(0,jPage.scrollTop+el('chat').getBoundingClientRect().top-10);await sleep(20);
-    const convAt=jConv.scrollTop,filledAt=jPage.scrollTop,jStripR=jThumb.getBoundingClientRect(),jChatR=el('chat').getBoundingClientRect();
-    check('set-up: the chat fills the whole strip, the buttons below it out of view ['+[Math.round(jChatR.top),Math.round(jChatR.bottom),Math.round(jStripR.bottom),Math.round(el('actions').getBoundingClientRect().top)]+']',
-      jChatR.top<=jStripR.top+10&&jChatR.bottom>=jStripR.bottom&&el('actions').getBoundingClientRect().top>jStripR.bottom);
-    for (let i=0;i<6&&el('actions').getBoundingClientRect().bottom>jStripR.bottom;i++) {
-      jPtr('pointerdown',jStripR.bottom-10);jPtr('pointermove',jStripR.bottom-40);jPtr('pointermove',jStripR.top+10);await sleep(150);jPtr('pointerup',jStripR.top+10);
-    }
-    const jAr=el('actions').getBoundingClientRect();
-    check('from there a drag on the strip (beside the chat) scrolls the page and brings the text box and its buttons back; the conversation stays put; keyboard and range kept ['+[filledAt,jPage.scrollTop,convAt,jConv.scrollTop,Math.round(jAr.top),Math.round(jAr.bottom)]+']',
-      jPage.scrollTop>filledAt&&jAr.top>=jStripR.top&&jAr.bottom<=jStripR.bottom&&jConv.scrollTop===convAt&&d.activeElement===box&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]);
-    check('the grip never moved while the page scrolled',jBg()===jBgAt);
-    el('messages').style.paddingBottom='';el('extras').style.paddingBottom='';phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
-    w.scrollTo(0,0);await sleep(20);
-    const pageAt=jPage.scrollTop,pageY=el('actions').getBoundingClientRect().top+10,jActionsTop=el('actions').getBoundingClientRect().top;
-    jPtr('pointerdown',pageY);jPtr('pointermove',pageY-50);jPtr('pointermove',pageY-100);await sleep(150);jPtr('pointerup',pageY-100);
-    check('a drag scrolls the page by the drag: the buttons rise (the runway below setup gives the room) ['+[pageAt,jPage.scrollTop]+']',
-      Math.abs(jPage.scrollTop-pageAt-100)<=1&&Math.abs(jActionsTop-100-el('actions').getBoundingClientRect().top)<=1&&d.activeElement===box&&
-      jPage.scrollHeight-jPage.clientHeight>=pageAt+250);
-    // The shaking: iOS moves the visual viewport against the layout viewport as the page scrolls under the keyboard, which shifts the
-    // finger's clientY though it has not moved on the screen. The drag follows the screen, so the shift never feeds back.
-    w.scrollTo(0,0);await sleep(20);
-    const shakeAt=jPage.scrollTop,shakeVv=(top,y)=>{phoneFixture.viewport.offsetTop=top;return y+top;};
-    jPtr('pointerdown',shakeVv(0,300));jPtr('pointermove',shakeVv(30,250));jPtr('pointermove',shakeVv(60,200));await sleep(150);jPtr('pointerup',shakeVv(60,200));
+      !jThumb.style.getPropertyValue('--m-thumb-split')&&jAtHome());
+    // One continuous scroll through the whole view: a long conversation (tall rows), following at its newest message.
+    const jTall=d.createElement('style');jTall.textContent='#m-messages > .m-row { min-height: 1200px; }';d.head.append(jTall);
+    jConv.scrollTop=jConv.scrollHeight;jConv.dispatchEvent(new w.Event('scroll'));await sleep(20);
+    const jMoves=[],jPtr=(type,y,id=31)=>{jThumb.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:id,pointerType:'touch',isPrimary:true,clientX:jTx,clientY:y}));
+      jMoves.push([jThumb.getBoundingClientRect().top,jShell.getBoundingClientRect().top,jDoc.scrollTop]);};
+    // A drag of dy px down the strip (dy < 0: up the strip), released slowly so it does not glide.
+    const jDrag=async dy=>{const y=dy>0?100:900;jPtr('pointerdown',y);jPtr('pointermove',y+dy/2);jPtr('pointermove',y+dy);await sleep(120);jPtr('pointerup',y+dy);};
+    // The landmarks as the strip uses them: whole pixels.
+    const jHome=jView.scrollTop,jChat=Math.round(jChatAt()),jEnd=jMax(jConv),jAt=()=>[Math.round(jView.scrollTop),Math.round(jConv.scrollTop)];
+    check('set-up: a long conversation following at its newest message, the text box at home ['+[Math.round(jHome),Math.round(jChat),jEnd]+']',
+      jEnd>1500&&Math.abs(jConv.scrollTop-jEnd)<=1&&jHome-jChat>50&&api.state.follow&&jAtHome());
+    await jDrag(jView.scrollTop-jChat+100);
+    check('a drag toward the top first brings the chat up to fill the screen, then carries straight on into the conversation\'s own history: one continuous scroll ['+jAt()+']',
+      Math.abs(jView.scrollTop-jChat)<=1&&Math.abs(jConv.scrollTop-(jEnd-100))<=1&&!api.state.follow);
+    await jDrag(-100);
+    check('back down to the newest message: following again ['+jAt()+']',Math.abs(jView.scrollTop-jChat)<=1&&Math.abs(jConv.scrollTop-jEnd)<=1&&api.state.follow);
+    await jDrag(20);await until(()=>!api.state.pollBusy&&!api.state.chat?.busy);await api.readChat();
+    check('a small drag into the history (inside the 32 px that count as near the end) stops following at once, so the poll leaves it there ['+jAt()+']',
+      Math.abs(jConv.scrollTop-(jEnd-20))<=1&&!api.state.follow);
+    await jDrag(jEnd+500);
+    const jFirst=el('messages').firstElementChild.getBoundingClientRect(),jBox=jConv.getBoundingClientRect();
+    check('on through the whole history to its oldest message, then the rows above the chat, stopping at the top ['+jAt()+'; '+[jFirst.top,jBox.top].map(Math.round)+']',
+      jConv.scrollTop===0&&jView.scrollTop===0&&jFirst.top>=jBox.top&&jFirst.top<=jBox.top+12&&el('views').getBoundingClientRect().top>=0);
+    await jDrag(-(jChat+60));
+    check('and back: a drag toward the bottom retraces the same path (the rows above the chat, then the history from its top) ['+jAt()+']',
+      Math.abs(jView.scrollTop-jChat)<=1&&Math.abs(jConv.scrollTop-60)<=1);
+    await jDrag(-(jEnd-jConv.scrollTop+jHome-jView.scrollTop));
+    check('all the way back down: the newest message, then the text box and its buttons at home, following again ['+jAt()+']',
+      Math.abs(jConv.scrollTop-jEnd)<=1&&Math.abs(jView.scrollTop-jHome)<=1&&jAtHome()&&api.state.follow);
+    jConv.scrollTop=Math.round(jEnd/2);jConv.dispatchEvent(new w.Event('scroll'));const jMid=jConv.scrollTop;
+    await jDrag(jView.scrollTop-jChat+50);
+    check('the history scrolled by touch, the text box at home: toward the top the chat first fills the screen, then that history moves on from where the touch left it ['+jAt()+']',
+      Math.abs(jView.scrollTop-jChat)<=1&&Math.abs(jConv.scrollTop-(jMid-50))<=1);
+    await jDrag(-(jEnd-jConv.scrollTop+jHome-jView.scrollTop));
+    check('and toward the bottom the history comes down to its newest message, then the text box and its buttons back to home ['+jAt()+']',
+      Math.abs(jConv.scrollTop-jEnd)<=1&&Math.abs(jView.scrollTop-jHome)<=1&&jAtHome());
+    check('through all of it the strip and the shell never moved and the document never scrolled; keyboard and range kept ['+jMoves.length+' events]',
+      jMoves.length>=30&&jMoves.every(([s,p,doc])=>s===jMoves[0][0]&&p===jMoves[0][1]&&doc===0)&&d.activeElement===box&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]);
+    check('the grip never moved',jBg()===jBgAt);
+    const jActionsTop=el('actions').getBoundingClientRect().top;
+    await jDrag(-100);
+    check('past home a drag lifts the buttons by the drag: the runway below the setup gives the room ['+[Math.round(jHome),Math.round(jView.scrollTop),jMax(jView)]+']',
+      Math.abs(jView.scrollTop-jHome-100)<=1&&Math.abs(jActionsTop-100-el('actions').getBoundingClientRect().top)<=1&&jMax(jView)>=jHome+250&&d.activeElement===box);
+    // The shaking's mechanism: iOS moves the visual viewport under the keyboard, shifting the finger's clientY though it has not
+    // moved on the screen. The drag follows the finger on the screen, so a shift never feeds back.
+    const shakeAt=jView.scrollTop,shakeVv=(top,y)=>{phoneFixture.viewport.offsetTop=top;return y+top;};
+    jPtr('pointerdown',shakeVv(0,700));jPtr('pointermove',shakeVv(30,650));jPtr('pointermove',shakeVv(60,600));await sleep(120);jPtr('pointerup',shakeVv(60,600));
     phoneFixture.viewport.offsetTop=0;
-    check('a viewport shift under the finger mid-drag does not feed back: the page moves exactly the finger\'s 100 px on the screen ['+[shakeAt,jPage.scrollTop]+']',
-      Math.abs(jPage.scrollTop-shakeAt-100)<=1&&d.activeElement===box);
-    w.scrollTo(0,pageAt);await sleep(20);
+    check('a viewport shift under the finger mid-drag does not feed back: the view moves exactly the finger\'s 100 px on the screen ['+[shakeAt,jView.scrollTop]+']',
+      Math.abs(jView.scrollTop-shakeAt-100)<=1&&d.activeElement===box);
     // This headless fixture paints no frames (requestAnimationFrame never fires here): frames come from a 16 ms timer for the glide.
     const jRaf=[w.requestAnimationFrame,w.cancelAnimationFrame];w.requestAnimationFrame=cb=>w.setTimeout(()=>cb(w.performance.now()),16);w.cancelAnimationFrame=id=>w.clearTimeout(id);
-    const flickY=el('actions').getBoundingClientRect().top+10;
-    jPtr('pointerdown',flickY);jPtr('pointermove',flickY-20);await sleep(16);jPtr('pointermove',flickY-40);await sleep(16);jPtr('pointermove',flickY-60);jPtr('pointerup',flickY-60);
-    const released=jPage.scrollTop;await sleep(400);[w.requestAnimationFrame,w.cancelAnimationFrame]=jRaf;
-    check('a flick glides on after the thumb lifts ['+[released,jPage.scrollTop]+']',jPage.scrollTop>released+20&&d.activeElement===box);
-    jPtr('pointerdown',pageY);jPtr('pointermove',pageY+3);jPtr('pointerup',pageY+3);
-    check('a tap on the strip blurs the editor (hides the keyboard), and the strip goes with it; draft and range kept, the content widens back',d.activeElement!==box&&
-      !jThumb.getClientRects().length&&box.value==='Maximize keeps this exact draft 雪'&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&
-      Math.abs(jConv.getBoundingClientRect().right-jConvRight)<=1);
+    jPtr('pointerdown',700);jPtr('pointermove',680);await sleep(16);jPtr('pointermove',660);await sleep(16);jPtr('pointermove',640);jPtr('pointerup',640);
+    const released=jView.scrollTop;await sleep(120);
+    check('a flick glides on after the thumb lifts ['+[released,jView.scrollTop]+']',jView.scrollTop>released+20&&d.activeElement===box);
+    await jDrag(jView.scrollTop-jChat+600);  // pressed while that glide still runs: the press ends it
+    check('set-up: the chat fills the screen, 600 px up its history ['+jAt()+']',Math.abs(jView.scrollTop-jChat)<=1&&Math.abs(jConv.scrollTop-(jEnd-600))<=1);
+    // A fast flick: unchecked, its glide would carry it hundreds of px past home.
+    jPtr('pointerdown',800);jPtr('pointermove',720);await sleep(16);jPtr('pointermove',640);await sleep(16);jPtr('pointermove',560);jPtr('pointerup',560);
+    await sleep(900);[w.requestAnimationFrame,w.cancelAnimationFrame]=jRaf;
+    check('a flick toward the bottom glides down through the history and comes to rest with the text box and its buttons at home, not past them; the glide the press interrupted is gone ['+jAt()+']',
+      Math.abs(jConv.scrollTop-jEnd)<=1&&Math.abs(jView.scrollTop-jHome)<=1&&jAtHome());
+    // ⋯ → Strip diagnostics: off until tapped; the first tap records (the keyboard stays), the next copies the log for the Manager.
+    check('Strip diagnostics sits in the ⋯ menu, off by default',el('more-menu').contains(el('strip-log'))&&el('strip-log').textContent.startsWith('Strip diagnostics')&&el('strip-log-box').hidden);
+    el('strip-log').click();
+    check('the first tap starts recording and says how to use it; the editor keeps the keyboard',el('strip-log').textContent.startsWith('Copy strip diagnostics')&&
+      el('status').textContent.includes('recording')&&d.activeElement===box);
+    await jDrag(-40);
+    phoneFixture.clipboardWrites.length=0;el('strip-log').click();await until(()=>phoneFixture.clipboardWrites.length===1);
+    const jLog=phoneFixture.clipboardWrites[0];
+    check('the next tap copies the log: the device, the columns, and each strip event with the scrollers, window, visual viewport and the shell and strip boxes; it is shown below the setup too ['+
+      jLog.split('\n').slice(3,6).join(' | ')+']',jLog.startsWith('Thumb strip diagnostics')&&jLog.includes('\ncolumns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight')&&
+      /\n[\d.]+ down 900 /.test(jLog)&&/\n[\d.]+ move 860 /.test(jLog)&&/\n[\d.]+ up 860 .* shell$/m.test(jLog)&&el('strip-log-text').value===jLog&&!el('strip-log-box').hidden&&d.activeElement===box);
+    phoneFixture.clipboardWrites.length=0;jTall.remove();
+    jPtr('pointerdown',500);jPtr('pointermove',503);jPtr('pointerup',503);
+    check('a tap on the strip blurs the editor (hides the keyboard): the strip and the shell go, the page is a document again at its place, draft and range kept, the content widens back',
+      d.activeElement!==box&&!jThumb.getClientRects().length&&w.getComputedStyle(jShell).position==='static'&&box.value==='Maximize keeps this exact draft 雪'&&
+      box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&Math.abs(jConv.getBoundingClientRect().right-jConvRight)<=1&&jDoc.scrollTop===0);
     w.scrollTo(0,0);box.focus();el('draft-max').click();await sleep(20);
-    check('maximized text box: no strip, its own margin instead (unchanged)',!jThumb.getClientRects().length&&margin.getClientRects().length&&d.activeElement===box);
+    check('maximized text box: no strip and no shell, its own margin instead (unchanged)',!jThumb.getClientRects().length&&margin.getClientRects().length&&d.activeElement===box&&
+      w.getComputedStyle(jShell).position==='static');
     el('draft-max').click();await sleep(20);
-    check('restored with the keyboard still up: the strip is back',jThumb.getClientRects().length&&d.activeElement===box);
+    check('restored with the keyboard still up: the shell and its strip are back, at home',jThumb.getClientRects().length&&d.activeElement===box&&w.getComputedStyle(jShell).position==='fixed'&&jAtHome());
     el('chat-max').click();await sleep(20);
     check('maximized conversation (read-only): no strip',!jThumb.getClientRects().length&&d.activeElement!==box);
     el('chat-max').click();await sleep(40);w.scrollTo(0,0);
@@ -807,9 +857,9 @@
     phoneFixture.longContext=true;edit('Draft before.\n\nSELECTED passage\n\nDraft after.');box.focus();box.setSelectionRange(15,31);
     const touchDown=id=>{const e=new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'});el(id).dispatchEvent(e);return e.defaultPrevented;};
     const moreKept=touchDown('more');el('more').click();
-    check('⋯ keeps the editor range and opens a small menu just above the row: What Refine sends, Re-check settings, Teams message break',moreKept&&d.activeElement===box&&
+    check('⋯ keeps the editor range and opens a small menu just above the row: What Refine sends, Re-check settings, Teams message break, Strip diagnostics',moreKept&&d.activeElement===box&&
       box.selectionStart===15&&box.selectionEnd===31&&!el('more-menu').hidden&&el('more').getAttribute('aria-expanded')==='true'&&
-      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine-view|m-recheck|m-teams'&&
+      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine-view|m-recheck|m-teams|m-strip-log'&&touchDown('strip-log')&&
       el('more-menu').getBoundingClientRect().bottom<=el('actions').getBoundingClientRect().top&&el('more-menu').getBoundingClientRect().left>=0);
     const viewKept=touchDown('refine-view'),contextsBefore=phoneFixture.contexts.length,sentBeforeView=phoneFixture.providers.length;el('refine-view').click();
     const rv=sel=>d.querySelector('#m-rv-body '+sel);

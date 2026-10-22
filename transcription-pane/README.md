@@ -1784,20 +1784,34 @@ the page covers the buttons, such as the iPad's bar for a minimized floating key
 maximize, the text box grows with its text up to about a third of the screen.
 
 The combined view has the same way out over the whole screen. While the text box has focus (the
-keyboard is up), a thumb-wide strip runs down the right edge of the visible screen, beside the
-chat, the text box, its buttons and the setup below; the page narrows so the strip covers nothing,
-and gains extra room at the bottom. A tap on the strip hides the keyboard, and the strip goes with
-it. A drag anywhere on it scrolls the page, the chat and the text box as one stack, so it always
-brings the text box and its buttons back, even when the conversation fills the screen; a flick
-glides on. The conversation itself still scrolls by touching it. One grip line, centred, never
-moves. The drag follows the finger on the screen, so the keyboard-up viewport shifting under it
-cannot make the page shake. Pressing the strip never moves the cursor or the selection. The maximized text box keeps its own margin instead, and maximized chat or Programs
+keyboard is up), the page stops scrolling as a document: it becomes a frame over exactly the
+visible screen that scrolls inside (the views, the chat one screen tall, the text box and its
+buttons, the setup below and some extra room), and a thumb-wide strip runs down its right edge; the
+content narrows so the strip covers nothing. The frame opens with the text box and its buttons at
+the bottom of the screen and keeps them there as the keyboard settles or the box grows. A drag on
+the strip is one continuous scroll through the whole view: toward the top it brings the chat up to
+fill the screen, then scrolls the conversation's history up to its oldest loaded message, then
+shows the rows above; toward the bottom the same in reverse, back to the newest message and the
+text box and its buttons. A flick glides on, and one toward the bottom comes to rest with the
+buttons in view. While the strip moves the conversation only its very end counts as following, so
+a poll never pulls a drag back. One grip line, centred, never moves, and nothing a drag scrolls can
+move the strip: under the iOS keyboard a scrolling document shifts the viewport, which is what made
+a strip fixed to the screen shake. Touching the conversation or the rest of the view still scrolls
+it directly. A tap on the strip hides the keyboard; the strip and the frame go with it and the page
+is an ordinary document again. Pressing the strip never moves the cursor or the selection. The maximized text box keeps its own margin instead, and maximized chat or Programs
 has no strip (the keyboard is down there).
+
+**Strip diagnostics**, for a strip that misbehaves on a real phone: ⋯ → **Strip diagnostics** starts
+recording for this page load (or open `/m?thumbdebug=1`); use the strip; then ⋯ → **Copy strip
+diagnostics** copies the last 10 seconds to paste into the Manager chat: every strip event and drag
+frame, with both scrollers, the window and visual-viewport offsets and the frame's and strip's
+screen positions. The log is also shown under *Strip diagnostics* below the setup. It sends and
+stores nothing.
 
 Dictate/type in the box, then use the button row, **Paste · Refine · ⋯ · Send**, with the text
 box's maximize icon after it. Send is last, and the small ⋯ keeps it away from Refine. ⋯ opens a
-small menu above the row with the two rarely used actions, **What Refine sends** and **Re-check
-settings**. It closes on a choice or a tap elsewhere.
+small menu above the row with the rarely used actions, **What Refine sends**, **Re-check
+settings**, **Teams message break** and **Strip diagnostics**. It closes on a choice or a tap elsewhere.
 
 - **Paste** reads the clipboard directly from your tap and selects exactly the pasted passage for
   Refine, without opening the keyboard. At a cursor it pastes there. When text is selected (the
@@ -1910,8 +1924,13 @@ Refine → journaled Send → exact clear, failure/cancel/edit safety, uncertain
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
 the ⋯ menu with read-only Re-check and What Refine sends (opened at the bottom, the draft panes,
 a Full prompt equal to the request Refine then sends, a failed context read), the three maximize
-views, the combined view's thumb strip (shown only with the text box focused, covering nothing, one fixed grip, a drag
-scrolling the page back to the text box from a conversation-filled screen, a viewport shift mid-drag not feeding back, a flick's glide, a tap blurring), the View tab (lazy, unsandboxed, loaded once,
+views, the combined view's keyboard shell and thumb strip (shown only with the text box focused: the document locked under a
+fixed frame that follows the visual viewport and opens at home, the chat one screen tall, the strip covering nothing, one fixed
+grip; one continuous drag from home up through the conversation's history to its oldest message and the rows above, and back,
+each part handing over to the next exactly; a small drag into the history ending following so a poll leaves it there; history
+scrolled by touch carried on from where it was; the strip, the frame and the document never moving; a viewport shift mid-drag
+not feeding back; a flick's glide, and a downward flick coming to rest at home; a tap blurring; ⋯ → Strip diagnostics recording
+and copying its log), the View tab (lazy, unsandboxed, loaded once,
 Chat and draft kept, only receipts/controls polled while shown) and the Context view (the sliding four-tab row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
 last-known context rule), and ＋ New Manager (its place beside maximize, the defaults form, a

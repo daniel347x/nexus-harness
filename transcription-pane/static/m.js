@@ -11,7 +11,7 @@ const phoneManager = (() => {
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
   const state = {managers:[], target:null, selected:null, selectionRevision:0, draftRevision:0, page:crypto.randomUUID(),
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
-    refineAbort:null, follow:true, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
+    refineAbort:null, follow:true, stripDriving:false, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0,
@@ -55,6 +55,7 @@ const phoneManager = (() => {
     if (state.maximized === 'draft') { box.style.height=''; return; }
     box.style.height='auto'; box.style.height=(box.scrollHeight+2)+'px';
     if (follow) scroll.scrollTop=scroll.scrollHeight;
+    thumbStrip?.fit();  // with the keyboard up, the grown box keeps its buttons in view
   }
   function retainOriginal(text) {
     $('original').value = text;
@@ -776,7 +777,9 @@ const phoneManager = (() => {
     const n=$('conversation'); n.scrollTop=n.scrollHeight; seen().seenAll(); followCheck();
   }
   function followCheck() {
-    const n=$('conversation'); state.follow=!shown()?.start && n.scrollHeight-n.clientHeight-n.scrollTop<32;
+    // Near the end counts as following, except while the thumb strip drives the conversation: there only the very end
+    // does (within the pixel a scroller may snap), so the poll's follow never pulls a drag back as it leaves the newest message.
+    const n=$('conversation'); state.follow=!shown()?.start && n.scrollHeight-n.clientHeight-n.scrollTop<(state.stripDriving ? 2 : 32);
     if (state.follow) seen().seenAll(); // reaching the end has shown everything
     offerLatest(shown());
   }
@@ -1809,62 +1812,180 @@ const phoneManager = (() => {
     style.setProperty('--m-viewport-height',height+'px');
     style.setProperty('--m-viewport-top',(viewport?.offsetTop || 0)+'px');
     document.body.dataset.keyboard=String(window.innerHeight-height > 120);
+    thumbStrip?.fit();  // the keyboard shell keeps the text box and its buttons at home as the keyboard comes and goes
   }
+  // The keyboard shell's handle (wireThumbStrip), so maximize can hand the shell back.
+  let thumbStrip=null;
   // @beacon[
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The combined view's thumb strip, shown while the text box has focus (the keyboard is up): one fixed strip with one fixed grip on the right edge over the visible viewport, beside the chat, the text box, its buttons and the setup below (they narrow, so it covers nothing). A tap blurs the editor (hides the keyboard: iOS will not on its own); a drag anywhere on it scrolls the page (the combined view as one stack), so a drag always brings the text box back from any position, gliding on after a flick; the conversation keeps its own touch scrolling. The finger is measured on the screen (clientY less visualViewport.offsetTop), so the viewport shifting under a drag never feeds back into it. The press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
+  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell opens with the text box and its buttons at the bottom of the screen and keeps them there as the keyboard, the box or its status change, until a drag or a touch moves away; a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back. A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
   // ]
   function wireThumbStrip() {
-    const strip=$('thumb'), box=$('draft'), page=()=>document.scrollingElement || document.documentElement;
-    // Where the finger is on the screen: client coordinates follow the layout viewport, which the keyboard-up page
-    // scroll moves against the visual one; measured this way, the scroll a drag makes cannot move the finger.
+    const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
+    // The finger on the screen (client coordinates follow the layout viewport, which iOS moves under the keyboard);
+    // the shell sits on the screen, so this is also the finger on the shell.
     const screenY=event=>event.clientY-(window.visualViewport?.offsetTop || 0);
-    let drag=null, glide=0;
-    const show=on=>{ document.body.dataset.thumb=on && !state.viewing ? 'on' : ''; };
-    box.addEventListener('focus',()=>show(true)); box.addEventListener('blur',()=>{ show(false); drag=null; cancelAnimationFrame(glide); });
+    const room=node=>Math.max(0,node.scrollHeight-node.clientHeight);
+    // The shell scroller's two landmarks: the chat filling the screen (its top at the top), and home (the text box and
+    // its buttons at the bottom of the screen); whole pixels, which every engine's scroller can reach exactly.
+    const viewTop=()=>view.getBoundingClientRect().top+view.clientTop;
+    const chatAt=()=>Math.min(room(view),Math.max(0,Math.round(view.scrollTop+$('chat').getBoundingClientRect().top-viewTop())));
+    const homeAt=()=>Math.min(room(view),Math.max(0,Math.round(view.scrollTop+$('composer').getBoundingClientRect().bottom+8-viewTop()-view.clientHeight)));
+    let shell=false, home=true, drag=null, glide=0, glideRun=0, carry=0, pageScroll=0;
+    function goHome() { view.scrollTop=homeAt(); home=true; }
+    function stop() {
+      glideRun++; cancelAnimationFrame(glide); glide=0; carry=0; drag=null; delete strip.dataset.pressed; state.stripDriving=false;
+    }
+    // The shell is on while the text box has focus in the combined view (not maximized, not a read-only view); it opens at home.
+    function sync(focused) {
+      document.body.dataset.thumb=focused && !state.viewing ? 'on' : '';
+      const on=focused && !state.viewing && !state.maximized;
+      if (on === shell) return;
+      shell=on; stop(); stripLog?.record(on ? 'shell-on' : 'shell-off');
+      if (on) goHome();
+    }
+    box.addEventListener('focus',()=>{ if (!shell) pageScroll=window.scrollY; sync(true); });
+    box.addEventListener('blur',()=>{ const was=shell; sync(false); if (was && pageScroll) window.scrollTo(0,pageScroll); });
+    // One continuous scroll through the combined view read as one document (+ toward the text box, − toward the oldest
+    // message): the shell first brings the chat to fill the screen, then the conversation scrolls to its end, then the
+    // shell goes on. Each part hands on exactly what it did not move (scrollers snap to whole pixels, WebKit's always);
+    // a fraction held back inside a part is carried into the next move, and at the very end nothing is carried, so
+    // reversing moves at once. Answers whether there was any way left to go.
+    function stripScroll(delta) {
+      let want=delta+carry, open=false, convMoved=false; carry=0;
+      const chat=chatAt(), stages=want > 0 ? [[view,chat],[conv,room(conv)],[view,room(view)]] : [[view,chat],[conv,0],[view,0]];
+      for (const [node,limit] of stages) {
+        const at=node.scrollTop, left=limit-at;
+        if (left*want <= 0 || Math.abs(left) < .5) continue;  // nothing left this way in this part
+        const whole=Math.abs(want) >= Math.abs(left);
+        node.scrollTop=whole ? limit : at+want;
+        const got=node.scrollTop-at;
+        open=true; convMoved=convMoved || (node === conv && got !== 0); want-=got;
+        if (!whole) { carry=want; break; }
+      }
+      if (convMoved) followCheck();  // at once, before a poll can act on a stale follow
+      home=Math.abs(view.scrollTop-homeAt()) < 2;
+      return open;
+    }
+    // How far a scroll toward the bottom still is from home (0 at or past it).
+    function untilHome() {
+      const at=view.scrollTop, end=homeAt(), chat=chatAt();
+      return at >= end-.5 ? 0 : Math.max(0,chat-at)+room(conv)-conv.scrollTop+end-Math.max(at,chat);
+    }
     strip.addEventListener('pointerdown',event=>{
       event.preventDefault();  // a press must not move focus: the editor keeps its keyboard and range until a tap
-      cancelAnimationFrame(glide);
-      const y=screenY(event), target=page();
-      drag={id:event.pointerId,start:y,y,target,pos:target.scrollTop,moved:false,samples:[[event.timeStamp,y]]};
+      stop();
+      const y=screenY(event);
+      drag={id:event.pointerId,start:y,y,moved:false,samples:[[event.timeStamp,y]]}; state.stripDriving=true;
       try { strip.setPointerCapture(event.pointerId); } catch {}
-      strip.dataset.pressed='true';
+      strip.dataset.pressed='true'; stripLog?.record('down',y);
     });
     strip.addEventListener('pointermove',event=>{
       if (!drag || event.pointerId !== drag.id) return;
       const y=screenY(event);
-      if (!drag.moved && Math.abs(y-drag.start) < 8) return;
-      drag.moved=true; drag.pos+=drag.y-y; drag.y=y; drag.target.scrollTop=drag.pos;
-      if (Math.abs(drag.target.scrollTop-drag.pos) > 1) drag.pos=drag.target.scrollTop;  // at an end: reversing moves at once
-      drag.samples.push([event.timeStamp,y]); if (drag.samples.length > 8) drag.samples.shift();
+      if (drag.moved || Math.abs(y-drag.start) >= 8) {
+        drag.moved=true; stripScroll(drag.y-y); drag.y=y;
+        drag.samples.push([event.timeStamp,y]); if (drag.samples.length > 8) drag.samples.shift();
+      }
+      stripLog?.record('move',y);
     });
     const end=(event,cancelled)=>{
       if (!drag || event.pointerId !== drag.id) return;
-      const done=drag; drag=null; delete strip.dataset.pressed;
-      if (cancelled) return;
-      if (!done.moved) { box.blur(); return; }
-      // A flick glides on, slowing like a native scroll, until it stops or meets the page's end.
-      const y=screenY(event), recent=done.samples.filter(([t])=>event.timeStamp-t <= 100), [t0,y0]=recent[0] || [event.timeStamp,y];
-      let speed=event.timeStamp > t0 ? (y0-y)/(event.timeStamp-t0) : 0, pos=done.target.scrollTop, last=performance.now();
+      const done=drag, y=screenY(event); drag=null; delete strip.dataset.pressed; stripLog?.record(cancelled ? 'cancel' : 'up',y);
+      if (cancelled || !done.moved) { state.stripDriving=false; if (!cancelled) box.blur(); return; }
+      // A flick glides on, slowing like a native scroll, until it stops or meets the end; one toward the bottom from
+      // above home comes to rest there, with the text box and its buttons in view, rather than sliding past them. Each
+      // glide is its own run: a new press or the shell's end (stop) retires it at its next frame.
+      const recent=done.samples.filter(([t])=>event.timeStamp-t <= 100), [t0,y0]=recent[0] || [event.timeStamp,y];
+      let speed=event.timeStamp > t0 ? (y0-y)/(event.timeStamp-t0) : 0, last=performance.now();
+      const run=++glideRun, bounded=speed > 0 && untilHome() > 0;
       const step=now=>{
-        const dt=Math.min(32,now-last); last=now; pos+=speed*dt; speed*=Math.pow(.996,dt);
-        done.target.scrollTop=pos;
-        if (Math.abs(done.target.scrollTop-pos) > 1 || Math.abs(speed) < .03) return;
+        if (run !== glideRun) return;
+        const dt=Math.min(32,now-last); last=now;
+        const d=speed*dt, toHome=bounded ? untilHome() : Infinity, arrive=d >= toHome; speed*=Math.pow(.996,dt);
+        const open=stripScroll(arrive ? toHome : d); stripLog?.record('glide');
+        if (!open || arrive || Math.abs(speed) < .03) { glide=0; state.stripDriving=false; return; }
         glide=requestAnimationFrame(step);
       };
-      if (Math.abs(speed) > .15) glide=requestAnimationFrame(step);
+      if (Math.abs(speed) > .15) glide=requestAnimationFrame(step); else state.stripDriving=false;
     };
     strip.addEventListener('pointerup',event=>end(event,false)); strip.addEventListener('pointercancel',event=>end(event,true));
-    // Belt and braces for WebKit: the strip's own touch never pans the page underneath (its drags are routed above).
+    // Belt and braces for WebKit: the strip's own touch never pans anything underneath (its drags are routed above).
     strip.addEventListener('touchmove',event=>event.preventDefault(),{passive:false});
+    // A touch on the shell's content scrolls it natively; home is wherever that leaves it.
+    view.addEventListener('scroll',()=>{ if (shell && !drag && !glide) home=Math.abs(view.scrollTop-homeAt()) < 2; },{passive:true});
+    // Kept in place as the layout changes: home stays home (the keyboard arriving or leaving, the text box growing, a
+    // status line), and a conversation that follows its newest message keeps following when its box resizes. The
+    // viewport and the text box call it directly; the observer catches everything else.
+    function fit() {
+      if (state.follow && room(conv)-conv.scrollTop > .5) conv.scrollTop=conv.scrollHeight;
+      if (shell && home && !drag && !glide) { const at=homeAt(); if (Math.abs(view.scrollTop-at) > .5) view.scrollTop=at; }
+    }
+    if (typeof ResizeObserver === 'function') { const keep=new ResizeObserver(fit); keep.observe(view); keep.observe($('composer')); keep.observe(conv); }
+    return {sync:()=>sync(document.activeElement === box),fit};
+  }
+  // ⋯ → Strip diagnostics (or ?thumbdebug=1): null until switched on for this page load.
+  let stripLog=null;
+  // @beacon[
+  //   id=opc-pane@phoneStripLog,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=On-device diagnostics for the thumb strip, off until ⋯ → Strip diagnostics is tapped (or the page opens with ?thumbdebug=1), for this page load: each strip pointer event, glide step, focus/blur and shell change, visualViewport resize/scroll, window and scroller scroll, and every frame while a drag or glide runs, each with the finger, both scrollers, window.scrollY, visualViewport offsetTop/height/pageTop and the shell's and strip's screen boxes; the last 10 s are kept, and the same item then copies them (also shown under Strip diagnostics below the setup) to paste into the Manager chat. Browser-only: no request, nothing stored.,
+  // ]
+  function phoneStripLog() {
+    const rows=[], t0=performance.now(), KEEP_MS=10000, n=v=>Number.isFinite(v) ? String(Math.round(v*10)/10) : '-';
+    let frames=0, until=0;
+    const record=(kind, finger)=>{
+      const now=performance.now(), vv=window.visualViewport, view=$('scroll'), conv=$('conversation');
+      const shellBox=$('page').getBoundingClientRect(), stripBox=$('thumb').getBoundingClientRect();
+      rows.push([now,[n(now-t0),kind,n(finger),n(view.scrollTop),n(view.scrollHeight-view.clientHeight),n(conv.scrollTop),n(conv.scrollHeight-conv.clientHeight),
+        n(window.scrollY),n(vv?.offsetTop),n(vv?.height),n(vv?.pageTop),n(window.innerHeight),n(shellBox.top),n(shellBox.height),n(stripBox.top),n(stripBox.height),
+        state.follow ? 'follow' : '-',document.body.dataset.thumb === 'on' ? (state.maximized ? 'maximized' : 'shell') : '-'].join(' ')]);
+      while (rows.length > 4000 || now-rows[0][0] > KEEP_MS) rows.shift();
+    };
+    // Every frame while a drag or glide runs, and a little after it: what the screen did between the events.
+    const frame=()=>{ record('frame'); frames=performance.now() < until ? requestAnimationFrame(frame) : 0; };
+    window.visualViewport?.addEventListener('resize',()=>record('vv-resize')); window.visualViewport?.addEventListener('scroll',()=>record('vv-scroll'));
+    window.addEventListener('scroll',()=>record('window-scroll'),{passive:true});
+    $('scroll').addEventListener('scroll',()=>record('view-scroll'),{passive:true});
+    $('conversation').addEventListener('scroll',()=>record('conv-scroll'),{passive:true});
+    $('draft').addEventListener('focus',()=>record('focus')); $('draft').addEventListener('blur',()=>record('blur'));
+    record('start');
+    return {
+      record(kind, finger) {
+        record(kind,finger); until=Math.max(until,performance.now()+600);
+        if (!frames) frames=requestAnimationFrame(frame);
+      },
+      text:()=>['Thumb strip diagnostics · '+new Date(Date.now()).toISOString()+' · '+rows.length+' rows, the last '+KEEP_MS/1000+' s',navigator.userAgent,
+        'screen '+screen.width+'x'+screen.height+' @'+devicePixelRatio+' · window '+innerWidth+'x'+innerHeight+' · standalone '+(navigator.standalone === true)+
+          ' · visualViewport '+!!window.visualViewport,
+        'columns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight vvPageTop innerHeight shellTop shellHeight stripTop stripHeight follow mode',
+        ...rows.map(row=>row[1])].join('\n')};
+  }
+  function startStripLog() {
+    if (stripLog) return;
+    stripLog=phoneStripLog();
+    const item=$('strip-log'); item.firstChild.textContent='Copy strip diagnostics'; item.lastChild.textContent='Recording: copies the last 10 s for the Manager';
+  }
+  // ⋯ → Strip diagnostics: the first tap starts recording, each later tap copies the log for the Manager chat.
+  async function phoneStripDiagnostics() {
+    setMoreMenu(false);
+    if (!stripLog) {
+      startStripLog();
+      return notice('Strip diagnostics are recording. Use the strip, then ⋯ → Copy strip diagnostics and paste it into the Manager chat.');
+    }
+    const text=stripLog.text();
+    $('strip-log-text').value=text; $('strip-log-box').hidden=false;
+    try { await navigator.clipboard.writeText(text); notice('Copied '+text.split('\n').length+' lines of strip diagnostics: paste them into the Manager chat.'); }
+    catch (e) { $('strip-log-box').open=true; notice('Copy failed ('+e.message+'): the log is under Strip diagnostics below the setup; select it there and copy.',true); }
   }
   // @beacon[
   //   id=opc-pane@phoneMaximize,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view. The maximized text box scrolls as a panel (a runway below its buttons) and has a thumb margin beside the editor: a drag there scrolls, a tap blurs the editor (the escape from the iPad's floating keyboard bar).,
+  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view, its keyboard shell back at home when the text box still has the keyboard. The maximized text box scrolls as a panel (a runway below its buttons) and has a thumb margin beside the editor: a drag there scrolls, a tap blurs the editor (the escape from the iPad's floating keyboard bar).,
   // ]
   function setMaximized(kind) {
     const previous=state.maximized;
@@ -1880,6 +2001,7 @@ const phoneManager = (() => {
     updatePhoneViewport();
     // Maximizing never opens the keyboard by itself; tap into the text to type.
     if (kind && kind !== 'draft') $('draft').blur();
+    thumbStrip?.sync();  // the keyboard shell steps aside for a maximized panel and comes back, at home, after it
     fitDraft();
     requestAnimationFrame(()=>{
       if (state.follow) { const n=$('conversation'); n.scrollTop=n.scrollHeight; }
@@ -1930,13 +2052,13 @@ const phoneManager = (() => {
       setTimeout(()=>{if (box.value === value && state.draftRevision === revision) box.setSelectionRange(before.start,end);},0);
     });
     // A touch on either action must not discard Safari's textarea range before its click.
-    for (const action of ['paste','refine','draft-max','more','refine-view','teams']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
+    for (const action of ['paste','refine','draft-max','more','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
   }
   // @beacon[
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
   // ]
   async function phoneStart() {
     try {
@@ -1952,7 +2074,10 @@ const phoneManager = (() => {
     for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
     // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.
     $('draft-margin').addEventListener('click',()=>$('draft').blur());
-    wireThumbStrip();  // the combined view's equivalent, over the whole screen while the text box has focus
+    thumbStrip=wireThumbStrip();  // the combined view's equivalent: the keyboard shell and its strip while the text box has focus
+    // ⋯ → Strip diagnostics, or /m?thumbdebug=1 recording from the start.
+    $('strip-log').addEventListener('click',()=>void phoneStripDiagnostics());
+    if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
     $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend);
