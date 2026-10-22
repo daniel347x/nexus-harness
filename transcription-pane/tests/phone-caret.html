@@ -1,0 +1,78 @@
+<!doctype html><meta charset="utf-8"><title>Actual phone page: a real tap at the end of a long draft puts the caret there</title>
+<style>body{margin:0}iframe{display:block;width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
+<script>
+// Dan: a long draft scrolled to its end; a tap at the very end of its text opened the keyboard and the caret landed
+// eight or ten lines up. run_tap_browser.cjs answers window.tapAt with a REAL click (CDP Input.dispatchMouseEvent):
+// the browser itself focuses the box and places the caret from the finger's point, as a tap does on the phone.
+// WebKit places that caret after the focus event, against the layout as the focus handlers left it, so anything that
+// narrows the box during the focus (the keyboard shell did) rewraps its text under the finger: the caret lands lines
+// above. Chrome resolves the click before the relayout and never shows that part, so the decisive check here is that
+// nothing narrows the box during the focus itself. Chrome stands in for Safari with its scroll anchoring off on the box
+// (Safari has none), so the box's own scroll behaves as Dan sees it. ?app=PATH loads another m.js (a before/after
+// comparison; the default is the actual one), ?caret=N leaves the caret at N before the tap, ?trace=1 lists the trace.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok});
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  try {
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const appPath=new URLSearchParams(location.search).get('app')||'m.js';
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView]=await Promise.all([
+      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js',appPath,'tool-reading.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
+      'vendor/highlight.min.js','diff-view.js'].map(read));
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    window.caretFixture={errors:[]};
+    const mock=`
+      const fixture=parent.caretFixture;
+      addEventListener('error',e=>fixture.errors.push(e.message));
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
+        setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      window.fetch=async url=>{
+        if(!String(url).startsWith('/api/claude/sessions'))throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify({schemaVersion:1,backend:'claude',sessions:[],hasMore:false,status:'complete'}),{headers:{'Content-Type':'application/json'}});
+      };
+    `;
+    const frame=document.getElementById('phone');
+    // Safari has no scroll anchoring; Chrome's would quietly re-scroll the box as it rewraps and hide what Dan sees.
+    const safari='#m-draft{overflow-anchor:none}';
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+safari+'</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,app].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);await sleep(300);
+    const w=frame.contentWindow,d=w.document,box=d.getElementById('m-draft');
+    // Forty paragraphs, then the one Dan appends to.
+    const words='Dictated words of an ordinary paragraph that wraps over several lines of the phone text box. ';
+    const text=Array.from({length:40},(_,i)=>'Paragraph '+i+'. '+words.repeat(2)).join('\n\n')+'\n\nLAST_PARAGRAPH where dictation should land: '+words;
+    box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));await sleep(50);
+    const query=new URLSearchParams(location.search),caret=query.get('caret');
+    if(caret)box.setSelectionRange(+caret,+caret);
+    box.scrollTop=box.scrollHeight;await sleep(50);
+    const lastStart=text.lastIndexOf('LAST_PARAGRAPH'),r=box.getBoundingClientRect(),f=frame.getBoundingClientRect();
+    // The box as the page's own focus handlers leave it (this listener runs after m.js's), and at each caret move.
+    const trace=[],note=kind=>{trace.push([kind,box.scrollTop,box.scrollHeight,box.clientWidth,box.selectionStart,d.body.dataset.thumb||'-'].join(' '));
+      return {width:box.clientWidth,height:box.scrollHeight,shell:d.body.dataset.thumb||''};};
+    let atFocus=null;const unfocused=note('before');box.addEventListener('focus',()=>{atFocus=note('focus');});d.addEventListener('selectionchange',()=>note('selectionchange'));
+    record('the long draft overflows its box, scrolled to its end, not focused',box.scrollHeight>box.clientHeight*3&&box.scrollHeight-box.clientHeight-box.scrollTop<2&&d.activeElement!==box&&
+      r.bottom<=w.innerHeight);
+    // The tap: on the last line of the box, at the end of the text.
+    const lineHeight=parseFloat(w.getComputedStyle(box).lineHeight)||22;
+    window.tapAt={x:Math.round(f.left+r.left+60),y:Math.round(f.top+r.bottom-parseFloat(w.getComputedStyle(box).paddingBottom)-lineHeight/2-1)};
+    for(let i=0;i<200&&!window.tapped;i++)await sleep(25);
+    record('the driver tapped the box for real',window.tapped===true);
+    const atTap={start:box.selectionStart,end:box.selectionEnd};
+    await sleep(200);
+    record('the tap focused the box and the caret sits in the last paragraph, where the finger was ['+JSON.stringify({caret:atTap,lastStart,length:text.length,
+      before:JSON.stringify(text.slice(Math.max(0,atTap.start-30),atTap.start))})+']',d.activeElement===box&&atTap.start===atTap.end&&atTap.start>lastStart);
+    record('nothing narrowed the box during the focus, before the caret was placed: the shell was not on yet, the width and the text unchanged ['+JSON.stringify(atFocus)+']',
+      atFocus&&atFocus.shell!=='on'&&atFocus.width===unfocused.width&&atFocus.height===unfocused.height);
+    record('then the keyboard shell came on (the strip beside a narrowed box), the caret unmoved',d.body.dataset.thumb==='on'&&d.getElementById('m-thumb').getClientRects().length>0&&
+      box.selectionStart===atTap.start&&box.getBoundingClientRect().width<r.width-20);
+    record('the narrowed box still shows its end, the caret’s line in view ['+[box.scrollTop,box.scrollHeight,box.clientHeight]+']',box.scrollHeight-box.clientHeight-box.scrollTop<2);
+    record('the actual scripts had no uncaught errors ['+caretFixture.errors.join('; ')+']',caretFixture.errors.length===0);
+    if(query.get('trace'))record('trace: '+trace.join(' | '),true);
+  } catch(e) { checks.push({name:e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

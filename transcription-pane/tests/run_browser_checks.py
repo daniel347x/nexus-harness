@@ -20,8 +20,10 @@ import uuid
 
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
-          'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-glare', 'opencode-conversations',
-          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history')
+          'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-glare', 'opencode-conversations',
+          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'phone-caret')
+# Suites that need a real (trusted) input event run through Windows Node + Chrome CDP: run_tap_browser.cjs.
+TAP_SUITES = ('phone-caret',)
 
 
 def nexus_md_root():
@@ -95,12 +97,13 @@ def main():
     try:
         for suite in suites:
             profile = repo / 'tmp' / ('chrome-pane-check-' + uuid.uuid4().hex)
-            if suite == 'message-markdown' and args.real_time_markdown:
+            if suite == 'message-markdown' and args.real_time_markdown or suite in TAP_SUITES:
                 windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
+                driver = 'run_tap_browser.cjs' if suite in TAP_SUITES else 'run_markdown_browser.cjs'
                 process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
-                    windows(repo / 'transcription-pane/tests/run_markdown_browser.cjs'),
+                    windows(repo / 'transcription-pane/tests' / driver),
                     f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
-                    windows(receipt), windows(profile), windows(args.chrome)], capture_output=True, timeout=45)
+                    windows(receipt), windows(profile), windows(args.chrome), suite], capture_output=True, timeout=45)
                 (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                 checks_file = receipt / (suite + '.json')
                 checks = json.loads(checks_file.read_text()) if checks_file.is_file() else {}

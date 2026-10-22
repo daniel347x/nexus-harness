@@ -11,7 +11,7 @@ const phoneManager = (() => {
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
   const state = {managers:[], target:null, selected:null, selectionRevision:0, draftRevision:0, page:crypto.randomUUID(),
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
-    refineAbort:null, follow:true, stripDriving:false, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
+    refineAbort:null, follow:true, stripDriving:false, scrollIntent:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0,
@@ -108,6 +108,9 @@ const phoneManager = (() => {
     opencode:{backend:'opencode',events:(chat,q)=>'/api/opencode/events?'+new URLSearchParams({id:chat.sessionRef,...q}),
       tool:(chat,callRef,fileEpoch)=>'/api/opencode/tool-record?'+new URLSearchParams({id:chat.sessionRef,callRef,fileEpoch}),
       same:(chat,data)=>data.source === 'opencode' && data.sessionRef === chat.sessionRef}};
+  // A chat's resident window, by row position (seq): every position from top to hi that was read is on screen
+  // (or invisible: a tool result, a reminder); keep holds the live tail's trim back to that position (phonePage).
+  const WINDOW={top:null,hi:null,keep:null,paging:false};
   // The conversation on screen: the viewed session's while one is open, else the Manager's.
   function shown() { return state.viewing ? state.viewing.chat : state.chat; }
   function frozenIntent() { return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId:state.selected}; }
@@ -186,7 +189,7 @@ const phoneManager = (() => {
     if (force || !old || ['targetRef','generation','sessionRef'].some(k=>old[k] !== row[k])) {
       state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
         scopeRef:mainScope(row),
-        executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false};
+        executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
       // A viewed session owns the panel: the Manager's fresh chat waits underneath, read when it comes back.
       if (!state.viewing) clearConversation();
     }
@@ -368,7 +371,7 @@ const phoneManager = (() => {
   function bindViewer() {
     const v=state.viewing;
     v.chat={revision:(v.chat?.revision || 0)+1,rows:new Map(),reader:READERS[v.backend],viewer:true,label:v.label,you:v.agentId ? 'Prompt' : 'You',
-      sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false};
+      sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
     clearConversation();
   }
   // ✕ on the viewed chip (or the Manager underneath tapped): that Manager comes back as it was left —
@@ -855,11 +858,14 @@ const phoneManager = (() => {
     }
     for (const row of changed) { toolViews(chat,row,row.event); touched.add(row); }
     const ordered=[...chat.rows.values()].sort((a,b)=>a.event.seq-b.event.seq);
-    // Keep the recent-prose window, including the tools between its turns.
-    // A tool-only tail must not evict the latest readable exchange. ⤒ First keeps the opening 80 instead.
+    // The live tail keeps its recent-prose window, including the tools between its turns; a tool-only
+    // tail must not evict the latest readable exchange. Nothing at or after keep goes (earlier pages Dan
+    // loaded, or the window he is reading above the newest), and ⤒ First's pages keep everything read.
     const proseRows=ordered.filter(row=>prose(row.event));
-    const cutoff=(chat.start ? proseRows[79] : proseRows.at(-80))?.event.seq;
-    for (const row of ordered) if (cutoff !== undefined && (chat.start ? row.event.seq > cutoff : row.event.seq < cutoff)) { row.node.remove(); chat.rows.delete(row.key); }
+    let cutoff=chat.start ? undefined : proseRows.at(-80)?.event.seq;
+    if (cutoff !== undefined && chat.keep !== null) cutoff=Math.min(cutoff,chat.keep);
+    for (const row of ordered) if (cutoff !== undefined && row.event.seq < cutoff) { row.node.remove(); chat.rows.delete(row.key); }
+    if (cutoff !== undefined) chat.top=Math.max(chat.top ?? cutoff,cutoff);
     const kept=ordered.filter(row=>chat.rows.has(row.key));
     classify(kept,chat);
     place($('messages'),kept.map(row=>row.node));
@@ -873,7 +879,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneFirst,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=⤒ First: the desktop's fromStart on the phone. Rebinds the conversation on screen (the Manager, or a viewed session) with a fresh chat that reads ONE page from fromSeq 0 (bounded like any page; the first 80 prose rows kept) and holds still, scrolled to the top, so the opening prompt can be copied; ↓ Latest (phoneLatest) rebinds the ordinary live tail.,
+  //   comment=⤒ First: the desktop's fromStart on the phone. Rebinds the conversation on screen (the Manager, or a viewed session) with a fresh chat that reads ONE page from fromSeq 0 (bounded like any page) and holds still, scrolled to the top, so the opening prompt can be copied; scrolling down past its end loads the next pages (phonePage) until the newest, where it becomes the live tail; ↓ Latest (phoneLatest) rebinds the ordinary live tail at once.,
   // ]
   async function phoneFirst() {
     if (!rebindShown()) return;
@@ -893,9 +899,108 @@ const phoneManager = (() => {
   function followCheck() {
     // Near the end counts as following, except while the thumb strip drives the conversation: there only the very end
     // does (within the pixel a scroller may snap), so the poll's follow never pulls a drag back as it leaves the newest message.
-    const n=$('conversation'); state.follow=!shown()?.start && n.scrollHeight-n.clientHeight-n.scrollTop<(state.stripDriving ? 2 : 32);
+    const n=$('conversation'), chat=shown(); state.follow=!chat?.start && n.scrollHeight-n.clientHeight-n.scrollTop<(state.stripDriving ? 2 : 32);
     if (state.follow) seen().seenAll(); // reaching the end has shown everything
-    offerLatest(shown());
+    if (state.follow && chat) chat.keep=null; // back at the newest: the earlier pages loaded above may go again
+    offerLatest(chat);
+  }
+  // @beacon[
+  //   id=opc-pane@phonePage,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Scrolling past either end of what is loaded reads the next batch that way, so no stretch of a long conversation is out of reach (the desktop's loadOlder/loadNewer on the phone; edgePage is the trigger). Up: the rows just above the oldest one on screen, by position (fromSeq, stepping on until they meet it), placed above with the reading position anchored; the live tail then keeps them (chat.keep) until Dan follows the newest again. Down, after ⤒ First or a turn opened from View: the rows after the newest loaded, by position; past the conversation's last row the view becomes the live tail (that page's delta cursor), everything loaded kept. One read at a time, serialized with the poll's; rows it loads count as seen; a failed read says so and the next scroll retries.,
+  // ]
+  async function phonePage(direction) {
+    const chat=shown();
+    if (!chat || chat.paging || !chat.loaded || chat.readError || !chat.sessionRef || !chat.scopeRef) return 0;
+    if (direction < 0 ? !(chat.top > 0) : !(chat.start && Number.isSafeInteger(chat.hi))) return 0;
+    chat.paging=true;
+    try {
+      for (let i=0; chat.busy && i<400; i++) await delay(25);  // the poll's read in flight finishes first
+      if (shown() !== chat || chat.busy) return 0;
+      chat.busy=true;
+      try {
+        notice(direction < 0 ? 'Loading earlier messages…' : 'Loading later messages…',false,'read-status');
+        const added=direction < 0 ? await pageEarlier(chat) : await pageLater(chat);
+        if (shown() === chat) notice(chat.start ? (chat.from ? 'The turn you came from · ↓ Latest returns to the newest.' : 'First messages · ↓ Latest returns to the newest.') : '',false,'read-status');
+        return added;
+      } finally { chat.busy=false; }
+    } catch (e) {
+      if (shown() !== chat) return 0;
+      if (RESYNC.has(e.code)) await resyncChat(chat,e.message);
+      else notice((direction < 0 ? 'Earlier' : 'Later')+' messages unavailable: '+e.message+' · scroll again to retry',true,'read-status');
+      return 0;
+    } finally { chat.paging=false; }
+  }
+  // One page by position, checked like the poll's pages; null once the conversation on screen changed.
+  async function pageAt(chat, fromSeq) {
+    const data=await request(chat.reader.events(chat,{fromSeq,...(chat.fileEpoch ? {fileEpoch:chat.fileEpoch} : {})}),undefined,{backend:chat.reader.backend});
+    if (shown() !== chat) return null;
+    if (!chat.reader.same(chat,data)) throw new Error('Conversation '+(chat.viewer ? '' : 'Manager ')+'identity mismatch');
+    if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { const e=new Error('conversation epoch changed'); e.code='stale-epoch'; throw e; }
+    if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
+    return data;
+  }
+  const PAGE_ROWS=100;  // the readers' page bound
+  // The batch just above the oldest row on screen, read whole before any of it is shown (a page can stop short of its
+  // bound), so the window never has a gap; a batch of rows that show nothing (tool results) reads on to the next one.
+  async function pageEarlier(chat) {
+    for (let batch=0; batch<20 && chat.top > 0; batch++) {
+      const end=chat.top, from=Math.max(0,end-PAGE_ROWS), events=[];
+      let at=from;
+      while (at < end) {
+        const data=await pageAt(chat,at); if (!data) return 0;
+        const rows=data.events.filter(e=>Number.isSafeInteger(e.seq) && e.seq >= at && e.seq < end);
+        if (!rows.length) break;
+        events.push(...rows); at=rows.at(-1).seq+1;
+      }
+      if (at < end) throw new Error('the rows above did not come back whole');  // the history changed under it: no gap, never spin
+      const anchor=readingAnchor();
+      if (!chat.start) chat.keep=from;  // the live tail keeps them while Dan reads up here
+      chat.top=from;
+      const touched=applyEvents(chat,events);
+      keepAnchor(anchor); trackRows(touched,false); offerLatest(chat);
+      if (touched.length) return touched.length;
+    }
+    return 0;
+  }
+  // The page after the newest row loaded (⤒ First's window); at the conversation's end the view joins the live tail.
+  async function pageLater(chat) {
+    const from=chat.hi+1, data=await pageAt(chat,from); if (!data) return 0;
+    const events=data.events.filter(e=>Number.isSafeInteger(e.seq) && e.seq >= from);
+    const anchor=readingAnchor();
+    if (events.length) chat.hi=Math.max(...events.map(e=>e.seq));
+    const touched=applyEvents(chat,events);
+    keepAnchor(anchor); trackRows(touched,false);
+    if (data.status !== 'indexing' && data.deltaCursor && (!events.length || (data.rowsAhead ?? data.hasMore) === false)) {
+      // The newest row is on screen: from here this is the live tail, read on by its delta, every loaded row kept until
+      // Dan follows the newest. The rows that arrive later while he reads above are new to him.
+      Object.assign(chat,{start:false,from:undefined,delta:data.deltaCursor,next:null,seek:false,keep:chat.top});
+      $('first').setAttribute('aria-pressed','false');
+      followCheck();
+    }
+    offerLatest(chat);
+    return touched.length;
+  }
+  // The row at the top of the conversation and where it sits, so rows placed above it leave the reading position.
+  function readingAnchor() {
+    const top=$('conversation').getBoundingClientRect().top;
+    for (const node of $('messages').children) { const r=node.getBoundingClientRect(); if (r.bottom > top) return {node,y:r.top-top}; }
+    return null;
+  }
+  function keepAnchor(anchor) {
+    if (!anchor?.node.isConnected) return;
+    const box=$('conversation');  // whole pixels: WebKit drops a scroll position's fraction
+    box.scrollTop=Math.round(box.scrollTop+anchor.node.getBoundingClientRect().top-box.getBoundingClientRect().top-anchor.y);
+  }
+  // Only Dan's own scrolling pages (a touch, the wheel, keys, the thumb strip), never the page's own scroll writes;
+  // a touch pushing against an end pages even where no scroll event comes.
+  const EDGE_PX=480, INTENT_MS=3000;
+  function edgePage() {
+    const chat=shown(), n=$('conversation');
+    if (!chat || chat.paging || state.view !== 'chat' || (!state.stripDriving && performance.now()-state.scrollIntent > INTENT_MS)) return;
+    if (n.scrollTop < EDGE_PX && chat.top > 0) void phonePage(-1);
+    else if (chat.start && n.scrollHeight-n.clientHeight-n.scrollTop < EDGE_PX) void phonePage(1);
   }
   // The rows' seen-ness (seen-latest.js), one tracker for the conversation scroller whatever it shows.
   // A final reply is classify's m-final (prose, settled, no tool call after it before your next message).
@@ -942,7 +1047,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll, while First holds one opening page. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, and reading never changes Send targeting.,
+  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll, while First reads one opening page (phonePage loads the pages on either side of the window as Dan scrolls); it keeps the window's positions (top/hi), and while Dan reads above the newest the tail's trim holds still. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, and reading never changes Send targeting.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -977,8 +1082,11 @@ const phoneManager = (() => {
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
       chat.tailChain=fromTail && !!chat.next;
       const scroll=$('conversation'), top=scroll.scrollTop;
-      const touched=applyEvents(chat,[...data.events,...(data.eventUpdates || [])],data.summaryUpdates || []);
       const positions=data.events.map(e=>e.seq).filter(Number.isSafeInteger);
+      if (positions.length) { chat.top=Math.min(chat.top ?? Infinity,...positions); chat.hi=Math.max(chat.hi ?? -1,...positions); }
+      // Read above the newest, the window holds still: the tail's trim waits until Dan follows it again (followCheck).
+      if (!state.follow && !chat.start && chat.keep === null && chat.top !== null) chat.keep=chat.top;
+      const touched=applyEvents(chat,[...data.events,...(data.eventUpdates || [])],data.summaryUpdates || []);
       const previousLo=chat.lo;
       if (positions.length) chat.lo=Math.min(chat.lo ?? Infinity,...positions);
       // An earlier read need only reach the tail already seen, not scan it again.
@@ -1932,7 +2040,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell opens with the text box and its buttons at the bottom of the screen and keeps them there as the keyboard, the box or its status change, until a drag or a touch moves away; a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back. A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
+  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell comes on in the task after the box's focus, never inside it: a tap places its caret after the focus event, at the finger's point in the layout as it is then, and the shell narrowing the box first rewrapped its text and put the caret lines above the tap. Narrowed or widened, the box keeps its text in place (at its end when the caret or its scroll was there). The shell opens with the text box and its buttons at the bottom of the screen and keeps them there as the keyboard, the box or its status change, until a drag or a touch moves away; a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back. A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -1952,13 +2060,25 @@ const phoneManager = (() => {
     }
     // The shell is on while the text box has focus in the combined view (not maximized, not a read-only view); it opens at home.
     function sync(focused) {
-      document.body.dataset.thumb=focused && !state.viewing ? 'on' : '';
+      keepDraftText(()=>{ document.body.dataset.thumb=focused && !state.viewing ? 'on' : ''; });
       const on=focused && !state.viewing && !state.maximized;
       if (on === shell) return;
       shell=on; stop(); stripLog?.record(on ? 'shell-on' : 'shell-off');
       if (on) goHome();
     }
-    box.addEventListener('focus',()=>{ if (!shell) pageScroll=window.scrollY; sync(true); });
+    // The shell narrows the text box for the strip (and widens it after), so its lines rewrap: the box keeps its text
+    // where it was, at its end when the caret or the scroll was there, else the same share of it scrolled past.
+    function keepDraftText(change) {
+      const room=()=>Math.max(0,box.scrollHeight-box.clientHeight), before=room(), at=box.scrollTop;
+      const end=box.selectionEnd === box.value.length || (before > 0 && before-at < 2);
+      change();
+      const after=room();
+      if (after !== before) box.scrollTop=end ? after : before ? Math.round(at*after/before) : 0;
+    }
+    // A tap that focuses the box places its caret only after this handler, at the finger's point in the layout as it is
+    // then. Switching the shell on here narrowed the box first, so the rewrapped text put an earlier line under the finger
+    // and the caret landed lines above the tap. The shell comes on in the next task instead, once the tap is complete.
+    box.addEventListener('focus',()=>{ if (!shell) pageScroll=window.scrollY; setTimeout(()=>sync(document.activeElement === box),0); });
     box.addEventListener('blur',()=>{ const was=shell; sync(false); if (was && pageScroll) window.scrollTo(0,pageScroll); });
     // One continuous scroll through the combined view read as one document (+ toward the text box, − toward the oldest
     // message): the shell first brings the chat to fill the screen, then the conversation scrolls to its end, then the
@@ -2170,7 +2290,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
   // ]
   async function phoneStart() {
     try {
@@ -2227,7 +2347,12 @@ const phoneManager = (() => {
       catch (e) { notice('Dictionary not saved: '+e.message,true,'setup-status'); }
     });
     $('import').addEventListener('change',importSettings);
-    $('conversation').addEventListener('scroll',followCheck,{passive:true});
+    // Scrolling near either end of what is loaded reads the next batch that way (phonePage), on Dan's own scrolling only.
+    const conversation=$('conversation'), intent=()=>{ state.scrollIntent=performance.now(); };
+    for (const kind of ['touchstart','touchend','wheel','pointerdown']) conversation.addEventListener(kind,intent,{passive:true});
+    conversation.addEventListener('keydown',event=>{ if (['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(event.key)) intent(); });
+    conversation.addEventListener('touchmove',()=>{ intent(); edgePage(); },{passive:true});
+    conversation.addEventListener('scroll',()=>{ followCheck(); edgePage(); },{passive:true});
     // Outdoor glare mode (glare.js) grows the text: a conversation following its newest message keeps following it.
     window.addEventListener('opc-glare',()=>{if (state.follow) { const n=$('conversation'); n.scrollTop=n.scrollHeight; }});
     document.addEventListener('selectionchange',()=>eachTool(call=>{if (call.deferred) paintTool(call);}));

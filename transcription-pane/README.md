@@ -1728,10 +1728,20 @@ tap it. It turns **red** (the final-answer red) while at least one unseen row be
 whatever the newest row is, and pulses as it turns; tool turns alone keep it amber, so a doorbell
 round still at work reads amber and a finished one red. Final-ness is judged at every repaint, so a
 reply still streaming, or prose a tool call then follows, never holds it red. The same on the desktop viewer, in ☀ glare mode, and with no layout shift. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
-conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page, its first
-80 prose messages) and holds it still at the top, so the startup prompt can be copied with its ⧉;
-it never follows that page's continuation, and **↓ Latest** reopens the live newest window.
-Scrolling up does not load earlier pages. Opened views keep their state while polling. Neither tool bodies nor
+conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page) and holds it
+still at the top, so the startup prompt can be copied with its ⧉; **↓ Latest** reopens the live
+newest window. **Scrolling past either end of what is loaded reads the next batch that way**, as
+on the desktop, so no stretch of a long conversation is out of reach (`phonePage` in `m.js`; the
+readers already page by position, so the server is unchanged). Near the top: the 100 rows just
+above the oldest one on screen, by position (`fromSeq`, stepping on when a byte-bounded page stops
+short), placed above without moving what you are reading, on back to the very first message. Near
+the bottom of ⤒ First's window (or of a turn opened from View): the rows after the newest loaded;
+at the conversation's last row the view becomes the live tail again (⤒ First released, new rows
+arriving below). Only your own scrolling pages (a touch, the wheel, keys, the thumb strip), never
+the page's own scroll writes. The live tail keeps its newest 80 prose turns while it follows; while
+you read above the newest nothing above is trimmed, and the earlier pages you loaded stay until
+you are back at the newest (then they may go, and scrolling up reads them again). Rows loaded this
+way count as seen. Opened views keep their state while polling. Neither tool bodies nor
 thinking enter Refine context. Task/result carrier rows are not duplicate replies.
 
 The phone loads the existing **`/tool-preview-core.js`**, now served under the **same origin policy
@@ -1872,8 +1882,13 @@ The combined view has the same way out over the whole screen. While the text box
 keyboard is up), the page stops scrolling as a document: it becomes a frame over exactly the
 visible screen that scrolls inside (the views, the chat one screen tall, the text box and its
 buttons, the setup below and some extra room), and a thumb-wide strip runs down its right edge; the
-content narrows so the strip covers nothing. The frame opens with the text box and its buttons at
-the bottom of the screen and keeps them there as the keyboard settles or the box grows. A drag on
+content narrows so the strip covers nothing. The frame comes on in the task after the text box
+gains focus, never inside the focus event: a tap places its caret after that event, at the
+finger's point in the layout as it is then (WebKit), so narrowing the box first rewrapped its text
+under the finger and the caret landed lines above the tap. Narrowed or widened, the box keeps its
+text where it was (at its end when the caret or its scroll was there). The frame opens with the
+text box and its buttons at the bottom of the screen and keeps them there as the keyboard settles
+or the box grows. A drag on
 the strip is one continuous scroll through the whole view: toward the top it brings the chat up to
 fill the screen, then scrolls the conversation's history up to its oldest loaded message, then
 shows the rows above; toward the bottom the same in reverse, back to the newest message and the
@@ -1987,8 +2002,8 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all nineteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
-stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
+`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all twenty-two `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
 covers user/assistant tables/lists/code, malicious HTML/links, plain streaming to
@@ -2041,6 +2056,16 @@ read-only (their readers and role labels, tool bodies from each backend's tool-r
 ↓ Latest, a refused other-execution page, the resync after re-issued handles, a message from anywhere
 else ignored; a Claude Write's and an OpenCode multi-file patch's Diff, an OpenCode write's label), while the Manager's draft, selection and Send stay untouched until its chip brings it back; a handle tapped in Chat
 and one opened from the Programs frame open the View tab (first load by `?handle=`, a loading or loaded View page asked to render it).
+`phone-paging.html` loads the actual `/m` page against a positional reader (a 450-row conversation, ≤100-row pages, deltas):
+the cold tail; a scroll the page made itself reading nothing; a touch near the top reading the 100 rows above, the row being
+read kept in place; pushing on to the very first message with every row on screen and nothing read past it; a live row
+arriving meanwhile (earlier pages kept, the badge new); ↓ Latest letting them go and scrolling up reading them again; a
+byte-bounded page stepping on without a gap; ⤒ First paging down through the middle to the end and joining the live tail
+(its delta read next); and a turn opened from View paging both ways. `phone-caret.html` taps the actual `/m` text box for
+real at the end of a long draft scrolled to its end: the caret lands in the last paragraph; nothing narrows the box during
+the focus event (WebKit places the caret after it; Chrome resolves the click earlier and cannot show the jump itself, so this
+is the decisive check); then the shell comes on with the caret unmoved and the box still at its end (Chrome's scroll
+anchoring is off on the box there, as Safari has none).
 `handle-links.html` runs the actual `handle-links.js` on pane markup (prose from the actual message renderer under
 `sessions.css`, a tool-bar `<button>`, a `<summary>`, a `<pre>`, highlight.js tokens, a pressable row, a link, a text box):
 exactly the handles decorated, the rendered DOM unchanged, hits at each handle and none past a line's end, a click/tap
