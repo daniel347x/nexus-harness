@@ -34,7 +34,7 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   assert.deepEqual(f.addedGlobals, ['opcRefineCore']);
   assert.equal(Object.isFrozen(f.core), true);
   assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'callOnce', 'callWithRetry', 'estimateAnthropicCost',
-    'incompleteResponse', 'protectedBlock', 'readAnthropicStream', 'refineOutputPolicy', 'responseText', 'thinkClampFor'].sort());
+    'incompleteResponse', 'protectedBlock', 'readAnthropicStream', 'refineOutputPolicy', 'responseText', 'THINK_LEVELS', 'thinkClampFor'].sort());
   assert.deepEqual(f.effects, []);
 });
 
@@ -195,4 +195,30 @@ test('overlapping standalone Anthropic calls keep their buffers, text and costs 
   const results = await Promise.all([run('first 你好'), run('second 😀')]);
   assert.deepEqual(results.map(r => r.text), ['first 你好', 'second 😀']);
   assert.equal(results[0].cost, results[1].cost); assert.deepEqual(f.effects, []);
+});
+
+test('xhigh and max reach every provider under the API names; fixed-budget and 4.6 Claude models get a level they accept', async () => {
+  const f = standalone();
+  assert.deepEqual([...f.core.THINK_LEVELS], ['low', 'medium', 'high', 'xhigh', 'max']);
+  const sent = async (provider, model, thinking) => {
+    let body; await f.core.callOnce(settings({ provider, model, thinking, fetch: async (_url, options) => {
+      body = JSON.parse(options.body);
+      return provider === 'anthropic' ? streamResponse(messageEvents(goodAnthropic('clean'))) : { ok: true, json: async () => goodJSON('clean') };
+    } }));
+    return body;
+  };
+  for (const lvl of ['xhigh', 'max']) {
+    const b = await sent('anthropic', 'claude-opus-5-5', lvl);
+    assert.equal(b.thinking.type, 'adaptive'); assert.equal(b.output_config.effort, lvl); assert.equal(b.max_tokens, 8192);
+    assert.equal((await sent('openrouter', 'anthropic/claude-opus-5.5', lvl)).reasoning.effort, lvl);
+    for (const model of ['deepseek-ai/DeepSeek-V4', 'Qwen/Qwen4-235B', 'zai-org/GLM-5.3', 'moonshotai/Kimi-K3']) {
+      assert.equal((await sent('deepinfra', model, lvl)).reasoning_effort, lvl);
+    }
+  }
+  assert.equal((await sent('anthropic', 'claude-opus-4-6', 'xhigh')).output_config.effort, 'high');
+  assert.equal((await sent('anthropic', 'claude-sonnet-4-6', 'max')).output_config.effort, 'max');
+  const fixed = await sent('anthropic', 'claude-sonnet-4-5', 'max');
+  assert.deepEqual(fixed.thinking, { type: 'enabled', budget_tokens: 49152 }); assert.equal(fixed.max_tokens, 8192 + 49152);
+  assert.equal((await sent('anthropic', 'claude-sonnet-4-5', 'xhigh')).thinking.budget_tokens, 32768);
+  assert.deepEqual(f.effects, []);
 });

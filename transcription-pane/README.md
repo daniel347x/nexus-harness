@@ -1272,8 +1272,16 @@ the newly selected model's allowed range fails visibly, never silently clamps or
 The cap is a maximum, not a request to generate that many tokens; actual generated tokens cost money. It is not
 guaranteed usable text: adaptive Claude/OpenRouter/DeepInfra reasoning can share it. For
 older fixed-budget Claude thinking, the selected text allowance is added to the existing thinking budget
-(4096/10240/20480). Providers may reject unsupported budgets; that preserves the original. There is no automatic
+(4096/10240/20480/32768/49152 for low…max). Providers may reject unsupported budgets; that preserves the original. There is no automatic
 limit-escalation/retry/continuation spending. Rejected/incomplete provider output can still incur a charge.
+
+**Thinking levels** (desktop ⚙ `thinking`, phone Setup `Thinking`) are the API's names: low, medium, high, xhigh,
+max; the default stays medium. Anthropic adaptive models get `output_config.effort` as chosen (Opus/Sonnet 4.6 have
+no xhigh, so it is sent as high). OpenRouter `reasoning.effort` and DeepInfra `reasoning_effort` both accept xhigh and
+max (OpenRouter maps a level a model lacks to its nearest); the per-family clamp only reshapes low/medium/high. On
+OpenRouter, xhigh/max reserve about 95% of the output cap for reasoning, so raise the cap there or expect a visible
+limit failure. The PC's initial Refine deadline is 2 min, 4 min at xhigh and 6 min at max (+30s still adds); the phone
+has no deadline. Higher levels think longer and cost more: thinking tokens bill as output.
 
 **Anthropic direct now requests `stream: true` internally**, including older Claude models. SSE is buffered in
 memory, **never streamed into the box or result clipboard**. Only a completed message with closed content blocks,

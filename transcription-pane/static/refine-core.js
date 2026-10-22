@@ -16,6 +16,9 @@
       ? { defaultTokens: 128000, maxTokens: 128000 }
       : { defaultTokens: MAX_TOKENS, maxTokens: 65536 };
   }
+  // The Refine thinking choices, lowest first; the API's own names. Both routers accept xhigh/max in their enum
+  // (OpenRouter maps a level a model lacks to its nearest), so the routed clamp below only reshapes low/medium/high.
+  const THINK_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
   function thinkClampFor(model, level) {
     const m = String(model || '').toLowerCase();
     if (/qwen/.test(m)) return level === 'high' ? 'xhigh' : level;
@@ -226,7 +229,7 @@
   //   id=opc-pane@callOnce,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared explicit-settings provider request with buffered terminal completion and costs; optional caller deadline is reread on every tick and signal-only callers have no deadline.,
+  //   comment=Shared explicit-settings provider request with buffered terminal completion and costs; thinking low..max maps to each provider's level (fixed budgets on older Claude, xhigh->high on 4.6); optional caller deadline is reread on every tick and signal-only callers have no deadline.,
   // ]
   async function callOnce(options) {
     const { provider: p, model, apiKey, system, user, thinking: lvl = 'medium',
@@ -264,12 +267,13 @@
       const b = { model, max_tokens: outputTokens, stream: true, system, messages: [{ role: 'user', content: user }] };
       const m = String(model).toLowerCase();
       if (/claude-3|claude-(opus|sonnet|haiku)-4-[0-5](?![0-9])/.test(m)) {
-        const budget = { low: 4096, medium: 10240, high: 20480 }[lvl] || 10240;
+        const budget = { low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 49152 }[lvl] || 10240;
         b.thinking = { type: 'enabled', budget_tokens: budget };
         b.max_tokens += budget; // reserve the selected text allowance separately from fixed thinking
       } else {
         b.thinking = { type: 'adaptive' };
-        b.output_config = { effort: lvl };
+        // Opus/Sonnet 4.6 accept max but not xhigh: step down to high rather than draw a 400.
+        b.output_config = { effort: lvl === 'xhigh' && /claude-(opus|sonnet)-4-6(?![0-9])/.test(m) ? 'high' : lvl };
       }
       const resp = await transport(ENDPOINT.anthropic, {
         method: 'POST', signal: ctrl.signal,
@@ -322,6 +326,6 @@
   }
 
   globalThis.opcRefineCore = Object.freeze({ buildRequest, callOnce, callWithRetry,
-    refineOutputPolicy, thinkClampFor, protectedBlock, responseText, incompleteResponse,
+    refineOutputPolicy, thinkClampFor, THINK_LEVELS, protectedBlock, responseText, incompleteResponse,
     readAnthropicStream, estimateAnthropicCost });
 })();

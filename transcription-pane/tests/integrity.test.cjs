@@ -54,6 +54,17 @@ test('normal provider output applies; explicit overrides and generic/fixed-think
   await p.api.refine(); assert.equal(p.requests[0][1].max_tokens, 8192 + 10240);
 });
 
+test('PC max/xhigh thinking reaches the request with a longer initial deadline; an unknown stored level falls back to medium', async () => {
+  for (const [lvl, ms, sentAs] of [['max', 360000, 'max'], ['xhigh', 240000, 'xhigh'], ['high', 120000, 'high'], ['huge', 120000, 'medium']]) {
+    let left = null;
+    const p = pane({ response: anth(), fetchHook: ctx => { left = ctx.api.state.refineTimeoutEnd - Date.now(); } });
+    p.storage.set('refine_think_level', lvl); p.box.value = 'original';
+    await p.api.refine(); assert.equal(p.box.value, 'cleaned');
+    assert.equal(p.requests[0][1].output_config.effort, sentAs);
+    assert.ok(left > ms - 10000 && left <= ms, lvl + ' deadline ' + left);
+  }
+});
+
 test('cancellation during context/provider and error keep original; cancel does not apply late success', async () => {
   const p = pane({ response: anth(), fetchHook: ctx => { ctx.api.state.refineAbort.reason_ = 'user'; ctx.api.state.refineAbort.abort(); } });
   p.box.value = original; await p.api.refine();

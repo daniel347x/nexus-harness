@@ -836,6 +836,7 @@
       refine_total_cost:'999',pane_draft:'WRONG'});el('import').dispatchEvent(new w.Event('change'));
     check('one-paste import persists browser key/model/dictionary, ignores PC draft and costs',phoneFixture.store.get('refine_openrouter_api_key')==='offline-not-a-key'&&
       phoneFixture.store.get('refine_openrouter_model')==='fixture/model'&&phoneFixture.store.get('refine_dictionary').includes('buildContext')&&phoneFixture.store.get('pane_draft')==='PC draft'&&phoneFixture.store.get('refine_total_cost')==='PC cost');
+    check('phone Refine thinking offers low through max, the API names',[...el('thinking').options].map(o=>o.value).join()==='low,medium,high,xhigh,max');
     edit('  alpha bravo charlie one two three buildContext  \n');
     await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));
     const provider=phoneFixture.providers.at(-1),built=phoneFixture.builder;

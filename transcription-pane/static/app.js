@@ -858,7 +858,9 @@ function getModels(p) {
   return PROVIDERS[p].models.slice();
 }
 function getModel(p) { const m = ls.get(K.model[p]); const list = getModels(p); return m && list.includes(m) ? m : list[0]; }
-function getThink() { const v = ls.get(K.think, 'medium'); return ['low', 'medium', 'high'].includes(v) ? v : 'medium'; }
+function getThink() { const v = ls.get(K.think, 'medium'); return opcRefineCore.THINK_LEVELS.includes(v) ? v : 'medium'; }
+// The higher levels think longer before the first word: give them a longer initial Refine deadline (+30s still adds).
+function refineDeadlineMs(level = getThink()) { return { xhigh: 240000, max: 360000 }[level] || 120000; }
 function refineOutputPolicy(p, model) {
   return opcRefineCore.refineOutputPolicy(p, model);
 }
@@ -960,7 +962,7 @@ async function callWithRetry(p, model, apiKey, system, user, ctrl) {
 
 function showRefineRunning(ctrl) {
   const slot = $('refine-slot');
-  slot.innerHTML = '<button id="cancel-btn" class="btn btn-cancel">⏹ Cancel <span id="countdown">2:00</span></button> '
+  slot.innerHTML = '<button id="cancel-btn" class="btn btn-cancel">⏹ Cancel <span id="countdown">' + Math.floor(refineDeadlineMs() / 60000) + ':00</span></button> '
     + '<button id="plus30-btn" class="btn btn-quiet">+30s</button>';
   $('cancel-btn').onclick = () => { ctrl.reason_ = 'user'; ctrl.abort(); };
   $('plus30-btn').onclick = () => { state.refineTimeoutEnd += 30000; };
@@ -983,7 +985,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s; retain context and 256 KiB selection-side guards plus full-original recovery and apply only complete output into unchanged input.,
+//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); retain context and 256 KiB selection-side guards plus full-original recovery and apply only complete output into unchanged input.,
 // ]
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
@@ -1001,7 +1003,7 @@ async function refine() {
   if (!retainOriginal(full, 'Refine')) return;
   const ctrl = new AbortController();
   state.refineAbort = ctrl;
-  state.refineTimeoutEnd = Date.now() + 120000;
+  state.refineTimeoutEnd = Date.now() + refineDeadlineMs();
   box.readOnly = true; $('send-btn').disabled = true;
   showRefineRunning(ctrl);
   const t0 = Date.now();
