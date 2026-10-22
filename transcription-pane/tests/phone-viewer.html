@@ -279,6 +279,29 @@
     const shown=await w.opcRevealSession('s:cc-'+uuid8('e'));
     check('opcRevealSession brings Programs up and shows that row there (opened, in view, flashed)',api.state.view==='programs'&&shown===true&&
       !!pd.querySelector('.session-item.reveal-flash')?.textContent.includes('the Read chips'));
+    // A handle in a conversation turn: the turn travels with it (View roots its history there); Show in conversation returns to it.
+    el('view-chat').click();await sleep(30);
+    const answer=[...el('messages').querySelectorAll('article.m-row')].find(a=>a.textContent.includes('MANAGER_ANSWER'));
+    const span=d.createElement('span');span.textContent=' see [ap:TURNM1] here';answer.querySelector('.m-prose').append(span);answer.scrollIntoView({block:'center'});await sleep(120);
+    const origins=[];frameG.contentWindow.opcGlimpseView={openHandle:(h,how,origin)=>{opened.push(h);origins.push(origin);return Promise.resolve(true);}};
+    const tr=d.createRange();tr.setStart(span.firstChild,5);tr.setEnd(span.firstChild,16);const tb=tr.getBoundingClientRect(),tx=tb.left+tb.width/2,ty=tb.top+tb.height/2,tt=d.elementFromPoint(tx,ty);
+    for(const type of ['pointerdown','pointerup'])tt.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,clientX:tx,clientY:ty,pointerId:8,isPrimary:true,pointerType:'touch',button:0,buttons:type==='pointerup'?0:1}));
+    tt.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true}));
+    const turn=origins.at(-1)?.turn;
+    check('a handle tapped in a Manager\'s message carries its turn: the Manager, the row\'s position and UUID, assistant',opened.at(-1)==='[ap:TURNM1]'&&turn?.session.kind==='manager'&&
+      turn.session.executionId===selected&&turn.seq===2&&turn.uuid==='u-2'&&turn.kind==='assistant'&&api.state.view==='glimpse');
+    el('conversation').scrollTop=0;
+    const back=await w.opcShowTurn(turn);
+    check('Show in conversation: Chat again, that turn in view and flashed',back===true&&api.state.view==='chat'&&answer.classList.contains('m-flash')&&
+      answer.getBoundingClientRect().bottom>el('conversation').getBoundingClientRect().top&&answer.getBoundingClientRect().top<el('conversation').getBoundingClientRect().bottom);
+    const cTurn={session:{kind:'viewer',title:'⚡ Phone viewer',label:'Conductor',descriptor:{backend:'claude',sessionRef:'session-c',scopeRef:'main-c',executionId:'cc-'+uuid8('c'),
+      uuid:uuid8('c'),source:'host',title:'⚡ Phone viewer',label:'Conductor'}},seq:1,uuid:'u-1',role:'user',kind:'user'};
+    const readsBefore=reqs('/api/claude/events?sessionRef=session-c').length;
+    const back2=await w.opcShowTurn(cTurn);
+    check('a turn of another session: it opens read-only, the page around the turn is read from its position (one held page), the turn flashed',back2===true&&
+      api.state.viewing?.label==='Conductor'&&reqs('/api/claude/events?sessionRef=session-c').slice(readsBefore).some(([u])=>/fromSeq=0/.test(u))&&
+      !!el('messages').querySelector('article.m-row.m-flash')?.textContent.includes('Start unit one.')&&el('read-status').textContent.startsWith('First messages'));
+    el('managers').querySelector('.m-viewer-close').click();await until(()=>!api.state.viewing,'back to the Manager after the turn');
     el('view-chat').click();
     check('only phone and sidebar reads were made, all GET but the one Send; no inspector, context, control or /oc/ route; no errors ['+fx.errors.join('; ')+']',
       fx.errors.length===0&&[...fx.requests,...fx.programRequests].every(([u,m])=>m==='GET'||u==='/api/claude/send')&&

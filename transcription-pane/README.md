@@ -1538,6 +1538,13 @@ Strip and sheet cards are whole targets: handles inside them are not decorated (
 - **A program's root:** `[ap:CORE]`, which every Conductor works on; the Conductor rows show it as `[ap:CORE]-NNN`.
 - **A plain handle:** its id (a UUID as its 8 hex) and the node's name.
 - **A pick:** what was chosen (Dock, Slice group, Parcel or Estate).
+- **A conversation turn** (a handle tapped in Chat, the Manager's or a read-only viewed session's): `💬 ‹the session's
+  name› · assistant · 11:02` (or your message, thinking, a tool's input or output), the handle and node name below.
+  `m.js` (`turnAt`) records it at tap time: the session, the row's position (`seq`) and UUID, the kind and, in a tool,
+  input or output. Its pop-up's **Show in conversation** (`opcShowTurn` → `phoneShowTurn`) brings Chat back on that
+  session (its Manager chip, or the viewed session reopened), reads the page around the turn from its position when
+  it is not on screen (⤒ First's one held page, starting 20 rows before it; ↓ Latest returns to the newest), scrolls it
+  into view and flashes it. A tool turn opens at the input or output it came from. Kept like the other roots.
 
 **Tapping the root widget opens its pop-up.**
 - **Show** returns to the root, history kept.
@@ -2045,6 +2052,7 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
 - **the strip and the sheet:** no handles inside them;
 - **the pop-up:** two cards, the tapped one first; a live handle rerooting with its session active; a line asking to be
   shown in Programs; Show;
+- **the turn root:** its card, Show in conversation handing the turn back, and a reload keeping it;
 - **storage and reload:** a reload restoring the same entry; a `?handle=…&from=…&active=…` start; the 50-entry bound;
   a corrupt store set aside;
 - **layout:** 390 px and glare.
@@ -2052,7 +2060,8 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
 `view-history.test.cjs` pins its handle identity, entry names and position cleaning. `phone-programs.html` and
 `phone-viewer.html` add each row's handle at its left, `programPosition` (two sessions on one socket, a program root,
 the forest), where a tap came from, the reveal (filter reset, ancestors, in view, flash, no glance), and `/m` answering
-both through its Programs frame.
+both through its Programs frame. `phone-viewer.html` also taps a handle in a Manager's message (its turn travels with
+it) and shows a turn again, on screen and in another session read from its position.
 `glimpse-view.html` loads the actual View page (`static/glimpse.html`/`.js`/`.css`) with the extension's actual
 marked 15, KaTeX, initializer and `glimpse-md-render.js/.css`, which the fixture server's test-only `/nexus-md/` alias
 serves from the NEXUS checkout in `NEXUS_MD_CHECKOUT`, else `pane-glimpse.json`, else NEXUS main (it says so loudly

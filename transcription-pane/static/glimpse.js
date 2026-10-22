@@ -356,7 +356,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseOpenHandle,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…): a fresh history rooted at it, read as Node unless told otherwise; origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket, {from:'outside', where} otherwise; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead.,
+  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…&turn=…): a fresh history rooted at it, read as Node unless told otherwise; origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket; {from:'outside', where, turn} for a conversation, turn being the conversation turn it was tapped in, which then roots the history; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead.,
   // ]
   function openHandle(handle, how = 'node', origin = null) {
     const h = String(handle || '').trim();
@@ -401,8 +401,8 @@ const glimpseView = (() => {
   // ]
   function glimpseStart() {
     checkAssets();
-    const position = aroundFn('opcProgramPosition'), reveal = aroundFn('opcRevealSession');
-    history = opcViewHistory.create({doc: document, storageKey: 'pane_view_history_v1:' + embed, render: renderEntry, position, reveal,
+    const position = aroundFn('opcProgramPosition'), reveal = aroundFn('opcRevealSession'), showTurn = aroundFn('opcShowTurn');
+    history = opcViewHistory.create({doc: document, storageKey: 'pane_view_history_v1:' + embed, render: renderEntry, position, reveal, showTurn,
       revealPlace: embed === 'desktop' ? 'the sidebar' : 'Programs'});
     $('dock').addEventListener('change', () => pick('dock'));
     $('group').addEventListener('change', () => pick('group'));
@@ -435,6 +435,7 @@ const glimpseView = (() => {
     if (asked?.get('handle')) {
       const origin = {from: asked.get('from') || 'outside'};
       for (const k of ['active', 'where']) if (asked.get(k)) origin[k] = asked.get(k);
+      try { const turn = JSON.parse(asked.get('turn') || 'null'); if (turn && typeof turn === 'object') origin.turn = turn; } catch (_) { /* no turn */ }
       void openHandle(asked.get('handle'), asked.get('how') || 'node', origin);
     } else { const again = history.restore(); if (again) void renderEntry(again); }
     return readCatalog();

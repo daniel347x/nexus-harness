@@ -17,6 +17,7 @@
   window.opcProgramPosition=async(handle,active)=>{fx.positions.push([handle,active]);const p=typeof fx.position==='function'?fx.position(handle,active):fx.position;if(!p)return null;
     const out=JSON.parse(JSON.stringify(p));out.cards.forEach(c=>c.active=c.id===active);out.cards.sort((a,b)=>Number(b.active)-Number(a.active));return out;};
   window.opcRevealSession=key=>{fx.reveals.push(key);return true;};
+  fx.turns=[];window.opcShowTurn=turn=>{fx.turns.push(turn);return Promise.resolve(true);};
   const line=(id,role,handle,name,status='')=>({id,key:'s:'+id,role,handle,name,status});
   const PROG={key:'p:TREE01',core:'TREE01',title:'MCI · single server',kind:'full',managerSession:'207',count:40,conductors:32};
   // A lead seat resumed under a later Conductor: two sessions on one socket, the one tapped (under -031) first.
@@ -170,6 +171,23 @@
     g('spec-box').open=true;g('spec').value='{"tags":["opc-pane"],"root":"25a49a99"}';g('spec-render').click();await settled();
     check('a spec sent as Parcel: a fresh root (the Dock\'s history wiped), ⌂ Parcel · the spec',hist.state.entries.length===1&&g('root').querySelector('.g-hcard-title').textContent==='⌂ Parcel'&&
       g('root').querySelector('.g-hcard-sub').textContent==='Parcel · {"tags":["opc-pane"],"root":"25a49a99"}');
+    // --- a conversation turn: the handle tapped in a Manager's message roots the history at that turn
+    const TURN={session:{kind:'manager',executionId:'cc-mgr-208',title:'Manager-Session-208',label:'Manager'},seq:41,uuid:'u-41',role:'assistant',kind:'assistant',
+      call:null,tool:null,part:null,time:Date.UTC(2026,9,22,15,2)/1000};
+    fx.position=()=>null;await api.openHandle('[ap:TURN01]','node',{from:'outside',where:'Chat',turn:TURN});await settled();
+    const clock=new Date(TURN.time*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+    check('a handle tapped in a conversation: the root is that turn — 💬 the session · assistant · its time, the handle and node name below',hist.root().kind==='turn'&&
+      g('root').querySelector('.g-hcard-title').textContent==='💬 Manager-Session-208 · assistant · '+clock&&
+      g('root').querySelector('.g-hcard-sub').textContent.startsWith('[ap:TURN01] · [ap:TURN01] 📋')&&g('root').dataset.kind==='turn');
+    await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();
+    g('root').click();
+    check('its pop-up: Show in conversation, where it was tapped; later entries unchanged',!g('pos-turn').hidden&&g('pos-title').textContent.startsWith('💬 Manager-Session-208')&&
+      g('pos-body').textContent.includes('tapped in the Manager\'s conversation · its assistant')&&hist.state.entries.length===2);
+    g('pos-turn').click();
+    check('Show in conversation hands the turn back to the page around (session, position, kind) and closes the pop-up',fx.turns.length===1&&fx.turns[0].seq===41&&
+      fx.turns[0].session.executionId==='cc-mgr-208'&&fx.turns[0].uuid==='u-41'&&g('pos').hidden);
+    await load();await settled();
+    check('a reload keeps the turn root',hist.root().kind==='turn'&&hist.root().turn.seq===41&&g('root').querySelector('.g-hcard-title').textContent.startsWith('💬 Manager-Session-208'));
     // --- reload: the same history, the same entry shown again (one render), the root's kind kept
     fx.position=TWO;await api.openHandle('[ap:SEAT01]','node',{from:'programs',active:'cc-seat-31',position:TWO});await settled();
     await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();await api.openFromPage('[ap:LINKB2]',{node:doc});await settled();

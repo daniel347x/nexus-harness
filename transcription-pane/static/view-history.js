@@ -43,6 +43,23 @@ const opcViewHistory = (() => {
     return {kind: pos.kind === 'program' ? 'program' : 'socket', program: program(pos.program), total: Number.isSafeInteger(pos.total) ? pos.total : cards.length, cards};
   }
   function clone(value) { return JSON.parse(JSON.stringify(value)); }
+  // The conversation turn a handle was tapped in (the page around records it): its session and the row's position,
+  // bounded; the page around takes it back to show that turn (opcShowTurn).
+  function cleanTurn(t) {
+    if (!t || typeof t !== 'object' || !Number.isSafeInteger(t.seq) || !t.session || typeof t.session !== 'object') return null;
+    try { const text = JSON.stringify(t); if (text.length > 4096) return null; } catch (_) { return null; }
+    const s = t.session;
+    return {seq: t.seq, uuid: str(t.uuid, 80), role: str(t.role, 20), kind: ['user', 'assistant', 'thinking', 'tool'].includes(t.kind) ? t.kind : 'assistant',
+      call: str(t.call, 120), tool: str(t.tool, 80), part: t.part === 'input' || t.part === 'output' ? t.part : null, time: Number.isFinite(t.time) ? t.time : null,
+      session: {kind: s.kind === 'viewer' ? 'viewer' : 'manager', executionId: str(s.executionId, 120), title: str(s.title, 200), label: str(s.label, 40),
+        descriptor: s.descriptor && typeof s.descriptor === 'object' ? clone(s.descriptor) : null}};
+  }
+  // "💬 Manager-Session-208 · assistant · 11:02": which conversation and which turn.
+  function turnText(t) {
+    const when = t.time ? new Date(t.time * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : null;
+    const what = t.kind === 'tool' ? (t.tool ? t.tool + ' ' : 'tool ') + (t.part || 'call') : t.kind === 'user' ? 'your message' : t.kind;
+    return '💬 ' + [t.session.title || t.session.label || 'conversation', what, when].filter(Boolean).join(' · ');
+  }
 
   // @beacon[
   //   id=opc-pane@viewHistory,
@@ -50,7 +67,7 @@ const opcViewHistory = (() => {
   //   kind=ast,
   //   comment=View's history for one page context (its own localStorage key, at most 50 entries, the root kept): reroot (from outside View or its pickers: one entry, the root, whose widget looks by kind — a session's socket or a program root shows its program position from the page around, a plain handle its id and node name, a pick what was chosen), push (a handle tapped in the document: cuts the entries after the current one, never a duplicate of it), go/back/forward (re-render without dropping anything) and rendered (names an entry from its reply). Paints the two-row strip, the history sheet and the root's pop-up (cards per session, the tapped one first; a handle there reroots, a line elsewhere is shown in Programs or the sidebar).,
   // ]
-  function create({doc = document, storageKey, render, position = null, reveal = null, revealPlace = 'Programs'}) {
+  function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs'}) {
     const $ = id => doc.getElementById('g-' + id);
     const state = {entries: [], cursor: 0, n: 0, lookups: 0};
     const storage = () => { try { return doc.defaultView?.localStorage || null; } catch (_) { return null; } };
@@ -75,8 +92,9 @@ const opcViewHistory = (() => {
       const out = {id: e.id, handle: e.handle.slice(0, 200), how: HOW[e.how] ? e.how : 'node', name: str(e.name, NAME_MAX)};
       if (!first) return out;
       const position = cleanPosition(e.position);
-      return {...out, root: true, kind: position ? position.kind : 'node', from: str(e.from, 20) || 'outside', where: str(e.where, 40), active: str(e.active, 120),
-        position, lookup: e.lookup === 'pending' ? 'pending' : position || e.lookup === 'done' ? 'done' : null};
+      const turn = cleanTurn(e.turn);
+      return {...out, root: true, kind: turn ? 'turn' : position ? position.kind : 'node', from: str(e.from, 20) || 'outside', where: str(e.where, 40), active: str(e.active, 120),
+        position, turn, lookup: e.lookup === 'pending' ? 'pending' : position || e.lookup === 'done' ? 'done' : null};
     }
     function load() {
       try {
@@ -95,7 +113,7 @@ const opcViewHistory = (() => {
     function apply(entry, pos) {
       if (state.entries[0] !== entry) return;
       entry.position = cleanPosition(pos);
-      entry.kind = entry.position ? entry.position.kind : 'node';
+      entry.kind = entry.turn ? 'turn' : entry.position ? entry.position.kind : 'node';
       entry.lookup = 'done'; save(); paint();
     }
     function lookup(entry, given = null) {
@@ -113,7 +131,8 @@ const opcViewHistory = (() => {
       const entry = spec.selection
         ? {id: ++state.n, root: true, kind: 'pick', pick: PICK[spec.pick] ? spec.pick : 'parcel', selection: clone(spec.selection), label: spec.selection.label, from: 'view'}
         : {id: ++state.n, root: true, kind: 'node', handle: String(spec.handle || '').trim(), how: HOW[spec.how] ? spec.how : 'node', name: null,
-          from: str(origin.from, 20) || 'outside', where: str(origin.where, 40), active: str(origin.active, 120), position: null, lookup: null};
+          from: str(origin.from, 20) || 'outside', where: str(origin.where, 40), active: str(origin.active, 120), position: null, lookup: null, turn: cleanTurn(origin.turn)};
+      if (entry.turn) entry.kind = 'turn';
       state.entries = [entry]; state.cursor = 0; closeAll(); save(); paint();
       if (!entry.selection) lookup(entry, origin.position || null);
       return render(entry);
@@ -151,6 +170,7 @@ const opcViewHistory = (() => {
     function rootText(entry) {
       if (entry.selection) return {title: '⌂ ' + (PICK[entry.pick] || 'Spec'), sub: entry.label || ''};
       const h = shortHandle(entry.handle), pos = entry.position;
+      if (entry.turn) return {title: turnText(entry.turn), sub: h + (entry.name ? ' · ' + entry.name : ' · rendering…')};
       if (pos?.kind === 'program') {
         const p = pos.program || pos.cards[0]?.program || {};
         return {title: '⌂ ' + h + ' · Program', sub: [p.title, (p.conductors || pos.total) + ' Conductor' + ((p.conductors || pos.total) === 1 ? '' : 's')].filter(Boolean).join(' · ')};
@@ -234,6 +254,14 @@ const opcViewHistory = (() => {
       $('pos-title').textContent = first.selection ? PICK[first.pick] || 'Spec' : pos?.kind === 'program' ? 'Program ' + h + ' · ' + pos.total + ' Conductor' + (pos.total === 1 ? '' : 's') :
         pos ? 'Where ' + h + ' sits' + (pos.total > 1 ? ' · ' + pos.total + ' sessions' : '') : h + (first.how !== 'node' ? ' · ' + HOW[first.how] : '');
       $('pos-show').textContent = 'Show ' + (first.selection ? 'it' : h);
+      $('pos-turn').hidden = !(first.turn && typeof showTurn === 'function');
+      if (first.turn) {
+        $('pos-title').textContent = turnText(first.turn);
+        body.append(el('div', 'g-pos-status', 'tapped in ' + (first.turn.session.kind === 'manager' ? 'the Manager\'s conversation' : first.turn.session.label + ': ' + (first.turn.session.title || '')) +
+          ' · ' + (first.turn.kind === 'tool' ? 'a tool call' + (first.turn.part ? '\'s ' + first.turn.part : '') : first.turn.kind === 'user' ? 'a message of yours' : 'its ' + first.turn.kind)));
+        body.append(el('div', 'g-pos-handle g-pos-big', h), el('div', 'g-pos-name g-pos-big', first.name || 'rendering…'));
+        if (!pos) return;
+      }
       if (pos) {
         let last = '';
         for (const card of pos.cards) {
@@ -289,6 +317,7 @@ const opcViewHistory = (() => {
       $('hist-close').addEventListener('click', closeAll);
       $('pos-close').addEventListener('click', () => { $('pos').hidden = true; });
       $('pos-show').addEventListener('click', () => void go(0));
+      $('pos-turn').addEventListener('click', () => { const t = root()?.turn; if (t && typeof showTurn === 'function') { closeAll(); void showTurn(clone(t)); } });
       $('hist-list').addEventListener('click', event => {
         const card = event.target.closest?.('[data-index]'); if (!card) return;
         const index = Number(card.dataset.index);

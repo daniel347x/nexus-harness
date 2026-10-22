@@ -284,6 +284,7 @@ const phoneManager = (() => {
     if (!frame.getAttribute('src')) {
       const query=new URLSearchParams({handle});
       for (const key of ['from','active','where']) if (typeof origin?.[key] === 'string' && origin[key]) query.set(key,origin[key]);
+      if (origin?.turn) query.set('turn',JSON.stringify(origin.turn));
       frame.src='/glimpse.html?'+query;
     }
     else if (view()) void view().openHandle(handle,'node',origin);
@@ -313,6 +314,56 @@ const phoneManager = (() => {
     showPhoneView('programs');
     const api=await programsSidebar(); if (!api) return false;
     return api.reveal(key);  // the frame is on screen now; a list not drawn yet shows it on the redraw that draws it
+  }
+  // The conversation turn a handle was tapped in (Chat: the Manager's, or a viewed session's): its session, its row's
+  // position and UUID, user / assistant / thinking / tool and, in a tool, input or output. View keeps it on its root.
+  function turnAt(node) {
+    const chat=shown(), article=node?.closest?.('article.m-row'); if (!chat || !article) return null;
+    const row=[...chat.rows.values()].find(r=>r.node === article); if (!row || !Number.isSafeInteger(row.event?.seq)) return null;
+    const v=state.viewing, manager=!v && state.managers.find(t=>t.executionId === state.selected);
+    const session=v ? {kind:'viewer',title:v.title,label:v.label,descriptor:{backend:v.backend,id:v.backend === 'opencode' ? v.sessionRef : undefined,sessionRef:v.sessionRef,scopeRef:v.scopeRef,
+      executionId:v.executionId,uuid:v.uuid,source:v.source,parentUuid:v.parentUuid,agentId:v.agentId,title:v.title,label:v.label}} :
+      manager ? {kind:'manager',executionId:manager.executionId,title:manager.title || manager.executionId,label:'Manager'} : null;
+    if (!session) return null;
+    const tool=node.closest('details.m-tool'), call=tool ? [...row.calls.entries()].find(([,c])=>c.node === tool) : null;
+    const thinking=[...row.thinking.values()].some(b=>b.node.contains(node));
+    const part=tool ? (node.closest('pre.m-io')?.getAttribute('aria-label') || '').replace(/^Tool /,'') || null : null;
+    return {session,seq:row.event.seq,uuid:row.event.uuid || null,role:row.event.kind,kind:call ? 'tool' : thinking ? 'thinking' : row.event.kind,
+      call:call ? call[0] : null,tool:call ? call[1].data?.name || null : null,part:part === 'input' || part === 'output' ? part : null,time:row.event.time ?? null};
+  }
+  // @beacon[
+  //   id=opc-pane@phoneShowTurn,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=View's conversation-turn root (Show in conversation): Chat shows that session again (its Manager chip, or the viewed session reopened read-only), the window around the turn is read from its position when it is not on screen (⤒ First's one held page, from 20 rows before it; ↓ Latest returns to the newest), then the turn is scrolled into view and flashed; a tool turn opens, and the input or output it came from is scrolled into view.,
+  // ]
+  async function phoneShowTurn(turn) {
+    if (!turn?.session || !Number.isSafeInteger(turn.seq)) return false;
+    showPhoneView('chat');
+    const s=turn.session, find=chat=>[...(chat?.rows.values() || [])].find(r=>turn.uuid ? r.event.uuid === turn.uuid : r.event.seq === turn.seq);
+    if (s.kind === 'manager') {
+      if (!state.managers.some(t=>t.executionId === s.executionId)) { notice('That Manager is no longer listed.',true,'read-status'); return false; }
+      if (state.viewing || state.selected !== s.executionId) await selectManager(s.executionId);
+    } else if (!(state.viewing && state.viewing.sessionRef === s.descriptor?.sessionRef)) {
+      phoneOpenSession({type:'open-session',schemaVersion:1,session:s.descriptor});
+      if (!state.viewing) { notice('That conversation cannot be opened from here.',true,'read-status'); return false; }
+    }
+    let chat=shown();
+    if (!find(chat)) {
+      if (!rebindShown()) return false;
+      chat=shown(); chat.start=true; chat.from=Math.max(0,turn.seq-20); chat.seek=false; state.follow=false;
+      await phoneReadChat();
+    }
+    const row=find(shown()); if (!row) { notice('That turn is not in this conversation any more.',true,'read-status'); return false; }
+    const call=turn.call ? row.calls.get(turn.call) : null;
+    if (call && !call.node.open) { call.node.open=true; call.node.dispatchEvent(new Event('toggle')); }
+    const target=call ? (turn.part ? call.node.querySelector('pre.m-io[aria-label="Tool '+turn.part+'"]') || call.node : call.node) : row.node;
+    const box=$('conversation'), r=target.getBoundingClientRect(), c=box.getBoundingClientRect();
+    box.scrollTop+=r.top-c.top-Math.max(8,(box.clientHeight-Math.min(r.height,box.clientHeight))/2);
+    state.follow=false; offerLatest(shown());
+    row.node.classList.remove('m-flash'); void row.node.offsetWidth; row.node.classList.add('m-flash');
+    setTimeout(()=>row.node.classList.remove('m-flash'),2600);
+    return true;
   }
   function bindViewer() {
     const v=state.viewing;
@@ -898,7 +949,7 @@ const phoneManager = (() => {
     chat.busy=true;
     try {
       const params={};
-      if (chat.start) params.fromSeq=0;
+      if (chat.start) params.fromSeq=chat.from ?? 0;  // ⤒ First, or a turn View jumps back to (phoneShowTurn)
       else if (chat.next) params.cursor=chat.next;
       else if (chat.loaded && chat.seek && chat.lo > 0) {
         params.fromSeq=Math.max(0,chat.lo-100); chat.earlierEnd=chat.lo;
@@ -942,7 +993,7 @@ const phoneManager = (() => {
       const arrived=trackRows(touched,fromTail && !state.follow);
       offerLatest(chat);
       if (arrived && $('latest').dataset.unseen) opcSeenLatest.pulseBadge($('latest'));
-      notice(chat.start && chat.rows.size ? 'First messages · ↓ Latest returns to the newest.' : chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
+      notice(chat.start && chat.rows.size ? (chat.from ? 'The turn you came from · ↓ Latest returns to the newest.' : 'First messages · ↓ Latest returns to the newest.') : chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
         chat.rows.size ? '' : 'No prose messages in this conversation yet.',false,'read-status');
       // Keep the cold path quick, including a tail made entirely of tools. Yield between pages.
       const progressed=chat.lo !== previousLo || (chat.next && chat.next !== params.cursor) ||
@@ -2195,13 +2246,16 @@ const phoneManager = (() => {
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,
-    openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,
+    openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,state};
 })();
-// handle-links.js: a handle tapped here (Chat) opens in the View tab; the Programs frame passes its own origin.
-globalThis.opcOpenInView=(handle,origin)=>phoneManager.openInView(handle,origin?.from ? origin : {from:'outside',where:'Chat'});
+// handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame
+// passes its own origin.
+globalThis.opcOpenInView=(handle,origin)=>phoneManager.openInView(handle,origin?.from ? origin :
+  {from:'outside',where:'Chat',...(phoneManager.turnAt(origin?.node) ? {turn:phoneManager.turnAt(origin.node)} : {})});
 // View's root widget (its frame): where a socket sits, and show a session in Programs.
 globalThis.opcProgramPosition=(handle,active)=>phoneManager.programPosition(handle,active);
 globalThis.opcRevealSession=key=>phoneManager.revealSession(key);
+globalThis.opcShowTurn=turn=>phoneManager.showTurn(turn);
 
 phoneManager.start();

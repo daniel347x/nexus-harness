@@ -148,3 +148,5 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-pos-leaf .g-pos-name { color: #fff; }
 .g-pos-big { font-size: 16px; overflow-wrap: anywhere; }
 .g-pos-more, .g-pos-hint { color: var(--faint); font-size: 12.5px; }
+.g-hroot[data-kind="turn"] { border-color: #4f9a7a; background: #1a2a25; }
+#g-pos-turn { width: 100%; font-weight: 600; }
