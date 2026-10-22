@@ -1011,6 +1011,21 @@ Unfolding it shows the source details, read status and **refresh**.
 On small windows the page can scroll rather than squash dictation or the reading regions to nothing.
 No incoming selection steals focus.
 
+**Diff.** A held source edit (Claude Edit/Write/MultiEdit, OpenCode edit/patch/write) opens on its recorded
+change, above Input and Output, in the shared IDE-style diff reader (`static/diff-view.js` with the vendored
+highlight.js; the phone uses the same one): line numbers exactly as recorded, red/green −/+ rows, syntax colors
+within the recorded hunks, each file's path, status and +N −N. Its own controls carry **Layout** (Auto is side by
+side when the Diff is at least 900 px wide, inline when narrower; Inline and Side-by-side override it until the next
+deliberate Inspect) and, past the first 2,000 lines, **Show all**. The data is the snapshot's own `diff` field,
+normalized by the pane server from what the backend recorded (Claude `structuredPatch`, OpenCode
+`metadata.files[].patch`; on the OpenCode mailbox read it sits beside the raw part): the browser parses nothing,
+adds no request and costs no tokens. Instead of a diff it says what is true: a pending, failed or unreadable record
+is labelled; an OpenCode write shows its new content under *new content; previous content not recorded*; a shell
+call says *Shell command; no structured edit diff recorded (it may have edited files).*; other tools show no Diff
+region. Raw Input/Output, their Copy and sizes are unchanged. The Diff scrolls inside its own share of the panel
+(at most 55%); a changed diff waits while text in it is selected. It arrives with a page reload once the pane
+server is serving the `diff` field.
+
 Raw OpenCode V2 results are stored in `state.content`, not CodeNomad's normalized `state.output` field.
 The reader preserves text blocks in order as plain text, retains non-text blocks as readable JSON,
 distinguishes empty content from unavailable output, and uses legacy `output` only when `content` is absent.
@@ -1052,7 +1067,7 @@ text if the renderer is unavailable. Pretty JSON, Readable text, Markdown and th
 `static/tool-reading.js`, shared with the phone page's tool view.
 
 Independent **Word wrap** checkboxes default ON after page reload and retain their choices across selections and
-refresh within that page. OFF preserves physical line breaks/tabs, disables soft wrapping
+refresh within that page; Input's also wraps the Diff above it (Output's does not). OFF preserves physical line breaks/tabs, disables soft wrapping
 and provides a horizontal scrollbar **inside that input/output reader**, for raw, Pretty JSON and Readable
 text blocks alike. The other reader's wrapping/scrolling/divider is untouched. Native labeled checkboxes work
 with Tab/Space; focused readers support keyboard scrolling. Wrap changes are CSS-only, without reparsing,
@@ -1528,14 +1543,17 @@ compact gentle-blue bar (amber while pending, red-bordered on error). A bar show
 the call's total time (as below), the shared In/Out stored sizes and the desktop's shared argument preview as `key: value` pairs.
 Tap it to read the stored input and output in small scrollers, each with **Copy** (the exact
 stored text), through the desktop inspector's own reading view (the same `tool-reading.js`; see
-*Persistent selected-tool inspector*). Each region has a **Readable · Pretty · Raw** switch, the
+*Persistent selected-tool inspector*). A source edit opens on its recorded **Diff** first, above Input and
+Output: the desktop's Diff reader, inline at phone width (Layout and Show all in its own controls, the same honest
+labels for shell, pending and new-content calls), taken from the same snapshot read, so it adds no request; it
+scrolls inside at most 70% of the screen height, never the page sideways. Each region has a **Readable · Pretty · Raw** switch, the
 desktop's Pretty JSON and Readable text checkboxes as one control: **Readable** (default) shows
 lossless Pretty JSON with multiline string values as document blocks, a leading JSON value
 prettified with the text after it rendered as Markdown when it looks like Markdown, and a
 Markdown-looking body without JSON rendered; each rendered block has **Rendered / Source**.
 **Pretty** is the indented JSON alone; **Raw** the exact stored text. The switch appears only where
 it changes something (plain text has none), and the desktop's caption says what is shown. One
-**Wrap** switch, on by default, covers every tool view: off keeps lines whole and scrolls sideways
+**Wrap** switch, on by default, covers every tool view, the Diff included: off keeps lines whole and scrolls sideways
 inside the reader. The choices are page-wide and reset on reload, as on the desktop, and a text
 selection defers a repaint until it ends. Its status line is the call's state as one emoji in a fixed-width slot
 (📖 reading · ⏳ pending · ✍️ input still streaming · ✅ complete · ❌ error · ⚠️ read failed, the word as its title),
@@ -1794,7 +1812,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains all sixteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+The receipt retains all seventeen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -1802,14 +1820,15 @@ covers user/assistant tables/lists/code, malicious HTML/links, plain streaming t
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
 `fen` game boards (and unreadable `fen` blocks staying code) and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
-the other fifteen retained suites keep their existing virtual-time runner. `teams-break.html` drives
+the other sixteen retained suites keep their existing virtual-time runner. `teams-break.html` drives
 the actual pane and phone pages with real keyboard events (Ctrl+M, Enter, Ctrl+Enter, 1–9, arrows, undo) and
 inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
 host/provider transports. It checks the cold Managers-only list and table, the desktop turn
 colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw input, a JSON-then-Markdown
 output and a Markdown body with Rendered/Source, sanitizing, a selection deferring a repaint, and Wrap
-scrolling inside the reader, never the page), thinking, ↓ Latest,
+scrolling inside the reader, never the page; the recorded Diff first in the opened bar with its line numbers,
+colors, Wrap, layout, shell/pending/none states, Show all and its reader stopped when the bar goes), thinking, ↓ Latest,
 the growing text box, all four real buttons (Paste placement and selection included), selection
 Refine → journaled Send → exact clear, failure/cancel/edit safety, uncertain receipt-only
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
@@ -1839,7 +1858,7 @@ reaching the frame at once, another tab's change followed, and a reload starting
 real Read › / Read conversation › taps open a Conductor, a native subagent and an OpenCode session
 read-only (their readers and role labels, tool bodies from each backend's tool-record, ⤒ First /
 ↓ Latest, a refused other-execution page, the resync after re-issued handles, a message from anywhere
-else ignored), while the Manager's draft, selection and Send stay untouched until its chip brings it back.
+else ignored; a Claude Write's and an OpenCode multi-file patch's Diff, an OpenCode write's label), while the Manager's draft, selection and Send stay untouched until its chip brings it back.
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html`, `/api/usage` and
 `/api/opencode/{events,tool-record}` accepted with the configured Serve headers and refused with remote
 OFF or foreign headers, plus the usage cache's single-flight and gap; `test_opencode_conversation_api.py`
@@ -1847,13 +1866,13 @@ checks the OpenCode tool-record against the desktop inspector's own reading of t
 `test_claude_launch.py` does the same for New Manager's two routes, then reads the new Manager
 back from `/api/claude/sessions?role=Manager` before it has any message.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
---out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, a chess move with its `fen` board, an open tool (an Edit's Readable
-input), a Write whose Markdown content renders inside its JSON, a JSON-then-Markdown output, Wrap off, thinking, a
+--out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, a chess move with its `fen` board, an open tool (an Edit's Diff and
+Readable input), its Diff alone (`tool-diff`) and a large one at its first bound (`tool-diff-large`), a Write whose Markdown content renders inside its JSON, a JSON-then-Markdown output, Wrap off, thinking, a
 refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, the ＋ New Manager
 form (folded and open) and the new Manager selected, the model/thinking sheet, Context, Programs before, after one and after
 two taps of its control, and three sessions viewed read-only (a Conductor, a worker's open tool, an
 OpenCode helper), a busy worker's open glance and its ⤢ Large sheet, from the offline fixture
-`phone-ui-demo.html`. Any of them also runs as `glare-‹view›` (the ☀ tapped first): the default set adds ten, and every
+`phone-ui-demo.html`. Any of them also runs as `glare-‹view›` (the ☀ tapped first): the default set adds twelve, and every
 glare view is swept for text left dim (luminance under 0.55, or 0.3 for a meaning-coloured red or green; any faded
 opacity), failing the shot if any is found; `--sweep` counts the same in the normal views (the before picture). On the desktop, `claude-voice.html` checks the Refine-context View's
 draft panes and its Full prompt against the request Refine then sends, and `claude-mode.html`
@@ -1929,7 +1948,11 @@ and concurrent reads. `tests/tool-inspector.html` runs the real pane markup/CSS/
 wiring with mocked transport and inert Send/Refine spies: use isolated headless Chrome with
 `--allow-file-access-from-files --virtual-time-budget=16000 --dump-dom` on its file URL; require
 `data-test-passed="true"`. It checks narrow/wide layout, dividers, scrollers/text selection, focus, copy,
-shortcuts, collapse/close and terminal polling. Real pointer capture is VM-tested; physical drag ergonomics,
+shortcuts, collapse/close and terminal polling, and the Diff with the real reader (recorded line numbers and
+colors, Auto split/inline, the layout choice, Input's Wrap, raw Copy/captions unchanged, a selection holding a
+change, replacement, the shell label, Show all, both backends). `diff-view.html` checks the shared reader alone.
+`python3 transcription-pane/tests/run_browser_suite.py --receipt-dir tmp/‹dir› ‹suite›…` runs only the named
+`SUITES` with the same runner and pass rule. Real pointer capture is VM-tested; physical drag ergonomics,
 real authenticated association and live remount/virtual-scroll/session-switch behavior still need Dan's check.
 JSON tests also cover exact raw OFF/copy, independent defaults/selection changes, numeric/string lexeme
 fidelity including structured wire values, mixed-prefix suffix preservation, invalid/ambiguous input,
