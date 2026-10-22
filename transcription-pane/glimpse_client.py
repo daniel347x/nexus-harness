@@ -16,7 +16,25 @@ PROTOCOL_VERSION = "2025-11-25"
 
 
 class GlimpseError(Exception):
-    """Credential-free transport or daemon failure suitable for the pane."""
+    """Credential-free transport or daemon failure suitable for the pane.
+
+    ``error`` keeps a daemon fault's structured ``{code, message}`` (redacted) when the reply carried one.
+    """
+
+    def __init__(self, message, error=None):
+        super().__init__(message)
+        self.error = error
+
+
+def _fault(reply):
+    """A daemon operation fault: ``{"success": false, ...}`` or ``{"status": "error", ...}``."""
+    return isinstance(reply, dict) and (reply.get("success") is False or reply.get("status") == "error")
+
+
+def _row_envelope(reply):
+    """glimpse.run / anchor.dock.render's include_rows reply: {markdown, rows, render_spec?}."""
+    return (isinstance(reply, dict) and isinstance(reply.get("markdown"), str) and isinstance(reply.get("rows"), list)
+            and (reply.get("render_spec") is None or isinstance(reply["render_spec"], dict)))
 
 
 class _SessionLost(Exception):
@@ -27,7 +45,7 @@ class _SessionLost(Exception):
 #   id=opc-pane@GlimpseClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Request-local stdlib MCP JSON/SSE reads using oc_view lookup; retries session loss once except cache refresh.,
+#   comment=Request-local stdlib MCP JSON/SSE reads using oc_view lookup; retries session loss once except cache refresh. call returns literal Markdown (never JSON-quoted) or, only when include_rows was asked, the {markdown, rows, render_spec} envelope (structured or its JSON text twin); a daemon fault raises GlimpseError keeping its structured code/message.,
 # ]
 class GlimpseClient:
     """Initialize once per request/batch; no pool, polling or background traffic."""
@@ -49,6 +67,13 @@ class GlimpseClient:
     def safe_error(self, message):
         # Daemon errors can quote transport data. Never surface our bearer value.
         return str(message).replace(self._secret, "[redacted]")
+
+    def _daemon_error(self, message, reply):
+        """GlimpseError for a failed tool reply, keeping a structured error code/message when present."""
+        error = reply.get("error") if isinstance(reply, dict) else None
+        structured = ({"code": error["code"], "message": self.safe_error(error.get("message", ""))}
+                      if isinstance(error, dict) and isinstance(error.get("code"), str) else None)
+        return GlimpseError(self.safe_error(message), structured)
 
     def _rpc(self, method, params, *, notification=False):
         self._id += 1
@@ -139,9 +164,12 @@ class GlimpseClient:
     def call(self, family, verb, params):
         """Return literal tool text or structured data; never JSON-quote Markdown.
 
+        Only when ``include_rows`` was asked for is a row envelope returned: the structured content, or
+        else its JSON text twin decoded; other text (even JSON-looking Markdown) stays literal.
         Only the Handler selects tools. Cache refresh has no replay, even on 404:
         its reply may have been lost after the daemon completed the attempt.
         """
+        rows_asked = isinstance(params, dict) and params.get("include_rows") is True
         for attempt in range(2):
             try:
                 if not self._ready:
@@ -154,13 +182,22 @@ class GlimpseClient:
                     raise GlimpseError("Malformed Workflowy tool content")
                 texts = [part["text"] for part in content
                          if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)]
-                if result.get("isError"):
-                    raise GlimpseError(self.safe_error("\n".join(texts) or "Workflowy tool failed"))
                 structured = result.get("structuredContent")
                 if isinstance(structured, dict) and set(structured) == {"result"}:
                     structured = structured["result"]
-                if isinstance(structured, dict) and (structured.get("success") is False or structured.get("status") == "error"):
-                    raise GlimpseError(self.safe_error(structured.get("error") or "Workflowy tool failed"))
+                if rows_asked and not isinstance(structured, dict) and texts:
+                    try:
+                        twin = json.loads("\n".join(texts))
+                    except ValueError:
+                        twin = None
+                    if _row_envelope(twin) or (_fault(twin) and isinstance(twin.get("error"), dict)):
+                        structured = twin
+                if result.get("isError"):
+                    raise self._daemon_error("\n".join(texts) or "Workflowy tool failed", structured)
+                if _fault(structured):
+                    raise self._daemon_error(structured.get("error") or "Workflowy tool failed", structured)
+                if rows_asked and _row_envelope(structured):
+                    return structured
                 if texts:
                     text = "\n".join(texts)
                     if (family, verb) == ("system", "cache.refresh"):

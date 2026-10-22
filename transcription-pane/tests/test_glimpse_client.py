@@ -12,6 +12,21 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "transcription-pane"), str(ROOT / "scripts")]
 from glimpse_client import GlimpseClient, GlimpseError
 
+# The daemon's real include_rows replies (S1's code, in-process MCP) and the pre-S1 daemon's refusal payloads.
+ROWS_FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "glimpse-rows"
+ENVELOPES = json.loads((ROWS_FIXTURES / "envelopes.json").read_text(encoding="utf-8"))["records"]
+PRE_S1 = json.loads((ROWS_FIXTURES / "pre_s1_forbidden.json").read_text(encoding="utf-8"))
+
+
+def mcp_result(record):
+    """A captured FastMCP reply as it travels: structuredContent, its text twin and isError."""
+    result = {"content": [{"type": "text", "text": text} for text in record["text"]]}
+    if record["structuredContent"] is not None:
+        result["structuredContent"] = record["structuredContent"]
+    if record["isError"]:
+        result["isError"] = True
+    return result
+
 
 class Stub(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -52,6 +67,8 @@ class Stub(BaseHTTPRequestHandler):
                 result = {"structuredContent": {"success": False, "error": "failed secret-stub"}}
             if mode == "malformed-content":
                 result = {"content": None}
+            if self.server.result is not None:
+                result = self.server.result
         message = {"jsonrpc": "2.0", "id": body["id"], "result": result}
         if method == "tools/call" and mode.startswith("sse"):
             self.send_response(200)
@@ -88,7 +105,7 @@ class Stub(BaseHTTPRequestHandler):
 class ClientTests(unittest.TestCase):
     def setUp(self):
         self.stub = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
-        self.stub.mode, self.stub.seen, self.stub.lost = "json", [], False
+        self.stub.mode, self.stub.seen, self.stub.lost, self.stub.result = "json", [], False, None
         self.stub.markdown = ' \n# é\n<html> raw </html>\n"quoted"\n(empty)\n '
         self.thread = threading.Thread(target=self.stub.serve_forever, daemon=True)
         self.thread.start()
@@ -157,6 +174,82 @@ class ClientTests(unittest.TestCase):
                 with self.assertRaises(GlimpseError):
                     self.client.call("system", "cache.refresh", {})
                 self.assertEqual(sum(b["method"] == "tools/call" for b, h in self.stub.seen[before:]), 1)
+
+    # ---- include_rows (UnitSpec S §6.3): the envelope as each transport carries it, faults keep their code
+
+    def rows_call(self, include_rows=True):
+        params = {"render_spec": {"node": "abcd1234"}, "as_markdown": True}
+        if include_rows is not None:
+            params["include_rows"] = include_rows
+        return self.client.call("glimpse", "run", params)
+
+    def test_envelope_from_structured_content_or_its_text_twin(self):
+        for name in ("anchor_dock", "node_parcel", "raw_root_created_asc_tap"):
+            record = ENVELOPES[name]
+            envelope = record["structuredContent"]
+            for form in ("structured", "text-twin"):
+                with self.subTest(name=name, form=form):
+                    result = mcp_result(record)
+                    if form == "text-twin":
+                        del result["structuredContent"]
+                    self.stub.result = result
+                    self.assertEqual(self.rows_call(), envelope)
+
+    def test_envelope_only_when_rows_were_asked(self):
+        record = ENVELOPES["node_parcel"]
+        self.stub.result = mcp_result(record)
+        for flag in (None, False):
+            with self.subTest(include_rows=flag):
+                self.assertEqual(self.rows_call(flag), record["text"][0])  # the legacy text path, unchanged
+
+    def test_json_looking_markdown_stays_literal(self):
+        for text in ('{"markdown": "x"}', '{"markdown": "x", "rows": "no"}', '[1, 2]', '"quoted"', '{"rows": []}', "# plain"):
+            with self.subTest(text=text):
+                self.stub.result = {"content": [{"type": "text", "text": text}]}
+                self.assertEqual(self.rows_call(), text)
+        self.stub.result = None
+        self.assertEqual(self.rows_call(), self.stub.markdown)
+
+    def test_structured_fault_keeps_code_and_message(self):
+        refusal = PRE_S1["forbidden_run"]
+        for form in ("structured", "text-twin", "is-error", "is-error-structured"):
+            with self.subTest(form=form):
+                text = json.dumps(refusal, separators=(",", ":"))
+                self.stub.result = {"content": [{"type": "text", "text": text}]}
+                if form in ("structured", "is-error-structured"):
+                    self.stub.result["structuredContent"] = refusal
+                if form.startswith("is-error"):
+                    self.stub.result["isError"] = True
+                with self.assertRaises(GlimpseError) as caught:
+                    self.rows_call()
+                self.assertEqual(caught.exception.error, {"code": "forbidden_parameter", "message": refusal["error"]["message"]})
+                self.assertTrue(caught.exception.error["message"].startswith("forbidden parameter 'include_rows'; allowed parameters:"))
+
+    def test_real_fault_transports_and_unchanged_messages(self):
+        stale = ENVELOPES["stale_focus"]
+        self.stub.result = mcp_result(stale)
+        with self.assertRaises(GlimpseError) as caught:
+            self.rows_call()
+        self.assertEqual(caught.exception.error["code"], "glimpse_request_failed")
+        self.assertEqual(str(caught.exception), str(stale["structuredContent"]["error"]))  # the existing message text
+        # Without include_rows the structured fault still raises, and keeps its code; a text-only JSON fault stays text.
+        self.stub.result = mcp_result(ENVELOPES["unknown_parameter"])
+        with self.assertRaises(GlimpseError) as caught:
+            self.rows_call(None)
+        self.assertEqual(caught.exception.error["code"], "forbidden_parameter")
+        self.stub.result = {"content": [{"type": "text", "text": json.dumps(PRE_S1["forbidden_run"])}]}
+        self.assertEqual(self.rows_call(None), json.dumps(PRE_S1["forbidden_run"]))
+        # String errors carry no structured code, and the bearer value is redacted inside a structured message.
+        self.stub.result = {"structuredContent": {"success": False, "error": {"code": "x", "message": "bad secret-stub"}}}
+        with self.assertRaises(GlimpseError) as caught:
+            self.rows_call()
+        self.assertEqual(caught.exception.error, {"code": "x", "message": "bad [redacted]"})
+        self.assertNotIn("secret-stub", str(caught.exception))
+        self.stub.result = None
+        self.stub.mode = "structured-error"
+        with self.assertRaises(GlimpseError) as caught:
+            self.rows_call()
+        self.assertIsNone(caught.exception.error)
 
     def test_missing_credentials_and_lookup_reuse(self):
         with patch("glimpse_client._token", return_value=None), patch("glimpse_client._mcp_url", return_value="http://unused"):

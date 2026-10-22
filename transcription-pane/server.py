@@ -328,11 +328,11 @@ def load_glimpse_settings(path=None):
 
 
 def glimpse_options(options):
-    """Validate only the public view overrides; never silently drop an option."""
-    if not isinstance(options, dict) or set(options) - {"headings_only", "sort_by", "sort_direction", "recent", "recent_by", "ancestor_notes"}:
+    """Validate only the public view overrides (plus the row-list opt-in); never silently drop an option."""
+    if not isinstance(options, dict) or set(options) - {"headings_only", "sort_by", "sort_direction", "recent", "recent_by", "ancestor_notes", "include_rows"}:
         raise ToolError(400, "invalid glimpse options")
     for key, value in options.items():
-        if key in ("headings_only", "ancestor_notes"):
+        if key in ("headings_only", "ancestor_notes", "include_rows"):
             valid = isinstance(value, bool)
         elif key == "sort_by":
             valid = value in ("none", "created", "modified")
@@ -428,7 +428,9 @@ def validate_glimpse_value(value, *, estate=False):
             raise ToolError(400, "unknown formal entry fields")
         validate_glimpse_value(parsed["spec"])
         return
-    fields = {"kind", "root_uuid", "group_id", "group_name", "lightning", "focus", "match_scope", "descend_policy", "sort_by", "sort_direction", "since", "headings_only", "ancestor_notes", "as_markdown", "content_format", "tree_mode"}
+    # The authoritative serializer's fields (to_render_spec_blob), so an echoed spec with a row focus round-trips.
+    fields = {"kind", "root_uuid", "group_id", "group_name", "lightning", "focus", "match_scope", "descend_policy", "recursive", "sort_by", "sort_direction",
+              "since", "recent_by", "headings_only", "ancestor_notes", "full_uuids", "as_markdown", "content_format", "tree_mode"}
     if set(parsed) - fields:
         raise ToolError(400, "unknown render specification fields")
     scoped = bool(parsed.get("root_uuid") or parsed.get("group_id") or parsed.get("group_name") or parsed.get("lightning"))
@@ -1724,10 +1726,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded finite NEXUS read funnels preserve daemon Markdown; catalog is partial and only explicit cache-refresh attempts are throttled for thirty seconds.,
+    #   comment=Guarded finite NEXUS read funnels preserve daemon Markdown; a parcel's include_rows forwards the daemon's canonical rows and resolved render_spec beside it unchanged, and a pre-include_rows daemon's structured forbidden_parameter for exactly that option gets one retry without it (document-only). Catalog is partial and only explicit cache-refresh attempts are throttled for thirty seconds.,
     # ]
     def _glimpse_route(self, path, query):
-        """Read-only browser boundary; no tab-health prerequisite or local composer."""
+        """Read-only browser boundary; no tab-health prerequisite, local composer or row builder."""
         try:
             self._claude_origin()
             methods = {"/api/glimpse/render": "POST", "/api/glimpse/catalog": "GET", "/api/glimpse/cache-refresh": "POST"}
@@ -1780,6 +1782,8 @@ class Handler(BaseHTTPRequestHandler):
             validate_glimpse_value(value, estate=data["kind"] == "estate")
             # Arrays are an estate JSON-string form in the daemon's public handle grammar.
             if data["kind"] == "estate":
+                if "include_rows" in options:
+                    raise ToolError(400, "include_rows applies to parcel renders only, never an estate")
                 family, verb = "glimpse", "estate"
                 params = {"handle": value, "mode": "output", "as_markdown": True, **options}
             else:
@@ -1797,16 +1801,40 @@ class Handler(BaseHTTPRequestHandler):
                     family, verb = "glimpse", "run"
                     params = {"render_spec": value, "as_markdown": True, **options}
             try:
-                markdown = factory().call(family, verb, params)
+                client = factory()
+                try:
+                    reply = client.call(family, verb, params)
+                except GlimpseError as error:
+                    # A daemon from before include_rows refuses exactly that parameter (structured code, never
+                    # Markdown text): render once more without only it. Any other error stays an error.
+                    fault = getattr(error, "error", None) or {}
+                    if not ("include_rows" in params and fault.get("code") == "forbidden_parameter" and
+                            str(fault.get("message", "")).startswith("forbidden parameter 'include_rows';")):
+                        raise
+                    params = {key: item for key, item in params.items() if key != "include_rows"}
+                    reply = client.call(family, verb, params)
             except GlimpseError as error:
                 message = str(error)
                 if any(term in message.lower() for term in ("no live workflowy tab", "no workflowy tab", "connected tab", "no tab", "browser storage", "no connected workflowy")):
                     message = NO_GLIMPSE_TAB + " " + message
                 raise GlimpseError(message) from None
+            rows = spec = None
+            if params.get("include_rows") is True and isinstance(reply, dict):
+                # The daemon's {markdown, rows, render_spec?} envelope: rows and spec are forwarded as they came.
+                markdown, rows, spec = reply.get("markdown"), reply.get("rows"), reply.get("render_spec")
+                if not isinstance(rows, list) or not (spec is None or isinstance(spec, dict)):
+                    raise GlimpseError("Workflowy render returned a malformed row-list envelope")
+            else:
+                markdown = reply
             if not isinstance(markdown, str):
                 raise GlimpseError("Workflowy render did not return Markdown text")
-            return self._glimpse_json(200, {"schemaVersion": 1, "markdown": markdown, "bytes": len(markdown.encode("utf-8")),
-                                          "renderedAt": now(), "request": {"kind": data["kind"], "value": value, "options": options}})
+            response = {"schemaVersion": 1, "markdown": markdown, "bytes": len(markdown.encode("utf-8")),
+                        "renderedAt": now(), "request": {"kind": data["kind"], "value": value, "options": options}}
+            if rows is not None:
+                response["rows"] = rows
+            if spec is not None:
+                response["render_spec"] = spec
+            return self._glimpse_json(200, response)
         except ReaderError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
         except ToolError as error:

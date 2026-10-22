@@ -21,6 +21,16 @@ CATALOG = "/api/glimpse/catalog"
 REFRESH = "/api/glimpse/cache-refresh"
 ASSETS = ("glimpse-md-render.js", "glimpse-md-render.css", "marked.min.js", "marked-katex-init.js",
           "katex-overrides.css", "katex/katex.min.js", "katex/katex.min.css", "katex/fonts/KaTeX_Main-Regular.woff2")
+# The daemon's real include_rows replies (S1's code, in-process MCP) and the pre-S1 daemon's refusals.
+ROWS_FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "glimpse-rows"
+ENVELOPES = json.loads((ROWS_FIXTURES / "envelopes.json").read_text(encoding="utf-8"))["records"]
+PRE_S1 = json.loads((ROWS_FIXTURES / "pre_s1_forbidden.json").read_text(encoding="utf-8"))
+
+
+def daemon_fault(reply):
+    """GlimpseError as GlimpseClient raises it for a structured daemon fault."""
+    error = reply["error"]
+    return GlimpseError(str(error), {"code": error["code"], "message": error["message"]})
 
 
 class FakeClient:
@@ -28,11 +38,17 @@ class FakeClient:
         self.calls = []
         self.markdown = ' \n# 雪\n<div>raw</div>\n"quoted"\n(empty)\n '
         self.failure = None
+        self.script = []  # replies (or exceptions) for the next render calls, in order
         self.groups = {"success": True, "slice_groups": [{"id": "grp-b", "name": "Category | B [2]"}, {"id": "grp-a", "name": "A"}]}
         self.docks = {"success": True, "docks": [{"id": "uuid-b", "dock_handle": "uuid-b", "name": "⭐ B #dock--fav"}, {"id": "uuid-a", "name": "A #dock"}]}
 
     def call(self, family, verb, params):
-        self.calls.append((family, verb, params))
+        self.calls.append((family, verb, json.loads(json.dumps(params))))
+        if self.script:
+            reply = self.script.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
         if self.failure and self.failure(family, verb, params):
             raise GlimpseError("No live Workflowy tab connected; cannot read browser storage")
         if (family, verb) == ("slice_group", "list"):
@@ -299,6 +315,168 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(data, (actual / "workflowy-glimpse-cache" / name).read_bytes())
         self.assertIn(b"v15.0.12", self.request("/nexus-md/marked.min.js", method="GET")[2])
+
+    # ---- the row list (UnitSpec S §§5.1, 6.3, 6.4): include_rows, the envelope and the old-daemon retry
+
+    def test_include_rows_is_a_boolean_option_for_parcels_only(self):
+        for flag in (True, False):
+            with self.subTest(flag=flag):
+                self.client.calls.clear()
+                code, _, result = self.render({"node": "abcd1234"}, {"include_rows": flag})
+                self.assertEqual(code, 200, result)
+                self.assertEqual(self.client.calls, [("glimpse", "run", {"render_spec": {"node": "abcd1234"}, "as_markdown": True, "include_rows": flag})])
+                self.assertEqual(result["request"]["options"], {"include_rows": flag})
+        self.client.calls.clear()
+        for options in ({"include_rows": 1}, {"include_rows": "true"}, {"include_rows": None}):
+            self.assertEqual(self.render({"node": "abcd1234"}, options)[0], 400, options)
+        code, _, result = self.render("[ap:ESTATE1]", {"include_rows": True}, kind="estate")
+        self.assertEqual(code, 400)
+        self.assertIn("never an estate", result["error"])
+        self.assertEqual(self.client.calls, [])
+
+    def test_run_and_dock_forward_the_real_envelope_unchanged(self):
+        for name, value, expected in (
+                ("anchor_dock", {"dock": "20000000"}, ("anchor", "dock.render", {"dock_handle": "20000000", "as_markdown": True,
+                                                                                "descend_policy": "stop_at_child_anchors", "include_rows": True})),
+                ("slice_group", {"group": "Architecture"}, ("glimpse", "run", {"render_spec": {"group": "Architecture"}, "as_markdown": True, "include_rows": True})),
+                ("raw_root_created_asc", {"subtree": "10000000"}, ("glimpse", "run", {"render_spec": {"subtree": "10000000"}, "as_markdown": True, "include_rows": True}))):
+            with self.subTest(name=name):
+                envelope = ENVELOPES[name]["structuredContent"]
+                self.client.calls.clear()
+                self.client.script = [json.loads(json.dumps(envelope))]
+                code, _, result = self.render(value, {"include_rows": True})
+                self.assertEqual(code, 200, result)
+                self.assertEqual(self.client.calls, [expected])
+                self.assertEqual(result["markdown"], envelope["markdown"])
+                self.assertEqual(result["bytes"], len(envelope["markdown"].encode("utf-8")))  # Markdown only, never the rows
+                self.assertEqual(result["rows"], envelope["rows"])
+                self.assertEqual(result["render_spec"], envelope["render_spec"])
+                self.assertEqual(set(result), {"schemaVersion", "markdown", "bytes", "renderedAt", "request", "rows", "render_spec"})
+
+    def test_empty_rows_and_missing_spec_are_kept_as_given(self):
+        self.client.script = [{"markdown": "(empty)", "rows": []}]
+        result = self.render({"node": "abcd1234"}, {"include_rows": True})[2]
+        self.assertEqual((result["markdown"], result["rows"]), ("(empty)", []))
+        self.assertNotIn("render_spec", result)
+        self.client.script = [{"markdown": "# x", "rows": [], "render_spec": None}]
+        result = self.render({"node": "abcd1234"}, {"include_rows": True})[2]
+        self.assertEqual(result["rows"], [])
+        self.assertNotIn("render_spec", result)
+
+    def test_plain_markdown_reply_is_document_only_without_warning(self):
+        # An old daemon or an old shape: Markdown text, even with include_rows asked, and even if it looks like JSON.
+        for markdown in (self.client.markdown, '{"markdown": "x", "rows": []}'):
+            with self.subTest(markdown=markdown):
+                self.client.script = [markdown]
+                code, _, result = self.render({"node": "abcd1234"}, {"include_rows": True})
+                self.assertEqual(code, 200, result)
+                self.assertEqual(result["markdown"], markdown)
+                self.assertNotIn("rows", result)
+                self.assertNotIn("render_spec", result)
+                self.assertNotIn("warning", json.dumps(result).lower())
+        # A row envelope that was not asked for is not taken as Markdown.
+        self.client.script = [ENVELOPES["node_parcel"]["structuredContent"]]
+        self.assertEqual(self.render({"node": "abcd1234"})[0], 502)
+
+    def test_malformed_envelope_is_an_error_not_a_document(self):
+        for reply in ({"markdown": "# x", "rows": "nope"}, {"markdown": 3, "rows": []}, {"markdown": "# x", "rows": [], "render_spec": "x"}, {"rows": []}):
+            with self.subTest(reply=reply):
+                self.client.script = [reply]
+                code, _, result = self.render({"node": "abcd1234"}, {"include_rows": True})
+                self.assertEqual(code, 502, result)
+                self.assertEqual(result["status"], "daemon")
+
+    def test_pre_s1_daemon_refusal_retries_once_without_only_include_rows(self):
+        for refusal, value, family, verb in ((PRE_S1["forbidden_run"], {"group": "Architecture"}, "glimpse", "run"),
+                                             (PRE_S1["forbidden_dock"], {"dock": "abcd1234", "recursive": False}, "anchor", "dock.render")):
+            with self.subTest(operation=refusal["operation"]):
+                options = {"headings_only": True, "sort_by": "created", "sort_direction": "asc", "include_rows": True}
+                self.client.calls.clear()
+                self.client.script = [daemon_fault(refusal), "# Old daemon\n\nbody"]
+                code, _, result = self.render(value, options)
+                self.assertEqual(code, 200, result)
+                self.assertEqual(len(self.client.calls), 2)
+                first, second = self.client.calls
+                self.assertEqual(first[:2], (family, verb))
+                self.assertEqual(second[:2], (family, verb))
+                self.assertIs(first[2]["include_rows"], True)
+                self.assertEqual(second[2], {k: v for k, v in first[2].items() if k != "include_rows"})
+                self.assertEqual(result["markdown"], "# Old daemon\n\nbody")
+                self.assertNotIn("rows", result)
+                self.assertNotIn("render_spec", result)
+                self.assertEqual(result["request"]["options"], options)  # Refresh repeats the same request
+
+    def test_retry_has_no_capability_memory_old_then_new_daemon(self):
+        self.client.script = [daemon_fault(PRE_S1["forbidden_run"]), "# old"]
+        self.assertNotIn("rows", self.render({"node": "abcd1234"}, {"include_rows": True})[2])
+        envelope = ENVELOPES["node_parcel"]["structuredContent"]
+        self.client.calls.clear()
+        self.client.script = [envelope]
+        result = self.render({"node": "abcd1234"}, {"include_rows": True})[2]
+        self.assertEqual(result["rows"], envelope["rows"])
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertIs(self.client.calls[0][2]["include_rows"], True)
+
+    def test_other_errors_are_not_retried(self):
+        stale = ENVELOPES["stale_focus"]["structuredContent"]
+        unknown = ENVELOPES["unknown_parameter"]["structuredContent"]
+        cases = (daemon_fault(stale), daemon_fault(unknown),
+                 GlimpseError("forbidden parameter 'include_rows'; allowed parameters: []"),  # text only, no structured code
+                 GlimpseError("x", {"code": "forbidden_parameter", "message": "forbidden parameter 'output_file'; allowed parameters: []"}),
+                 GlimpseError("No live Workflowy tab connected; cannot read browser storage"))
+        for error in cases:
+            with self.subTest(error=str(error)[:60]):
+                self.client.calls.clear()
+                self.client.script = [error, "# must not be fetched"]
+                code, _, result = self.render({"node": "abcd1234"}, {"include_rows": True})
+                self.assertEqual(code, 502, result)
+                self.assertEqual(len(self.client.calls), 1)
+                self.assertNotIn("markdown", result)
+        self.client.script = []
+        # The stale-focus message stays visible, exactly as the daemon said it.
+        self.client.script = [daemon_fault(stale)]
+        result = self.render({"node": "abcd1234"}, {"include_rows": True})[2]
+        self.assertIn("could not be resolved occurrence-exactly", result["error"])
+        # Without include_rows a forbidden_parameter is never retried either.
+        self.client.calls.clear()
+        self.client.script = [daemon_fault(PRE_S1["forbidden_run"]), "# no"]
+        self.assertEqual(self.render({"node": "abcd1234"})[0], 502)
+        self.assertEqual(len(self.client.calls), 1)
+
+    def test_serialized_spec_with_a_row_focus_round_trips_to_run(self):
+        # The daemon's own echoed blobs (all 19 serializer fields) with only focus replaced, as a View tap sends them.
+        for name in ("anchor_dock", "slice_group", "raw_root_created_asc", "node_parcel", "tags_parcel"):
+            with self.subTest(name=name):
+                envelope = ENVELOPES[name]["structuredContent"]
+                spec = json.loads(json.dumps(envelope["render_spec"]))
+                self.assertEqual(len(spec), 19)
+                row = envelope["rows"][-1]
+                spec["focus"] = {"mode": "row", "uuid": row["uuid"], "ancestor_path": row["ancestor_path"], "occurrence": row["occurrence"]}
+                self.client.calls.clear()
+                self.client.script = [envelope]
+                code, _, result = self.render(spec, {"include_rows": True})
+                self.assertEqual(code, 200, result)
+                self.assertEqual(self.client.calls, [("glimpse", "run", {"render_spec": spec, "as_markdown": True, "include_rows": True})])
+                self.assertEqual(result["request"]["value"], spec)
+        tap = ENVELOPES["anchor_dock_tap"]["params"]["render_spec"]
+        self.client.script = [ENVELOPES["anchor_dock_tap"]["structuredContent"]]
+        self.assertEqual(self.render(tap, {"include_rows": True})[0], 200)
+        self.assertEqual(self.client.calls[-1][2]["render_spec"]["focus"]["occurrence"], 0)
+
+    def test_serialized_spec_keeps_read_only_directive_rejection(self):
+        spec = json.loads(json.dumps(ENVELOPES["anchor_dock"]["structuredContent"]["render_spec"]))
+        for extra in ({"output_file": "x"}, {"push_to_modal": True}, {"target_tab": 1}, {"kind": "live_dom"}, {"verb": "delete"}, {"unknown_field": 1}):
+            with self.subTest(extra=extra):
+                self.client.calls.clear()
+                self.assertEqual(self.render({**spec, **extra}, {"include_rows": True})[0], 400)
+                self.assertEqual(self.client.calls, [])
+
+    def test_wire_limit_counts_rows_too(self):
+        row = {"uuid": "u", "ancestor_path": [], "occurrence": 0, "depth": 0, "name": "x" * 1024}
+        self.client.script = [{"markdown": "# small", "rows": [row] * (17 * 1024)}]
+        code, _, result = self.render({"node": "abcd1234"}, {"include_rows": True})
+        self.assertEqual(code, 413)
+        self.assertIn("16 MiB", result["error"])
 
 
 class ConfigTests(unittest.TestCase):
