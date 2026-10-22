@@ -15,16 +15,20 @@ import threading
 import time
 import uuid
 
+from run_browser_checks import NexusMdAlias, check_nexus_md
+
 VIEWS = ('chat', 'chat-new', 'chat-board', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'tool-diff', 'tool-diff-large', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
          'refine-view', 'refine-view-prompt', 'first', 'new-manager', 'new-manager-options', 'new-manager-started', 'context', 'programs', 'programs-max',
-         'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune', 'programs-glance', 'glance-large')
+         'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune', 'programs-glance', 'glance-large',
+         'glimpse', 'glimpse-compact', 'glimpse-source', 'glimpse-large', 'glimpse-wide')
 # Any view as glare-‹view›: outdoor glare mode on (the ☀ switch tapped first), its text swept for anything left dim.
 GLARE = tuple('glare-' + view for view in VIEWS)
-DEFAULT = VIEWS + tuple('glare-' + view for view in ('chat', 'chat-new', 'tool', 'tool-diff', 'thinking', 'more-menu', 'context', 'programs', 'programs-glance', 'glance-large', 'viewer-worker', 'tune'))
+DEFAULT = VIEWS + tuple('glare-' + view for view in ('chat', 'chat-new', 'tool', 'tool-diff', 'thinking', 'more-menu', 'context', 'programs', 'programs-glance', 'glance-large', 'viewer-worker', 'tune',
+                                                    'glimpse'))
 SHOTS = VIEWS + GLARE
 
 
-class Quiet(http.server.SimpleHTTPRequestHandler):
+class Quiet(NexusMdAlias, http.server.SimpleHTTPRequestHandler):  # /nexus-md/: the View shots' shared renderer
     def log_message(self, *args):
         pass
 
@@ -42,6 +46,8 @@ def main():
     out = args.out.resolve()
     out.relative_to(repo / 'tmp')
     out.mkdir(parents=True, exist_ok=True)
+    if any('glimpse' in shot for shot in args.shots):
+        check_nexus_md()
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Quiet, directory=str(repo)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     time.sleep(2)  # WSL -> Windows loopback forwarding startup

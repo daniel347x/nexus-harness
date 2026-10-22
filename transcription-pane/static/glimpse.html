@@ -24,6 +24,7 @@
     <header id="g-head">
       <h1 id="g-title">View</h1>
       <span id="g-catalog-status" role="status">Reading Docks and groups…</span>
+      <button id="g-cache" type="button" title="Ask the daemon to re-read Workflowy into its cache (at most once per 30 s); then Refresh">Refresh cache</button>
       <button id="g-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print, for reading in the sun"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
     </header>
     <div id="g-assets" role="alert" hidden></div>
@@ -68,15 +69,14 @@
         <button id="g-rendered" type="button" aria-pressed="true">Rendered</button>
         <button id="g-source" type="button" aria-pressed="false">Source</button>
       </div>
+      <button id="g-copy" type="button" title="Copy the whole Markdown this document was rendered from">Copy MD</button>
+      <button id="g-refresh" type="button" title="Render the current request again (from the daemon's cache)">Refresh</button>
       <div id="g-findbox">
         <input id="g-find" type="search" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Find in source" placeholder="Find in source">
         <button id="g-prev" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)">‹</button>
         <span id="g-count" role="status"></span>
         <button id="g-next" type="button" aria-label="Next match" title="Next match (Enter)">›</button>
       </div>
-      <button id="g-copy" type="button" title="Copy the whole Markdown this document was rendered from">Copy MD</button>
-      <button id="g-refresh" type="button" title="Render the current request again (from the daemon's cache)">Refresh</button>
-      <button id="g-cache" type="button" title="Ask the daemon to re-read Workflowy into its cache (at most once per 30 s); then Refresh">Refresh cache</button>
     </div>
     <div id="g-status" role="status" aria-live="polite">
       <div id="g-asof">Choose a Dock or a slice group, or paste a handle.</div>

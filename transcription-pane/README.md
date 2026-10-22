@@ -1420,6 +1420,48 @@ from an active Manager turn so the existing quiet gate can proceed when that tur
 Reload the View page after its browser files are available. This restarts only the pane;
 do not restart the daemon, OpenCode, Claude host or extension for this bridge.
 
+### View: NEXUS documents on the desktop and the phone
+
+**View** shows a Dock, slice group, node or saved render specification exactly as the Workflowy
+extension's Markdown dock does, by the same code: `static/glimpse.html` loads the extension's own
+`/nexus-md/` files (marked 15, KaTeX and its initializer, `glimpse-md-render.js/.css`) and paints
+`GlimpseMd.toHtml`'s HTML straight into the page (raw note HTML stays live; no sanitizer, no frame
+around the document). `glimpse.js` holds only the request, the returned Markdown and the view/find
+state; it reads only the bridge routes above. No key, setup or model call.
+Open it from the desktop pane's **📄 View** link (a new tab; dictation stays put) or
+`http://127.0.0.1:9911/glimpse.html`, or on the phone as `/m`'s **View** tab (below).
+
+- **Choose:** a favorite Dock or a slice group renders on pick (full names, from one catalog read
+  when the page opens); **Paste a handle** reads it as **Node** (its note), **Subtree** or **Dock**;
+  **Spec** sends a parcel or formal specification (JSON or a group name) as **Parcel**, or a named
+  estate / estate payload as **Estate**, as chosen. An odd spec goes to the pane as typed, and its
+  refusal is shown. After a render the chooser folds to one line naming the document.
+- **Compact on a phone:** in `/m` or on a narrow screen a Dock, group, subtree, spec or estate
+  starts with **Headings only** (the daemon's own option), labelled *Compact view* with **Full**,
+  which renders the same scope without headings-only or a recent window. A node or symbols render
+  their body. The desktop opens full. A ticked/unticked **Headings only** holds for later choices.
+  **Options** (Headings only, Document order / By created / By modified with a direction, recent)
+  re-render the current document at once.
+- **Rendered | Source**, **Find in source** (the dock's grammar: words, "quoted phrases", `*`/`?`
+  globs; ‹ › wrap; Enter / Shift+Enter; typing in Rendered switches to Source), **Copy MD** (the whole
+  Markdown as returned, whatever is mounted) and **Refresh** (the same request again) never touch
+  Workflowy's cache. **Refresh cache** (header) is the bridge's explicit, once-per-30-seconds cache
+  refresh; it reports completed, failed or *try again in N s*, and does not re-render: tap Refresh.
+- The status line names the document and says *Rendered at ‹time› · daemon cache snapshot* with
+  the applied options and its size: the render time, not the cache's age. A failed render keeps the
+  previous document, labelled *Last successful*, with the error in plain words.
+- A document past 200 top-level blocks mounts the first 200 with *Showing 200 of N blocks* and
+  **Show all**, which adds the rest in batches; Source holds every byte; tables, code and formulas
+  scroll inside the document, never the page.
+- Groups, Docks and symbols need a Workflowy tab with the NEXUS extension open on the PC (the
+  catalog and the error say so); a pasted Node or Subtree works without one. A missing renderer file
+  is named at the top with the `pane-glimpse.json` setting and the pane's own diagnostic; there is
+  no fallback renderer.
+- **Activation:** a page reload once the pane serves the landed files; `pane-glimpse.json` must
+  point at a NEXUS checkout that has `glimpse-md-render.js` (tonight the B1 worktree, a local
+  setting only). After Dan merges NEXUS, point it back at main (or remove it) and restart the pane.
+  Evidence so far is offline Chrome fixtures; the iPhone and the live daemon are Dan's first try.
+
 ### Remote Claude access through Tailscale Serve (optional; OFF by default)
 
 The pane still binds only to `127.0.0.1:9911`. To reach its guarded Claude APIs, `/sessions`
@@ -1515,7 +1557,7 @@ need its own import. Do not clear site data to troubleshoot a Send.
 
 The page immediately lists **Claude Code host-registered Managers**, live or sleeping,
 newest created first, and keeps refreshing. Any other session (a Conductor, seat, worker, helper, native
-subagent or OpenCode session) opens read-only from **Programs** (see *Reading other sessions* below). It is one screen: **Chat · Programs · Context** at
+subagent or OpenCode session) opens read-only from **Programs** (see *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
 the top (each button keeps a thumb-sized minimum width, so later views slide the row sideways
 rather than squeezing it) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
@@ -1671,6 +1713,12 @@ frame of the same page and origin can open a session. Not included: a session's 
 following a subagent call to its child, a Context gauge for viewed sessions, and keeping the viewed
 session across a page reload.
 
+**View** is the View page (*View: NEXUS documents*, above) in a frame of its own, loaded on the
+first tap and kept while you switch tabs (its document, scroll and choices stay); the frame is a
+page container, not a sandbox. It follows ☀ at once, and reads nothing until you choose and nothing
+while hidden; meanwhile the phone page polls only Send receipts and controls, as for Programs. On a
+390 px phone the four tabs keep their thumb width and the row slides: swipe it to reach **View**.
+
 **Context** shows, one line each, the desktop's context gauge, percent and `current / allowed`
 (e.g. `412K / 1M`) for every live Manager and the selected one (marked), then Dan's
 subscription allotments: Claude Max's five-hour, weekly and Fable weekly windows (with Fable's
@@ -1812,7 +1860,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains all seventeen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+The receipt retains all eighteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -1820,7 +1868,7 @@ covers user/assistant tables/lists/code, malicious HTML/links, plain streaming t
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
 `fen` game boards (and unreadable `fen` blocks staying code) and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
-the other sixteen retained suites keep their existing virtual-time runner. `teams-break.html` drives
+the other seventeen retained suites keep their existing virtual-time runner. `teams-break.html` drives
 the actual pane and phone pages with real keyboard events (Ctrl+M, Enter, Ctrl+Enter, 1–9, arrows, undo) and
 inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
@@ -1835,7 +1883,8 @@ recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditiona
 the ⋯ menu with read-only Re-check and What Refine sends (opened at the bottom, the draft panes,
 a Full prompt equal to the request Refine then sends, a failed context read), the three maximize
 views, the combined view's thumb strip (shown only with the text box focused, covering nothing, a drag
-scrolling the conversation or the page by zone, a flick's glide, a tap blurring) and the Context view (the sliding view row, gauges
+scrolling the conversation or the page by zone, a flick's glide, a tap blurring), the View tab (lazy, unsandboxed, loaded once,
+Chat and draft kept, only receipts/controls polled while shown) and the Context view (the sliding four-tab row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
 last-known context rule), and ＋ New Manager (its place beside maximize, the defaults form, a
 refused launch, the exact launch request, the new Manager selected before any message, a first
@@ -1850,15 +1899,24 @@ with the click delivered only if the tapped row is still the one under the finge
 frame, every message whole in large white type, no read of its own, following the glance's refresh at its newest end or
 at the place scrolled to, Close, closing with the glance) and the glance in glare mode (bright, larger, and back), with the
 frame storing nothing. `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
-where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the three views
-still fitting on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
-greys near white, small print larger), a Programs frame opened then starting lit with no storage of its own, a tap off
-reaching the frame at once, another tab's change followed, and a reload starting lit before the first paint.
+where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the four views
+keeping their thumb width and sliding on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
+greys near white, small print larger), a Programs frame and a View frame opened then starting lit with no storage of their own, a tap off
+reaching the frames at once, another tab's change followed, and a reload starting lit before the first paint.
 `phone-viewer.html` loads the actual `/m` page with the actual `/m-programs.html` sidebar in its frame:
 real Read › / Read conversation › taps open a Conductor, a native subagent and an OpenCode session
 read-only (their readers and role labels, tool bodies from each backend's tool-record, ⤒ First /
 ↓ Latest, a refused other-execution page, the resync after re-issued handles, a message from anywhere
 else ignored; a Claude Write's and an OpenCode multi-file patch's Diff, an OpenCode write's label), while the Manager's draft, selection and Send stay untouched until its chip brings it back.
+`glimpse-view.html` loads the actual View page (`static/glimpse.html`/`.js`/`.css`) with the extension's actual
+marked 15, KaTeX, initializer and `glimpse-md-render.js/.css`, which the fixture server's test-only `/nexus-md/` alias
+serves from the NEXUS checkout in `NEXUS_MD_CHECKOUT`, else `pane-glimpse.json`, else NEXUS main (it says so loudly
+when `glimpse-md-render.js` is absent there), with an inert bridge transport: the exact requests (Dock/group picks,
+Node/Subtree/Dock presets, Parcel/Estate specs, options), the compact phone default and Full, painted HTML equal to
+`GlimpseMd.toHtml`, raw HTML (an inline handler included) straight in, table/code/math/money/entities, Source find
+(count, wrap, the grammar's errors), Copy MD whole, Refresh vs Refresh cache, last successful after a no-tab error,
+the newest choice winning, the 200-block bound and Show all, 390/375 px and wide, glare following, a partial or failed
+catalog and a missing renderer file. `glimpse-view.test.cjs` checks the same controller offline in a VM.
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html`, `/api/usage` and
 `/api/opencode/{events,tool-record}` accepted with the configured Serve headers and refused with remote
 OFF or foreign headers, plus the usage cache's single-flight and gap; `test_opencode_conversation_api.py`
@@ -1871,8 +1929,11 @@ Readable input), its Diff alone (`tool-diff`) and a large one at its first bound
 refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, the ＋ New Manager
 form (folded and open) and the new Manager selected, the model/thinking sheet, Context, Programs before, after one and after
 two taps of its control, and three sessions viewed read-only (a Conductor, a worker's open tool, an
-OpenCode helper), a busy worker's open glance and its ⤢ Large sheet, from the offline fixture
-`phone-ui-demo.html`. Any of them also runs as `glare-‹view›` (the ☀ tapped first): the default set adds twelve, and every
+OpenCode helper), a busy worker's open glance and its ⤢ Large sheet, and the View tab (`glimpse`: a Dock after Full;
+`glimpse-compact`: its cold headings-only default; `glimpse-source`: Source with find; `glimpse-large`: a large group at its
+200-block bound; `glimpse-wide`: the page on its own, run with `--size 1280,900`) on the actual View page and the extension's
+shared renderer, from the offline fixture
+`phone-ui-demo.html`. Any of them also runs as `glare-‹view›` (the ☀ tapped first): the default set adds thirteen, and every
 glare view is swept for text left dim (luminance under 0.55, or 0.3 for a meaning-coloured red or green; any faded
 opacity), failing the shot if any is found; `--sweep` counts the same in the normal views (the before picture). On the desktop, `claude-voice.html` checks the Refine-context View's
 draft panes and its Full prompt against the request Refine then sends, and `claude-mode.html`

@@ -65,7 +65,7 @@ const glimpseView = (() => {
     $('doc').dataset.busy = 'false';
     $('scroll').scrollTop = 0; $('scroll').scrollLeft = 0;
     paintHeld();
-    if (narrowPage()) $('pick').open = false;
+    $('pick').open = false;  // the chooser folds to its one-line summary (the current document); a tap reopens it
     return true;
   }
   // Refresh: the current request again, exactly (no cache refresh, no new options).
@@ -164,8 +164,12 @@ const glimpseView = (() => {
     if (!node) return;
     const box = $('scroll'), r = node.getBoundingClientRect(), b = box.getBoundingClientRect();
     box.scrollTop += r.top - b.top - (box.clientHeight - r.height) / 2;
+    // Sideways only when the match lies past the block's first screen width; otherwise lines keep their start.
     const pre = node.closest('pre');
-    if (pre && pre.scrollWidth > pre.clientWidth) pre.scrollLeft += r.left - pre.getBoundingClientRect().left - pre.clientWidth / 2;
+    if (pre && pre.scrollWidth > pre.clientWidth) {
+      const x = r.left - pre.getBoundingClientRect().left + pre.scrollLeft;
+      pre.scrollLeft = x + r.width < pre.clientWidth - 16 ? 0 : x - pre.clientWidth / 3;
+    }
   }
   function showFind() {
     const f = state.find, count = $('count');
