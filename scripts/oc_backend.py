@@ -404,16 +404,21 @@ def cursor_seq(cursor: Any) -> int:
 #   comment=The freshest native Max rate-limit frame across host records (by durable cursor): five-hour/seven-day utilization, reset times, exhausted status; a window whose reset has passed counts as reset.,
 # ]
 def quota_snapshot(records: list[dict], now: float | None = None) -> dict:
-    """{"known": False} when no record carries a rate-limit frame, else the freshest one's windows."""
+    """{"known": False} when no record carries a rate-limit frame, else the freshest one's windows.
+
+    Freshest by wall-clock time (`last_rate_limit_at`) first, the cursor sequence only as a tie-break: cursor
+    sequences are per session, so after an account switch an old session's high sequence would otherwise keep
+    the dead account's exhausted frame in charge and refuse every new seat on the new account."""
     now = time.time() if now is None else now
-    best, best_seq = None, None
+    best, best_key = None, None
     for r in records:
         info = r.get("last_rate_limit_info")
         if not isinstance(info, dict) or not info:
             continue
-        seq = cursor_seq(r.get("last_rate_limit_cursor"))
-        if best is None or seq > best_seq:
-            best, best_seq = r, seq
+        at = r.get("last_rate_limit_at")
+        key = (at if isinstance(at, (int, float)) else float("-inf"), cursor_seq(r.get("last_rate_limit_cursor")))
+        if best is None or key > best_key:
+            best, best_key = r, key
     if best is None:
         return {"known": False}
     info = best["last_rate_limit_info"]

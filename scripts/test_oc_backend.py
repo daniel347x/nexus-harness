@@ -198,6 +198,15 @@ def test_quota_snapshot_takes_the_freshest_frame_by_numeric_cursor_and_honours_r
     assert "five-hour 20%" in B.quota_line(snap) and "seven-day 10%" in B.quota_line(snap)
 
 
+def test_quota_snapshot_prefers_the_newest_frame_in_time_after_an_account_switch():
+    # An old session (high per-session cursor) holds the dead account's exhausted frame; a newer session on the
+    # new login has a low cursor but a later timestamp. The newer frame must win, or every new seat is refused.
+    old = rec(1, info=frame(1.0, .93), cursor="id:5000", last_rate_limit_at=NOW - 3600)
+    new = rec(2, info=frame(.03, .0), cursor="id:7", last_rate_limit_at=NOW - 60)
+    snap = B.quota_snapshot([old, new], now=NOW)
+    assert snap["source"] == "cc-2" and snap["windows"]["five_hour"]["utilization"] == .03
+
+
 def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():
     def guard(info, role="worker", **env):
         lines = []
