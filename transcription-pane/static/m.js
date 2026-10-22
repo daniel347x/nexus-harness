@@ -1809,52 +1809,45 @@ const phoneManager = (() => {
     style.setProperty('--m-viewport-height',height+'px');
     style.setProperty('--m-viewport-top',(viewport?.offsetTop || 0)+'px');
     document.body.dataset.keyboard=String(window.innerHeight-height > 120);
-    splitThumb();
-  }
-  // Where the thumb strip's chat zone ends: the chat's bottom edge, within the strip (its grips follow it).
-  function splitThumb() {
-    if (document.body.dataset.thumb !== 'on') return;
-    const strip=$('thumb'), r=strip.getBoundingClientRect(), chat=$('chat').getBoundingClientRect();
-    const split=Math.max(0,Math.min(r.height,(chat.height ? chat.bottom : r.top)-r.top));
-    strip.style.setProperty('--m-thumb-split',split+'px'); strip.style.setProperty('--m-thumb-rest',(r.height-split)+'px');
   }
   // @beacon[
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The combined view's thumb strip, shown while the text box has focus (the keyboard is up): a fixed strip on the right edge over the visible viewport, beside the chat, the text box, its buttons and the setup below (they narrow, so it covers nothing). A tap blurs the editor (hides the keyboard: iOS will not on its own); a drag scrolls what it started beside, the conversation beside the chat and the page below it, gliding on after a flick. The press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
+  //   comment=The combined view's thumb strip, shown while the text box has focus (the keyboard is up): one fixed strip with one fixed grip on the right edge over the visible viewport, beside the chat, the text box, its buttons and the setup below (they narrow, so it covers nothing). A tap blurs the editor (hides the keyboard: iOS will not on its own); a drag anywhere on it scrolls the page (the combined view as one stack), so a drag always brings the text box back from any position, gliding on after a flick; the conversation keeps its own touch scrolling. The finger is measured on the screen (clientY less visualViewport.offsetTop), so the viewport shifting under a drag never feeds back into it. The press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
   // ]
   function wireThumbStrip() {
-    const strip=$('thumb'), box=$('draft');
+    const strip=$('thumb'), box=$('draft'), page=()=>document.scrollingElement || document.documentElement;
+    // Where the finger is on the screen: client coordinates follow the layout viewport, which the keyboard-up page
+    // scroll moves against the visual one; measured this way, the scroll a drag makes cannot move the finger.
+    const screenY=event=>event.clientY-(window.visualViewport?.offsetTop || 0);
     let drag=null, glide=0;
-    const show=on=>{ document.body.dataset.thumb=on && !state.viewing ? 'on' : ''; splitThumb(); };
+    const show=on=>{ document.body.dataset.thumb=on && !state.viewing ? 'on' : ''; };
     box.addEventListener('focus',()=>show(true)); box.addEventListener('blur',()=>{ show(false); drag=null; cancelAnimationFrame(glide); });
-    window.addEventListener('scroll',splitThumb,{passive:true});
-    if (window.ResizeObserver) new ResizeObserver(splitThumb).observe($('chat'));
     strip.addEventListener('pointerdown',event=>{
       event.preventDefault();  // a press must not move focus: the editor keeps its keyboard and range until a tap
       cancelAnimationFrame(glide);
-      const chat=$('chat').getBoundingClientRect(), page=document.scrollingElement || document.documentElement;
-      const target=chat.height && event.clientY < chat.bottom ? $('conversation') : page;
-      drag={id:event.pointerId,start:event.clientY,y:event.clientY,target,pos:target.scrollTop,moved:false,samples:[[event.timeStamp,event.clientY]]};
+      const y=screenY(event), target=page();
+      drag={id:event.pointerId,start:y,y,target,pos:target.scrollTop,moved:false,samples:[[event.timeStamp,y]]};
       try { strip.setPointerCapture(event.pointerId); } catch {}
       strip.dataset.pressed='true';
     });
     strip.addEventListener('pointermove',event=>{
       if (!drag || event.pointerId !== drag.id) return;
-      if (!drag.moved && Math.abs(event.clientY-drag.start) < 8) return;
-      drag.moved=true; drag.pos+=drag.y-event.clientY; drag.y=event.clientY; drag.target.scrollTop=drag.pos;
+      const y=screenY(event);
+      if (!drag.moved && Math.abs(y-drag.start) < 8) return;
+      drag.moved=true; drag.pos+=drag.y-y; drag.y=y; drag.target.scrollTop=drag.pos;
       if (Math.abs(drag.target.scrollTop-drag.pos) > 1) drag.pos=drag.target.scrollTop;  // at an end: reversing moves at once
-      drag.samples.push([event.timeStamp,event.clientY]); if (drag.samples.length > 8) drag.samples.shift();
+      drag.samples.push([event.timeStamp,y]); if (drag.samples.length > 8) drag.samples.shift();
     });
     const end=(event,cancelled)=>{
       if (!drag || event.pointerId !== drag.id) return;
       const done=drag; drag=null; delete strip.dataset.pressed;
       if (cancelled) return;
       if (!done.moved) { box.blur(); return; }
-      // A flick glides on, slowing like a native scroll, until it stops or meets the scroller's end.
-      const recent=done.samples.filter(([t])=>event.timeStamp-t <= 100), [t0,y0]=recent[0] || [event.timeStamp,event.clientY];
-      let speed=event.timeStamp > t0 ? (y0-event.clientY)/(event.timeStamp-t0) : 0, pos=done.target.scrollTop, last=performance.now();
+      // A flick glides on, slowing like a native scroll, until it stops or meets the page's end.
+      const y=screenY(event), recent=done.samples.filter(([t])=>event.timeStamp-t <= 100), [t0,y0]=recent[0] || [event.timeStamp,y];
+      let speed=event.timeStamp > t0 ? (y0-y)/(event.timeStamp-t0) : 0, pos=done.target.scrollTop, last=performance.now();
       const step=now=>{
         const dt=Math.min(32,now-last); last=now; pos+=speed*dt; speed*=Math.pow(.996,dt);
         done.target.scrollTop=pos;

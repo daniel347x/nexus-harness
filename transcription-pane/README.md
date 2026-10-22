@@ -1787,10 +1787,11 @@ The combined view has the same way out over the whole screen. While the text box
 keyboard is up), a thumb-wide strip runs down the right edge of the visible screen, beside the
 chat, the text box, its buttons and the setup below; the page narrows so the strip covers nothing,
 and gains extra room at the bottom. A tap on the strip hides the keyboard, and the strip goes with
-it. A drag scrolls what it starts beside: beside the chat it scrolls the conversation, below the
-chat (the text box, buttons and setup) it scrolls the page, and a flick glides on. A grip line marks
-each zone, with a divider at the chat's bottom edge. Pressing the strip never moves the cursor or
-the selection. The maximized text box keeps its own margin instead, and maximized chat or Programs
+it. A drag anywhere on it scrolls the page, the chat and the text box as one stack, so it always
+brings the text box and its buttons back, even when the conversation fills the screen; a flick
+glides on. The conversation itself still scrolls by touching it. One grip line, centred, never
+moves. The drag follows the finger on the screen, so the keyboard-up viewport shifting under it
+cannot make the page shake. Pressing the strip never moves the cursor or the selection. The maximized text box keeps its own margin instead, and maximized chat or Programs
 has no strip (the keyboard is down there).
 
 Dictate/type in the box, then use the button row, **Paste · Refine · ⋯ · Send**, with the text
@@ -1909,8 +1910,8 @@ Refine → journaled Send → exact clear, failure/cancel/edit safety, uncertain
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
 the ⋯ menu with read-only Re-check and What Refine sends (opened at the bottom, the draft panes,
 a Full prompt equal to the request Refine then sends, a failed context read), the three maximize
-views, the combined view's thumb strip (shown only with the text box focused, covering nothing, a drag
-scrolling the conversation or the page by zone, a flick's glide, a tap blurring), the View tab (lazy, unsandboxed, loaded once,
+views, the combined view's thumb strip (shown only with the text box focused, covering nothing, one fixed grip, a drag
+scrolling the page back to the text box from a conversation-filled screen, a viewport shift mid-drag not feeding back, a flick's glide, a tap blurring), the View tab (lazy, unsandboxed, loaded once,
 Chat and draft kept, only receipts/controls polled while shown) and the Context view (the sliding four-tab row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
 last-known context rule), and ＋ New Manager (its place beside maximize, the defaults form, a

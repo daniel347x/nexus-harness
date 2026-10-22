@@ -334,17 +334,15 @@ body[data-maximized="draft"] #m-composer:not([data-readonly="true"])::after { co
 /* The combined view's thumb strip, the maximized margin for the whole screen: while the text box has the keyboard,
    a fixed strip on the right edge over the visible viewport (visualViewport, like the maximized panels), not part of
    anything editable. The page narrows beside it so it covers nothing, and gains a runway below its setup so a drag
-   can lift the buttons above a bar iOS floats over the page. m.js routes its drags: beside the chat they scroll the
-   conversation, below it the page; a tap hides the keyboard. Its two grips mark the two zones (--m-thumb-split). */
+   can lift the buttons above a bar iOS floats over the page. One strip, one grip that never moves (centred, like the
+   maximized margin's): a drag anywhere on it scrolls the page (m.js), so it always brings the text box back; a tap
+   hides the keyboard. */
 #m-thumb { display: none; }
 body[data-thumb="on"]:not(.m-maximized) #m-thumb { display: block; position: fixed; z-index: 20; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
   width: 46px; padding-right: env(safe-area-inset-right, 0px); box-sizing: content-box; cursor: grab; touch-action: none; overscroll-behavior: contain;
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
-  --m-thumb-grip-a: clamp(0px, calc(var(--m-thumb-split, 0px) - 24px), 56px); --m-thumb-grip-b: clamp(0px, calc(var(--m-thumb-rest, 0px) - 24px), 56px);
   border-left: 1px solid var(--line);
-  background: linear-gradient(var(--faint), var(--faint)) 21px calc((var(--m-thumb-split, 0px) - var(--m-thumb-grip-a)) / 2) / 4px var(--m-thumb-grip-a) no-repeat,
-    linear-gradient(var(--faint), var(--faint)) 21px calc(var(--m-thumb-split, 0px) + (var(--m-thumb-rest, 0px) - var(--m-thumb-grip-b)) / 2) / 4px var(--m-thumb-grip-b) no-repeat,
-    linear-gradient(var(--line), var(--line)) 8px var(--m-thumb-split, 0px) / 30px 1px no-repeat, rgba(145,186,255,.07); }
+  background: linear-gradient(var(--faint), var(--faint)) 21px 50% / 4px 56px no-repeat, rgba(145,186,255,.07); }
 body[data-thumb="on"]:not(.m-maximized) #m-thumb[data-pressed="true"] { background-color: rgba(145,186,255,.16); }
 body[data-thumb="on"]:not(.m-maximized) #m-page { padding-right: max(10px, env(safe-area-inset-right), calc(52px + env(safe-area-inset-right, 0px) - max(0px, (100vw - 900px) / 2))); }
 body[data-thumb="on"]:not(.m-maximized) #m-extras { padding-bottom: max(160px, 35svh); }

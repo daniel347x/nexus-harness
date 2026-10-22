@@ -563,20 +563,43 @@
     phoneFixture.viewport.height=540;phoneFixture.viewport.offsetTop=20;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
     check('the strip follows the keyboard-visible visual viewport',Math.abs(jThumb.getBoundingClientRect().top-20)<=1&&Math.abs(jThumb.getBoundingClientRect().height-540)<=1);
     phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
-    const jSplit=parseFloat(jThumb.style.getPropertyValue('--m-thumb-split')),chatBottom=el('chat').getBoundingClientRect().bottom;
-    check('its two zones split at the chat\'s bottom edge ['+Math.round(jSplit)+']',Math.abs(jSplit-(chatBottom-jThumb.getBoundingClientRect().top))<=1&&jSplit>100&&jSplit<w.innerHeight-100);
+    const jBg=()=>{const s=w.getComputedStyle(jThumb);return [(s.backgroundImage.match(/gradient/g)||[]).length,s.backgroundPosition,s.backgroundSize].join('|');},jBgAt=jBg();
+    check('one strip, one grip: a single centred grip line, no divider or second zone ['+jBgAt+']',jBgAt.startsWith('1|')&&jBgAt.includes('50%')&&
+      !jThumb.style.getPropertyValue('--m-thumb-split'));
     const jPtr=(type,y,id=31)=>jThumb.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:id,pointerType:'touch',isPrimary:true,clientX:jTx,clientY:y}));
+    // Dan's stranding: the conversation fills the whole visible strip (keyboard up), the text box and buttons out of view below.
     el('messages').style.paddingBottom='2000px';jConv.scrollTop=200;jConv.dispatchEvent(new w.Event('scroll'));await sleep(20);
-    const convAt=jConv.scrollTop,pageAt=jPage.scrollTop,chatY=el('chat').getBoundingClientRect().top+jSplit/2;
-    jPtr('pointerdown',chatY);jPtr('pointermove',chatY-60);jPtr('pointermove',chatY-120);await sleep(150);jPtr('pointerup',chatY-120);
-    check('a drag beside the chat scrolls the conversation by the drag, not the page, and keeps the keyboard and range ['+[convAt,jConv.scrollTop,jPage.scrollTop]+']',
-      Math.abs(jConv.scrollTop-convAt-120)<=1&&jPage.scrollTop===pageAt&&d.activeElement===box&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]);
-    el('messages').style.paddingBottom='';
-    const pageY=el('actions').getBoundingClientRect().top+10,jActionsTop=el('actions').getBoundingClientRect().top,convNow=jConv.scrollTop;
+    const jVh=Math.min(300,el('chat').getBoundingClientRect().height-20);
+    phoneFixture.viewport.height=jVh;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
+    // iOS lets the keyboard-up page scroll until its bottom clears the keyboard; this desktop Chrome stops a layout viewport short.
+    el('extras').style.paddingBottom='calc(max(160px, 35svh) + '+(w.innerHeight-jVh)+'px)';
+    w.scrollTo(0,jPage.scrollTop+el('chat').getBoundingClientRect().top-10);await sleep(20);
+    const convAt=jConv.scrollTop,filledAt=jPage.scrollTop,jStripR=jThumb.getBoundingClientRect(),jChatR=el('chat').getBoundingClientRect();
+    check('set-up: the chat fills the whole strip, the buttons below it out of view ['+[Math.round(jChatR.top),Math.round(jChatR.bottom),Math.round(jStripR.bottom),Math.round(el('actions').getBoundingClientRect().top)]+']',
+      jChatR.top<=jStripR.top+10&&jChatR.bottom>=jStripR.bottom&&el('actions').getBoundingClientRect().top>jStripR.bottom);
+    for (let i=0;i<6&&el('actions').getBoundingClientRect().bottom>jStripR.bottom;i++) {
+      jPtr('pointerdown',jStripR.bottom-10);jPtr('pointermove',jStripR.bottom-40);jPtr('pointermove',jStripR.top+10);await sleep(150);jPtr('pointerup',jStripR.top+10);
+    }
+    const jAr=el('actions').getBoundingClientRect();
+    check('from there a drag on the strip (beside the chat) scrolls the page and brings the text box and its buttons back; the conversation stays put; keyboard and range kept ['+[filledAt,jPage.scrollTop,convAt,jConv.scrollTop,Math.round(jAr.top),Math.round(jAr.bottom)]+']',
+      jPage.scrollTop>filledAt&&jAr.top>=jStripR.top&&jAr.bottom<=jStripR.bottom&&jConv.scrollTop===convAt&&d.activeElement===box&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]);
+    check('the grip never moved while the page scrolled',jBg()===jBgAt);
+    el('messages').style.paddingBottom='';el('extras').style.paddingBottom='';phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
+    w.scrollTo(0,0);await sleep(20);
+    const pageAt=jPage.scrollTop,pageY=el('actions').getBoundingClientRect().top+10,jActionsTop=el('actions').getBoundingClientRect().top;
     jPtr('pointerdown',pageY);jPtr('pointermove',pageY-50);jPtr('pointermove',pageY-100);await sleep(150);jPtr('pointerup',pageY-100);
-    check('a drag beside the text box and buttons scrolls the page: the buttons rise (the runway below setup gives the room) ['+[pageAt,jPage.scrollTop]+']',
-      Math.abs(jPage.scrollTop-pageAt-100)<=1&&Math.abs(jActionsTop-100-el('actions').getBoundingClientRect().top)<=1&&jConv.scrollTop===convNow&&d.activeElement===box&&
+    check('a drag scrolls the page by the drag: the buttons rise (the runway below setup gives the room) ['+[pageAt,jPage.scrollTop]+']',
+      Math.abs(jPage.scrollTop-pageAt-100)<=1&&Math.abs(jActionsTop-100-el('actions').getBoundingClientRect().top)<=1&&d.activeElement===box&&
       jPage.scrollHeight-jPage.clientHeight>=pageAt+250);
+    // The shaking: iOS moves the visual viewport against the layout viewport as the page scrolls under the keyboard, which shifts the
+    // finger's clientY though it has not moved on the screen. The drag follows the screen, so the shift never feeds back.
+    w.scrollTo(0,0);await sleep(20);
+    const shakeAt=jPage.scrollTop,shakeVv=(top,y)=>{phoneFixture.viewport.offsetTop=top;return y+top;};
+    jPtr('pointerdown',shakeVv(0,300));jPtr('pointermove',shakeVv(30,250));jPtr('pointermove',shakeVv(60,200));await sleep(150);jPtr('pointerup',shakeVv(60,200));
+    phoneFixture.viewport.offsetTop=0;
+    check('a viewport shift under the finger mid-drag does not feed back: the page moves exactly the finger\'s 100 px on the screen ['+[shakeAt,jPage.scrollTop]+']',
+      Math.abs(jPage.scrollTop-shakeAt-100)<=1&&d.activeElement===box);
+    w.scrollTo(0,pageAt);await sleep(20);
     // This headless fixture paints no frames (requestAnimationFrame never fires here): frames come from a 16 ms timer for the glide.
     const jRaf=[w.requestAnimationFrame,w.cancelAnimationFrame];w.requestAnimationFrame=cb=>w.setTimeout(()=>cb(w.performance.now()),16);w.cancelAnimationFrame=id=>w.clearTimeout(id);
     const flickY=el('actions').getBoundingClientRect().top+10;
