@@ -88,8 +88,9 @@
     const reason = element('p', 'opc-diff-reason'), content = element('div', 'opc-diff-content');
     controls.append(choiceLabel, wrapLabel, counter, show); root.append(controls, reason, content); container.append(root);
     let dead = false, signature, pending = null, tasks = [], cursor = 0, shown = 0, total = 0, frame = null, expanding = false;
-    const request = fn => win.requestAnimationFrame ? win.requestAnimationFrame(fn) : win.setTimeout(fn, 0);
-    const cancel = id => win.cancelAnimationFrame ? win.cancelAnimationFrame(id) : win.clearTimeout(id);
+    // Task batches also progress when a background document isn't receiving animation frames.
+    const request = fn => win.setTimeout(fn, 0);
+    const cancel = id => win.clearTimeout(id);
     function selecting() {
       const selection = doc.getSelection();
       return selection && !selection.isCollapsed && (root.contains(selection.anchorNode) || root.contains(selection.focusNode));
@@ -183,13 +184,19 @@
           const heading = element('div', 'opc-diff-hunk', `@@ −${raw.oldStart},${raw.oldLines} +${raw.newStart},${raw.newLines} @@`);
           const rows = element('div', 'opc-diff-rows'); rows.tabIndex = 0; rows.setAttribute('aria-label', `Diff code: ${file.path}`);
           tasks.push({count: 0, run: () => {section.append(gap, heading, note, rows); prepare(hunk, file.path, note);}});
+          let changeGroup = null;
           for (const row of pairLines(hunk.lines)) {
+            const changed = row.left?.kind !== ' ' && row.left?.kind !== '\\';
+            if (changed && !changeGroup) changeGroup = element('div', 'opc-diff-changes');
+            if (!changed) changeGroup = null;
+            const group = changeGroup;
             total += row.count;
             tasks.push({count: row.count, run: () => {
               const node = element('div', 'opc-diff-row');
               if (row.left?.kind === ' ') node.dataset.context = 'true';
               if (row.left?.kind === '\\') node.dataset.marker = 'true';
-              node.append(cell(row.left, 'old'), cell(row.right, 'next')); rows.append(node);
+              node.append(cell(row.left, 'old'), cell(row.right, 'next'));
+              if (group) {if (!group.parentNode) rows.append(group); group.append(node);} else rows.append(node);
             }});
           }
           previous = raw;

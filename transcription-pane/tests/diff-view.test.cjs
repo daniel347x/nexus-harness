@@ -23,7 +23,7 @@ function mounted(diff, {highlight=true}={}) {
   const frames=new Map(),listeners=new Map();let serial=0,selection=null,width=390,disconnected=false;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.events=new Map();this.className='';this._text='';this.ownerDocument=doc;}
-    append(...nodes){for(const node of nodes){node.parent=this;this.children.push(node);}}
+    append(...nodes){for(const node of nodes){node.parent=this;node.parentNode=this;this.children.push(node);}}
     replaceChildren(...nodes){this.children=[];this._text='';this.append(...nodes);}
     get textContent(){return this._text+this.children.map(n=>n.textContent).join('');}
     set textContent(text){this._text=String(text);this.children=[];}
@@ -36,7 +36,7 @@ function mounted(diff, {highlight=true}={}) {
   const doc={createElement:tag=>new Node(tag),createTextNode:text=>{const n=new Node('#text');n.textContent=text;return n;},
     getSelection:()=>selection,addEventListener:(k,f)=>listeners.set(k,f),removeEventListener:k=>listeners.delete(k)};
   let resize,calls=0;const actual=require(path.join(root,'vendor/highlight.min.js'));
-  const win={requestAnimationFrame:fn=>{frames.set(++serial,fn);return serial;},cancelAnimationFrame:id=>frames.delete(id),
+  const win={setTimeout:fn=>{frames.set(++serial,fn);return serial;},clearTimeout:id=>frames.delete(id),
     ResizeObserver:class {constructor(fn){resize=fn;}observe(){}disconnect(){disconnected=true;}}};doc.defaultView=win;
   const ctx={hljs:highlight?{getLanguage:actual.getLanguage,highlight:(...a)=>{calls++;return actual.highlight(...a);}}:null};
   vm.runInNewContext(fs.readFileSync(path.join(root,'diff-view.js'),'utf8'),ctx);

@@ -32,6 +32,9 @@
 .opc-diff-marker { color: var(--diff-dim); display: block; padding-left: 11ch; overflow-wrap: anywhere; }
 .opc-diff[data-layout="inline"] .opc-diff-blank,
 .opc-diff[data-layout="inline"] [data-context] [data-side="next"] { display: none; }
+.opc-diff[data-layout="inline"] .opc-diff-changes { display: flex; flex-direction: column; }
+.opc-diff[data-layout="inline"] .opc-diff-changes .opc-diff-row { display: contents; }
+.opc-diff[data-layout="inline"] .opc-diff-changes .opc-diff-add { order: 1; }
 .opc-diff[data-layout="split"] .opc-diff-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .opc-diff[data-layout="split"] [data-side="old"] .opc-diff-new,
 .opc-diff[data-layout="split"] [data-side="next"] .opc-diff-old { display: none; }
