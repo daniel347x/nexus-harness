@@ -21,6 +21,7 @@
           <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
           <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
           <button id="m-view-context" type="button" aria-pressed="false">Context</button>
+          <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
         </div>
         <button id="m-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print everywhere, for reading in the sun. Stays on until you tap it again."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
       </header>
@@ -85,6 +86,10 @@
         <div class="m-bar"><span class="m-caption">Programs and sessions · live, read-only</span>
           <button id="m-programs-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize programs" title="Maximize programs"></button></div>
         <iframe id="m-programs-frame" title="Programs and sessions (the desktop sidebar, read-only)"></iframe>
+      </section>
+      <!-- View: the whole /glimpse.html page in a same-origin frame (loaded on the first tap; a page container, not a sandbox). -->
+      <section id="m-glimpse" aria-label="View: NEXUS documents" hidden>
+        <iframe id="m-glimpse-frame" title="View: NEXUS documents (the extension's own renderer)"></iframe>
       </section>
       <section id="m-context" aria-label="Context and allotments" hidden>
         <h2 class="m-section">Manager context</h2>

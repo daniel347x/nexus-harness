@@ -1775,7 +1775,8 @@ const phoneManager = (() => {
     if (state.pollBusy) return;
     state.pollBusy=true;
     try {
-      if (state.view === 'programs') { await pollReceipts(); pollControls(); return; }
+      // Programs and View are pages in frames: here only the receipts and controls the Managers need.
+      if (state.view === 'programs' || state.view === 'glimpse') { await pollReceipts(); pollControls(); return; }
       if (Date.now() >= state.nextList) await phoneLoadManagers();
       // A slow old receipt must not hold up the current conversation's read cadence.
       pollReceipts(); pollControls(); if (state.tune) void readTune();
@@ -1784,15 +1785,21 @@ const phoneManager = (() => {
       await Promise.all([phoneReadChat(),state.viewing ? null : observeState()]);
     } finally { state.pollBusy=false; }
   }
+  const PHONE_VIEWS=['chat','programs','context','glimpse'];
   function showPhoneView(view) {
     setMaximized(null); setMoreMenu(false); closeTune();
     state.view=view;
     $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
-    for (const name of ['chat','programs','context']) $('view-'+name).setAttribute('aria-pressed',String(view === name));
+    $('glimpse').hidden=view !== 'glimpse';
+    for (const name of PHONE_VIEWS) $('view-'+name).setAttribute('aria-pressed',String(view === name));
     $('view-'+view).scrollIntoView?.({block:'nearest',inline:'nearest'});
     if (view !== 'chat') $('draft').blur();
     if (view === 'programs') {
       const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src='/m-programs.html';
+    } else if (view === 'glimpse') {
+      // The View page loads once, on the first tap, and stays mounted (its document, scroll and choices kept); it reads
+      // nothing until Dan chooses, and nothing at all while hidden.
+      const frame=$('glimpse-frame'); if (!frame.getAttribute('src')) frame.src='/glimpse.html';
     } else if (view === 'context') {
       state.contextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(true); void poll();
     } else { state.nextList=0; void poll(); }
@@ -1936,7 +1943,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments) and independent keyboard-aware maximize controls with the combined view's thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
   // ]
   async function phoneStart() {
     try {
@@ -1947,7 +1954,7 @@ const phoneManager = (() => {
     restoreJournals(); restoreControls(); showSetup(); fitDraft(); setMaximized(null);
     wirePasteSelection();
     $('paste').addEventListener('click',phonePaste);
-    for (const view of ['chat','programs','context']) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
+    for (const view of PHONE_VIEWS) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
     $('usage-refresh').addEventListener('click',()=>void phoneReadUsage(true));
     for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
     // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.

@@ -17,7 +17,7 @@
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
-    const fx=window.viewerFixture={requests:[],programRequests:[],posts:[],errors:[],stale:new Set(),mismatch:false,writes:[],
+    const fx=window.viewerFixture={requests:[],programRequests:[],viewLoads:[],posts:[],errors:[],stale:new Set(),mismatch:false,writes:[],
       // A1's normalized diffs as the two tool-record routes serve them: a Claude Write creation and an OpenCode multi-file patch.
       claudeDiff:{files:[{path:'/repo/docs/viewer.md',status:'added',additions:2,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:2,lines:['+# Viewer','+Read-only, from Programs.']}]}],
         source:'claude-structured-patch',complete:true},
@@ -102,6 +102,8 @@
     frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,app+'\nwindow.top.viewerFixture.api=phoneManager;']);
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow;d=w.document;api=fx.api;
+    // The View tab's frame is recorded, not loaded (glimpse-view.html covers the page itself).
+    Object.defineProperty(d.getElementById('m-glimpse-frame'),'src',{configurable:true,set(value){fx.viewLoads.push(String(value));this.setAttribute('src','about:blank');}});
     // Count the shared reader's lifetimes: every bar a chat switch removes must stop its reader.
     const realDiffView=w.opcDiffView,diffStats={mounts:0,destroys:0};
     w.opcDiffView=Object.freeze({...realDiffView,mount:(...args)=>{const r=realDiffView.mount(...args);diffStats.mounts++;return {...r,destroy:()=>{diffStats.destroys++;r.destroy();}};}});
@@ -193,6 +195,15 @@
     const ocCopy=[...ocTool.querySelectorAll('.m-io-head button')].filter(b=>b.textContent==='Copy');
     check('its Input and Output stay below with their sizes and Copy',ocTool.querySelector('.m-diff').compareDocumentPosition(ocTool.querySelector('.m-io-head'))&w.Node.DOCUMENT_POSITION_FOLLOWING&&
       ocCopy.length===2&&ocTool.querySelectorAll('.m-io-size')[1].textContent!==''&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    // To View and back: the session being read, its open tool and its mounted Diff reader are exactly as they were.
+    const openDiff=ocTool.querySelector('.m-diff .opc-diff'),lifetimes=[diffStats.mounts,diffStats.destroys].join('|');
+    d.getElementById('m-view-glimpse').click();
+    check('View opens its own frame (loaded once) over the viewed session',api.state.view==='glimpse'&&fx.viewLoads.join()==='/glimpse.html'&&
+      !d.getElementById('m-glimpse').hidden&&d.getElementById('m-chat-view').hidden);
+    d.getElementById('m-view-chat').click();await until(()=>!api.state.pollBusy,'back to Chat');
+    check('back in Chat: the same read-only session, its open tool and its Diff reader, never remounted',api.state.view==='chat'&&!!api.state.viewing&&
+      !d.getElementById('m-readonly').hidden&&ocTool.isConnected&&ocTool.open&&ocTool.querySelector('.m-diff .opc-diff')===openDiff&&
+      [diffStats.mounts,diffStats.destroys].join('|')===lifetimes&&fx.viewLoads.length===1);
     fx.ocDiff={files:[{path:'/fixture/notes.md',status:'modified',additions:2,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:2,lines:['+# Notes','+kept']}]}],
       source:'recorded-new-content',complete:false,reason:'new content; previous content not recorded'};
     [...ocTool.querySelectorAll('.m-tool-top button')].find(b=>b.textContent==='Refresh').click();

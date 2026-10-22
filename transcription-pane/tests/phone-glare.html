@@ -9,13 +9,13 @@
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async fn=>{for(let i=0;i<400;i++){try{if(fn())return true;}catch(_){}await sleep(5);}return false;};
-  const fx=window.glareFixture={store:new Map(),pageStorage:[],frameStorage:[],probes:[],errors:[]};
+  const fx=window.glareFixture={store:new Map(),pageStorage:[],frameStorage:[],viewStorage:[],probes:[],errors:[]};
   const KEY='pane_m_v1:glare';
   let d=null;
   try {
     const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text();
-    const [html,css,teamsCss,glareCss,glareJs,progHtml,sessionsCss,progCss]=await Promise.all(
-      ['m.html','m.css','teams-break.css','glare.css','glare.js','m-programs.html','sessions.css','m-programs.css'].map(read));
+    const [html,css,teamsCss,glareCss,glareJs,progHtml,sessionsCss,progCss,viewHtml,viewCss]=await Promise.all(
+      ['m.html','m.css','teams-break.css','glare.css','glare.js','m-programs.html','sessions.css','m-programs.css','glimpse.html','glimpse.css'].map(read));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     // One origin's storage for every page here, each read and write recorded per page.
     const storage=log=>`addEventListener('error',e=>top.glareFixture.errors.push(e.message));
@@ -28,6 +28,8 @@
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'')
       .replace(/(<body[^>]*>)/,'$1<script>top.glareFixture.probes.push(['+JSON.stringify(log)+',document.documentElement.dataset.glare||"off"])<\/script>');
     const phonePage=page(html,[css,teamsCss,glareCss],'pageStorage'),programsPage=page(progHtml,[sessionsCss,progCss,glareCss],'frameStorage');
+    // The View page keeps its own embedded check (an inline script before glare.js); its renderer files are not needed here.
+    const viewPage=page(viewHtml,[viewCss,glareCss],'viewStorage');
     check('both pages load glare.css after their own sheets and glare.js in <head>',
       /m\.css[\s\S]*teams-break\.css[\s\S]*glare\.css[\s\S]*glare\.js[\s\S]*<\/head>/.test(html)&&/m-programs\.css[\s\S]*glare\.css[\s\S]*glare\.js[\s\S]*<\/head>/.test(progHtml)&&
       /<html[^>]*data-glare-follow/.test(progHtml)&&!/<html[^>]*data-glare-follow/.test(html));
@@ -38,13 +40,15 @@
     const button=()=>$('m-glare'),on=doc=>doc.documentElement.dataset.glare==='on';
     check('off by default: no glare at the first paint, ☀ not pressed, nothing kept',fx.probes.at(-1)?.join()==='pageStorage,off'&&!on(d)&&
       button().getAttribute('aria-pressed')==='false'&&!fx.store.has(KEY)&&fx.pageStorage.every(([op,key])=>op==='get'&&key===KEY));
-    // Layout: one more button at the end of the views row; Chat · Programs · Context still fit without sliding, at 390 and 375 px.
+    // Layout: the ☀ at the end of the views row; Chat · Programs · Context · View keep their thumb width, so on a phone the row
+    // slides sideways (the fourth is reached by a swipe) rather than squeezing, at 390 and 375 px; the page never widens.
     const fits=()=>{const views=$('m-views'),b=button().getBoundingClientRect(),v=views.getBoundingClientRect();
-      return views.scrollWidth<=views.clientWidth+1&&b.width>=44&&b.height>=v.height-1&&Math.abs(b.top-v.top)<1&&b.left>v.right&&
-        d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&[...views.children].every(c=>c.getBoundingClientRect().width>=90);};
+      return views.scrollWidth>views.clientWidth&&b.width>=44&&b.height>=v.height-1&&Math.abs(b.top-v.top)<1&&b.left>v.right&&
+        d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&[...views.children].map(c=>c.textContent).join('|')==='Chat|Programs|Context|View'&&
+        [...views.children].every(c=>c.getBoundingClientRect().width>=96);};
     // The page widths of real phones (desktop Chrome's frame scrollbar taken off; an iPhone's overlays): 390 and 375 (the smallest current iPhone).
     const scrollbar=390-d.documentElement.clientWidth,width=async px=>{frame.style.width=(px+scrollbar)+'px';await sleep(30);return d.documentElement.clientWidth===px;};
-    check('☀ sits at the end of the views row, thumb-sized; the three views fit without sliding on a 390 px phone',await width(390)&&fits());
+    check('☀ sits at the end of the views row, thumb-sized; the four views keep their width and slide on a 390 px phone',await width(390)&&fits());
     check('… and on a 375 px phone',await width(375)&&fits());
     frame.style.width='390px';await sleep(30);
     // Without glare nothing changes: the phone's own colours and sizes.
@@ -77,11 +81,21 @@
     // Another /m tab turns it on: this page follows through the storage event, and passes it to its frame.
     fx.store.set(KEY,'on');w.dispatchEvent(new w.StorageEvent('storage',{key:KEY,newValue:'on'}));await sleep(10);
     check('another phone tab turning it on: this page and its frame follow',on(d)&&on(pd)&&button().getAttribute('aria-pressed')==='true');
+    // The View page in its own frame: it starts lit while glare is on, keeps nothing, and follows a tap at once.
+    const view=$('m-glimpse-frame'),viewLoaded=new Promise(r=>view.onload=r);view.srcdoc=viewPage;await viewLoaded;
+    const vd=view.contentDocument,vw=view.contentWindow,small=()=>vw.getComputedStyle(vd.getElementById('g-asof')).fontSize;
+    check('a View frame opened while glare is on starts lit (before its first paint), a follower with no storage and no ☀ of its own',
+      fx.probes.at(-1)?.join()==='viewStorage,on'&&on(vd)&&vd.documentElement.hasAttribute('data-glare-follow')&&fx.viewStorage.length===0&&small()==='14.5px'&&
+      vw.getComputedStyle(vd.getElementById('g-glare')).display==='none');
+    button().click();await sleep(10);
+    check('a tap off reaches the View frame at once',!on(d)&&!on(vd)&&small()==='13px'&&fx.viewStorage.length===0);
+    button().click();await sleep(10);
+    check('and back on',on(d)&&on(vd)&&on(pd));
     // A reload with the choice kept starts lit, before the first paint.
     w=await load();
     check('a reload starts in glare mode before the first paint, ☀ pressed',fx.probes.at(-1)?.join()==='pageStorage,on'&&on(d)&&$('m-glare').getAttribute('aria-pressed')==='true');
     check('the page key is the phone\'s own: it never reads or writes another key for glare',
-      fx.pageStorage.every(([,key])=>key===KEY)&&fx.frameStorage.length===0&&fx.errors.length===0);
+      fx.pageStorage.every(([,key])=>key===KEY)&&fx.frameStorage.length===0&&fx.viewStorage.length===0&&fx.errors.length===0);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));

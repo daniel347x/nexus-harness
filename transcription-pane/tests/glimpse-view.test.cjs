@@ -222,3 +222,15 @@ test('glimpse.html: only the extension\'s shared renderer, no frame/sanitizer; g
     vm.runInNewContext(head,ctx);assert.equal(!!attrs['data-glare-follow'],expected);
   }
 });
+
+test('/m View is the whole page in one lazy, unsandboxed frame; the desktop opens it in a new tab',()=>{
+  const m=fs.readFileSync(path.join(root,'m.html'),'utf8'),frame=m.match(/<iframe id="m-glimpse-frame"[^>]*>/)?.[0];
+  assert.ok(frame,'the /m View frame exists');
+  assert.doesNotMatch(frame,/sandbox|src=|srcdoc/,'unsandboxed, and loaded only on the first tap');
+  assert.match(m,/<button id="m-view-glimpse" type="button" aria-pressed="false"[^>]*>View<\/button>/);
+  const js=fs.readFileSync(path.join(root,'m.js'),'utf8');
+  assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src='\/glimpse\.html';/);
+  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse'\) \{ await pollReceipts\(\); pollControls\(\); return; \}/);
+  const index=fs.readFileSync(path.join(root,'index.html'),'utf8'),link=index.match(/<a id="glimpse-link"[^>]*>/)?.[0];
+  assert.match(link,/href="\/glimpse\.html"/);assert.match(link,/target="_blank"/);
+});

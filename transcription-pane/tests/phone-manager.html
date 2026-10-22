@@ -23,7 +23,7 @@
       previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['command',{kind:'string',characters:input.length,
         jsonCharacters:JSON.stringify(input).length,head:input,tail:input}]]}},outputBytes:null,status:'pending-or-missing'});
     window.phoneFixture={store:new Map(),storage:[],requests:[],posts:[],controls:[],reconnects:[],contexts:[],providers:[],errors:[],
-      A,B,toolReads:[],clipboardReads:0,clipboardText:'',programLoads:[],rows:[B,{...A,executionId:'worker',role:'worker',title:'Not a Manager'},{...A,executionId:'native',source:'native',title:'Native history'},A],
+      A,B,toolReads:[],clipboardReads:0,clipboardText:'',programLoads:[],viewLoads:[],rows:[B,{...A,executionId:'worker',role:'worker',title:'Not a Manager'},{...A,executionId:'native',source:'native',title:'Native history'},A],
       now:Date.now(),mode:'ack',receiptMode:'null',receipts:new Map(),providerMode:'ok',hold:false,live:{native_session_state:'idle',primary_turn_open:false},
       events:[event(10,'user','Please show **the plan**.'),event(11,'assistant','| Work | State |\n| --- | --- |\n| Phone | Ready |\n\n<script>bad()<\/script>'),
         event(12,'assistant','Before the tool, **Manager prose**.',{calls:[call('secret-tool','TOOL_SECRET TOOL_INPUT')],
@@ -48,6 +48,8 @@
       Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});fixture.viewport=viewport;
       const programsFrame=document.getElementById('m-programs-frame');
       Object.defineProperty(programsFrame,'src',{configurable:true,set(value){fixture.programLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');}});
+      const viewFrame=document.getElementById('m-glimpse-frame');
+      Object.defineProperty(viewFrame,'src',{configurable:true,set(value){fixture.viewLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');}});
       Object.defineProperty(window,'localStorage',{value:{get length(){return fixture.store.size;},key:i=>[...fixture.store.keys()][i]??null,
         getItem:k=>{fixture.storage.push(['get',k]);if(fixture.failStorage?.('get',k))throw new Error('fixture storage read failure');return fixture.store.get(k)??null;},
         setItem:(k,v)=>{fixture.storage.push(['set',k,String(v)]);if(fixture.failStorage?.('set',k,v))throw new Error('fixture storage write failure');
@@ -516,7 +518,8 @@
     edit('Draft survives a stale read.');check('and shrinks back for a short draft',box.getBoundingClientRect().height<=restingHeight+1);
     check('390px production layout has 16px inputs and no page overflow',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&parseFloat(w.getComputedStyle(box).fontSize)>=16&&
       html.includes('viewport-fit=cover')&&css.includes('100svh')&&css.includes('safe-area-inset-bottom'));
-    check('the Programs sidebar is lazy until its view button is tapped',phoneFixture.programLoads.length===0&&el('programs').hidden&&!el('chat-view').hidden);
+    check('the Programs sidebar and the View page are lazy until their view buttons are tapped',phoneFixture.programLoads.length===0&&phoneFixture.viewLoads.length===0&&
+      el('programs').hidden&&el('glimpse').hidden&&!el('chat-view').hidden);
     edit('Maximize keeps this exact draft 雪');box.focus();box.setSelectionRange(9,14);const mountedBox=box,mountedMessages=el('messages');
     const ranges=[box.selectionStart,box.selectionEnd],beforeViews=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length];
     const margin=el('draft-margin'),composer=el('composer');
@@ -606,11 +609,29 @@
     el('view-chat').click();await until(()=>!api.state.pollBusy);el('view-programs').click();el('view-chat').click();await until(()=>!api.state.pollBusy);
     check('returning to Chat restores both panes, reuses the sidebar iframe, and makes no Send/control/reconnect',api.state.view==='chat'&&!el('chat-view').hidden&&el('programs').hidden&&
       phoneFixture.programLoads.length===1&&box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===beforeViews.join('|'));
+    // View: the whole /glimpse.html page in a lazy, unsandboxed same-origin frame; the Manager, its draft and its chat stay.
+    const viewBefore=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|');
+    el('view-glimpse').click();
+    check('View switches to the View page frame, loaded once on this first tap, unsandboxed; the Manager and the draft stay',api.state.view==='glimpse'&&!el('glimpse').hidden&&
+      el('chat-view').hidden&&el('programs').hidden&&el('context').hidden&&el('extras').hidden&&el('view-glimpse').getAttribute('aria-pressed')==='true'&&
+      phoneFixture.viewLoads.join()==='/glimpse.html'&&!el('glimpse-frame').hasAttribute('sandbox')&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪');
+    check('the View frame fills the view below the tab row',el('glimpse-frame').getBoundingClientRect().height>w.innerHeight-120&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    const viewReads=phoneFixture.requests.length;await api.poll();await api.poll();
+    const hiddenWork=phoneFixture.requests.slice(viewReads).map(([u])=>u.split('?')[0]).filter(u=>!/\/api\/claude\/(receipt|control-receipt)$/.test(u));
+    check('while View shows, the phone page polls only receipts and controls: no conversation, list or daemon reads ['+hiddenWork.join(', ')+']',!hiddenWork.length);
+    el('view-chat').click();await until(()=>!api.state.pollBusy);
+    check('back in Chat: the same conversation and draft, nothing sent',api.state.view==='chat'&&el('glimpse').hidden&&!el('chat-view').hidden&&el('messages')===mountedMessages&&
+      box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===viewBefore);
+    el('view-glimpse').click();el('view-programs').click();el('view-glimpse').click();
+    check('View again: the same mounted frame, never reloaded; Programs kept its own',phoneFixture.viewLoads.length===1&&phoneFixture.programLoads.length===1&&!el('glimpse').hidden);
+    el('view-chat').click();await until(()=>!api.state.pollBusy);
+    check('no daemon read from the phone page itself, ever',!phoneFixture.requests.some(([u])=>u.startsWith('/api/glimpse/')||u.startsWith('/nexus-md/')));
     const settle=async(name,fn)=>{try{await until(fn);}catch(_){throw new Error(name+' did not settle · '+JSON.stringify({view:api.state.view,ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads,managers:el('context-managers').textContent,claude:el('claude').textContent,chatgpt:el('chatgpt').textContent,errors:phoneFixture.errors,status:el('usage-status').textContent}));}};
     const views=[...el('views').querySelectorAll('button')],meters=id=>[...el(id).querySelectorAll('.m-meter')];
-    check('three primary views at a thumb-sized fixed minimum width beside the ☀ glare switch; the row slides sideways rather than squeezing more',
-      views.map(n=>n.textContent).join('|')==='Chat|Programs|Context'&&views.every(n=>n.getBoundingClientRect().width>=96)&&
-      el('glare').getBoundingClientRect().left>=el('views').getBoundingClientRect().right&&el('views').scrollWidth<=el('views').clientWidth+1&&
+    check('four primary views at a thumb-sized fixed minimum width beside the ☀ glare switch; on a 390 px phone the row slides sideways rather than squeezing the fourth',
+      views.map(n=>n.textContent).join('|')==='Chat|Programs|Context|View'&&views.every(n=>n.getBoundingClientRect().width>=96)&&
+      el('glare').getBoundingClientRect().left>=el('views').getBoundingClientRect().right&&el('views').scrollWidth>el('views').clientWidth&&
+      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&
       w.getComputedStyle(el('views')).overflowX==='auto'&&w.getComputedStyle(views[0]).flexShrink==='0'&&el('context').hidden&&phoneFixture.usageReads.length===0);
     const iso=s=>new Date(phoneFixture.now+s*1000).toISOString(),nowSeconds=()=>phoneFixture.now/1000;
     phoneFixture.readouts[A.executionId]={state:'measured',occupancy_tokens:412345,window_tokens:1000000,measured_at:nowSeconds()-40};

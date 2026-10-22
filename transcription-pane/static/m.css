@@ -31,7 +31,7 @@ button:disabled { opacity: .5; cursor: default; }
 #m-page { max-width: 900px; margin: auto; padding: 0 max(10px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
 #m-app { height: 100vh; height: 100svh; min-height: 460px; display: flex; flex-direction: column; gap: 8px;
   padding: max(8px, env(safe-area-inset-top)) 0 max(8px, env(safe-area-inset-bottom)); }
-#m-chat-view, #m-programs, #m-context { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+#m-chat-view, #m-programs, #m-context, #m-glimpse { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 /* Primary views: a switch whose buttons share the row but never shrink below a thumb's width;
    past three or four they slide sideways instead of squeezing. The ☀ glare switch sits at the row's end. */
 #m-top { display: flex; gap: 6px; }
@@ -301,6 +301,8 @@ textarea[readonly] { background: #181e2a; }
 
 /* Programs: the desktop sidebar page, read-only, in a frame of its own */
 #m-programs-frame { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #151820; }
+/* View: the View page (glimpse.html) in a frame of its own; it scrolls its document inside itself */
+#m-glimpse-frame { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #151922; }
 
 /* Maximize: a panel takes the whole visible screen (visualViewport keeps it above the keyboard),
    reusing its mounted DOM; the same button restores the combined view. */
