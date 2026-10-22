@@ -1,0 +1,165 @@
+"""Request-local, stdlib-only Streamable HTTP transport for NEXUS reads.
+
+Lookup stays in oc_view; this module never constructs its SDK Workflowy client.
+The pane server establishes the scripts import path before importing this module.
+"""
+import http.client
+import json
+import socket
+import urllib.error
+import urllib.request
+
+from oc_view import _mcp_url, _token
+
+WIRE_LIMIT = 16 * 1024 * 1024
+PROTOCOL_VERSION = "2025-03-26"
+
+
+class GlimpseError(Exception):
+    """Credential-free transport or daemon failure suitable for the pane."""
+
+
+class _SessionLost(Exception):
+    pass
+
+
+# @beacon[
+#   id=opc-pane@GlimpseClient,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Request-local stdlib MCP JSON/SSE reads using oc_view lookup; retries session loss once except cache refresh.,
+# ]
+class GlimpseClient:
+    """Initialize once per request/batch; no pool, polling or background traffic."""
+
+    def __init__(self, *, url=None, token=None, timeout=30):
+        try:
+            self.url = _mcp_url() if url is None else url
+            self._secret = _token() if token is None else token
+        except (OSError, ValueError):
+            raise GlimpseError("Cannot read Workflowy connection settings/token file") from None
+        if not self._secret:
+            raise GlimpseError("Workflowy bearer token missing; check WORKFLOWY_BROKER_TOKEN or oc_view's broker_token file setting")
+        self.timeout = timeout
+        self.session = None
+        self.protocol = PROTOCOL_VERSION
+        self._ready = False
+        self._id = 0
+
+    def safe_error(self, message):
+        # Daemon errors can quote transport data. Never surface our bearer value.
+        return str(message).replace(self._secret, "[redacted]")
+
+    def _rpc(self, method, params, *, notification=False):
+        self._id += 1
+        request_id = self._id
+        body = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notification:
+            body["id"] = request_id
+        headers = {"Authorization": "Bearer " + self._secret,
+                   "Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        if self._ready:
+            headers["MCP-Protocol-Version"] = self.protocol
+        if self.session:
+            headers["Mcp-Session-Id"] = self.session
+        req = urllib.request.Request(self.url, json.dumps(body).encode(), headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                if response.headers.get("Mcp-Session-Id"):
+                    self.session = response.headers["Mcp-Session-Id"]
+                if notification:
+                    return None
+                if response.headers.get_content_type() == "text/event-stream":
+                    result = self._sse(response, request_id)
+                else:
+                    raw = response.read(WIRE_LIMIT + 1)
+                    if len(raw) > WIRE_LIMIT:
+                        raise GlimpseError("Workflowy reply exceeds 16 MiB wire limit")
+                    length = response.headers.get("Content-Length")
+                    if length is not None and len(raw) != int(length):
+                        raise GlimpseError("Incomplete Workflowy MCP reply")
+                    result = self._matching(json.loads(raw), request_id)
+                    if result is None:
+                        raise GlimpseError("Workflowy reply has no matching JSON-RPC result")
+                return result
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise _SessionLost() from None
+            raise GlimpseError(f"Workflowy MCP HTTP {exc.code}") from None
+        except (socket.timeout, TimeoutError):
+            raise GlimpseError("Workflowy MCP timed out") from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            raise GlimpseError("Cannot reach Workflowy MCP; check oc_view connection settings") from None
+        except (ValueError, UnicodeError):
+            raise GlimpseError("Malformed or incomplete Workflowy MCP reply") from None
+
+    def _matching(self, message, request_id):
+        if not isinstance(message, dict) or message.get("id") != request_id:
+            return None
+        if "error" in message:
+            error = message["error"]
+            text = error.get("message", "JSON-RPC error") if isinstance(error, dict) else "JSON-RPC error"
+            raise GlimpseError(self.safe_error(text))
+        if "result" not in message:
+            raise GlimpseError("Workflowy JSON-RPC reply lacks result")
+        return message["result"]
+
+    def _sse(self, response, request_id):
+        data, total = [], 0
+        while True:
+            line = response.readline(WIRE_LIMIT + 1)
+            total += len(line)
+            if total > WIRE_LIMIT:
+                raise GlimpseError("Workflowy reply exceeds 16 MiB wire limit")
+            if not line:
+                raise GlimpseError("Workflowy SSE ended before its matching result")
+            line = line.decode("utf-8").rstrip("\r\n")
+            if not line:
+                if data:
+                    message = json.loads("\n".join(data))
+                    data = []
+                    result = self._matching(message, request_id)
+                    if result is not None:
+                        return result  # Do not wait for EOF on an open event stream.
+            elif line.startswith("data:"):
+                data.append(line[5:].removeprefix(" "))
+
+    def _initialize(self):
+        result = self._rpc("initialize", {"protocolVersion": PROTOCOL_VERSION,
+                           "capabilities": {}, "clientInfo": {"name": "pane-glimpse", "version": "1"}})
+        if not isinstance(result, dict) or not isinstance(result.get("protocolVersion"), str):
+            raise GlimpseError("Workflowy initialize reply lacks protocolVersion")
+        self.protocol = result["protocolVersion"]
+        self._ready = True
+        self._rpc("notifications/initialized", {}, notification=True)
+
+    def call(self, family, verb, params):
+        """Return literal tool text or structured data; never JSON-quote Markdown.
+
+        Only the Handler selects tools. Cache refresh has no replay, even on 404:
+        its reply may have been lost after the daemon completed the attempt.
+        """
+        for attempt in range(2):
+            try:
+                if not self._ready:
+                    self._initialize()
+                result = self._rpc("tools/call", {"name": family, "arguments": {"verb": verb, "params": params}})
+                if not isinstance(result, dict):
+                    raise GlimpseError("Malformed Workflowy tool result")
+                content = result.get("content", [])
+                texts = [part["text"] for part in content
+                         if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)]
+                if result.get("isError"):
+                    raise GlimpseError(self.safe_error("\n".join(texts) or "Workflowy tool failed"))
+                if texts:
+                    return "\n".join(texts)
+                if "structuredContent" in result:
+                    structured = result["structuredContent"]
+                    return structured["result"] if isinstance(structured, dict) and set(structured) == {"result"} else structured
+                raise GlimpseError("Workflowy tool reply contains no text or structured result")
+            except _SessionLost:
+                self.session, self._ready = None, False
+                if attempt or (family, verb) == ("system", "cache.refresh"):
+                    raise GlimpseError("Workflowy MCP session lost; request not replayed" if verb == "cache.refresh"
+                                       else "Workflowy MCP session lost after one reinitialization") from None

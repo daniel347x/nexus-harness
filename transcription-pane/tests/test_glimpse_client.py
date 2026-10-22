@@ -1,0 +1,164 @@
+"""Offline Streamable HTTP contract; the only HTTP destination is our ephemeral stub."""
+import json
+import pathlib
+import sys
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "transcription-pane"), str(ROOT / "scripts")]
+from glimpse_client import GlimpseClient, GlimpseError
+
+
+class Stub(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append((body, dict(self.headers)))
+        method = body["method"]
+        if method == "notifications/initialized":
+            self.send_response(202)
+            self.end_headers()
+            return
+        mode = self.server.mode
+        if method == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "stub", "version": "1"}}
+            if mode == "init-error":
+                return self.reply({"id": body["id"], "error": {"message": "initialize refused"}})
+        else:
+            if mode in ("lost", "always-lost") and (mode == "always-lost" or not self.server.lost):
+                self.server.lost = True
+                self.send_response(404)
+                self.end_headers()
+                return
+            if mode == "timeout":
+                time.sleep(.1)
+            if mode == "rpc-error":
+                return self.reply({"id": body["id"], "error": {"message": "bad secret-stub"}})
+            result = {"content": [{"type": "text", "text": self.server.markdown}]}
+            if mode == "tool-error":
+                result["isError"] = True
+                result["content"][0]["text"] = "failed secret-stub"
+            if mode == "structured":
+                result = {"structuredContent": {"result": self.server.markdown}}
+            if mode == "catalog":
+                result = {"structuredContent": {"groups": [{"id": "grp-1", "name": "One"}]}}
+        message = {"jsonrpc": "2.0", "id": body["id"], "result": result}
+        if method == "tools/call" and mode.startswith("sse"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            data = (': heartbeat\n\nevent: message\ndata: {"jsonrpc":"2.0","method":"notice"}\n\n'
+                    'data: {"id":999,"result":{}}\n\n'
+                    'data: ' + json.dumps(message)[:1] + '\n'
+                    'data: ' + json.dumps(message)[1:] + '\n\n')
+            self.wfile.write(data.encode())
+            self.wfile.flush()
+            # Socket remains open beyond the client's timeout. Matching event must return first.
+            if mode == "sse-open":
+                time.sleep(.15)
+            return
+        return self.reply(message, malformed=mode == "malformed" and method == "tools/call",
+                          short=mode == "short" and method == "tools/call")
+
+    def reply(self, message, malformed=False, short=False):
+        data = b'{"id":' if malformed else json.dumps(message).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Mcp-Session-Id", "stub-session")
+        self.send_header("Content-Length", str(len(data) + (20 if short else 0)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except BrokenPipeError:
+            pass
+
+
+class ClientTests(unittest.TestCase):
+    def setUp(self):
+        self.stub = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        self.stub.mode, self.stub.seen, self.stub.lost = "json", [], False
+        self.stub.markdown = ' \n# é\n<html> raw </html>\n"quoted"\n(empty)\n '
+        self.thread = threading.Thread(target=self.stub.serve_forever, daemon=True)
+        self.thread.start()
+        self.client = GlimpseClient(url=f"http://127.0.0.1:{self.stub.server_port}/mcp", token="secret-stub", timeout=.05)
+
+    def tearDown(self):
+        self.stub.shutdown()
+        self.stub.server_close()
+        self.thread.join()
+
+    def call(self):
+        return self.client.call("glimpse", "run", {"render_spec": {"node": "abcd1234"}, "as_markdown": True})
+
+    def test_json_envelopes_and_exact_markdown(self):
+        self.assertEqual(self.call(), self.stub.markdown)
+        seen = self.stub.seen
+        self.assertEqual([x[0]["method"] for x in seen], ["initialize", "notifications/initialized", "tools/call"])
+        self.assertNotIn("id", seen[1][0])
+        self.assertEqual(seen[2][0]["params"], {"name": "glimpse", "arguments": {"verb": "run", "params": {"render_spec": {"node": "abcd1234"}, "as_markdown": True}}})
+        headers = {k.lower(): v for k, v in seen[2][1].items()}
+        self.assertEqual(headers["mcp-session-id"], "stub-session")
+        self.assertEqual(headers["mcp-protocol-version"], "2025-06-18")
+        self.assertEqual(headers["authorization"], "Bearer secret-stub")
+        self.assertEqual(self.client.timeout, .05)
+        self.assertEqual(GlimpseClient(url="http://unused", token="x").timeout, 30)
+
+    def test_sse_multiline_unrelated_and_open_stream(self):
+        for mode in ("sse", "sse-open"):
+            with self.subTest(mode=mode):
+                self.stub.mode = mode
+                self.assertEqual(self.call(), self.stub.markdown)
+
+    def test_structured_string_not_json_quoted(self):
+        self.stub.mode = "structured"
+        self.assertEqual(self.call(), self.stub.markdown)
+
+    def test_structured_catalog(self):
+        self.stub.mode = "catalog"
+        self.assertEqual(self.client.call("slice_group", "list", {"detail": "full"}), {"groups": [{"id": "grp-1", "name": "One"}]})
+
+    def test_errors_and_secret_redaction(self):
+        for mode in ("init-error", "rpc-error", "tool-error", "malformed", "short", "timeout"):
+            with self.subTest(mode=mode):
+                self.stub.mode = mode
+                self.client._ready = False
+                with self.assertRaises(GlimpseError) as caught:
+                    self.call()
+                self.assertNotIn("secret-stub", str(caught.exception))
+
+    def test_session_loss_reinitializes_only_once(self):
+        self.stub.mode = "lost"
+        self.assertEqual(self.call(), self.stub.markdown)
+        self.assertEqual(sum(b["method"] == "initialize" for b, h in self.stub.seen), 2)
+        self.stub.mode = "always-lost"
+        before = len(self.stub.seen)
+        with self.assertRaisesRegex(GlimpseError, "one reinitialization"):
+            self.call()
+        self.assertEqual(sum(b["method"] == "tools/call" for b, h in self.stub.seen[before:]), 2)
+
+    def test_cache_refresh_never_replayed(self):
+        for mode in ("always-lost", "short", "timeout"):
+            with self.subTest(mode=mode):
+                self.stub.mode = mode
+                before = len(self.stub.seen)
+                with self.assertRaises(GlimpseError):
+                    self.client.call("system", "cache.refresh", {})
+                self.assertEqual(sum(b["method"] == "tools/call" for b, h in self.stub.seen[before:]), 1)
+
+    def test_missing_credentials_and_lookup_reuse(self):
+        with patch("glimpse_client._token", return_value=None), patch("glimpse_client._mcp_url", return_value="http://unused"):
+            with self.assertRaisesRegex(GlimpseError, "token missing"):
+                GlimpseClient()
+        with patch("glimpse_client._token", return_value="stub"), patch("glimpse_client._mcp_url", return_value="http://unused"):
+            client = GlimpseClient()
+            self.assertEqual(client.url, "http://unused")
+
+
+if __name__ == "__main__":
+    unittest.main()
