@@ -220,3 +220,99 @@ def test_peek_index_duration_and_unknown_live_times(capsys):
     assert "219.6s" in rows[0] and "#0" in rows[0]
     assert "—" in rows[1] and "—" in rows[2]
     assert not any("None" in r for r in rows)
+
+
+# ---------------------------------------------------------------- the pane's per-run phase lines (GPT sessions only)
+T0 = 1_792_616_114_057          # a real-looking epoch ms with a millisecond part (ISO round trip must be exact)
+
+
+def user(idx, t, text):
+    return T.oc_step(idx, f"msg_{idx}", "user", t, {"text": text})
+
+
+def two_runs():
+    """A fresh run (2 steps) then a follow-up run (1 step) of one session, its follow-up 30 minutes later."""
+    t1 = T0 + 30 * 60_000
+    return [user(0, T0, "You are a QUICK WORKER (session ses_gpt). Your socket is [ap:SOCKAA]."),
+            step([reasoning(T0 + 100, T0 + 400), tool(T0 + 400, T0 + 800, T0 + 60_000)], start=T0 + 10, end=T0 + 61_000, idx=1),
+            step([tool(T0 + 70_500, T0 + 71_000, T0 + 90_000)], start=T0 + 70_000, end=T0 + 91_000, idx=2),
+            user(3, t1, "FOLLOW-UP from your conductor: one more thing"),
+            step([reasoning(t1 + 200, t1 + 5_000), tool(t1 + 5_000, t1 + 9_000, t1 + 300_000)], start=t1 + 50, end=t1 + 301_000,
+                 idx=4)]
+
+
+class PaneInventory:
+    con = None
+
+    def __init__(self, sessions):
+        self.sessions = {s["sid"]: s for s in sessions}
+
+    def get(self, sid):
+        return self.sessions.get(sid)
+
+    def resolve(self, sid):
+        return self.sessions[sid]
+
+    def by_socket(self, _sockets):
+        return []
+
+    def program(self, _prog):
+        return list(self.sessions.values())
+
+    def _oc(self, _where, _args):
+        return []
+
+
+GPT = dict(sid="ses_gpt", backend="opencode", title="⚡ quick worker · U01 implementer", agent="quick-sol61-fast-xhigh",
+           model="openai/gpt-6.1-sol-fast", created=T0)
+
+
+def test_a_gpt_session_with_two_runs_shows_two_phase_lines_equal_to_the_cli(monkeypatch, capsys):
+    monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
+    inv = PaneInventory([GPT])
+    entry = T.pane_session(inv, "ses_gpt")
+    assert entry["streamPhases"] is True and len(entry["segments"]) == 2
+    lines = [seg["stream"]["line"] for seg in entry["segments"]]
+    assert all(lines) and all(line.startswith("wait ") and " · tools " in line for line in lines)
+    first, second = (seg["stream"] for seg in entry["segments"])
+    assert (first["since"], first["until"]) == (None, T0 + 30 * 60_000) and second["until"] is None
+    assert first["completed"] == 2 and second["completed"] == 1, "each run counts its own steps only"
+    assert first["wall_ms"] == 90_990, "the 30-minute gap between runs is in neither run"
+    monkeypatch.setattr(T, "Inventory", lambda: inv)
+    for seg in entry["segments"]:
+        argv = seg["stream"]["cli"].split()[2:]          # drop "oc.sh telemetry"
+        assert T.main([*argv, "--json"]) == 0
+        cli = json.loads(capsys.readouterr().out)["total"]
+        assert (cli["ms"], cli["wall_ms"], cli["completed"]) == (seg["stream"]["ms"], seg["stream"]["wall_ms"],
+                                                                 seg["stream"]["completed"])
+    assert T.iso_to_ms(T.ms_to_iso(T0 + 1)) == T0 + 1
+
+
+def test_other_joins_the_phase_line_only_when_non_trivial(monkeypatch):
+    monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
+    entry = T.pane_session(PaneInventory([GPT]), "ses_gpt")
+    first, second = (seg["stream"] for seg in entry["segments"])
+    assert first["shares"]["other"] >= T.PANE_OTHER_SHOWN and " · other " in first["line"]
+    assert second["shares"]["other"] < T.PANE_OTHER_SHOWN and "other" not in second["line"]
+
+
+def test_claude_deepseek_and_other_sessions_get_no_phase_line(monkeypatch):
+    monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
+    others = [dict(GPT, sid="ses_ds", agent="quick-ds41-flash", model="openrouter/deepseek/deepseek-v4.1-flash"),
+              dict(GPT, sid="cc-00000001", backend="claude", agent="quick-opus55-high", model="claude-opus-5-5"),
+              dict(GPT, sid="ses_glm", agent="quick-glm", model="openrouter/z-ai/glm-5")]
+    inv = PaneInventory(others)
+    for s in others:
+        entry = T.pane_session(inv, s["sid"])
+        assert entry["streamPhases"] is False and all("stream" not in seg for seg in entry["segments"]), s["sid"]
+    assert T.is_gpt(dict(backend="opencode", model="", agent="quick-astra-max"))
+    assert not T.is_gpt(dict(backend="opencode", model="", agent="conductor"))
+
+
+def test_a_gpt_session_of_another_role_in_a_program_has_its_phase_lines_too(monkeypatch):
+    monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
+    recon = dict(GPT, sid="ses_recon", title="[ap:PROGAA] ▸ RECON")
+    res = T.pane_program(PaneInventory([recon]), "[ap:PROGAA]")
+    entry = res["sessions"]["ses_recon"]
+    assert entry["phases"] is False and entry["streamPhases"] is True
+    assert [bool(seg["stream"]["line"]) for seg in entry["segments"]] == [True, True]

@@ -180,7 +180,10 @@ feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest s
 shares for **wait for first output / thinking / writing tool calls / tool execution / other**. A program handle
 instead of `--sid` includes every labelled program session and its OpenCode descendants, with per-session and
 by-role totals; `--role "PROMPT AUTHOR"` (or any recorded role) filters without asserting a different role.
-This is a separate view, not the four job-context phases above, and does not change the pane's rows.
+This is a separate view, not the four job-context phases above. **The pane** shows it for GPT sessions only, one
+line per run under that run's own line (`oc_telemetry.pane_stream_phases`): each run's window runs from its
+follow-up message to the next one's, through the same selection (`phase_window`), so the pane's numbers equal
+`--phases --since … --until …` over that window (the exact command is in the row's hover/tap view).
 
 ```bash
 bash scripts/oc.sh telemetry --sid ses_e9fc0d8a1ffecW6yOdcvyh2Po9 --phases \

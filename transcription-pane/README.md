@@ -345,7 +345,14 @@ helper, recon, auditor, or a session whose records name no role) shows `context 
 context at the run's first and last model response and its wall clock: phases are never guessed for a role the script
 does not classify. Forks start at their own launch message (or original launch time): copied base history contributes
 neither runs nor minutes. Their first context includes the inherited material already in memory; their growth and
-phases describe only their own work. Missing fork provenance keeps the legacy calculation. `so far` ends the live run's line alone (after the ⚑, in the running color), while the row is busy or waiting or the session was
+phases describe only their own work. Missing fork provenance keeps the legacy calculation. **A GPT session**
+(OpenCode, model `openai/…`/`…gpt…`, else a Sol/Astra agent name; `oc_telemetry.is_gpt`), whatever its role, has a
+second line under each run: where that run's time went, `wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 25m 79%`
+(minutes, share of the run: wait for first output, thinking, writing tool calls, tool execution; `other` only from 5%),
+the run's own `oc.sh telemetry --sid … --phases` totals (`oc_telemetry.pane_stream_phases`, the CLI's own selection over
+the run's window; the hover/tap view adds the long form, step counts and the exact command). It spans from the moments'
+column (`.tele-phases`), wrapping between its parts. A step still running is not counted until it ends, so a live
+run's line grows with each telemetry refresh. Claude and other models' sessions show none. `so far` ends the live run's line alone (after the ⚑, in the running color), while the row is busy or waiting or the session was
 active in the last 15 minutes. Hover (desktop) or a tap on it (phone) gives every run's labelled long form, the CLI's
 own fields (`start-up 50.3 KT · edit@57.2 KT · … · 0/0/96/14 min · ⚑2`; a follow-up's `carried … · src@…`), with its ⚑
 flags and notes. Each page's collapsed **list info · key to the telemetry** block (top of the list) holds a

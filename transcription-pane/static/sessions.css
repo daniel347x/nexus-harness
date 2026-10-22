@@ -313,6 +313,11 @@ body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.p
 .session-tele.tele-wrap .tele-mark { flex:none; }
 .session-tele.tele-wrap .tele-body { display:flex; flex-wrap:wrap; align-items:baseline; min-width:0; }
 .session-tele.tele-wrap .tele-unit { display:flex; align-items:baseline; }
+/* A GPT run's phase line (sessions.js teleSpan) under its own line: from the moments' column to the row's end, wrapping
+   between its parts; in a wrapped row, indented past the mark (teleFit sets the indent to the mark column's width). */
+.session-tele .tele-phases { grid-column:2 / -1; white-space:normal; }
+.session-tele .tele-phase { white-space:nowrap; }
+.session-tele.tele-wrap .tele-phases { display:block; }
 .tele-detail { margin:0 6px 4px 20px; padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-item.active { background:var(--running-bg); }
 .session-item.active .session-name::before,.child-list > button.active .child-title::before { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }

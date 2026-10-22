@@ -2094,3 +2094,25 @@ test('active-only Quick workers hides quiet entries and keeps a once-active free
   sectionControl(f,QUICK_LABEL,'section-active').onclick({stopPropagation(){}});
   assert.equal(names().length,7,'turning it off restores the whole section');
 });
+test('Dan: a GPT (OpenCode) session shows a phase line under each run (wait · think · write · tools, other only when non-trivial), one per run, from the moments\' column; a Claude session none',async()=>{
+  const fu=(n,full,short,over={})=>teleSeg(full,short,{key:'k#'+n,segment:n,kind:'follow_up',label:'+'+n+' follow-up',line:'+'+n+' follow-up · '+full,...over});
+  const stream=(line,full)=>({line,full,cli:'oc.sh telemetry --sid ses_x --phases'});
+  const GPT1='wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 25m 79%',GPT2='wait 15m 10% · think 23m 15% · write 13m 9% · tools 95m 65% · other 9.0m 6%';
+  const p0=teleProgram(()=>null),ocId=p0.oc.id;
+  const sessions={[cc(2)]:teleEntry(cc(2),[teleSeg(IMPL_FULL,IMPL_SHORT)],{streamPhases:false}),
+    [ocId]:teleEntry(ocId,[teleSeg('start-up 97.0 KT · edit@— · report@200 KT · end 222 KT · 1/12/—/19 min · ⚑0','97.0 (1) → — (12) → 200 → 222 KT (19 min) ⚑0',{stream:stream(GPT1,'phases · wall 31.5 min · first run in full')}),
+      fu(1,'carried 222 KT · src@243 KT · edit@254 KT · report@577 KT · end 617 KT · 1/1/135/11 min · ⚑1','243 (1) → 254 (1) → 577 (135) → 617 KT (11 min) ⚑1',{stream:stream(GPT2,'phases · wall 147.7 min · second run in full')})],{unit:'U02',streamPhases:true})};
+  const p=teleProgram(()=>teleAnswer(sessions)),f=p.f;
+  await f.api.list();await f.api.ocList();await f.flush();await f.flush();await f.flush();
+  const gpt=find(find(f.el('sessions-list'),'oc-item')[0],'session-tele')[0];
+   assert.deepEqual(runsOf(gpt).length,2,'two runs, two chain lines');
+   assert.deepEqual(gpt.children.map(n=>n.className),['tele-run','tele-phases','tele-run tele-resumed','tele-phases'],'each run\'s phase line directly under its own line');
+   assert.deepEqual(find(gpt,'tele-phases').map(n=>[n.textContent,n.dataset.run]),[[GPT1,'0'],[GPT2,'1']]);
+   assert.deepEqual(find(find(gpt,'tele-phases')[1],'tele-phase').map(n=>n.textContent),['wait 15m 10%','think 23m 15%','write 13m 9%','tools 95m 65%','other 9.0m 6%'],'one unbreakable part per phase');
+   assert.equal(gpt.attributes['--tele-cols'],'9','the phase lines add no grid columns');
+   assert.match(gpt.title,/\nGPT · each run's second line = where its time went/);
+   assert.match(gpt.title,/\n.*1\/12\/—\/19 min · ⚑0\n  phases · wall 31\.5 min · first run in full\n.*\n  phases · wall 147\.7 min · second run in full/);
+  const claude=find(p.row('U01'),'session-tele')[0];
+   assert.equal(find(claude,'tele-phases').length,0,'a Claude session: no phase line');
+   assert.doesNotMatch(claude.title,/GPT ·/);
+});

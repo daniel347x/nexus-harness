@@ -1209,14 +1209,15 @@
       const resumed=entry.segments.some(seg=>seg.kind==='follow_up')?' · a follow-up\'s carried = the context it already held when it arrived, src@ = at its first source read':'';
       lines.push(entry.phases?(entry.unit?entry.unit+' · ':'')+'implementer · start-up = context at the first source read · edit@ = at the first edit · report@ = at the first own-socket write after the last edit · end = at the last response'+resumed+' · minutes = loading/recon/implementation/finalization · ⚑ = review flags (listed below)':
         (entry.role==='unknown'?'No role named in its records':ROLE_TITLE(entry.role))+': phases are not classified for this role yet; context at its first and last response and the wall clock only');
-      for(const seg of entry.segments){if(seg.line)lines.push(seg.line);for(const f of seg.flags || [])lines.push('  ⚑ '+f);for(const n of seg.notes || [])lines.push('  · '+n);}
+      if(entry.streamPhases)lines.push('GPT · each run\'s second line = where its time went (oc.sh telemetry --phases over that run alone): wait = for the first output · think = thinking · write = writing tool calls · tools = tool execution · other (shown from 5%) = text, tails and gaps; minutes, then share of the run');
+      for(const seg of entry.segments){if(seg.line)lines.push(seg.line);if(seg.stream?.full)lines.push('  '+seg.stream.full);for(const f of seg.flags || [])lines.push('  ⚑ '+f);for(const n of seg.notes || [])lines.push('  · '+n);}
       return lines.join('\n');
     }
     // @beacon[
     //   id=opc-pane@teleSpan,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The row's telemetry, its own block under the times line in the same gray: one line per run (job segment), oldest first, each opened by a mark in one cell (▶️ the fresh start, ↪️ each follow-up that resumed it). An implementer run shows oc_telemetry's chain (each moment's KT, and each column its own phase's minutes: a live run's running phase as one parenthesized cell, its context and minutes so far; a finished run's never-reached moment a dash with its minutes beside it; then ⚑); another role's run its context first → last KT and minutes. The runs' cells (mark, each moment, each arrow, ⚑) are one grid, so they line up from line to line (teleFit wraps a row too narrow for it between moments, cells keeping their widths); "so far" ends the live run's line alone; hover (desktop) or a tap (phone) gives every run's long form, flag and note.,
+    //   comment=The row's telemetry, its own block under the times line in the same gray: one line per run (job segment), oldest first, each opened by a mark in one cell (▶️ the fresh start, ↪️ each follow-up that resumed it). An implementer run shows oc_telemetry's chain (each moment's KT, and each column its own phase's minutes: a live run's running phase as one parenthesized cell, its context and minutes so far; a finished run's never-reached moment a dash with its minutes beside it; then ⚑); another role's run its context first → last KT and minutes. A GPT session's run has a second line under its own, its measured phases (wait · think · write · tools, other from 5%: minutes and share of the run, oc_telemetry pane_stream_phases), spanning from the moments' column and wrapping between its parts. The runs' cells (mark, each moment, each arrow, ⚑) are one grid, so they line up from line to line (teleFit wraps a row too narrow for it between moments, cells keeping their widths); "so far" ends the live run's line alone; hover (desktop) or a tap (phone) gives every run's long form, flag and note.,
     // ]
     function teleSpan(sid,busy) {
       const entry=state.tele.get(sid),segs=Array.isArray(entry?.segments)?entry.segments:[];
@@ -1238,6 +1239,13 @@
         if(now){const unit=element('span',undefined,'tele-unit');unit.append(element('span',' so far','tele-tail'));body.append(unit);}
         cols=Math.max(cols,2*moments.length+(flag?1:0));
         block.append(run);
+        // A GPT run's phase line (oc_telemetry pane_stream_phases) under its own line, from the moments' column to the
+        // row's end; it wraps between its parts, never inside one.
+        if(typeof seg.stream?.line==='string' && seg.stream.line) {
+          const phases=element('span',undefined,'tele-phases');phases.dataset.run=run.dataset.run;
+          seg.stream.line.split(' · ').forEach((part,i)=>{if(i)phases.append(element('span',' · ','tele-sep'));phases.append(element('span',part,'tele-phase'));});
+          block.append(phases);
+        }
       });
       if(!block.children.length)return null;
       block.style.setProperty('--tele-cols',String(cols));
@@ -1252,7 +1260,7 @@
     //   id=opc-pane@teleFit,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Fits each drawn row's telemetry grid (teleSpan) to its row: a grid wider than the row wraps instead (tele-wrap: each run's moments flow onto the lines they need, between moments, every cell keeping its grid column's width, so the runs still line up), and goes back to the grid once the row is wide enough. Reads, then writes; run on every list redraw before the reading position is restored, and when the list's width changes; a list not laid out (the phone's hidden Programs frame) is fitted on its first frame on screen (an animation frame, or the width observer).,
+    //   comment=Fits each drawn row's telemetry grid (teleSpan) to its row: a grid wider than the row wraps instead (tele-wrap: each run's moments flow onto the lines they need, between moments, every cell keeping its grid column's width, so the runs still line up), and goes back to the grid once the row is wide enough (a GPT run's phase line is indented by the mark column's width). Reads, then writes; run on every list redraw before the reading position is restored, and when the list's width changes; a list not laid out (the phone's hidden Programs frame) is fitted on its first frame on screen (an animation frame, or the width observer).,
     // ]
     function teleFit(retry=false) {
       // A list not laid out (the phone's Programs frame hidden behind Chat) cannot be measured. It is fitted on its first
@@ -1276,6 +1284,8 @@
         block.classList.toggle('tele-wrap',!!widths);
         if(widths)block.dataset.gridWidth=String(grid);else delete block.dataset.gridWidth;
         for(const run of block.children)leaves(run).forEach((n,i)=>{n.style.minWidth=widths?.[i]?widths[i]+'px':'';});
+        // A GPT run's phase line starts where the moments do: past the mark column's width.
+        for(const phases of block.querySelectorAll('.tele-phases'))phases.style.paddingLeft=widths?.[0]?widths[0]+'px':'';
       }
     }
     // The plain-words key to the rows' telemetry, in each page's "list info" block (desktop sidebar and phone Programs).
@@ -1295,6 +1305,7 @@
       ['p',[['b','A finished run'],' whose agent never edited (or never reported) keeps that stretch\'s minutes beside the dash in its own column: ',['code','62 (0) → — (11 min) → — → 186 KT'],'.']],
       ['p',[['b','⚑ and a number:'],' how many of these moments were placed by a best guess rather than read straight off a clear step. Tap the line (phone) or point at it (computer) to see which, and why.']],
       ['p',[['b','The long form'],' (in that same tap or pointer view) says the same thing with labels: ',['code','start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min'],'. Its minutes come as one group, in order: loading, reading the code, making the changes, writing the report; a dash there means that stretch never began, and the one before it ran on.']],
+      ['p',[['b','GPT sessions'],' have a second line under each run: where that run\'s time went, as minutes and a share of the run, e.g. ',['code','wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 25m 79%'],'. ',['b','wait'],' is waiting for the model\'s first output, ',['b','think'],' its thinking, ',['b','write'],' writing out its tool calls, ',['b','tools'],' the tools running; ',['b','other'],' (text, tails, gaps between steps) appears only from 5%. The same numbers as ',['code','oc.sh telemetry --sid … --phases'],' over that run alone (the exact command is in the tap or pointer view); a step still running is not counted until it ends.']],
       ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show only ',['code','context A → B KT · N min'],' on each run\'s line: the context at that run\'s first and last reply, and how long it ran. Their phases are not measured yet. A fork starts at its own launch message: A includes the base material it inherited, but its minutes and growth exclude the base\'s work.']]];
     function teleKey() {
       const box=$('telemetry-key');if(!box || box.children?.length)return;

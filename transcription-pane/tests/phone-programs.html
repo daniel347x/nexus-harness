@@ -120,7 +120,10 @@
               '50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2',{flags:['the first source read rests on shell parsing at #4 (shell read x.py)','2 report write(s) before the last file edit']}),
               fu(1,'carried 481 KT · src@488 KT · edit@490 KT · report@512 KT · end 520 KT · 1/0/8/2 min · ⚑0','488 (1) → 490 (0) → 512 (8) → 520 KT (2 min) ⚑0'),
               fu(2,'carried 520 KT · src@527 KT · edit@531 KT · report@566 KT · end 571 KT · 2/1/19/3 min · ⚑1','527 (2) → 531 (1) → 566 (19) → 571 KT (3 min) ⚑1')]);
-            sessions[ocHelper.id]=teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 (1) → — → — → 120 KT (2 min) ⚑0',{live:true})]);
+            // A GPT (OpenCode) session: each run's phase line under its own (oc_telemetry pane_stream_phases).
+            const gpt=(line)=>({stream:{line,full:'phases · '+line,cli:'oc.sh telemetry --sid '+ocHelper.id+' --phases'}});
+            sessions[ocHelper.id]={...teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 97.0 KT · edit@— · report@200 KT · end 222 KT · 1/12/—/19 min · ⚑0','97.0 (1) → — (12) → 200 → 222 KT (19 min) ⚑0',gpt('wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 25m 79%')),
+              teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 (1) → — → — → 120 KT (2 min) ⚑0',{key:'k#1',segment:1,kind:'follow_up',label:'+1 follow-up',live:true,...gpt('wait 15m 10% · think 23m 15% · write 13m 9% · tools 95m 65% · other 9.0m 6%')})]),streamPhases:true};
           }else for(const sid of u.searchParams.getAll('sid'))if(sid.startsWith('cc-'))sessions[sid]=teleEntry(sid,'unknown',false,[teleSeg('context 31.9 → 307 KT · 15 min')]);
           data={schemaVersion:1,backend:'telemetry',status:'complete',program:q.program?'[ap:'+q.program+']':null,asOf:1,sessions};
         }else if(u.pathname==='/api/claude/subagents'){
@@ -269,9 +272,18 @@
     const oTele=teleOf(ocHelperRow()),tailOf=t=>t.querySelector('.tele-tail');
     const after=(a,b)=>box(b).top>=box(a).bottom-0.5||(Math.abs(box(b).top-box(a).top)<1&&box(b).left>=box(a).right-0.5);
     check('a live row ends its line "so far", after the ⚑, in the running color (the busy Conductor too); an OpenCode row keeps its times on its line and its telemetry under it; a Conductor shows only context and wall clock',
-      JSON.stringify(runs(condTele))==='["▶️ context 35.6 → 522 KT · 126 min so far"]'&&JSON.stringify(runs(oTele))==='["▶️ 61.2 (1) → — → — → 120 KT (2 min) ⚑0 so far"]'&&!!timesOf(oTele)&&
+      JSON.stringify(runs(condTele))==='["▶️ context 35.6 → 522 KT · 126 min so far"]'&&JSON.stringify(runs(oTele))==='["▶️ 97.0 (1) → — (12) → 200 → 222 KT (19 min) ⚑0","↪️ 61.2 (1) → — → — → 120 KT (2 min) ⚑0 so far"]'&&!!timesOf(oTele)&&
       after(oTele.querySelector('.tele-flag'),tailOf(oTele))&&w.getComputedStyle(tailOf(oTele)).color==='rgb(240, 211, 154)'&&!wTele.querySelector('.tele-tail')&&
       condTele.title.includes('Conductor: phases are not classified for this role yet'));
+    // A GPT session (the OpenCode helper): each run's phase line directly under its own line, from the moments' column,
+    // inside the row at 390 px, wrapping only between its parts; the chain lines keep their columns.
+    const phasesOf=t=>[...t.querySelectorAll('.tele-phases')],partsOf=n=>[...n.querySelectorAll('.tele-phase')];
+    check('a GPT row shows a phase line under each run ('+phasesOf(oTele).map(n=>n.textContent).join(' | ')+'), from the moments\' column, inside the row, each part whole',
+      phasesOf(oTele).length===2&&phasesOf(oTele).every((n,i)=>box(n).top>=Math.max(...leavesOf(runsOf(oTele)[i]).filter(x=>!x.classList.contains('tele-tail')).map(x=>box(x).bottom))-0.5&&
+        (i===0||box(n).top>=box(phasesOf(oTele)[i-1]).bottom-0.5)&&inside(n,oTele.parentNode.getBoundingClientRect())&&
+        Math.abs(box(partsOf(n)[0]).left-box(runsOf(oTele)[i].querySelector('.tele-cell')).left)<0.75&&partsOf(n).every(x=>x.getClientRects().length===1))&&
+      Math.min(...leavesOf(runsOf(oTele)[1]).map(x=>box(x).top))>=box(phasesOf(oTele)[0]).bottom-0.5&&columns(oTele)&&oTele.scrollWidth<=oTele.clientWidth+1&&
+      !wTele.querySelector('.tele-phases')&&!condTele.querySelector('.tele-phases'));
     check('the first run\'s mark and a resume\'s take the same cell: the moments after them start at the same x',
       Math.abs(box(runsOf(wTele)[0].querySelector('.tele-cell')).left-box(runsOf(wTele)[1].querySelector('.tele-cell')).left)<0.75&&
       box(runsOf(wTele)[0].querySelector('.tele-mark')).right<=box(runsOf(wTele)[0].querySelector('.tele-cell')).left+0.5);

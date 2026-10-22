@@ -45,7 +45,7 @@ repeat call reads only new messages.
 
 The Transcription Pane's program views use the same rules in-process (pane_program / pane_session, below): these
 records for implementer jobs, and for every other session only its context at each job segment's first and last
-response and its wall clock.
+response and its wall clock; a GPT session's runs also carry their --phases totals (pane_stream_phases).
 """
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ import statistics
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
@@ -104,6 +104,17 @@ def minutes(ms: int | None, digits: int = 0) -> str:
 
 def hms(ms: int | None) -> str:
     return time.strftime("%H:%M:%S", time.localtime(ms / 1000)) if ms else "—"
+
+
+def ms_to_iso(ms: int) -> str:
+    """Epoch ms → local ISO with milliseconds and offset, exact (integer arithmetic): what --since/--until take back."""
+    return (datetime.fromtimestamp(ms // 1000).astimezone() + timedelta(milliseconds=ms % 1000)).isoformat(
+        timespec="milliseconds")
+
+
+def iso_to_ms(text: str) -> int:
+    """An ISO timestamp → epoch ms, rounded (never truncated: 0.057 s * 1000 is 56.99… in floating point)."""
+    return round(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * 1000)
 
 
 def short_sid(sid: str) -> str:
@@ -1696,10 +1707,13 @@ def pane_texts(r: dict) -> tuple[str | None, str | None]:
     return text, text
 
 
-def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict], phases: bool) -> dict:
+def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict], phases: bool,
+               steps: list[dict] | None = None) -> dict:
     """One session for the pane: its role, whether its phases were classified, and per run (job segment: the fresh
     start, then each follow-up, oldest first) the row line (short), the long form (full), the CLI-style line (label
-    first) and every ⚑ flag and note text."""
+    first) and every ⚑ flag and note text. A GPT session (is_gpt) with its steps also gets each run's measured
+    stream/tool phases (`stream`, pane_stream_phases: exactly `--phases` over that run's window); any other, none."""
+    stream = pane_stream_phases(s, steps) if steps is not None and is_gpt(s) else None
     segs = []
     for r in recs:
         full, short = pane_texts(r)
@@ -1711,8 +1725,10 @@ def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict]
                      "line": None if full is None else full if full.startswith(r["label"]) else f"{r['label']} · {full}",
                      "flags": [f["text"] for f in r.get("flags", [])], "notes": [f["text"] for f in r.get("notes", [])],
                      "live": False})
+        if stream is not None:
+            segs[-1]["stream"] = stream.get(r["segment"])
     return {"sid": s["sid"], "backend": s["backend"], "role": role or "unknown", "roleSource": role_src or None,
-            "phases": phases, "unit": recs[0].get("unit") if recs else None,
+            "phases": phases, "streamPhases": stream is not None, "unit": recs[0].get("unit") if recs else None,
             "lastT": max((x["tEnd"] or 0 for x in segs), default=0) or None, "segments": segs}
 
 
@@ -1734,12 +1750,13 @@ def entries_of(res: dict, sessions: dict[str, dict], steps: dict[str, list[dict]
     out: dict[str, list] = {}
     for r in res["segments"]:
         out.setdefault(r["sid"], []).append(r)
-    entries = {sid: pane_entry(sessions[sid], recs[0]["role"], recs[0]["role_source"], recs, True)
+    entries = {sid: pane_entry(sessions[sid], recs[0]["role"], recs[0]["role_source"], recs, True, steps.get(sid))
                for sid, recs in out.items() if sid in sessions}
     for u in res["unsupported"]:
         if u["sid"] in sessions and u["sid"] in steps and u["sid"] not in entries:
             s = sessions[u["sid"]]
-            entries[u["sid"]] = pane_entry(s, u["role"], u.get("role_source"), basic_records(s, steps[u["sid"]]), False)
+            entries[u["sid"]] = pane_entry(s, u["role"], u.get("role_source"), basic_records(s, steps[u["sid"]]), False,
+                                           steps[u["sid"]])
     return entries
 
 
@@ -1752,7 +1769,7 @@ def program_signature(inv: Inventory, prog: str) -> tuple:
 #   id=oc-telemetry@pane_program,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The pane's program views, in-process: every session of a program — implementer jobs exactly as `oc.sh telemetry PROG` classifies them (row texts in two lengths from the CLI's own fields), every other role only context at each segment's first/last response and its wall clock; memo = {sid: (probe, entry)} so an unchanged non-implementer session is not read again.,
+#   comment=The pane's program views, in-process: every session of a program — implementer jobs exactly as `oc.sh telemetry PROG` classifies them (row texts in two lengths from the CLI's own fields), every other role only context at each segment's first/last response and its wall clock; a GPT session's runs also carry their measured stream/tool phases (pane_stream_phases); memo = {sid: (probe, entry)} so an unchanged non-implementer session is not read again.,
 # ]
 def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict | None = None) -> dict:
     """Every session of a program for the pane's rows: {program, sessions: {sid: entry}, rollup, problems, timing_ms}."""
@@ -1781,7 +1798,7 @@ def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict |
         except (RuntimeError, OSError, sqlite3.Error) as e:
             problems.append({"sid": s["sid"], "error": str(e)[:200]})
             continue
-        entries[s["sid"]] = pane_entry(s, listed_role(s), "listed", basic_records(s, steps), False)
+        entries[s["sid"]] = pane_entry(s, listed_role(s), "listed", basic_records(s, steps), False, steps)
         memo[s["sid"]] = (sig, entries[s["sid"]])
     return {"program": prog, "sessions": entries, "rollup": rollup(res["segments"]), "problems": problems,
             "timing_ms": round(1000 * (time.perf_counter() - t0), 1)}
@@ -1796,7 +1813,7 @@ def pane_session(inv: Inventory, sid: str, use_cache: bool = True) -> dict | Non
     first = load_steps(inv, s, use_cache)
     role = listed_role(s)
     if role is not None and role not in SUPPORTED:
-        return pane_entry(s, role, "listed", basic_records(s, first[0]), False)
+        return pane_entry(s, role, "listed", basic_records(s, first[0]), False, first[0])
     return entries_of(sid_run(inv, s, use_cache, first), {sid: s}, {sid: first[0]}).get(sid)
 
 
@@ -1924,6 +1941,15 @@ def phase_totals(steps: list[dict]) -> dict:
             "overlap_ms": sum(ms.values()) - wall, "steps": len(steps), "completed": len(done), "counts": counts}
 
 
+def phase_window(own: list[dict], since: int | None = None, until: int | None = None) -> list[dict]:
+    """The assistant steps whose request started in [since, until) (request start = its created clock, else the
+    message time): the one selection behind --phases --since/--until and the pane's per-run phase lines."""
+    def at(step):
+        return (step.get("clock") or {}).get("created") or step["t"]
+    return [step for step in own if step["k"] == "assistant"
+            and (since is None or at(step) >= since) and (until is None or at(step) < until)]
+
+
 def phase_sum(rows: list[dict]) -> dict:
     """Summed session-time totals (NOT a program's elapsed duration); parallel sessions remain separate."""
     wall = sum(r["wall_ms"] for r in rows)
@@ -1975,9 +2001,7 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
         found_role = found_role or "UNKNOWN"
         if role and found_role != role:
             continue
-        selected = [step for step in own if step["k"] == "assistant"
-                    and (since is None or ((step.get("clock") or {}).get("created") or step["t"]) >= since)
-                    and (until is None or ((step.get("clock") or {}).get("created") or step["t"]) < until)]
+        selected = phase_window(own, since, until)
         if not selected:
             continue
         measured = [phase_step(step) for step in selected]
@@ -2041,6 +2065,68 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
     return lines
 
 
+# ---------------------------------------------------------------------------------------------- the pane's phase lines
+#
+# The Transcription Pane's program views show, for a GPT session only, one more line under each run's: that run's
+# --phases totals. A run's window is its job segment's: from its follow-up message (none for the first run) to the
+# next run's message (none for the last), so `oc.sh telemetry --sid SID --phases --since … --until …` over that window
+# gives the same numbers (phase_window is the one selection; the window's own command travels with the numbers).
+
+GPT_MODEL_RX = re.compile(r"^openai/|(^|/)gpt", re.I)
+GPT_AGENT_RX = re.compile(r"\b(sol|astra|gpt)", re.I)
+PANE_PHASE_LABELS = (("wait", "wait"), ("thinking", "think"), ("writing", "write"), ("execution", "tools"))
+PANE_OTHER_SHOWN = 0.05      # `other` joins the row's phase line only from this share of the run's wall clock
+
+
+def is_gpt(s: dict) -> bool:
+    """An OpenCode session on a GPT model: its recorded model (openai/…, …gpt…), else its agent's name (Sol, Astra)."""
+    if s.get("backend") != "opencode":
+        return False
+    model = s.get("model") or ""
+    return bool(GPT_MODEL_RX.search(model)) if model else bool(GPT_AGENT_RX.search(s.get("agent") or ""))
+
+
+def pane_minutes(ms: int) -> str:
+    v = ms / 60000
+    return f"{v:.1f}" if v < 10 else f"{v:.0f}"
+
+
+# @beacon[
+#   id=oc-telemetry@pane_stream_phases,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=A GPT session's measured stream/tool phases per run for the pane: each job segment's window (its follow-up message → the next one's) through phase_window/phase_step/phase_totals, exactly `oc.sh telemetry --sid … --phases --since … --until …` (the command travels along); the row line is minutes and shares of wait · think · write · tools (other only from 5%), the long form adds wall, step counts and unseparable/missing counts.,
+# ]
+def pane_stream_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
+    """{segment index: the run's --phases totals, row line (`line`), long form (`full`) and CLI command (`cli`)}; a run
+    with no completed step yet is None. Incomplete steps are never extrapolated, so a live run's numbers are so far."""
+    own = own_steps(s, steps)
+    out: dict[int, dict | None] = {}
+    for n, (a, b) in enumerate(segment_bounds(own)):
+        since = (own[a]["t"] or None) if n else None
+        until = (own[b]["t"] or None) if b < len(own) else None
+        tot = phase_totals([phase_step(x) for x in phase_window(own, since, until)])
+        if not tot["completed"] or not tot["wall_ms"]:
+            out[n] = None
+            continue
+        ms, shares = tot["ms"], tot["shares"]
+        parts = [f"{label} {pane_minutes(ms[key])}m {round(100 * shares[key])}%" for key, label in PANE_PHASE_LABELS]
+        if shares["other"] >= PANE_OTHER_SHOWN:
+            parts.append(f"other {pane_minutes(ms['other'])}m {round(100 * shares['other'])}%")
+        cli = f"oc.sh telemetry --sid {s['sid']} --phases" + (f" --since {ms_to_iso(since)}" if since else "") \
+            + (f" --until {ms_to_iso(until)}" if until else "")
+        c = tot["counts"]
+        unknown = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in c.items() if v and k != "incomplete")
+        full = (f"phases · wall {minutes(tot['wall_ms'], 1)} min · "
+                + " · ".join(f"{STEP_PHASES[k]} {minutes(ms[k], 1)} min ({100 * shares[k]:.1f}%)" for k in STEP_PHASES)
+                + f" · {tot['completed']}/{tot['steps']} steps complete" + (f" · {unknown}" if unknown else "")
+                + f" · = {cli}")
+        out[n] = {"since": since, "until": until, "wall_ms": tot["wall_ms"], "ms": ms, "shares": shares,
+                  "overlap_ms": tot["overlap_ms"], "steps": tot["steps"], "completed": tot["completed"], "counts": c,
+                  "line": " · ".join(parts), "full": full, "cli": cli}
+    return out
+
+
 # ---------------------------------------------------------------------------------------------- main
 
 
@@ -2085,7 +2171,7 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh telemetry: implementer job-context phases by default; --phases measures stored stream/tool clocks for any OpenCode role per step/session/program/role, with request-start windows and explicit ambiguity/overlap. --full/--json, read-only incremental cache; pane job-context API unchanged.,
+#   comment=oc.sh telemetry: implementer job-context phases by default; --phases measures stored stream/tool clocks for any OpenCode role per step/session/program/role, with request-start windows and explicit ambiguity/overlap. --full/--json, read-only incremental cache; the pane's GPT phase lines are --phases over each run's window (pane_stream_phases).,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
@@ -2115,8 +2201,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if args.phases:
         try:
-            since = int(datetime.fromisoformat(args.since.replace("Z", "+00:00")).timestamp() * 1000) if args.since else None
-            until = int(datetime.fromisoformat(args.until.replace("Z", "+00:00")).timestamp() * 1000) if args.until else None
+            since = iso_to_ms(args.since) if args.since else None
+            until = iso_to_ms(args.until) if args.until else None
         except (ValueError, OverflowError):
             ap.error("--since/--until must be ISO timestamps (e.g. 2026-10-21T18:01:25-04:00)")
         if since is not None and until is not None and until <= since:
