@@ -8,6 +8,9 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const root=path.join(__dirname,'../static');
 const source=fs.readFileSync(path.join(root,'glimpse.js'),'utf8');
 const pageHtml=fs.readFileSync(path.join(root,'glimpse.html'),'utf8');
+// The daemon's real include_rows replies (S1's code), shared with test_glimpse_routes.py.
+const ENVELOPES=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/glimpse-rows/envelopes.json'),'utf8')).records;
+const envelope=name=>JSON.parse(JSON.stringify(ENVELOPES[name].structuredContent));
 
 class El {
   constructor(id,tag='div'){this.id=id;this.tag=tag;this.value='';this.checked=false;this.hidden=false;this.disabled=false;this.open=true;this._text='';this._html='';
@@ -17,6 +20,7 @@ class El {
   set textContent(t){this._text=String(t);this.children=[];}
   get innerHTML(){return this._html;} set innerHTML(h){this._html=String(h);this.children=[];}
   get firstChild(){return this.children[0]||null;}
+  focus(){}
   get options(){return this.children;}
   append(...nodes){for(const n of nodes){if(n.fragment)this.children.push(...n.children);else this.children.push(n);}}
   replaceChildren(...nodes){this.children=[];this._text='';this.append(...nodes);}
@@ -32,10 +36,10 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,assetFailures=[],catalog}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='none';el('g-direction').value='desc';el('g-direction').hidden=true;
-  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[]},pending=[];
+  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[]},pending=[];
   let renderReply=body=>({status:200,body:{schemaVersion:1,markdown:'# Doc for '+JSON.stringify(body.value)+'\n',bytes:42,renderedAt:'2026-10-22T07:42:10Z',request:body}});
   const respond=(status,body)=>({ok:status>=200&&status<300,status,json:async()=>body});
   const fetch=async(url,options={})=>{
@@ -51,7 +55,12 @@ function page({narrow=true,embedded=false,shared=true,assetFailures=[],catalog}=
     toHtml:(md,opts)=>{log.toHtml.push({md,opts:{...opts}});if(opts.view==='source'&&opts.onSearchState)opts.onSearchState(opts.findRegex?{count:3,current:0}:{count:0,current:-1});
       return (opts.view==='source'?'<pre class="glimpse-md-preview-plain">':'<section data-shared>')+md+(opts.view==='source'?'</pre>':'</section>');},
     compileSourceSearch:q=>{log.compile.push(q);return q.includes('"')&&q.split('"').length%2===0?{ok:false,error:'unbalanced quotes'}:{ok:true,regex:q.trim()?new RegExp(q.trim(),'gi'):null};},
-    sourceHtml:()=>{throw new Error('the page goes through toHtml');},escapeHtml:t=>t});
+    sourceHtml:()=>{throw new Error('the page goes through toHtml');},escapeHtml:t=>t,
+    // A recording stand-in for the shared painter: one child per row (row._rowEl, as the real one), a day line before
+    // every third row under a date sort, and each row's click calling the host's onClick(index, event).
+    ...(rowPainter?{renderRowList:(container,rows,opts)=>{log.rowLists.push({container,rows,opts:{...opts,selected:[...opts.selected]}});container.children=[];
+      rows.forEach((row,i)=>{if(opts.sortBy!=='none'&&i%3===0){const sep=new El(null);sep.daysep=true;container.children.push(sep);}
+        const el=new El(null);el.rowIndex=i;el.click=()=>{opts.onClick(i,{type:'click'});container.focus();};row._rowEl=el;container.children.push(el);});}}:{})});
   const document={getElementById:el,createElement:tag=>new El(null,tag),createDocumentFragment:()=>Object.assign(new El(null),{fragment:true}),
     body:new El('body'),execCommand:()=>false};
   const win={document,fetch,console,setTimeout,clearTimeout,performance,Promise,JSON,Number,Math,Date,Object,String,Array,RegExp,Error,Set,Map,
@@ -77,14 +86,14 @@ test('cold start: one catalog read, nothing rendered, no cache refresh; full nam
 test('exact B2 requests: a phone Dock is compact; a node renders its body; desktop opens full',async()=>{
   const p=page();await flush();
   p.pick('dock',1-1);await flush();
-  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":true}}');
+  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":true,"include_rows":true}}');
   p.pick('group',0);await flush();
-  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"group":"grp-1"},"options":{"headings_only":true}}');
+  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"group":"grp-1"},"options":{"headings_only":true,"include_rows":true}}');
   p.el('g-handle').value=' [ap:C3Q9NM] ';p.el('g-handle-form').fire('submit');await flush();
-  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"node":"[ap:C3Q9NM]"},"options":{"headings_only":false}}');
+  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"node":"[ap:C3Q9NM]"},"options":{"headings_only":false,"include_rows":true}}');
   const seg=p.el('g-handle-form').querySelector('.g-seg');
   seg.fire('click',{target:{closest:()=>({dataset:{how:'subtree'}})}});p.el('g-handle-form').fire('submit');await flush();
-  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"subtree":"[ap:C3Q9NM]"},"options":{"headings_only":true}}');
+  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"subtree":"[ap:C3Q9NM]"},"options":{"headings_only":true,"include_rows":true}}');
   const desk=page({narrow:false});await flush();desk.pick('dock',0);await flush();
   assert.equal(desk.log.renders.at(-1).options.headings_only,false);
   const framed=page({narrow:false,embedded:true});await flush();framed.pick('dock',0);await flush();
@@ -94,9 +103,9 @@ test('exact B2 requests: a phone Dock is compact; a node renders its body; deskt
 test('the spec box sends Parcel or Estate as chosen, never guessed; odd specs pass through as typed',async()=>{
   const p=page();await flush();const seg=p.el('g-spec-box').querySelector('.g-seg'),as=kind=>seg.fire('click',{target:{closest:()=>({dataset:{kind}})}});
   p.el('g-spec').value='{"symbols":["glimpseStart"],"root":"25a49a99"}';p.el('g-spec-render').click();await flush();
-  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"symbols":["glimpseStart"],"root":"25a49a99"},"options":{"headings_only":false}}');
+  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"symbols":["glimpseStart"],"root":"25a49a99"},"options":{"headings_only":false,"include_rows":true}}');
   p.el('g-spec').value='opc · pane slice group';p.el('g-spec-render').click();await flush();
-  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":"opc · pane slice group","options":{"headings_only":true}}');
+  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":"opc · pane slice group","options":{"headings_only":true,"include_rows":true}}');
   as('estate');p.el('g-spec').value='[ap:ESTATE1]';p.el('g-spec-render').click();await flush();
   assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"estate","value":"[ap:ESTATE1]","options":{"headings_only":true}}');
   as('parcel');p.el('g-spec').value='{"node": oops';p.el('g-spec-render').click();await flush();
@@ -106,14 +115,14 @@ test('the spec box sends Parcel or Estate as chosen, never guessed; odd specs pa
 test('options: sort with direction only for a date sort, recent; Full clears headings-only and recent',async()=>{
   const p=page();await flush();p.pick('dock',0);await flush();
   p.el('g-sort').value='created';p.el('g-sort').fire('change');await flush();
-  assert.equal(JSON.stringify(p.log.renders.at(-1).options),'{"headings_only":true,"sort_by":"created","sort_direction":"desc"}');
+  assert.equal(JSON.stringify(p.log.renders.at(-1).options),'{"headings_only":true,"sort_by":"created","sort_direction":"desc","include_rows":true}');
   assert.equal(p.el('g-direction').hidden,false);
   p.el('g-recent').value='1w';p.el('g-recent').fire('change');await flush();
   assert.equal(p.log.renders.at(-1).options.recent,'1w');
   assert.equal(p.el('g-compact').hidden,false);
   assert.equal(p.el('g-compact-text').textContent,'Compact view: headings only · recent 1w, not the whole document.');
   p.el('g-full').click();await flush();
-  assert.equal(JSON.stringify(p.log.renders.at(-1).options),'{"headings_only":false,"sort_by":"created","sort_direction":"desc"}');
+  assert.equal(JSON.stringify(p.log.renders.at(-1).options),'{"headings_only":false,"sort_by":"created","sort_direction":"desc","include_rows":true}');
   assert.equal(p.el('g-compact').hidden,true);
   assert.match(p.el('g-asof').textContent,/ · full · by created, newest first · /);
 });
@@ -233,4 +242,192 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop open
   assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse'\) \{ await pollReceipts\(\); pollControls\(\); return; \}/);
   const index=fs.readFileSync(path.join(root,'index.html'),'utf8'),link=index.match(/<a id="glimpse-link"[^>]*>/)?.[0];
   assert.match(link,/href="\/glimpse\.html"/);assert.match(link,/target="_blank"/);
+});
+
+// ---- the row list (UnitSpec S §§5.3, 6.3, 6.4, 7): the daemon's rows, the shared painter, the tap, the bound, the races
+const ok=(request,env,extra={})=>({status:200,body:{schemaVersion:1,markdown:env.markdown,bytes:Buffer.byteLength(env.markdown),renderedAt:extra.at||'2026-10-22T08:00:00Z',
+  request,...('rows' in env?{rows:env.rows}:{}),...(env.render_spec?{render_spec:env.render_spec}:{})}});
+const visible=p=>p.el('g-rows').children.filter(n=>!n.hidden);
+const tapRow=(p,i)=>p.el('g-rows').children.find(n=>n.rowIndex===i).click();
+async function dockWithRows(name='anchor_dock',opts={}){
+  const p=page(opts);await flush();
+  p.setReply(body=>ok(body,envelope(body.value.focus?name+'_tap':name)));
+  p.pick('dock',0);await flush();
+  return p;
+}
+
+test('rows arrive with the document and are painted only by GlimpseMd.renderRowList, with the held spec\'s sort',async()=>{
+  const p=await dockWithRows('raw_root_modified_desc');
+  const env=envelope('raw_root_modified_desc'),call=p.log.rowLists.at(-1);
+  assert.equal(p.log.rowLists.length,1);
+  assert.equal(call.container,p.el('g-rows'));
+  assert.deepEqual(call.rows.map(r=>({...r,_rowEl:undefined})),env.rows.map(r=>({...r,_rowEl:undefined})));
+  assert.equal(call.rows,p.api.state.held.rows,'the held canonical array itself, unchanged and unsliced');
+  assert.deepEqual({sortBy:call.opts.sortBy,sortDir:call.opts.sortDir,selected:call.opts.selected,primary:call.opts.primary},{sortBy:'modified',sortDir:'desc',selected:[],primary:-1});
+  assert.equal(p.el('g-rows-box').hidden,false);
+  assert.equal(p.el('g-rows-count').textContent,'7 rows');
+  assert.deepEqual(p.api.state.held.spec,env.render_spec);
+  assert.equal(p.api.state.held.markdown,env.markdown);
+  assert.equal(p.log.toHtml.at(-1).md,env.markdown);
+});
+
+test('no rows (an old daemon) is no list and no warning; [] is an empty list; an old asset without the export is no list',async()=>{
+  const p=page();await flush();
+  p.setReply(body=>ok(body,{markdown:'# old daemon\n'}));p.pick('dock',0);await flush();
+  assert.equal(p.el('g-rows-box').hidden,true);assert.equal(p.log.rowLists.length,0);
+  assert.equal(p.el('g-error').hidden,true);assert.equal(p.el('g-note').textContent,'');
+  assert.equal(p.api.state.held.rows,null);
+  p.setReply(body=>ok(body,{markdown:'(empty)',rows:[],render_spec:envelope('anchor_dock').render_spec}));p.el('g-refresh').click();await flush();
+  assert.equal(p.el('g-rows-box').hidden,false);assert.deepEqual(p.log.rowLists.at(-1).rows,[]);assert.equal(p.el('g-rows-count').textContent,'0 rows');
+  const old=page({rowPainter:false});await flush();
+  old.setReply(body=>ok(body,envelope('anchor_dock')));old.pick('dock',0);await flush();
+  assert.equal(old.el('g-rows-box').hidden,true);
+  assert.equal(old.log.toHtml.at(-1).md,envelope('anchor_dock').markdown,'the document renders as before');
+});
+
+test('a tap sends a deep copy of the held spec with only focus replaced, through glimpse.run, include_rows only',async()=>{
+  const p=await dockWithRows();
+  const held=p.api.state.held,row=held.rows[3];
+  tapRow(p,3);await flush();
+  const sent=p.log.renders.at(-1);
+  assert.deepEqual(sent,{kind:'parcel',value:{...held.spec,focus:{mode:'row',uuid:row.uuid,ancestor_path:row.ancestor_path,occurrence:row.occurrence}},options:{include_rows:true}});
+  assert.equal(held.spec.focus,null,'the held spec is never mutated');
+  assert.notEqual(sent.value.focus.ancestor_path,row.ancestor_path);
+  assert.equal(Object.keys(sent.value).length,19);
+  // the reply (the focused document with the whole list) is held; the tapped row is selected by identity
+  const tap=envelope('anchor_dock_tap');
+  assert.equal(p.api.state.held.markdown,tap.markdown);
+  assert.deepEqual(p.log.rowLists.at(-1).opts.selected,[3]);assert.equal(p.log.rowLists.at(-1).opts.primary,3);
+  assert.match(p.api.state.held.label,/^Dock · ⭐ Pane Views Dock › Child Dock #wfy-ns$/);
+  assert.equal(p.log.fetches.filter(([u])=>u==='/api/glimpse/render').length,2,'one fetch per tap, no row fetch of its own');
+  // Refresh repeats the focused request exactly; options and Full go back to the chosen document (its whole list)
+  p.el('g-refresh').click();await flush();
+  assert.deepEqual(p.log.renders.at(-1),sent);
+  p.el('g-sort').value='created';p.el('g-sort').fire('change');await flush();
+  assert.deepEqual(p.log.renders.at(-1),{kind:'parcel',value:{dock:'[ap:DOCK01]'},options:{headings_only:true,sort_by:'created',sort_direction:'desc',include_rows:true}});
+});
+
+test('repeated uuids: the tapped occurrence reaches the daemon unchanged, and selection follows identity in the new order',async()=>{
+  const p=page();await flush();
+  const asc=envelope('raw_root_created_asc'),desc=envelope('raw_root_modified_desc');
+  p.setReply(body=>ok(body,body.value.focus?{...desc,markdown:'# focused\n'}:asc));
+  p.pick('dock',0);await flush();
+  const twins=asc.rows.map((r,i)=>[r,i]).filter(([r])=>r.uuid===asc.rows[1].uuid);
+  assert.deepEqual(twins.map(([r,i])=>[i,r.occurrence]),[[1,0],[5,1]],'the fixture repeats Architecture as occurrences 0 and 1');
+  tapRow(p,5);await flush();
+  assert.deepEqual(p.log.renders.at(-1).value.focus,{mode:'row',uuid:asc.rows[5].uuid,ancestor_path:asc.rows[5].ancestor_path,occurrence:1});
+  const expected=desc.rows.findIndex(r=>r.uuid===asc.rows[5].uuid&&r.occurrence===1);
+  assert.equal(expected,5);
+  assert.deepEqual(p.log.rowLists.at(-1).opts.selected,[expected]);
+  // the other occurrence selects the other row
+  tapRow(p,1);await flush();
+  assert.deepEqual(p.log.rowLists.at(-1).opts.selected,[desc.rows.findIndex(r=>r.uuid===asc.rows[1].uuid&&r.occurrence===0)]);
+});
+
+test('§7 taps A then B: B wins every held component whichever reply lands first',async()=>{
+  for(const order of [['A','B'],['B','A']]){
+    const p=await dockWithRows('raw_root_created_asc');
+    const base=envelope('raw_root_created_asc');
+    p.setReply(()=> 'defer');
+    tapRow(p,2);await flush();tapRow(p,4);await flush();
+    const [reqA,reqB]=p.log.renders.slice(-2),[resA,resB]=p.pending.splice(-2);
+    const reply={A:()=>resA(ok(reqA,{...base,markdown:'# A\n',rows:base.rows.slice(0,5)},{at:'2026-10-22T08:01:00Z'})),
+      B:()=>resB(ok(reqB,{...base,markdown:'# B\n'},{at:'2026-10-22T08:02:00Z'}))};
+    for(const k of order){reply[k]();await flush();}
+    const held=p.api.state.held;
+    assert.equal(held.markdown,'# B\n',order.join('→'));
+    assert.equal(held.rows.length,7);assert.equal(held.renderedAt,'2026-10-22T08:02:00Z');
+    assert.equal(held.selection.focus.uuid,base.rows[4].uuid);
+    assert.equal(p.log.rowLists.at(-1).rows.length,7);assert.deepEqual(p.log.rowLists.at(-1).opts.selected,[4]);
+    assert.match(p.el('g-asof').textContent,/› Deploy step · Rendered at /);
+  }
+});
+
+test('§7 an old-daemon document-only reply overlapping a newer render never repaints the newer choice',async()=>{
+  const p=page();await flush();
+  p.setReply(body=>body.value.dock?'defer':ok(body,envelope('slice_group')));
+  p.pick('dock',0);await flush();p.pick('group',0);await flush();
+  assert.equal(p.api.state.held.rows.length,4);
+  p.pending[0](ok(p.log.renders[0],{markdown:'# old daemon dock\n'}));await flush();
+  assert.equal(p.api.state.held.label,'Group · opc pane');assert.equal(p.el('g-rows-box').hidden,false);
+  assert.equal(p.log.rowLists.length,1);assert.equal(p.api.state.held.markdown,envelope('slice_group').markdown);
+});
+
+test('§7 a failed tap keeps the last document and list as one labelled snapshot; the stale-focus error stays visible',async()=>{
+  const p=await dockWithRows();
+  const held=p.api.state.held,lists=p.log.rowLists.length;
+  const stale=ENVELOPES.stale_focus.structuredContent.error.extra.legacy_result.error;
+  p.setReply(()=>({status:502,body:{schemaVersion:1,status:'daemon',error:stale}}));
+  tapRow(p,2);await flush();
+  assert.equal(p.api.state.held,held);assert.equal(p.log.rowLists.length,lists,'no repaint: no row claims the focus that failed');
+  assert.match(p.el('g-asof').textContent,/^Last successful: Dock · ⭐ Pane Views Dock · Rendered at /);
+  assert.equal(p.el('g-error').textContent,'⚠ Dock · ⭐ Pane Views Dock › Dock Beta · '+stale);
+  assert.equal(p.el('g-rows').dataset.busy,'false');
+  assert.equal(p.log.renders.length,2,'no retry of a failed focus');
+});
+
+test('§6.3 bound: every row painted; rows after the 200th hidden with an exact label; Show all is display only, reversible',async()=>{
+  const p=page();await flush();
+  const spec={...envelope('raw_root_created_asc').render_spec};
+  const rows=Array.from({length:450},(_,i)=>({uuid:'u'+i,ancestor_path:[],occurrence:0,depth:i%3,name:'Row '+i,created:1700000000+i*3600}));
+  p.setReply(body=>ok(body,{markdown:'# big\n',rows,render_spec:spec}));
+  p.pick('group',0);await flush();
+  const renders=p.log.renders.length,list=p.el('g-rows');
+  assert.equal(p.log.rowLists.at(-1).rows.length,450,'the painter gets the full array');
+  assert.equal(visible(p).filter(n=>'rowIndex' in n).length,200);
+  assert.equal(visible(p).filter(n=>'rowIndex' in n).at(-1).rowIndex,199);
+  assert.ok(list.children.filter(n=>n.daysep&&n.hidden).length>0,'day lines past the bound are hidden too');
+  assert.equal(p.el('g-rows-more').hidden,false);
+  assert.equal(p.el('g-rows-more-text').textContent,'Showing 200 of 450 rows');
+  p.el('g-rows-all').click();
+  assert.equal(visible(p).length,list.children.length);
+  assert.equal(p.el('g-rows-more-text').textContent,'Showing all 450 rows');assert.equal(p.el('g-rows-all').textContent,'Show first 200');
+  p.el('g-rows-all').click();
+  assert.equal(visible(p).filter(n=>'rowIndex' in n).length,200);
+  assert.equal(p.log.renders.length,renders,'Show all never fetches');
+  const small=page();await flush();small.setReply(body=>ok(body,envelope('anchor_dock')));small.pick('dock',0);await flush();
+  assert.equal(small.el('g-rows-more').hidden,true);
+});
+
+test('§7 Show all, fold or a Source/find repaint during or after a new reply appends no stale list and makes no fetch',async()=>{
+  const p=page();await flush();
+  const many=Array.from({length:260},(_,i)=>({uuid:'m'+i,ancestor_path:[],occurrence:0,depth:0,name:'M'+i}));
+  p.setReply(body=>ok(body,{markdown:'# many\n',rows:many,render_spec:envelope('anchor_dock').render_spec}));p.pick('dock',0);await flush();
+  p.setReply(()=> 'defer');p.pick('group',0);await flush();
+  p.el('g-rows-all').click();p.el('g-rows-box').open=false;p.el('g-source').click();p.el('g-find').value='M1';p.el('g-find').fire('input');p.el('g-rendered').click();
+  assert.equal(p.log.rowLists.length,1,'view, find, fold and Show all never repaint the list');
+  assert.equal(p.log.renders.length,2);
+  p.pending[0](ok(p.log.renders[1],envelope('slice_group')));await flush();
+  assert.equal(p.log.rowLists.length,2);assert.equal(p.el('g-rows').children.length,4,'only the new list');
+  assert.equal(p.el('g-rows-more').hidden,true);
+  assert.equal(p.log.fetches.filter(([u])=>u==='/api/glimpse/render').length,2);
+});
+
+test('§7 old → new daemon between renders: the next render gains rows with no setting; estates never ask for rows',async()=>{
+  const p=page();await flush();
+  p.setReply(body=>ok(body,{markdown:'# old\n'}));p.pick('dock',0);await flush();
+  assert.equal(p.el('g-rows-box').hidden,true);
+  p.setReply(body=>ok(body,envelope('anchor_dock')));p.el('g-refresh').click();await flush();
+  assert.equal(p.el('g-rows-box').hidden,false);
+  assert.ok(p.log.renders.every(r=>r.options.include_rows===true));
+  const seg=p.el('g-spec-box').querySelector('.g-seg');seg.fire('click',{target:{closest:()=>({dataset:{kind:'estate'}})}});
+  p.el('g-spec').value='[ap:ESTATE1]';p.el('g-spec-render').click();await flush();
+  assert.equal('include_rows' in p.log.renders.at(-1).options,false);
+});
+
+test('a list without a render specification paints, but a tap says why it cannot open and fetches nothing',async()=>{
+  const p=page();await flush();
+  p.setReply(body=>ok(body,{markdown:'# x\n',rows:envelope('anchor_dock').rows}));p.pick('dock',0);await flush();
+  assert.equal(p.el('g-rows-box').hidden,false);
+  tapRow(p,1);await flush();
+  assert.equal(p.log.renders.length,1);
+  assert.match(p.el('g-note').textContent,/without a render specification/);
+});
+
+test('glimpse.js has no row builder, timestamp formatter or day-line logic of its own; the list host carries the shared scope class',()=>{
+  assert.match(pageHtml,/<div id="g-rows" class="glimpse-md-row-list" tabindex="-1"/);
+  assert.ok(pageHtml.indexOf('id="g-rows-box"')<pageHtml.indexOf('id="g-scroll"'),'the list sits above the document');
+  assert.doesNotMatch(source,/createElement\(['"]div['"]\)[^\n]*dock-row|glimpse-md-dock-(row|daysep|marker|indent|label)|toLocale(Date|Time)?String\(undefined|getTimezoneOffset|86400000/);
+  assert.equal((source.match(/renderRowList\(/g)||[]).length,0,'called through the held export, never redefined');
+  assert.match(source,/painter\(list, rows, \{/);
 });

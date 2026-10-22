@@ -2,13 +2,15 @@
 
 // The View page (glimpse.html, also /m's View tab): a NEXUS document through the pane's /api/glimpse routes,
 // painted by the extension's shared renderer (GlimpseMd, served at /nexus-md/). This page holds only the request,
-// the Markdown it got back and the view/find state; it has no parser, escaper or search compiler of its own.
+// the Markdown it got back, the daemon's rows and render spec with it, and the view/find state; it has no parser,
+// escaper, search compiler, row builder or row painter of its own (the row list is GlimpseMd.renderRowList).
 const glimpseView = (() => {
   const BOUND = 200, BATCH = 200;   // top-level rendered blocks mounted at first, and per Show all step
+  const ROW_BOUND = 200;            // rows shown at first in the row list (display only; every row is painted and held)
   const $ = id => document.getElementById('g-' + id);
   const state = {view: 'rendered', how: 'node', specKind: 'parcel', headingsChoice: null, selection: null, current: null, held: null,
     error: null, seq: 0, busy: false, find: {query: '', regex: null, error: '', count: 0, current: -1},
-    painted: '', paintMs: 0, rest: null, total: 0, mountToken: null, catalog: null};
+    painted: '', paintMs: 0, rest: null, total: 0, mountToken: null, catalog: null, rowsAll: false};
   const fmt = n => Number(n || 0).toLocaleString('en-US');
   const clock = iso => { const t = new Date(iso); return Number.isNaN(t.getTime()) ? String(iso) : t.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}); };
   const pause = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -23,6 +25,8 @@ const glimpseView = (() => {
     if (recent) o.recent = recent;
     return o;
   }
+  // A parcel also asks for its row list (the daemon's rows and resolved spec, beside the same Markdown); an estate never.
+  function requestOptions(kind) { return kind === 'parcel' ? {...options(), include_rows: true} : options(); }
   function applied(o) {
     const parts = [o.headings_only ? 'headings only' : 'full'];
     if (o.recent) parts.push('recent ' + o.recent);
@@ -39,12 +43,12 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The View page's one render request: POSTs B2's {kind, value, options} to /api/glimpse/render (never the cache refresh); the newest choice wins (an older reply is dropped), a success holds the exact Markdown and paints it, a failure keeps the last document labelled last successful with the error in plain words.,
+  //   comment=The View page's one render request (a choice, an option, Full, Refresh or a row tap): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows (never the cache refresh); the newest request wins (an older reply is dropped), a success holds the exact Markdown with the daemon's rows and render spec from that one reply and paints document and row list, a failure keeps the last document and list labelled last successful with the error in plain words.,
   // ]
-  async function render(selection, request = {kind: selection.kind, value: selection.value, options: options()}) {
+  async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     const seq = ++state.seq;
     state.selection = selection; state.current = {selection, request}; state.busy = true;
-    $('doc').dataset.busy = 'true'; note('Rendering ' + selection.label + '…'); showStatus();
+    $('doc').dataset.busy = 'true'; $('rows').dataset.busy = 'true'; note('Rendering ' + selection.label + '…'); showStatus();
     let data;
     try {
       const response = await fetch('/api/glimpse/render', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(request)});
@@ -54,36 +58,41 @@ const glimpseView = (() => {
     } catch (e) {
       if (seq !== state.seq) return false;  // a newer choice is in flight or already shown
       state.busy = false; state.error = {label: selection.label, message: e.message};
-      $('doc').dataset.busy = 'false'; note(''); showStatus();
+      $('doc').dataset.busy = 'false'; $('rows').dataset.busy = 'false'; note(''); showStatus();
       return false;
     }
     if (seq !== state.seq) return false;
-    state.held = {markdown: data.markdown, bytes: data.bytes, renderedAt: data.renderedAt, request: data.request || request, label: selection.label, selection};
-    state.error = null; state.busy = false;
+    // One reply, held whole: its Markdown, its rows (absent from an old daemon: no list; [] is an empty list) and its spec.
+    const held = {markdown: data.markdown, bytes: data.bytes, renderedAt: data.renderedAt, request: data.request || request, label: selection.label, selection,
+      rows: Array.isArray(data.rows) ? data.rows : null, spec: data.render_spec && typeof data.render_spec === 'object' ? data.render_spec : null};
+    held.view = selection.view || held.request.options || {};
+    state.held = held; state.error = null; state.busy = false;
     if (data.markdown.length > 512 * 1024) { note('Painting ' + fmt(data.bytes) + ' bytes…'); await pause(); if (seq !== state.seq) return false; }
     note('');
-    $('doc').dataset.busy = 'false';
+    $('doc').dataset.busy = 'false'; $('rows').dataset.busy = 'false';
     $('scroll').scrollTop = 0; $('scroll').scrollLeft = 0;
     paintHeld();
+    paintRows(!!selection.base);  // a tap keeps the list where it was; a new document starts it at the top
     $('pick').open = false;  // the chooser folds to its one-line summary (the current document); a tap reopens it
     return true;
   }
   // Refresh: the current request again, exactly (no cache refresh, no new options).
   function refresh() { return state.current ? render(state.current.selection, state.current.request) : Promise.resolve(false); }
   // Full: this scope without headings-only or a recent window (a one-off; the next choice takes its own default).
+  // After a row tap, Full and the options apply to the chosen document itself (its whole list), not to the tapped row.
   function full() {
-    const selection = state.held?.selection || state.selection; if (!selection) return Promise.resolve(false);
+    const current = state.held?.selection || state.selection, selection = current?.base || current; if (!selection) return Promise.resolve(false);
     $('headings').checked = false; $('recent').value = ''; state.headingsChoice = null;
     return render(selection);
   }
-  function applyOptions() { $('direction').hidden = $('sort').value === 'none'; if (state.selection) void render(state.selection); }
+  function applyOptions() { $('direction').hidden = $('sort').value === 'none'; if (state.selection) void render(state.selection.base || state.selection); }
 
   // ---- paint: the shared renderer's HTML, straight into the document (no sanitizer, no escaping, no frame)
   // @beacon[
   //   id=opc-pane@glimpsePaint,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paints the held Markdown through GlimpseMd.toHtml (Rendered, or Source with the shared find marks and count) and puts that exact HTML in the document; a document past 200 top-level blocks mounts its first 200 with a counted Show all, never cutting the held Markdown.,
+  //   comment=Paints the held Markdown through GlimpseMd.toHtml (Rendered, or Source with the shared find marks and count) and puts that exact HTML in the document; a document past 200 top-level blocks mounts its first 200 with a counted Show all, never cutting the held Markdown. The row list is not repainted here (paintRows, once per reply).,
   // ]
   function paintHeld() {
     const held = state.held, doc = $('doc');
@@ -124,6 +133,50 @@ const glimpseView = (() => {
     more.hidden = !state.rest;
     $('more-text').textContent = 'Showing ' + fmt(shown) + ' of ' + fmt(state.total) + ' blocks' + (working ? '…' : ' · the whole document is held; Copy MD copies all of it');
     $('show-all').disabled = working;
+  }
+
+  // ---- the row list: the daemon's rows painted by the extension's own painter; a tap renders that row's focused view
+  // @beacon[
+  //   id=opc-pane@glimpseRows,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Paints the held reply's daemon rows above the document with GlimpseMd.renderRowList only (the held spec's sort for timestamps and day lines; the rendered focus selected by its full uuid/ancestor_path/occurrence identity); no list without rows or without the shared export. Every row is painted; past 200 the later rows are hidden with a counted Show all (display only, no fetch). A tap renders that row's focus through the same render.,
+  // ]
+  function paintRows(keepScroll = false) {
+    const held = state.held, box = $('rows-box'), list = $('rows'), painter = globalThis.GlimpseMd?.renderRowList;
+    if (!held?.rows || typeof painter !== 'function') { box.hidden = true; list.replaceChildren(); $('rows-more').hidden = true; return; }
+    const top = keepScroll ? list.scrollTop : 0, focus = held.selection.focus, rows = held.rows;
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const index = focus ? rows.findIndex(r => r.uuid === focus.uuid && r.occurrence === focus.occurrence && same(r.ancestor_path, focus.ancestor_path)) : -1;
+    painter(list, rows, {sortBy: held.spec?.sort_by || held.request.options?.sort_by || 'none',
+      sortDir: held.spec?.sort_direction || held.request.options?.sort_direction || 'asc',
+      selected: new Set(index < 0 ? [] : [index]), primary: index, onClick: i => tapRow(held, i)});
+    box.hidden = false;
+    $('rows-count').textContent = fmt(rows.length) + (rows.length === 1 ? ' row' : ' rows');
+    list.scrollTop = top;
+    boundRows();
+  }
+  // The first ROW_BOUND rows show; the later painted rows and day lines are hidden, never removed or left unpainted.
+  function boundRows() {
+    const rows = state.held?.rows || [], over = rows.length > ROW_BOUND, cut = over && !state.rowsAll ? rows[ROW_BOUND - 1]._rowEl : null;
+    let after = false;
+    for (const node of $('rows').children) { node.hidden = after; if (node === cut) after = true; }
+    $('rows-more').hidden = !over;
+    $('rows-more-text').textContent = state.rowsAll ? 'Showing all ' + fmt(rows.length) + ' rows' : 'Showing ' + fmt(ROW_BOUND) + ' of ' + fmt(rows.length) + ' rows';
+    $('rows-all').textContent = state.rowsAll ? 'Show first ' + fmt(ROW_BOUND) : 'Show all';
+  }
+  function toggleAllRows() { state.rowsAll = !state.rowsAll; boundRows(); }
+  // A tap: the held spec, deep-copied, with only its focus replaced by the row's occurrence identity (the daemon's own
+  // triple), sent through the same render; the reply brings the focused document and the whole list again.
+  function tapRow(held, index) {
+    const row = held.rows[index];
+    if (!row) return;
+    if (!held.spec) { note('This list came without a render specification, so a row cannot be opened from it.', true); return; }
+    const focus = JSON.parse(JSON.stringify({mode: 'row', uuid: row.uuid, ancestor_path: row.ancestor_path, occurrence: row.occurrence}));
+    const value = JSON.parse(JSON.stringify(held.spec)); value.focus = focus;
+    const base = held.selection.base || held.selection, name = String(row.name ?? row.text ?? '').trim() || '(untitled)';
+    void render({label: base.label + ' › ' + name, kind: 'parcel', value: base.value, body: base.body, base, focus, view: held.view},
+      {kind: 'parcel', value, options: {include_rows: true}});
   }
 
   // ---- Rendered | Source and Source find (the shared compiler's grammar; marks and count from sourceHtml)
@@ -183,7 +236,7 @@ const glimpseView = (() => {
   function showStatus() {
     const held = state.held, asof = $('asof');
     if (held) {
-      const o = held.request.options || {};
+      const o = held.view || held.request.options || {};
       asof.textContent = (state.error ? 'Last successful: ' : '') + held.label + ' · Rendered at ' + clock(held.renderedAt) +
         ' · daemon cache snapshot · ' + applied(o) + ' · ' + fmt(held.bytes) + ' bytes';
       asof.dataset.last = String(!!state.error);
@@ -300,7 +353,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working) and wires the chooser, options, Rendered/Source, Source find, Copy MD, Refresh, Refresh cache, Full and Show all. No polling and no automatic render or cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working) and wires the chooser, options, Rendered/Source, Source find, Copy MD, Refresh, Refresh cache, Full, the document's Show all and the row list's Show all. No polling and no automatic render or cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -329,11 +382,12 @@ const glimpseView = (() => {
     $('cache').addEventListener('click', () => void refreshCache());
     $('full').addEventListener('click', () => void full());
     $('show-all').addEventListener('click', () => void showAll());
+    $('rows-all').addEventListener('click', toggleAllRows);
     showFind(); showStatus();
     return readCatalog();
   }
   return {start: glimpseStart, state, choose, render, refresh, full, refreshCache, copy, setView, setFind, navigate, showAll, readCatalog,
-    renderHandle, renderSpec, BOUND, BATCH};
+    renderHandle, renderSpec, toggleAllRows, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;
 glimpseView.start();

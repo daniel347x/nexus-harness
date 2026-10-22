@@ -1,7 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Phone Manager page · visual fixture</title>
 <!-- Offline visual fixture for the phone page /m (m.html) and its Programs view (m-programs.html)
      with a realistic Manager conversation. No live request leaves the page.
-     ?shot=chat|chat-board|glimpse|glimpse-compact|glimpse-source|glimpse-large|glimpse-wide|tool|tool-readable|tool-markdown|tool-nowrap|tool-diff|tool-diff-large|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|first|new-manager|new-manager-options|new-manager-started|context|programs|programs-max|programs-collapsed|programs-running|viewer-conductor|viewer-worker|viewer-opencode|tune|programs-glance|glance-large,
+     ?shot=chat|chat-board|glimpse|glimpse-compact|glimpse-rows|glimpse-source|glimpse-large|glimpse-wide|tool|tool-readable|tool-markdown|tool-nowrap|tool-diff|tool-diff-large|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|first|new-manager|new-manager-options|new-manager-started|context|programs|programs-max|programs-collapsed|programs-running|viewer-conductor|viewer-worker|viewer-opencode|tune|programs-glance|glance-large,
      each also as glare-‹shot›: the same view in outdoor glare mode (the ☀ switch tapped first), swept for any dim text left -->
 <style>html,body{margin:0;height:100%;background:#151922}iframe{display:block;width:390px;height:844px;border:0}</style>
 <iframe id="phone" title="Phone page"></iframe>
@@ -354,6 +354,15 @@
       '- <span style="color:#7fe0d6">Raw HTML</span> in a note stays live','- Math: $e^{i\\pi} + 1 = 0$, money stays money: $5 and $10','- `Copy MD` copies the whole held Markdown','',
       '$$\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}$$','','```js','const request={kind:"parcel",value:{dock:"[ap:3FAH7A]"},options:{headings_only:true}};','```','',
       '## How Dan will judge it','','**Can Dan use this within seconds on a cold start with real data?** Open the pane\u2019s view of a Dock or a slice group on the phone and see what the modal shows on the desk.'].join('\n');
+    // A Dock's canonical rows (as the daemon's include_rows returns them: name, depth, identity, epoch-second times) and
+    // its resolved render spec; a tap's reply is the focused document with the same whole list.
+    const day=1792900000,rowNames=[[0,'⭐ Pane Views · program Dock'],[1,'SkyView · Pane Views · rev 1 #prog-skyview'],[2,'Track A · IDE-quality diffs for every source edit'],
+      [2,'Track B · the Markdown modal, as a view of its own'],[2,'Stretch · the row list'],[1,'MasterSpec · Pane Views · rev 1 · LOCKED'],[1,'UnitSpec · S · modal row list (stretch) · rev 1 · LOCKED'],
+      [2,'⚖️ RESULT · S · Leg 1 (S1) · continues'],[2,'⚖️ RESULT · S · Leg 2 (S2) · continues'],[2,'⚖️ RESULT · S · Leg 3 (S3) · done'],[3,'🗣️ For the human · S Leg 3'],[1,'How Dan will judge it']];
+    const rows=rowNames.map(([depth,name],i)=>({uuid:'demo-'+i,ancestor_path:i?['demo-0']:[],occurrence:0,depth,name,created:day+i*20000,modified:day+i*21000+(i%4)*9000}));
+    const spec={kind:'raw_root',group_id:null,group_name:null,root_uuid:'demo-0',lightning:null,focus:null,match_scope:'name_and_note',descend_policy:'stop_at_child_anchors',recursive:true,
+      sort_by:'none',sort_direction:'asc',since:null,recent_by:null,headings_only:false,ancestor_notes:false,full_uuids:false,as_markdown:true,content_format:'markdown',tree_mode:'render_tree'};
+    const focused='# ⭐ Pane Views · program Dock\n\n## ⚖️ RESULT · S · Leg 3 (S3) · done\n\nView shows the dock\u2019s row list above the document; a tap on a row shows that row\u2019s focused view, by the extension\u2019s own painter.';
     const large=['# MCI ledger · all entries',...Array.from({length:640},(_,i)=>'## Entry '+(i+1)+' · ledger item\n\nRecorded change '+(i+1)+': **reviewed**, see [ap:L'+(1000+i)+'].')].join('\n\n');
     const viewMock=`
       ${wide?"Object.defineProperty(window,'parent',{configurable:true,value:window});":''}
@@ -361,14 +370,16 @@
         getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
       const realFetch=window.fetch.bind(window),json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
-      const docs=${JSON.stringify({doc,large})};
+      const docs=${JSON.stringify({doc,large,rows,spec,focused})};
       window.fetch=async(url,options={})=>{const u=new URL(String(url),${JSON.stringify(location.href)});
         if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
         if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[{handle:'[ap:3FAH7A]',name:'🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS'},
           {handle:'[ap:TYEIVK]',name:'⭐ Pane Views · program Dock'}],groups:[{handle:'grp-mci',name:'MCI ledger · all entries'},{handle:'grp-opc',name:'opc · pane slice group'}],errors:[],readAt:'x'});
         if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);
-          const full=body.value.group==='grp-mci'?docs.large:docs.doc,markdown=body.options.headings_only?full.split('\\n').filter(l=>l.startsWith('#')).join('\\n\\n'):full;
-          return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:new Date().toISOString(),request:body});}
+          const full=body.value.group==='grp-mci'?docs.large:docs.doc,markdown=body.value.focus?docs.focused:body.options.headings_only?full.split('\\n').filter(l=>l.startsWith('#')).join('\\n\\n'):full;
+          const rowList=body.options.include_rows&&body.value.group!=='grp-mci'?{rows:docs.rows,render_spec:body.value.focus?body.value:
+            {...docs.spec,sort_by:body.options.sort_by||'none',sort_direction:body.options.sort_direction||'asc',headings_only:!!body.options.headings_only}}:{};
+          return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:new Date().toISOString(),request:body,...rowList});}
         throw new Error('offline fixture: '+url);};`;
     const viewPage=viewHtml.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script>\n  <script>')
       .replace(/(src|href)="\/((?:glimpse|glare)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
@@ -386,6 +397,12 @@
       if(shot!=='glimpse-compact'&&!wide){g('full').click();check('Full renders the whole Dock',await until(()=>!gapi.state.busy&&gapi.state.held.request.options.headings_only===false&&g('compact').hidden));}
       check('table, math and raw HTML drawn by the shared renderer, no sideways page',shot==='glimpse-compact'||(g('doc').querySelector('table')&&g('doc').querySelector('.katex')&&
         gd.documentElement.scrollWidth<=gd.documentElement.clientWidth+1&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1));
+      check('the Dock\u2019s row list sits above the document, painted by the shared renderRowList',!g('rows-box').hidden&&gd.querySelectorAll('#g-rows .glimpse-md-dock-row').length===12);
+      if(shot==='glimpse-rows'){g('sort').value='modified';g('sort').dispatchEvent(new gw.Event('change'));
+        check('by modified, newest first: the dock\u2019s day lines',await until(()=>!gapi.state.busy&&gapi.state.held.spec?.sort_by==='modified'&&gd.querySelector('#g-rows .glimpse-md-dock-daysep')));
+        [...gd.querySelectorAll('#g-rows .glimpse-md-dock-row')].find(r=>r.textContent.includes('Leg 3')).click();
+        check('a tapped row: its focused view, the row selected in the whole list',await until(()=>!gapi.state.busy&&/› ⚖️ RESULT · S · Leg 3/.test(gapi.state.held.label)&&
+          gd.querySelector('#g-rows .glimpse-md-dock-row.selected')?.textContent.includes('Leg 3')));}
       if(shot==='glimpse-source'){const f=g('find');f.value='Dan';f.dispatchEvent(new gw.Event('input'));
         check('Source with find: count and current ('+g('count').textContent+')',gapi.state.view==='source'&&/^1 \/ \d+$/.test(g('count').textContent));}}
     if(glare)check('the View frame follows the page\u2019s glare mode',gd.documentElement.dataset.glare==='on');

@@ -86,6 +86,20 @@ html[data-glare-follow] :is(#g-title, #g-glare) { display: none; }
 #g-doc[data-busy="true"] { opacity: .55; }
 #g-more { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 14px 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--dim); }
 #g-show-all { font-weight: 600; }
+/* The row list above the document: the extension's own rows (glimpse-md-render.css's .glimpse-md-row-list rules), in a
+   foldable region whose list scrolls both ways inside itself; a phone keeps both list and document in view. */
+#g-rows-box { flex: 0 0 auto; min-width: 0; border: 1px solid var(--line); border-radius: 10px; background: #14181c; }
+#g-rows-box > summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 12px; font-size: 14px; color: var(--dim); cursor: pointer; }
+.g-rows-label { font-weight: 600; color: #e4e8ef; }
+#g-rows-box > summary small { flex: 1; min-width: 0; color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#g-rows { max-height: 34vh; overflow: auto; overscroll-behavior: contain; padding: 2px 0 4px; border-top: 1px solid var(--line); outline: none; }
+#g-rows[data-busy="true"] { opacity: .55; }
+#g-rows-more { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 4px 12px 6px; border-top: 1px solid var(--line); font-size: 13px; color: var(--dim); }
+#g-rows-all { min-height: 40px; font-weight: 600; }
+@media (max-width: 700px) { #g-rows { max-height: 22svh; } }
+html[data-glare-follow] #g-rows { max-height: 22svh; }
+/* A finger needs a taller row than a mouse: touch screens only, so the desktop keeps the dock's own row geometry. */
+@media (pointer: coarse) { #g-rows .glimpse-md-dock-row { padding-top: 6px; padding-bottom: 6px; } }
 /* A phone (or the /m frame): larger reading type. */
 @media (max-width: 700px) { #g-doc { padding: 10px 12px; font-size: 15px; } }
 html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }

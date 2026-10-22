@@ -21,7 +21,7 @@
     '$$\\int_0^1 x^2 \\, dx = \\frac{1}{3}$$','',
     'Entities: &amp; &lt;tag&gt; &copy; and a [link](https://example.com). Raw again: raw.'].join('\n');
   const large=['# Large slice',...Array.from({length:1200},(_,i)=>'Paragraph '+i+' of the large slice, with **bold** text.\n'),'```','fenced block that must stay whole','```','','Last paragraph.'].join('\n');
-  const fx=window.glimpseFixture={requests:[],renders:[],cacheRefreshes:0,catalogReads:0,clipboard:[],errors:[],storage:[],glare:false,
+  const fx=window.glimpseFixture={requests:[],renders:[],rowCalls:[],cacheRefreshes:0,catalogReads:0,clipboard:[],errors:[],storage:[],glare:false,
     catalog:{status:200,body:{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views · program Dock #prog-dock'}],
       groups:[{handle:'grp-1a2b3c4d',name:'opc · pane slice group'}],errors:[],readAt:'2026-10-22T07:00:00Z'}},
     markdown:()=>md,renderReply:null,cacheReply:null,assetReply:null};
@@ -33,6 +33,12 @@
     Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return 0;},key:()=>null,
       getItem:k=>{fx.storage.push(['get',k]);return null;},setItem:(k,v)=>fx.storage.push(['set',k,v]),removeItem:k=>fx.storage.push(['remove',k])}});
     Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:t=>{fx.clipboard.push(String(t));return Promise.resolve();}}});
+    // A spy on the shared row painter: the page gets the same frozen exports, and renderRowList records its call, then runs
+    // the real export with the very same arguments (no second painter; an asset without the export stays without it).
+    let sharedMd=null;
+    Object.defineProperty(window,'GlimpseMd',{configurable:true,get:()=>sharedMd,set:v=>{const real=v?.renderRowList;
+      sharedMd=typeof real!=='function'?v:Object.freeze({...v,renderRowList:(...args)=>{fx.rowCalls.push({container:args[0],rows:args[1],opts:args[2]});return real(...args);}});
+      fx.realRowList=real;}});
     const realFetch=window.fetch.bind(window),json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
     window.fetch=async(url,options={})=>{
       const u=new URL(String(url),parent.location.href);fx.requests.push([u.pathname,options.method||'GET']);
@@ -82,7 +88,7 @@
     await pick('dock',0);
     const firstPaint=performance.now()-t0;
     check('a Dock pick renders at once with B2\'s exact request: kind parcel, {dock}, headings_only true on a phone ['+JSON.stringify(last())+']',
-      JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":true}}'&&fx.renders.length===1);
+      JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":true,"include_rows":true}}'&&fx.renders.length===1);
     check('the compact view says so beside the as-of line, with Full',!g('compact').hidden&&g('compact-text').textContent==='Compact view: headings only, not the whole document.'&&
       /^Dock · ⭐ Pane Views · program Dock #prog-dock · Rendered at .+ · daemon cache snapshot · headings only · [\d,]+ bytes$/.test(g('asof').textContent)&&g('asof').dataset.last==='false');
     check('the shared output, exactly: what the page painted is GlimpseMd.toHtml of the held Markdown',api.state.painted===w.GlimpseMd.toHtml(md,{view:'rendered',contentFormat:'markdown',findRegex:null})&&
@@ -97,7 +103,7 @@
       doc.querySelector('a[href="https://example.com"]')&&cs(doc.querySelector('h1'),'fontWeight')==='600');
     record('first Dock paint '+Math.round(firstPaint)+' ms (fixture, virtual time)',true);
     g('full').click();await settled();
-    check('Full: the same scope without headings-only or recent; the compact label goes',JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":false}}'&&
+    check('Full: the same scope without headings-only or recent; the compact label goes',JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":false,"include_rows":true}}'&&
       g('compact').hidden&&/ · full · /.test(g('asof').textContent));
     // --- Rendered | Source and Source find: no daemon call
     const renders=fx.renders.length;
@@ -140,21 +146,21 @@
       fx.requests.filter(([p])=>p==='/api/glimpse/cache-refresh').length===3);
     // --- a raw node without a tab, a Dock that needs one, and the last successful document kept
     g('handle').value='[ap:C3Q9NM]';g('handle-render').click();await settled();
-    check('a pasted handle reads as Node by default: {node}, its body (no headings-only)',JSON.stringify(last())==='{"kind":"parcel","value":{"node":"[ap:C3Q9NM]"},"options":{"headings_only":false}}'&&
+    check('a pasted handle reads as Node by default: {node}, its body (no headings-only)',JSON.stringify(last())==='{"kind":"parcel","value":{"node":"[ap:C3Q9NM]"},"options":{"headings_only":false,"include_rows":true}}'&&
       api.state.held.label==='Node · [ap:C3Q9NM]');
     fx.renderReply=body=>body.value.dock?{status:502,body:{schemaVersion:1,status:'daemon',error:NO_TAB+' no live Workflowy tab'}}:null;
     d.querySelector('[data-how="dock"]').click();g('handle').value='[ap:DOCK02]';g('handle-render').click();await settled();
     check('the Dock preset sends {dock}; without a tab the error is shown in plain words and the node stays, labelled last successful',
-      JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK02]"},"options":{"headings_only":true}}'&&!g('error').hidden&&
+      JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK02]"},"options":{"headings_only":true,"include_rows":true}}'&&!g('error').hidden&&
       g('error').textContent.includes(NO_TAB)&&g('asof').textContent.startsWith('Last successful: Node · [ap:C3Q9NM] · Rendered at')&&g('asof').dataset.last==='true'&&
       api.state.held.label==='Node · [ap:C3Q9NM]');
     g('copy').click();await until(()=>fx.clipboard.length===2,'copy after failure');
     check('Copy MD after a failure still copies the last successful document',fx.clipboard[1]===md);
     d.querySelector('[data-how="subtree"]').click();fx.renderReply=null;g('handle-render').click();await settled();
-    check('the Subtree preset sends {subtree} (compact on a phone) and clears the error',JSON.stringify(last())==='{"kind":"parcel","value":{"subtree":"[ap:DOCK02]"},"options":{"headings_only":true}}'&&g('error').hidden);
+    check('the Subtree preset sends {subtree} (compact on a phone) and clears the error',JSON.stringify(last())==='{"kind":"parcel","value":{"subtree":"[ap:DOCK02]"},"options":{"headings_only":true,"include_rows":true}}'&&g('error').hidden);
     // --- the spec box: Parcel or Estate, chosen, never guessed
     g('spec-box').open=true;g('spec').value='{"tags":["opc-pane"],"root":"25a49a99"}';g('spec-render').click();await settled();
-    check('a Parcel spec in JSON goes as its object',JSON.stringify(last())==='{"kind":"parcel","value":{"tags":["opc-pane"],"root":"25a49a99"},"options":{"headings_only":true}}');
+    check('a Parcel spec in JSON goes as its object',JSON.stringify(last())==='{"kind":"parcel","value":{"tags":["opc-pane"],"root":"25a49a99"},"options":{"headings_only":true,"include_rows":true}}');
     d.querySelector('[data-kind="estate"]').click();g('spec').value='[ap:ESTATE1]';g('spec-render').click();await settled();
     check('an Estate handle goes as kind estate, exactly as typed',JSON.stringify(last())==='{"kind":"estate","value":"[ap:ESTATE1]","options":{"headings_only":true}}');
     fx.renderReply=()=>({status:400,body:{schemaVersion:1,status:'request',error:'invalid JSON render specification'}});
@@ -164,14 +170,14 @@
     // --- options: sort and direction, recent, and Full clearing both
     g('sort').value='modified';g('sort').dispatchEvent(new w.Event('change'));await settled();
     check('sort by modified sends sort_by + direction (newest first) and shows the direction control',!g('direction').hidden&&
-      JSON.stringify(last().options)==='{"headings_only":true,"sort_by":"modified","sort_direction":"desc"}');
+      JSON.stringify(last().options)==='{"headings_only":true,"sort_by":"modified","sort_direction":"desc","include_rows":true}');
     g('recent').value='last 20';g('recent').dispatchEvent(new w.Event('change'));await settled();
     check('recent is sent and labelled',last().options.recent==='last 20'&&g('compact-text').textContent==='Compact view: headings only · recent last 20, not the whole document.'&&
       / · by modified, newest first · /.test(g('asof').textContent));
     g('full').click();await settled();
-    check('Full clears headings-only and the recent window (sort kept)',JSON.stringify(last().options)==='{"headings_only":false,"sort_by":"modified","sort_direction":"desc"}'&&g('compact').hidden&&g('recent').value==='');
+    check('Full clears headings-only and the recent window (sort kept)',JSON.stringify(last().options)==='{"headings_only":false,"sort_by":"modified","sort_direction":"desc","include_rows":true}'&&g('compact').hidden&&g('recent').value==='');
     g('sort').value='none';g('sort').dispatchEvent(new w.Event('change'));await settled();
-    check('document order sends no sort and hides direction',JSON.stringify(last().options)==='{"headings_only":false}'&&g('direction').hidden);
+    check('document order sends no sort and hides direction',JSON.stringify(last().options)==='{"headings_only":false,"include_rows":true}'&&g('direction').hidden);
     // --- the last choice wins
     let releaseOld;fx.renderReply=body=>body.value.group?new Promise(r=>releaseOld=()=>r(null)):null;
     g('group').value='0';g('group').dispatchEvent(new w.Event('change'));await until(()=>releaseOld,'deferred group');
@@ -220,6 +226,118 @@
     fx.glare=true;await load();
     check('a View opened while glare is on starts lit, before its first paint, storing nothing',d.documentElement.dataset.glare==='on'&&fx.storage.every(([op])=>op!=='set'));
     fx.glare=false;
+    // --- the row list: the daemon's rows (S1's real replies), the extension's painter, a tap's focused view, the bound
+    const ENV=(await (await fetch('/transcription-pane/tests/fixtures/glimpse-rows/envelopes.json')).json()).records,env=n=>JSON.parse(JSON.stringify(ENV[n].structuredContent));
+    const ORACLE=(await (await fetch('/transcription-pane/tests/fixtures/glimpse-rows/row-oracle-canonical.json')).json()).case;
+    const reply=(body,e,at)=>({status:200,body:{schemaVersion:1,markdown:e.markdown,bytes:bytes(e.markdown),renderedAt:at||'2026-10-22T08:00:00Z',request:body,
+      ...('rows' in e?{rows:e.rows}:{}),...(e.render_spec?{render_spec:e.render_spec}:{})}});
+    fx.rowCalls=[];await load();
+    const asc=env('raw_root_created_asc'),list=g('rows'),rowEls=()=>[...list.querySelectorAll('.glimpse-md-dock-row')],shown=()=>rowEls().filter(r=>r.getClientRects().length);
+    fx.renderReply=body=>reply(body,env(body.value.focus?'raw_root_created_asc_tap':'raw_root_created_asc'));
+    await pick('dock',0);
+    check('a Dock\'s rows arrive with its document: the list sits above it, painted by the shared GlimpseMd.renderRowList (the real export ran) into #g-rows.glimpse-md-row-list with the held canonical array',
+      !g('rows-box').hidden&&g('rows-box').open&&fx.rowCalls.length===1&&fx.rowCalls[0].container===list&&list.classList.contains('glimpse-md-row-list')&&typeof fx.realRowList==='function'&&
+      fx.rowCalls[0].rows===api.state.held.rows&&rowEls().length===7&&g('rows-box').getBoundingClientRect().bottom<=g('scroll').getBoundingClientRect().top+1&&g('rows-count').textContent==='7 rows'&&
+      JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":true,"include_rows":true}}');
+    check('the dock\'s names, order, indent and guides: one row per canonical row, its label, depth and 14 px indent; the spec\'s sort passed through',
+      rowEls().map(r=>r.querySelector('.glimpse-md-dock-label').textContent).join('|')===asc.rows.map(r=>r.name).join('|')&&
+      rowEls().every((r,i)=>r.style.getPropertyValue('--glimpseDockDepth')===String(asc.rows[i].depth)&&r.querySelector('.glimpse-md-dock-indent').style.width===asc.rows[i].depth*14+'px')&&
+      fx.rowCalls[0].opts.sortBy==='created'&&fx.rowCalls[0].opts.sortDir==='asc'&&fx.rowCalls[0].opts.primary===-1&&fx.rowCalls[0].opts.selected.size===0);
+    check('no 📘/bullet/halo icons on canonical rows (the accepted gap: the daemon\'s rows carry no live-DOM kind)',
+      rowEls().every(r=>r.querySelector('.glimpse-md-dock-icon').textContent===''&&!r.querySelector('.glimpse-md-dock-bullet,.glimpse-md-dock-bullet--halo'))&&!list.textContent.includes('📘'));
+    check('the shared row rules style the host\'s rows (font, colour, no wrap, the guide overlay as wide as the depth)',cs(rowEls()[2],'fontSize')==='12.5px'&&cs(rowEls()[2],'whiteSpace')==='pre'&&
+      cs(rowEls()[2],'color')==='rgb(205, 210, 216)'&&w.getComputedStyle(rowEls()[2],'::before').width==='28px'&&w.getComputedStyle(rowEls()[0],'::before').width==='0px');
+    // a tap: the second Architecture occurrence (repeated uuid), focused through the same render
+    const heldSpec=JSON.stringify(api.state.held.spec),twin=asc.rows[5];
+    rowEls()[5].click();await settled();
+    const sent=last(),wantFocus={mode:'row',uuid:twin.uuid,ancestor_path:twin.ancestor_path,occurrence:1};
+    check('a tap sends a deep copy of the held render_spec with only focus replaced by the row\'s {mode, uuid, ancestor_path, occurrence}, options {include_rows:true}',
+      JSON.stringify(sent)===JSON.stringify({kind:'parcel',value:{...JSON.parse(heldSpec),focus:wantFocus},options:{include_rows:true}})&&Object.keys(sent.value).length===19&&
+      twin.uuid===asc.rows[1].uuid&&twin.occurrence===1&&fx.renders.filter(r=>r.value.focus).length===1);
+    const sel=()=>rowEls().map((r,i)=>r.classList.contains('selected')?i:-1).filter(i=>i>=0);
+    check('the focused document and the whole list arrive together; the tapped occurrence is selected (filled marker), found by full identity',
+      api.state.held.markdown===env('raw_root_created_asc_tap').markdown&&rowEls().length===7&&JSON.stringify(sel())==='[5]'&&rowEls()[5].querySelector('.glimpse-md-dock-marker').textContent==='●'&&
+      g('doc').textContent.includes('Cache body')&&!g('doc').textContent.includes('Resolver body')&&/› Architecture #arch--expand · Rendered at /.test(g('asof').textContent));
+    check('the painter focused the list itself, and nothing scrolled the page',d.activeElement===list&&d.documentElement.scrollTop===0&&d.body.scrollTop===0);
+    rowEls()[1].click();await settled();
+    check('the other occurrence of the same uuid sends its own ancestor_path and occurrence and selects its own row',JSON.stringify(last().value.focus)===JSON.stringify({mode:'row',uuid:asc.rows[1].uuid,ancestor_path:asc.rows[1].ancestor_path,occurrence:0})&&JSON.stringify(sel())==='[1]');
+    // §7: taps A then B, replies in both orders
+    for(const order of [['A','B'],['B','A']]){
+      const queue=[];fx.renderReply=body=>new Promise(r=>queue.push({body,r}));
+      rowEls()[2].click();await until(()=>queue.length===1,'tap A');rowEls()[4].click();await until(()=>queue.length===2,'tap B');
+      const [A,B]=queue,give={A:()=>A.r(reply(A.body,{...env('raw_root_created_asc_tap'),markdown:'# A only\n',rows:asc.rows.slice(0,3)},'2026-10-22T08:01:00Z')),
+        B:()=>B.r(reply(B.body,{...env('raw_root_created_asc_tap'),markdown:'# B wins\n'},'2026-10-22T08:02:00Z'))};
+      for(const k of order){give[k]();await sleep(30);}
+      await settled();
+      check('§7 tap A then B, replies '+order.join(' → ')+': B\'s document, list, selection and as-of win',api.state.held.markdown==='# B wins\n'&&rowEls().length===7&&JSON.stringify(sel())==='[4]'&&
+        api.state.held.renderedAt==='2026-10-22T08:02:00Z'&&g('doc').textContent.includes('B wins')&&/› Deploy step · Rendered at /.test(g('asof').textContent));
+    }
+    // §7: a failed tap keeps the last document and list as one labelled snapshot; the stale-focus error stays visible
+    const stale=ENV.stale_focus.structuredContent.error.extra.legacy_result.error,heldBefore=api.state.held,calls=fx.rowCalls.length;
+    fx.renderReply=()=>({status:502,body:{schemaVersion:1,status:'daemon',error:stale}});
+    rowEls()[6].click();await settled();
+    check('§7 a failed tap: the last document and list stay, labelled last successful; no row claims the focus that failed; the stale-focus error is shown',api.state.held===heldBefore&&
+      fx.rowCalls.length===calls&&JSON.stringify(sel())==='[4]'&&g('asof').textContent.startsWith('Last successful: ')&&g('error').textContent.endsWith(stale)&&list.dataset.busy==='false');
+    // §7: an old daemon's document-only reply, overlapping a newer render, never repaints the newer choice
+    let releaseDock=null;fx.renderReply=body=>body.value.dock?new Promise(r=>releaseDock=()=>r(reply(body,{markdown:'# Old daemon dock\n'}))):reply(body,env('slice_group'));
+    g('dock').value='0';g('dock').dispatchEvent(new w.Event('change'));await until(()=>releaseDock,'deferred old dock');
+    await pick('group',0);releaseDock();await sleep(60);
+    check('§7 an old daemon\'s document-only reply landing after a newer group render changes nothing',api.state.held.label.startsWith('Group')&&rowEls().length===4&&!g('rows-box').hidden&&
+      api.state.held.markdown===env('slice_group').markdown);
+    fx.renderReply=body=>reply(body,{markdown:'# Old daemon\n'});g('refresh').click();await settled();
+    check('an old daemon (no rows) is the document alone: no list, no warning',g('rows-box').hidden&&g('error').hidden&&api.state.held.markdown==='# Old daemon\n'&&last().options.include_rows===true);
+    fx.renderReply=body=>reply(body,env('slice_group'));g('refresh').click();await settled();
+    check('§7 the daemon upgraded between renders: the next render has its list, nothing configured',!g('rows-box').hidden&&rowEls().length===4);
+    // the oracle: the extension's own painted bytes for the canonical case (S2's immutable capture of the untouched dock painter)
+    const oracleRows=ORACLE.rows.map((r,i)=>{const {text,...rest}=r;return {...rest,name:text,uuid:'oracle-'+i,ancestor_path:[],occurrence:0};});
+    const oracleSpec={...env('raw_root_created_asc').render_spec,sort_by:ORACLE.sortBy,sort_direction:ORACLE.sortDir};
+    fx.renderReply=body=>reply(body,{markdown:'# oracle\n',rows:JSON.parse(JSON.stringify(oracleRows)),render_spec:body.value.focus?body.value:oracleSpec});
+    g('refresh').click();await settled();rowEls()[ORACLE.primary].click();await settled();
+    const cssText=list=>{const t=d.createElement('div');for(const [k,v] of list){if(k.startsWith('--'))t.style.setProperty(k,v);else t.style[k]=v;}return t.style.cssText;};
+    const ser=n=>({tag:n.tagName.toLowerCase(),className:n.className,text:[...n.childNodes].filter(c=>c.nodeType===3).map(c=>c.data).join(''),style:n.style.cssText,title:n.title,children:[...n.children].map(ser)});
+    const exp=o=>({tag:o.tag,className:o.className,text:o.text,style:cssText(o.style),title:o.title,children:o.children.map(exp)});
+    const tz=Intl.DateTimeFormat().resolvedOptions().timeZone,painted=JSON.stringify([...list.children].map(ser)),expected=JSON.stringify(ORACLE.expected.tree.children.map(exp));
+    check('row DOM equals the shared oracle (canonical rows, modified asc, primary '+ORACLE.primary+'; classes, text, inline styles, tooltips, day lines; '+tz+')',tz==='America/New_York'&&painted===expected&&
+      list.querySelectorAll('.glimpse-md-dock-daysep').length===2);
+    // the display bound: every row painted, the later ones hidden; Show all is display only and reversible
+    const many=Array.from({length:450},(_,i)=>({uuid:'many-'+i,ancestor_path:[],occurrence:0,depth:i%3,name:'Row '+i,created:1772900000+i*7200,modified:1772900000+i*7200}));
+    fx.renderReply=body=>reply(body,{markdown:'# many\n',rows:many,render_spec:{...oracleSpec,sort_by:'created',sort_direction:'asc'}});
+    g('refresh').click();await settled();
+    const rowRenders=fx.renders.length,daylines=()=>[...list.querySelectorAll('.glimpse-md-dock-daysep')];
+    check('450 rows: all painted, the first 200 shown with "Showing 200 of 450 rows" and Show all; later rows and their day lines hidden',rowEls().length===450&&shown().length===200&&
+      shown().at(-1)===rowEls()[199]&&!g('rows-more').hidden&&g('rows-more-text').textContent==='Showing 200 of 450 rows'&&daylines().some(n=>!n.getClientRects().length)&&
+      daylines().filter(n=>n.getClientRects().length).every(n=>n.compareDocumentPosition(rowEls()[199])&Node.DOCUMENT_POSITION_FOLLOWING));
+    g('rows-all').click();
+    check('Show all shows every row (no request); Show first 200 brings the bound back',shown().length===450&&g('rows-more-text').textContent==='Showing all 450 rows'&&fx.renders.length===rowRenders);
+    g('rows-all').click();
+    check('… reversible, and still no request',shown().length===200&&g('rows-all').textContent==='Show all'&&fx.renders.length===rowRenders);
+    // fold, readability and width at 390 px with the list present
+    const scrollH=()=>g('scroll').getBoundingClientRect().height,listH=list.getBoundingClientRect().height,docOpen=scrollH();
+    check('at 390 px both read (list '+Math.round(listH)+' px, document '+Math.round(docOpen)+' px of '+w.innerHeight+'): the list scrolls inside a bounded height; no sideways page',w.innerWidth<=390&&noSideways()&&listH>80&&listH<=w.innerHeight*0.25&&
+      docOpen>=w.innerHeight*0.28&&cs(list,'overflowY')==='auto'&&cs(list,'overflowX')==='auto');
+    g('rows-box').open=false;await sleep(20);
+    check('the list folds to one line and the document takes the room ('+Math.round(docOpen)+' → '+Math.round(scrollH())+' px; list visible '+list.checkVisibility()+', summary '+Math.round(g('rows-box').querySelector('summary').getBoundingClientRect().height)+' px); Show all and the fold are thumb-sized',!list.checkVisibility()&&scrollH()>docOpen+60&&
+      g('rows-box').querySelector('summary').getBoundingClientRect().height>=40);
+    g('rows-box').open=true;await sleep(20);
+    check('… and opens again, the same rows, no request',shown().length===200&&fx.renders.length===rowRenders&&g('rows-all').getBoundingClientRect().height>=40);
+    frameEl.style.width='375px';await sleep(30);check('at 375 px with the list too',noSideways());
+    frameEl.style.width='1280px';frameEl.style.height='900px';await sleep(30);
+    check('wide: the list above the document, no sideways page',noSideways()&&g('rows-box').getBoundingClientRect().bottom<=g('scroll').getBoundingClientRect().top+1);
+    frameEl.style.width='390px';frameEl.style.height='844px';await sleep(30);
+    // the touch-only row height (the desktop keeps the dock's geometry)
+    const coarse=[...d.styleSheets].flatMap(sh=>{try{return [...sh.cssRules];}catch(_){return [];}}).find(r=>r.media?.mediaText==='(pointer: coarse)'&&r.cssText.includes('#g-rows .glimpse-md-dock-row'));
+    check('touch screens get finger-sized rows (6 px more above and below) through a pointer: coarse rule only',!!coarse&&/padding-top: 6px/.test(coarse.cssText)&&cs(rowEls()[0],'paddingTop')==='1px');
+    // glare: the list's text and the painter's small inline day labels lift
+    w.opcGlare.apply(true);await sleep(10);
+    const dayLabel=list.querySelector('.glimpse-md-dock-daysep-label');
+    check('glare: rows white and larger, the inline 9 px grey day labels bright and 12 px ('+cs(dayLabel,'color')+')',cs(rowEls()[0],'color')==='rgb(255, 255, 255)'&&cs(rowEls()[0],'fontSize')==='14px'&&
+      cs(dayLabel,'color')==='rgb(225, 233, 245)'&&cs(dayLabel,'fontSize')==='12px'&&cs(g('rows-more'),'fontSize')==='14.5px');
+    w.opcGlare.apply(false);await sleep(10);
+    check('… and back: the day labels keep the painter\'s own inline style',cs(dayLabel,'fontSize')==='9px'&&cs(rowEls()[0],'fontSize')==='12.5px');
+    check('Source, find and the document\'s views never repaint the list or fetch',(()=>{const n=fx.rowCalls.length,r=fx.renders.length;g('source').click();
+      const f=g('find');f.value='many';f.dispatchEvent(new w.Event('input'));g('rendered').click();f.value='';f.dispatchEvent(new w.Event('input'));g('rendered').click();
+      return fx.rowCalls.length===n&&fx.renders.length===r&&shown().length===200;})());
+    fx.renderReply=null;
     // --- a partial catalog (no tab): the groups say why, a raw node still renders
     fx.catalog={status:200,body:{schemaVersion:1,docks:[],groups:[],errors:[{source:'groups',error:NO_TAB+' no live Workflowy tab'},{source:'docks',error:NO_TAB+' no live Workflowy tab'}],readAt:'x'}};
     await load();

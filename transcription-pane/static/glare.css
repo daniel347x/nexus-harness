@@ -91,6 +91,13 @@
 :root[data-glare="on"] .opc-diff-cell { font-size: 15px; }
 
 /* 4 · the View page (glimpse.html): its small print, and the document container's base text. The shared renderer's
-   own rules and the document's HTML are not restyled. */
+   own rules and the document's HTML are not restyled; its row list's text is lifted here, its layout kept. */
 :root[data-glare="on"] :is(#g-catalog-status, #g-catalog-errors, #g-status, #g-count, #g-more, .g-pick-body label, #g-options legend) { font-size: 14.5px; }
 :root[data-glare="on"] #g-doc { color: #fff; font-size: 16.5px; }
+/* The row list: brighter, larger rows and labels; the painter's small grey day labels are inline styles, hence !important. */
+:root[data-glare="on"] :is(#g-rows-box > summary, #g-rows-box > summary small, #g-rows-more) { font-size: 14.5px; }
+:root[data-glare="on"] #g-rows-box > summary small { color: var(--faint); }
+:root[data-glare="on"] #g-rows .glimpse-md-dock-row { color: #fff; font-size: 14px; }
+:root[data-glare="on"] #g-rows .glimpse-md-dock-marker { color: #a9d4ff; }
+:root[data-glare="on"] #g-rows .glimpse-md-dock-daysep-label { color: #e1e9f5 !important; font-size: 12px !important; }
+:root[data-glare="on"] #g-rows .glimpse-md-dock-daysep > span:last-child { border-top-color: rgba(225,233,245,.6) !important; }

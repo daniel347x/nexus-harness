@@ -84,6 +84,12 @@
       <div id="g-error" hidden></div>
       <div id="g-note"></div>
     </div>
+    <!-- The dock's row list (its table of contents), painted by the extension's GlimpseMd.renderRowList from the daemon's rows. -->
+    <details id="g-rows-box" open hidden>
+      <summary><span class="g-rows-label">Rows</span> <span id="g-rows-count"></span> <small>tap one to read it alone</small></summary>
+      <div id="g-rows" class="glimpse-md-row-list" tabindex="-1" aria-label="Rows: tap one to read it alone"></div>
+      <div id="g-rows-more" hidden><span id="g-rows-more-text"></span> <button id="g-rows-all" type="button">Show all</button></div>
+    </details>
     <div id="g-scroll" tabindex="0" aria-label="Document">
       <div id="g-doc" class="glimpse-md-render"></div>
       <div id="g-more" hidden><span id="g-more-text"></span> <button id="g-show-all" type="button">Show all</button></div>
