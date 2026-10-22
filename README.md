@@ -177,7 +177,7 @@ feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest s
 (frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze [SID ...]`, see the test's docstring).
 
 **Stream/tool timing, for any OpenCode role:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
-shares for **wait for first output / thinking / writing tool calls / tool execution / other**. A program handle
+shares for **wait for first output / thinking / writing tool calls / own tool execution / helper waits / idle gaps / other**. A program handle
 instead of `--sid` includes every labelled program session and its OpenCode descendants, with per-session and
 by-role totals; `--role "PROMPT AUTHOR"` (or any recorded role) filters without asserting a different role.
 This is a separate view, not the four job-context phases above. **The pane** shows it for GPT sessions only, one
@@ -192,13 +192,24 @@ bash scripts/oc.sh telemetry --sid ses_e9fc0d8a1ffecW6yOdcvyh2Po9 --phases \
 
 `--since`/`--until` are ISO timestamps (explicit offset recommended; otherwise local time). They select **whole
 steps by request start**, inclusive/exclusive, not clipped intervals. `--full` adds each step with its stable
-`peek --index` message pin; `--json` includes those details, counts and fractional shares (`oc-telemetry-phases/1`).
+`peek --index` message pin; `--json` includes those details, counts and fractional wall/active shares (`oc-telemetry-phases/2`).
 `peek --index` also shows stored created→completed duration in seconds, or a dash when unavailable/live.
 
 Timing uses OpenCode's stored event clocks, not token-rate estimates: wait = step created→first item created;
 thinking = union of reasoning created→completed; writing = last reasoning end (else first tool created)→last tool
-ran (arguments complete); execution = union of tool ran→completed. Other is the remaining elapsed time, including
-text, tails, inter-step gaps and unknown spans. A text item often has no start clock: **streamed is not its first
+ran (arguments complete); own execution = union of non-wait tool ran→completed. **Helper waits** separate pure
+`oc_seat.sh wait`, `oc.sh seat wait`, `oc_seat wait` and Python/Claude-seat equivalents (including simple shell
+wrappers and tail/tee pipelines). Foreground waits move out of tools; overlapping own work takes priority, so
+parallel waits do not multiply time or erase real work. A shell mixing waits with tests/other work cannot be split
+from one clock: it stays in tools with `mixed_helper_wait`, not a guessed allocation. Launch/setup remains tools.
+For background waits, a successful synthetic shell completion (`shellID`, exit 0) must match a pure wait launch
+in the selected window; only no-step gaps from registration to that notification become helpers. No matching
+receipt, a timeout or an unrelated background test leaves gaps **idle**. A matched notification can extend the
+observed wall beyond the last completed step; unfinished waits are never extrapolated. Windows/forks never pull
+in a launch from before their boundary. The clocks measure observed waiting through notification, not exact helper
+CPU time. **Other** is remaining inside-step text, tails and unknown spans. **Active** = wall minus helper waits
+and idle gaps (including inside-step other); CLI shows both wall and active shares, pane rows label wall shares
+and hover/tap adds active shares and the blocking/background split. A text item often has no start clock: **streamed is not its first
 byte**, so that wait stays unknown. Missing clocks and incomplete steps are counted, never extrapolated.
 Multiple calls with no reasoning are counted as **unseparable**: their observed wait can hide server-buffered
 writing, and writing is unknown, not guessed. Tools can run while later calls stream: overlap is disclosed and

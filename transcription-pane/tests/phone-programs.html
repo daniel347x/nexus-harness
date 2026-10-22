@@ -122,7 +122,7 @@
               fu(2,'carried 520 KT · src@527 KT · edit@531 KT · report@566 KT · end 571 KT · 2/1/19/3 min · ⚑1','527 (2) → 531 (1) → 566 (19) → 571 KT (3 min) ⚑1')]);
             // A GPT (OpenCode) session: each run's phase line under its own (oc_telemetry pane_stream_phases).
             const gpt=(line)=>({stream:{line,full:'phases · '+line,cli:'oc.sh telemetry --sid '+ocHelper.id+' --phases'}});
-            sessions[ocHelper.id]={...teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 97.0 KT · edit@— · report@200 KT · end 222 KT · 1/12/—/19 min · ⚑0','97.0 (1) → — (12) → 200 → 222 KT (19 min) ⚑0',gpt('wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 25m 79%')),
+            sessions[ocHelper.id]={...teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 97.0 KT · edit@— · report@200 KT · end 222 KT · 1/12/—/19 min · ⚑0','97.0 (1) → — (12) → 200 → 222 KT (19 min) ⚑0',gpt('wall · wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 1.4m 4% · helpers 24m 75%')),
               teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 (1) → — → — → 120 KT (2 min) ⚑0',{key:'k#1',segment:1,kind:'follow_up',label:'+1 follow-up',live:true,...gpt('wait 15m 10% · think 23m 15% · write 13m 9% · tools 95m 65% · other 9.0m 6%')})]),streamPhases:true};
           }else for(const sid of u.searchParams.getAll('sid'))if(sid.startsWith('cc-'))sessions[sid]=teleEntry(sid,'unknown',false,[teleSeg('context 31.9 → 307 KT · 15 min')]);
           data={schemaVersion:1,backend:'telemetry',status:'complete',program:q.program?'[ap:'+q.program+']':null,asOf:1,sessions};

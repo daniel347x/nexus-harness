@@ -24,7 +24,9 @@ Context is in KT (kilo-tokens); bytes in KB.
 
 --phases uses stored event timestamps ([ap:H8JUSO] §2), not token-rate estimates. Reasoning and execution use
 interval unions; writing runs from last reasoning end (else first tool start) to last arguments-complete (ran).
-Other includes text, tails, inter-step gaps and unknown time. Missing clocks are flagged; streamed is NOT a text
+Pure seat-wait calls are helper waits, not own-tool execution; matching background shellID completions attribute
+only gaps with no step to helpers, otherwise gaps stay idle. Active shares exclude helpers/idle; other is inside-step
+text, tails and unknown time. Missing clocks are flagged; streamed is NOT a text
 item's first byte. Multiple calls without reasoning cannot separate buffered writing from the observed wait.
 Tools can execute while later calls stream, so phase shares are non-exclusive and overlap is shown separately.
 Program/role totals sum session time; elapsed is shown separately. Native Claude lacks these stream/item clocks.
@@ -74,7 +76,7 @@ from oc_search import to_wsl_path  # noqa: E402
 
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
-EXTRACT_VERSION = 6           # bump when the compact message format changes: every cache entry is rebuilt
+EXTRACT_VERSION = 10          # bump when the compact message format changes: every cache entry is rebuilt
 SCHEMA = "oc-telemetry/1"     # the --json schema; additive changes keep the name
 RECENT_MS = 15 * 60 * 1000    # a session active this recently may still be running: its numbers are "so far"
 CMD_CAP = 64_000              # shell command characters kept (classification parses the whole command)
@@ -199,7 +201,7 @@ def _json_head(out: str) -> dict:
 
 
 def compact_call(name: str | None, inp) -> dict:
-    """The input half of one call's compact record (finish_call adds the output half)."""
+    """Compact input and executed seat-wait classification (finish_call adds the output half)."""
     tool = norm_tool(name)
     inp = inp if isinstance(inp, dict) else {}
     c: dict = {"tool": tool, "in_len": len(json.dumps(inp, ensure_ascii=False, default=str).encode())}
@@ -231,6 +233,9 @@ def compact_call(name: str | None, inp) -> dict:
     elif tool in SHELL:
         cmd = str(inp.get("command") or "")
         c["cmd"] = cmd[:CMD_CAP]
+        wait_kind = helper_wait_kind(cmd)
+        if wait_kind:
+            c["helper_wait"] = wait_kind
         wd = str(inp.get("workdir") or inp.get("cwd") or "")
         if wd:
             c["wd"] = wd
@@ -303,10 +308,14 @@ def tool_output(state: dict) -> str:
 
 
 def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
-    """One stored OpenCode message → a compact step, retaining stream/item clocks without their bodies."""
+    """Compact stored message: stream/item clocks, seat-wait facts and synthetic shell-ID receipts, not tool bodies."""
     if mtype != "assistant":
         text = data.get("text") if isinstance(data.get("text"), str) else ""
-        return {"i": pos, "id": mid, "k": mtype, "t": created or 0, "text": text[:2000]}
+        rec = {"i": pos, "id": mid, "k": mtype, "t": created or 0, "text": text[:2000]}
+        meta = data.get("metadata") or {}
+        if mtype == "synthetic" and meta.get("source") == "shell" and meta.get("shellID"):
+            rec["wake"] = {k: meta.get(k) for k in ("shellID", "state", "exit")}
+        return rec
     tk = data.get("tokens") or {}
     cache = tk.get("cache") or {}
     calls = []
@@ -316,11 +325,19 @@ def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
         st = part.get("state") or {}
         c = compact_call(part.get("name"), st.get("input"))
         finish_call(c, tool_output(st), not st.get("error"))
+        job = (st.get("metadata") or {}).get("shellID")
+        if c["tool"] in SHELL and job:
+            c["background_job"] = job
         calls.append(c)
     clock = {**(data.get("time") or {}),
              "parts": [{"type": p.get("type"), **(p.get("time") or {})}
                        for p in data.get("content") or [] if isinstance(p, dict)
                        and p.get("type") in ("reasoning", "tool", "text")]}
+    for part, call in zip((p for p in clock["parts"] if p["type"] == "tool"), calls):
+        if call.get("helper_wait"):
+            part["helper_wait"] = call["helper_wait"]
+        if call.get("background_job"):
+            part["background_job"] = call["background_job"]
     return {"i": pos, "id": mid, "k": "assistant", "t": created or 0,
             "occ": (tk.get("input") or 0) + (cache.get("read") or 0) + (cache.get("write") or 0),
             "calls": calls, "clock": clock}
@@ -1820,7 +1837,7 @@ def pane_session(inv: Inventory, sid: str, use_cache: bool = True) -> dict | Non
 # ---------------------------------------------------------------------------------------------- stream/tool phases
 
 STEP_PHASES = {"wait": "wait for first output", "thinking": "thinking", "writing": "writing tool calls",
-               "execution": "tool execution", "other": "other"}
+               "execution": "tool execution", "helpers": "helper waits", "idle": "idle gaps", "other": "other"}
 PHASE_FLAGS = {
     "incomplete": "step has not completed; no duration extrapolated",
     "missing_step_time": "missing/invalid request start or completion; no duration guessed",
@@ -1829,6 +1846,7 @@ PHASE_FLAGS = {
     "missing_tool_time": "tool lacks valid created/ran/completed timestamps; unknown time stays in other",
     "interleaved_reasoning": "last reasoning ends after the last tool input; writing cannot be separated",
     "unseparable": "multiple tool calls without reasoning: observed wait may hide buffered writing; writing is unknown",
+    "mixed_helper_wait": "shell mixes a seat wait with other work; its execution cannot be split from stored clocks",
 }
 
 
@@ -1849,17 +1867,79 @@ def span_ms(spans: list) -> int:
     return sum(b - a for a, b in merge_spans(spans))
 
 
+def subtract_spans(spans: list, cuts: list) -> list[list[int]]:
+    """Interval difference, used so helper waits never replace concurrent own work or multiply parallel waits."""
+    out = []
+    cuts = merge_spans(cuts)
+    for a, b in merge_spans(spans):
+        for x, y in cuts:
+            if y <= a:
+                continue
+            if x >= b:
+                break
+            if x > a:
+                out.append([a, x])
+            a = max(a, y)
+            if a >= b:
+                break
+        if a < b:
+            out.append([a, b])
+    return out
+
+
+def helper_wait_kind(cmd: str) -> str:
+    """Recognize executed seat-wait argv, not quoted mentions/heredocs; mixed work stays unsplit and flagged.
+
+    Output/exit-code plumbing and PID joins are bookkeeping, not another unit of work. No shell is executed.
+    """
+    # The general source-read lexer splits '&', including the one in 2>&1. FD duplication is only plumbing.
+    bare = re.sub(r"(?<!\S)\d*[<>]&(?:\d+|-)(?=\s|[;|]|$)", "", cmd)
+    commands, _ = shell_commands(bare)
+    kinds = []
+    for words in commands:
+        if words[0] == "for" and len(words) >= 3 and words[2] == "in":
+            continue  # literal iteration list; substitutions are refused below
+        if words[0] == "do":
+            words = words[1:]
+        if not words or words == ["done"]:
+            continue
+        name = words[0].rsplit("/", 1)[-1]
+        if name in ("bash", "sh", "zsh"):
+            if len(words) >= 3 and words[1] in ("-c", "-lc"):
+                kinds.append(helper_wait_kind(words[2]) or "work")
+                continue
+            words = words[1:]
+        elif PYTHON_RX.fullmatch(name):
+            words = words[1:]
+        if not words:
+            kinds.append("work")
+            continue
+        name = words[0].rsplit("/", 1)[-1]
+        args = words[1:]
+        if name in ("oc.sh", "oc") and args[:1] in (["seat"], ["claude"]):
+            args = args[1:]
+            name = "oc_seat"
+        if name in ("oc_seat.sh", "oc_seat.py", "oc_seat", "oc_claude.py") and args[:1] == ["wait"]:
+            kinds.append("wait")
+        elif name not in ("set", "cd", "tail", "tee", "wait", "echo", "printf", "exit") \
+                and not all(re.fullmatch(r"\w+=(?:\$[!?]|\d+|\$\{?\w+\}?)", w) for w in words):
+            kinds.append("work")
+    if not any(k in ("wait", "pure", "mixed") for k in kinds):
+        return ""
+    return "pure" if all(k in ("wait", "pure") for k in kinds) and "$(" not in cmd and "`" not in cmd else "mixed"
+
+
 # @beacon[
 #   id=oc-telemetry@phase_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Measured per-step stream phases from stored item clocks: reasoning/tool unions and last reasoning end to last ran; flags buffered parallel calls without reasoning and missing clocks instead of inventing their split. Overlap is explicit.,
+#   comment=Measured stream phases and own-tool unions from stored clocks; pure seat waits split into helpers only where no own tool or model work overlaps. Mixed commands and missing/buffered clocks are flagged rather than guessed.,
 # ]
 def phase_step(step: dict) -> dict:
     """[ap:H8JUSO] §2: created=request, reasoning=endpoints, tool ran=arguments complete, completed=tool finish.
 
-    The intervals are observations, not exclusive allocations: an early tool can run while later arguments stream.
-    Missing clocks are unknown (None), not zero. The remainder includes text, tails, gaps and unknown time.
+    Own-tool/model intervals can overlap; helper-only waits never replace concurrent own work.
+    Missing clocks are unknown (None), not zero. The remainder includes text, tails and unknown inside-step time.
     """
     c = step.get("clock") or {}
     start, end = c.get("created"), c.get("completed")
@@ -1897,7 +1977,12 @@ def phase_step(step: dict) -> dict:
     spans["thinking"] = [[p["created"], p["completed"]] for p in reasoning if valid(p, "created", "completed")]
     if any(not valid(p, "created", "completed") for p in reasoning):
         flags.append("missing_reasoning_time")
-    spans["execution"] = [[p["ran"], p["completed"]] for p in tools if valid(p, "ran", "completed")]
+    spans["execution"] = [[p["ran"], p["completed"]] for p in tools if valid(p, "ran", "completed")
+                          and not (p.get("helper_wait") == "pure" and not p.get("background_job"))]
+    helper_spans = [[p["ran"], p["completed"]] for p in tools if valid(p, "ran", "completed")
+                    and p.get("helper_wait") == "pure" and not p.get("background_job")]
+    if any(p.get("helper_wait") == "mixed" for p in tools):
+        flags.append("mixed_helper_wait")
     tool_inputs_ok = all(valid(p, "created", "ran") for p in tools)
     if not tool_inputs_ok or any(not valid(p, "ran", "completed") for p in tools):
         flags.append("missing_tool_time")
@@ -1910,6 +1995,7 @@ def phase_step(step: dict) -> dict:
             spans["writing"] = [[a, b]]
         else:
             flags.append("interleaved_reasoning")
+    spans["helpers"] = subtract_spans(helper_spans, [x for xs in spans.values() for x in xs])
     rec["ms"] = {key: span_ms(xs) for key, xs in spans.items()}
     covered = span_ms([x for xs in spans.values() for x in xs])
     rec["ms"]["other"] = end - start - covered
@@ -1926,18 +2012,36 @@ def phase_step(step: dict) -> dict:
     return rec
 
 
-def phase_totals(steps: list[dict]) -> dict:
-    """A session's elapsed span, phase unions and residual (including inter-step gaps); clocks never extrapolated."""
+def phase_totals(steps: list[dict], background: list | None = None, occupied: list | None = None) -> dict:
+    """Elapsed unions: blocking helper-only time plus matched background waits in gaps; unmatched gaps stay idle.
+
+    Active = wall minus helpers and idle, including inside-step unknown/text/tails. Model/tool overlap stays explicit.
+    A matched completion can extend the observed wall past the last step, but never past a requested window.
+    """
     done = [r for r in steps if r["wall_ms"] is not None]
     start = min((r["start"] for r in done), default=None)
     end = max((r["end"] for r in done), default=None)
+    if end is not None and background:
+        end = max(end, max(b for _a, b in background))
     wall = end - start if start is not None else 0
     spans = {key: [x for r in done for x in r["_spans"][key]] for key in STEP_PHASES if key != "other"}
+    own_work = [x for k in ("wait", "thinking", "writing", "execution") for x in spans[k]]
+    spans["helpers"] = subtract_spans(spans["helpers"], own_work)
+    blocking = span_ms(spans["helpers"])
+    occupied = occupied if occupied is not None else [[r["start"], r["end"]] for r in done]
+    gaps = subtract_spans([[start, end]], occupied) if start is not None else []
+    bg = subtract_spans(gaps, subtract_spans(gaps, background or []))
+    spans["helpers"] += bg
+    spans["idle"] = subtract_spans(gaps, bg)
     ms = {key: span_ms(xs) for key, xs in spans.items()}
     ms["other"] = wall - span_ms([x for xs in spans.values() for x in xs])
     counts = {flag: sum(flag in r["flags"] for r in steps) for flag in PHASE_FLAGS}
+    active = wall - ms["helpers"] - ms["idle"]
     return {"start": start, "end": end, "wall_ms": wall, "ms": ms,
             "shares": {key: v / wall if wall else None for key, v in ms.items()},
+            "active_ms": active, "active_shares": {k: v / active if active and k not in ("helpers", "idle") else None
+                                                    for k, v in ms.items()},
+            "helper_wait_ms": {"blocking": blocking, "background": span_ms(bg)},
             "overlap_ms": sum(ms.values()) - wall, "steps": len(steps), "completed": len(done), "counts": counts}
 
 
@@ -1947,14 +2051,49 @@ def phase_window(own: list[dict], since: int | None = None, until: int | None = 
     def at(step):
         return (step.get("clock") or {}).get("created") or step["t"]
     return [step for step in own if step["k"] == "assistant"
-            and (since is None or at(step) >= since) and (until is None or at(step) < until)]
+             and (since is None or at(step) >= since) and (until is None or at(step) < until)]
+
+
+# @beacon[
+#   id=oc-telemetry@phase_measure,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=The CLI/pane phase funnel: whole request-start windows, pure seat-wait launches paired to successful synthetic shellID receipts; only no-step gaps become background helper waits, never concurrent own work or unmatched idle.,
+# ]
+def phase_measure(own: list[dict], since: int | None = None, until: int | None = None) -> tuple[list[dict], dict]:
+    """One CLI/pane funnel: pair background seat waits with successful shellID wakeups, then count only idle gaps.
+
+    Launch and wake must be in this window. No ID match, timeout, missing receipt or unfinished task: no attribution.
+    Other user messages do not end the match; real model/tool work during the task is never counted as helper idle.
+    """
+    selected = phase_window(own, since, until)
+    jobs = {}
+    for step in selected:
+        for part in (step.get("clock") or {}).get("parts") or []:
+            if part.get("helper_wait") == "pure" and part.get("background_job") and part.get("completed"):
+                jobs[part["background_job"]] = part["completed"]
+    bg = []
+    for step in own:
+        wake = step.get("wake") or {}
+        a, b = jobs.get(wake.get("shellID")), step["t"]
+        if a and b >= a and wake.get("state") == "completed" and wake.get("exit") == 0 \
+                and (until is None or b < until):
+            bg.append([a, b])
+    measured = [phase_step(step) for step in selected]
+    horizon = max([r["end"] for r in measured if r["wall_ms"] is not None] + [b for _a, b in bg], default=0)
+    occupied = [[r["start"], r["end"] or horizon] for r in measured if r["start"] is not None]
+    return measured, phase_totals(measured, bg, occupied)
 
 
 def phase_sum(rows: list[dict]) -> dict:
     """Summed session-time totals (NOT a program's elapsed duration); parallel sessions remain separate."""
     wall = sum(r["wall_ms"] for r in rows)
     ms = {key: sum(r["ms"][key] for r in rows) for key in STEP_PHASES}
+    active = sum(r["active_ms"] for r in rows)
     return {"wall_ms": wall, "ms": ms, "shares": {key: v / wall if wall else None for key, v in ms.items()},
+            "active_ms": active, "active_shares": {k: v / active if active and k not in ("helpers", "idle") else None
+                                                    for k, v in ms.items()},
+            "helper_wait_ms": {k: sum(r["helper_wait_ms"][k] for r in rows) for k in ("blocking", "background")},
             "overlap_ms": sum(r["overlap_ms"] for r in rows), "steps": sum(r["steps"] for r in rows),
             "completed": sum(r["completed"] for r in rows),
             "counts": {key: sum(r["counts"][key] for r in rows) for key in PHASE_FLAGS}}
@@ -1980,7 +2119,7 @@ def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
 #   id=oc-telemetry@phase_run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Role-independent OpenCode phase view: exclude copied fork history, select whole steps by request-start window, aggregate per session and role with explicit overlap/missing/ambiguous counts; native Claude clocks remain unavailable, never inferred.,
+#   comment=Role-independent OpenCode phases through the shared phase_measure funnel: own work vs blocking/helper-wakeup idle waits, per session and role with wall and active shares, copied-history exclusion and explicit missing/ambiguous clocks; native Claude remains unavailable.,
 # ]
 def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since: int | None = None,
               until: int | None = None, role: str | None = None) -> dict:
@@ -2004,8 +2143,7 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
         selected = phase_window(own, since, until)
         if not selected:
             continue
-        measured = [phase_step(step) for step in selected]
-        summary = phase_totals(measured)
+        measured, summary = phase_measure(own, since, until)
         sessions.append({"sid": s["sid"], "title": s["title"], "role": found_role, "role_source": source or None,
                          **summary, "step_details": [{k: v for k, v in r.items() if k != "_spans"} for r in measured]})
     starts = [r["start"] for r in sessions if r["start"] is not None]
@@ -2017,7 +2155,7 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
 
 
 def phase_report(res: dict, full: bool = False) -> list[str]:
-    """Human view: aggregate minutes/shares, session and role rows, optionally each exact step and flag."""
+    """Minutes, wall/active shares and blocking/background helper split; session/role rows and optional step pins."""
     total = res["total"]
 
     def values(r):
@@ -2031,17 +2169,23 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
 
     lines = ["Stream/tool phases · whole steps selected by request start [since, until); no clock extrapolation",
              f"Wall: {minutes(total['wall_ms'], 1)} min summed session time · elapsed: {minutes(res['elapsed_ms'], 1)} min",
-             f"{'phase':<25} {'minutes':>8} {'share of wall':>14}"]
+             f"Active: {minutes(total['active_ms'], 1)} min (wall minus helper waits and idle gaps; includes inside-step other)",
+             f"{'phase':<25} {'minutes':>8} {'share of wall':>14} {'share of active':>16}"]
     for key, name in STEP_PHASES.items():
         share = total["shares"][key]
-        lines.append(f"{name:<25} {minutes(total['ms'][key], 1):>8} {f'{100 * share:.1f}%' if share is not None else '—':>14}")
+        active_share = total["active_shares"][key]
+        lines.append(f"{name:<25} {minutes(total['ms'][key], 1):>8} {f'{100 * share:.1f}%' if share is not None else '—':>14} "
+                     f"{f'{100 * active_share:.1f}%' if active_share is not None else '—':>16}")
     lines += [counts(total),
+              f"Helpers: blocking {minutes(total['helper_wait_ms']['blocking'], 1)} min · "
+              f"background idle {minutes(total['helper_wait_ms']['background'], 1)} min (matched successful shellID wakeups only).",
               f"Overlap: {minutes(total['overlap_ms'], 2)} min (tools may run while later calls stream; shares are non-exclusive).",
-              "Other = tails, text, inter-step gaps and unknown time. Missing phase totals are lower bounds.",
+              "Idle = unmatched inter-step gaps. Other = inside-step tails, text and unknown time. Missing totals are lower bounds.",
+              "Helpers exclude concurrent own work; mixed wait/work shells remain tools and are flagged, never guessed.",
               "Unseparable = multiple calls without reasoning: observed wait may include buffered writing; no split guessed.",
-              "Session / role · wall min · wait / thinking / writing / execution / other min (share)"]
+              "Session / role · wall / active min · wait / thinking / writing / execution / helpers / idle / other min (wall share)"]
     for s in res["sessions"]:
-        lines.append(f"{s['sid']} · {s['role']} · {minutes(s['wall_ms'], 1)} · {values(s)} · {counts(s)}")
+        lines.append(f"{s['sid']} · {s['role']} · {minutes(s['wall_ms'], 1)} / {minutes(s['active_ms'], 1)} · {values(s)} · {counts(s)}")
         if full:
             for step in s["step_details"]:
                 lines.append(f"  #{step['idx']} {hms(step['start'])}–{hms(step['end'])} · "
@@ -2049,7 +2193,7 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
                              + (" · ⚑ " + ", ".join(step["flags"]) if step["flags"] else ""))
     lines.append("By role (summed session time):")
     for role, r in res["by_role"].items():
-        lines.append(f"  {role} · {minutes(r['wall_ms'], 1)} · {values(r)} · {counts(r)}")
+        lines.append(f"  {role} · {minutes(r['wall_ms'], 1)} / {minutes(r['active_ms'], 1)} · {values(r)} · {counts(r)}")
     for flag, n in total["counts"].items():
         if n:
             lines.append(f"⚑ {flag} ({n} steps): {PHASE_FLAGS[flag]}")
@@ -2075,7 +2219,7 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
 GPT_MODEL_RX = re.compile(r"^openai/|(^|/)gpt", re.I)
 GPT_AGENT_RX = re.compile(r"\b(sol|astra|gpt)", re.I)
 PANE_PHASE_LABELS = (("wait", "wait"), ("thinking", "think"), ("writing", "write"), ("execution", "tools"))
-PANE_OTHER_SHOWN = 0.05      # `other` joins the row's phase line only from this share of the run's wall clock
+PANE_OTHER_SHOWN = 0.05      # idle/other join the row's phase line only from this share of the run's wall clock
 
 
 def is_gpt(s: dict) -> bool:
@@ -2095,7 +2239,7 @@ def pane_minutes(ms: int) -> str:
 #   id=oc-telemetry@pane_stream_phases,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=A GPT session's measured stream/tool phases per run for the pane: each job segment's window (its follow-up message → the next one's) through phase_window/phase_step/phase_totals, exactly `oc.sh telemetry --sid … --phases --since … --until …` (the command travels along); the row line is minutes and shares of wait · think · write · tools (other only from 5%), the long form adds wall, step counts and unseparable/missing counts.,
+#   comment=GPT per-run phases through the CLI's phase_measure funnel: row minutes and wall shares for wait/think/write/own tools/helpers, idle/other from 5%; hover adds active shares excluding helpers/idle, blocking/background split, flags and the exact window command.,
 # ]
 def pane_stream_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
     """{segment index: the run's --phases totals, row line (`line`), long form (`full`) and CLI command (`cli`)}; a run
@@ -2105,25 +2249,34 @@ def pane_stream_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
     for n, (a, b) in enumerate(segment_bounds(own)):
         since = (own[a]["t"] or None) if n else None
         until = (own[b]["t"] or None) if b < len(own) else None
-        tot = phase_totals([phase_step(x) for x in phase_window(own, since, until)])
+        _measured, tot = phase_measure(own, since, until)
         if not tot["completed"] or not tot["wall_ms"]:
             out[n] = None
             continue
         ms, shares = tot["ms"], tot["shares"]
         parts = [f"{label} {pane_minutes(ms[key])}m {round(100 * shares[key])}%" for key, label in PANE_PHASE_LABELS]
-        if shares["other"] >= PANE_OTHER_SHOWN:
-            parts.append(f"other {pane_minutes(ms['other'])}m {round(100 * shares['other'])}%")
+        if ms["helpers"]:
+            parts.append(f"helpers {pane_minutes(ms['helpers'])}m {round(100 * shares['helpers'])}%")
+        for key in ("idle", "other"):
+            if shares[key] >= PANE_OTHER_SHOWN:
+                parts.append(f"{key} {pane_minutes(ms[key])}m {round(100 * shares[key])}%")
         cli = f"oc.sh telemetry --sid {s['sid']} --phases" + (f" --since {ms_to_iso(since)}" if since else "") \
             + (f" --until {ms_to_iso(until)}" if until else "")
         c = tot["counts"]
         unknown = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in c.items() if v and k != "incomplete")
         full = (f"phases · wall {minutes(tot['wall_ms'], 1)} min · "
-                + " · ".join(f"{STEP_PHASES[k]} {minutes(ms[k], 1)} min ({100 * shares[k]:.1f}%)" for k in STEP_PHASES)
+                + " · ".join(f"{STEP_PHASES[k]} {minutes(ms[k], 1)} min ({100 * shares[k]:.1f}% wall)" for k in STEP_PHASES)
+                + f" · helpers: blocking {minutes(tot['helper_wait_ms']['blocking'], 1)} min, "
+                  f"matched background idle {minutes(tot['helper_wait_ms']['background'], 1)} min"
+                + f" · active {minutes(tot['active_ms'], 1)} min (excludes helpers and idle gaps; includes inside-step other): "
+                + ", ".join(f"{label} {100 * tot['active_shares'][k]:.1f}%" for k, label in PANE_PHASE_LABELS
+                            if tot['active_shares'][k] is not None)
                 + f" · {tot['completed']}/{tot['steps']} steps complete" + (f" · {unknown}" if unknown else "")
                 + f" · = {cli}")
         out[n] = {"since": since, "until": until, "wall_ms": tot["wall_ms"], "ms": ms, "shares": shares,
                   "overlap_ms": tot["overlap_ms"], "steps": tot["steps"], "completed": tot["completed"], "counts": c,
-                  "line": " · ".join(parts), "full": full, "cli": cli}
+                  "active_ms": tot["active_ms"], "active_shares": tot["active_shares"], "helper_wait_ms": tot["helper_wait_ms"],
+                  "line": "wall · " + " · ".join(parts), "full": full, "cli": cli}
     return out
 
 
@@ -2171,7 +2324,7 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh telemetry: implementer job-context phases by default; --phases measures stored stream/tool clocks for any OpenCode role per step/session/program/role, with request-start windows and explicit ambiguity/overlap. --full/--json, read-only incremental cache; the pane's GPT phase lines are --phases over each run's window (pane_stream_phases).,
+#   comment=Implementer job-context telemetry by default; --phases separates own stream/tool work, blocking helper waits and matched background-wakeup idle waits, with wall/active shares and explicit ambiguity. Read-only incremental cache; pane GPT runs use the same window funnel.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
@@ -2217,8 +2370,9 @@ def main(argv: list[str] | None = None) -> int:
         scope = {"sid": targets[0]["sid"] if args.sid else None, "program": prog, "role": role_filter,
                  "since": since, "until": until, "selection": "request start >= since and < until; whole steps"}
         if args.json:
-            print(json.dumps({"schema": "oc-telemetry-phases/1", "generated_at": int(time.time() * 1000),
-                              "units": {"ms": "milliseconds", "shares": "fraction of wall; non-exclusive"},
+            print(json.dumps({"schema": "oc-telemetry-phases/2", "generated_at": int(time.time() * 1000),
+                              "units": {"ms": "milliseconds", "shares": "fraction of wall; non-exclusive",
+                                        "active_shares": "fraction of wall minus helpers and idle; includes inside-step other; non-exclusive"},
                               "scope": scope, **res}, ensure_ascii=False))
         else:
             print("\n".join(phase_report(res, args.full)))

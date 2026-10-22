@@ -26,7 +26,7 @@ def tool(a, b, c):
 def test_reasoning_union_and_last_reasoning_to_arguments_complete():
     s = step([reasoning(1100, 1400), reasoning(1300, 1500), tool(1501, 1800, 2300)])
     r = T.phase_step(s)
-    assert r["ms"] == dict(wait=100, thinking=400, writing=300, execution=500, other=100)
+    assert r["ms"] == dict(wait=100, thinking=400, writing=300, execution=500, helpers=0, idle=0, other=100)
     assert r["wall_ms"] == 1400 and r["overlap_ms"] == 0 and not r["flags"]
     assert r["shares"]["thinking"] == 400 / 1400
     assert sum(r["shares"].values()) == pytest.approx(1)
@@ -36,7 +36,7 @@ def test_reasoning_union_and_last_reasoning_to_arguments_complete():
 
 def test_execution_union_not_sum_and_overlap_with_later_arguments_is_explicit():
     r = T.phase_step(step([reasoning(1100, 1300), tool(1300, 1500, 2100), tool(1501, 1800, 2300)]))
-    assert r["ms"] == dict(wait=100, thinking=200, writing=500, execution=800, other=100)
+    assert r["ms"] == dict(wait=100, thinking=200, writing=500, execution=800, helpers=0, idle=0, other=100)
     assert r["overlap_ms"] == 300
     total = T.phase_totals([r])
     assert total["ms"] == r["ms"] and total["overlap_ms"] == 300
@@ -45,7 +45,7 @@ def test_execution_union_not_sum_and_overlap_with_later_arguments_is_explicit():
 
 def test_single_call_without_reasoning_has_observed_argument_writing_time():
     r = T.phase_step(step([tool(1300, 1800, 2300)]))
-    assert r["ms"] == dict(wait=300, thinking=0, writing=500, execution=500, other=100)
+    assert r["ms"] == dict(wait=300, thinking=0, writing=500, execution=500, helpers=0, idle=0, other=100)
     assert not r["flags"]
 
 
@@ -61,10 +61,10 @@ def test_multiple_calls_without_reasoning_are_counted_not_split_by_guessing():
 
 def test_stream_end_is_not_first_text_byte_and_text_is_not_tool_call_writing():
     r = T.phase_step(step([{"type": "text", "text": "done"}]))
-    assert r["ms"] == dict(wait=None, thinking=0, writing=0, execution=0, other=1400)
+    assert r["ms"] == dict(wait=None, thinking=0, writing=0, execution=0, helpers=0, idle=0, other=1400)
     assert r["flags"] == ["missing_first_output"]
     timed = T.phase_step(step([{"type": "text", "time": {"created": 1100, "completed": 2000}}]))
-    assert timed["ms"] == dict(wait=100, thinking=0, writing=0, execution=0, other=1300)
+    assert timed["ms"] == dict(wait=100, thinking=0, writing=0, execution=0, helpers=0, idle=0, other=1300)
 
 
 def test_missing_clocks_are_unknown_and_incomplete_steps_are_never_extrapolated():
@@ -93,7 +93,8 @@ def test_totals_include_gaps_but_not_a_sum_of_parallel_tools_or_steps():
     b = T.phase_step(step([tool(10000, 10500, 11000)], start=9900, end=11100, idx=2))
     total = T.phase_totals([a, b])
     assert total["wall_ms"] == 10100  # first request to final completion, including 7500 ms between steps
-    assert total["ms"]["other"] == 7700
+    assert total["ms"]["other"] == 200 and total["ms"]["idle"] == 7500
+    assert total["active_ms"] == 2600
     assert T.phase_totals([a, a])["ms"] == a["ms"]  # overlapping clocks cannot double-count wall time
     summed = T.phase_sum([total, total])
     assert summed["wall_ms"] == 20200 and summed["ms"]["execution"] == 2000
@@ -114,7 +115,7 @@ def test_real_cut2b_seq2359_timestamp_geometry():
     r = T.phase_step(step([reasoning(*p) for p in pairs] + [tool(1792628457683, 1792628491580, 1792628535682)],
                           start=1792628316066, end=1792628535715))
     assert r["wall_ms"] == 219649
-    assert r["ms"] == dict(wait=6758, thinking=134374, writing=33901, execution=44102, other=514)
+    assert r["ms"] == dict(wait=6758, thinking=134374, writing=33901, execution=44102, helpers=0, idle=0, other=514)
     assert not r["flags"]
 
 
@@ -144,7 +145,7 @@ def test_program_mode_all_roles_window_filter_json_and_totals(monkeypatch, capsy
     assert T.main(["ABCDEF", "--phases", "--json", "--since", "1970-01-01T00:00:10Z",
                    "--until", "1970-01-01T00:00:11Z"]) == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["schema"] == "oc-telemetry-phases/1" and doc["scope"]["program"] == "[ap:ABCDEF]"
+    assert doc["schema"] == "oc-telemetry-phases/2" and doc["scope"]["program"] == "[ap:ABCDEF]"
     assert doc["total"]["steps"] == 2 and doc["elapsed_ms"] == 1400
     assert doc["total"]["wall_ms"] == 2800  # summed session time, NOT elapsed
     assert set(doc["by_role"]) == {"PROMPT AUTHOR", "HELPER"}
@@ -273,7 +274,7 @@ def test_a_gpt_session_with_two_runs_shows_two_phase_lines_equal_to_the_cli(monk
     entry = T.pane_session(inv, "ses_gpt")
     assert entry["streamPhases"] is True and len(entry["segments"]) == 2
     lines = [seg["stream"]["line"] for seg in entry["segments"]]
-    assert all(lines) and all(line.startswith("wait ") and " · tools " in line for line in lines)
+    assert all(lines) and all(line.startswith("wall · wait ") and " · tools " in line for line in lines)
     first, second = (seg["stream"] for seg in entry["segments"])
     assert (first["since"], first["until"]) == (None, T0 + 30 * 60_000) and second["until"] is None
     assert first["completed"] == 2 and second["completed"] == 1, "each run counts its own steps only"
@@ -288,11 +289,12 @@ def test_a_gpt_session_with_two_runs_shows_two_phase_lines_equal_to_the_cli(monk
     assert T.iso_to_ms(T.ms_to_iso(T0 + 1)) == T0 + 1
 
 
-def test_other_joins_the_phase_line_only_when_non_trivial(monkeypatch):
+def test_idle_and_other_join_the_phase_line_only_when_non_trivial(monkeypatch):
     monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
     entry = T.pane_session(PaneInventory([GPT]), "ses_gpt")
     first, second = (seg["stream"] for seg in entry["segments"])
-    assert first["shares"]["other"] >= T.PANE_OTHER_SHOWN and " · other " in first["line"]
+    assert first["shares"]["idle"] >= T.PANE_OTHER_SHOWN and " · idle " in first["line"]
+    assert first["shares"]["other"] < T.PANE_OTHER_SHOWN and " · other " not in first["line"]
     assert second["shares"]["other"] < T.PANE_OTHER_SHOWN and "other" not in second["line"]
 
 
@@ -316,3 +318,170 @@ def test_a_gpt_session_of_another_role_in_a_program_has_its_phase_lines_too(monk
     entry = res["sessions"]["ses_recon"]
     assert entry["phases"] is False and entry["streamPhases"] is True
     assert [bool(seg["stream"]["line"]) for seg in entry["segments"]] == [True, True]
+
+
+# ---------------------------------------------------------------- helper waits vs the worker's own active time
+@pytest.mark.parametrize("cmd", [
+    "bash /repo/scripts/oc_seat.sh wait ses_helper --max 540",
+    "timeout 600 env X=y bash /repo/scripts/oc.sh seat wait ses_helper",
+    "set -o pipefail; bash /repo/scripts/oc_seat.sh wait ses_helper | tail -n 8",
+    "oc_seat wait ses_helper; oc_seat wait cc-12345678",
+    "python3 /repo/scripts/oc_seat.py wait ses_helper",
+    "oc.sh claude wait cc-12345678",
+    "bash -lc 'oc.sh seat wait ses_helper'",
+    "bash oc_seat.sh wait ses_a & p1=$!; bash oc_seat.sh wait ses_b & p2=$!; wait $p1 $p2",
+    'set +e; bash oc_seat.sh wait ses_a > wait.log; rc=$?; tail -6 wait.log; exit "$rc"',
+    "bash oc_seat.sh wait ses_a & p1=$!; wait $p1; s1=$?; printf 'wait exit codes: %s\\n' \"$s1\"",
+    'for sid in ses_a ses_b; do bash oc_seat.sh wait "$sid" --max 540; done',
+    'bash oc_seat.sh wait ses_a > wait.log 2>&1; rc=$?; tail -5 wait.log; exit $rc',
+])
+def test_seat_wait_argv_equivalents(cmd):
+    assert T.helper_wait_kind(cmd) == "pure"
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'oc_seat.sh wait ses_helper'", "cat <<'EOF'\noc_seat.sh wait ses_helper\nEOF",
+    "bash oc_seat.sh info ses_helper", "bash oc_seat.sh quick --no-wait", "pytest tests/test_wait.py",
+])
+def test_mentions_docs_other_commands_and_tests_are_not_helper_waits(cmd):
+    assert T.helper_wait_kind(cmd) == ""
+
+
+def wait_tool(a, b, c, job=None, cmd="bash /repo/scripts/oc_seat.sh wait ses_helper --max 540"):
+    p = tool(a, b, c)
+    p["state"]["input"]["command"] = cmd
+    if job:
+        p["state"].update(metadata={"shellID": job, "status": "running"},
+                          content=[{"type": "text", "text": f"Command moved to the background (shell ID: {job})."}])
+    return p
+
+
+def wake(idx, t, job="sh_wait", exit=0):
+    return T.oc_step(idx, f"msg_{idx}", "synthetic", t,
+                     {"text": "<shell …>output body is not retained as matching evidence</shell>",
+                      "metadata": {"source": "shell", "shellID": job, "state": "completed", "exit": exit}})
+
+
+def test_blocking_helper_wait_moves_out_of_execution_not_into_model_time():
+    p = wait_tool(1500, 1800, 2300)
+    s = step([reasoning(1100, 1500), p])
+    r = T.phase_step(s)
+    assert r["ms"] == dict(wait=100, thinking=400, writing=300, execution=0, helpers=500, idle=0, other=100)
+    total = T.phase_totals([r])
+    assert total["helper_wait_ms"] == dict(blocking=500, background=0)
+    assert total["active_ms"] == 900 and total["active_shares"]["thinking"] == 400 / 900
+    assert total["active_shares"]["helpers"] is None
+    assert sum(total["ms"].values()) == total["wall_ms"]
+
+
+def test_concurrent_waits_are_unioned_and_own_work_has_priority():
+    r = T.phase_step(step([reasoning(1100, 1300), wait_tool(1300, 1400, 2300),
+                           wait_tool(1300, 1400, 2300), tool(1400, 1800, 2100)]))
+    assert r["ms"]["execution"] == 300
+    assert r["ms"]["helpers"] == 200  # not 1800; writing to 1800 and own tool to 2100 stay active
+    assert r["ms"]["thinking"] == 200 and r["ms"]["writing"] == 500
+    assert r["overlap_ms"] == 0
+    # The same rule is applied again across overlapping steps, not only within one response.
+    a = T.phase_step(step([wait_tool(1100, 1200, 2300)]))
+    b = T.phase_step(step([tool(1500, 1600, 2000)], start=1400, end=2100, idx=2))
+    total = T.phase_totals([a, b])
+    assert total["ms"]["helpers"] == 500  # 1200→1400 and 2000→2300
+    assert total["ms"]["execution"] == 400
+
+
+def test_mixed_wait_and_test_command_is_flagged_not_wholly_attributed_to_helpers():
+    p = wait_tool(1500, 1800, 2300, cmd="bash oc_seat.sh wait ses_helper; pytest tests/test_foo.py")
+    r = T.phase_step(step([reasoning(1100, 1500), p]))
+    assert r["ms"]["execution"] == 500 and r["ms"]["helpers"] == 0
+    assert r["flags"] == ["mixed_helper_wait"]
+
+
+def background_run():
+    # Background registration costs 10ms, then the worker does another step before ending its response.
+    return [step([wait_tool(1100, 1200, 1210, job="sh_wait")], end=1400),
+            step([reasoning(2100, 2300), tool(2300, 2500, 2900)], start=2000, end=3000, idx=2),
+            wake(3, 9000),
+            step([tool(10100, 10200, 10300)], start=10000, end=10400, idx=4)]
+
+
+def test_background_wait_matches_shell_id_and_counts_only_idle_until_notification():
+    own = background_run()
+    measured, total = T.phase_measure(own)
+    assert total["helper_wait_ms"] == dict(blocking=0, background=6600)  # 1400→2000 + 3000→9000
+    assert total["ms"]["idle"] == 1000  # notification→next request is not attributed to helpers
+    assert total["ms"]["execution"] == 510  # registration + own work, not the whole background job
+    assert total["active_ms"] == 1800
+    assert measured[0]["ms"]["helpers"] == 0
+    assert sum(total["ms"].values()) == total["wall_ms"] + total["overlap_ms"]
+    summed = T.phase_sum([total, total])
+    assert summed["helper_wait_ms"]["background"] == 13200 and summed["active_ms"] == 3600
+    for mutate in (lambda s: s[2]["wake"].update(shellID="sh_other"),
+                   lambda s: s[2]["wake"].update(exit=2),  # timed out, not a helper finishing
+                   lambda s: s[2].pop("wake")):
+        own = background_run()
+        mutate(own)
+        _measured, unmatched = T.phase_measure(own)
+        assert unmatched["ms"]["helpers"] == 0 and unmatched["ms"]["idle"] == 7600
+
+
+def test_background_completion_extends_observed_wall_but_does_not_cross_window_or_fork():
+    own = background_run()[:3]
+    _steps, total = T.phase_measure(own)
+    assert total["end"] == 9000 and total["helper_wait_ms"]["background"] == 6600
+    _steps, before = T.phase_measure(own, until=8000)
+    assert before["end"] == 3000 and before["ms"]["helpers"] == 0
+    _steps, after = T.phase_measure(background_run(), since=2000)
+    assert after["ms"]["helpers"] == 0  # launch outside the window is not silently pulled in
+    _steps, fork = T.phase_measure(T.own_steps(dict(GPT, created=2000, forked_from="ses_base"), background_run()))
+    assert fork["ms"]["helpers"] == 0
+
+
+def test_background_wait_never_consumes_an_incomplete_model_step():
+    own = background_run()[:3] + [step([reasoning(4100, None)], start=4000, end=None, idx=4)]
+    _steps, total = T.phase_measure(own)
+    assert total["end"] == 9000 and total["helper_wait_ms"]["background"] == 1600
+    assert total["counts"]["incomplete"] == 1
+
+
+def test_pane_helper_lines_and_active_shares_equal_cli_with_background_and_two_runs(monkeypatch, capsys):
+    own = [user(0, 900, "You are a QUICK WORKER. Your socket is [ap:SOCKAA]."), *background_run(),
+           user(5, 20000, "FOLLOW-UP from your conductor: next run"),
+           step([wait_tool(20100, 20200, 25000)], start=20000, end=25100, idx=6)]
+    monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (own, "read"))
+    inv = PaneInventory([dict(GPT, created=900)])
+    monkeypatch.setattr(T, "Inventory", lambda: inv)
+    entry = T.pane_session(inv, "ses_gpt")
+    for seg in entry["segments"]:
+        stream = seg["stream"]
+        assert " · helpers " in stream["line"] and stream["line"].startswith("wall · ")
+        assert "active " in stream["full"] and "excludes helpers and idle gaps" in stream["full"]
+        assert T.main([*stream["cli"].split()[2:], "--json"]) == 0
+        doc = json.loads(capsys.readouterr().out)
+        for key in ("ms", "wall_ms", "active_ms", "active_shares", "helper_wait_ms"):
+            assert doc["total"][key] == stream[key]
+        report = "\n".join(T.phase_report(doc))
+        assert "share of active" in report and "helper waits" in report and "background idle" in report
+
+
+def test_real_leg1_baseline_wait_clocks():
+    # Frozen real ran/completed for #24/#30/#35; no shell body or private program material.
+    pairs = [(1792616325922, 1792616871015), (1792616932490, 1792617477848),
+             (1792617516423, 1792617836400)]
+    records = [T.phase_step(step([wait_tool(a - 1, a, b)], start=a - 2, end=b + 1, idx=i))
+               for i, (a, b) in enumerate(pairs)]
+    total = T.phase_totals(records)
+    assert total["helper_wait_ms"]["blocking"] == 1410428
+    assert total["ms"]["execution"] == 0 and total["ms"]["helpers"] / 60000 == pytest.approx(23.5071, abs=.0001)
+
+
+def test_parallel_background_waits_never_multiply_gaps_and_unrelated_jobs_stay_idle():
+    own = background_run()
+    own[0] = step([wait_tool(1100, 1200, 1210, job="sh_wait"),
+                   wait_tool(1100, 1200, 1210, job="sh_wait2")], end=1400)
+    own.insert(3, wake(5, 9100, "sh_wait2"))
+    _steps, total = T.phase_measure(own)
+    assert total["helper_wait_ms"]["background"] == 6700
+    # The same shell-ID receipt for a background test (rather than a seat wait) attributes no helper time.
+    own[0] = step([wait_tool(1100, 1200, 1210, job="sh_wait", cmd="pytest tests/test_wait.py")], end=1400)
+    _steps, unrelated = T.phase_measure(own)
+    assert unrelated["helper_wait_ms"]["background"] == 0
