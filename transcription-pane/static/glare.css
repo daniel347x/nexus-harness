@@ -12,7 +12,7 @@
 :root[data-glare="on"] {
   color: #fff;
   /* shared */
-  --link: #c9e0ff; --line: #56627a;
+  --link: #c9e0ff; --line: #56627a; --halt-text: #ffe3e3; --halt-border: #ff7a7a;
   --you-label: #a6f5c4; --final-label: #ffc2bc; --mid-label: #ffd0ab;
   --tool-accent: rgba(150,190,250,.75); --tool-title: #d6e6ff; --tool-preview: #f1f4f9;
   --thinking-header: #d3dae5; --thinking-text: #f4f6fa; --running-text: #ffe6b0; --size-cold: #d3dae5;

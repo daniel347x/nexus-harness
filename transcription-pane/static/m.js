@@ -128,14 +128,12 @@ const phoneManager = (() => {
       let button=old.get(row.executionId);
       if (!button) {
         button=element('button',undefined,'m-manager'); button.type='button'; button.dataset.executionId=row.executionId;
-        button.append(element('span',undefined,'m-dot'),element('span',undefined,'m-name'));
+        button.append(element('span',undefined,'m-dot'),element('span',undefined,'m-halt-flag'),element('span',undefined,'m-name'));
         // A tap selects; a press and hold opens the model/thinking sheet and swallows that tap.
         button.addEventListener('click',()=>{ if (button.holdFired) { button.holdFired=false; return; } selectManager(button.dataset.executionId); });
         phoneHoldManager(button);
       }
-      const life=row.lifecycle || row.status || 'observing', name=row.title || row.executionId;
-      button.firstChild.dataset.life=life; text(button.lastChild,name);
-      button.title=name+' · '+(life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
+      markManager(button,row);
       // While a session is viewed, the Manager underneath is held (outlined), not pressed.
       button.setAttribute('aria-pressed',String(row.executionId === state.selected && !state.viewing));
       button.dataset.held=String(row.executionId === state.selected && !!state.viewing);
@@ -144,6 +142,14 @@ const phoneManager = (() => {
     for (const button of old.values()) button.remove();
     renderViewerChip(container);
     if (state.tune) renderTune();
+  }
+  // One Manager chip's dot, name, ⛔ usage-limit halt (quota-halt.js) and hover; the selected Manager's newest
+  // observation (observeState) wins over the list's.
+  function markManager(button,row) {
+    const life=row.lifecycle || row.status || 'observing', name=row.title || row.executionId;
+    const halt=haltLine(row.executionId === state.target?.executionId ? state.target : row,true);
+    button.firstChild.dataset.life=life; text(button.lastChild,name); text(button.children[1],halt ? '⛔' : ''); button.children[1].hidden=!halt; button.dataset.halted=String(!!halt);
+    button.title=(halt ? halt+'\n' : '')+name+' · '+(life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
   }
   // The viewed session's own chip, first in the strip: its role, its name and ✕ (back to the Manager).
   function renderViewerChip(container) {
@@ -165,6 +171,24 @@ const phoneManager = (() => {
     $('title').textContent=v.title; $('state').dataset.busy=String(working === true);
     // The chip is narrow on a phone; the state line carries the whole name.
     $('state').textContent='Read-only · '+v.label+': '+v.title+(working === true ? ' · Working' : working === false ? ' · idle' : ' · activity unknown');
+    renderHalt(haltLine(v,v.label === 'Manager'));
+  }
+  // A session halted for a usage-limit lockout: the one line quota-halt.js words from its live state (this generation's
+  // quota_halt), else ''. A Manager's says Send reconnects it; any other role's, its Conductor.
+  function haltLine(row,manager) {
+    const words=globalThis.opcQuotaHalt, halt=words?.active(row?.liveState,Number.isSafeInteger(row?.generation) ? row.generation : null);
+    return halt ? words.line(halt,{manager}) : '';
+  }
+  // @beacon[
+  //   id=opc-pane@phoneHaltBanner,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone Chat's ⛔ usage-limit halt banner under the state line, for the selected Manager or the viewed session: shown while its own generation carries quota_halt, hidden once the next accepted input clears it.,
+  // ]
+  function renderHalt(line) {
+    const node=$('halt'); if (!node) return;
+    if (node.textContent !== line) node.textContent=line;
+    node.hidden=!line;
   }
   function renderState(data) {
     // A viewed session's composer is one line; the draft and its buttons wait for the Manager.
@@ -179,6 +203,9 @@ const phoneManager = (() => {
         t.lifecycle === 'live' ? (live ? 'Live · idle' : 'Live') : t.lifecycle === 'pending' ? 'Getting ready · Send waits for it' : t.lifecycle || 'Observing')+
       (live?.settings_unverified && !live?.settings_mismatch ? ' · settings unverified (Send still goes through)' : '')+
       (live?.settings_mismatch ? ' · '+(live.settings_gate?.disclosure || live.settings_disclosure || 'settings differ; Re-check settings reads the applied values') : '');
+    renderHalt(t ? haltLine({...t,liveState:live},true) : '');
+    const chip=t && $('managers').querySelector('[data-execution-id="'+t.executionId+'"]');
+    const listed=chip && state.managers.find(row=>row.executionId === t.executionId); if (listed) markManager(chip,listed);
     $('recheck').disabled=state.checking || !writable(t);
     renderJournals();
   }
@@ -1046,7 +1073,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll, while First reads one opening page (phonePage loads the pages on either side of the window as Dan scrolls); it keeps the window's positions (top/hi), and while Dan reads above the newest the tail's trim holds still. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, and reading never changes Send targeting.,
+  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll, while First reads one opening page (phonePage loads the pages on either side of the window as Dan scrolls); it keeps the window's positions (top/hi), and while Dan reads above the newest the tail's trim holds still. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, a viewed Claude session keeps its live state for its halt banner, and reading never changes Send targeting.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -1074,6 +1101,7 @@ const phoneManager = (() => {
       else {
         state.viewing.busy=chat.reader.backend === 'opencode' ? (typeof data.busy === 'boolean' ? data.busy : null) : data.liveState ? busy(data.liveState) : null;
         state.viewing.busyAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();
+        if (chat.reader.backend !== 'opencode') { state.viewing.liveState=data.liveState || null; if (Number.isSafeInteger(data.generation)) state.viewing.generation=data.generation; }
         renderViewerState();
       }
       if(chat.reader.backend==='opencode')chat.runningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;

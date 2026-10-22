@@ -10,6 +10,7 @@
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const reading=await read('tool-reading.js'); // sessions.html loads it too: tool rows' and glances' call times
+    const quotaHalt=await read('quota-halt.js'); // and the usage-limit halt's wording
     const mock=`
       window.fixture={requests:[],messages:[],errors:[],previewCalls:0,mail:{epoch:'mail',revision:1,selection:null}};
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -33,7 +34,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(reading)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(reading)}<\/script><script>${safe(quotaHalt)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(100);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api;
     check('production initializes without errors',w.fixture.errors.length===0);
@@ -236,6 +237,40 @@
     check('glance parity: the OpenCode glance shows its running call the same way, its time so far',
       ocCall?.dataset.state==='running'&&ocCall.querySelector('.glance-call-name').textContent==='bash'&&ocCall.querySelector('.glance-call-preview').textContent.includes('pytest -q')&&
       /^8s so far$/.test(ocCall.querySelector('.glance-call-time').textContent));
+    // ---- usage-limit halt (host quota_halt): a ⛔ on the halted worker's row (the whole line on hover and in its
+    // glance), the conversation banner for a halted Manager, both gone when the halt clears or names an older generation.
+    const hm=t=>{const at=new Date(t*1000);return String(at.getHours()).padStart(2,'0')+':'+String(at.getMinutes()).padStart(2,'0');};
+    const resets=Date.now()/1000+600,when='(?:[A-Z][a-z]{2} )?'+hm(resets);
+    const halt=(over={})=>({status:'halted',generation:1,halt_id:'h1',rate_limit_type:'five_hour',resets_at:resets,authority:'usage-limit lockout: five_hour',...over});
+    lead.quota_halt=halt();api.inventory();
+    const flag=()=>leadItem().querySelector('.halt-flag');
+    const workerLine=new RegExp('^⛔ Halted: Max usage limit reached \\(five-hour\\), resets '+when+'\\. Nothing resumes by itself; its Conductor \\(or the Manager\\) resumes it\\.$');
+    check('usage-limit halt: a halted worker\'s row carries ⛔ after its name, the whole line on hover',
+      flag()?.textContent==='⛔'&&workerLine.test(flag().title)&&leadItem().querySelector('.session-name').contains(flag())&&
+      leadItem().querySelector('.session-open').title.split('\n')[0]===flag().title&&leadItem().classList.contains('halted'));
+    leadItem().querySelector(':scope > .session-glance-chip').click();await sleep(80);
+    check('usage-limit halt: its glance says the same line under its head',workerLine.test(cg()?.querySelector('.glance-halt')?.textContent || '')&&
+      cg().querySelector('.glance-halt').previousElementSibling===cg().querySelector('.glance-head'));
+    lead.quota_halt=halt({generation:0});api.inventory();
+    check('usage-limit halt: a halt of an older generation (resumed since) shows nothing',!flag()&&!cg()?.querySelector('.glance-halt'));
+    lead.quota_halt=null;lead.last_quota_halt=halt({cleared_by_input:'m1'});api.inventory();
+    check('usage-limit halt: cleared (quota_halt null, last_quota_halt kept) the row and glance lose it',!flag()&&!leadItem().classList.contains('halted')&&!cg()?.querySelector('.glance-halt'));
+    leadItem().querySelector(':scope > .session-glance-chip').click();await sleep(30);
+    const manager={sessionRef:'halted-manager',uuid:'0000000f-0000-4000-8000-000000000000',executionId:'cc-0000000f-0000-4000-8000-000000000000',generation:3,source:'host',role:'Manager',displayRole:'manager',
+      state:'ready',lifecycle:'live',cwd:'/home/dan',createdAt:3000,title:'Manager-Session-208',capabilities:{history:true},scopes:[{scopeRef:'hm-scope',label:'main'}],
+      liveState:{state:'ready',quota_halt:halt({generation:3,rate_limit_type:'seven_day',status:'closed'})}};
+    api.state.inventory=[...api.state.inventory,manager];api.state.session=manager;api.state.liveState=null;api.inventory();api.activity();
+    const banner=el('history-halt');
+    check('usage-limit halt: the halted Manager\'s conversation shows the ⛔ banner under the activity line, its own Send advice',
+      !banner.hidden&&banner.checkVisibility()&&new RegExp('^⛔ Halted: Max usage limit reached \\(weekly\\), resets '+when+'\\. Nothing resumes by itself\\. Switch accounts or wait for the reset, then Send: it reconnects on the current login\\.$').test(banner.textContent)&&
+      banner.previousElementSibling===el('history-activity')&&getComputedStyle(banner).borderTopColor==='rgb(255, 92, 92)');
+    check('usage-limit halt: the Managers section row carries the ⛔ too',[...d.querySelectorAll('.session-item.halted')].some(i=>i.textContent.includes('Manager-Session-208')));
+    manager.liveState.quota_halt=halt({generation:3,resets_at:Date.now()/1000-120});api.activity();
+    check('usage-limit halt: a reset already passed reads "reset since"',new RegExp('\\(five-hour\\), reset since '+'(?:[A-Z][a-z]{2} )?'+hm(Date.now()/1000-120)+'\\. ').test(banner.textContent));
+    api.state.liveState={state:'ready',quota_halt:null,last_quota_halt:halt({generation:3})};api.state.liveStateAt=Date.now()+1000;api.activity();api.inventory();
+    check('usage-limit halt: the next accepted input clears it (the newer state read wins): banner hidden, row marker gone',
+      banner.hidden&&!banner.checkVisibility()&&banner.textContent===''&&![...d.querySelectorAll('.session-item.halted')].length);
+    check('usage-limit halt: no page errors',w.fixture.errors.length===0);
     w.fetch=oldFetch;
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);

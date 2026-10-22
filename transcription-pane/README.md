@@ -46,7 +46,7 @@ tokens), Writing, Running tool, Retrying or Waiting for permission, with a ticki
 last-event age and the context figure. It is the only status line always shown: the
 session details, scope/leaf, target, paging controls, Tools only, preview lines, status
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
-means one of those lines reports a problem). A thin ribbon above the conversation holds
+means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (five-hour), resets 14:50.* plus, for a Manager, *Nothing resumes by itself. Switch accounts or wait for the reset, then Send: it reconnects on the current login.*, else *Nothing resumes by itself; its Conductor (or the Manager) resumes it.*; the row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that line on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
 the **Following / Paused** toggle, **⤒ First** (the conversation's very first message), jumps
 between your messages and between final answers, a thinking open/close switch, Tools only, Subagents,
 **Reload** (just after Subagents; the same newest-turn reload) and, at its right end,

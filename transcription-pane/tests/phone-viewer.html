@@ -15,6 +15,7 @@
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),read('refine-core.js'),
       read('m.js'),read('tool-reading.js'),read('refine-view.js'),read('tool-preview-core.js',shared),read('tool-record-text.js',shared),
       read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css'),read('handle-links.js')]);
+    const quotaHalt=await read('quota-halt.js'); // both pages load it before their own script
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -66,7 +67,9 @@
         if(u.pathname==='/api/claude/sessions'){
           if(q.role==='Manager')return json(env({sessions:[A],hasMore:false,status:'complete'}));
           // The unfiltered list: Programs' inventory, and the phone's resync scan (fresh handles after a restart).
-          const fresh=fx.reissued?[A,{...C,sessionRef:'session-c2',scopes:[{label:'main',scopeRef:'main-c2'}]},W]:[A,C,W];
+          // fx.conductorHalt: the host's quota_halt on the Conductor (a usage-limit halt), else none.
+          const Cnow=fx.conductorHalt!==undefined?{...C,liveState:{...C.liveState,quota_halt:fx.conductorHalt}}:C;
+          const fresh=fx.reissued?[A,{...Cnow,sessionRef:'session-c2',scopes:[{label:'main',scopeRef:'main-c2'}]},W]:[A,Cnow,W];
           return json(env(q.cursor?{sessions:fresh.slice(2),hasMore:false,status:'complete'}:{sessions:fresh.slice(0,2),hasMore:true,nextCursor:'page-2',status:'complete',listWindowDays:7,diagnostics:[]}));
         }
         if(u.pathname==='/api/claude/subagents')return json(env({sessionRef:q.sessionRef,sessions:q.sessionRef==='session-e'?[S]:[],hasMore:false,status:'complete'}));
@@ -75,7 +78,7 @@
           if(fx.stale.has(key)){fx.stale.delete(key);return json(env({status:'stale',error:'host handle expired; reselect'}),409);}
           const t=exec[key],events=q.fromSeq==='0'?first[key.replace('2','')]||[]:q.cursor?[]:pages[key.replace('c2','c')]||[];
           const who=t?{source:'host',role:t.role==='Manager'?'Manager':'conductor',executionId:fx.mismatch&&t===C?'cc-someone-else':t.executionId,generation:1,
-            liveState:t===C?{native_session_state:'running',primary_turn_open:true}:{native_session_state:'idle',primary_turn_open:false}}:{};
+            liveState:t===C?{native_session_state:'running',primary_turn_open:true,...(fx.conductorHalt!==undefined?{quota_halt:fx.conductorHalt}:{})}:{native_session_state:'idle',primary_turn_open:false}}:{};
           return json(env({sessionRef:key,scopeRef:q.scopeRef,fileEpoch:'epoch-'+key,events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',...who}));
         }
         if(u.pathname==='/api/claude/tool-record')return json(env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:'{"command":"ls"}',output:'CLAUDE_TOOL_OUTPUT',
@@ -100,7 +103,7 @@
         throw new Error('No real transport permitted: '+url);
       };`;
     const frame=document.getElementById('phone');
-    frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
+    frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,quotaHalt,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow;d=w.document;api=fx.api;
     // The View tab's frame is recorded, not loaded (glimpse-view.html covers the page itself).
@@ -117,7 +120,7 @@
     const selected=api.state.selected,revision=api.state.selectionRevision,draftRevision=api.state.draftRevision;
     // Programs: the actual sidebar page in the phone's own frame, so its chips post to the actual listener.
     const programs=el('programs-frame');
-    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,sessionsJs,handleLinks]);
+    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,quotaHalt,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.viewerFixture.programs=history;'),handleLinks]);
     el('view-programs').click();
     const item=t=>[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.querySelector('.role-word')?.textContent===t);
     await until(()=>(pd=programs.contentDocument)&&item('Conductor:')&&item('Quick worker:')&&pd.querySelector('.oc-item'),'Programs list');
@@ -163,6 +166,20 @@
     fx.mismatch=true;const shownBefore=text();api.state.viewing.chat.delta=null;await api.readChat();
     check('a page answering for another execution is refused, never shown',el('read-status').textContent.includes('identity mismatch')&&text()===shownBefore);
     fx.mismatch=false;
+    // ---- usage-limit halt (host quota_halt) on the viewed Conductor: Chat's ⛔ banner with its Conductor advice, and
+    // the ⛔ on its Programs row; both gone once the halt clears.
+    const hm=t=>{const at=new Date(t*1000);return String(at.getHours()).padStart(2,'0')+':'+String(at.getMinutes()).padStart(2,'0');};
+    const haltAt=Date.now()/1000+1800;fx.conductorHalt={status:'halted',generation:1,halt_id:'h1',rate_limit_type:'five_hour',resets_at:haltAt};
+    api.state.viewing.chat.delta=null;await api.readChat();await fx.programs.list();
+    const conductorLine=new RegExp('^⛔ Halted: Max usage limit reached \\(five-hour\\), resets (?:[A-Z][a-z]{2} )?'+hm(haltAt)+'\\. Nothing resumes by itself; its Conductor \\(or the Manager\\) resumes it\\.$');
+    check('usage-limit halt: the viewed Conductor\'s Chat shows the ⛔ banner with its Conductor advice, within the phone width',
+      conductorLine.test(el('halt').textContent)&&!el('halt').hidden&&el('halt').checkVisibility()&&el('halt').getBoundingClientRect().right<=w.innerWidth+1);
+    const haltFlag=()=>item('Conductor:')?.querySelector('.halt-flag');
+    check('usage-limit halt: its Programs row carries ⛔ after its name, the whole line on its hover; the worker\'s row stays plain',
+      haltFlag()?.textContent==='⛔'&&conductorLine.test(haltFlag().title)&&!item('Quick worker:').querySelector('.halt-flag')&&pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1);
+    fx.conductorHalt=null;api.state.viewing.chat.delta=null;await api.readChat();await fx.programs.list();
+    check('usage-limit halt: cleared, Chat\'s banner and the row\'s ⛔ go',el('halt').hidden&&el('halt').textContent===''&&!haltFlag());
+    delete fx.conductorHalt;
     // A native subagent of the worker: expand it under its row, then its own Read ›.
     el('view-programs').click();item('Quick worker:').querySelector('.session-open').click();
     await until(()=>pd.querySelector('.sidebar-child .session-read'),'subagent chip');

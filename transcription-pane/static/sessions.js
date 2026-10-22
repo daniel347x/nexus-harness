@@ -218,9 +218,10 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Selected-session activity and last-observation age; OpenCode uses its timestamped busy fact only while fresh and readable, otherwise explicit unknown with the last read age. Claude keeps its host-observed activity/context, and no display state drives controls.,
+    //   comment=Selected-session activity and last-observation age; OpenCode uses its timestamped busy fact only while fresh and readable, otherwise explicit unknown with the last read age. Claude keeps its host-observed activity/context, and no display state drives controls; the ⛔ usage-limit halt banner below it is haltBanner's.,
     // ]
     function activity(now=Date.now()) {
+      haltBanner(now);
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
       if(isOpenCode(row)) {
@@ -263,6 +264,26 @@
       contextGauge();
       banner.dataset.context=state.contextReadout?.state || 'none';
       banner.title=typeof state.contextReadout?.label==='string'?state.contextReadout.label:'';
+    }
+    // A host session halted for a usage-limit lockout (quota-halt.js words it): {halt,line} from liveOf's newest
+    // record of this generation, else null. A Manager's line says Send reconnects it; any other role's, its Conductor.
+    function haltOf(row,now=Date.now()) {
+      const words=globalThis.opcQuotaHalt;
+      if(!words || !row || row.source!=='host' || role(row)==='subagent')return null;
+      const halt=words.active(liveOf(row),row.generation);
+      return halt?{halt,line:words.line(halt,{manager:role(row)==='manager',now})}:null;
+    }
+    // @beacon[
+    //   id=opc-pane@haltBanner,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The conversation's ⛔ usage-limit halt banner under the activity banner: shown while the selected host session's own generation carries quota_halt (one line: window, reset or reset since, what to do), hidden once the next accepted input clears it.,
+    // ]
+    function haltBanner(now=Date.now()) {
+      const node=$('history-halt');if(!node)return;
+      const found=isOpenCode(state.session)?null:haltOf(state.session,now),line=found?.line || '';
+      if(node.dataset.line===line)return;
+      node.dataset.line=line;node.hidden=!line;text(node,line);
     }
     // Sidebar names: the Manager-Session number when the reader found one, else a real
     // title, else a short UUID. The full UUID stays on hover and behind a copy control.
@@ -1240,6 +1261,7 @@
       if(d)head.append(element('span',(claude?[who?.activity==='quiet' || !who?.activity?'idle':who.activity,modelName(d.model),d.lastAt?'latest record '+clock(d.lastAt):null]:
         [d.busy?'busy':'idle',d.outcome?'outcome '+d.outcome:null,d.agent,shortModel(d.model),dollars(d.cost),d.idleAt && !d.busy?'idle since '+clock(d.idleAt):null]).filter(Boolean).join(' · ')));
       box.append(head);
+      if(claude && who?.halt)box.append(element('div',who.halt,'glance-halt'));
       if(d) {
         const list=element('div',undefined,'glance-messages');
         for(const m of d.messages) {
@@ -1271,7 +1293,7 @@
     //   id=opc-pane@openLargeGlance,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Phone Programs only: an open glance's ⤢ Large shows that same glance (glanceBox, large) as a sheet over the whole frame, in large bright type with every message whole and the tool call's preview unclipped. It reads nothing itself: it repaints from the glance's own reads (loadGlance, pollGlances) and its row's latest busy/idle, only when what it shows changed, keeping the reading position (the newest end while there). Close, Read conversation › or closing the glance closes it.,
+    //   comment=Phone Programs only: an open glance's ⤢ Large shows that same glance (glanceBox, large) as a sheet over the whole frame, in large bright type with every message whole and the tool call's preview unclipped. It reads nothing itself: it repaints from the glance's own reads (loadGlance, pollGlances) and its row's latest busy/idle and halt line, only when what it shows changed, keeping the reading position (the newest end while there). Close, Read conversation › or closing the glance closes it.,
     // ]
     function openLargeGlance(id,who) {state.glanceLarge={id,who,shown:null};paintLargeGlance(true);}
     function closeLargeGlance() {state.glanceLarge=null;$('glance-large')?.remove();doc.removeEventListener?.('keydown',largeGlanceKey,true);}
@@ -1290,7 +1312,7 @@
         top.append(title,x);foot.append(close);sheet.append(top,body,foot);doc.body.append(sheet);
         doc.addEventListener?.('keydown',largeGlanceKey,true);
       }
-      const shown=JSON.stringify([glanceShown(g),large.who?.activity || null,large.who?.title || null,large.who?.label || null]);
+      const shown=JSON.stringify([glanceShown(g),large.who?.activity || null,large.who?.title || null,large.who?.label || null,large.who?.halt || null]);
       if(!opening && shown===large.shown)return;
       large.shown=shown;
       const title=$('glance-large-title');text(title,(large.who?.label?large.who.label+' · ':'')+(large.who?.title || large.id));
@@ -1733,7 +1755,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush; teleFit fits each row's telemetry grid to its row after the swap), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList, never longer than LIST_HOLD_MS; inventory(true) never waits); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; every Claude and OpenCode session row has a read-only glance (toggleGlance: a 💬 chip); phone sidebar-only rows retain expand/copy/glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents, else its glance; a row with something under it keeps its glance on the 💬 chip).,
+    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush; teleFit fits each row's telemetry grid to its row after the swap), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList, never longer than LIST_HOLD_MS; inventory(true) never waits); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; every Claude and OpenCode session row has a read-only glance (toggleGlance: a 💬 chip); a host session halted for a usage-limit lockout carries ⛔ after its name (haltOf), its line on hover and in its glance; phone sidebar-only rows retain expand/copy/glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents, else its glance; a row with something under it keeps its glance on the 💬 chip).,
     // ]
     function inventory(now=false) {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -1842,7 +1864,9 @@
         });
         const waiting=entry.own==='waiting'?'Waiting (waiting, not blocked): its turn is closed; it is woken when one of its '+background+' background task'+(background===1?'':'s')+' completes.'+
           (waitLines.length?'\n'+waitLines.join('\n'):''):null;
-        const line=nameLine(realRole(row),name,waiting,waitingText);
+        const line=nameLine(realRole(row),name,waiting,waitingText),halted=haltOf(row);
+        // ⛔ a usage-limit halt (haltOf): the whole line on hover and in its glance.
+        if(halted){const flag=element('span','⛔','halt-flag');flag.title=halted.line;flag.setAttribute('aria-label',halted.line);line.append(flag);item.classList.add('halted');}
         const badge=rollupBadge(entry,{treeHidden,agentsHidden:!expanded});if(badge)line.append(badge);open.append(line);
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');
@@ -1862,7 +1886,7 @@
         if(node?.note)open.append(element('span',node.note,'session-note'));
         if(crumb)open.append(element('span',crumb,'session-crumb'));
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
-        open.title=[claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
+        open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;open.setAttribute('aria-pressed',String(isSelected(row)));
         if(!sidebarOnly)open.onclick=()=>void browse(row);item.append(open);
         const links=waitLinks(waits);if(links)item.append(links);
@@ -1886,7 +1910,7 @@
           item.classList.add('has-glance-chip');item.append(chip);
         }
         if(glancing) {
-          const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:readable(row)?claudeOpen(row,displayName(row)):null});
+          const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:readable(row)?claudeOpen(row,displayName(row)):null,halt:halted?.line || null});
           glance.dataset.anchor=activityKey+':glance';item.append(glance);
         }
         const toggleNative=()=>{
@@ -3886,7 +3910,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey};
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
