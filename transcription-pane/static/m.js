@@ -385,17 +385,39 @@ const phoneManager = (() => {
     const date=new Date(seconds*1000), today=new Date(Date.now()).toDateString() === date.toDateString();
     return date.toLocaleString([],today ? {hour:'numeric',minute:'2-digit'} : {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
   }
+  // The clipboard, falling back to a hidden selected textarea and execCommand where the browser refuses it.
+  async function writeClipboard(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* the fallback below */ }
+    const area=document.createElement('textarea'); area.value=text; area.setAttribute('readonly','');
+    area.style.position='fixed'; area.style.top='0'; area.style.opacity='0'; document.body.append(area);
+    area.select(); area.setSelectionRange(0,text.length);
+    let ok=false; try { ok=document.execCommand('copy'); } catch (_) { /* reported by the caller */ }
+    area.remove(); return ok;
+  }
   // Copy buttons: selecting text in a small scroller is hard on an iPhone.
   function copyButton(label, source, title) {
     const button=element('button',label,'m-copy'); button.type='button'; button.title=title; button.setAttribute('aria-label',title);
     button.addEventListener('click',async event=>{
       event.preventDefault(); event.stopPropagation();
       const value=source(); if (typeof value !== 'string') return;
-      let result='Copied';
-      try { await navigator.clipboard.writeText(value); } catch (_) { result='Copy failed'; }
-      button.textContent=result; clearTimeout(button.timer); button.timer=setTimeout(()=>{button.textContent=label;},1500);
+      button.textContent=await writeClipboard(value) ? 'Copied' : 'Copy failed';
+      clearTimeout(button.timer); button.timer=setTimeout(()=>{button.textContent=label;},1500);
     });
     return button;
+  }
+  // Below the text box, Refine setup and Last original share one row: a toggle opens its own panel
+  // below the row and closes the other; null closes both.
+  const EXTRAS={setup:'setup',original:'original-panel'};
+  function setExtra(open) {
+    for (const [key,panel] of Object.entries(EXTRAS)) {
+      $(panel).hidden=key !== open; $(key+'-toggle').setAttribute('aria-expanded',String(key === open));
+    }
+  }
+  // Last original → Copy: the whole original in one tap, instead of iOS's select-and-drag.
+  async function copyOriginal() {
+    const button=$('original-copy'), text=$('original').value;
+    button.textContent=!text ? 'Nothing yet' : await writeClipboard(text) ? '✓ Copied' : 'Copy failed';
+    clearTimeout(button.timer); button.timer=setTimeout(()=>{button.textContent='Copy';},1500);
   }
   // The desktop inspector's three reading states per region, as one switch: Readable = Pretty JSON +
   // Readable text, Pretty = Pretty JSON only, Raw = the exact stored text. Page-wide, like the desktop's.
@@ -965,16 +987,13 @@ const phoneManager = (() => {
   }
   function renderJournals() {
     const releases=$('release'); releases.replaceChildren();
-    const lines=[];
     for (const op of state.journals.values()) {
-      lines.push((op.target.title || op.target.executionId)+' · '+op.messageUuid+' · '+(op.note || op.state));
       if (op.target.executionId === state.selected && !['settled','refused','released'].includes(op.state) && Date.now()-op.createdAt >= 30000) {
         const link=document.createElement('a'); link.href='#'; link.textContent='I checked — release it';
         link.addEventListener('click',e=>{e.preventDefault();releaseSend(op.messageUuid);});
         const p=document.createElement('p'); p.append(document.createTextNode('Send '+op.messageUuid.slice(0,8)+' is unresolved. Check the conversation, then '),link); releases.append(p);
       }
     }
-    $('receipts').textContent=lines.join('\n');
     $('unreadable').replaceChildren();
     for (const [key,raw] of state.badJournals) {
       const details=document.createElement('details'), summary=document.createElement('summary'), text=document.createElement('textarea');
@@ -1194,7 +1213,7 @@ const phoneManager = (() => {
     if (!transcription.trim()) return notice('The selection is empty; text kept.');
     if (!registered(t)) return notice('Choose a Manager for its conversation context; text kept.',true);
     const p=provider(), apiKey=setting('refine_'+p+'_api_key','').trim();
-    if (!apiKey) { $('setup').open=true; $('key').focus(); return notice('Enter or import your Refine key. Reading and Send need no key.'); }
+    if (!apiKey) { setExtra('setup'); $('key').focus(); return notice('Enter or import your Refine key. Reading and Send need no key.'); }
     const backupNote=retainOriginal(original), controller=new AbortController(); state.refineAbort=controller; $('refine').textContent='Cancel'; $('refine').dataset.busy='true';
     notice('Reading this Manager’s context…'+(backupNote ? ' '+backupNote : ''));
     try {
@@ -2071,7 +2090,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
   // ]
   async function phoneStart() {
     try {
@@ -2082,6 +2101,8 @@ const phoneManager = (() => {
     restoreJournals(); restoreControls(); showSetup(); fitDraft(); setMaximized(null);
     wirePasteSelection();
     $('paste').addEventListener('click',phonePaste);
+    for (const key of Object.keys(EXTRAS)) $(key+'-toggle').addEventListener('click',()=>setExtra($(EXTRAS[key]).hidden ? key : null));
+    $('original-copy').addEventListener('click',()=>void copyOriginal());
     for (const view of PHONE_VIEWS) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
     $('usage-refresh').addEventListener('click',()=>void phoneReadUsage(true));
     for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));

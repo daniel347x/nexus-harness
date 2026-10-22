@@ -528,7 +528,7 @@
     check('text maximize fills the screen with the same edit box and compact four-action row, hiding picker/settings/chat',api.state.maximized==='draft'&&
       box===mountedBox&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&el('draft-max').getAttribute('aria-pressed')==='true'&&
       el('composer').getBoundingClientRect().height>=w.innerHeight-1&&box.clientHeight>w.innerHeight-100&&
-      w.getComputedStyle(el('chat')).display==='none'&&!el('managers').getClientRects().length&&!el('setup').getClientRects().length&&!el('views').getClientRects().length&&
+      w.getComputedStyle(el('chat')).display==='none'&&!el('managers').getClientRects().length&&!el('extras-bar').getClientRects().length&&!el('views').getClientRects().length&&
       d.activeElement===box&&
       el('actions').querySelectorAll('button').length===4&&el('actions').getBoundingClientRect().bottom<=w.innerHeight);
     phoneFixture.viewport.height=540;phoneFixture.viewport.offsetTop=20;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
@@ -550,7 +550,7 @@
     el('draft-max').click();
     check('restoring drops the margin and the panel scroll',!margin.getClientRects().length&&composer.scrollTop===0&&w.getComputedStyle(composer).overflowY==='visible');
     check('the same minimize icon restores the combined view without changing draft or range',api.state.maximized===null&&box.value==='Maximize keeps this exact draft 雪'&&
-      box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&w.getComputedStyle(el('chat')).display!=='none'&&el('setup').getClientRects().length>0);
+      box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&w.getComputedStyle(el('chat')).display!=='none'&&el('extras-bar').getClientRects().length>0);
     // The combined view's keyboard shell and thumb strip. While the text box has focus the document never scrolls (under the iOS
     // keyboard a scrolling document moves the viewport, and round 1's fixed strip, chasing it, shook): a fixed shell over the
     // visible screen scrolls inside instead, and the strip is part of that shell.
@@ -558,7 +558,7 @@
     check('the combined view has no thumb strip while the text box is not focused, and the page is an ordinary scrolling document',d.activeElement!==box&&!jThumb.getClientRects().length&&
       w.getComputedStyle(jShell).position==='static'&&w.getComputedStyle(jView).overflowY==='visible'&&w.getComputedStyle(d.body).overflowY!=='hidden');
     box.focus();await sleep(20);
-    const jTr=jThumb.getBoundingClientRect(),jTx=jTr.left+jTr.width/2,jCovered=['views','glare','managers','new','chat-max','conversation','draft','actions','draft-max','setup']
+    const jTr=jThumb.getBoundingClientRect(),jTx=jTr.left+jTr.width/2,jCovered=['views','glare','managers','new','chat-max','conversation','draft','actions','draft-max','extras-bar']
       .filter(id=>el(id).getBoundingClientRect().right>jTr.left+.5),jHit=d.elementFromPoint(jTx,jTr.top+jTr.height/2);
     check('focused: a thumb-wide strip on the right edge over the whole visible screen, beside the chat, the text box, its buttons and setup, covering none of them'+(jCovered.length?' [covers '+jCovered+']':'')+
       ' ['+[jTr.left,jTr.width,jTr.right,d.documentElement.clientWidth,jTr.top,jTr.height,w.innerHeight,jConv.getBoundingClientRect().right,jConvRight,jHit?.id].map(v=>typeof v==='number'?Math.round(v):v)+']',
@@ -822,6 +822,21 @@
     check('Refine validates a 50 KiB selected-Manager context and retains full original',phoneFixture.contexts.at(-1).budgetBytes==='51200'&&phoneFixture.contexts.at(-1).targetRef===A.targetRef&&
       el('original').value==='  alpha bravo charlie one two three buildContext  \n'&&phoneFixture.store.get('pane_m_v1:original')===el('original').value);
     check('completed Refine lights a persistent subtle editor ring',box.classList.contains('m-refined')&&w.getComputedStyle(box).boxShadow!=='none');
+    // Below the text box: Refine setup and Last original share one row of toggles; Send receipts are gone.
+    const xSet=el('setup-toggle'),xOrig=el('original-toggle'),xRow=()=>[xSet,xOrig].map(b=>b.getBoundingClientRect());
+    check('below the text box: Refine setup and Last original are one row of two closed toggles, and no Send receipts',xRow()[0].height>0&&
+      Math.abs(xRow()[0].top-xRow()[1].top)<1&&xRow()[0].right<=xRow()[1].left&&el('setup').hidden&&el('original-panel').hidden&&
+      !el('receipts')&&!/receipt/i.test(el('extras').textContent));
+    xOrig.click();
+    check('Last original opens its panel below the row',!el('original-panel').hidden&&el('setup').hidden&&xOrig.getAttribute('aria-expanded')==='true'&&
+      el('original-panel').getBoundingClientRect().top>=xRow()[1].bottom&&Math.abs(xRow()[0].top-xRow()[1].top)<1);
+    xSet.click();
+    check('opening Refine setup closes Last original',!el('setup').hidden&&el('original-panel').hidden&&xSet.getAttribute('aria-expanded')==='true'&&xOrig.getAttribute('aria-expanded')==='false');
+    xOrig.click();phoneFixture.clipboardWrites.length=0;el('original-copy').click();
+    await until(()=>phoneFixture.clipboardWrites.length===1&&el('original-copy').textContent==='✓ Copied');
+    check('Copy puts the whole last original on the clipboard and says ✓ Copied',phoneFixture.clipboardWrites[0]==='  alpha bravo charlie one two three buildContext  \n');
+    phoneFixture.clipboardWrites.length=0;xOrig.click();
+    check('tapping the open toggle closes it again',el('original-panel').hidden&&el('setup').hidden&&xOrig.getAttribute('aria-expanded')==='false');
     const before=phoneFixture.posts.length;
     await click('send',()=>!api.state.sending&&box.value==='');
     const sent=phoneFixture.posts.at(-1),body=sent.body;

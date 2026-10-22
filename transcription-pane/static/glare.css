@@ -37,7 +37,7 @@
 }
 
 /* 2 · /m: its literal greys, then its small print (the large controls and the 16px inputs keep their size) */
-:root[data-glare="on"] :is(.m-io-label, #m-extras summary) { color: #f4f6fa; }
+:root[data-glare="on"] :is(.m-io-label, #m-extras summary, .m-extra-toggle, .m-extra-head) { color: #f4f6fa; }
 :root[data-glare="on"] :is(.m-section, .rv-cap strong, .m-tune-label) { color: #dde3ec; }
 :root[data-glare="on"] #m-tune-model-name { color: #fff; }
 :root[data-glare="on"] .m-tool-preview .m-k { color: #c9d1dc; }
@@ -66,7 +66,7 @@
 :root[data-glare="on"] .m-meters:empty::before { font-size: 14px; }
 :root[data-glare="on"] .m-viewer-role { font-size: 13px; }
 :root[data-glare="on"] :is(#m-status, #m-release, #m-tune-note, #m-tune-status) { font-size: 14.5px; }
-:root[data-glare="on"] :is(#m-readonly, #m-extras p, #m-setup-status, #m-receipts) { font-size: 15px; }
+:root[data-glare="on"] :is(#m-readonly, #m-extras p, #m-setup-status) { font-size: 15px; }
 
 /* 3 · the Programs sidebar (the frame's page): its row text, the sizes it sets literally, its faded controls, its glance */
 :root[data-glare="on"] body.phone-programs { --side-fs: 15px; }

@@ -257,9 +257,19 @@ button:disabled { opacity: .5; cursor: default; }
 #m-extras { display: flex; flex-direction: column; gap: 4px; padding-top: 4px; }
 #m-extras details { border-top: 1px solid var(--line); padding: 8px 0 2px; }
 #m-extras summary { cursor: pointer; color: #c0cee2; }
+/* Refine setup · Last original: two toggles on one row; the open one's panel follows the row. */
+#m-extras-bar { display: flex; gap: 6px; border-top: 1px solid var(--line); padding-top: 6px; }
+.m-extra-toggle { flex: 1 1 0; min-width: 0; padding: 5px 8px; font-size: 14px; color: #c0cee2; background: transparent; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-extra-toggle::after { content: " ▸"; color: var(--dim); }
+.m-extra-toggle[aria-expanded="true"] { border-color: #91baff; background: #283d5b; color: #fff; }
+.m-extra-toggle[aria-expanded="true"]::after { content: " ▾"; }
+.m-extra-panel { padding: 2px 0; }
+.m-extra-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0 4px; font-size: .875rem; color: var(--dim); }
+.m-extra-head button { flex: none; }
+#m-original { display: block; width: 100%; }
 #m-extras p { margin: 7px 0; font-size: .875rem; }
 #m-extras label { display: block; margin-top: 8px; }
-#m-setup-status, #m-receipts { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .875rem; }
+#m-setup-status { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .875rem; }
 #m-extras textarea { resize: vertical; }
 textarea[readonly] { background: #181e2a; }
 

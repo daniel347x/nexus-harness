@@ -1613,8 +1613,8 @@ subagent or OpenCode session) opens read-only from **Programs** (see *Reading ot
 the top (each button keeps a thumb-sized minimum width, so later views slide the row sideways
 rather than squeezing it) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
-conversation filling the middle, and the text box with its four buttons at the bottom. Refine
-setup, Last original and Send receipts are one scroll below.
+conversation filling the middle, and the text box with its four buttons at the bottom. One scroll
+below, **Refine setup** and **Last original** share one row of toggles; each opens its panel below the row.
 
 **Outdoor glare mode: tap ☀.** For reading in the sun: every dim grey on every view turns bright,
 near white, and the small print grows (role labels and times, tool names and previews, status lines,
@@ -1856,7 +1856,7 @@ settings**, **Teams message break** and **Strip diagnostics**. It closes on a ch
   passage stays selected, as on the desktop. A green ring (your colour, with one short glow
   pulse) around the text box signals that Refine updated it; tapping Refine again or Send clears
   the ring.
-  **Last original** holds the full untrimmed original as selectable read-only text for recovery.
+  **Last original** holds the full untrimmed original as read-only text for recovery; its **Copy** copies all of it.
   A failed context read is shown; tap Refine again to retry, never silently run without it.
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
   Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.
@@ -1869,7 +1869,7 @@ settings**, **Teams message break** and **Strip diagnostics**. It closes on a ch
   after about 30 seconds, look at the conversation, then use **I checked — release it**. This
   conditional link records your disposition and preserves the original, making no POST; any
   later press of Send is a genuinely new message. Unreadable journal records are shown as
-  copyable raw text and set aside without holding Send. **Send receipts** retains the outcomes.
+  copyable raw text and set aside without holding Send.
 - **⋯ → What Refine sends** is the desktop's Refine-context View on a full-screen sheet. It reads
   this Manager's conversation context as Refine does (the same 50 KiB read and checks) and opens
   scrolled to the bottom. **Context** shows the chat history, then the unselected draft before

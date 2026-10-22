@@ -109,9 +109,13 @@
         </section>
       </div>
       <section id="m-extras" aria-label="Refine setup and recovery">
-        <details id="m-setup">
-          <summary>Refine setup (only Refine needs a key)</summary>
-          <p>Saved in this browser. Reading and Send already work. Paste your PC settings below to bring your key, model and dictionary here.</p>
+        <!-- One row of two toggles; the open one's panel shows below the row, one at a time. -->
+        <div id="m-extras-bar">
+          <button id="m-setup-toggle" type="button" class="m-extra-toggle" aria-expanded="false" aria-controls="m-setup">Refine setup</button>
+          <button id="m-original-toggle" type="button" class="m-extra-toggle" aria-expanded="false" aria-controls="m-original-panel">Last original</button>
+        </div>
+        <div id="m-setup" class="m-extra-panel" hidden>
+          <p>Only Refine needs a key, saved in this browser. Reading and Send already work. Paste your PC settings below to bring your key, model and dictionary here.</p>
           <label for="m-provider">Provider</label>
           <select id="m-provider"><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="deepinfra">DeepInfra</option></select>
           <label for="m-key">API key</label><input id="m-key" type="password" autocomplete="off">
@@ -120,9 +124,12 @@
           <label for="m-dictionary">Dictionary (JSON array of spellings)</label><textarea id="m-dictionary" rows="3" spellcheck="false"></textarea>
           <label for="m-import">Import settings JSON (contains your API key)</label><textarea id="m-import" rows="3" autocapitalize="none" spellcheck="false" placeholder="Paste the PC export; leaving this field imports it"></textarea>
           <div id="m-setup-status" role="status"></div>
-        </details>
-        <details id="m-original-details"><summary>Last original (copy to recover)</summary><textarea id="m-original" rows="5" readonly aria-label="Full last original"></textarea></details>
-        <details><summary>Send receipts</summary><div id="m-receipts"></div></details>
+        </div>
+        <div id="m-original-panel" class="m-extra-panel" hidden>
+          <div class="m-extra-head"><span>The full original before Refine, to recover</span>
+            <button id="m-original-copy" type="button" class="m-small" title="Copy the whole last original">Copy</button></div>
+          <textarea id="m-original" rows="5" readonly aria-label="Full last original"></textarea>
+        </div>
         <div id="m-unreadable"></div>
         <!-- ⋯ → Strip diagnostics: the recorded log, also here to select and copy by hand. -->
         <details id="m-strip-log-box" hidden><summary>Strip diagnostics</summary><textarea id="m-strip-log-text" rows="8" readonly spellcheck="false" aria-label="Thumb strip diagnostics"></textarea></details>
