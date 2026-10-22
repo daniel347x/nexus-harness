@@ -1383,7 +1383,15 @@ without a model, conversation, SDK installation or daemon restart. POST JSON
 subtree, Dock, tags/symbols or saved formal render specification. `kind:"estate"`
 uses the daemon's estate output, including its headings. Optional view overrides are
 `headings_only`, `sort_by`, `sort_direction`, `recent`, `recent_by`, `ancestor_notes`;
-direction requires explicit `created`/`modified` sorting. Returned Markdown is unchanged;
+direction requires explicit `created`/`modified` sorting. A parcel may also ask
+`include_rows: true` (never an estate): the reply then adds the daemon's own `rows` (its modal
+row authority's canonical rows: `uuid`, `ancestor_path`, `occurrence`, `depth`, `name`, times)
+and the resolved `render_spec`, forwarded unchanged beside the same Markdown; `bytes` still counts
+the Markdown only, and the 16 MiB wire limit covers the whole reply. A daemon from before
+`include_rows` refuses it with a structured `forbidden_parameter` naming it: the bridge renders once
+more without only that option and answers document-only (no rows), with no remembered capability,
+so the daemon's upgrade shows on the next render. Other errors (a stale row focus included) stay
+errors. Returned Markdown is unchanged;
 `renderedAt` is render completion time, **not** the age of the daemon's cache export.
 `GET /api/glimpse/catalog` returns groups/favorite Docks, keeping partial results if an
 inventory fails. Manual handles remain usable with an empty catalog. Only an explicit
@@ -1425,8 +1433,9 @@ do not restart the daemon, OpenCode, Claude host or extension for this bridge.
 extension's Markdown dock does, by the same code: `static/glimpse.html` loads the extension's own
 `/nexus-md/` files (marked 15, KaTeX and its initializer, `glimpse-md-render.js/.css`) and paints
 `GlimpseMd.toHtml`'s HTML straight into the page (raw note HTML stays live; no sanitizer, no frame
-around the document). `glimpse.js` holds only the request, the returned Markdown and the view/find
-state; it reads only the bridge routes above. No key, setup or model call.
+around the document). `glimpse.js` holds only the request, the returned Markdown with the daemon's
+rows and render spec, and the view/find state; it reads only the bridge routes above. No key, setup
+or model call.
 Open it from the desktop pane's **📄 View** link (a new tab; dictation stays put) or
 `http://127.0.0.1:9911/glimpse.html`, or on the phone as `/m`'s **View** tab (below).
 
@@ -1449,6 +1458,18 @@ Open it from the desktop pane's **📄 View** link (a new tab; dictation stays p
 - The status line names the document and says *Rendered at ‹time› · daemon cache snapshot* with
   the applied options and its size: the render time, not the cache's age. A failed render keeps the
   previous document, labelled *Last successful*, with the error in plain words.
+- **Rows** (above the document): the dock's row list, its table of contents, painted by the
+  extension's own `GlimpseMd.renderRowList` from the daemon's rows: the same names, indent, guides,
+  order, hover times and day lines (under a date sort) as the dock. **Tap a row** to read that
+  occurrence alone: the held render spec goes back to the daemon with only its focus set to the row
+  (a repeated node's other occurrence is its own row), and the whole list returns with it, the tapped
+  row marked. Options and Full then apply to the chosen document again; Refresh repeats the focused
+  view. The region folds to one line; on a phone it scrolls inside a short band so the document stays
+  readable. Past 200 rows it shows the first 200 with *Showing 200 of N rows* and **Show all** (and
+  back), display only: every row is painted and held, nothing is fetched. The phone shows no
+  📘/bullet/halo icons: those come from Workflowy's live page, which the daemon's rows do not carry.
+  An estate has no list; a daemon or renderer checkout from before the row list shows the document
+  alone, as before.
 - A document past 200 top-level blocks mounts the first 200 with *Showing 200 of N blocks* and
   **Show all**, which adds the rest in batches; Source holds every byte; tables, code and formulas
   scroll inside the document, never the page.
@@ -1459,6 +1480,10 @@ Open it from the desktop pane's **📄 View** link (a new tab; dictation stays p
 - **Activation:** a page reload once the pane serves the landed files; `pane-glimpse.json` must
   point at a NEXUS checkout that has `glimpse-md-render.js` (tonight the B1 worktree, a local
   setting only). After Dan merges NEXUS, point it back at main (or remove it) and restart the pane.
+  The row list needs a daemon with `include_rows` (Dan merges the NEXUS branch and restarts the
+  Workflowy MCP daemon; the extension reload is for the dock itself) and a pane serving this page
+  (the guarded pane restart, then a page reload); nothing to configure. Until the daemon is restarted,
+  View is the document alone, without an error.
   Evidence so far is offline Chrome fixtures; the iPhone and the live daemon are Dan's first try.
 
 ### Remote Claude access through Tailscale Serve (optional; OFF by default)
@@ -1915,7 +1940,13 @@ Node/Subtree/Dock presets, Parcel/Estate specs, options), the compact phone defa
 `GlimpseMd.toHtml`, raw HTML (an inline handler included) straight in, table/code/math/money/entities, Source find
 (count, wrap, the grammar's errors), Copy MD whole, Refresh vs Refresh cache, last successful after a no-tab error,
 the newest choice winning, the 200-block bound and Show all, 390/375 px and wide, glare following, a partial or failed
-catalog and a missing renderer file. `glimpse-view.test.cjs` checks the same controller offline in a VM.
+catalog and a missing renderer file; and the row list from the daemon's real `include_rows` replies
+(`tests/fixtures/glimpse-rows/`, recorded from S1's code): painted by the real `renderRowList` (spied, never replaced),
+its row DOM equal to the extension's row oracle (case `canonical-no-icons`, America/New_York), no icons, a tap's exact
+focused spec, a repeated node's two occurrences, taps A/B answered in both orders, a failed tap's labelled snapshot, an
+old daemon's late reply, old→new daemon, the 200-row bound and Show all without a request, fold, 390/375 px and wide,
+touch-only taller rows and glare on the painter's inline day labels. `glimpse-view.test.cjs` checks the same controller
+offline in a VM, the row list and its race matrix included.
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html`, `/api/usage` and
 `/api/opencode/{events,tool-record}` accepted with the configured Serve headers and refused with remote
 OFF or foreign headers, plus the usage cache's single-flight and gap; `test_opencode_conversation_api.py`
@@ -1929,7 +1960,8 @@ refined passage, each maximize view, the ⋯ menu, What Refine sends in both mod
 form (folded and open) and the new Manager selected, the model/thinking sheet, Context, Programs before, after one and after
 two taps of its control, and three sessions viewed read-only (a Conductor, a worker's open tool, an
 OpenCode helper), a busy worker's open glance and its ⤢ Large sheet, and the View tab (`glimpse`: a Dock after Full;
-`glimpse-compact`: its cold headings-only default; `glimpse-source`: Source with find; `glimpse-large`: a large group at its
+`glimpse-compact`: its cold headings-only default; `glimpse-rows`: its row list by modified with a row tapped;
+`glimpse-source`: Source with find; `glimpse-large`: a large group at its
 200-block bound; `glimpse-wide`: the page on its own, run with `--size 1280,900`) on the actual View page and the extension's
 shared renderer, from the offline fixture
 `phone-ui-demo.html`. Any of them also runs as `glare-‹view›` (the ☀ tapped first): the default set adds thirteen, and every
