@@ -1360,6 +1360,51 @@ accepts same-origin pane JSON only and does not expose a general browser-control
 CodeNomad, restart the pane server with `start.sh restart` (it waits until no Send/Refine is in flight), and
 reload the pane. No OpenCode/proxy restart is needed.
 
+### NEXUS document view bridge
+
+The pane's `/api/glimpse/render` reads through the existing NEXUS daemon render funnels,
+without a model, conversation, SDK installation or daemon restart. POST JSON
+`{"kind":"parcel","value":{"node":"<handle>"}}` for a node, or use a group,
+subtree, Dock, tags/symbols or saved formal render specification. `kind:"estate"`
+uses the daemon's estate output, including its headings. Optional view overrides are
+`headings_only`, `sort_by`, `sort_direction`, `recent`, `recent_by`, `ancestor_notes`;
+direction requires explicit `created`/`modified` sorting. Returned Markdown is unchanged;
+`renderedAt` is render completion time, **not** the age of the daemon's cache export.
+`GET /api/glimpse/catalog` returns groups/favorite Docks, keeping partial results if an
+inventory fails. Manual handles remain usable with an empty catalog. Only an explicit
+`POST /api/glimpse/cache-refresh` with `{}` refreshes that cache; attempts (including
+failed ones) are limited to one per 30 seconds. Ordinary Render/Refresh never does it.
+
+Keep a Workflowy tab with the NEXUS extension open on the PC for groups, Docks and
+symbols. Without it the diagnostic says: “Open a Workflowy tab with the NEXUS extension
+on the PC; groups/Docks/symbols need its settings. Raw node/subtree works without it.”
+Raw node/subtree reads have no tab-health or catalog prerequisite. Connection URL and
+bearer-token lookup come from `scripts/oc_view.py`; credentials remain on the server.
+These APIs, `/glimpse.html`, `/glimpse.js`, `/glimpse.css` and all `/nexus-md/` files use
+the same loopback/opt-in Serve origin policy described below, with no cross-origin preflight.
+
+`/nexus-md/` serves the extension's **actual files**, not copies or the pane chat's marked18:
+`glimpse-md-render.js/.css`, marked15, the KaTeX initializer/overrides and KaTeX JS/CSS/fonts.
+At startup, `~/.config/opencode-companion/pane-glimpse.json` may select their checkout:
+
+```json
+{"nexus_checkout":"/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools-wt-paneviews"}
+```
+
+That is tonight's B1 worktree setting; merging NEXUS first is unnecessary. **Absent file**
+defaults to `/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools`.
+Invalid configuration names its file/reason and stops startup rather than silently
+selecting another checkout. Missing renderer assets name the checkout/file and say
+“set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane”.
+There is no local renderer or marked18 fallback. After NEXUS is merged, the setting can
+point to main (or be removed) before another pane restart.
+
+**Activation:** set this local, uncommitted JSON setting, then run
+`bash transcription-pane/start.sh restart` from the companion checkout, **in the background**
+from an active Manager turn so the existing quiet gate can proceed when that turn ends.
+Reload the View page after its browser files are available. This restarts only the pane;
+do not restart the daemon, OpenCode, Claude host or extension for this bridge.
+
 ### Remote Claude access through Tailscale Serve (optional; OFF by default)
 
 The pane still binds only to `127.0.0.1:9911`. To reach its guarded Claude APIs, `/sessions`
