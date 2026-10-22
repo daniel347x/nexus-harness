@@ -134,9 +134,10 @@
     await until(()=>posts().length===1&&!api.state.sending);
     check('actual Ctrl+Enter posts exact entire Unicode multiline original and trimmed submission',posts()[0].body.original===original&&posts()[0].body.submitted===original.trim());
     check('browser journal and full recovery original exist BEFORE POST',inert.durability[0].saved?.messageUuid===posts()[0].body.messageUuid&&inert.durability[0].saved?.original===original&&inert.durability[0].originals[0]?.text===original);
-    check('accepted alone keeps unchanged dictation draft',box.value===original&&!lastReceipt().acknowledged&&/accepted/i.test(el('claude-send-receipt').textContent));
+    check('accepted alone keeps unchanged dictation draft, and Send stays locked until its ACK',box.value===original&&!lastReceipt().acknowledged&&/accepted/i.test(el('claude-send-receipt').textContent)&&
+      el('send-btn').disabled);
     await ack();
-    check('matching UUID/text acknowledgement clears only unchanged draft',box.value===''&&inert.store.get(api.K.draft)==='');
+    check('matching UUID/text acknowledgement clears only unchanged draft and opens Send again',box.value===''&&inert.store.get(api.K.draft)===''&&!el('send-btn').disabled);
     check('ACK retains exact full original and last-sent submission',api.readOriginals().some(e=>e.text===original)&&inert.store.get(api.K.lastSent)===original.trim());
     Object.assign(lastReceipt(),{started:true,status:'started'});await api.pollClaudeManager();
     check('started is shown distinctly from accepted and acknowledged',/started yes/i.test(el('claude-send-receipt').textContent));
@@ -159,6 +160,7 @@
     inert.failStore=null;await api.pollClaudeManager();
     check('safe cleared-draft retry requires only receipt observation, not Send',box.value==='');
     draft('deferred POST original');inert.deferSend=true;const deferredSend=api.sendClaude();await until(()=>!!inert.releaseSend);
+    check('Send is locked from the press while its POST is still out',el('send-btn').disabled&&api.state.sending);
     draft('new words during POST response');Object.assign(lastReceipt(),{written:true,acknowledged:true,status:'acknowledged'});inert.releaseSend();await deferredSend;inert.deferSend=false;inert.releaseSend=null;
     check('late successful POST ACK cannot clear draft edited during HTTP await',box.value==='new words during POST response');
     draft('backend change during POST response');inert.deferSend=true;const switchedSend=api.sendClaude();await until(()=>!!inert.releaseSend);

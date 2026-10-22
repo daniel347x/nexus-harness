@@ -1281,7 +1281,10 @@ no xhigh, so it is sent as high). OpenRouter `reasoning.effort` and DeepInfra `r
 max (OpenRouter maps a level a model lacks to its nearest); the per-family clamp only reshapes low/medium/high. On
 OpenRouter, xhigh/max reserve about 95% of the output cap for reasoning, so raise the cap there or expect a visible
 limit failure. The PC's initial Refine deadline is 2 min, 4 min at xhigh and 6 min at max (+30s still adds); the phone
-has no deadline. Higher levels think longer and cost more: thinking tokens bill as output.
+has no deadline. Higher levels think longer and cost more: thinking tokens bill as output. So a Refine that completes at
+xhigh or max adds a small red line beneath its completion status, *Reminder: you are currently set to max* (or *… extra
+high*), on the desktop and the phone alike (`opcRefineCore.thinkingReminder`); the next status replaces it, and high or
+lower adds nothing.
 
 **Anthropic direct now requests `stream: true` internally**, including older Claude models. SSE is buffered in
 memory, **never streamed into the box or result clipboard**. Only a completed message with closed content blocks,
@@ -1890,13 +1893,17 @@ The combined view has the same way out over the whole screen. While the text box
 keyboard is up), the page stops scrolling as a document: it becomes a frame over exactly the
 visible screen that scrolls inside (the views, the chat one screen tall, the text box and its
 buttons, the setup below and some extra room), and a thumb-wide strip runs down its right edge; the
-content narrows so the strip covers nothing. The frame comes on in the task after the text box
-gains focus, never inside the focus event: a tap places its caret after that event, at the
-finger's point in the layout as it is then (WebKit), so narrowing the box first rewrapped its text
-under the finger and the caret landed lines above the tap. Narrowed or widened, the box keeps its
-text where it was (at its end when the caret or its scroll was there). The frame opens with the
-text box and its buttons at the bottom of the screen and keeps them there as the keyboard settles
-or the box grows. A drag on
+content narrows so the strip covers nothing. The frame moves nothing under the finger of the tap
+that opens it, whenever iOS places that tap's caret (after the focus event, at the finger's point
+in the layout as it is then): the text box's text keeps its width, because outside the frame the
+box's right padding already holds the room the strip takes (the cost: the text wraps a strip's
+width, about 42 px, short of the box's right edge even with the keyboard down), and the box stays
+exactly where it was on the screen. Once the keyboard resizes the frame, the text box and its
+buttons go to the bottom of the screen and stay there as the keyboard settles or the box grows. A
+finger on one of the text box's buttons (Paste, Refine, ⋯ and its items, Send, maximize) holds the
+frame still until that tap's click: a taller status line, the keyboard resizing or the box losing
+focus waits until the click has landed (or the touch was cancelled, or the next touch lands
+elsewhere), so a tap on Refine with the keyboard up lands on Refine. A drag on
 the strip is one continuous scroll through the whole view: toward the top it brings the chat up to
 fill the screen, then scrolls the conversation's history up to its oldest loaded message, then
 shows the rows above; toward the bottom the same in reverse, back to the newest message and the
@@ -1942,15 +1949,19 @@ settings**, **Teams message break** and **Strip diagnostics**. It closes on a ch
   **Last original** holds the full untrimmed original as read-only text for recovery; its **Copy** copies all of it.
   A failed context read is shown; tap Refine again to retry, never silently run without it.
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
+  Completed at xhigh or max, it adds the red thinking reminder under its status line (see *Thinking levels*).
   Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.
 - **Send** needs no Refine key. It reconnects a sleeping Manager on this deliberate press and
   sends once; a Manager busy with its own turn receives a host steer at its next tool step.
   Settings-unverified is a note, not a Send blocker. The phone saves and reads back its exact
   UUID/original/submitted/identity journal before one POST. A lost reply queries that receipt
   only, never resends. Only an exact ACK (or durable queued steer) clears unchanged text for
-  the same Manager; exact delivered text restored after a reload can clear too. If still stuck
-  after about 30 seconds, look at the conversation, then use **I checked — release it**. This
-  conditional link records your disposition and preserves the original, making no POST; any
+  the same Manager; exact delivered text restored after a reload can clear too. The button stays
+  disabled from the press until that Send is settled (its exact ACK, a busy Manager's steer
+  delivered, a refusal, or a failure before the POST), so a second tap can never send it twice; a
+  reload restores the lock from the journal. If still stuck after about 30 seconds, look at the
+  conversation, then use **I checked — release it** under the status line, the lock's way out.
+  This conditional link records your disposition and preserves the original, making no POST; any
   later press of Send is a genuinely new message. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send.
 - **⋯ → What Refine sends** is the desktop's Refine-context View on a full-screen sheet. It reads
@@ -2028,7 +2039,9 @@ output and a Markdown body with Rendered/Source, sanitizing, a selection deferri
 scrolling inside the reader, never the page; the recorded Diff first in the opened bar with its line numbers,
 colors, Wrap, layout, shell/pending/none states, Show all and its reader stopped when the bar goes), thinking, ↓ Latest,
 the growing text box, all four real buttons (Paste placement and selection included), selection
-Refine → journaled Send → exact clear, failure/cancel/edit safety, uncertain receipt-only
+Refine → journaled Send → exact clear, the red thinking reminder at max and xhigh (none at high or below), Send locked
+from the press through the POST to the exact ACK (a second tap sending nothing; a refusal, the release and a reload's
+receipt unlocking it), failure/cancel/edit safety, uncertain receipt-only
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
 the ⋯ menu with read-only Re-check and What Refine sends (opened at the bottom, the draft panes,
 a Full prompt equal to the request Refine then sends, a failed context read), the three maximize
@@ -2037,7 +2050,9 @@ fixed frame that follows the visual viewport and opens at home, the chat one scr
 grip; one continuous drag from home up through the conversation's history to its oldest message and the rows above, and back,
 each part handing over to the next exactly; a small drag into the history ending following so a poll leaves it there; history
 scrolled by touch carried on from where it was; the strip, the frame and the document never moving; a viewport shift mid-drag
-not feeding back; a flick's glide, and a downward flick coming to rest at home; a tap blurring; ⋯ → Strip diagnostics recording
+not feeding back; a flick's glide, and a downward flick coming to rest at home; a tap blurring; a finger on a text-box
+button holding the shell still (a taller status line, a keyboard resize and a blur waiting for its click, which lands; a
+cancelled touch or a touch elsewhere letting go); ⋯ → Strip diagnostics recording
 and copying its log), the View tab (lazy, unsandboxed, loaded once,
 Chat and draft kept, only receipts/controls polled while shown) and the Context view (the sliding four-tab row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
@@ -2070,10 +2085,13 @@ read kept in place; pushing on to the very first message with every row on scree
 arriving meanwhile (earlier pages kept, the badge new); ↓ Latest letting them go and scrolling up reading them again; a
 byte-bounded page stepping on without a gap; ⤒ First paging down through the middle to the end and joining the live tail
 (its delta read next); and a turn opened from View paging both ways. `phone-caret.html` taps the actual `/m` text box for
-real at the end of a long draft scrolled to its end: the caret lands in the last paragraph; nothing narrows the box during
-the focus event (WebKit places the caret after it; Chrome resolves the click earlier and cannot show the jump itself, so this
-is the decisive check); then the shell comes on with the caret unmoved and the box still at its end (Chrome's scroll
-anchoring is off on the box there, as Safari has none).
+real at the end of a long draft scrolled to its end: the caret lands in the last paragraph, and nothing under the finger
+ever changes (iOS places the caret after the focus event, possibly later still; Chrome resolves the click earlier and cannot
+show the jump itself, so these are the decisive checks): the text column's width, the text's height and scroll and the box's
+place on the screen are the same at the focus (the shell already on), after it, after a real tap on the strip hides the
+keyboard, and for a real tap into the maximized editor; a ResizeObserver sees exactly two text widths in all (the combined
+view's and the maximized editor's). Chrome's scroll anchoring is off on the box and the page scrollbar takes no width there,
+as on iOS. `?app=`/`?css=` load another `m.js`/`m.css`: the code before this rule fails it.
 `handle-links.html` runs the actual `handle-links.js` on pane markup (prose from the actual message renderer under
 `sessions.css`, a tool-bar `<button>`, a `<summary>`, a `<pre>`, highlight.js tokens, a pressable row, a link, a text box):
 exactly the handles decorated, the rendered DOM unchanged, hits at each handle and none past a line's end, a click/tap
@@ -2197,7 +2215,7 @@ the 256 KiB per-side ceiling with Unicode-safe nearest-end cropping, selection e
 recovery/edit guards, saved prompt overrides, the formatting and emoji rules of the default prompt and both Refine
 entry points. The retained actual-markup `tests/refine-context.html` suite runs through `run_browser_checks.py` with
 inert history/provider transport and checks real textarea ranges, button focus, Alt+R/Alt+Shift+R, block order,
-replacement and recovery.
+replacement and recovery, and the red thinking reminder under the status at max and xhigh (none at medium or high).
 
 Inspector checks: `tests/tool-inspector.test.cjs` covers independent state, last-click/close/stale responses,
 streaming/terminal/error, full Unicode/falsy/empty/stub data, safe rendering, text selection/scroll/resize/copy,

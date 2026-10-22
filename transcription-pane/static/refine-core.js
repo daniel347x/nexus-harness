@@ -19,6 +19,10 @@
   // The Refine thinking choices, lowest first; the API's own names. Both routers accept xhigh/max in their enum
   // (OpenRouter maps a level a model lacks to its nearest), so the routed clamp below only reshapes low/medium/high.
   const THINK_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+  // A Refine completed at a costly level says so beneath its completion line (phone and desktop alike), so the
+  // setting is not left on by mistake; high and below say nothing.
+  const COSTLY_THINKING = Object.freeze({ xhigh: 'extra high', max: 'max' });
+  function thinkingReminder(level) { return Object.hasOwn(COSTLY_THINKING, level) ? 'Reminder: you are currently set to ' + COSTLY_THINKING[level] : ''; }
   function thinkClampFor(model, level) {
     const m = String(model || '').toLowerCase();
     if (/qwen/.test(m)) return level === 'high' ? 'xhigh' : level;
@@ -326,6 +330,6 @@
   }
 
   globalThis.opcRefineCore = Object.freeze({ buildRequest, callOnce, callWithRetry,
-    refineOutputPolicy, thinkClampFor, THINK_LEVELS, protectedBlock, responseText, incompleteResponse,
+    refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, protectedBlock, responseText, incompleteResponse,
     readAnthropicStream, estimateAnthropicCost });
 })();

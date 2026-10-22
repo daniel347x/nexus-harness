@@ -95,6 +95,18 @@
     await timedOut;
     check('browser interval enforces the live deadline and keeps the original', f.pending.signal.aborted && f.api.state.refineAbort === null && box.value === 'timeout original' && /timed out/.test(el('status').textContent) && f.requests.length === 9);
     check('deadline cases have no page errors', f.errors.length === 0);
+    // A Refine completed at xhigh or max: a red reminder beneath its status line (max costs real money); high and below, nothing.
+    f.deferProvider = false;
+    const thinkAt = async level => { w.localStorage.setItem('refine_think_level', level); box.value = 'reminder original'; box.setSelectionRange(0, 0);
+      await f.api.refine(); return el('status').querySelector('.think-warn'); };
+    check('a Refine at medium adds no reminder', !(await thinkAt('medium')) && /refined ✓/.test(el('status').textContent));
+    const maxWarn = await thinkAt('max'), warnStyle = w.getComputedStyle(maxWarn || d.body);
+    check('a Refine completed at max: beneath its “refined ✓” status, a red “Reminder: you are currently set to max” [' + [maxWarn?.textContent, warnStyle.color] + ']',
+      maxWarn?.textContent === 'Reminder: you are currently set to max' && el('status').firstChild?.textContent.startsWith('✨ refined ✓') && warnStyle.display === 'block' &&
+      warnStyle.color === 'rgb(255, 107, 107)' && f.requests.at(-1).reasoning?.effort === 'max');
+    check('at xhigh it reads “… extra high”, one line only', (await thinkAt('xhigh'))?.textContent === 'Reminder: you are currently set to extra high' &&
+      el('status').querySelectorAll('.think-warn').length === 1 && f.requests.at(-1).reasoning?.effort === 'xhigh');
+    check('at high, nothing', !(await thinkAt('high')) && /refined ✓/.test(el('status').textContent) && f.errors.length === 0);
   } catch (e) { checks.push({name:e.message, passed:false}); }
   window.testResults = {passed:checks.filter(x=>x.passed).length, failed:checks.filter(x=>!x.passed).length, checks};
   document.body.dataset.testPassed = String(testResults.failed === 0);

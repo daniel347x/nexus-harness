@@ -974,6 +974,12 @@ function showRefineRunning(ctrl) {
     el.style.color = s <= 30 && Math.floor(Date.now() / 500) % 2 ? 'var(--red)' : '';
   }, 250);
 }
+// Beneath a completed Refine's status line, at xhigh or max: the red reminder of that costly level; the next status replaces it.
+function remindThinking(level) {
+  const text = opcRefineCore.thinkingReminder(level), el = $('status');
+  if (!text || typeof el.append !== 'function') return;
+  const line = document.createElement('span'); line.className = 'think-warn'; line.textContent = text; el.append(line);
+}
 function restoreRefineButton(label) {
   $('refine-slot').innerHTML = '<button id="refine-btn" class="btn btn-refine">' + (label || '✨ Refine') + '</button>';
   const b = $('refine-btn');
@@ -985,7 +991,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); retain context and 256 KiB selection-side guards plus full-original recovery and apply only complete output into unchanged input.,
+//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); retain context and 256 KiB selection-side guards plus full-original recovery and apply only complete output into unchanged input; a completion at xhigh or max adds the red thinking reminder beneath its status.,
 // ]
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
@@ -1027,7 +1033,7 @@ async function refine() {
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
         (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context')), 'info');
-    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl);
+    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl), think = getThink();
     await revalidateRefineTarget(frozen, ctrl.signal, ctx);
     const cleaned = (res.text || '').replace(/\s+$/, '');
     if (!cleaned.trim()) throw incompleteResponse('empty text');
@@ -1038,6 +1044,7 @@ async function refine() {
     showCost(res.cost, res.estimated, Date.now() - t0);
     if (box.value !== full) {
       status('input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : '; clipboard unavailable'), 'err');
+      remindThinking(think);
       doneLabel = '⚠ Selection changed';
     } else {
       box.value = full.substring(0, a) + cleaned + full.substring(b); draftChanged();
@@ -1046,6 +1053,7 @@ async function refine() {
       const draftSaved = saveDraft();
       status('✨ refined ✓ · original in recovery' + (copied ? '' : ' · clipboard unavailable')
         + (draftSaved ? '' : ' · refined draft NOT saved; keep page open/save externally'), draftSaved ? 'ok' : 'err');
+      remindThinking(think);
       doneLabel = usingSel ? '✓ Replaced selection' : '✓ Refined';
     }
   } catch (err) {

@@ -605,6 +605,28 @@
     const jBg=()=>{const s=w.getComputedStyle(jThumb);return [(s.backgroundImage.match(/gradient/g)||[]).length,s.backgroundPosition,s.backgroundSize].join('|');},jBgAt=jBg();
     check('one strip, one grip: a single centred grip line, no divider or second zone ['+jBgAt+']',jBgAt.startsWith('1|')&&jBgAt.includes('50%')&&
       !jThumb.style.getPropertyValue('--m-thumb-split')&&jAtHome());
+    // A finger on one of the text box's buttons holds the shell still until its click. Dan's Refine tap with the keyboard up
+    // sometimes only hid the keyboard: the button moved (home keeping a taller status line or a resized keyboard, or the
+    // shell going off on a blur) between the touch and iOS's click, which iOS hit-tests where the finger lifts.
+    const hBtn=el('more'),hAt=()=>Math.round(hBtn.getBoundingClientRect().top*10)/10,hTop=hAt();
+    const hPtr=(type,target=hBtn)=>target.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:41,pointerType:'touch',isPrimary:true}));
+    hPtr('pointerdown');el('status').textContent='A Refine or Send note\nthree lines\ntall';
+    phoneFixture.viewport.height=600;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));await sleep(40);
+    const hMoved=hAt();box.blur();await sleep(20);hPtr('pointerup');await sleep(20);
+    check('held under the finger: a taller status line, the keyboard resizing the frame and a blur move nothing; the shell stays until the click ['+[hTop,hMoved,hAt()]+']',
+      hMoved===hTop&&hAt()===hTop&&d.body.dataset.thumb==='on'&&jThumb.getClientRects().length>0&&w.getComputedStyle(jShell).position==='fixed'&&d.activeElement!==box);
+    hBtn.click();
+    check('the click lands on the button touched (⋯ opens), and then what was held happens: the blur takes the shell away',!el('more-menu').hidden&&
+      d.body.dataset.thumb!=='on'&&!jThumb.getClientRects().length&&w.getComputedStyle(jShell).position==='static');
+    hBtn.click();el('status').textContent='';phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));w.scrollTo(0,0);
+    box.focus();await sleep(20);
+    check('focused again: the shell back, at home',d.body.dataset.thumb==='on'&&el('more-menu').hidden&&jAtHome());
+    hPtr('pointerdown',el('refine'));el('status').textContent='Two\nlines';await sleep(40);
+    const hHeld=jAtHome();hPtr('pointercancel',el('refine'));await sleep(20);
+    check('a cancelled touch (the finger scrolled instead) lets go at once: home is kept again ['+[hHeld,jAtHome()]+']',!hHeld&&jAtHome()&&d.activeElement===box);
+    hPtr('pointerdown',el('refine'));el('status').textContent='';await sleep(40);
+    const hHeld2=jAtHome();jConv.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerId:42,pointerType:'touch',isPrimary:true}));await sleep(20);
+    check('a touch elsewhere lets go of a hold whose click never came ['+[hHeld2,jAtHome()]+']',!hHeld2&&jAtHome()&&d.activeElement===box);
     // One continuous scroll through the whole view: a long conversation (tall rows), following at its newest message.
     const jTall=d.createElement('style');jTall.textContent='#m-messages > .m-row { min-height: 1200px; }';d.head.append(jTall);
     jConv.scrollTop=jConv.scrollHeight;jConv.dispatchEvent(new w.Event('scroll'));await sleep(20);
@@ -847,6 +869,20 @@
     check('Refine validates a 50 KiB selected-Manager context and retains full original',phoneFixture.contexts.at(-1).budgetBytes==='51200'&&phoneFixture.contexts.at(-1).targetRef===A.targetRef&&
       el('original').value==='  alpha bravo charlie one two three buildContext  \n'&&phoneFixture.store.get('pane_m_v1:original')===el('original').value);
     check('completed Refine lights a persistent subtle editor ring',box.classList.contains('m-refined')&&w.getComputedStyle(box).boxShadow!=='none');
+    // A Refine completed at xhigh or max says so in red beneath its line (max costs real money on Dan's key); high and below say nothing.
+    check('a Refine at medium thinking adds no reminder',el('status').textContent.startsWith('Refined.')&&!el('status').querySelector('.m-think-warn'));
+    const thinkAt=async level=>{el('thinking').value=level;el('thinking').dispatchEvent(new w.Event('change'));edit('  alpha bravo charlie one two three buildContext  \n');
+      await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));return el('status').querySelector('.m-think-warn');};
+    const maxWarn=await thinkAt('max'),warnStyle=w.getComputedStyle(maxWarn||d.body);
+    check('a Refine completed at max: beneath the usual Refined line, a small red “Reminder: you are currently set to max” ['+[maxWarn?.textContent,warnStyle.color,warnStyle.fontSize]+']',
+      el('status').firstChild?.nodeType===3&&el('status').firstChild.textContent.startsWith('Refined.')&&maxWarn?.textContent==='Reminder: you are currently set to max'&&
+      warnStyle.display==='block'&&warnStyle.color==='rgb(255, 107, 97)'&&parseFloat(warnStyle.fontSize)<parseFloat(w.getComputedStyle(el('status')).fontSize)&&
+      phoneFixture.providers.at(-1).reasoning?.effort==='max'&&el('status').querySelectorAll('.m-think-warn').length===1);
+    const xhighWarn=await thinkAt('xhigh');
+    check('at xhigh it reads “… extra high”, the earlier one gone with its line',xhighWarn?.textContent==='Reminder: you are currently set to extra high'&&
+      el('status').querySelectorAll('.m-think-warn').length===1&&phoneFixture.providers.at(-1).reasoning?.effort==='xhigh');
+    check('at high, nothing',!(await thinkAt('high'))&&el('status').textContent.startsWith('Refined.'));
+    el('thinking').value='medium';el('thinking').dispatchEvent(new w.Event('change'));
     // Below the text box: Refine setup and Last original share one row of toggles; Send receipts are gone.
     const xSet=el('setup-toggle'),xOrig=el('original-toggle'),xRow=()=>[xSet,xOrig].map(b=>b.getBoundingClientRect());
     check('below the text box: Refine setup and Last original are one row of two closed toggles, and no Send receipts',xRow()[0].height>0&&
@@ -971,6 +1007,17 @@
     const clearPosts=phoneFixture.posts.length;await api.send();phoneFixture.failStorage=null;
     check('failed cleared-draft persistence retains full visible text even with exact ACK',box.value==='Clear readback failure.'&&phoneFixture.posts.length===clearPosts+1);
     await api.pollReceipts();check('clear failure recovers by same receipt query, not another POST',box.value===''&&phoneFixture.posts.length===clearPosts+1);
+    // Send is locked from the press until that Send's outcome: Dan once pressed it twice while its ACK took its time.
+    phoneFixture.receiptMode='null';phoneFixture.mode='accepted';edit('Lock until the ACK.');let lockedInPost=null;
+    phoneFixture.onSend=()=>{lockedInPost=el('send').disabled;};const lockPosts=phoneFixture.posts.length;el('send').click();
+    await until(()=>!api.state.sending);phoneFixture.onSend=null;el('send').click();await sleep(20);
+    check('Send is disabled from the press, through the POST, and while the host has accepted it but its exact ACK has not come: a second tap sends nothing ['+[lockedInPost,el('send').disabled]+']',
+      lockedInPost===true&&el('send').disabled&&api.state.journals.get(phoneFixture.posts.at(-1).body.messageUuid)?.state==='accepted'&&phoneFixture.posts.length===lockPosts+1&&
+      box.value==='Lock until the ACK.');
+    phoneFixture.receiptMode='ack';await api.pollReceipts();
+    check('the exact ACK unlocks it at once (and clears the unchanged draft)',!el('send').disabled&&box.value==='');
+    phoneFixture.receiptMode='null';phoneFixture.mode='ack';phoneFixture.hold=true;edit('A refusal unlocks.');el('send').click();await until(()=>!api.state.sending);phoneFixture.hold=false;
+    check('a refusal is an outcome too: Send opens again, the draft kept',!el('send').disabled&&box.value==='A refusal unlocks.'&&el('status').textContent.includes('Host refused'));
     phoneFixture.receiptMode='null';
 
     edit('Keep the whole input.');phoneFixture.providerMode='incomplete';await api.refine();
@@ -991,14 +1038,14 @@
 
     phoneFixture.mode='uncertain';edit('  Uncertain exact original.\n');const sendsBefore=phoneFixture.posts.length;await api.send();
     const uncertain=phoneFixture.posts.at(-1).body;await api.pollReceipts();await api.send();await api.pollReceipts();
-    check('lost reply and repeated Send query only the same receipt, never a second POST',phoneFixture.posts.length===sendsBefore+1&&box.value==='  Uncertain exact original.\n'&&
-      phoneFixture.requests.some(([u])=>u.includes('/receipt?')&&u.includes(uncertain.messageUuid)));
+    check('lost reply and repeated Send query only the same receipt, never a second POST; Send stays locked while it is unresolved',phoneFixture.posts.length===sendsBefore+1&&box.value==='  Uncertain exact original.\n'&&
+      phoneFixture.requests.some(([u])=>u.includes('/receipt?')&&u.includes(uncertain.messageUuid))&&el('send').disabled);
     phoneFixture.receiptMode='mismatch';await api.pollReceipts();
     check('mismatched receipt never clears or permits resend',box.value==='  Uncertain exact original.\n'&&api.state.journals.get(uncertain.messageUuid).state!=='settled');
     phoneFixture.receiptMode='null';phoneFixture.now+=31000;await api.pollReceipts();
     const release=el('release').querySelector('a');check('stuck Send gets contextual release, not an extra normal button',!!release&&release.textContent==='I checked — release it'&&el('actions').children.length===4);
-    release.click();check('release preserves text/original and makes no POST/control',box.value==='  Uncertain exact original.\n'&&phoneFixture.posts.length===sendsBefore+1&&
-      api.state.journals.get(uncertain.messageUuid).state==='released'&&phoneFixture.controls.length===0);
+    release.click();check('release preserves text/original and makes no POST/control; it is the lock’s way out: Send opens',box.value==='  Uncertain exact original.\n'&&phoneFixture.posts.length===sendsBefore+1&&
+      api.state.journals.get(uncertain.messageUuid).state==='released'&&phoneFixture.controls.length===0&&!el('send').disabled);
     phoneFixture.receiptMode='ack';await api.pollReceipts();
     check('late ACK after deliberate release cannot clear retained text',box.value==='  Uncertain exact original.\n'&&api.state.journals.get(uncertain.messageUuid).state==='released');
     phoneFixture.mode='ack';await api.send();check('after release a deliberate new Send has a new UUID',box.value===''&&phoneFixture.posts.at(-1).body.messageUuid!==uncertain.messageUuid);
@@ -1185,10 +1232,10 @@
     await mount();await api.pollReceipts();
     check('reload rebinds same execution but queries unresolved old UUID/generation only',api.state.target.executionId===A.executionId&&api.state.target.generation===2&&
       phoneFixture.posts.length===postCount&&box.value==='Restore this exact box.'&&phoneFixture.requests.some(([u])=>u.includes('messageUuid='+old.messageUuid)&&u.includes('generation=1')));
-    await api.send();check('old-generation unresolved intent holds same Manager new Send',phoneFixture.posts.length===postCount);
+    await api.send();check('old-generation unresolved intent holds same Manager new Send; the reload restored the lock',phoneFixture.posts.length===postCount&&el('send').disabled);
     check('unreadable journal is selectable raw text set aside, not a global Send hold',el('unreadable').querySelector('textarea')?.value==='{unreadable phone record');
     phoneFixture.receiptMode='ack';await api.pollReceipts();
-    check('exact old receipt may clear identical restored same-Manager draft without resend',box.value===''&&phoneFixture.posts.length===postCount);
+    check('exact old receipt may clear identical restored same-Manager draft without resend, and unlocks Send',box.value===''&&phoneFixture.posts.length===postCount&&!el('send').disabled);
     phoneFixture.mode='ack';edit('After corrupt record.');await api.send();check('corrupt record does not prevent a genuinely new journaled Send',box.value===''&&phoneFixture.posts.length===postCount+1);
 
     // A months-old phone profile: clean its backlog even before a draft or setting is saved.

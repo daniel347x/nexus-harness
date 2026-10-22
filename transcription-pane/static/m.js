@@ -179,7 +179,6 @@ const phoneManager = (() => {
         t.lifecycle === 'live' ? (live ? 'Live · idle' : 'Live') : t.lifecycle === 'pending' ? 'Getting ready · Send waits for it' : t.lifecycle || 'Observing')+
       (live?.settings_unverified && !live?.settings_mismatch ? ' · settings unverified (Send still goes through)' : '')+
       (live?.settings_mismatch ? ' · '+(live.settings_gate?.disclosure || live.settings_disclosure || 'settings differ; Re-check settings reads the applied values') : '');
-    $('send').disabled=state.sending;
     $('recheck').disabled=state.checking || !writable(t);
     renderJournals();
   }
@@ -1174,6 +1173,10 @@ const phoneManager = (() => {
     catch (e) { notice('Release not saved: '+e.message+' · draft retained',true); }
   }
   function renderJournals() {
+    // Send is locked from the press until that Send's outcome is known (its exact ACK, a refusal, a failure before the
+    // POST) or Dan releases it after 30 s with the link below, the way out of a receipt that never resolves; a reload
+    // restores the same lock from the journal.
+    $('send').disabled=state.sending || !!pending(state.target);
     const releases=$('release'); releases.replaceChildren();
     for (const op of state.journals.values()) {
       if (op.target.executionId === state.selected && !['settled','refused','released'].includes(op.state) && Date.now()-op.createdAt >= 30000) {
@@ -1285,7 +1288,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable.,
+  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. The button stays disabled from the press until that Send's outcome is known or released (renderJournals).,
   // ]
   async function phoneSend() {
     if (state.viewing) return notice('Read-only · Send goes to Managers; draft kept.',true); // a viewed session never receives Send
@@ -1361,6 +1364,10 @@ const phoneManager = (() => {
         (saved ? '' : ' Browser storage failed; some settings are only on this page.'),!saved,'setup-status');
     } catch (e) { notice('Import not applied: '+e.message,true,'setup-status'); }
   }
+  // Beneath a completed Refine's line, at xhigh or max: the red reminder of that costly level; the next notice replaces it.
+  function remindThinking(level) {
+    const text=opcRefineCore.thinkingReminder(level); if (text) $('status').append(element('span',text,'m-think-warn'));
+  }
   // The passage Refine cleans: the selection, or the whole box when nothing is selected.
   function refinePassage(box) {
     const original=box.value, usingSelection=box.selectionEnd > box.selectionStart;
@@ -1390,7 +1397,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Selection-or-whole-box Refine retains the full original, reads the Manager context and builds its request with refineRequest (the View's Full prompt shows the same), completes through opcRefineCore, then splices complete unchanged-input output and lights the editor.,
+  //   comment=Selection-or-whole-box Refine retains the full original, reads the Manager context and builds its request with refineRequest (the View's Full prompt shows the same), completes through opcRefineCore, then splices complete unchanged-input output and lights the editor; a completion at xhigh or max adds the red thinking reminder beneath its line.,
   // ]
   async function phoneRefine() {
     if (state.viewing) return; // Refine reads a Manager's context; a viewed session has no composer
@@ -1408,17 +1415,19 @@ const phoneManager = (() => {
       const ctx=await refineContext(t,selection,controller.signal);
       if (controller.signal.aborted) throw new Error('Refine cancelled');
       if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original) throw new Error('Manager or text changed; Refine not applied');
-      const requestText=refineRequest(passage,ctx.text);
+      const requestText=refineRequest(passage,ctx.text), thinking=setting('refine_think_level','medium');
       notice('Refining with this Manager’s context and your dictionary…'+(backupNote ? ' '+backupNote : ''));
-      const result=await opcRefineCore.callWithRetry({provider:p,model:model(p),apiKey,thinking:setting('refine_think_level','medium'),
+      const result=await opcRefineCore.callWithRetry({provider:p,model:model(p),apiKey,thinking,
         system:requestText.system,user:requestText.user,signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-      if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original)
-        return notice('Refine completed, but the Manager or text changed; your text was kept.');
+      if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original) {
+        notice('Refine completed, but the Manager or text changed; your text was kept.'); return remindThinking(thinking);
+      }
       const cleaned=result.text.replace(/\s+$/,'');
       box.value=original.slice(0,start)+cleaned+original.slice(end); changedDraft();
       box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined');
       notice((usingSelection ? 'Refined selection.' : 'Refined.')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
+      remindThinking(thinking);
     } catch (e) { notice((controller.signal.aborted ? 'Refine cancelled; text kept.' : 'Refine failed: '+e.message+' · text kept; tap Refine to retry.'),!controller.signal.aborted); }
     finally { state.refineAbort=null; $('refine').textContent='Refine'; $('refine').dataset.busy='false'; }
   }
@@ -2029,8 +2038,11 @@ const phoneManager = (() => {
   }
   function updatePhoneViewport() {
     const viewport=window.visualViewport, style=document.documentElement.style, height=viewport?.height || window.innerHeight;
-    style.setProperty('--m-viewport-height',height+'px');
     style.setProperty('--m-viewport-top',(viewport?.offsetTop || 0)+'px');
+    // Under a pressed text-box button the shell keeps its height (the chat is one screen tall, so a resize would move the
+    // button); it follows the screen's top only, and the tap's end applies the rest (wireThumbStrip letGo).
+    if (thumbStrip?.held()) return;
+    style.setProperty('--m-viewport-height',height+'px');
     document.body.dataset.keyboard=String(window.innerHeight-height > 120);
     thumbStrip?.fit();  // the keyboard shell keeps the text box and its buttons at home as the keyboard comes and goes
   }
@@ -2040,7 +2052,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell comes on in the task after the box's focus, never inside it: a tap places its caret after the focus event, at the finger's point in the layout as it is then, and the shell narrowing the box first rewrapped its text and put the caret lines above the tap. Narrowed or widened, the box keeps its text in place (at its end when the caret or its scroll was there). The shell opens with the text box and its buttons at the bottom of the screen and keeps them there as the keyboard, the box or its status change, until a drag or a touch moves away; a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back. A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
+  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell moves nothing under a tap's finger, whenever the browser places its caret (on iOS after the focus event, against the layout as it is then): the box's text keeps its width (m.css: its right padding holds the strip's room until the shell takes it, so nothing rewraps) and, opened by the box's own focus, the box keeps its place on the screen; home (the text box and its buttons at the bottom of the screen) follows once the frame resizes (the keyboard arriving) and is kept as the keyboard, the box or its status change, until a drag or a touch moves away. A finger on one of the text box's buttons holds the shell still until that tap's click (no home keeping, no shell-off on a blur; the click, a cancelled touch or a touch elsewhere lets go), so iOS's click lands on the button touched instead of the keyboard going away; a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back. A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -2053,33 +2065,47 @@ const phoneManager = (() => {
     const viewTop=()=>view.getBoundingClientRect().top+view.clientTop;
     const chatAt=()=>Math.min(room(view),Math.max(0,Math.round(view.scrollTop+$('chat').getBoundingClientRect().top-viewTop())));
     const homeAt=()=>Math.min(room(view),Math.max(0,Math.round(view.scrollTop+$('composer').getBoundingClientRect().bottom+8-viewTop()-view.clientHeight)));
-    let shell=false, home=true, drag=null, glide=0, glideRun=0, carry=0, pageScroll=0;
+    // settle: the frame's height when a tap's focus opened the shell away from home (home follows once it resizes: the
+    // keyboard); press: a finger on one of the text box's buttons, holding the shell still (below).
+    let shell=false, home=true, drag=null, glide=0, glideRun=0, carry=0, pageScroll=0, settle=null, press=null;
     function goHome() { view.scrollTop=homeAt(); home=true; }
     function stop() {
-      glideRun++; cancelAnimationFrame(glide); glide=0; carry=0; drag=null; delete strip.dataset.pressed; state.stripDriving=false;
+      glideRun++; cancelAnimationFrame(glide); glide=0; carry=0; drag=null; settle=null; delete strip.dataset.pressed; state.stripDriving=false;
     }
-    // The shell is on while the text box has focus in the combined view (not maximized, not a read-only view); it opens at home.
-    function sync(focused) {
-      keepDraftText(()=>{ document.body.dataset.thumb=focused && !state.viewing ? 'on' : ''; });
+    // The shell is on while the text box has focus in the combined view (not maximized, not a read-only view); it opens at
+    // home, or, for the box's own focus (keep), exactly where the box already is.
+    function sync(focused, keep=false) {
+      const was=keep && !shell ? box.getBoundingClientRect().top : null;
+      document.body.dataset.thumb=focused && !state.viewing ? 'on' : '';
       const on=focused && !state.viewing && !state.maximized;
       if (on === shell) return;
       shell=on; stop(); stripLog?.record(on ? 'shell-on' : 'shell-off');
-      if (on) goHome();
+      if (!on) return;
+      if (was === null) return goHome();
+      view.scrollTop+=box.getBoundingClientRect().top-was;
+      home=Math.abs(view.scrollTop-homeAt()) < 2; if (!home) settle=view.clientHeight;
     }
-    // The shell narrows the text box for the strip (and widens it after), so its lines rewrap: the box keeps its text
-    // where it was, at its end when the caret or the scroll was there, else the same share of it scrolled past.
-    function keepDraftText(change) {
-      const room=()=>Math.max(0,box.scrollHeight-box.clientHeight), before=room(), at=box.scrollTop;
-      const end=box.selectionEnd === box.value.length || (before > 0 && before-at < 2);
-      change();
-      const after=room();
-      if (after !== before) box.scrollTop=end ? after : before ? Math.round(at*after/before) : 0;
+    function off() { const was=shell; sync(false); if (was && pageScroll) window.scrollTo(0,pageScroll); }
+    // A tap that focuses the box places its caret at the finger's point in the layout as the browser finds it then, which
+    // on iOS can be after this handler and after the next task. So the shell moves nothing under the finger: the box's
+    // text keeps its width (m.css: its right padding holds the strip's room until the shell takes it) and the box keeps
+    // its place on the screen; home comes when the keyboard resizes the frame.
+    box.addEventListener('focus',()=>{ if (!shell) pageScroll=window.scrollY; sync(true,true); });
+    box.addEventListener('blur',()=>{ if (press) press.blurred=true; else off(); });
+    // A finger on one of the text box's buttons (or its release link) holds the shell still until that tap's click: no
+    // home keeping (the status line changing size), no new frame height (the keyboard resizing; updatePhoneViewport) and
+    // no shell going off on a blur moves the button between the touch and the click, which iOS hit-tests again where the
+    // finger lifted (a button moved away lost its click, and iOS hid the keyboard instead). The click, a cancelled touch
+    // or the next touch elsewhere lets go; what was held back happens then.
+    function letGo() {
+      const held=press; press=null; if (!held) return;
+      if (held.blurred && document.activeElement !== box) off();
+      updatePhoneViewport();  // the screen's size now, then fit
     }
-    // A tap that focuses the box places its caret only after this handler, at the finger's point in the layout as it is
-    // then. Switching the shell on here narrowed the box first, so the rewrapped text put an earlier line under the finger
-    // and the caret landed lines above the tap. The shell comes on in the next task instead, once the tap is complete.
-    box.addEventListener('focus',()=>{ if (!shell) pageScroll=window.scrollY; setTimeout(()=>sync(document.activeElement === box),0); });
-    box.addEventListener('blur',()=>{ const was=shell; sync(false); if (was && pageScroll) window.scrollTo(0,pageScroll); });
+    document.addEventListener('pointerdown',event=>{
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a')) press=press || {blurred:false}; else letGo();
+    },true);
+    document.addEventListener('click',letGo); $('composer').addEventListener('pointercancel',letGo);
     // One continuous scroll through the combined view read as one document (+ toward the text box, − toward the oldest
     // message): the shell first brings the chat to fill the screen, then the conversation scrolls to its end, then the
     // shell goes on. Each part hands on exactly what it did not move (scrollers snap to whole pixels, WebKit's always);
@@ -2150,13 +2176,16 @@ const phoneManager = (() => {
     view.addEventListener('scroll',()=>{ if (shell && !drag && !glide) home=Math.abs(view.scrollTop-homeAt()) < 2; },{passive:true});
     // Kept in place as the layout changes: home stays home (the keyboard arriving or leaving, the text box growing, a
     // status line), and a conversation that follows its newest message keeps following when its box resizes. The
-    // viewport and the text box call it directly; the observer catches everything else.
+    // viewport and the text box call it directly; the observer catches everything else. A shell opened where the box was
+    // goes home once the frame resizes; under a pressed button nothing moves until that tap is done (letGo).
     function fit() {
       if (state.follow && room(conv)-conv.scrollTop > .5) conv.scrollTop=conv.scrollHeight;
+      if (press) return;
+      if (shell && settle !== null && Math.abs(view.clientHeight-settle) > .5) { settle=null; home=true; }
       if (shell && home && !drag && !glide) { const at=homeAt(); if (Math.abs(view.scrollTop-at) > .5) view.scrollTop=at; }
     }
     if (typeof ResizeObserver === 'function') { const keep=new ResizeObserver(fit); keep.observe(view); keep.observe($('composer')); keep.observe(conv); }
-    return {sync:()=>sync(document.activeElement === box),fit};
+    return {sync:()=>sync(document.activeElement === box),fit,held:()=>!!press};
   }
   // ⋯ → Strip diagnostics (or ?thumbdebug=1): null until switched on for this page load.
   let stripLog=null;

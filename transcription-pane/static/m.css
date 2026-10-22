@@ -13,6 +13,9 @@
   /* phone surfaces */
   --line: #394254; --control: #202837; --control-border: #59667d; --dim: #b8c2d4; --faint: #7d8594; --link: #9ac3ff;
   --live-dot: #4fd98a; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* The page's right edge, and the wider one the keyboard shell keeps for its thumb strip (#m-draft reserves the
+     difference at all times, so the text box's text never rewraps when the shell comes or goes). */
+  --m-page-right: max(10px, env(safe-area-inset-right)); --m-shell-right: calc(52px + env(safe-area-inset-right, 0px));
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -28,7 +31,7 @@ button:disabled { opacity: .5; cursor: default; }
 
 /* One screen: views, Managers, conversation filling the middle, composer at the bottom.
    Refine setup and recovery sit below it, one scroll away. */
-#m-page { max-width: 900px; margin: auto; padding: 0 max(10px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+#m-page { max-width: 900px; margin: auto; padding: 0 var(--m-page-right) max(12px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
 #m-app { height: 100vh; height: 100svh; min-height: 460px; display: flex; flex-direction: column; gap: 8px;
   padding: max(8px, env(safe-area-inset-top)) 0 max(8px, env(safe-area-inset-bottom)); }
 #m-chat-view, #m-programs, #m-context, #m-glimpse { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -229,8 +232,12 @@ button:disabled { opacity: .5; cursor: default; }
 /* Layout-free wrappers outside maximize (the maximized text box gives them a layout); the thumb margin is maximize-only. */
 #m-composer-body, #m-draft-row { display: contents; }
 #m-draft-margin { display: none; }
-#m-draft { display: block; height: 96px; min-height: 76px; max-height: 38vh; max-height: 38svh; padding: 8px 10px; line-height: 1.4; resize: none; border-radius: 10px;
-  transition: border-color .25s, box-shadow .25s; }
+/* Its text column is the same with the keyboard shell on or off: outside the shell its right padding holds the room
+   the shell's strip takes (--m-shell-right less --m-page-right), so a tap that opens the keyboard never rewraps the
+   text under the finger, whenever the browser places the caret. The maximized editor has its own margin instead. */
+#m-draft { display: block; height: 96px; min-height: 76px; max-height: 38vh; max-height: 38svh; padding: 8px calc(10px + var(--m-shell-right) - var(--m-page-right)) 8px 10px;
+  line-height: 1.4; resize: none; border-radius: 10px; transition: border-color .25s, box-shadow .25s; }
+body[data-thumb="on"]:not(.m-maximized) #m-draft, #m-composer.m-maximized-panel #m-draft { padding-right: 10px; }
 #m-draft:focus { outline: none; border-color: #91baff; }
 /* Refine-done cue: the box sits low on the screen, so a green ring (your colour) says it changed. */
 #m-draft.m-refined { border-color: var(--you-accent); box-shadow: 0 0 0 3px rgba(63,207,122,.3), 0 0 18px rgba(63,207,122,.25); animation: m-refined 1.4s ease-out; }
@@ -253,6 +260,8 @@ button:disabled { opacity: .5; cursor: default; }
 #m-more-menu small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
 #m-status, #m-release { font-size: 13.5px; line-height: 1.35; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dim); }
 #m-status:empty, #m-release:empty { display: none; }
+/* Beneath a Refine completed at xhigh or max: the red reminder (refine-core thinkingReminder), gone with its line. */
+#m-status .m-think-warn { display: block; margin-top: 2px; font-size: 12.5px; font-weight: 600; color: var(--final-accent); }
 /* A viewed session: the composer is one read-only line; the Manager's draft and buttons wait unchanged. */
 #m-readonly { padding: 9px 12px; border: 1px dashed var(--control-border); border-radius: 10px; font-size: 14px; color: var(--dim); text-align: center; }
 #m-composer[data-readonly="true"] > :not(#m-readonly) { display: none; }
@@ -353,12 +362,13 @@ body[data-maximized="draft"] #m-composer:not([data-readonly="true"])::after { co
    scrolls inside it: the views, the chat exactly one screen tall (its conversation scrolling inside), the text box and
    its buttons, the setup and a runway below it (room to lift the buttons above a bar iOS floats over the page). The
    strip is an ordinary part of the frame on its right edge, outside everything editable: nothing a drag scrolls can move
-   it, and the content narrows beside it so it covers nothing. One grip that never moves (centred, like the maximized
+   it, and the content narrows beside it so it covers nothing (all but the text box's text, whose right padding gives
+   up exactly that room, so it never rewraps). One grip that never moves (centred, like the maximized
    margin's); a drag scrolls the whole view as one, the conversation's history included; a tap hides the keyboard. */
 #m-thumb { display: none; }
 body[data-thumb="on"]:not(.m-maximized) { overflow: hidden; }
 body[data-thumb="on"]:not(.m-maximized) #m-page { position: fixed; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
-  padding-top: 0; padding-bottom: 0; padding-right: calc(52px + env(safe-area-inset-right, 0px)); }
+  padding-top: 0; padding-bottom: 0; padding-right: var(--m-shell-right); }
 body[data-thumb="on"]:not(.m-maximized) #m-scroll { height: 100%; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
 body[data-thumb="on"]:not(.m-maximized) #m-scroll::-webkit-scrollbar { display: none; }
 body[data-thumb="on"]:not(.m-maximized) #m-app { height: auto; min-height: 0; }

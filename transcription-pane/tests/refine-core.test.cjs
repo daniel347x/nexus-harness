@@ -34,7 +34,7 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   assert.deepEqual(f.addedGlobals, ['opcRefineCore']);
   assert.equal(Object.isFrozen(f.core), true);
   assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'callOnce', 'callWithRetry', 'estimateAnthropicCost',
-    'incompleteResponse', 'protectedBlock', 'readAnthropicStream', 'refineOutputPolicy', 'responseText', 'THINK_LEVELS', 'thinkClampFor'].sort());
+    'incompleteResponse', 'protectedBlock', 'readAnthropicStream', 'refineOutputPolicy', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder'].sort());
   assert.deepEqual(f.effects, []);
 });
 
@@ -221,4 +221,11 @@ test('xhigh and max reach every provider under the API names; fixed-budget and 4
   assert.deepEqual(fixed.thinking, { type: 'enabled', budget_tokens: 49152 }); assert.equal(fixed.max_tokens, 8192 + 49152);
   assert.equal((await sent('anthropic', 'claude-sonnet-4-5', 'xhigh')).thinking.budget_tokens, 32768);
   assert.deepEqual(f.effects, []);
+});
+
+test('the costly-thinking reminder: xhigh and max name themselves, high and below say nothing', () => {
+  const f = standalone();
+  assert.equal(f.core.thinkingReminder('max'), 'Reminder: you are currently set to max');
+  assert.equal(f.core.thinkingReminder('xhigh'), 'Reminder: you are currently set to extra high');
+  for (const lvl of ['low', 'medium', 'high', '', undefined, 'toString']) assert.equal(f.core.thinkingReminder(lvl), '');
 });
