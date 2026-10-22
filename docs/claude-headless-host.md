@@ -4,8 +4,9 @@ This is a private local owner of the **official Linux Claude Code CLI**, not an 
 terminal driver, pane server or replacement OpenCode client. Claude handles subscription login,
 inference, native tools/retries and transcripts. The host adds **no execution/control/initialize
 deadline**. It neither purchases usage nor logs in/upgrades. U04 adds one journaled recovery
-`continue` only after an explicit terminal capacity/quota error or proved missing-result process
-exit, never during native retries or because of silence. The U05/U06 viewer/guarded Manager Send
+`continue` only after an explicit terminal capacity error or proved missing-result process
+exit, never during native retries or because of silence, and never after a usage-limit lockout
+([halt](#usage-limit-lockout-halted-never-woken-at-the-reset)). The U05/U06 viewer/guarded Manager Send
 are implemented separately; operator activation/whole-result/ergonomics remain gates. Seats are started
 by the oc_* scripts through `scripts/oc_claude.py` ([Seats](#seats-through-the-oc_-scripts-u1a)).
 
@@ -231,11 +232,11 @@ Registry (`supervision.classify_result`), applied only to terminal result error 
 
 | Match | Handler |
 |---|---|
-| authorized interruption + interrupted/aborted native reason | record; no continue |
+| authorized interruption + interrupted/aborted/`aborted_*` native reason (2.1.300 ends an interrupted retry with `aborted_streaming`) | record; no continue |
 | not-logged-in/auth/401/OAuth | alert Dan; no auth changes/respawn |
 | entitlement/credits/billing/402/403/spend | alert Dan; no purchase/overage/fallback |
 | context/prompt too long; max turns; budget; invalid config/flag | continuation/configuration needed; escalate, never auto-compact |
-| exhausted 429/529/overload/quota/session limit | wait, one new UUID `continue` |
+| exhausted 429/529/overload/quota/session limit | wait, one new UUID `continue`; a usage-limit lockout (below) halts instead |
 | observed 500/timeout/malformed response, or unknown terminal error | durable escalation |
 
 Both `result` text and `errors[]` matter; `subtype:success` may have `is_error:true`. Denials/tool errors
@@ -257,6 +258,42 @@ closing the native conversation could lose them. After proved exit and settled d
 reconstruction with the PID/start witness absent and UUID lock free, stale retry/background
 markers clear automatically. Their exact old values remain in `native_markers_cleared` incidents;
 `background_exit_unknown` stays a non-blocking observation. Resumes never inherit those markers.
+A result that an authorized interrupt ended clears `native_retry_active` whatever its origin (a
+background or task-notification wake-up turn included), so it no longer holds Send, `close_input` or
+the setters until process exit.
+
+### Usage-limit lockout: halted, never woken at the reset
+
+Dan's rule (2026-10-22): when the account is out of its usage window, nothing sleeps until the reset
+and nothing is scheduled to wake there. The signature (`supervision.usage_lockout`) is Claude Code's own
+`rate_limit_event` `rate_limit_info`: `status:"rejected"`, a usage-window `rateLimitType` (`five_hour`,
+`seven_day`, `seven_day_opus`, `seven_day_sonnet`, `seven_day_overage_included`, `overage`, or a newer
+`five_hour…`/`seven_day…` window), no overage in use (`isUsingOverage` not true) or available
+(`overageStatus` not `allowed`/`allowed_warning`), and a `resetsAt` still ahead. It counts during a 429
+`api_retry` (either frame order) or on a terminal capacity error. An ordinary capacity 429 or 529
+carries no rejected window and keeps the unbounded native retry of the launch profile. Then:
+
+1. The host records `quota_halt` on the session (`status`, `rate_limit_type`, `resets_at`, `authority`,
+   `attempts`) and raises one `quota_halt` incident (`alert_no_retry`, escalation target Dan; its
+   detail names the reset and the way back). A still-scheduled recovery of the session is cancelled.
+2. Mid-retry it ends the turn through its own correlated `interrupt` control (no signal), authority
+   `usage-limit lockout: <type>, resets <time> …`, `cancel_queued:true` (queued inputs are cancelled;
+   their texts stay in their receipts). A failed interrupt (`quota_halt_interrupt_failed`) is tried
+   again on a later retry frame, at most 3 times; any operator interrupt also ends it.
+3. The interrupted result marks it `halted`. No recovery, crash recovery or `continue` is ever
+   scheduled for a halted generation (`recovery_withheld` / `quota_halt_missing_result` incidents).
+4. Every few seconds the supervisor closes a halted process's input once it is provably idle (the
+   operator-close holds, plus no wake-up due; an unknown task level is read back first exactly as
+   the guarded restart does): `close_reason:"quota_halt"`, status `closing` → `closed`. A background
+   task keeps it open until the task ends; a wake-up turn that hits the limit again is halted the same way.
+5. The way back is any ordinary operator action: the Manager's pane Send reconnects as a new
+   generation, a seat's `oc_seat resume` / `oc.sh claude follow-up` resumes it (closing a still-open
+   halted process first), both on whatever login is current. A new generation carries no
+   `quota_halt`; the next accepted input moves it to `last_quota_halt` and dispositions the
+   `quota_halt` escalation. Nothing here refuses Send, interrupt, close, resume or the guarded restart.
+
+`oc_seat wait`/`oc.sh claude wait` report a halted session as needs attention (exit 4) with one
+`⛔ HALTED: Max usage limit reached (…, resets HH:MM)` line; `info` and `oc.sh sessions` show the same.
 
 `recoveries(execution_id?:ID)` returns durable `recovery_id,incident_cursor,source_message_uuids,
 reason,due_at,delay_basis,action_uuid,submitted,status,original_replay:false,effects`.
@@ -340,6 +377,8 @@ The maintained `config/claude-headless-settings.json` materializes the scratch h
 compaction/memory/fast-mode off, byte watchdog/body-idle off and parsed-event/API/MCP timers at one
 hour. **Positive `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` is absent and inherited values are removed.**
 `CLAUDE_CODE_RETRY_WATCHDOG=1` stays on; MaxRetries15 is not a promise every failure retries forever.
+Capacity retries stay unbounded; a usage-limit lockout's retry is ended by the host
+([halt](#usage-limit-lockout-halted-never-woken-at-the-reset)).
 Sanitization also removes all `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, injected OAuth/helper/simple/bare/
 fast-mode/provider/model-remap/alternate-config-dir settings and inherited turn/budget caps.
 Native model, artifact, transport and managed-policy limits still exist.
@@ -669,7 +708,7 @@ agent itself denies `subagent` (one permission line in `agents/agent/conductor.m
 OpenCode Conductor cannot start any subagent at all: every program worker starts by `oc_seat.sh`.
 
 Exit codes: 0 done · 1 error · 2 still running · 3 follow-up at/past the context target · 4 needs
-attention (escalation, blocked recovery, launch never ready, input never completed) · 5 UNKNOWN
+attention (escalation, blocked recovery, launch never ready, input never completed, halted for a usage limit) · 5 UNKNOWN
 (ownership or host unreachable; never "done") · 6 Max quota high · 7 seat cap · 8 no usable host ·
 9 a Manager's doorbell handed over. `oc_seat.sh wait` is one interface for both backends: an OpenCode
 target gives 0 / 2 / 5 (the server cannot be read: never "still running") / 1 (no such session, or

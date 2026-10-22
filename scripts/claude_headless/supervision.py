@@ -21,6 +21,53 @@ def user_origin(origin):
     return origin is None or origin == 'user' or isinstance(origin, dict) and origin.get('kind') in ('user', 'user-message')
 
 
+USAGE_LIMIT_TYPES = ('five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet',
+                     'seven_day_overage_included', 'overage')
+"""Claude Code's own ``rate_limit_info.rateLimitType`` values (2.1.300 schema): the subscription usage windows. A newer
+``five_hour…``/``seven_day…`` window counts too; anything else is not a lockout."""
+
+QUOTA_HALT_INTERRUPT_ATTEMPTS = 3
+"""How many host interrupts one lockout gets (each on a later retry frame) before it is left to the operator."""
+
+
+# @beacon[
+#   id=opc@usage_lockout,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The subscription lockout signature in one native rate_limit_info: status rejected, a usage-window rateLimitType, no overage in use or available, a reset still ahead. None for everything else, an ordinary capacity 429 included (it keeps its unbounded retry).,
+# ]
+def usage_lockout(info, now):
+    """``{'rate_limit_type', 'resets_at', 'overage_status', 'overage_disabled_reason'}`` when ``info`` says the account
+    is out of its usage window and nothing will pay for more until the reset, else None.
+
+    Claude Code sends this ``rate_limit_event`` right before the 429 it then retries until ``resetsAt``. A capacity 429
+    (an overloaded server, a short throttle) carries no rejected subscription window, so it never matches. A rejected
+    window whose reset is already past is an old record, not a current lockout."""
+    if not isinstance(info, dict) or info.get('status') != 'rejected':
+        return None
+    kind = info.get('rateLimitType')
+    if not isinstance(kind, str) or not (kind in USAGE_LIMIT_TYPES or kind.startswith(('five_hour', 'seven_day'))):
+        return None
+    if info.get('isUsingOverage') is True or info.get('overageStatus') in ('allowed', 'allowed_warning'):
+        return None
+    resets = info.get('resetsAt')
+    if type(resets) in (int, float) and math.isfinite(resets):
+        resets = float(resets) / (1000 if resets > 1e12 else 1)
+        if resets <= now:
+            return None
+    else:
+        resets = None
+    return {'rate_limit_type': kind, 'resets_at': resets, 'overage_status': info.get('overageStatus'),
+            'overage_disabled_reason': info.get('overageDisabledReason')}
+
+
+def quota_halt_active(record):
+    """The usage-limit halt of this record's own generation (any status), or None. A new generation (resume,
+    reconnect) starts without one."""
+    halt = record.get('quota_halt')
+    return halt if isinstance(halt, dict) and halt.get('generation') == record.get('generation') else None
+
+
 # @beacon[
 #   id=opc@clear_stale_native_markers,
 #   slice_labels=opc-basic,
@@ -57,7 +104,7 @@ def clear_stale_native_markers(record: dict) -> dict:
 #   id=opc@classify_native_result,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Classifies terminal envelopes only; denials and tool errors remain evidence not task verdicts.,
+#   comment=Classifies terminal envelopes only; denials and tool errors remain evidence not task verdicts. An authorized interrupt's result is any aborted_* terminal reason (aborted_streaming when it lands mid-request or mid-retry).,
 # ]
 def classify_result(event, explicit_interrupt=False):
     subtype = str(event.get('subtype', ''))
@@ -68,7 +115,8 @@ def classify_result(event, explicit_interrupt=False):
         return {'category': 'turn_receipt', 'handler': 'retain', 'terminal_error': False,
                 'task_acceptance': 'unjudged'}
     text = '\n'.join([str(event.get('result') or ''), json.dumps(errors or [])]).lower()
-    if explicit_interrupt and (terminal in ('aborted_tools', 'interrupted', 'aborted') or 'interrupt' in text):
+    if explicit_interrupt and (terminal in ('interrupted', 'aborted') or terminal.startswith('aborted_')
+                               or 'interrupt' in text):
         category, handler = 'interrupted', 'record_only'
     elif re.search(r'not logged in|authentication|unauthorized|\b401\b|invalid api.?key|oauth|token expired', text):
         category, handler = 'auth', 'alert_no_retry'
@@ -152,7 +200,8 @@ def recovery_escalations(store, record, recovery):
 
 
 def escalation(record, category):
-    target = 'Dan' if record.get('role') == 'Manager' or category in ('auth', 'financial_entitlement') else 'owning_conductor'
+    target = ('Dan' if record.get('role') == 'Manager' or category in ('auth', 'financial_entitlement', 'quota_halt')
+              else 'owning_conductor')
     return {'status': 'pending', 'target': target,
             'owning_conductor': record.get('owning_conductor'), 'parent': record.get('parent'),
             'owning_conductor_binding': 'explicit' if record.get('owning_conductor') else 'unbound; adapter must resolve program owner',
@@ -164,7 +213,7 @@ def escalation(record, category):
 #   id=opc@ClaudeSupervisor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One incident feed and journaled single continuations after terminal errors or proved exits; silence only observes.,
+#   comment=One incident feed and journaled single continuations after terminal errors or proved exits; a usage-limit lockout halts instead (quota_halt: no continuation, no timer); silence only observes.,
 # ]
 class Supervisor:
     def __init__(self, host, clock=time.time, silence_threshold=600):
@@ -174,6 +223,7 @@ class Supervisor:
         self.silence_threshold = silence_threshold
         self.actions = {}
         self.attention = {}  # (sid, phase) -> one session's failing part of the tick, cleared by its next clean pass
+        self.quota_closers, self.quota_close_next = {}, {}  # sid -> close_halted task / next check (clock seconds)
 
     def incident(self, record, category, handler='retain', source_cursor=None, mids=None,
                  detail=None, attention=False, key=None):
@@ -209,23 +259,40 @@ class Supervisor:
                           detail={'onset': onset, 'duration_seconds': max(0, now-onset), 'execution_action': 'none'})
         session.update(last_activity_at=now, silence_onset=None, silence_cursor=None)
 
+    # @beacon[
+    #   id=opc@Supervisor.result,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=One native result: classified, retry marker cleared (any origin once an authorized interrupt ended the turn), incident; a quota halt's interrupted turn becomes halted; a usage-limit lockout terminal error halts instead of scheduling a continue; a capacity error schedules its one continue.,
+    # ]
     def result(self, session, event, cursor, mids, summary):
         interrupted = bool(session.record.get('interrupt_authorized'))
         classification = classify_result(event, interrupted)
         summary.update(classification)
         if user_origin(event.get('origin')):
             session.update(native_retry_active=False, interrupt_authorized=None)
-        elif not classification['terminal_error']:
+        elif not classification['terminal_error'] or classification['category'] == 'interrupted':
+            # An authorized interrupt ended the turn, whatever its origin (a wake-up turn's retry included): the
+            # retry that turn was in is over, and the marker would otherwise hold Send, close and the setters.
             session.update(native_retry_active=False)
         if event.get('permission_denials'):
             self.incident(session.record, 'permission_denials', source_cursor=cursor, mids=mids,
                           detail={'permission_denials': event['permission_denials']})
+        halt = quota_halt_active(session.record)
+        if halt and halt.get('status') in ('interrupting', 'failed'):
+            self.quota_halted(session, halt, cursor, mids)  # the turn ended (the host's interrupt, or anyone's)
         if not classification['terminal_error']:
             return
         category, handler = classification['category'], classification['handler']
         background = not user_origin(event.get('origin'))
         incident = self.incident(session.record, category, handler, cursor, mids, summary,
                                 attention=handler not in ('record_only', 'wait_continue_once') or background)
+        lockout = (usage_lockout(event.get('rate_limit_info') or session.record.get('last_rate_limit_info'),
+                                 self.clock()) if handler == 'wait_continue_once' else None)
+        if lockout:
+            # Dan's rule: a usage-limit lockout never schedules a wake-up for its reset. The turn has already ended.
+            self.quota_halt(session, lockout, cursor, mids=mids, interrupt=False)
+            return
         if handler == 'wait_continue_once' and not background and mids and all(self.store.get('receipts', session.sid, m) for m in mids):
             metadata = dict(event)
             rate_info = session.record.get('last_rate_limit_info') or {}
@@ -240,8 +307,170 @@ class Supervisor:
             self.incident(session.record, 'unattributed_terminal_error', 'escalate', cursor,
                           mids, {'reason': 'no matching accepted input; no automatic continue'}, True)
 
+    # @beacon[
+    #   id=opc@Supervisor.quota_halt,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Usage-limit lockout (usage_lockout): records quota_halt on the session (type, reset, authority), one alert_no_retry incident for Dan, cancels any scheduled recovery, and (mid-retry) ends the turn through the host's own authorized interrupt instead of sleeping to the reset. Never a guard: Send, interrupt, close, resume and restart all stay open.,
+    # ]
+    def quota_halt(self, session, lockout, cursor, *, mids=None, interrupt=True):
+        """Halt this session for a usage-limit lockout. ``interrupt`` (the native retry is sleeping toward the reset):
+        the host's authorized interrupt ends the turn, and ``result`` then marks it halted. Otherwise the turn already
+        ended (a terminal error) and it is halted now. Either way nothing is scheduled: the operator's next Send,
+        resume or reconnect is the only way it runs again, as a new generation on whatever login is current."""
+        record = session.record
+        halt = quota_halt_active(record)
+        status = (halt or {}).get('status')
+        unfinished = status == 'failed' or status == 'interrupting'
+        if halt and interrupt and status == 'interrupting' and halt.get('interrupt_state') is None:
+            return halt  # its interrupt is still on its way
+        if halt and (not unfinished or (interrupt and halt.get('attempts', 0) >= QUOTA_HALT_INTERRUPT_ATTEMPTS)):
+            # Already halted in this generation (one incident is enough), or out of automatic attempts.
+            if not (interrupt and status in ('halted', 'closing')):
+                return halt
+            unfinished = False  # a NEW turn of this generation hit the limit again (a wake-up): halt it too
+        retry_halt = halt if halt and unfinished else None
+        if retry_halt and status == 'interrupting':
+            # Answered, yet the native retry carried on: count it as a failed attempt and try again.
+            self.incident(record, 'quota_halt_interrupt_failed', 'escalate', cursor,
+                detail={'failure': 'the interrupt was answered but the native retry continued',
+                        'attempts': retry_halt.get('attempts', 0)},
+                key=f"{session.sid}:quota_interrupt:{retry_halt['halt_id']}:{retry_halt.get('attempts', 0)}")
+        resets = lockout.get('resets_at')
+        when = (datetime.fromtimestamp(resets).astimezone().isoformat(timespec='minutes')
+                if resets is not None else 'unknown')
+        authority = (f"usage-limit lockout: {lockout['rate_limit_type']}, resets {when} (host quota halt: the turn "
+                     'ends now; nothing resumes it automatically)')
+        incident = (self.store.get('incidents', session.sid, retry_halt['incident_id'])
+                    if retry_halt and retry_halt.get('incident_id') else None)
+        if incident is None:
+            incident = self.incident(record, 'quota_halt', 'alert_no_retry', cursor, mids, {
+                **lockout, 'reason': authority, 'automatic_continuation': 'none: no recovery, no timer at the reset',
+                'queued_inputs': 'cancelled with the turn (their texts stay in the receipts)' if interrupt else None,
+                'way_back': 'a Send, oc_seat resume or a pane reconnect starts a new generation on the current login'},
+                attention=True)
+        halt = {'status': 'interrupting' if interrupt else 'halted', 'generation': session.generation,
+                'halt_id': str(uuid.uuid4()), **lockout, 'authority': authority, 'detected_at': self.clock(),
+                'cursor': cursor,
+                'incident_id': incident['incident_id'],
+                'attempts': (retry_halt or {}).get('attempts', 0) + (1 if interrupt else 0)}
+        if not interrupt:
+            halt.update(halted_at=self.clock(), result_cursor=cursor)
+        session.update(quota_halt=halt)
+        self.cancel_recovery(session, 'usage-limit lockout halt: no automatic continuation')
+        session.event('quota_halt', {k: halt[k] for k in ('status', 'rate_limit_type', 'resets_at', 'authority',
+                                                           'attempts')})
+        if interrupt:
+            task = asyncio.create_task(self.quota_interrupt(session, halt))
+            session.control_tasks.add(task)
+            task.add_done_callback(session.control_tasks.discard)
+        return halt
+
+    def quota_lockout(self, session, cursor):
+        """Called on every native ``api_retry`` and ``rate_limit_event``: a 429 retry under a rejected usage window is a
+        lockout (halt it); a capacity 429, or any other retry, keeps its native retry untouched."""
+        record = session.record
+        retry = record.get('last_retry') or {}
+        if not record.get('native_retry_active') or not (retry.get('error_status') == 429
+                                                          or retry.get('error') == 'rate_limit'):
+            return None
+        lockout = usage_lockout(record.get('last_rate_limit_info'), self.clock())
+        return self.quota_halt(session, lockout, cursor) if lockout else None
+
+    async def quota_interrupt(self, session, halt):
+        """The host's own authorized interrupt for a quota halt (the documented control path, never a signal); a
+        failure is recorded and the next retry frame tries again, up to QUOTA_HALT_INTERRUPT_ATTEMPTS times."""
+        from .controls import dispatch_control
+        try:
+            receipt = await dispatch_control(session, 'interrupt', {'generation': halt['generation'],
+                'authority': halt['authority'], 'cancel_queued': True, 'reason': 'usage-limit lockout'})
+            state, failure = receipt.get('state'), receipt.get('disclosure')
+        except Exception as error:
+            receipt, state, failure = {}, 'failed', type(error).__name__ + ': ' + str(error)[:200]
+        current = quota_halt_active(session.record)
+        if not current or current.get('halt_id') != halt['halt_id']:
+            return  # cleared by an operator Send, or a newer halt replaced this one
+        current = {**current, 'interrupt_request_id': receipt.get('request_id'), 'interrupt_state': state}
+        if current.get('status') != 'interrupting' or (state in ('replied', 'uncertain')
+                                                        and session.process.returncode is None):
+            session.update(quota_halt=current)  # the interrupted turn's result marks (or already marked) it halted
+            return
+        if session.process.returncode is not None:
+            current.update(status='halted', halted_at=self.clock())  # the process ended: nothing sleeps any more
+            session.update(quota_halt=current)
+            return
+        current.update(status='failed', failure=failure or state)
+        session.update(quota_halt=current)
+        self.incident(session.record, 'quota_halt_interrupt_failed', 'escalate', current.get('cursor'),
+            detail={'failure': current['failure'], 'attempts': current['attempts'],
+                    'next': ('the next native retry frame tries again' if current['attempts'] <
+                             QUOTA_HALT_INTERRUPT_ATTEMPTS else 'interrupt it from the pane or the host by hand')},
+            attention=current['attempts'] >= QUOTA_HALT_INTERRUPT_ATTEMPTS,
+            key=f"{session.sid}:quota_interrupt:{current['halt_id']}:{current['attempts']}")
+
+    def quota_halted(self, session, halt, cursor, mids):
+        """The interrupted turn's result arrived: the session is halted (its process closes once provably idle)."""
+        session.update(quota_halt={**halt, 'status': 'halted', 'halted_at': self.clock(), 'result_cursor': cursor,
+                                   'result_message_uuids': mids or []})
+        session.event('quota_halted', {'result_cursor': cursor, 'message_uuids': mids or []})
+
+    def cancel_recovery(self, session, disposition):
+        """A still-scheduled automatic continue of this session is cancelled (journaled), never sent."""
+        rid = session.record.get('pending_recovery')
+        recovery = self.store.get('recoveries', session.sid, rid) if rid else None
+        if recovery and recovery.get('status') == 'scheduled' and ('cc-' + session.sid, rid) not in self.actions:
+            recovery.update(status='cancelled', operator_disposition=disposition)
+            self.store.put('recoveries', session.sid, recovery, rid)
+            session.update(pending_recovery=None)
+
+    def consider_quota_close(self, session, now):
+        """A halted session's process holds the old login and nothing useful: close its input once it is provably
+        idle (the operator-close rule, plus no wake-up due), so the guarded restart is never blocked by it and the next
+        Send or resume starts a new generation. Checked every few seconds; never a signal, never a refusal."""
+        halt = quota_halt_active(session.record)
+        if (not halt or halt.get('status') != 'halted' or session.process.returncode is not None
+                or session.record.get('state') not in ('ready', 'launch_blocked')):
+            return
+        sid = session.sid
+        running = self.quota_closers.get(sid)
+        if (running is not None and not running.done()) or now < self.quota_close_next.get(sid, 0):
+            return
+        self.quota_close_next[sid] = now + 5
+        self.quota_closers[sid] = asyncio.create_task(self.close_halted(session))
+
+    async def close_halted(self, session):
+        from .collection import UNKNOWN_LEVEL, settle_for_restart
+        from .settlement import settlement_blockers
+        if session.command_lock.locked() or session.collection_in_progress:
+            return 'busy'
+        holds = settlement_blockers(session.record, automatic=False)
+        if session.record.get('native_wake_pending'):
+            holds.append('a background task ended; its wake-up turn is due')
+        if holds == [UNKNOWN_LEVEL]:
+            # The guarded restart's own readback (no stop): idle with an empty fresh task level settles it.
+            outcome = await settle_for_restart(self.host, session, allow_stop=False)
+            if outcome['outcome'] != 'settled':
+                return outcome['outcome']
+        elif holds:
+            return 'held'
+        async with session.command_lock:
+            halt = quota_halt_active(session.record)
+            if not halt or halt.get('status') != 'halted' or session.record.get('native_wake_pending'):
+                return 'changed'
+            try:
+                session.close_input(reason='quota_halt')
+            except RuntimeError:
+                return 'held'
+            session.update(quota_halt={**halt, 'status': 'closing', 'closing_at': self.clock()})
+        return 'closing'
+
     def schedule(self, record, incident, reason, mids, due, basis):
         sid = record['native_uuid']
+        if quota_halt_active(record):
+            # A usage-limit halt is a stopped session: only the operator's Send, resume or reconnect runs it again.
+            self.incident(record, 'recovery_withheld', 'retain', incident['cursor'], mids,
+                          {'reason': 'usage-limit lockout halt: no automatic continuation', 'would_be': reason})
+            return None
         # One automatic continuation per recovery lineage. A second failing recovery blocks loudly.
         source_receipts = [self.store.get('receipts', sid, mid) for mid in mids]
         if any(r and r.get('recovery_id') for r in source_receipts) or record.get('recovery_attempt_failed'):
@@ -284,6 +513,16 @@ class Supervisor:
             self.incident(session.record, 'reconciliation_uncertain', 'escalate', cursor, sorted(session.pending),
                 {'reason': 'proved exit after a durability gap; a result may have been lost, no automatic continue',
                  'retention_gap': session.record['retention_gap']}, True)
+            return
+        halt = quota_halt_active(session.record)
+        if halt and halt.get('status') != 'closed':
+            session.update(quota_halt={**halt, 'status': 'closed', 'closed_at': self.clock(),
+                                       'exit_code': session.process.returncode})
+        if session.pending and halt:
+            # Halted for a usage limit: its unanswered inputs wait for the operator, never for a crash recovery.
+            self.incident(session.record, 'quota_halt_missing_result', 'escalate', cursor, sorted(session.pending),
+                {'effects': 'uncertain; usage-limit halt: no automatic continue', 'authority': halt.get('authority')},
+                True)
             return
         if session.pending:
             if session.record.get('interrupt_authorized'):
@@ -379,6 +618,12 @@ class Supervisor:
                 self.session_failure(session.sid, 'silence', error)
             else:
                 self.session_passed(session.sid, 'silence')
+            try:
+                self.consider_quota_close(session, now)
+            except Exception as error:
+                self.session_failure(session.sid, 'quota_halt', error)
+            else:
+                self.session_passed(session.sid, 'quota_halt')
         for recovery in self.store.records('recoveries'):
             sid = str(recovery.get('execution_id') or '')[3:] or '?'
             try:
@@ -406,7 +651,7 @@ class Supervisor:
             return
         sid = recovery['execution_id'][3:]
         record = self.host.state(sid)
-        if (record.get('native_retry_active') or record.get('background_unsettled')
+        if (record.get('native_retry_active') or record.get('background_unsettled') or quota_halt_active(record)
                 or recovery_escalations(self.store, record, recovery) or record.get('infrastructure_error')):
             return
         session = self.host.sessions.get(sid)

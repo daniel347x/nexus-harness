@@ -106,7 +106,7 @@ def released(receipt: dict) -> bool:
 #   id=oc-claude@seat_phase,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One host record (plus its pending recovery and last input's receipt) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done.,
+#   comment=One host record (plus its pending recovery and last input's receipt) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back.,
 # ]
 def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
                now: float | None = None) -> tuple[str, list[str]]:
@@ -122,6 +122,9 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
     if owner == "unknown" or state == "ownership_unknown":
         return "unknown", ["ownership unknown: the host lost sight of this Claude process (a host restart or crash); "
                            "its work may still land in Workflowy"]
+    halt = record.get("quota_halt")
+    if isinstance(halt, dict) and halt.get("generation") == record.get("generation"):
+        return "attention", [quota_halt_text(record, halt)]
     rid = record.get("pending_recovery")
     if rid:
         status = (recovery or {}).get("status")
@@ -164,6 +167,17 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
     if owner == "host" and record.get("native_state_required") and record.get("native_session_state") != "idle":
         return "running", [f"waiting for the native idle state ({record.get('native_session_state') or 'unknown'})"]
     return "done", []
+
+
+def quota_halt_text(record: dict, halt: dict) -> str:
+    """The one line `wait`/`info`/`sessions` give a session halted for a usage-limit lockout (host quota_halt)."""
+    done = {"interrupting": "the host is ending its turn", "failed": "the host could not end its turn yet (see "
+            "incidents)", "closing": "its turn ended; its process is closing", "closed": "its turn ended and its "
+            "process closed"}.get(halt.get("status"), "its turn ended")
+    return (f"⛔ HALTED: Max usage limit reached ({halt.get('rate_limit_type') or '?'}, resets "
+            f"{hhmm(halt.get('resets_at'))}); {done}. Nothing resumes it automatically. Once a login with quota is "
+            f"active, a follow-up (oc_seat resume, or `{HINT} follow-up {record.get('execution_id')} \"…\"`) continues "
+            "the same conversation as a new generation on that login")
 
 
 def recovery_text(recovery: dict | None, record: dict) -> str:
@@ -899,7 +913,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=A follow-up to an IDLE Claude seat: refuses busy/unknown and a recovery already sending; inputs its ended process can never answer are released (release_input, never replayed), a still-scheduled or blocked recovery is superseded, open escalations go on the receipt; context check (exit 3 at/past target), quota lines only warn; a process blocked at launch is closed, a gone one resumed (same UUID), then send + acknowledged.,
+#   comment=A follow-up to an IDLE Claude seat: refuses busy/unknown and a recovery already sending; inputs its ended process can never answer are released (release_input, never replayed), a still-scheduled or blocked recovery is superseded, open escalations go on the receipt; context check (exit 3 at/past target), quota lines only warn; a process blocked at launch or halted for a usage limit is closed, a gone one resumed (same UUID, current login), then send + acknowledged.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
@@ -979,6 +993,18 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
             out(f"↻ {eid}: its process is blocked at launch; closing it to resume the same conversation")
             host.call("close_input", execution_id=eid, generation=record.get("generation"))
             record = _await_gone(host, eid, budget=60.0, sleep=sleep, clock=clock)
+        halt = record.get("quota_halt")
+        if (isinstance(halt, dict) and halt.get("generation") == record.get("generation")
+                and record.get("state") == "ready" and record.get("owner") == "host"):
+            # Halted for a usage limit: its process still holds the login it started with. Close it so the resume
+            # below starts on the current login; if the host cannot close it yet, the follow-up goes to it as before.
+            out(f"↻ {eid}: halted for a usage limit; closing its process so it resumes on the current login")
+            try:
+                host.call("close_input", execution_id=eid, generation=record.get("generation"))
+                record = _await_gone(host, eid, budget=60.0, sleep=sleep, clock=clock)
+            except SeatError as e:
+                out(f"⚠️  {eid}: its process could not be closed ({str(e).splitlines()[0][:200]}); following up on it")
+                record = host.call("state", execution_id=eid)
         if record.get("state") == "input_closing" or record.get("owner") == "draining":
             record = _await_gone(host, eid, budget=60.0, sleep=sleep, clock=clock)
         if record.get("owner") == "gone":

@@ -387,7 +387,8 @@ class ClaudeFacade:
                 'setting_control_state', 'setting_control_block_reason', 'setting_control_disclosure',
                 'setting_control_request_id', 'close_reason', 'settled_age_seconds',
                 'collected_settled_age_seconds', 'native_session_state', 'native_state_required',
-                'native_queued_turns', 'pending_native_requests', 'collection_threshold_seconds')
+                'native_queued_turns', 'pending_native_requests', 'collection_threshold_seconds',
+                'quota_halt', 'last_quota_halt')
         result, used = {}, 0
         for key in keys:
             if key not in record:

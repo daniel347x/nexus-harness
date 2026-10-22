@@ -18,6 +18,7 @@ queued_steers = []  # steers Claude Code holds for the held turn's next tool ste
 permission_count = 0
 pending_context = None
 wake_input = None  # a test-controlled task-notification turn; get_settings lets its held tool step finish
+lockout_mid, lockout_wake = None, False  # a turn asleep in a usage-limit 429 retry; its result is the wake turn's?
 model, effort = os.environ.get('FIXTURE_MODEL', 'claude-haiku-5-5'), 'low'
 if os.environ.get('FIXTURE_STARTUP_FAILURE'):
     os.write(2, b"error: unknown option '--fixture-invalid-flag'\n")
@@ -63,9 +64,21 @@ for line in sys.stdin.buffer:
                 for queued in queued_steers:  # cancel_queued drops them before the model sees them
                     emit({'type': 'command_lifecycle', 'command_uuid': queued, 'state': 'cancelled'})
                 queued_steers.clear()
-                emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'error_during_execution',
-                    'is_error': True, 'terminal_reason': 'aborted_tools', 'errors': ['interrupted'],
-                    'user_message_uuid': held_mid, 'result_index': 0})
+                if lockout_mid == held_mid:
+                    # 2.1.300's interrupt of a turn sleeping in a usage-limit 429 retry (2026-10-22 lockout).
+                    emit({'type': 'user', 'message': {'role': 'user', 'content': [
+                        {'type': 'text', 'text': '[Request interrupted by user]'}]}, 'parent_tool_use_id': None})
+                    emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'error_during_execution',
+                        'is_error': True, 'terminal_reason': 'aborted_streaming', 'stop_reason': 'tool_use',
+                        'errors': ['[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use'],
+                        'user_message_uuid': held_mid, 'user_message_uuids': [held_mid], 'queued_turn_count': 0,
+                        'result_index': 0, **({'origin': {'kind': 'task-notification'}} if lockout_wake else {})})
+                    emit({'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
+                    lockout_mid = None
+                else:
+                    emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'error_during_execution',
+                        'is_error': True, 'terminal_reason': 'aborted_tools', 'errors': ['interrupted'],
+                        'user_message_uuid': held_mid, 'result_index': 0})
                 held_mid = None
     elif event['type'] == 'control_response':
         if event['response']['response']['behavior'] != 'allow':
@@ -117,6 +130,19 @@ for line in sys.stdin.buffer:
                 continue
         emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'started'})
         emit({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'role': 'user', 'content': text}})
+        if text in ('lockout', 'lockout-wake', 'capacity-429'):
+            # The real 2026-10-22 frames: a rejected five-hour window, then one 429 retry sleeping to the reset.
+            held_mid = mid
+            reset = int(time.time()) + 3 * 3600
+            if text != 'capacity-429':
+                lockout_mid, lockout_wake = mid, text == 'lockout-wake'
+                emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', 'resetsAt': reset,
+                      'rateLimitType': 'five_hour', 'overageStatus': 'rejected',
+                      'overageDisabledReason': 'org_level_disabled', 'isUsingOverage': False,
+                      'unifiedWindows': {'five_hour': {'utilization': 1.01, 'resetsAt': reset}}}})
+            emit({'type': 'system', 'subtype': 'api_retry', 'attempt': 1, 'max_retries': 15,
+                  'retry_delay_ms': 3 * 3600 * 1000, 'error_status': 429, 'error': 'rate_limit'})
+            continue
         if text == 'hold':
             held_mid = mid
             if 'FIXTURE_CONTEXT_BODY' in os.environ:

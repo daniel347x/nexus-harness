@@ -933,11 +933,15 @@ class NativeSession:
                 self.event('financial_route_attention', {'frame_cursor': cursor, 'reason': 'native overage observed'})
                 self.host.supervisor.incident(self.record, 'financial_entitlement', 'alert_no_retry', cursor,
                                               detail={'reason': 'native overage observed'}, attention=True)
+            if self.record.get('native_retry_active'):
+                # Either order: a rejected usage window during a 429 retry is a lockout, never a sleep to the reset.
+                self.host.supervisor.quota_lockout(self, cursor)
         if typ == 'system' and event.get('subtype') == 'api_retry':
             self.update(native_retry_active=True, last_retry={'cursor': cursor,
                 **{k: event.get(k) for k in ('attempt', 'max_retries', 'retry_delay_ms', 'error_status', 'error')}})
             self.host.supervisor.incident(self.record, 'native_retry', source_cursor=cursor,
                                           detail=self.record['last_retry'])
+            self.host.supervisor.quota_lockout(self, cursor)
         if typ == 'system' and event.get('subtype') in ('task_started', 'task_updated', 'task_progress', 'task_notification', 'background_tasks_changed'):
             tasks = dict(self.record.get('background_tasks') or {})
             sub = event['subtype']
@@ -1182,7 +1186,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer joins it through native next-step queuing (a native retry included). Any primary result naming a human input settles it regardless of origin; recovery actions keep their old rule and every other gate holds for both.,
+    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer joins it through native next-step queuing (a native retry included). Any primary result naming a human input settles it regardless of origin; recovery actions keep their old rule and every other gate holds for both. An accepted new input ends a usage-limit halt (clear_quota_halt).,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False):
         mid = native_id(mid)
@@ -1273,12 +1277,28 @@ class NativeSession:
             if superseded:
                 self.host.supervisor.incident(self.record, 'recovery_superseded', 'retain', mids=[mid],
                     detail={'recovery_id': superseded, 'by': 'explicit Send', 'original_replay': False})
+            if not steer_joins_turn and not recovery_id:
+                self.clear_quota_halt(mid)
             payload = {'type': 'user', 'uuid': mid, 'session_id': self.sid,
                        'message': {'role': 'user', 'content': submitted}, 'parent_tool_use_id': None}
             receipt['intent_cursor'] = self.enqueue((json.dumps(payload, ensure_ascii=False) + '\n').encode(),
                                                     'user', {'message_uuid': mid})
             self.store.put('receipts', self.sid, receipt, mid)
             return receipt
+
+    # @beacon[
+    #   id=opc@NativeSession.clear_quota_halt,
+    #   slice_labels=opc-basic,opc-claude-seats,
+    #   kind=ast,
+    #   comment=The operator's next accepted input ends a usage-limit halt: quota_halt moves to last_quota_halt and the quota_halt escalation (carried into a resumed or reconnected generation) is dispositioned by that input. Never a refusal.,
+    # ]
+    def clear_quota_halt(self, mid):
+        halt = self.record.get('quota_halt')
+        if halt:
+            self.update(quota_halt=None, last_quota_halt={**halt, 'cleared_by_input': mid, 'cleared_at': time.time()})
+        for iid in list(self.record.get('pending_escalations') or []):
+            if (self.store.get('incidents', self.sid, iid) or {}).get('category') == 'quota_halt':
+                self.host.supervisor.resolve_incident(self.sid, iid, f'usage-limit halt answered by the next input {mid}')
 
     def control(self, subtype, request=None, request_id=None, *, settlement_readback=False):
         if self.collection_in_progress and not settlement_readback:
