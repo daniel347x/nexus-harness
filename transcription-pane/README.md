@@ -1723,7 +1723,11 @@ history filled in above) counts as seen. A seen row that grows past the view whi
 up (a streaming reply, a tool result filling in) is new again until its new end has been on screen.
 All of it seen: the plain blue **↓ Latest**. Something unseen below: amber **N new ↓**, with a ~5 s
 pulse each time new material arrives; it stays amber until you have seen it, scroll to the end or
-tap it. The same on the desktop viewer, in ☀ glare mode, and with no layout shift. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
+tap it. It turns **red** (the final-answer red) while at least one unseen row below is a final reply
+(the row classified final: settled prose with no tool call after it before your next message),
+whatever the newest row is, and pulses as it turns; tool turns alone keep it amber, so a doorbell
+round still at work reads amber and a finished one red. Final-ness is judged at every repaint, so a
+reply still streaming, or prose a tool call then follows, never holds it red. The same on the desktop viewer, in ☀ glare mode, and with no layout shift. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page, its first
 80 prose messages) and holds it still at the top, so the startup prompt can be copied with its ⧉;
 it never follows that page's continuation, and **↓ Latest** reopens the live newest window.

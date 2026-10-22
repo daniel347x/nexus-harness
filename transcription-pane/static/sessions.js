@@ -2653,9 +2653,9 @@
       if(on){state.newCount=0;seen().seenAll();if(!byScroll && state.session)void latest();else stickToLatest();}
       ribbon();
     }
-    // The rows' seen-ness (seen-latest.js): one tracker for the conversation viewport.
+    // The rows' seen-ness (seen-latest.js): one tracker for the conversation viewport; a final reply is classify's turn-final.
     function seen() {
-      return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('history-viewport'),{onChange:()=>ribbon()}) ||
+      return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('history-viewport'),{onChange:()=>ribbon(),isFinal:node=>node.classList.contains('turn-final')}) ||
         {enabled:false,track:()=>false,seenAll(){},below:()=>0});
     }
     // live: the rows came from the live tail while paused; answers whether new material arrived.
@@ -2676,13 +2676,13 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The floating ↓ Latest badge at the bottom right of the conversation (the phone's, on the desktop): shown while paused with the last row wholly off screen or newer rows not loaded; plain when all below has been seen, the accent "N new ↓" (seen-latest.js) while unseen rows end below the view, pulsing on each arrival; the same count feeds the Paused label. Click = the Follow toggle's jump.,
+    //   comment=The floating ↓ Latest badge at the bottom right of the conversation (the phone's, on the desktop): shown while paused with the last row wholly off screen or newer rows not loaded; plain when all below has been seen, the accent (orange) "N new ↓" (seen-latest.js) while the unseen rows ending below the view are only working turns, red while at least one of them is a final reply (classify's turn-final, judged at every repaint), pulsing on each arrival and on turning red; the same count feeds the Paused label. Click = the Follow toggle's jump.,
     // ]
     function latestBadge() {
-      const tracker=seen();state.unseenBelow=tracker.enabled?tracker.below():state.newCount;
+      const tracker=seen(),unseen=tracker.enabled?tracker.tally():{count:state.newCount,final:0};state.unseenBelow=unseen.count;
       const badge=$('history-latest-badge');if(typeof badge?.getClientRects!=='function')return; // no layout (a test double): nothing to place
       badge.hidden=!state.session || !state.order.length || state.follow || (loadState()!=='behind' && lastInView());
-      if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?0:state.unseenBelow,'↓ Latest');
+      if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?0:state.unseenBelow,'↓ Latest',unseen.final);
     }
     function ribbon() {
       const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';

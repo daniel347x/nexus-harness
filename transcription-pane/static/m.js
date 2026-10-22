@@ -898,9 +898,10 @@ const phoneManager = (() => {
     offerLatest(shown());
   }
   // The rows' seen-ness (seen-latest.js), one tracker for the conversation scroller whatever it shows.
+  // A final reply is classify's m-final (prose, settled, no tool call after it before your next message).
   function seen() {
-    return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('conversation'),{onChange:()=>offerLatest(shown())}) ||
-      {track:()=>false,seenAll(){},below:()=>0});
+    return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('conversation'),{onChange:()=>offerLatest(shown()),isFinal:node=>node.classList.contains('m-final')}) ||
+      {track:()=>false,seenAll(){},below:()=>0,tally:()=>({count:0,final:0})});
   }
   // Rows a read created or repainted. live: they came from the live tail (the delta) while Dan is
   // scrolled up, so a new row (or a seen row that grew) whose end is off screen is new; everything
@@ -915,18 +916,18 @@ const phoneManager = (() => {
   //   id=opc-pane@offerLatest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ↓ Latest badge: offered only while every part of the last item is off screen (or after ⤒ First); lit plain "↓ Latest" when all below has been seen, and the accent "N new ↓" (seen-latest.js paintBadge) while unseen rows end below the view, pulsing about 5 s whenever new material arrives (trackRows).,
+  //   comment=The ↓ Latest badge: offered only while every part of the last item is off screen (or after ⤒ First); lit plain "↓ Latest" when all below has been seen, the accent (orange) "N new ↓" (seen-latest.js paintBadge) while the unseen rows ending below the view are only working turns, and red while at least one of them is a final reply (classify's m-final, judged at every repaint), pulsing about 5 s whenever new material arrives (trackRows) or it turns red.,
   // ]
   // ↓ Latest means "something below you": offered only while every part of the
   // last item (the last visible block of the last row: a message, its thinking or its last tool
   // call) is off screen, so a view parked just above the end does not offer it, and anything new
   // arriving below brings it back. After ⤒ First the newest window is not loaded, so it stays offered.
-  // Whether what is below is NEW (not yet seen) turns it into the accent "N new ↓".
+  // Whether what is below is NEW (not yet seen) turns it into the accent "N new ↓"; red once a final reply is among it.
   function offerLatest(chat) {
     const badge=$('latest');
     badge.hidden=!chat?.rows.size || (!chat.start && (state.follow || lastInView()));
-    const unseen=seen().below(); // also marks unseen rows whose end is on screen now
-    if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden || chat.start ? 0 : unseen,'↓ Latest');
+    const unseen=seen().tally(); // also marks unseen rows whose end is on screen now
+    if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden || chat.start ? 0 : unseen.count,'↓ Latest',unseen.final);
   }
   function lastInView() {
     const shows=node=>!node.hidden && !node.classList.contains('seen-end') && node.getClientRects().length > 0;

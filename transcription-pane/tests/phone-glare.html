@@ -69,6 +69,8 @@
     accent(true);
     check('in glare the accent badge keeps its amber and white text, its print grown like the rest',cs(latest,'backgroundColor')==='rgb(138, 82, 0)'&&
       cs(latest,'color')==='rgb(255, 255, 255)'&&cs(latest,'fontSize')==='14px');
+    latest.dataset.unseen='final';
+    check('in glare the final-reply badge keeps its red and white text',cs(latest,'backgroundColor')==='rgb(154, 42, 34)'&&cs(latest,'color')==='rgb(255, 255, 255)');
     accent(false);
     // The Programs page in the phone's frame follows the page around it and never keeps anything itself.
     const programs=$('m-programs-frame'),frameLoaded=new Promise(r=>programs.onload=r);programs.srcdoc=programsPage;await frameLoaded;

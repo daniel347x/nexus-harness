@@ -89,12 +89,12 @@
       // The floating badge (the phone's, on the desktop): NEW = not yet seen, not merely "you are above the end".
       const badge=el('history-latest-badge'),end=key=>api.state.rows.get(key).node.querySelector(':scope > .seen-end');
       const quiet=async top=>{api.state.scrollIntent=0;v.scrollTop=top;v.dispatchEvent(new w.Event('scroll'));await sleep(80);};
-      const newest='r'+(n-1);
+      const newest='r'+(n-1),expectLit=api.state.rows.get(newest).node.classList.contains('turn-final')?'final':'true'; // red when it is a final reply
       check('desktop: the turn that arrived while paused lights the floating badge "1 new ↓", pulsing; the Paused label says the same',
-        !badge.hidden&&badge.textContent==='1 new ↓'&&badge.dataset.unseen==='true'&&badge.dataset.pulse==='on'&&/Paused · 1 new ↓/.test(el('history-follow-label').textContent));
+        !badge.hidden&&badge.textContent==='1 new ↓'&&badge.dataset.unseen===expectLit&&badge.dataset.pulse==='on'&&/Paused · 1 new ↓/.test(el('history-follow-label').textContent));
       const bb=badge.getBoundingClientRect(),vb=v.getBoundingClientRect();
       check('desktop: it floats at the bottom right inside the conversation, taking no layout space',bb.right<=vb.right&&bb.right>vb.right-40&&bb.bottom<=vb.bottom&&
-        bb.bottom>vb.bottom-40&&el('history-latest-dock').getBoundingClientRect().height===0&&w.getComputedStyle(badge).animationName==='latest-new-pulse');
+        bb.bottom>vb.bottom-40&&el('history-latest-dock').getBoundingClientRect().height===0&&w.getComputedStyle(badge).animationName===(expectLit==='final'?'latest-final-pulse':'latest-new-pulse'));
       api.reconcile([w.fixture.event(-7,'older paused history '.repeat(100))],'older','epoch-1');await sleep(50);
       check('desktop: older history filled in above while paused never counts as new: still "1 new ↓"',el('history-events').firstElementChild.textContent.includes('older paused history')&&
         badge.textContent==='1 new ↓');
@@ -117,6 +117,22 @@
       api.state.scrollIntent=Date.now();v.scrollTop=100;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
       check('desktop: and back up, nothing is new',badge.textContent==='↓ Latest'&&!badge.dataset.unseen);
       api.state.scrollIntent=0;
+      // Red = at least one unseen final reply (turn-final) below, whatever the newest row is; orange = only working turns.
+      const arrive=async extra=>{const key='r'+n;w.fixture.events[ref()].push({...w.fixture.event(n++),kind:'assistant',...extra});api.state.nextPoll=0;await until(()=>api.state.rows.has(key));await sleep(50);return key;};
+      const tool=marker=>({text:marker+' checking first. '.repeat(20),calls:[{callRef:'call-'+marker,block:1,id:'id-'+marker,name:'Bash',status:'stored',inputBytes:0,outputBytes:0,previewData:{schemaVersion:1,status:'unavailable',reason:'fixture'}}]});
+      const lit=()=>badge.dataset.unseen,bg=()=>w.getComputedStyle(badge).backgroundColor;
+      await arrive(tool('TOOL_D'));
+      check('desktop: a tool turn arriving below: the accent orange "1 new ↓", unchanged',badge.textContent==='1 new ↓'&&lit()==='true'&&bg()==='rgb(138, 82, 0)');
+      const finalD=await arrive({text:'FINAL_D the answer. '.repeat(30)});
+      check('desktop: a final reply arriving below turns it red (the final-answer red), pulsing',badge.textContent==='2 new ↓'&&lit()==='final'&&bg()==='rgb(154, 42, 34)'&&
+        badge.dataset.pulse==='on'&&w.getComputedStyle(badge).animationName==='latest-final-pulse');
+      await arrive(tool('TOOL_E'));
+      check('desktop: prose followed by a tool call is a working turn after all: orange again',lit()==='true'&&api.state.rows.get(finalD).node.classList.contains('turn-mid'));
+      await arrive({text:'FINAL_E the real answer. '.repeat(30)});await arrive({kind:'user',text:'YOU_E another question.'});await arrive(tool('TOOL_F'));
+      check('desktop: an unseen final reply keeps it red even when the newest row below is a tool turn',lit()==='final'&&badge.textContent==='6 new ↓'&&
+        d.querySelector('#history-events').lastElementChild.classList.contains('turn-tools'));
+      badge.click();await until(()=>following());await sleep(80);
+      check('desktop: the jump clears every state',following()&&badge.hidden&&!lit());
     }
     await open('Manager-Session-182');
     check('session switch: the other conversation opens Following on its last pixel',following()&&gap()<=1&&ref()==='s182');

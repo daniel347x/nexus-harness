@@ -287,15 +287,15 @@
       !badge.hidden&&badge.textContent==='↓ Latest'&&!badge.dataset.unseen&&!badge.dataset.pulse);
     const plainBg=w.getComputedStyle(badge).backgroundColor,plainBox=badge.getBoundingClientRect();
     phoneFixture.eventQueue.push({events:[event(20,'assistant','NEW_ONE first new turn. '.repeat(30)),event(21,'assistant','NEW_TWO second new turn. '.repeat(30))]});await api.readChat();await frames();
-    check('two turns arriving from the live tail while scrolled up: the accent "2 new ↓" with its attention pulse, the view unmoved',
-      badge.textContent==='2 new ↓'&&badge.dataset.unseen==='true'&&badge.dataset.pulse==='on'&&conversation.scrollTop===0&&
-      w.getComputedStyle(badge).backgroundColor!==plainBg&&w.getComputedStyle(badge).animationName==='m-new-pulse'&&/2 new below/.test(badge.getAttribute('aria-label')));
+    check('two final replies arriving from the live tail while scrolled up: the red "2 new ↓" with its attention pulse, the view unmoved',
+      badge.textContent==='2 new ↓'&&badge.dataset.unseen==='final'&&badge.dataset.pulse==='on'&&conversation.scrollTop===0&&
+      w.getComputedStyle(badge).backgroundColor!==plainBg&&w.getComputedStyle(badge).animationName==='m-final-pulse'&&/2 new below, not yet seen, including a final reply/.test(badge.getAttribute('aria-label')));
     const accentBox=badge.getBoundingClientRect();
     check('the accent state floats in place: same bottom-right anchor, no layout shift of the conversation',Math.abs(accentBox.right-plainBox.right)<1&&Math.abs(accentBox.bottom-plainBox.bottom)<1&&
       el('conversation').getBoundingClientRect().height>0&&w.opcSeenLatest.PULSE_MS===5000);
     const viewBottom=()=>conversation.getBoundingClientRect().bottom;
     await scrolled(conversation.scrollTop+endOf('NEW_ONE').getBoundingClientRect().top-viewBottom()+2);
-    check('scrolling until the first new turn has ended on screen counts it seen: "1 new ↓"',badge.textContent==='1 new ↓'&&!badge.hidden&&badge.dataset.unseen==='true');
+    check('scrolling until the first new turn has ended on screen counts it seen: "1 new ↓", still red (the second is a final reply)',badge.textContent==='1 new ↓'&&!badge.hidden&&badge.dataset.unseen==='final');
     api.state.chat.seek=true;
     phoneFixture.eventQueue.push({events:[event(5,'user','OLDER_ABOVE an earlier message of yours.'),event(6,'assistant','OLDER_REPLY an earlier reply. '.repeat(20))]});
     await api.readChat();await frames();
@@ -318,8 +318,32 @@
     check('scrolling to the end by hand clears it too',api.state.follow&&badge.hidden);
     await scrolled(0);
     check('and back up, nothing is new: plain ↓ Latest',!badge.hidden&&badge.textContent==='↓ Latest'&&!badge.dataset.unseen);
+    // Dan: a doorbell round is many tool turns, then one final reply; the badge says which is waiting below.
+    // Red = at least one unseen final reply (m-final) below, whatever the newest row is; orange = only working turns.
+    const lit=()=>badge.dataset.unseen,bg=()=>w.getComputedStyle(badge).backgroundColor;
+    const arrive=async(...events)=>{phoneFixture.eventQueue.push({events});await api.readChat();await frames();};
+    const update=async(...events)=>{phoneFixture.eventQueue.push({events:[],eventUpdates:events});await api.readChat();await frames();};
+    const toolTurn=(seq,marker)=>event(seq,'assistant',marker+' checking first. '.repeat(20),{calls:[call('fin-'+seq,marker)]});
+    await arrive(toolTurn(23,'TOOL_A'));
+    check('a tool turn (prose and a tool call) arriving below: the accent orange "1 new ↓", unchanged',badge.textContent==='1 new ↓'&&lit()==='true'&&bg()==='rgb(138, 82, 0)');
+    await arrive(event(24,'assistant','FINAL_A still streaming. '.repeat(30),{partial:true}));
+    check('a reply still streaming is not final yet: still orange, "2 new ↓"',badge.textContent==='2 new ↓'&&lit()==='true');
+    delete badge.dataset.pulse;
+    await update(event(24,'assistant','FINAL_A the answer. '.repeat(30)));
+    check('once it settles with no tool call after it, the badge turns red (the final-answer red) and pulses, though no new row arrived',
+      badge.textContent==='2 new ↓'&&lit()==='final'&&bg()==='rgb(154, 42, 34)'&&w.getComputedStyle(badge).borderTopColor==='rgb(255, 107, 97)'&&
+      badge.dataset.pulse==='on'&&w.getComputedStyle(badge).animationName==='m-final-pulse'&&seenRow('FINAL_A').classList.contains('m-final'));
+    await arrive(toolTurn(25,'TOOL_B'));
+    check('prose followed by a tool call is a working turn after all: reclassified, back to orange "3 new ↓"',badge.textContent==='3 new ↓'&&lit()==='true'&&seenRow('FINAL_A').classList.contains('m-mid'));
+    await arrive(event(26,'assistant','FINAL_B the real answer. '.repeat(30)),event(27,'user','YOU_NEXT another question.'),toolTurn(28,'TOOL_C'));
+    check('an unseen final reply keeps it red even when the newest row below is a tool turn',lit()==='final'&&seenRow('FINAL_B').classList.contains('m-final')&&
+      el('messages').lastElementChild.classList.contains('m-tools'));
+    await scrolled(conversation.scrollTop+seenRow('FINAL_B').querySelector(':scope > .seen-end').getBoundingClientRect().top-viewBottom()+2);
+    check('scrolling until that final reply has ended on screen: only working turns remain below, orange again',!badge.hidden&&lit()==='true'&&/new ↓/.test(badge.textContent));
+    badge.click();await frames();
+    check('the jump clears every state',badge.hidden&&!lit()&&!badge.dataset.pulse);
     }
-    phoneFixture.eventQueue.push({events:[],eventUpdates:[5,6,20,21,22].map(n=>event(n,n===5?'user':'assistant',''))});await api.readChat();
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[5,6,20,21,22,23,24,25,26,27,28].map(n=>event(n,[5,27].includes(n)?'user':'assistant',''))});await api.readChat();
     el('latest').click();
     phoneFixture.toolInput='{"file_path":"/tmp/雪.txt","old_string":"a\\nb","new_string":"c","replace_all":false}';refreshTool(tool);
     await until(()=>ios()[0].querySelector('.inspector-document'));
