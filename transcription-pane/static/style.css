@@ -53,6 +53,9 @@ body:not(.claude-mode) #tool-inspector:not(.held) { display: none; }
 #inspector-note:empty { display: none; }
 #inspector-artifact { flex: 0 0 auto; min-width: 0; max-height: 35%; overflow: auto; }
 #inspector-artifact-text { max-height: 14em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, Consolas, monospace; }
+/* The held call's recorded diff (diff-view.js) above Input/Output: its own share of the panel, scrolling inside it. */
+#inspector-diff { flex: 0 1 auto; min-width: 0; min-height: 0; max-height: 55%; overflow: auto; overscroll-behavior: contain; }
+#inspector-diff:not(:has(.opc-diff)) { color: var(--dim); font-size: 12px; }
 #inspector-content { display: flex; flex-direction: column; flex: 1; min-height: 96px; gap: 4px; }
 .inspector-region { display: flex; flex-direction: column; min-width: 0; min-height: 40px; overflow: hidden; gap: 3px; }
 #inspector-input-region { flex: 0 0 var(--inspector-input-height, 45%); }

@@ -5,6 +5,7 @@
     <title>🎙️ Transcription Control · OpenCode / Claude</title>
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="teams-break.css">
+  <link rel="stylesheet" href="diff-view.css">
 </head>
 <body>
   <header>
@@ -91,6 +92,7 @@
       <button id="inspector-artifact-read" class="mini" hidden>Read saved artifact</button>
     </div>
     <div id="inspector-note" class="small" role="status"></div>
+    <section id="inspector-diff" aria-label="Recorded diff of the selected call" hidden></section>
     <div id="inspector-content">
       <section id="inspector-input-region" class="inspector-region">
         <div class="row small inspector-caption"><strong id="inspector-input-label">Input</strong><span class="spacer"></span><label class="inspector-pretty"><input id="inspector-wrap-input" type="checkbox" checked aria-label="Word wrap input" aria-controls="inspector-input"> Word wrap</label><label class="inspector-pretty"><input id="inspector-pretty-input" type="checkbox" checked aria-label="Pretty JSON input" aria-controls="inspector-input"> Pretty JSON</label><label class="inspector-pretty"><input id="inspector-readable-input" type="checkbox" checked aria-label="Readable text input" aria-controls="inspector-input"> Readable text</label><button id="inspector-copy-input" class="mini" title="Copy original input text, without display formatting">copy raw input</button></div>
@@ -193,6 +195,8 @@
   <script src="vendor/purify.min.js"></script>
   <script src="message-markdown.js"></script>
   <script src="tool-reading.js"></script>
+  <script src="vendor/highlight.min.js"></script>
+  <script src="diff-view.js"></script>
   <script src="tool-inspector.js"></script>
   <script src="teams-break.js"></script>
 </body>

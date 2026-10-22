@@ -193,7 +193,7 @@ const phoneManager = (() => {
   }
   function mainScope(row) { return (row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef; }
   function clearConversation() {
-    state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); notice('Loading recent messages…',false,'read-status');
+    state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); sweepDiffs(); notice('Loading recent messages…',false,'read-status');
   }
   async function selectManager(executionId) {
     const row=state.managers.find(t=>t.executionId === executionId); if (!row) return;
@@ -416,6 +416,8 @@ const phoneManager = (() => {
     wrap.title='Wrap long lines in every tool view. Off keeps each line whole and scrolls sideways; Copy is unchanged.';
     wrap.addEventListener('click',()=>setToolWrap(!state.wrap));
     const refresh=element('button','Refresh','m-small'); refresh.type='button'; top.append(status,wrap,refresh); body.append(top);
+    // The recorded diff's place, above Input and Output: paintDiff mounts the shared reader here once a snapshot carries one.
+    const diffHost=element('div',undefined,'m-diff'); diffHost.hidden=true; body.append(diffHost);
     const io={};
     for (const kind of ['input','output']) {
       const head=element('div',undefined,'m-io-head'), size=element('span',undefined,'m-io-size'), modes=element('span',undefined,'m-modes');
@@ -432,7 +434,7 @@ const phoneManager = (() => {
       body.append(head,caption,view); io[kind]={size,modes,copy,caption,view,choices:new Set()};
     }
     node.append(summary,body);
-    Object.assign(call,{node,name,flag,took,inSize,outSize,preview,status,mark,when,io}); toolStatus(call,'unread','');
+    Object.assign(call,{node,name,flag,took,inSize,outSize,preview,status,mark,when,io,diffHost,diffValue:null}); toolStatus(call,'unread','');
     node.addEventListener('toggle',()=>{
       if (!node.open) return;
       call.reveal=true; phoneReadTool(chat,call); revealTool(call);
@@ -450,10 +452,11 @@ const phoneManager = (() => {
   //   id=opc-pane@phonePaintTool,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paints an opened phone tool's input and output through the desktop inspector's shared reading view (tool-reading.js): Readable / Pretty / Raw per region, the desktop's captions, Rendered / Source Markdown blocks; the switch shows only where it changes something, and a text selection defers the repaint.,
+  //   comment=Paints an opened phone tool: first its recorded diff through the shared diff reader (diff-view.js, via paintDiff: mounted once, updated in place, Auto inline at phone width), then input and output through the desktop inspector's shared reading view (tool-reading.js): Readable / Pretty / Raw per region, the desktop's captions, Rendered / Source Markdown blocks; the switch shows only where it changes something, and a text selection defers the repaint (the diff reader defers its own).,
   // ]
   function paintTool(call) {
     const s=call.snapshot; if (!s) return;
+    paintDiff(call,s.diff ?? null);
     let deferred=false;
     for (const kind of ['input','output']) {
       const io=call.io[kind], value=s[kind], stored=typeof value === 'string', view=call.views[kind], mode=state.toolView[kind];
@@ -473,13 +476,40 @@ const phoneManager = (() => {
     // Never repaint under a text selection Dan is making; selectionchange catches up.
     call.deferred=deferred;
   }
+  // Tool bars holding a shared diff reader, so Wrap reaches them and a bar leaving the page stops its reader.
+  const diffCalls=new Set();
+  // A snapshot's normalized diff (A1's, as served) into the one shared reader above Input and Output: mounted on the
+  // first snapshot that carries one, then updated in place (unchanged data keeps its code, scroll, layout choice and
+  // a live selection; changed data under a selection waits for it to end). Only a new snapshot object is passed again;
+  // null hides the place. Without the reader script the raw readers below stay, under a note saying so.
+  function paintDiff(call, value) {
+    if (value === call.diffValue) return;
+    if (!call.node.isConnected) { dropDiff(call); return; }
+    const host=call.diffHost; call.diffValue=value; host.hidden=value === null;
+    if (value === null) { call.diffReader?.destroy(); call.diffReader=null; host.replaceChildren(); diffCalls.delete(call); return; }
+    if (!globalThis.opcDiffView) { host.replaceChildren(element('p','Diff display unavailable (diff-view.js did not load) · Input and Output below are unchanged','m-diff-note')); return; }
+    try {
+      if (call.diffReader) call.diffReader.update(value);
+      else { host.replaceChildren(); call.diffReader=opcDiffView.mount(host,value,{layout:'auto',wrap:state.wrap}); diffCalls.add(call); }
+    } catch (e) {
+      call.diffReader?.destroy(); call.diffReader=null; diffCalls.delete(call);
+      host.replaceChildren(element('p','Diff display unavailable: '+e.message+' · Input and Output below are unchanged','m-diff-note'));
+    }
+  }
+  function dropDiff(call) {
+    call.diffReader?.destroy(); call.diffReader=null; call.diffValue=null; diffCalls.delete(call);
+    call.diffHost.replaceChildren(); call.diffHost.hidden=true;
+  }
+  // Bars trimmed, gone from their row or left behind by a chat switch: their readers stop observers and pending Show all.
+  function sweepDiffs() { for (const call of diffCalls) if (!call.node.isConnected) dropDiff(call); }
   function eachTool(fn) {
     for (const row of shown()?.rows.values() || []) for (const call of row.calls.values()) if (call.snapshot) fn(call);
   }
   function setToolView(kind, mode) { state.toolView[kind]=mode; eachTool(paintTool); }
-  // One Wrap for every tool view (CSS only: no repaint, a selection survives).
+  // One Wrap for every tool view, the diffs included (CSS only: no repaint, a selection survives).
   function setToolWrap(on) {
     state.wrap=on; $('messages').classList.toggle('m-nowrap',!on);
+    for (const call of diffCalls) call.diffReader?.setWrap(on);
     for (const button of $('messages').querySelectorAll('.m-wrap')) button.setAttribute('aria-pressed',String(on));
   }
   // An opened tool's status: one emoji in a fixed-width slot, then the call's time. While a live call refreshes, the emoji
@@ -498,7 +528,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadTool,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An opened phone tool bar reads its conversation reader's exact callRef/fileEpoch snapshot (Claude /api/claude/tool-record, OpenCode /api/opencode/tool-record; never the inspector mailbox), computes the desktop's reading views once per snapshot and paints input and output with copy buttons; its status line is one emoji in a fixed-width slot (toolStatus: 📖 reading, ⏳ pending, ✅ complete …, the word as its title) and the call's Eastern date and time and, when the result's time is stored, how long it took, kept while a read runs so a live call's refresh never re-wraps the line; open live calls refresh until settled and stale replies cannot cross conversations.,
+  //   comment=An opened phone tool bar reads its conversation reader's exact callRef/fileEpoch snapshot (Claude /api/claude/tool-record, OpenCode /api/opencode/tool-record; never the inspector mailbox), computes the desktop's reading views once per snapshot and paints its recorded diff (the same snapshot's normalized diff field, no further fetch) above input and output with copy buttons; its status line is one emoji in a fixed-width slot (toolStatus: 📖 reading, ⏳ pending, ✅ complete …, the word as its title) and the call's Eastern date and time and, when the result's time is stored, how long it took, kept while a read runs so a live call's refresh never re-wraps the line; open live calls refresh until settled and stale replies cannot cross conversations.,
   // ]
   async function phoneReadTool(chat, call) {
     if (shown() !== chat || !call.node.open) return;
@@ -718,6 +748,7 @@ const phoneManager = (() => {
     const kept=ordered.filter(row=>chat.rows.has(row.key));
     classify(kept,chat);
     place($('messages'),kept.map(row=>row.node));
+    sweepDiffs();
     refreshToolRunning();
     for (const row of kept) for (const call of row.calls.values())
       if (call.node.open && (call.refresh || call.snapshot?.live && !call.snapshot.terminal)) phoneReadTool(chat,call);

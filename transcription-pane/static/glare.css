@@ -53,6 +53,7 @@
 :root[data-glare="on"] .running-tools { font-size:14px; }
 :root[data-glare="on"] :is(.m-tool-top, .m-io-head, .m-modes button, .m-io, .rv-cap, .rv-text, .m-tune-hint, #m-more-menu small) { font-size: 13.5px; }
 :root[data-glare="on"] .m-io-caption { font-size: 13px; }
+:root[data-glare="on"] .m-diff-note { font-size: 13.5px; }
 :root[data-glare="on"] .m-io .inspector-document-index { font-size: 12px; }
 :root[data-glare="on"] .m-io .inspector-md-mode { font-size: 12.5px; }
 :root[data-glare="on"] .m-io .inspector-md-head { font-size: 12.5px; }

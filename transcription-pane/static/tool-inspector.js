@@ -16,6 +16,8 @@
   let cursor = null, selected = null, snapshot = null, generation = 0;
   let polling = false, nextRead = 0, failures = 0, terminal = false, disconnected = false;
   let recordController = null, artifactController = null, artifactSnapshot = null;
+  // The held call's ONE shared recorded-diff reader (diff-view.js) and the snapshot diff it was last given.
+  let diffReader = null, diffValue = null;
 
   async function json(url, options = {}) {
     const response = await fetch(url, { cache: 'no-store', ...options,
@@ -90,7 +92,31 @@
       $('inspector-pretty-' + kind).title = pretty[kind] ? `Showing ${reason}; copy always uses original text` : 'Showing original text; copy always uses original text';
     }
     $('inspector-artifact-read').hidden = snapshot.backend !== 'claude' || !snapshot.artifactRef;
+    renderDiff();
     paintTime();
+  }
+  // A1's normalized `diff`, exactly as the snapshot carries it, goes to the shared reader above Input/Output: mounted
+  // once per held call, then updated in place (the reader keeps unchanged code, its layout choice and a live text
+  // selection). A new snapshot object is the only reason to pass it again; null hides the region.
+  function renderDiff() {
+    const value = snapshot.diff ?? null, region = $('inspector-diff');
+    if (value === diffValue) return;
+    if (value === null) { clearDiff(); return; }
+    diffValue = value; region.hidden = false;
+    const view = globalThis.opcDiffView;
+    if (!view) { region.textContent = 'Diff display unavailable (diff-view.js did not load) · Input and Output below are unchanged'; return; }
+    try {
+      if (diffReader) diffReader.update(value);
+      else { region.textContent = ''; diffReader = view.mount(region, value, { layout: 'auto', wrap: wrap.input }); }
+    } catch (error) {
+      // An odd diff shape never costs the raw readers: say so in place of the diff.
+      diffReader?.destroy(); diffReader = null;
+      region.textContent = `Diff display unavailable: ${error.message} · Input and Output below are unchanged`;
+    }
+  }
+  function clearDiff() {
+    diffReader?.destroy(); diffReader = null; diffValue = null;
+    $('inspector-diff').hidden = true; $('inspector-diff').textContent = '';
   }
 
   function sameNativeIdentity(a, b) {
@@ -127,6 +153,8 @@
         `${kind === 'input' ? 'Input' : 'Output'} · ${raw[kind + 'Availability'] || 'unavailable'} · —`;
       if (host && kind === 'input' && available && !raw.inputFinal) result.inputLabel += ' · not-final fragment';
     }
+    // Only after identity and counts validate: the server's normalized diff, carried as is (never derived here).
+    result.diff = raw.diff ?? null;
     return result;
   }
 
@@ -171,7 +199,7 @@
   //   id=opc-pane@selectInspection,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Independent epoch/revision cursor: only deliberate Inspect selections replace the held call; stale reads cannot resurrect an old one. The panel never closes.,
+  //   comment=Independent epoch/revision cursor: only deliberate Inspect selections replace the held call (and drop the old call's diff reader); stale reads cannot resurrect an old one. The panel never closes.,
   // ]
   function selectInspection(mail) {
     const key = `${mail.epoch}:${mail.revision}`;
@@ -184,7 +212,7 @@
       }
       return;
     }
-    generation++; recordController?.abort(); resetArtifact();
+    generation++; recordController?.abort(); resetArtifact(); clearDiff();
     selected = { epoch: mail.epoch, revision: mail.revision, ...mail.selection };
     snapshot = null; terminal = false; disconnected = false; failures = 0; nextRead = 0;
     forget(input); forget(output);
@@ -207,7 +235,7 @@
   //   id=opc-pane@readInspection,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Read exact snapshots/shared UTF-8 sizes with cached views; explicit host-live calls poll through partial/final and history/settled calls stop. Timestamp each good read for the qualified elapsed-since-call caption: an unsettled record is not proof of live process execution.,
+  //   comment=Read exact snapshots/shared UTF-8 sizes with cached views; explicit host-live calls poll through partial/final and history/settled calls stop. Carries the server's normalized diff (native snapshot.diff; OpenCode data.diff beside part) for render's one shared diff reader above Input/Output. Timestamp each good read for the qualified elapsed-since-call caption: an unsettled record is not proof of live process execution.,
   // ]
   async function readInspection() {
     if (!selected || disconnected || terminal || Date.now() < nextRead || recordController) return;
@@ -221,8 +249,9 @@
       const native = held.backend === 'claude';
       if (!native && (data.backend === 'claude' || data.part?.id !== held.partId || data.part?.type !== 'tool'))
         throw Object.assign(new Error('Selected tool association changed'), {status:409});
+      // OpenCode: the server normalizes the diff beside the raw part (data.diff); raw text and counts stay toolSnapshotText's.
       const rawSnapshot = native ? nativeSnapshot(data, held) : { ...toolSnapshotText(data.part.state || {}, data.rawState),
-        time: data.part.state?.time?.start ?? null, endTime: data.part.state?.time?.end ?? null }, status = rawSnapshot.status;
+        time: data.part.state?.time?.start ?? null, endTime: data.part.state?.time?.end ?? null, diff: data.diff ?? null }, status = rawSnapshot.status;
       const inputText = rawSnapshot.input, outputText = rawSnapshot.output;
       if (new TextEncoder().encode(inputText + outputText).length > SNAPSHOT_LIMIT) throw new Error('Selected input/output exceeds the 8 MiB snapshot limit; nothing cropped');
       // Views budgeted for every pretty/readable/raw combination, computed once per snapshot.
@@ -302,11 +331,14 @@
   for (const kind of ['input', 'output']) {
     const wrapToggle = $('inspector-wrap-' + kind), region = kind === 'input' ? input : output;
     wrapToggle.checked = true;
-    wrapToggle.title = 'Wrap long lines within this region. Off preserves line breaks and scrolls horizontally; raw Copy is unchanged.';
+    wrapToggle.title = kind === 'input' ?
+      'Wrap long lines in Input and in the Diff above it. Off preserves line breaks and scrolls horizontally; raw Copy is unchanged.' :
+      'Wrap long lines within this region. Off preserves line breaks and scrolls horizontally; raw Copy is unchanged.';
     wrapToggle.onchange = () => {
       wrap[kind] = wrapToggle.checked;
       // CSS only: no repaint/parser work, even with an active text selection.
       region.classList.toggle('inspector-nowrap', !wrap[kind]);
+      if (kind === 'input') diffReader?.setWrap(wrap.input);
     };
     const toggle = $('inspector-pretty-' + kind);
     const readingToggle = $('inspector-readable-' + kind);
