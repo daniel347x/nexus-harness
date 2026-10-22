@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc_telemetry.py — where an implementer's context and wall clock went, phase by phase, from its session records.
+"""oc_telemetry.py — job-context phases, or measured stream/tool timing for every OpenCode role.
 
     oc.sh telemetry --sid SID                 one session (ses_… prefix, or cc- + ≥8 hex), cut-down line per job segment
     oc.sh telemetry "[ap:PROG]"               every implementer job of a program, one line per job segment
@@ -9,6 +9,10 @@
                                               table, growth by activity, largest items, helpers, every flag
         --json                                the same data for a machine (one record per job segment + a roll-up)
         --no-cache                            read every message again and leave the cache alone
+    oc.sh telemetry --sid SID --phases         stream/tool timing for ANY OpenCode role (not job-context phases)
+    oc.sh telemetry "[ap:PROG]" --phases       per session, total and by role; --role filters without asserting a role
+        --since ISO --until ISO                select steps by request start, inclusive/exclusive; keep whole steps
+        --full                                also show each step, with the same indexes as peek --index
 
 The cut-down line:
     N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/13 min · ⚑2
@@ -17,6 +21,13 @@ worker's own socket subtree after its last file edit; end = at the last response
 loading / source recon / implementation / finalization; ⚑ = review flags (a boundary resting on a heuristic: read them
 with --full). A follow-up job in the same session shows `carried` (the context it arrived with, never start-up).
 Context is in KT (kilo-tokens); bytes in KB.
+
+--phases uses stored event timestamps ([ap:H8JUSO] §2), not token-rate estimates. Reasoning and execution use
+interval unions; writing runs from last reasoning end (else first tool start) to last arguments-complete (ran).
+Other includes text, tails, inter-step gaps and unknown time. Missing clocks are flagged; streamed is NOT a text
+item's first byte. Multiple calls without reasoning cannot separate buffered writing from the observed wait.
+Tools can execute while later calls stream, so phase shares are non-exclusive and overlap is shown separately.
+Program/role totals sum session time; elapsed is shown separately. Native Claude lacks these stream/item clocks.
 
 Context at a boundary = input + cache read + cache write of the model response that issues the boundary call, exact on
 both backends. `#N` is the message index `oc.sh peek --sid … --at N` takes. The rules are the feasibility study's
@@ -63,7 +74,7 @@ from oc_search import to_wsl_path  # noqa: E402
 
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
-EXTRACT_VERSION = 5           # bump when the compact message format changes: every cache entry is rebuilt
+EXTRACT_VERSION = 6           # bump when the compact message format changes: every cache entry is rebuilt
 SCHEMA = "oc-telemetry/1"     # the --json schema; additive changes keep the name
 RECENT_MS = 15 * 60 * 1000    # a session active this recently may still be running: its numbers are "so far"
 CMD_CAP = 64_000              # shell command characters kept (classification parses the whole command)
@@ -281,7 +292,7 @@ def tool_output(state: dict) -> str:
 
 
 def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
-    """One stored OpenCode message → a compact step."""
+    """One stored OpenCode message → a compact step, retaining stream/item clocks without their bodies."""
     if mtype != "assistant":
         text = data.get("text") if isinstance(data.get("text"), str) else ""
         return {"i": pos, "id": mid, "k": mtype, "t": created or 0, "text": text[:2000]}
@@ -295,8 +306,13 @@ def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
         c = compact_call(part.get("name"), st.get("input"))
         finish_call(c, tool_output(st), not st.get("error"))
         calls.append(c)
+    clock = {**(data.get("time") or {}),
+             "parts": [{"type": p.get("type"), **(p.get("time") or {})}
+                       for p in data.get("content") or [] if isinstance(p, dict)
+                       and p.get("type") in ("reasoning", "tool", "text")]}
     return {"i": pos, "id": mid, "k": "assistant", "t": created or 0,
-            "occ": (tk.get("input") or 0) + (cache.get("read") or 0) + (cache.get("write") or 0), "calls": calls}
+            "occ": (tk.get("input") or 0) + (cache.get("read") or 0) + (cache.get("write") or 0),
+            "calls": calls, "clock": clock}
 
 
 def oc_rows(con: sqlite3.Connection, sid: str, after_seq: int | None = None, after_updated: int | None = None):
@@ -1784,6 +1800,247 @@ def pane_session(inv: Inventory, sid: str, use_cache: bool = True) -> dict | Non
     return entries_of(sid_run(inv, s, use_cache, first), {sid: s}, {sid: first[0]}).get(sid)
 
 
+# ---------------------------------------------------------------------------------------------- stream/tool phases
+
+STEP_PHASES = {"wait": "wait for first output", "thinking": "thinking", "writing": "writing tool calls",
+               "execution": "tool execution", "other": "other"}
+PHASE_FLAGS = {
+    "incomplete": "step has not completed; no duration extrapolated",
+    "missing_step_time": "missing/invalid request start or completion; no duration guessed",
+    "missing_first_output": "first output item has no stored start (text often has none); unknown time stays in other",
+    "missing_reasoning_time": "reasoning item lacks a valid span; unknown thinking/writing stays in other",
+    "missing_tool_time": "tool lacks valid created/ran/completed timestamps; unknown time stays in other",
+    "interleaved_reasoning": "last reasoning ends after the last tool input; writing cannot be separated",
+    "unseparable": "multiple tool calls without reasoning: observed wait may hide buffered writing; writing is unknown",
+}
+
+
+def merge_spans(spans: list) -> list[list[int]]:
+    """Union of half-open intervals: concurrent tools/reasoning are wall time, never summed seat time."""
+    out = []
+    for a, b in sorted(spans):
+        if b <= a:
+            continue
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def span_ms(spans: list) -> int:
+    return sum(b - a for a, b in merge_spans(spans))
+
+
+# @beacon[
+#   id=oc-telemetry@phase_step,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Measured per-step stream phases from stored item clocks: reasoning/tool unions and last reasoning end to last ran; flags buffered parallel calls without reasoning and missing clocks instead of inventing their split. Overlap is explicit.,
+# ]
+def phase_step(step: dict) -> dict:
+    """[ap:H8JUSO] §2: created=request, reasoning=endpoints, tool ran=arguments complete, completed=tool finish.
+
+    The intervals are observations, not exclusive allocations: an early tool can run while later arguments stream.
+    Missing clocks are unknown (None), not zero. The remainder includes text, tails, gaps and unknown time.
+    """
+    c = step.get("clock") or {}
+    start, end = c.get("created"), c.get("completed")
+    flags = []
+    spans = {key: [] for key in STEP_PHASES if key != "other"}
+    rec = {"idx": step["i"], "id": step.get("id"), "start": start, "end": end, "wall_ms": None,
+           "ms": dict.fromkeys(STEP_PHASES), "shares": dict.fromkeys(STEP_PHASES), "flags": flags, "_spans": spans}
+
+    def stamp(t):
+        return isinstance(t, (int, float)) and not isinstance(t, bool) and 0 < t < float("inf")
+
+    if not stamp(start) or (end is not None and (not stamp(end) or end < start)):
+        rec["start"] = start if stamp(start) else None
+        rec["end"] = end if stamp(end) else None
+        flags.append("missing_step_time")
+        return rec
+    if end is None:
+        flags.append("incomplete")
+        return rec
+    rec["wall_ms"] = end - start
+    parts = c.get("parts") or []
+    reasoning = [p for p in parts if p["type"] == "reasoning"]
+    tools = [p for p in parts if p["type"] == "tool"]
+
+    def valid(p, a, b):
+        x, y = p.get(a), p.get(b)
+        return stamp(x) and stamp(y) and start <= x <= y <= end
+
+    # Text parts commonly carry no time: streamed is NOT their first byte, so do not substitute it.
+    first = parts[0].get("created") if parts else None
+    if stamp(first) and start <= first <= end:
+        spans["wait"] = [[start, first]]
+    else:
+        flags.append("missing_first_output")
+    spans["thinking"] = [[p["created"], p["completed"]] for p in reasoning if valid(p, "created", "completed")]
+    if any(not valid(p, "created", "completed") for p in reasoning):
+        flags.append("missing_reasoning_time")
+    spans["execution"] = [[p["ran"], p["completed"]] for p in tools if valid(p, "ran", "completed")]
+    tool_inputs_ok = all(valid(p, "created", "ran") for p in tools)
+    if not tool_inputs_ok or any(not valid(p, "ran", "completed") for p in tools):
+        flags.append("missing_tool_time")
+    if len(tools) > 1 and not reasoning:
+        flags.append("unseparable")
+    elif tools and tool_inputs_ok and "missing_reasoning_time" not in flags:
+        a = max(p["completed"] for p in reasoning) if reasoning else min(p["created"] for p in tools)
+        b = max(p["ran"] for p in tools)
+        if b >= a:
+            spans["writing"] = [[a, b]]
+        else:
+            flags.append("interleaved_reasoning")
+    rec["ms"] = {key: span_ms(xs) for key, xs in spans.items()}
+    covered = span_ms([x for xs in spans.values() for x in xs])
+    rec["ms"]["other"] = end - start - covered
+    rec["overlap_ms"] = sum(rec["ms"].values()) - rec["wall_ms"]
+    for key, unknown in (("wait", "missing_first_output" in flags),
+                         ("thinking", "missing_reasoning_time" in flags),
+                         ("writing", any(f in flags for f in ("unseparable", "missing_reasoning_time",
+                                                              "interleaved_reasoning")) or not tool_inputs_ok),
+                         ("execution", "missing_tool_time" in flags)):
+        if unknown:
+            rec["ms"][key] = None
+    rec["shares"] = {key: v / rec["wall_ms"] if v is not None and rec["wall_ms"] else None
+                     for key, v in rec["ms"].items()}
+    return rec
+
+
+def phase_totals(steps: list[dict]) -> dict:
+    """A session's elapsed span, phase unions and residual (including inter-step gaps); clocks never extrapolated."""
+    done = [r for r in steps if r["wall_ms"] is not None]
+    start = min((r["start"] for r in done), default=None)
+    end = max((r["end"] for r in done), default=None)
+    wall = end - start if start is not None else 0
+    spans = {key: [x for r in done for x in r["_spans"][key]] for key in STEP_PHASES if key != "other"}
+    ms = {key: span_ms(xs) for key, xs in spans.items()}
+    ms["other"] = wall - span_ms([x for xs in spans.values() for x in xs])
+    counts = {flag: sum(flag in r["flags"] for r in steps) for flag in PHASE_FLAGS}
+    return {"start": start, "end": end, "wall_ms": wall, "ms": ms,
+            "shares": {key: v / wall if wall else None for key, v in ms.items()},
+            "overlap_ms": sum(ms.values()) - wall, "steps": len(steps), "completed": len(done), "counts": counts}
+
+
+def phase_sum(rows: list[dict]) -> dict:
+    """Summed session-time totals (NOT a program's elapsed duration); parallel sessions remain separate."""
+    wall = sum(r["wall_ms"] for r in rows)
+    ms = {key: sum(r["ms"][key] for r in rows) for key in STEP_PHASES}
+    return {"wall_ms": wall, "ms": ms, "shares": {key: v / wall if wall else None for key, v in ms.items()},
+            "overlap_ms": sum(r["overlap_ms"] for r in rows), "steps": sum(r["steps"] for r in rows),
+            "completed": sum(r["completed"] for r in rows),
+            "counts": {key: sum(r["counts"][key] for r in rows) for key in PHASE_FLAGS}}
+
+
+def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
+    """Labelled program sessions plus OpenCode descendants (native subagents need not repeat the program label)."""
+    members = {s["sid"]: s for s in inv.program(prog)}
+    children = {}
+    for s in inv._oc("", []):
+        if s.get("parent"):
+            children.setdefault(s["parent"], []).append(s)
+    pending = list(members)
+    while pending:
+        for s in children.get(pending.pop(), []):
+            if s["sid"] not in members:
+                members[s["sid"]] = s
+                pending.append(s["sid"])
+    return sorted(members.values(), key=lambda s: (s["created"], s["sid"]))
+
+
+# @beacon[
+#   id=oc-telemetry@phase_run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Role-independent OpenCode phase view: exclude copied fork history, select whole steps by request-start window, aggregate per session and role with explicit overlap/missing/ambiguous counts; native Claude clocks remain unavailable, never inferred.,
+# ]
+def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since: int | None = None,
+              until: int | None = None, role: str | None = None) -> dict:
+    """Every role, from the same read-only/incremental loader; step indexes remain peek-compatible."""
+    sessions, unsupported, problems = [], [], []
+    for s in targets:
+        if s["backend"] != "opencode":
+            unsupported.append({"sid": s["sid"], "reason": "native Claude transcripts do not store these stream/item clocks"})
+            continue
+        try:
+            loaded, _how = load_steps(inv, s, use_cache)
+        except (RuntimeError, OSError, sqlite3.Error) as e:
+            problems.append({"sid": s["sid"], "error": str(e)[:200]})
+            continue
+        own = own_steps(s, loaded)
+        ctx = analyze_session(s, loaded)["ctx"]
+        found_role, source = session_role(s, ctx)
+        found_role = found_role or "UNKNOWN"
+        if role and found_role != role:
+            continue
+        selected = [step for step in own if step["k"] == "assistant"
+                    and (since is None or ((step.get("clock") or {}).get("created") or step["t"]) >= since)
+                    and (until is None or ((step.get("clock") or {}).get("created") or step["t"]) < until)]
+        if not selected:
+            continue
+        measured = [phase_step(step) for step in selected]
+        summary = phase_totals(measured)
+        sessions.append({"sid": s["sid"], "title": s["title"], "role": found_role, "role_source": source or None,
+                         **summary, "step_details": [{k: v for k, v in r.items() if k != "_spans"} for r in measured]})
+    starts = [r["start"] for r in sessions if r["start"] is not None]
+    ends = [r["end"] for r in sessions if r["end"] is not None]
+    return {"sessions": sessions, "total": phase_sum(sessions),
+            "elapsed_ms": max(ends) - min(starts) if starts else None,
+            "by_role": {r: phase_sum([s for s in sessions if s["role"] == r]) for r in sorted({s["role"] for s in sessions})},
+            "unsupported": unsupported, "problems": problems}
+
+
+def phase_report(res: dict, full: bool = False) -> list[str]:
+    """Human view: aggregate minutes/shares, session and role rows, optionally each exact step and flag."""
+    total = res["total"]
+
+    def values(r):
+        return " · ".join(f"{minutes(r['ms'][k], 1)} ({100 * r['ms'][k] / r['wall_ms']:.1f}%)"
+                          if r["wall_ms"] and r["ms"][k] is not None else "—" for k in STEP_PHASES)
+
+    def counts(r):
+        c = r["counts"]
+        missing = ", ".join(f"{k}={v}" for k, v in c.items() if v and k != "unseparable")
+        return f"{r['completed']}/{r['steps']} complete · unseparable={c['unseparable']}" + (f" · {missing}" if missing else "")
+
+    lines = ["Stream/tool phases · whole steps selected by request start [since, until); no clock extrapolation",
+             f"Wall: {minutes(total['wall_ms'], 1)} min summed session time · elapsed: {minutes(res['elapsed_ms'], 1)} min",
+             f"{'phase':<25} {'minutes':>8} {'share of wall':>14}"]
+    for key, name in STEP_PHASES.items():
+        share = total["shares"][key]
+        lines.append(f"{name:<25} {minutes(total['ms'][key], 1):>8} {f'{100 * share:.1f}%' if share is not None else '—':>14}")
+    lines += [counts(total),
+              f"Overlap: {minutes(total['overlap_ms'], 2)} min (tools may run while later calls stream; shares are non-exclusive).",
+              "Other = tails, text, inter-step gaps and unknown time. Missing phase totals are lower bounds.",
+              "Unseparable = multiple calls without reasoning: observed wait may include buffered writing; no split guessed.",
+              "Session / role · wall min · wait / thinking / writing / execution / other min (share)"]
+    for s in res["sessions"]:
+        lines.append(f"{s['sid']} · {s['role']} · {minutes(s['wall_ms'], 1)} · {values(s)} · {counts(s)}")
+        if full:
+            for step in s["step_details"]:
+                lines.append(f"  #{step['idx']} {hms(step['start'])}–{hms(step['end'])} · "
+                             f"{minutes(step['wall_ms'], 2)} min · {values(step)}"
+                             + (" · ⚑ " + ", ".join(step["flags"]) if step["flags"] else ""))
+    lines.append("By role (summed session time):")
+    for role, r in res["by_role"].items():
+        lines.append(f"  {role} · {minutes(r['wall_ms'], 1)} · {values(r)} · {counts(r)}")
+    for flag, n in total["counts"].items():
+        if n:
+            lines.append(f"⚑ {flag} ({n} steps): {PHASE_FLAGS[flag]}")
+    if res["unsupported"]:
+        lines.append(f"Unavailable: {len(res['unsupported'])} native Claude session(s) lack these item clocks (--full lists them).")
+        if full:
+            for r in res["unsupported"]:
+                lines.append(f"  unavailable · {r['sid']} · {r['reason']}")
+    if not total["steps"]:
+        lines.append("(no OpenCode steps in this selection)")
+    for r in res["problems"]:
+        lines.append(f"unreadable · {r['sid']} · {r['error']}")
+    return lines
+
+
 # ---------------------------------------------------------------------------------------------- main
 
 
@@ -1828,15 +2085,18 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh telemetry: per-phase context (KT) and wall clock for implementer jobs, one session (--sid, via sid_run) or a whole program; cut-down table by default, --full report, --json for machines (the pane calls pane_program in-process instead); read-only over OpenCode's DB and Claude transcripts, no Workflowy call, incremental per-session cache.,
+#   comment=oc.sh telemetry: implementer job-context phases by default; --phases measures stored stream/tool clocks for any OpenCode role per step/session/program/role, with request-start windows and explicit ambiguity/overlap. --full/--json, read-only incremental cache; pane job-context API unchanged.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("program", nargs="?", help='program root handle, e.g. "[ap:Z362II]"')
     ap.add_argument("--sid", help="one session: ses_… (unique prefix) or cc-… (≥8 hex)")
+    ap.add_argument("--phases", action="store_true", help="stream/tool phase timing for any OpenCode role (not job-context phases)")
+    ap.add_argument("--since", help="with --phases: ISO timestamp, request start >= this (offset recommended)")
+    ap.add_argument("--until", help="with --phases: ISO timestamp, request start < this; whole steps retained")
     ap.add_argument("--role", help="IMPLEMENTER (default; the only role classified). With --sid it also asserts the role "
-                                   "when the records name none or another")
+                                   "when the records name none or another. With --phases: filter any recorded role, no assertion")
     out = ap.add_mutually_exclusive_group()
     out.add_argument("--full", action="store_true", help="the full report per job segment")
     out.add_argument("--json", action="store_true", help="machine-readable records")
@@ -1844,6 +2104,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if bool(args.program) == bool(args.sid):
         ap.error("give a program handle or --sid (one of them)")
+    if not args.phases and (args.since or args.until):
+        ap.error("--since/--until require --phases")
     if os.name == "nt" and not os.environ.get("OC_TELEMETRY_IN_WSL"):
         # the records live inside WSL: run this same script there, with the same arguments (as oc_search does)
         import subprocess
@@ -1851,6 +2113,30 @@ def main(argv: list[str] | None = None) -> int:
         return subprocess.run(cmd, env=dict(os.environ, OC_TELEMETRY_IN_WSL="1")).returncode
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if args.phases:
+        try:
+            since = int(datetime.fromisoformat(args.since.replace("Z", "+00:00")).timestamp() * 1000) if args.since else None
+            until = int(datetime.fromisoformat(args.until.replace("Z", "+00:00")).timestamp() * 1000) if args.until else None
+        except (ValueError, OverflowError):
+            ap.error("--since/--until must be ISO timestamps (e.g. 2026-10-21T18:01:25-04:00)")
+        if since is not None and until is not None and until <= since:
+            ap.error("--until must be after --since")
+        inv = Inventory()
+        prog = norm_handle(args.program) if args.program else None
+        if prog and re.fullmatch(r"[0-9A-Z]{6}", prog):
+            prog = f"[ap:{prog}]"
+        targets = [inv.resolve(args.sid)] if args.sid else phase_program_targets(inv, prog)
+        role_filter = args.role.strip().upper().replace("_", " ") if args.role else None
+        res = phase_run(inv, targets, not args.no_cache, since, until, role_filter)
+        scope = {"sid": targets[0]["sid"] if args.sid else None, "program": prog, "role": role_filter,
+                 "since": since, "until": until, "selection": "request start >= since and < until; whole steps"}
+        if args.json:
+            print(json.dumps({"schema": "oc-telemetry-phases/1", "generated_at": int(time.time() * 1000),
+                              "units": {"ms": "milliseconds", "shares": "fraction of wall; non-exclusive"},
+                              "scope": scope, **res}, ensure_ascii=False))
+        else:
+            print("\n".join(phase_report(res, args.full)))
+        return 0 if res["total"]["completed"] and not res["problems"] else 1
     role = (args.role or "IMPLEMENTER").strip().upper()
     if role not in SUPPORTED:
         print(f"role {role}: not supported yet (this build classifies implementers only)")

@@ -4,7 +4,7 @@ oc_peek answers *what exactly happened here?*
 
     oc.sh peek ("[ap:PROG]" [--worker current|all|N] | --sid SID)     # Conductor by default; ses_… or cc-…
         --index                        one line per message for the WHOLE history:
-                                       '#126 13:48 assistant (build) [thinking, tool:shell, tool:context_status] "first ~90 chars"'
+                                       '#126 13:48   219.6s assistant (build) [thinking, tool:shell] "first ~90 chars"'
         --grep TEXT [--regex]          search EVERYTHING — reasoning, text, tool inputs, tool outputs —
                                        hits as '#idx [role/part-type] …snippet with the »match« marked…'
         --at IDX [--before 3 --after 5]   the window: full thinking + text + tool input/output for IDX-3..IDX+5
@@ -171,10 +171,14 @@ def tool_io(p: dict) -> tuple[str, str, str]:
 
 
 def render_index(msgs: list[dict]) -> None:
+    """Stable message pins plus stored created→completed wall seconds; missing/live durations stay unknown."""
     for idx, m in enumerate(msgs):
         pieces = items(m)
         err = " ⚠️error" if m.get("error") else ""
-        print(f"#{idx:<4} {hms(msg_created(m))} {who(m):<22} [{', '.join(part_kinds(pieces))}]{err} \"{first_words(pieces)}\"")
+        clock = m.get("time") or {}
+        a, b = clock.get("created"), clock.get("completed")
+        duration = f"{(b - a) / 1000:.1f}s" if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b >= a else "—"
+        print(f"#{idx:<4} {hms(msg_created(m))} {duration:>8} {who(m):<22} [{', '.join(part_kinds(pieces))}]{err} \"{first_words(pieces)}\"")
 
 
 # @beacon[

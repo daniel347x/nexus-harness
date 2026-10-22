@@ -165,7 +165,7 @@ A follow-up job in the same session shows `carried` context, never start-up. ⚑
 resting on shell parsing, or report writes before the last edit); `--full` shows each boundary's message index
 (`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, largest items (KB), helpers and every
 flag. `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
-Only implementers are classified; other roles are listed as not supported yet. **The pane** shows it on every
+Only implementers' job-context phases are classified in this default view. **The pane** shows it on every
 program-tree row (desktop sidebar and phone Programs) through `pane_program` / `pane_session`, the library entry it
 calls in-process: these same fields for implementer jobs, and for every other role only its context at each job
 segment's first and last response and its wall clock (transcription-pane README, History page). Roles come from the session title,
@@ -175,6 +175,34 @@ Parsed sessions are cached in `~/.local/state/opencode-companion/telemetry/` (`O
 reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cached. Rules and evidence: the
 feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest scripts/test_oc_telemetry.py -q`
 (frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze [SID ...]`, see the test's docstring).
+
+**Stream/tool timing, for any OpenCode role:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
+shares for **wait for first output / thinking / writing tool calls / tool execution / other**. A program handle
+instead of `--sid` includes every labelled program session and its OpenCode descendants, with per-session and
+by-role totals; `--role "PROMPT AUTHOR"` (or any recorded role) filters without asserting a different role.
+This is a separate view, not the four job-context phases above, and does not change the pane's rows.
+
+```bash
+bash scripts/oc.sh telemetry --sid ses_e9fc0d8a1ffecW6yOdcvyh2Po9 --phases \
+  --since '2026-10-21T18:01:25-04:00' --until '2026-10-21T20:29:05-04:00'
+```
+
+`--since`/`--until` are ISO timestamps (explicit offset recommended; otherwise local time). They select **whole
+steps by request start**, inclusive/exclusive, not clipped intervals. `--full` adds each step with its stable
+`peek --index` message pin; `--json` includes those details, counts and fractional shares (`oc-telemetry-phases/1`).
+`peek --index` also shows stored created→completed duration in seconds, or a dash when unavailable/live.
+
+Timing uses OpenCode's stored event clocks, not token-rate estimates: wait = step created→first item created;
+thinking = union of reasoning created→completed; writing = last reasoning end (else first tool created)→last tool
+ran (arguments complete); execution = union of tool ran→completed. Other is the remaining elapsed time, including
+text, tails, inter-step gaps and unknown spans. A text item often has no start clock: **streamed is not its first
+byte**, so that wait stays unknown. Missing clocks and incomplete steps are counted, never extrapolated.
+Multiple calls with no reasoning are counted as **unseparable**: their observed wait can hide server-buffered
+writing, and writing is unknown, not guessed. Tools can run while later calls stream: overlap is disclosed and
+shares are non-exclusive. Program/role totals are **summed session time**, with elapsed duration shown separately;
+parallel sessions are not mistaken for serial elapsed time. Native Claude transcripts lack these item clocks and
+are reported unavailable (the existing job-context view still supports both backends). Method: [ap:H8JUSO] §2.
+Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
 
 ## Quick-run model selection
 
