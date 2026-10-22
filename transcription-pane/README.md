@@ -370,11 +370,20 @@ or the native thinking duration disagrees with its host-arrival span, the hover/
 than guessing, and a transcript-only run (no host recording) shows
 `phases unavailable · no host stream recording` in place of its line. Fork generations count only their own events;
 resume generations have individual phase lines even inside one job-context segment, each with its own CLI window.
-On **both** backends, tools retain their total and add `(tests …m; other …m)`: only pure executed test-runner calls
-count as tests; quoted mentions do not. Test/work mixtures stay wholly in other tools with `mixed_test_work`.
+On **both** backends (and OpenCode helper rows on any model), tools retain their total and add
+`(tests …m; refresh …m; other …m)`: tests are blocking pure executed test-runner calls; refresh is blocking map
+refresh wrappers/direct launches/job-status calls. Only executed argv count; quoted mentions do not.
+Test/work mixtures stay wholly in other tools with `mixed_test_work`; refresh/work mixtures do too, with `mixed_refresh_work`.
 Tests own concurrent test/other elapsed time (the hover discloses the overlap), so the sub-buckets sum to the tools
-union, not CPU/process time. Helper waits remain separate.
-Other models' sessions still show none. `so far` ends the live run's line alone (after the ⚑, in the running color), while the row is busy or waiting or the session was
+union, not CPU/process time (tests + refresh + other). Helper waits remain separate. Paired runs add
+`tests in background …m concurrent` and `refreshes in background …m concurrent`, separate from blocking cost.
+Explicit task joins/pure identified output polls move just their waited portion back into blocking tools; mixed
+polls stay other with a flag. Tests use dispatch→completion notification (including red exits); daemon refreshes
+use created→terminal updated UTC timestamps, not poll arrival or the wrapper's own timeout. These are elapsed,
+not CPU, clocks. Hover discloses overlap with own steps/tools and unmatched runs; JSON includes per-run witnesses. Nothing is
+extrapolated for unfinished/missing completions. Raw `&`/`nohup … &` without a runner finish witness stays flagged,
+not timed from a later poll/log read or the enclosing shell's exit. Helper suites count on their own session.
+Other models' non-helper sessions still show none. `so far` ends the live run's line alone (after the ⚑, in the running color), while the row is busy or waiting or the session was
 active in the last 15 minutes. Hover (desktop) or a tap on it (phone) gives every run's labelled long form, the CLI's
 own fields (`start-up 50.3 KT · edit@57.2 KT · … · 0/0/96/14 min · ⚑2`; a follow-up's `carried … · src@…`), with its ⚑
 flags and notes. Each page's collapsed **list info · key to the telemetry** block (top of the list) holds a

@@ -2146,6 +2146,21 @@ test('Dan: a Claude session shows its own phase line under each run from the hos
    assert.match(detail.textContent,caveats);
    assert.match(detail.textContent,/\nClaude · each run's second line =/);
 });
+test('Dan: DeepSeek helper rows retain separate blocking tests/refresh and concurrent background figures on desktop and phone',async()=>{
+  const line='wall · tools 40m 50% (tests 12m; refresh 8m; other 20m) · tests in background 30m concurrent · refreshes in background 14m concurrent';
+  const full='blocking tests 12m · blocking map refreshes 8m · tests in background 30m concurrent · refreshes in background 14m concurrent';
+  for(const sidebarOnly of [false,true]) {
+    const base=teleProgram(()=>null),sid=base.oc.id;
+    const sessions={[sid]:teleEntry(sid,[teleSeg('context 20 → 40 KT · 80 min','context 20 → 40 KT · 80 min',{stream:{line,full}})],{backend:'opencode',role:'HELPER',phases:false,streamPhases:true})};
+    const p=teleProgram(()=>teleAnswer(sessions),{sidebarOnly}),f=p.f;
+    await f.api.list();await f.api.ocList();await f.flush();await f.flush();await f.flush();
+    const tele=find(find(f.el('sessions-list'),'oc-item')[0],'session-tele')[0];
+    assert.equal(find(tele,'tele-phases')[0].textContent,line);
+    assert.match(tele.title,/OpenCode helper ·/);
+    assert.match(tele.title,/Tests in background and refreshes in background are separate concurrent clocks, not blocking cost/);
+    assert.match(tele.title,/blocking tests 12m · blocking map refreshes 8m/);
+  }
+});
 test('Dan: a transcript-only Claude run says its phases are unavailable in place of the line, and hover/tap explains why instead of inventing starts',async()=>{
   const line='phases unavailable · no host stream recording';
   const full='phases unavailable · this run has no host stream recording (its transcript is the only record): waiting for the first output, thinking, writing and tool time are not measured, not guessed.';

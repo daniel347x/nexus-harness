@@ -178,10 +178,10 @@ feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest s
 
 **Stream/tool timing, for any role on either backend:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
 shares for **wait for first output / thinking / writing tool calls / own tool execution / helper waits / idle gaps / other**. A program handle
-instead of `--sid` includes every labelled program session and its OpenCode descendants, with per-session and
+instead of `--sid` includes every labelled program session and its descendants on either backend, with per-session and
 by-role totals; `--role "PROMPT AUTHOR"` (or any recorded role) filters without asserting a different role.
 This is a separate view, not the four job-context phases above. **The pane** shows it for GPT and Claude sessions, one
-line per run under that run's own line (`oc_telemetry.pane_stream_phases`): each run's window runs from its
+line per run under that run's own line, including OpenCode helpers on any model (`oc_telemetry.pane_stream_phases`): each run's window runs from its
 follow-up message to the next one's, through the same selection (`phase_window`), so the pane's numbers equal
 `--phases --since … --until …` over that window (the exact command is in the row's hover/tap view).
 
@@ -197,13 +197,31 @@ steps by request start**, inclusive/exclusive, not clipped intervals. `--full` a
 
 Timing uses OpenCode's stored event clocks, not token-rate estimates: wait = step created→first item created;
 thinking = union of reasoning created→completed; writing = last reasoning end (else first tool created)→last tool
-ran (arguments complete); own execution = union of non-wait tool ran→completed. **Tools split into tests and other
+ran (arguments complete); own execution = union of non-wait tool ran→completed. **Tools split into blocking tests, map refreshes and other
 tools** in CLI/JSON and pane lines/hover: pure executed `run_tests.py`, pytest, `node --test`, `npm test` and the
 job classifier's other test-runner forms count as tests; quoted mentions do not. Directory/env setup and output/exit
 plumbing remain with the runner, including reading its own redirected log. A shell mixing tests with other work
 stays wholly in other tools with `mixed_test_work`, not a guessed allocation. Tests take concurrent test/other tool
-wall time; `tool_execution.overlap_ms` discloses that overlap, and `tests + other` equals the tool interval union.
-Background test launches measure only their observed launch call, not unobserved background CPU time.
+wall time; `tool_execution.overlap_ms` discloses that overlap. Executed `oc_map_refresh.sh`/`.py`, direct
+`beacon.map.refresh` and that job's `system.job.status` calls count in `tool_execution.refresh`; mixtures stay
+other with `mixed_refresh_work`. Tests + refresh + other equals the tool interval union.
+**Background tests and refreshes** show `tests in background …m concurrent` / `refreshes in background …m concurrent`
+in CLI/pane and `background_tests` / `background_refreshes` in JSON.
+Pure test launches paired to their terminal OpenCode shellID or Claude generation/task/run receipt count from
+dispatch to completion notification, including red exits. This is observed elapsed time, not process CPU time;
+notification delivery can lag process exit. A later explicit `TaskOutput` wait or pure shell poll of the exact
+task/shell output identity counts as blocking tests/refresh; just its overlap with the job lifetime is removed from
+the concurrent clock. Mixed polling shells remain other and flagged, not guessed apart. The separate interval
+unions disclose overlap with steps/tools and per-run witnesses, without changing execution totals, helpers, idle,
+wall or active. `blocking_ms` is the within-lifetime waited portion; blocking tool calls also retain delivery tails.
+Parallel background runs are unioned within a session; program totals sum session time.
+Both launch and completion must be inside the selected window. Unfinished/unmatched/mixed launches stay flagged,
+never extrapolated. Raw shell `&`/`nohup … &` launches without runner completion evidence remain unmatched: an
+enclosing shell's exit, a PID, a later log read or a poll is not the runner's finish timestamp. `nohup` without `&`
+does not itself background a process. A helper's suite counts in the helper's own tests, not again on its parent;
+program phase reports include helpers through recorded parent links on either backend. Daemon refreshes use
+`created_at`→terminal `updated_at` (UTC), not the later poll's arrival. A refresh wrapper's task output can supply
+the exact daemon job identity; its own timeout does not finish the refresh. Missing terminal evidence stays flagged.
 **Helper waits** separate pure
 `oc_seat.sh wait`, `oc.sh seat wait`, `oc_seat wait` and Python/Claude-seat equivalents (including simple shell
 wrappers and tail/tee pipelines). Foreground waits move out of tools; overlapping own work takes priority, so
