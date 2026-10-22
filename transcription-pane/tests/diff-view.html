@@ -65,6 +65,54 @@
     check('glare brightens dim variables',getComputedStyle($('.opc-diff',phone)).getPropertyValue('--diff-dim')!==dark);
     check('glare lifts code and controls type',getComputedStyle(longCode).fontSize==='15px'&&getComputedStyle($('select',phone)).fontSize==='15px');
     delete document.documentElement.dataset.glare;
+    // WO-1: measure glyphs, not just the grid tracks (overflow can fuse numbers).
+    const gutterMeasurements=[];
+    const textBox=node=>{const range=document.createRange();range.selectNodeContents(node);return range.getBoundingClientRect();};
+    function gutterCheck(host,label) {
+      const gaps=[];
+      for(const cell of $$('.opc-diff-cell',host).filter(node=>node.getBoundingClientRect().width&&node.querySelector('.opc-diff-code'))) {
+        const numbers=$$('.opc-diff-number',cell).filter(node=>node.textContent&&getComputedStyle(node).display!=='none');
+        const sign=$('.opc-diff-sign',cell),code=$('.opc-diff-code',cell);
+        const signBox=sign.textContent.trim()?textBox(sign):sign.getBoundingClientRect();
+        numbers.forEach((number,i)=>gaps.push((numbers[i+1]?textBox(numbers[i+1]).left:signBox.left)-textBox(number).right));
+        gaps.push(code.getBoundingClientRect().left-signBox.right);
+        check(label+' right aligned '+cell.dataset.side+' '+numbers.map(n=>n.textContent).join('/'),numbers.every(number=>getComputedStyle(number).textAlign==='right'&&Math.abs(textBox(number).right-(number.getBoundingClientRect().right-parseFloat(getComputedStyle(number).paddingRight)))<.1));
+      }
+      const minGap=Math.min(...gaps);gutterMeasurements.push({label,minGap,gaps});
+      check(label+' number/sign/code glyphs do not overlap',gaps.length>0&&minGap>=0);
+      const marker=$('.opc-diff-marker',host),code=$('.opc-diff-code',host);
+      check(label+' marker aligned with code',Math.abs(marker.getBoundingClientRect().left+parseFloat(getComputedStyle(marker).paddingLeft)-code.getBoundingClientRect().left)<.1);
+    }
+    function numbered(oldStart,newStart) {
+      const value=JSON.parse(JSON.stringify(codeDiff));
+      value.files[0].hunks=[{oldStart,oldLines:2,newStart,newLines:2,lines:[' const context = true;','-const before = 1;','+const after = 2;','\\ No newline at end of file']}];
+      return value;
+    }
+    // Match today's tracks in pixels using a 1ch probe with the cell's real font.
+    function commonWidths(host,label,expected) {
+      const cell=$('.opc-diff-cell',host),probe=document.createElement('span');probe.style.cssText='position:absolute;width:1ch';cell.append(probe);
+      const ch=probe.getBoundingClientRect().width;probe.style.width='11ch';const markerIndent=probe.getBoundingClientRect().width;probe.remove();
+      const widths=getComputedStyle(cell).gridTemplateColumns.split(' ').map(parseFloat);
+      check(label+' <=4-digit gutters unchanged',expected.every((n,i)=>Math.abs(widths[i]-n*ch)<.1));
+      check(label+' <=4-digit marker indent unchanged',Math.abs(parseFloat(getComputedStyle($('.opc-diff-marker',host)).paddingLeft)-markerIndent)<.1);
+    }
+    p.update(numbered(9998,9998));w.update(numbered(9998,9998));
+    commonWidths(phone,'inline',[4.5,4.5,2]);commonWidths(wide,'split',[5.5,2]);
+    for(const [digits,oldStart,newStart] of [[5,14812,24812],[6,123456,123460]]) {
+      const value=numbered(oldStart,newStart);p.update(value);w.update(value);
+      for(const [host,label] of [[phone,'390px inline'],[wide,'960px split']]) {
+        check(`${digits}-digit ${label} true context values`,$('[data-context] .opc-diff-old',host).textContent===String(oldStart)&&$('[data-context] .opc-diff-new',host).textContent===String(newStart));
+        gutterCheck(host,`${digits}-digit ${label}`);
+      }
+      const before=$('.opc-diff-code',phone);p.update(JSON.parse(JSON.stringify(value)));
+      check(`${digits}-digit identical update preserves DOM`,$('.opc-diff-code',phone)===before);
+      document.documentElement.dataset.glare='on';gutterCheck(phone,`${digits}-digit glare inline`);gutterCheck(wide,`${digits}-digit glare split`);delete document.documentElement.dataset.glare;
+    }
+    // Width must include incremented coordinates, not just the hunk's start.
+    const crossing=numbered(99999,99999);p.update(crossing);gutterCheck(phone,'six-digit boundary crossing');
+    p.update(numbered(9998,9998));w.update(numbered(9998,9998));
+    commonWidths(phone,'inline after large update',[4.5,4.5,2]);commonWidths(wide,'split after large update',[5.5,2]);
+    window.gutterMeasurements=gutterMeasurements;
     const big={complete:true,source:'opencode-unified-patch',files:[{path:'large.py',status:'added',additions:3501,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:3501,lines:Array.from({length:3501},(_,i)=>'+value_'+i+' = '+i)}]}]};
     const bigStart=performance.now(),b=opcDiffView.mount(large,big,{layout:'auto',wrap:true}),largeMountMs=performance.now()-bigStart;
     check('initial large view shows exactly 2000',$$('.opc-diff-code',large).length===2000&&$('.opc-diff-count',large).textContent==='Showing 2,000 of 3,501 lines');
@@ -85,7 +133,7 @@
     window.timings={mountMs,largeMountMs,note:'Chrome performance.now synchronous mount only; not iPhone or first-paint timing'};
   } catch(error) {check('fixture completed: '+error.stack,false);}
   const passed=checks.filter(c=>c.passed).length,failed=checks.length-passed;
-  window.testResults={passed,failed,checks,timings:window.timings};document.body.dataset.testPassed=String(failed===0);
+  window.testResults={passed,failed,checks,timings:window.timings,gutterMeasurements:window.gutterMeasurements};document.body.dataset.testPassed=String(failed===0);
   $('#results').textContent=JSON.stringify(window.testResults,null,2);
 })();
 </script></body></html>

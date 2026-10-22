@@ -22,14 +22,14 @@
 .opc-diff-hunk { background: #202b40; }
 .opc-diff-rows { width: 100%; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }
 .opc-diff-row { display: grid; grid-template-columns: minmax(0, 1fr); }
-.opc-diff-cell { display: grid; grid-template-columns: 4.5ch 4.5ch 2ch minmax(0, 1fr); min-width: 0; font: 14px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.opc-diff-cell { --diff-gutter: var(--diff-number-width, 4.5ch); display: grid; grid-template-columns: var(--diff-gutter) var(--diff-gutter) 2ch minmax(0, 1fr); min-width: 0; font: 14px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .opc-diff-number, .opc-diff-sign { user-select: none; color: var(--diff-dim); text-align: right; padding-right: .6ch; }
 .opc-diff-sign { text-align: center; padding: 0; }
 .opc-diff-code { font: inherit; color: inherit; display: block; min-width: 0; white-space: pre; tab-size: 4; }
 .opc-diff-add { background: #173526; } .opc-diff-del { background: #3c222a; }
 .opc-diff-add .opc-diff-sign { color: var(--diff-green); } .opc-diff-del .opc-diff-sign { color: var(--diff-red); }
 .opc-diff-blank { min-height: 1.6em; background: #1b2230; }
-.opc-diff-marker { color: var(--diff-dim); display: block; padding-left: 11ch; overflow-wrap: anywhere; }
+.opc-diff-marker { color: var(--diff-dim); display: block; padding-left: calc(var(--diff-gutter) + var(--diff-gutter) + 2ch); overflow-wrap: anywhere; }
 .opc-diff[data-layout="inline"] .opc-diff-blank,
 .opc-diff[data-layout="inline"] [data-context] [data-side="next"] { display: none; }
 .opc-diff[data-layout="inline"] .opc-diff-changes { display: flex; flex-direction: column; }
@@ -38,7 +38,9 @@
 .opc-diff[data-layout="split"] .opc-diff-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .opc-diff[data-layout="split"] [data-side="old"] .opc-diff-new,
 .opc-diff[data-layout="split"] [data-side="next"] .opc-diff-old { display: none; }
-.opc-diff[data-layout="split"] .opc-diff-cell { grid-template-columns: 5.5ch 2ch minmax(0, 1fr); }
+.opc-diff[data-layout="split"] .opc-diff-cell { --diff-gutter: var(--diff-number-width, 5.5ch); grid-template-columns: var(--diff-gutter) 2ch minmax(0, 1fr); }
+/* Preserve the existing 11ch full-row marker indent for small split diffs. */
+.opc-diff[data-layout="split"] .opc-diff-marker { padding-left: calc(var(--diff-number-width, 9ch) + 2ch); }
 .opc-diff[data-layout="split"] [data-side="next"] { border-left: 1px solid var(--diff-border); }
 .opc-diff[data-layout="split"] [data-marker] { display: block; }
 .opc-diff [data-marker] .opc-diff-blank { display: none; }

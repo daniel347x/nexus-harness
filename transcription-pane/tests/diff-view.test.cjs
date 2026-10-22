@@ -22,7 +22,8 @@ test('change runs pair with honest blank opposite cells',()=>{
 function mounted(diff, {highlight=true}={}) {
   const frames=new Map(),listeners=new Map();let serial=0,selection=null,width=390,disconnected=false;
   class Node {
-    constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.events=new Map();this.className='';this._text='';this.ownerDocument=doc;}
+    constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.events=new Map();this.className='';this._text='';this.ownerDocument=doc;
+      const properties=new Map();this.style={setProperty:(key,value)=>properties.set(key,value),removeProperty:key=>properties.delete(key),getPropertyValue:key=>properties.get(key)||''};}
     append(...nodes){for(const node of nodes){node.parent=this;node.parentNode=this;this.children.push(node);}}
     replaceChildren(...nodes){this.children=[];this._text='';this.append(...nodes);}
     get textContent(){return this._text+this.children.map(n=>n.textContent).join('');}
@@ -72,6 +73,15 @@ test('initial 2000 across files; Show all yields complete source and destroy can
   f.view.update(d);assert.equal(f.find('opc-diff-code').length,2502);
   const g=mounted(d);g.find('opc-diff-show')[0].events.get('click')();const stale=[...g.frames.values()][0];g.view.destroy();
   assert.equal(g.frames.size,0);stale();assert.equal(g.container.children.length,0);
+});
+test('gutters fit all recorded coordinates before Show all and reset on changed small data',()=>{
+  const d=data(Array.from({length:2501},()=>'+next'));d.files[0].hunks[0].newStart=98000;
+  const f=mounted(d),root=f.find('opc-diff')[0],code=f.find('opc-diff-code')[0];
+  assert.equal(root.style.getPropertyValue('--diff-number-width'),'6.6ch');
+  assert.equal(f.find('opc-diff-code').length,2000);
+  f.view.update(JSON.parse(JSON.stringify(d)));assert.equal(f.find('opc-diff-code')[0],code);
+  f.select(code);f.view.update(data());assert.equal(root.style.getPropertyValue('--diff-number-width'),'6.6ch');
+  f.select(null);assert.equal(root.style.getPropertyValue('--diff-number-width'),'');
 });
 test('non-diff reasons, incomplete content, create/delete/empty and unavailable highlighter remain readable',()=>{
   const f=mounted({files:[],complete:false,source:'unavailable',reason:'Shell command; no structured edit diff recorded (it may have edited files).'});

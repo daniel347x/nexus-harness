@@ -67,7 +67,7 @@
   //   id=opc-pane@opcDiffView.mount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the shared static inline/split recorded-diff reader with whole-hunk tokens, reversible bounds and selection-preserving updates.,
+  //   comment=Owns the shared static inline/split recorded-diff reader with coordinate-fitted gutters, whole-hunk tokens, reversible bounds and selection-preserving updates.,
   // ]
   function mount(container, diff, {layout = 'auto', wrap = true} = {}) {
     const doc = container.ownerDocument, win = doc.defaultView || globalThis;
@@ -161,6 +161,7 @@
     }
     function paint(value, key) {
       stopBatch(); signature = key; pending = null;
+      let numberDigits = 4;
       tasks = []; cursor = shown = total = 0; content.replaceChildren(); root.hidden = value === null;
       reason.hidden = !value || (value.complete && !value.reason);
       reason.textContent = value?.reason || (value && !value.complete ? 'Incomplete recorded diff' : '');
@@ -178,6 +179,11 @@
         let previous = null;
         for (const raw of file.hunks) {
           const hunk = {lines: lineModel(raw)}, note = element('div', 'opc-diff-syntax');
+          // Include all recorded rows (also those awaiting Show all) and increments across digit boundaries.
+          for (const line of hunk.lines) {
+            for (const coordinate of [line.old, line.next])
+              if (coordinate !== null) numberDigits = Math.max(numberDigits, String(coordinate).length);
+          }
           const gap = element('div', 'opc-diff-gap', previous ?
             `Omitted context · old ${Math.max(0, raw.oldStart - previous.oldStart - previous.oldLines)} / new ${Math.max(0, raw.newStart - previous.newStart - previous.newLines)} lines` :
             'Recorded hunk · surrounding context not recorded');
@@ -202,6 +208,9 @@
           previous = raw;
         }
       }
+      // Keep the common-case CSS tracks byte-for-byte in charge; larger values need their digits plus padding.
+      if (numberDigits > 4) root.style.setProperty('--diff-number-width', `${numberDigits + .6}ch`);
+      else root.style.removeProperty('--diff-number-width');
       appendBatch(INITIAL_LINES); applyLayout();
     }
     function update(value) {
