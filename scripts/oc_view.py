@@ -274,6 +274,7 @@ def _is_forbidden_parameter(txt: str) -> bool:
 #   role=Workflowy,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Shared Workflowy client; whole-note reads split live and archived name lines from their note bodies.,
 # ]
 class Workflowy:
     def __init__(self, lightweight: bool = False) -> None:
@@ -344,7 +345,7 @@ class Workflowy:
         return txt
 
     async def read_note(self, handle: str) -> tuple[str, str]:
-        """(name_line, note_body) of one node."""
+        """(name_line, note_body) of a live or archived node, without the archive warning."""
         txt = await self.read_note_text(handle)
         try:
             j = json.loads(txt)
@@ -352,6 +353,8 @@ class Workflowy:
                 raise RuntimeError(json.dumps(j["error"])[:300])
         except json.JSONDecodeError:
             pass
+        if txt.startswith("⚠️⚠️⚠️ ARCHIVED NODE"):
+            _, _, txt = txt.partition("\n")
         first, _, rest = txt.partition("\n")
         return first, rest
 

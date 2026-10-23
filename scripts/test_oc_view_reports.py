@@ -175,6 +175,34 @@ class ReportProjection(unittest.TestCase):
 
 
 class AccountReads(unittest.TestCase):
+    def test_archived_accounts_titles_banner_and_other_warnings(self):
+        class WF:
+            def __init__(self, indexed=False, warning=False, child=True):
+                self.indexed, self.warning, self.child = indexed, warning, child
+
+            async def call(self, family, verb, params):
+                if family == "lightning_rod":
+                    return ("# [11111111] Program\n## [22222222] 📦 [ap:SOCKET] Worker\n"
+                            "### [33333333] 📦 [ap:HUMAN1] 🗣️ For the human · Result\n") if self.indexed else "# [11111111] Program\n"
+                if family == "glimpse":
+                    return "# [22222222] 📦 Socket\n" + ("## [33333333] [ap:HUMAN1] 📦 🗣️ For the human · Result\n" if self.child else "")
+                if self.warning:
+                    return "⚠️ Read unavailable\nnot an account"
+                return ("⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY. Served read-only from export file example.json. Tell the human.\n"
+                        "[name: not editable] 📦 Human\n[note: lines 1-30 of 30]\nArchived human body")
+
+        for indexed in (False, True):
+            got = asyncio.run(R.read_accounts([{"handle": "[ap:SOCKET]"}], client=WF(indexed), program="[ap:PROG01]"))
+            self.assertEqual(got["accounts"]["[ap:SOCKET]"], {
+                "text": "Archived human body", "source": "33333333", "kind": "human account (archived)"})
+            self.assertEqual(got["calls"], 2 if indexed else 3)
+            self.assertEqual(got["notes"], [])
+        got = asyncio.run(R.read_accounts([{"handle": "report", "report": True}], client=WF(child=False)))
+        self.assertEqual(got["accounts"]["report"]["kind"], "report note (archived)")
+        got = asyncio.run(R.read_accounts([{"handle": "[ap:SOCKET]"}], client=WF(warning=True)))
+        self.assertEqual(got["accounts"], {})
+        self.assertIn("conversation fallback", got["notes"][0])
+
     def fake(self, child=True, broken=False):
         calls = []
         class WF:

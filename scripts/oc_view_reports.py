@@ -122,7 +122,7 @@ def dispatch_number(inventory, entry, worker):
 #   id=oc-view@read_accounts,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Bounded direct-child human accounts for selected conductor reports and worker sockets; guarded notes and explicit fallback errors.,
+#   comment=Bounded direct-child human accounts for selected conductor reports and worker sockets; guarded notes and explicit fallback errors; archived accounts read from the archive and marked so.,
 # ]
 async def read_accounts(requests, progress=None, client=None, program=None):
     from oc_view import Workflowy, _HEAD_RE
@@ -173,10 +173,10 @@ async def read_accounts(requests, progress=None, client=None, program=None):
                         continue
                     level, short, title = len(match[1]), match[2], match[3]
                     stack[level] = (short, title)
-                    bare = re.sub(r"^\[ap:[^\]]+\]\s*", "", title).strip()
+                    bare = re.sub(r"^\[ap:[^\]]+\]\s*", "", title.removeprefix("📦 ")).strip().removeprefix("📦 ")
                     if bare.startswith("🗣️ For the human") and level - 1 in stack:
                         parent_short, parent_title = stack[level - 1]
-                        ap = re.match(r"\[ap:[A-Z0-9]+\]", parent_title, re.I)
+                        ap = re.match(r"\[ap:[A-Z0-9]+\]", parent_title.removeprefix("📦 "), re.I)
                         for key in (parent_short, ap[0] if ap else parent_short):
                             account_index[key] = short
             except Exception:
@@ -204,7 +204,7 @@ async def read_accounts(requests, progress=None, client=None, program=None):
                 for line in headings.splitlines():
                     match = _HEAD_RE.match(line)
                     if match and len(match[1]) == 2:
-                        title = re.sub(r"^\[ap:[^\]]+\]\s*", "", match[3]).strip()
+                        title = re.sub(r"^\[ap:[^\]]+\]\s*", "", match[3].removeprefix("📦 ")).strip().removeprefix("📦 ")
                         if title.startswith("🗣️ For the human"):
                             child = match[2]
                             break
@@ -213,12 +213,15 @@ async def read_accounts(requests, progress=None, client=None, program=None):
                 text = await call(wf, "node", "read", {
                     "node_handle": target, "max_lines": 24, "with_line_numbers": False,
                 })
-                if text.startswith("⚠"):
-                    raise RuntimeError("archived/unavailable account")
+                archived = text.startswith("⚠️⚠️⚠️ ARCHIVED NODE")
+                if archived:
+                    _, _, text = text.partition("\n")
+                elif text.startswith("⚠"):
+                    raise RuntimeError("unavailable account")
                 _, _, note = text.partition("\n")
                 note = re.sub(r"^\[note:[^\n]*\]\s*\n?", "", note.lstrip(), count=1)
                 result["accounts"][handle] = {"text": crop_ends(note, 650), "source": target,
-                                               "kind": "human account" if child else "report note"}
+                                               "kind": ("human account" if child else "report note") + (" (archived)" if archived else "")}
         except Exception as error:
             result["notes"].append(f"{handle}: {brief(error, 80)}; conversation fallback")
 

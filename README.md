@@ -132,6 +132,7 @@ The current conductor shows ten recent first-line messages (`--lines N`). Worker
 five newest finished/idle workers (`--finished K`) plus every live one, with human accounts or last-assistant
 fallbacks, dispatch conductor and activity age. Idle is observation, not proof of accepted completion.
 Report/account reads are guarded and count/byte/deadline bounded; unavailable reads use visible fallbacks.
+Accounts served from export archives remain readable and are labelled `(archived)`; the modal shows the live part only.
 `--workers current|all|N` changes the recent worker selection (live workers remain included).
 `--detail` restores compact conductor blocks, linked rosters and message summaries for recent/named views.
 `--full` requests `--bytes` tails for every owned session, excluding parked bases.
@@ -145,6 +146,20 @@ same transcripts. An unreachable host is said in the header, never read as "no C
 Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
 A named program's compact view ends with its newest implementer telemetry rows (below).
+
+## Archive cut at a wave boundary
+
+`bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews an earlier-record cut; `--apply` moves it.
+The closing Conductor must first write `keep_writable.written`, `closed` and `nodes` in ConductorState.
+The planner keeps fixtures, standing inputs, current Briefs, named writable/active/in-flight nodes and anything
+created or modified since `written`. It moves whole root-child records and whole program Working-notes children,
+never splits a kept subtree, and keeps a root wave (or a unit in a program without waves) until it has a direct
+`⚖️ CONSOLIDATION · accepted · FINAL` child; that FINAL's review lineage may follow it.
+`--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock.
+
+The script never edits the program root/state, exports or deletes. After `--apply`, the Manager adds the root's
+earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits
+the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program at a wave boundary*.
 
 ## Telemetry: context and wall clock per phase
 

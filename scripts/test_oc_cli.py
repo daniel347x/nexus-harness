@@ -1192,6 +1192,12 @@ class ReadNoteGuardOptOut(unittest.TestCase):
         first, rest = asyncio.run(wf.read_note("h"))
         self.assertEqual((first, rest), ("[name: not editable] N", "\nbody"))
 
+    def test_read_note_splits_archived_banner_name_and_body(self):
+        wf, _ = self._wf(["⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY. Served read-only from export file example.json. Tell the human.\n"
+                           "[name: not editable] 📦 [ap:NOTE01] N\n\nbody"])
+        first, rest = asyncio.run(wf.read_note("h"))
+        self.assertEqual((first, rest), ("[name: not editable] 📦 [ap:NOTE01] N", "\nbody"))
+
 
 if __name__ == "__main__":
     unittest.main()
