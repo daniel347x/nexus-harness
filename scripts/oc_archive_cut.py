@@ -114,7 +114,10 @@ def plan_cut(root, rows, interface, state, finished=False):
     mark_handles(keep.get("nodes"), "keep_writable")
     if not finished:  # a finished program's active_scopes / in_flight are frozen words, not live work
         mark_handles(state.get("active_scopes"), "active scope")
-        mark_handles(state.get("in_flight"), "in flight")
+        # a row the Conductor has marked `resolved` is history it keeps for reference, not work in flight
+        in_flight = state.get("in_flight") or []
+        mark_handles([r for r in in_flight if not (isinstance(r, dict) and r.get("resolved"))]
+                     if isinstance(in_flight, list) else in_flight, "in flight")
 
     has_waves = any(is_wave(r) for r in direct)
     for row in direct:

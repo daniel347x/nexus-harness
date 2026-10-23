@@ -70,7 +70,8 @@ class ArchiveCut(unittest.TestCase):
         interface = {"seed": {"skyview": {"handle": "[ap:SKY]"}, "master_spec": {"handle": "[ap:MASTER]"}},
                      "sessions": [{"number": 2, "briefs": ["[ap:BRIEF]"]}, {"number": 1}]}
         state = {"keep_writable": {"written": 100, "nodes": ["[ap:OUTSIDE]"]}, "active_scopes": ["[ap:ACTIVE]"],
-                 "in_flight": [{"text": "doing [ap:DEEP]; cc-76a42b9f-d3ac-430b-9e30-a8fdae843169"}]}
+                 "in_flight": [{"text": "doing [ap:DEEP]; cc-76a42b9f-d3ac-430b-9e30-a8fdae843169"},
+                               {"resolved": "done 13:01Z", "socket": "[ap:SKY]"}]}
         plan = A.plan_cut({"uuid": "root"}, rows, interface, state)
         self.assertEqual(plan["program"], [])
         self.assertEqual(plan["number"], 2)
