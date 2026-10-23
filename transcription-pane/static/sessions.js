@@ -10,7 +10,7 @@
   const NAV_QUEUE = 20, JUMP_PAGES = 300, EDGE_PX = 160;
   // Program tree: PROGRAM_PAGE programs per group behind its "show more"; expander choices (program,
   // Conductor, seat) persist by stable key; OpenCode program rows refresh every OC_POLL_MS on their own.
-  const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 1000, OC_POLL_MS = 15000;
+  const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 1000, OC_POLL_MS = 15000, CALL_TURNS = 32;
   // Busy/tool evidence must not wait for the full inventory's background scan.
   const OC_ACTIVITY_MS = 2000, OC_EVIDENCE_MS = 15000;
   // A row's glance (💬, either backend) is read when it opens, then again every GLANCE_POLL_MS while it stays open (at
@@ -53,7 +53,7 @@
     const state = { session:null, scope:null, leaf:null, epoch:null, target:null, generation:0, listGeneration:0,
       listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false, startKey:undefined, abort:null, loading:false, loadingMode:null,
       pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, rowsAhead:null, indexingContinuation:null, firstCursor:null,
-      accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
+      accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       resync:null, resyncBusy:false, resyncWarn:null, readError:null,
       inventory:[], listWindowDays:null, liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
@@ -1002,6 +1002,20 @@
         time:Number.isFinite(row.time)?row.time:null};
     }
     function rowUuid(row) { try{const u=JSON.parse(row.signature).uuid;return typeof u==='string' && u?u:null;}catch(_){return null;} }
+    // @beacon[
+    //   id=opc-pane@callTurn,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The conversation turn of one tool call, by its callRef (the inspector's held call): its bar on screen now gives the turn (turnAt, and it is remembered, bounded CALL_TURNS), else the turn remembered when that call was on screen (Inspect remembers it at the click), else null. The editor's inspector uses it so a handle there roots View at the held call's turn, as one in the conversation does.,
+    // ]
+    function callTurn(callRef) {
+      if(!ref(callRef))return null;
+      const call=[...state.rows.values()].flatMap(r=>r.calls).find(c=>c.callRef===callRef),turn=call?turnAt(call.node):null;
+      if(!turn)return state.callTurns.get(callRef) || null;
+      state.callTurns.delete(callRef);state.callTurns.set(callRef,turn);
+      while(state.callTurns.size>CALL_TURNS)state.callTurns.delete(state.callTurns.keys().next().value);
+      return state.callTurns.get(callRef);
+    }
     // @beacon[
     //   id=opc-pane@sidebarOpenInView,
     //   slice_labels=opc-pane,
@@ -2965,7 +2979,7 @@
           button.append(element('span',undefined,'tool-title'),element('span',undefined,'tool-preview'),sizes);
           call={node:button,time};
         }
-        const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,name:c.name,status:c.status,
+        const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,callRef:c.callRef,name:c.name,status:c.status,
           startMs:Number.isFinite(c.time)&&c.time>0?c.time*1000:null,endMs:Number.isFinite(c.resultTime)?c.resultTime*1000:null});
         const status=callStatus(c.status);
         button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
@@ -3685,6 +3699,7 @@
     // One deliberate click: its backend and exact call identity are frozen here, before any await.
     function inspect(call) {
       const action={...call,backend:call.backend==='opencode'?'opencode':'claude',generation:state.generation,sequence:++state.clickSequence,observedAt:Date.now()};
+      callTurn(call.callRef);  // remembered now, while its row is on screen: the inspector's handles root View at this turn
       state.queued=action;state.pending=action;state.accepted=null;state.failed=null;mark();
       message('inspect-status','Inspect pending · not yet accepted');void relay();
     }
@@ -4004,7 +4019,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,showPane,openView,showTurn};
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
@@ -4015,12 +4030,13 @@
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again; the editor around this frame
-    // opens handles and the 📄 View link here.
+    // opens handles and the 📄 View link here, and asks for the inspector's held call's turn (turnOf).
     if(document.body?.dataset?.view!=='programs') {
       globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
       globalThis.opcRevealSession=key=>history.revealInList(key);
       globalThis.opcShowTurn=turn=>history.showTurn(turn);
-      globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view')});
+      globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
+        turnOf:callRef=>history.callTurn(callRef)});
     }
   }
 })();

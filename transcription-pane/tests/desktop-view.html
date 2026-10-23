@@ -32,7 +32,9 @@
       targetRef:ref('U'),sessionRef:ref('K'),scopes:[{scopeRef:ref('N'),label:'main'}],title:'⚡ quick worker · the desktop View pane',createdAt:1100,lifecycle:'live',
       capabilities:{},liveState:{},socket:'[ap:SOCKQW]',managerSession:'210',lineage:{program:null,kind:'seat',quick:true,managerSession:'210',title:'⚡ quick worker · the desktop View pane'}};
     const N=140,TAIL=100,TIME=1792300000;
-    const ev=n=>({recordRef:'r'+n,uuid:'uuid-'+n,seq:n,time:TIME+n*60,kind:n%2?'assistant':'user',status:'stored',calls:[],
+    const CALL=ref('Q');  // row 137's tool call, the one the inspector holds
+    const ev=n=>({recordRef:'r'+n,uuid:'uuid-'+n,seq:n,time:TIME+n*60,kind:n%2?'assistant':'user',status:'stored',
+      calls:n===137?[{id:'toolu_137',block:0,callRef:CALL,name:'Bash',status:'completed',time:TIME+n*60,resultTime:TIME+n*60+2,inputBytes:12,outputBytes:34,previewData:{command:'ls'}}]:[],
       text:n===131?'Read [ap:TURN31] before the next step.':n===5?'An early handle [ap:EARLY5].':'row '+n+' text',
       ...(n===135?{thinking:[{blockIndex:0,availability:'stored',text:'thinking about [ap:THINK1] here'}]}:{})});
     const page=(from,count=40,q=t)=>{const events=[];if(q===t)for(let n=from;n<Math.min(N,from+count);n++)events.push(ev(n));const more=q===t && from+count<N;
@@ -224,6 +226,28 @@
       he('history').dataset.pane==='view'&&hist.root().where==='the inspector'&&el('view-sheet').hidden&&fx.viewSrcs.length===1&&(g('root').click(),true)&&
       g('pos-body').textContent.includes('tapped in the inspector'));
     g('pos-close').click();he('pane-conversation').click();
+    // ---- the inspector holding a call: its handles root View at that call's turn, remembered when the row is paged away
+    await until(()=>rowOf(137)?.calls[0]?.node,'row 137\'s tool bar');
+    const bar137=()=>rowOf(137).calls[0].node;bar137().click();  // a deliberate Inspect (the fixture never ACKs it)
+    fx.mail={epoch:'mail',revision:1,selection:{backend:'claude',callRef:CALL,fileEpoch:t.fileEpoch,toolName:'Bash',identity:{}}};
+    await until(()=>w.opcToolInspector.heldCallRef()===CALL,'the inspector holds row 137\'s call');
+    he('nav-start').click();
+    await until(()=>api.state.order.length&&api.state.rows.get(api.state.order[0]).seq===0&&!api.state.loading&&!rowOf(137),'⤒ First (row 137 paged away)');
+    w.opcOpenInView('[ap:INSP02]',{node:el('inspector-output')});
+    await until(()=>hist.root()?.handle==='[ap:INSP02]'&&!view.state.busy,'the inspector\'s turn root');
+    const clock137=new Date((TIME+137*60)*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+    check('a handle in the inspector holding a call roots View at that call\'s turn (remembered at Inspect, its row paged away): 💬 Manager-Session-185 · Bash call · time',
+      he('history').dataset.pane==='view'&&hist.root().kind==='turn'&&hist.root().turn.seq===137&&hist.root().turn.kind==='tool'&&hist.root().turn.call==='toolu_137'&&
+      g('root').querySelector('.g-hcard-title').textContent==='💬 Manager-Session-185 · Bash call · '+clock137&&fx.viewSrcs.length===1);
+    const inspects=fx.requests.filter(u=>u.includes('/api/claude/inspect')).length;
+    g('root').click();g('pos-turn').click();
+    await until(()=>rowOf(137)?.calls[0]?.node.classList.contains('reveal-flash'),'the tool turn shown');
+    check('its Show in conversation: 💬 comes forward on that call\'s row, read from its position, the tool bar in view and flashed; never a new Inspect',
+      he('history').dataset.pane==='conversation'&&inside(box(bar137()),box(viewport))&&fx.requests.filter(u=>u.includes('/api/claude/inspect')).length===inspects);
+    w.opcOpenInView('[ap:INSP03]',{node:el('inspector-output')});
+    await until(()=>hist.root()?.handle==='[ap:INSP03]'&&!view.state.busy,'the on-screen inspector root');
+    check('with the call\'s row on screen the inspector\'s handle roots at the same turn',hist.root().turn?.seq===137&&hist.root().turn?.uuid==='uuid-137');
+    he('pane-conversation').click();
     el('glimpse-link').click();await sleep(20);
     check('the header\'s 📄 View (a button now) shows the View pane in Claude mode',el('glimpse-link').tagName==='BUTTON'&&he('history').dataset.pane==='view'&&el('view-sheet').hidden);
     // ---- OpenCode mode: no conversation column, View is a sheet over the editor page, with Close
@@ -235,7 +259,7 @@
     check('OpenCode mode: 📄 View opens the sheet over the whole editor page, loaded once (no handle), the desktop history taken up from its store',
       !el('view-sheet').hidden&&el('claude-viewer').hidden&&sbox.width>=d.documentElement.clientWidth-1&&sbox.height>=d.documentElement.clientHeight-1&&
       fx.viewSrcs.length===2&&fx.viewSrcs[1][0]==='editor'&&fx.viewSrcs[1][1]==='/glimpse.html'&&sw.document.documentElement.dataset.viewEmbed==='desktop'&&
-      sview.history().root().handle==='[ap:INSP01]');
+      sview.history().root().handle==='[ap:INSP03]');
     w.opcOpenInView('[ap:OCMODE]',{node:el('transcript')});
     await until(()=>sview.history().root()?.handle==='[ap:OCMODE]'&&!sview.state.busy,'the sheet root');
     check('a handle clicked in OpenCode mode reroots the sheet\'s View ("tapped in the editor"), the frame told, not reloaded',

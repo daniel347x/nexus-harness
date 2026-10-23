@@ -2171,7 +2171,7 @@ function saveDraft() {
 //   id=opc-pane@desktopOpenInView,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop editor page's Open in View (handle-links.js through opcOpenInView, and the header's 📄 View with no handle): Claude mode hands the handle (a fresh View root, from the inspector or the editor) to the sessions frame's View pane, waiting for that frame's load when it is not up yet; OpenCode mode opens the View sheet over the pane (glimpse.html in desktop-view-frame, loaded on first use with ?handle=…; a loaded one gets openHandle, or with no handle picks up the stored desktop history, resume). Never a new tab.,
+//   comment=The desktop editor page's Open in View (handle-links.js through opcOpenInView, and the header's 📄 View with no handle): Claude mode hands the handle (a fresh View root, from the editor, or from the inspector rooted at the held call's conversation turn when known: opcOpenInView, inspectorTurn) to the sessions frame's View pane, waiting for that frame's load when it is not up yet; OpenCode mode opens the View sheet over the pane (glimpse.html in desktop-view-frame, loaded on first use with ?handle=…; a loaded one gets openHandle, or with no handle picks up the stored desktop history, resume). Never a new tab.,
 // ]
 function desktopOpenInView(handle = null, origin = null) {
   if (document.body?.classList?.contains('claude-mode')) {
@@ -2198,9 +2198,20 @@ function desktopOpenInView(handle = null, origin = null) {
   sheet.hidden = false;
 }
 function closeViewSheet() { const sheet = $('view-sheet'); if (!sheet || sheet.hidden) return; sheet.hidden = true; $('transcript')?.focus?.(); }
-// Where a handle clicked in this page came from, for View's root widget.
-globalThis.opcOpenInView = (handle, context) => desktopOpenInView(handle,
-  { from: 'outside', where: context?.node?.closest?.('#tool-inspector') ? 'the inspector' : 'the editor' });
+// Where a handle clicked in this page came from, for View's root widget: in the inspector, the held call's
+// conversation turn when the sessions frame knows it (opcDesktopView.turnOf), so View roots there as for a handle
+// clicked in the conversation, with Show in conversation; otherwise "tapped in the inspector" or "in the editor".
+function inspectorTurn() {
+  if (!document.body?.classList?.contains('claude-mode')) return null;
+  try {
+    const callRef = globalThis.opcToolInspector?.heldCallRef?.();
+    return callRef ? $('claude-sessions-frame')?.contentWindow?.opcDesktopView?.turnOf?.(callRef) || null : null;
+  } catch (_) { return null; }
+}
+globalThis.opcOpenInView = (handle, context) => {
+  const inspector = !!context?.node?.closest?.('#tool-inspector'), turn = inspector ? inspectorTurn() : null;
+  desktopOpenInView(handle, { from: 'outside', where: inspector ? 'the inspector' : 'the editor', ...(turn ? { turn } : {}) });
+};
 
 // @beacon[
 //   id=opc-pane@wire,

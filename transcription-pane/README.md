@@ -1629,8 +1629,9 @@ title did not already show it.
   first use, denser than on the phone (13 px reading type, mouse-sized controls). The conversation stays laid out
   underneath, out of reach (`inert`), its reads and Following going on, so **💬** brings it back exactly as it was left.
 - **Any handle click on the desktop** opens there as a fresh root, and View comes forward: the conversation and the
-  sidebar through `openInView` → `openView`; the editor page (the inspector, "tapped in the inspector" or "the editor")
-  through `app.js`'s `desktopOpenInView` → the sessions frame's `opcDesktopView`. The header's **📄 View** (a button)
+  sidebar through `openInView` → `openView`; the editor page through `app.js`'s `desktopOpenInView` → the sessions
+  frame's `opcDesktopView`. A handle in the inspector roots View at the held call's conversation turn, as one in the
+  conversation does (`callTurn`: its bar on screen, else the turn remembered at Inspect), else "tapped in the inspector". The header's **📄 View** (a button)
   shows it. Nothing opens a new tab; `handle-links.js` keeps one reused View tab only for a page with no View around it.
 - **Opening a session from the sidebar** (its row, a subagent, a twin, a "waits on" link) brings 💬 forward; **Select in
   sidebar** from View's pop-up never does.
@@ -2186,7 +2187,8 @@ query inlined), with an inert transport and a 140-row conversation. Real presses
   `fromSeq=111`, in view, flashed); a thinking turn opening its thinking;
 - **the sidebar:** a session row's socket as a Programs root, its pop-up's card, Select in sidebar flashing the row with
   View still on screen; a row opened from the sidebar bringing 💬 forward; an entry added in View;
-- **the editor around it:** a handle in the inspector; the header's 📄 View; OpenCode mode's sheet (loaded once, the
+- **the editor around it:** a handle in the inspector (no held call; then the held call's turn, its row paged away and
+  on screen, Show in conversation flashing its bar with no new Inspect); the header's 📄 View; OpenCode mode's sheet (loaded once, the
   stored history taken up, a reroot, Close, Escape); the pane taking up the history the sheet changed;
 - **layout:** the history rows on top and the thin Controls bar folded under them (a root from outside never opens
   it); opened, mouse-sized View controls; 13 px reading type, no sideways page; no page errors.

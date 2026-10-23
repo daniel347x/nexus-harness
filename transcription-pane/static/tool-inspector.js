@@ -356,6 +356,8 @@
       catch { if (version === generation) note('Clipboard unavailable; turn Pretty JSON off, then select and copy the original text manually.', true); }
     };
   }
+  // The held call's callRef, read-only: a handle clicked in the inspector roots View at that call's turn (app.js).
+  globalThis.opcToolInspector = Object.freeze({ heldCallRef: () => selected?.callRef || null });
   document.addEventListener('selectionchange', render);
   document.addEventListener('visibilitychange', () => { void pollInspection(); });
   setInterval(() => { void pollInspection(); }, 700);

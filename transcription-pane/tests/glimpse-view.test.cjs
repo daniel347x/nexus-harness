@@ -290,7 +290,7 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop has 
   assert.match(fs.readFileSync(path.join(root,'sessions.html'),'utf8'),/<button id="pane-conversation"[^>]*>💬 Conversation<\/button>\s*<button id="pane-view"[^>]*>📄 View<\/button>/);
   const app=fs.readFileSync(path.join(root,'app.js'),'utf8');
   assert.doesNotMatch(app,/window\.open|\.open\('\/glimpse/,'the editor page never opens a tab');
-  assert.match(app,/globalThis\.opcOpenInView = \(handle, context\) => desktopOpenInView\(/);
+  assert.match(app,/globalThis\.opcOpenInView = \(handle, context\) => \{[^}]*inspectorTurn\(\)[\s\S]{0,200}?desktopOpenInView\(handle,/);
 });
 
 // ---- the row list (UnitSpec S §§5.3, 6.3, 6.4, 7): the daemon's rows, the shared painter, the tap, the bound, the races
