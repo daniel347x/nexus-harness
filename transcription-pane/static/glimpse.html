@@ -48,10 +48,16 @@
     <details id="g-pick" open>
       <summary><span class="g-pick-label">Choose</span> <span id="g-current">nothing rendered yet</span></summary>
       <div class="g-pick-body">
-        <label for="g-dock">Favorite Docks <small>(renders on pick)</small></label>
-        <select id="g-dock"><option value="">Choose a Dock…</option></select>
-        <label for="g-group">Slice groups <small>(renders on pick)</small></label>
-        <select id="g-group"><option value="">Choose a slice group…</option></select>
+        <!-- The two pickers (view-pickers.js), as the Chrome extension shows them: Docks nested under their parent Docks,
+             slice groups in the pipe hierarchy. One unwrapped row each; a tap renders. Rows are targets, never handles. -->
+        <details id="g-dock-box" class="g-picker">
+          <summary><span class="g-picker-label">Favorite Docks</span> <span id="g-dock-count" class="g-picker-count"></span> <small>tap one to render it</small></summary>
+          <div id="g-dock" class="g-picker-list" aria-label="Favorite Docks" data-opc-no-handles></div>
+        </details>
+        <details id="g-group-box" class="g-picker">
+          <summary><span class="g-picker-label">Slice groups</span> <span id="g-group-count" class="g-picker-count"></span> <small>▸ opens a section</small></summary>
+          <div id="g-group" class="g-picker-list" aria-label="Slice groups" data-opc-no-handles></div>
+        </details>
         <div id="g-catalog-errors" role="status"></div>
         <form id="g-handle-form" autocomplete="off">
           <label for="g-handle">Paste a handle</label>
@@ -75,7 +81,7 @@
         <fieldset id="g-options">
           <legend>Options <small>(apply to the current document at once)</small></legend>
           <label class="g-check"><input id="g-headings" type="checkbox"> Headings only</label>
-          <select id="g-sort" aria-label="Order"><option value="none">Document order</option><option value="created">By created</option><option value="modified">By modified</option></select>
+          <select id="g-sort" aria-label="Order"><option value="saved" title="The scope's own order: a slice group's saved sort, else the outline">Saved order</option><option value="none" title="The outline's order, whatever the scope saved">Document order</option><option value="created">By created</option><option value="modified">By modified</option></select>
           <select id="g-direction" aria-label="Direction" hidden><option value="desc">Newest first</option><option value="asc">Oldest first</option></select>
           <input id="g-recent" type="text" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Recent" placeholder="recent: last 20 · 1w">
         </fieldset>
@@ -99,6 +105,8 @@
       <div id="g-asof">Choose a Dock or a slice group, or paste a handle.</div>
       <div id="g-compact" hidden><span id="g-compact-text"></span> <button id="g-full" type="button">Full</button></div>
       <div id="g-error" hidden></div>
+      <!-- The daemon's own status lines for this document (an archived node, a corrected handle, archives left out). -->
+      <div id="g-notices" hidden></div>
       <div id="g-note"></div>
     </div>
     <!-- The dock's row list (its table of contents), painted by the extension's GlimpseMd.renderRowList from the daemon's rows. -->
@@ -132,6 +140,7 @@
   <script src="/nexus-md/marked-katex-init.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/glimpse-md-render.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/view-history.js"></script>
+  <script src="/view-pickers.js"></script>
   <script src="/glimpse.js" onerror="document.getElementById('g-catalog-status').textContent='The View page script did not load: /glimpse.js (reload the page; the pane serves it from transcription-pane/static)'"></script>
   <script src="/handle-links.js"></script>
 </body>

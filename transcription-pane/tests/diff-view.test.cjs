@@ -86,8 +86,10 @@ test('gutters fit all recorded coordinates before Show all and reset on changed 
 test('non-diff reasons, incomplete content, create/delete/empty and unavailable highlighter remain readable',()=>{
   const f=mounted({files:[],complete:false,source:'unavailable',reason:'Shell command; no structured edit diff recorded (it may have edited files).'});
   assert.match(f.find('opc-diff-reason')[0].textContent,/may have edited files/);
+  assert.equal(f.find('opc-diff-controls')[0].hidden,true,'no files: no inert Layout/Wrap/count row before the reason');
   const d=data(['+λ <>&']);d.complete=false;d.reason='new content; previous content not recorded';d.files[0].status='added';
   f.view.update(d);assert.match(f.find('opc-diff-reason')[0].textContent,/previous content not recorded/);
+  assert.equal(f.find('opc-diff-controls')[0].hidden,false,'a diff with files keeps its controls');
   const g=mounted(d,{highlight:false});assert.equal(g.find('opc-diff-code')[0].textContent,'λ <>&');assert.match(g.find('opc-diff-syntax')[0].textContent,/Plain code/);
   d.files[0].hunks=[];d.files[0].status='deleted';g.view.update(d);assert.match(g.find('opc-diff-gap')[0].textContent,/empty file/);
 });

@@ -45,6 +45,8 @@ button:disabled { opacity: .5; cursor: default; }
 #m-views::-webkit-scrollbar { display: none; }
 #m-views button { flex: 1 0 96px; scroll-snap-align: start; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
 #m-views button[aria-pressed="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
+/* A phone (375–430 px): the four tabs shrink to their words, so View is never off the right edge. */
+@media (max-width: 440px) { #m-views button { flex: 1 1 auto; min-width: 0; padding: 5px 4px; } }
 /* Outdoor glare mode (glare.js, glare.css): one tap, on every view; lit, it is the sun itself. */
 #m-glare { flex: 0 0 46px; padding: 0; display: grid; place-items: center; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
 #m-glare svg { width: 22px; height: 22px; }

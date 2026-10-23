@@ -347,6 +347,11 @@
   let glimpseFrame=null;
   if(shot.startsWith('glimpse')){
     const viewHtml=await (await fetch(new URL('glimpse.html',base))).text(),wide=shot==='glimpse-wide';
+    // The picker shots: Dan's favorite Docks (with the pane server's depths) and slice-group names, as listed 2026-10-23.
+    const pickers=shot==='glimpse-docks'||shot==='glimpse-groups';
+    const catalog=pickers?await (await fetch(new URL('../tests/fixtures/view-pickers-catalog.json',base))).json():
+      {docks:[{handle:'[ap:3FAH7A]',name:'🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS'},{handle:'[ap:TYEIVK]',name:'⭐ Pane Views · program Dock'}],
+        groups:[{handle:'grp-mci',name:'MCI ledger · all entries'},{handle:'grp-opc',name:'opc · pane slice group'}]};
     const doc=['# Pane Views · SkyView','','*The human document: what Dan wants and how he will use it.*','',
       '## Track B · the Markdown modal, as a view of its own','','The extension\u2019s modal is, in Dan\u2019s words, *"complete and utter perfection"*. On the phone he wants **the same rendering, by the same code**.','',
       '> Phase one is the document view, without the modal\u2019s row list. Raw HTML renders straight into the view, exactly as the dock renders it.','',
@@ -370,11 +375,10 @@
         getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
       const realFetch=window.fetch.bind(window),json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
-      const docs=${JSON.stringify({doc,large,rows,spec,focused})};
+      const docs=${JSON.stringify({doc,large,rows,spec,focused,catalog})};
       window.fetch=async(url,options={})=>{const u=new URL(String(url),${JSON.stringify(location.href)});
         if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
-        if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[{handle:'[ap:3FAH7A]',name:'🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS'},
-          {handle:'[ap:TYEIVK]',name:'⭐ Pane Views · program Dock'}],groups:[{handle:'grp-mci',name:'MCI ledger · all entries'},{handle:'grp-opc',name:'opc · pane slice group'}],errors:[],readAt:'x'});
+        if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:docs.catalog.docks,groups:docs.catalog.groups,errors:[],readAt:'x'});
         if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);
           const full=body.value.group==='grp-mci'?docs.large:docs.doc,markdown=body.value.focus?docs.focused:body.options.headings_only?full.split('\\n').filter(l=>l.startsWith('#')).join('\\n\\n'):full;
           const rowList=body.options.include_rows&&body.value.group!=='grp-mci'?{rows:docs.rows,render_spec:body.value.focus?body.value:
@@ -382,14 +386,28 @@
           return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:new Date().toISOString(),request:body,...rowList});}
         throw new Error('offline fixture: '+url);};`;
     const viewPage=viewHtml.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare|view-history|handle-links)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|glare|view-history|view-pickers|handle-links)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     let view=el('glimpse-frame');
     if(wide){view=frame;frame.style.width='1280px';frame.style.height='900px';}
     const viewed=new Promise(r=>view.onload=r);view.srcdoc=viewPage;if(!wide)el('view-glimpse').click();await viewed;
     const gw=view.contentWindow,gd=view.contentDocument,g=id=>gd.getElementById('g-'+id);
-    check('the View page loads the shared renderer and the catalog',await until(()=>gw.GlimpseMd&&gw.opcGlimpseView&&g('dock').options.length===3));
-    const gapi=gw.opcGlimpseView,pick=async(id,i,label)=>{g(id).value=String(i);g(id).dispatchEvent(new gw.Event('change'));return until(()=>!gapi.state.busy&&gapi.state.held?.label.startsWith(label));};
-    if(shot==='glimpse-large'){check('a large group rendered',await pick('group',0,'Group'));
+    check('the View page loads the shared renderer and the catalog',await until(()=>gw.GlimpseMd&&gw.opcGlimpseView&&g('dock').querySelectorAll('.g-pleaf').length===catalog.docks.length));
+    const gapi=gw.opcGlimpseView,pick=async(id,i,label)=>{g(id+'-box').open=true;[...g(id).querySelectorAll('.g-pleaf')].find(b=>b.title===catalog[id+'s'][i].name).click();
+      return until(()=>!gapi.state.busy&&gapi.state.held?.label.startsWith(label));};
+    if(pickers){
+      // The chooser open on one picker: the Docks nested as the extension nests them, or the slice groups' sections with
+      // Work, its Research-Notes section and OpenCode opened (one row per entry, the long names scrolling sideways).
+      g('pick').open=true;g(shot==='glimpse-docks'?'dock-box':'group-box').open=true;
+      const open=label=>[...g('group').querySelectorAll('.g-pexp')].find(b=>b.textContent.endsWith(label)&&b.getAttribute('aria-expanded')==='false')?.click();
+      if(shot==='glimpse-groups'){open('Work');open('Research-Notes');open('OpenCode');}
+      const rows=[...g(shot==='glimpse-docks'?'dock':'group').querySelectorAll('.g-prow')],list=g(shot==='glimpse-docks'?'dock':'group');
+      check('one unwrapped row per entry, the list the chooser\'s full width, long names scrolling sideways ('+rows.length+' rows)',rows.length>=12&&
+        rows.every(b=>b.getBoundingClientRect().height<40)&&list.scrollWidth>list.clientWidth&&gd.documentElement.scrollWidth<=gd.documentElement.clientWidth+1&&
+        list.getBoundingClientRect().width>=g('pick').getBoundingClientRect().width-24);
+      if(shot==='glimpse-docks')check('nested: a Dock under its parent Dock sits further right',Number(rows[1].dataset.depth)===1&&
+        rows[1].getBoundingClientRect().left===rows[0].getBoundingClientRect().left&&parseFloat(rows[1].style.paddingLeft)>parseFloat(rows[0].style.paddingLeft));
+    }
+    else if(shot==='glimpse-large'){check('a large group rendered',await pick('group',0,'Group'));
       const box=g('scroll');box.scrollTop=box.scrollHeight;await sleep(30);
       check('its first bound and Show all ('+g('more-text').textContent+')',!g('more').hidden&&/^Showing 200 of [\d,]+ blocks/.test(g('more-text').textContent));}
     else {check('a favorite Dock rendered',await pick('dock',1,'Dock'));

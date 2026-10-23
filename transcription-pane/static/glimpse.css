@@ -41,6 +41,33 @@ html[data-glare-follow] :is(#g-title, #g-glare) { display: none; }
 .g-pick-body { display: grid; gap: 6px; padding: 0 10px 10px; min-width: 0; }
 .g-pick-body label, #g-options legend { font-size: 13px; color: var(--dim); }
 .g-pick-body small { color: var(--faint); }
+/* The two pickers (view-pickers.js): the Chrome extension's lists. One compact row per entry, never wrapped; the list
+   scrolls both ways inside itself (sideways for a long name), the whole width of the chooser; the indent is the depth,
+   with a faint guide per level. A row is the target (a tap renders, an expander opens its section). */
+.g-picker { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: #151922; }
+.g-picker > summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 10px; font-size: 15px; cursor: pointer; }
+.g-picker-label { font-weight: 600; }
+.g-picker-count { color: var(--dim); font-size: 13px; }
+.g-picker > summary small { flex: 1; min-width: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-picker-list { max-height: 52svh; overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--line); padding: 2px 0; }
+.g-plist { display: flex; flex-direction: column; width: max-content; min-width: 100%; }
+.g-prow { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 0; margin: 0; padding: 5px 12px 5px 8px; border: 0; border-radius: 0;
+  background: transparent; color: inherit; font-size: 15px; line-height: 1.3; text-align: left; white-space: nowrap; cursor: pointer;
+  background-image: repeating-linear-gradient(to right, transparent 0 11px, rgba(154,195,255,.16) 11px 12px, transparent 12px 16px);
+  background-size: calc(var(--depth, 0) * 16px) 100%; background-repeat: no-repeat; background-position: 8px 0; }
+.g-prow:hover { background-color: rgba(154,195,255,.08); }
+.g-prow:active { background-color: rgba(154,195,255,.16); }
+.g-prow[aria-current="true"] { background-color: #24406a; color: #fff; font-weight: 600; box-shadow: inset 3px 0 0 #9ac3ff; }
+.g-prow:disabled { opacity: 1; cursor: default; }
+.g-pap { margin-left: 4px; color: var(--faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78em; }
+.g-pexp { color: #f0d39a; font-weight: 600; }
+.g-psynth { font-weight: 500; font-style: italic; color: var(--dim); }
+.g-pdup { color: var(--faint); font-weight: 400; }
+.g-pchev { flex: 0 0 1em; color: var(--dim); font-style: normal; text-align: center; }
+.g-pnote { color: #ffbdad; font-size: .85em; font-weight: 400; }
+/* A phone: the pickers run nearly edge to edge (the chooser's own padding given back). */
+@media (max-width: 700px) { .g-picker { margin-inline: -7px; } }
+html[data-glare-follow] .g-picker { margin-inline: -7px; }
 #g-catalog-errors { font-size: 13px; color: #ffbdad; overflow-wrap: anywhere; }
 #g-catalog-errors:empty { display: none; }
 #g-handle-form { display: grid; gap: 6px; min-width: 0; }
@@ -73,7 +100,9 @@ html[data-glare-follow] :is(#g-title, #g-glare) { display: none; }
 #g-compact { display: flex; align-items: center; gap: 8px; padding: 3px 4px 3px 10px; border-radius: 8px; background: var(--running-bg); color: var(--running-text); }
 #g-compact-text { flex: 1; min-width: 0; }
 #g-full { flex: 0 0 auto; min-height: 40px; padding: 4px 16px; border-color: #e9c479; background: #4a3a10; color: #fff; font-weight: 600; }
-#g-error { color: #ffbdad; white-space: pre-wrap; }
+/* A long daemon fault never pushes the document off a phone screen: it scrolls inside its own few lines. */
+#g-error { color: #ffbdad; white-space: pre-wrap; max-height: 20svh; overflow-y: auto; overscroll-behavior: contain; }
+#g-notices { color: var(--running-text); white-space: pre-wrap; max-height: 16svh; overflow-y: auto; }
 #g-note:empty { display: none; }
 #g-note[data-error="true"] { color: #ffbdad; }
 
@@ -167,3 +196,6 @@ html[data-view-embed="desktop"] #g-full { min-height: 28px; }
 html[data-view-embed="desktop"] #g-rows-box > summary { min-height: 30px; }
 html[data-view-embed="desktop"] #g-rows { max-height: 30vh; }
 html[data-view-embed="desktop"] #g-doc { padding: 10px 14px; font-size: 13px; }
+html[data-view-embed="desktop"] .g-picker > summary { min-height: 30px; font-size: 14px; }
+html[data-view-embed="desktop"] .g-prow { min-height: 0; padding-top: 2px; padding-bottom: 2px; font-size: 13px; }
+html[data-view-embed="desktop"] .g-picker-list { max-height: 46vh; }

@@ -123,8 +123,11 @@
     check('Show all exposes completion',$('.opc-diff-count',large).textContent==='Showing 3,501 of 3,501 lines'&&$('.opc-diff-show',large).hidden);
     const u=opcDiffView.mount($('#unavailable'),{files:[],source:'unavailable',complete:false,reason:'Shell command; no structured edit diff recorded (it may have edited files).'});
     check('honest unavailable reason',$('.opc-diff-reason',$('#unavailable')).textContent.includes('may have edited files'));
+    check('a no-files diff shows its reason first, with no inert control row (Layout, Wrap, Showing 0 of 0)',$('.opc-diff-controls',$('#unavailable')).hidden&&
+      $('.opc-diff-controls',$('#unavailable')).getBoundingClientRect().height===0);
     const e=opcDiffView.mount($('#empty'),{files:[{path:'empty.txt',status:'added',additions:0,deletions:0,hunks:[]}],source:'recorded-new-content',complete:false,reason:'new content; previous content not recorded'});
-    check('empty creation and incomplete reason',$('#empty').textContent.includes('empty file')&&$('#empty').textContent.includes('previous content not recorded'));
+    check('empty creation and incomplete reason (a file: its controls stay)',$('#empty').textContent.includes('empty file')&&$('#empty').textContent.includes('previous content not recorded')&&
+      !$('.opc-diff-controls',$('#empty')).hidden&&$('.opc-diff-controls',$('#empty')).getBoundingClientRect().height>0);
     const saved=hljs;globalThis.hljs=null;p.update(codeDiff);check('missing highlighter remains readable',$('.opc-diff-code',phone).textContent==='/* multiline'&&$('.opc-diff-syntax',phone).textContent.includes('Plain code'));globalThis.hljs=saved;
     p.update(null);check('null clears diff',$('.opc-diff',phone).hidden);
     b.update({...big,reason:'changed'});$('.opc-diff-show',large).click();b.destroy();await delay(80);

@@ -54,19 +54,25 @@
       if(u.pathname==='/api/glimpse/cache-refresh'){fx.cacheRefreshes++;const r=fx.cacheReply?.()||{status:200,body:{schemaVersion:1,attemptedAt:'2026-10-22T07:50:00Z',completedAt:'2026-10-22T07:50:03Z'}};return json(r.status,r.body);}
       throw new Error('No real transport permitted: '+url);
     };`;
+  // ?shot=pickers-docks|pickers-groups|pickers-desktop stops the run there, that picker open, for a Chrome screenshot
+  // (chrome --headless=new --window-size=390,1100 --screenshot=… …/glimpse-view.html?shot=pickers-docks).
+  const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
   let w,d,api;
   try {
     const base=new URL('../static/',location.href),html=await (await fetch(new URL('glimpse.html',base))).text();
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     // The page's own pane files from transcription-pane/static (the fixture serves the repository, not the pane's routes).
     const page=(rewrite=t=>t)=>rewrite(html).replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     const frame=document.getElementById('page');
     const load=async(rewrite)=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page(rewrite);await loaded;w=frame.contentWindow;d=w.document;
       api=w.opcGlimpseView;await until(()=>api&&fx.catalogReads>0&&!/Reading/.test(g('catalog-status').textContent),'catalog');};
     const g=id=>d.getElementById('g-'+id),cs=(n,p)=>w.getComputedStyle(typeof n==='string'?d.querySelector(n):n)[p];
     const last=()=>fx.renders.at(-1),settled=()=>until(()=>!api.state.busy,'render');
-    const pick=async(id,index)=>{const s=g(id);s.value=String(index);s.dispatchEvent(new w.Event('change'));await until(()=>!api.state.busy&&api.state.held?.label.startsWith(id==='dock'?'Dock':'Group'),'pick '+id);};
+    // A tap on catalog entry i's picker row (view-pickers.js: one button per entry, its full name as its title).
+    const rowOf=(id,index)=>[...g(id).querySelectorAll('.g-pleaf')].find(b=>b.title===api.state.catalog[id==='dock'?'docks':'groups'][index].name);
+    const tapRow=(id,index)=>{g(id+'-box').open=true;rowOf(id,index).click();};
+    const pick=async(id,index)=>{tapRow(id,index);await until(()=>!api.state.busy&&api.state.held?.label.startsWith(id==='dock'?'Dock':'Group'),'pick '+id);};
     // --- the page's own make-up: shared renderer only, in the extension's order; no pane chat renderer; no frame/sanitizer
     check('scripts in the shared order: marked 15 → KaTeX → its initializer → glimpse-md-render.js → glimpse.js; styles KaTeX → overrides → shared render CSS → glimpse.css → glare.css',
       ['/nexus-md/marked.min.js','/nexus-md/katex/katex.min.js','/nexus-md/marked-katex-init.js','/nexus-md/glimpse-md-render.js','/glimpse.js'].every((s,i,a)=>!i||html.indexOf(a[i-1])<html.indexOf(s))&&
@@ -76,8 +82,8 @@
     check('the alias serves the extension\'s marked 15 ['+banner.slice(0,60)+']',/marked v15\./.test(banner));
     await load();
     check('cold: one catalog read, no render, no cache refresh; favorite Docks and groups listed by their full names',fx.catalogReads===1&&fx.renders.length===0&&fx.cacheRefreshes===0&&
-      [...g('dock').options].map(o=>o.textContent).join('|')==='Choose a Dock…|⭐ Pane Views · program Dock #prog-dock'&&
-      [...g('group').options].map(o=>o.textContent).join('|')==='Choose a slice group…|opc · pane slice group'&&g('catalog-status').textContent==='1 favorite Docks · 1 slice groups');
+      [...g('dock').querySelectorAll('.g-prow')].map(o=>o.textContent).join('|')==='⭐ Pane Views · program Dock #prog-dock'&&
+      [...g('group').querySelectorAll('.g-prow')].map(o=>o.textContent).join('|')==='opc · pane slice group'&&g('catalog-status').textContent==='1 favorite Docks · 1 slice groups');
     check('the shared module loaded: GlimpseMd frozen with its four functions, and the extension\'s marked (not the pane\'s)',Object.isFrozen(w.GlimpseMd)&&
       ['toHtml','sourceHtml','compileSourceSearch','escapeHtml'].every(k=>typeof w.GlimpseMd[k]==='function')&&typeof w.marked?.parse==='function'&&g('assets').hidden&&
       ![...d.scripts].some(s=>/vendor\/marked|purify/.test(s.src)));
@@ -176,11 +182,15 @@
       / · by modified, newest first · /.test(g('asof').textContent));
     g('full').click();await settled();
     check('Full clears headings-only and the recent window (sort kept)',JSON.stringify(last().options)==='{"headings_only":false,"sort_by":"modified","sort_direction":"desc","include_rows":true}'&&g('compact').hidden&&g('recent').value==='');
+    g('sort').value='saved';g('sort').dispatchEvent(new w.Event('change'));await settled();
+    check('Saved order (the scope\'s own) sends no sort and hides direction',JSON.stringify(last().options)==='{"headings_only":false,"include_rows":true}'&&g('direction').hidden);
     g('sort').value='none';g('sort').dispatchEvent(new w.Event('change'));await settled();
-    check('document order sends no sort and hides direction',JSON.stringify(last().options)==='{"headings_only":false,"include_rows":true}'&&g('direction').hidden);
+    check('Document order sends sort_by none, says so, and hides direction',JSON.stringify(last().options)==='{"headings_only":false,"sort_by":"none","include_rows":true}'&&g('direction').hidden&&
+      / · full · document order · /.test(g('asof').textContent));
+    g('sort').value='saved';g('sort').dispatchEvent(new w.Event('change'));await settled();
     // --- the last choice wins
     let releaseOld;fx.renderReply=body=>body.value.group?new Promise(r=>releaseOld=()=>r(null)):null;
-    g('group').value='0';g('group').dispatchEvent(new w.Event('change'));await until(()=>releaseOld,'deferred group');
+    tapRow('group',0);await until(()=>releaseOld,'deferred group');
     g('handle').value='[ap:NEWEST]';d.querySelector('[data-how="node"]').click();g('handle-render').click();await until(()=>api.state.held?.label==='Node · [ap:NEWEST]','newest');
     releaseOld();await sleep(60);
     check('an older reply never replaces a newer choice',api.state.held.label==='Node · [ap:NEWEST]'&&g('asof').textContent.startsWith('Node · [ap:NEWEST]')&&fx.renders.at(-2).value.group==='grp-1a2b3c4d');
@@ -209,7 +219,7 @@
     const controls=[...d.querySelectorAll('#g-bar button, .g-go, #g-full, .g-seg button')].filter(b=>b.getClientRects().length);
     check('touch-sized controls ('+controls.filter(b=>b.getBoundingClientRect().height<40).map(b=>b.id||b.textContent).join(',')+') and 16 px fields (iOS does not zoom)',
       controls.length>=10&&controls.every(b=>b.getBoundingClientRect().height>=40)&&
-      ['find','handle','spec','recent','dock','group','sort'].every(id=>cs(g(id),'fontSize')==='16px'));
+      ['find','handle','spec','recent','sort'].every(id=>cs(g(id),'fontSize')==='16px'));
     frameEl.style.width='375px';await sleep(30);
     check('at 375 px too',noSideways());
     frameEl.style.width='1280px';frameEl.style.height='900px';await sleep(30);
@@ -293,7 +303,7 @@
       fx.rowCalls.length===calls&&JSON.stringify(sel())==='[4]'&&g('asof').textContent.startsWith('Last successful: ')&&g('error').textContent.endsWith(stale)&&list.dataset.busy==='false');
     // §7: an old daemon's document-only reply, overlapping a newer render, never repaints the newer choice
     let releaseDock=null;fx.renderReply=body=>body.value.dock?new Promise(r=>releaseDock=()=>r(reply(body,{markdown:'# Old daemon dock\n'}))):reply(body,env('slice_group'));
-    g('dock').value='0';g('dock').dispatchEvent(new w.Event('change'));await until(()=>releaseDock,'deferred old dock');
+    tapRow('dock',0);await until(()=>releaseDock,'deferred old dock');
     await pick('group',0);releaseDock();await sleep(60);
     check('§7 an old daemon\'s document-only reply landing after a newer group render changes nothing',api.state.held.label.startsWith('Group')&&rowEls().length===4&&!g('rows-box').hidden&&
       api.state.held.markdown===env('slice_group').markdown);
@@ -351,6 +361,49 @@
       const f=g('find');f.value='many';f.dispatchEvent(new w.Event('input'));g('rendered').click();f.value='';f.dispatchEvent(new w.Event('input'));g('rendered').click();
       return fx.rowCalls.length===n&&fx.renders.length===r&&shown().length===200;})());
     fx.renderReply=null;
+    // --- the two pickers, with Dan's real favorites and slice-group names (view-pickers.js): one unwrapped row per entry,
+    // the chooser's full width, sideways scroll for a long name, Docks nested, the extension's sections; phone and desktop
+    const real=await (await fetch('/transcription-pane/tests/fixtures/view-pickers-catalog.json')).json();
+    fx.catalog={status:200,body:{schemaVersion:1,docks:real.docks,groups:real.groups,errors:[],readAt:'x'}};
+    const pickerChecks=async(where,maxRow)=>{
+      g('pick').open=true;g('dock-box').open=true;await sleep(20);
+      check(where+': one picker open at a time',g('dock-box').open&&!g('group-box').open);
+      const docks=[...g('dock').querySelectorAll('.g-prow')],list=g('dock'),box=list.getBoundingClientRect();
+      const facts=[docks.length===real.docks.length,docks.every(b=>b.getBoundingClientRect().height<=maxRow&&cs(b,'whiteSpace')==='nowrap'),
+        list.scrollWidth>list.clientWidth,box.width>=g('pick').getBoundingClientRect().width-12-(g('pick').offsetWidth-g('pick').clientWidth),d.documentElement.scrollWidth<=d.documentElement.clientWidth+1];
+      check(where+': every favorite Dock one row, no wrap ('+Math.max(...docks.map(b=>b.getBoundingClientRect().height)).toFixed(1)+' px), the list the chooser\'s width ('+
+        Math.round(box.width)+' of '+Math.round(g('pick').getBoundingClientRect().width)+'), long names scrolling sideways, no sideways page ['+facts.map(Number).join('')+']',facts.every(Boolean));
+      const depth=b=>Number(b.dataset.depth),nested=docks.filter(b=>depth(b)>0);
+      check(where+': nested as the extension nests them (depths '+[...new Set(docks.map(depth))].join(',')+'), each level further right',nested.length>10&&Math.max(...docks.map(depth))===4&&
+        docks.every((b,i)=>b.querySelector('.g-pname').getBoundingClientRect().left-(i?0:0)>=box.left+depth(b)*16));
+      check(where+': at least 12 Docks in view at once',docks.filter(b=>b.getBoundingClientRect().bottom<=box.bottom+1).length>=12);
+      g('group-box').open=true;await sleep(20);
+      check(where+': opening the slice groups closes the Docks',!g('dock-box').open);
+      const exp=()=>[...g('group').querySelectorAll('.g-pexp')],leaves=()=>[...g('group').querySelectorAll('.g-pleaf')];
+      check(where+': sections start closed, as in the extension ('+exp().map(b=>b.textContent).join(' | ')+')',exp().length>=6&&exp().every(b=>b.disabled||b.getAttribute('aria-expanded')==='false')&&
+        exp()[0].textContent==='▸Research Lines'&&leaves().length===0);
+      exp().find(b=>b.textContent==='▸OpenCode').click();await sleep(10);
+      const inOpenCode=leaves().map(b=>b.textContent);
+      check(where+': ▸ OpenCode opens to its groups in their [n] order, short names ('+inOpenCode.slice(0,3).join(' · ')+'…)',inOpenCode[0]==='📡 PROGRAMS'&&inOpenCode.length===real.groups.filter(x=>/^OpenCode\s*\|/.test(x.name)).length&&
+        leaves().every(b=>b.dataset.depth==='1'));
+      const before=fx.renders.length;leaves()[0].click();await settled();
+      check(where+': a tap renders that group, marked in its list',last().value.group===real.groups.find(x=>x.name==='OpenCode|📡 PROGRAMS[-5000]').handle&&fx.renders.length===before+1&&
+        api.state.held.label==='Group · 📡 PROGRAMS'&&g('group').querySelector('[aria-current="true"]')?.textContent==='📡 PROGRAMS'&&!g('pick').open);
+    };
+    await load();
+    await pickerChecks('390 px',34);
+    frameEl.style.width='375px';await sleep(30);
+    check('375 px: still no sideways page with a picker open',(g('pick').open=true,g('dock-box').open=true,noSideways()));
+    frameEl.style.width='390px';
+    if(SHOT==='pickers-docks'){g('pick').open=true;g('dock-box').open=true;shot('pickers-docks');}
+    if(SHOT==='pickers-groups'){g('pick').open=true;g('group-box').open=true;shot('pickers-groups');}
+    // the desktop View pane: the same page in desktop-view-frame (denser rows), at the conversation column's width
+    frameEl.id='desktop-view-frame';frameEl.style.width='900px';frameEl.style.height='900px';
+    await load();
+    check('desktop embed',d.documentElement.dataset.viewEmbed==='desktop');
+    await pickerChecks('desktop',24);
+    if(SHOT==='pickers-desktop'){g('pick').open=true;g('dock-box').open=true;shot('pickers-desktop');}
+    frameEl.id='page';frameEl.style.width='390px';frameEl.style.height='844px';
     // --- a partial catalog (no tab): the groups say why, a raw node still renders
     fx.catalog={status:200,body:{schemaVersion:1,docks:[],groups:[],errors:[{source:'groups',error:NO_TAB+' no live Workflowy tab'},{source:'docks',error:NO_TAB+' no live Workflowy tab'}],readAt:'x'}};
     await load();

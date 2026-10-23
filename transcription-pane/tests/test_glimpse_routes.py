@@ -161,13 +161,51 @@ class RouteTests(unittest.TestCase):
         code, _, result = self.request(CATALOG, method="GET")
         self.assertEqual(code, 200, result)
         self.assertEqual(result["groups"], [{"handle": "grp-b", "name": "Category | B [2]"}, {"handle": "grp-a", "name": "A"}])
-        self.assertEqual(result["docks"], [{"handle": "uuid-b", "name": "⭐ B #dock--fav"}, {"handle": "uuid-a", "name": "A #dock"}])
+        self.assertEqual(result["docks"], [{"handle": "uuid-b", "name": "⭐ B #dock--fav", "depth": 0}, {"handle": "uuid-a", "name": "A #dock", "depth": 0}])
         self.assertEqual(self.client.calls, [("slice_group", "list", {"detail": "full"}), ("anchor", "dock.list", {"detail": "full", "favorites_only": True})])
         self.client.groups = {"success": False, "error": "No live Workflowy tab connected"}
         result = self.request(CATALOG, method="GET")[2]
         self.assertEqual(result["groups"], [])
         self.assertEqual(len(result["docks"]), 2)
         self.assertEqual(result["errors"][0]["source"], "groups")
+
+    def test_catalog_docks_carry_their_depth_among_the_listed_docks(self):
+        # dock.list's visual (depth-first) order with each row's ancestor path ending in its own name: a Dock nests under
+        # the nearest earlier listed Dock whose path is a proper prefix of its own; plain ancestors in between add nothing.
+        root, maps = "🗡️ Workflowy Root", "🛰️ Project Maps #wfy-ns--fav "
+        rows = [("maps", [root, maps]),
+                ("nexus", [root, maps, "[ap:ECOT1S] 🗺️ NEXUS map #wfy-ns--fav"]),
+                ("companion", [root, maps, "🗺️ COMPANION map #wfy-ns--fav"]),
+                ("pane", [root, maps, "🗺️ COMPANION map #wfy-ns--fav", "🗺️ PANE map #wfy-ns--fav"]),
+                ("deep", [root, "📜 COMPONENTS", "MARKDOWN", "Architecture #wfy-ns--fav"]),
+                ("deeper", [root, "📜 COMPONENTS", "MARKDOWN", "Architecture #wfy-ns--fav", "🔥 OpenCode", "🎙️ MANAGER APP"]),
+                ("same-name", [root, "📜 COMPONENTS", "MARKDOWN", "Architecture #wfy-ns--fav "]),
+                ("pathless", None),
+                ("after", [root, "WORK #wfy-ns--fav"])]
+        self.client.docks = {"success": True, "docks": [{"id": i, "name": i, **({"path": path} if path else {})} for i, path in rows]}
+        result = self.request(CATALOG, method="GET")[2]
+        self.assertEqual([(d["handle"], d["depth"]) for d in result["docks"]],
+                         [("maps", 0), ("nexus", 1), ("companion", 1), ("pane", 2), ("deep", 0), ("deeper", 1), ("same-name", 0), ("pathless", 0), ("after", 0)])
+        self.assertEqual(server.dock_depths([]), [])
+
+    def test_row_envelope_status_lines_are_notices_never_markdown(self):
+        envelope = dict(ENVELOPES["node_parcel"]["structuredContent"])
+        decorated = {**envelope, "archive_warning": "⚠️⚠️⚠️ ARCHIVED NODE · a.json\n⚠️⚠️⚠️ ARCHIVED NODE · b.json",
+                     "archived": [{"handle": "x"}],
+                     "resolved_corrections": [{"short": "abcd1234", "name": "Doc", "supplied": "abcd12345"}, "not a record"],
+                     "archives_left_out": {"count": 2, "line": "📦 2 archived subtree(s) under this scope were left out"}}
+        self.client.script = [decorated]
+        code, _, result = self.render({"node": "abcd1234"}, {"include_rows": True})
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result["notices"], ["⚠️⚠️⚠️ ARCHIVED NODE · a.json", "⚠️⚠️⚠️ ARCHIVED NODE · b.json",
+                                             "resolved: abcd1234 Doc (corrected from abcd12345)",
+                                             "📦 2 archived subtree(s) under this scope were left out"])
+        self.assertEqual(result["markdown"], envelope["markdown"])
+        self.assertEqual(result["rows"], envelope["rows"])
+        self.client.script = [envelope]
+        self.assertNotIn("notices", self.render({"node": "abcd1234"}, {"include_rows": True})[2])
+        self.client.script = [{**envelope, "archives_left_out": {"count": 0, "line": " "}, "resolved_corrections": "x"}]
+        self.assertNotIn("notices", self.render({"node": "abcd1234"}, {"include_rows": True})[2])
 
     def test_refresh_is_explicit_throttled_including_failure(self):
         for failure in (False, True):

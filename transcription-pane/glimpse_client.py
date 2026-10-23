@@ -45,7 +45,7 @@ class _SessionLost(Exception):
 #   id=opc-pane@GlimpseClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Request-local stdlib MCP JSON/SSE reads using oc_view lookup; retries session loss once except cache refresh. call returns literal Markdown (never JSON-quoted) or, only when include_rows was asked, the {markdown, rows, render_spec} envelope (structured or its JSON text twin); a daemon fault raises GlimpseError keeping its structured code/message.,
+#   comment=Request-local stdlib MCP JSON/SSE reads using oc_view lookup; retries session loss once except cache refresh. call returns literal Markdown (never JSON-quoted) or, only when include_rows was asked, the {markdown, rows, render_spec} envelope (structured or its JSON text twin); a daemon fault raises GlimpseError keeping its structured code/message, its text the fault's own message (never a dict repr).,
 # ]
 class GlimpseClient:
     """Initialize once per request/batch; no pool, polling or background traffic."""
@@ -69,10 +69,24 @@ class GlimpseClient:
         return str(message).replace(self._secret, "[redacted]")
 
     def _daemon_error(self, message, reply):
-        """GlimpseError for a failed tool reply, keeping a structured error code/message when present."""
+        """GlimpseError for a failed tool reply, keeping a structured error code/message when present.
+
+        The error's text is the fault's own message (never a dict's repr, which repeats it inside its legacy result);
+        a reply without one keeps the text it came with.
+        """
         error = reply.get("error") if isinstance(reply, dict) else None
         structured = ({"code": error["code"], "message": self.safe_error(error.get("message", ""))}
                       if isinstance(error, dict) and isinstance(error.get("code"), str) else None)
+        if not isinstance(error, dict) and isinstance(message, str) and message.lstrip().startswith("{"):
+            try:
+                twin = json.loads(message)  # an isError reply's JSON text: its message names the fault
+            except ValueError:
+                twin = None
+            error = twin.get("error") if _fault(twin) else None
+        if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
+            message = error["message"]
+        elif isinstance(message, dict):
+            message = message.get("message") if isinstance(message.get("message"), str) and message["message"].strip() else json.dumps(message)
         return GlimpseError(self.safe_error(message), structured)
 
     def _rpc(self, method, params, *, notification=False):

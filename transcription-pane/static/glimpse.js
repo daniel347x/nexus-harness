@@ -26,9 +26,13 @@ const glimpseView = (() => {
   const aroundFn = name => { try { return typeof around?.[name] === 'function' ? around[name].bind(around) : null; } catch (_) { return null; } };
 
   // ---- the request: one of B2's {kind, value, options}; the daemon resolves and composes it
+  // Order: Saved order sends nothing (the scope's own: a group's saved sort, else the outline); Document order sends
+  // sort_by 'none' (the outline, whatever was saved); a date sort carries its direction.
+  const dated = sort => sort === 'created' || sort === 'modified';
   function options() {
     const o = {headings_only: $('headings').checked}, sort = $('sort').value, recent = $('recent').value.trim();
-    if (sort !== 'none') { o.sort_by = sort; o.sort_direction = $('direction').value; }
+    if (dated(sort)) { o.sort_by = sort; o.sort_direction = $('direction').value; }
+    else if (sort === 'none') o.sort_by = 'none';
     if (recent) o.recent = recent;
     return o;
   }
@@ -37,20 +41,23 @@ const glimpseView = (() => {
   function applied(o) {
     const parts = [o.headings_only ? 'headings only' : 'full'];
     if (o.recent) parts.push('recent ' + o.recent);
-    if (o.sort_by && o.sort_by !== 'none') parts.push('by ' + o.sort_by + ', ' + (o.sort_direction === 'asc' ? 'oldest first' : 'newest first'));
+    if (dated(o.sort_by)) parts.push('by ' + o.sort_by + ', ' + (o.sort_direction === 'asc' ? 'oldest first' : 'newest first'));
+    else if (o.sort_by === 'none') parts.push('document order');
     return parts.join(' · ');
   }
   // A choice from the catalog, the handle presets or the spec box. Its default (compact for broad scopes on a
   // phone, the body for a node or symbols) applies unless Headings only was set by hand; then it renders.
   function choose(selection) {
     if (state.headingsChoice === null) $('headings').checked = narrowPage() && !selection.body;
-    return render(selection);
+    const done = render(selection);
+    paintPickers();  // the chosen Dock or group is marked in its picker (a handle marks neither)
+    return done;
   }
   // @beacon[
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The View page's one render request (a choice, an option, Full, Refresh or a row tap): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows (never the cache refresh); the newest request wins (an older reply is dropped), a success holds the exact Markdown with the daemon's rows and render spec from that one reply and paints document and row list, a failure keeps the last document and list labelled last successful with the error in plain words.,
+  //   comment=The View page's one render request (a choice, an option, Full, Refresh or a row tap): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows (never the cache refresh); the newest request wins (an older reply is dropped), a success holds the exact Markdown with the daemon's rows, render spec and status lines (notices, shown as status, never in the Markdown) from that one reply and paints document and row list, a failure keeps the last document and list labelled last successful with the error in plain words.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     const seq = ++state.seq;
@@ -69,9 +76,11 @@ const glimpseView = (() => {
       return false;
     }
     if (seq !== state.seq) return false;
-    // One reply, held whole: its Markdown, its rows (absent from an old daemon: no list; [] is an empty list) and its spec.
+    // One reply, held whole: its Markdown, its rows (absent from an old daemon: no list; [] is an empty list), its spec
+    // and the daemon's own status lines for it (shown beside the document, never spliced into the Markdown).
     const held = {markdown: data.markdown, bytes: data.bytes, renderedAt: data.renderedAt, request: data.request || request, label: selection.label, selection,
-      rows: Array.isArray(data.rows) ? data.rows : null, spec: data.render_spec && typeof data.render_spec === 'object' ? data.render_spec : null};
+      rows: Array.isArray(data.rows) ? data.rows : null, spec: data.render_spec && typeof data.render_spec === 'object' ? data.render_spec : null,
+      notices: Array.isArray(data.notices) ? data.notices.filter(line => typeof line === 'string' && line.trim()) : []};
     held.view = selection.view || held.request.options || {};
     state.held = held; state.error = null; state.busy = false;
     if (selection.entry) history?.rendered(selection.entry, held);
@@ -88,26 +97,37 @@ const glimpseView = (() => {
   function refresh() { return state.current ? render(state.current.selection, state.current.request) : Promise.resolve(false); }
   // Full: this scope without headings-only or a recent window (a one-off; the next choice takes its own default).
   // After a row tap, Full and the options apply to the chosen document itself (its whole list), not to the tapped row.
+  // A pasted render specification's own `since` window goes too (the request without it; the history entry keeps it).
   function full() {
     const current = state.held?.selection || state.selection, selection = current?.base || current; if (!selection) return Promise.resolve(false);
     $('headings').checked = false; $('recent').value = ''; state.headingsChoice = null;
+    const value = selection.value;
+    if (value && typeof value === 'object' && !Array.isArray(value) && value.since != null) {
+      const {since, ...whole} = value;
+      return render({...selection, value: whole});
+    }
     return render(selection);
   }
-  function applyOptions() { $('direction').hidden = $('sort').value === 'none'; if (state.selection) void render(state.selection.base || state.selection); }
+  function applyOptions() { $('direction').hidden = !dated($('sort').value); if (state.selection) void render(state.selection.base || state.selection); }
+  // The held reply's own content format: a pasted raw_text specification is painted as plain text, as the dock does.
+  function contentFormat(held) {
+    const value = held.request?.value, asked = value && typeof value === 'object' ? value.content_format : null;
+    return (held.spec?.content_format || asked) === 'raw_text' ? 'raw_text' : 'markdown';
+  }
 
   // ---- paint: the shared renderer's HTML, straight into the document (no sanitizer, no escaping, no frame)
   // @beacon[
   //   id=opc-pane@glimpsePaint,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paints the held Markdown through GlimpseMd.toHtml (Rendered, or Source with the shared find marks and count) and puts that exact HTML in the document; a document past 200 top-level blocks mounts its first 200 with a counted Show all, never cutting the held Markdown. The row list is not repainted here (paintRows, once per reply).,
+  //   comment=Paints the held Markdown through GlimpseMd.toHtml (Rendered, or Source with the shared find marks and count; a raw_text spec as plain text) and puts that exact HTML in the document; a document past 200 top-level blocks mounts its first 200 with a counted Show all, never cutting the held Markdown. The row list is not repainted here (paintRows, once per reply).,
   // ]
   function paintHeld() {
     const held = state.held, doc = $('doc');
     if (!held) return;
     if (!globalThis.GlimpseMd) { doc.textContent = 'Cannot paint: the shared renderer did not load (see above). Copy MD still copies the Markdown.'; showStatus(); return; }
     const started = performance.now();
-    const html = GlimpseMd.toHtml(held.markdown, {view: state.view, contentFormat: 'markdown', findRegex: state.find.regex,
+    const html = GlimpseMd.toHtml(held.markdown, {view: state.view, contentFormat: contentFormat(held), findRegex: state.find.regex,
       onSearchState: s => { state.find.count = s.count; state.find.current = s.current; }});
     state.painted = html;
     mountHtml(html);
@@ -259,6 +279,9 @@ const glimpseView = (() => {
     else asof.textContent = '';
     $('error').hidden = !state.error;
     $('error').textContent = state.error ? '⚠ ' + state.error.label + ' · ' + state.error.message : '';
+    const notices = held?.notices || [];
+    $('notices').hidden = !notices.length;
+    $('notices').textContent = notices.join('\n');
     $('copy').disabled = !held;
     $('refresh').disabled = !state.current;
   }
@@ -291,10 +314,6 @@ const glimpseView = (() => {
   }
 
   // ---- the catalog (favorite Docks, slice groups): read once; a failure never blocks a pasted handle
-  function fill(id, rows, prompt) {
-    const select = $(id), first = document.createElement('option'); first.value = ''; first.textContent = prompt;
-    select.replaceChildren(first, ...rows.map((row, i) => { const option = document.createElement('option'); option.value = String(i); option.textContent = row.name; return option; }));
-  }
   async function readCatalog() {
     const status = $('catalog-status'), errors = $('catalog-errors');
     try {
@@ -302,8 +321,6 @@ const glimpseView = (() => {
       const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
       if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
       state.catalog = {docks: data.docks || [], groups: data.groups || []};
-      fill('dock', state.catalog.docks, state.catalog.docks.length ? 'Choose a Dock…' : 'No favorite Docks listed');
-      fill('group', state.catalog.groups, state.catalog.groups.length ? 'Choose a slice group…' : 'No slice groups listed');
       errors.textContent = (data.errors || []).map(e => (e.source === 'groups' ? 'Slice groups' : 'Docks') + ' unavailable: ' + e.error).join('\n');
       status.textContent = fmt(state.catalog.docks.length) + ' favorite Docks · ' + fmt(state.catalog.groups.length) + ' slice groups' +
         ((data.errors || []).length ? ' · some unavailable (see below)' : '');
@@ -312,6 +329,40 @@ const glimpseView = (() => {
       status.textContent = 'Docks and groups unavailable · a pasted handle still works';
       errors.textContent = 'Catalog: ' + e.message;
     }
+    $('dock-count').textContent = fmt(state.catalog.docks.length);
+    $('group-count').textContent = fmt(state.catalog.groups.filter(g => !opcViewPickers.parseSliceGroupName(g.name).isExpander).length);
+    paintPickers();
+  }
+
+  // ---- the two pickers (view-pickers.js): Docks nested under their parent Docks, slice groups in the extension's pipe
+  // hierarchy; the open slice-group sections are remembered on this device, as the extension remembers them per session
+  const OPEN_KEY = 'pane_view_group_sections_v1';
+  const openSections = (() => { try { const v = JSON.parse(globalThis.localStorage?.getItem(OPEN_KEY) || '[]'); return new Set(Array.isArray(v) ? v.filter(p => typeof p === 'string') : []); } catch (_) { return new Set(); } })();
+  function toggleSection(path) {
+    if (openSections.has(path)) openSections.delete(path); else openSections.add(path);
+    try { globalThis.localStorage?.setItem(OPEN_KEY, JSON.stringify([...openSections])); } catch (_) { /* not remembered */ }
+    paintPickers();
+  }
+  // The chosen document's Dock or group (its base, after a row tap), marked in its picker.
+  function chosen(key) { const s = state.selection?.base || state.selection, v = s?.value; return v && typeof v === 'object' && typeof v[key] === 'string' ? v[key] : null; }
+  // @beacon[
+  //   id=opc-pane@glimpsePaintPickers,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Repaints View's two pickers from the catalog read once (view-pickers.js paintDocks/paintGroups): the current Dock or group marked, the remembered open slice-group sections; a row tap picks (pick), an expander tap opens or closes its section (toggleSection, kept in localStorage). Opening one picker closes the other.,
+  // ]
+  function paintPickers() {
+    if (!state.catalog || !globalThis.opcViewPickers) return;
+    opcViewPickers.paintDocks($('dock'), state.catalog.docks, {selected: chosen('dock'), onPick: i => pick('dock', i)});
+    opcViewPickers.paintGroups($('group'), state.catalog.groups, {selected: chosen('group'), expanded: openSections, onPick: i => pick('group', i), onToggle: toggleSection});
+  }
+  // A pick from the catalog starts a fresh history rooted at it (its root card names the Dock or the group: a group by
+  // its short name, as the extension's compact surfaces name it).
+  function pick(kind, index) {
+    const row = (kind === 'dock' ? state.catalog?.docks : state.catalog?.groups)?.[Number(index)];
+    if (!row || !history) return Promise.resolve(false);
+    return history.reroot({pick: kind, selection: kind === 'dock' ? {label: 'Dock · ' + row.name, kind: 'parcel', value: {dock: row.handle}, body: false}
+      : {label: 'Group · ' + opcViewPickers.groupLabel(row.name), kind: 'parcel', value: {group: row.handle}, body: false}});
   }
 
   // ---- the shared renderer's files: a plain message naming what failed, never a substitute renderer
@@ -331,14 +382,6 @@ const glimpseView = (() => {
 
   // ---- the chooser: catalog picks render at once; a pasted handle reads as Node, Subtree or Dock; a spec is
   // sent as the Parcel or the Estate chosen here (never guessed)
-  // A pick from the catalog starts a fresh history rooted at it (its root card names the Dock or the group).
-  function pick(id) {
-    const select = $(id), row = (id === 'dock' ? state.catalog?.docks : state.catalog?.groups)?.[Number(select.value)];
-    if (select.value === '' || !row) return;
-    $(id === 'dock' ? 'group' : 'dock').value = '';
-    void history.reroot({pick: id, selection: id === 'dock' ? {label: 'Dock · ' + row.name, kind: 'parcel', value: {dock: row.handle}, body: false}
-      : {label: 'Group · ' + row.name, kind: 'parcel', value: {group: row.handle}, body: false}});
-  }
   // One history entry on screen: a pick's own selection, or a handle read as Node, Subtree or Dock (into the handle box).
   function renderEntry(entry) {
     if (entry.selection) return choose({...entry.selection, entry: entry.id});
@@ -403,15 +446,16 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers) and wires the chooser, options, Rendered/Source, Source find, Copy MD, Refresh, Refresh cache, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers) and wires the chooser (the two pickers, one open at a time), options, Rendered/Source, Source find, Copy MD, Refresh, Refresh cache, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
     const position = aroundFn('opcProgramPosition'), reveal = aroundFn('opcRevealSession'), showTurn = aroundFn('opcShowTurn');
     history = opcViewHistory.create({doc: document, storageKey: 'pane_view_history_v1:' + embed, render: renderEntry, position, reveal, showTurn,
       revealPlace: embed === 'desktop' ? 'the sidebar' : 'Programs'});
-    $('dock').addEventListener('change', () => pick('dock'));
-    $('group').addEventListener('change', () => pick('group'));
+    // One picker open at a time: the list gets the room.
+    for (const [box, other] of [['dock-box', 'group-box'], ['group-box', 'dock-box']])
+      $(box).addEventListener('toggle', () => { if ($(box).open) $(other).open = false; });
     $('handle-form').addEventListener('submit', event => { event.preventDefault(); void renderHandle(); });
     $('handle-form').querySelector('.g-seg').addEventListener('click', event => {
       const how = event.target.closest?.('[data-how]')?.dataset.how; if (how) { state.how = how; radio($('handle-form'), 'how', how); }
@@ -446,7 +490,7 @@ const glimpseView = (() => {
     } else { const again = history.restore(); if (again) void renderEntry(again); }
     return readCatalog();
   }
-  return {start: glimpseStart, state, choose, render, refresh, full, refreshCache, copy, setView, setFind, navigate, showAll, readCatalog,
+  return {start: glimpseStart, state, choose, render, refresh, full, refreshCache, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;

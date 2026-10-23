@@ -55,7 +55,7 @@
     const page=(search='')=>{let out=html.replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>');
       if(search){const js=glimpseJs.replace("globalThis.location?.search || ''",()=>JSON.stringify('?'+search));if(js===glimpseJs)throw new Error('glimpse.js no longer reads location.search');
         out=out.replace(/<script src="\/glimpse\.js"[^>]*><\/script>/,()=>'<script>'+safe(js)+'<\/script>');}
-      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');};
+      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');};
     const frame=document.getElementById('m-glimpse-frame');
     const g=id=>d.getElementById('g-'+id),cs=(n,p)=>w.getComputedStyle(typeof n==='string'?d.querySelector(n):n)[p];
     const load=async(search='')=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page(search);await loaded;w=frame.contentWindow;d=w.document;
@@ -159,7 +159,7 @@
     g('handle').value='3f3754e2-1111-4222-8333-444455556666';d.querySelector('[data-how="node"]').click();g('handle-render').click();await settled();
     check('a pasted whole UUID: a fresh root shown as its 8 hex, "pasted"',hist.state.entries.length===1&&g('root').querySelector('.g-hcard-title').textContent==='⌂ 3f3754e2'&&
       hist.root().from==='pasted'&&last().value.node==='3f3754e2-1111-4222-8333-444455556666');
-    g('dock').value='0';g('dock').dispatchEvent(new w.Event('change'));await settled();
+    g('dock-box').open=true;g('dock').querySelector('.g-pleaf').click();await settled();
     check('a Dock picked in View: a fresh root saying what was chosen (⌂ Dock · its name), compact on the phone',hist.state.entries.length===1&&hist.root().kind==='pick'&&
       g('root').querySelector('.g-hcard-title').textContent==='⌂ Dock'&&g('root').querySelector('.g-hcard-sub').textContent==='Dock · 🎙️ TRANSCRIPTION PANE #wfy-ns--fav'&&
       JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":true,"include_rows":true}}');

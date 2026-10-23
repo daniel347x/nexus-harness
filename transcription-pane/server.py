@@ -438,8 +438,28 @@ def validate_glimpse_value(value, *, estate=False):
         raise ToolError(400, "render specification requires an explicit scope")
 
 
+# @beacon[
+#   id=opc-pane@dock_depths,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Each listed Dock's depth among the listed Docks, as the extension's Dock tree nests them: dock.list rows come in Workflowy visual (depth-first) order, each with its ancestor path ending in its own name, so a Dock sits under the nearest earlier Dock whose path is a proper prefix of its own; a row without a usable path is a top-level Dock.,
+# ]
+def dock_depths(items):
+    """Depth of each Dock row among the listed Docks, from the rows' visual order and ancestor paths."""
+    stack, depths = [], []
+    for item in items:
+        path = item.get("path") if isinstance(item, dict) else None
+        path = tuple(str(part).strip() for part in path) if isinstance(path, list) and path else None
+        while stack and not (path and len(stack[-1]) < len(path) and path[:len(stack[-1])] == stack[-1]):
+            stack.pop()
+        depths.append(len(stack))
+        if path:
+            stack.append(path)
+    return depths
+
+
 def glimpse_catalog_rows(result, key):
-    """Normalize daemon inventories without changing their visual order."""
+    """Normalize daemon inventories without changing their visual order; a Dock row also carries its depth."""
     if isinstance(result, str):
         result = strict_json(result)
     if isinstance(result, dict) and result.get("success") is False:
@@ -456,7 +476,27 @@ def glimpse_catalog_rows(result, key):
         if not isinstance(handle, str) or not isinstance(name, str):
             raise GlimpseError(f"Workflowy {key} inventory row lacks handle/name")
         rows.append({"handle": handle, "name": name})
+    if key == "docks":
+        for row, depth in zip(rows, dock_depths(result[source_key])):
+            row["depth"] = depth
     return rows
+
+
+def glimpse_notices(reply):
+    """The daemon finalizer's status lines on a row envelope, in its order: the archived-node banner, each corrected
+    handle, the archives-left-out footer (a plain Markdown reply carries them in its text already)."""
+    lines = []
+    warning = reply.get("archive_warning")
+    if isinstance(warning, str):
+        lines += [line for line in warning.split("\n") if line.strip()]
+    corrections = reply.get("resolved_corrections")
+    for entry in corrections if isinstance(corrections, list) else []:
+        if isinstance(entry, dict):
+            lines.append(f"resolved: {entry.get('short', '')} {entry.get('name', '')} (corrected from {entry.get('supplied', '')})")
+    left_out = reply.get("archives_left_out")
+    if isinstance(left_out, dict) and isinstance(left_out.get("line"), str) and left_out["line"].strip():
+        lines.append(left_out["line"])
+    return lines
 
 
 def safe_segment(value):
@@ -1726,7 +1766,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded finite NEXUS read funnels preserve daemon Markdown; a parcel's include_rows forwards the daemon's canonical rows and resolved render_spec beside it unchanged, and a pre-include_rows daemon's structured forbidden_parameter for exactly that option gets one retry without it (document-only). Catalog is partial and only explicit cache-refresh attempts are throttled for thirty seconds.,
+    #   comment=Guarded finite NEXUS read funnels preserve daemon Markdown; a parcel's include_rows forwards the daemon's canonical rows and resolved render_spec beside it unchanged, plus the finalizer's status lines (archived banner, corrected handles, archives left out) as notices, and a pre-include_rows daemon's structured forbidden_parameter for exactly that option gets one retry without it (document-only). Catalog is partial (Dock rows carry their depth) and only explicit cache-refresh attempts are throttled for thirty seconds.,
     # ]
     def _glimpse_route(self, path, query):
         """Read-only browser boundary; no tab-health prerequisite, local composer or row builder."""
@@ -1819,11 +1859,14 @@ class Handler(BaseHTTPRequestHandler):
                     message = NO_GLIMPSE_TAB + " " + message
                 raise GlimpseError(message) from None
             rows = spec = None
+            notices = []
             if params.get("include_rows") is True and isinstance(reply, dict):
-                # The daemon's {markdown, rows, render_spec?} envelope: rows and spec are forwarded as they came.
+                # The daemon's {markdown, rows, render_spec?} envelope: rows and spec are forwarded as they came, and the
+                # finalizer's status lines beside them as notices (never spliced into the Markdown).
                 markdown, rows, spec = reply.get("markdown"), reply.get("rows"), reply.get("render_spec")
                 if not isinstance(rows, list) or not (spec is None or isinstance(spec, dict)):
                     raise GlimpseError("Workflowy render returned a malformed row-list envelope")
+                notices = glimpse_notices(reply)
             else:
                 markdown = reply
             if not isinstance(markdown, str):
@@ -1834,6 +1877,8 @@ class Handler(BaseHTTPRequestHandler):
                 response["rows"] = rows
             if spec is not None:
                 response["render_spec"] = spec
+            if notices:
+                response["notices"] = notices
             return self._glimpse_json(200, response)
         except ReaderError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})

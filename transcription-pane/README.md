@@ -1021,7 +1021,8 @@ normalized by the pane server from what the backend recorded (Claude `structured
 `metadata.files[].patch`; on the OpenCode mailbox read it sits beside the raw part): the browser parses nothing,
 adds no request and costs no tokens. Instead of a diff it says what is true: a pending, failed or unreadable record
 is labelled; an OpenCode write shows its new content under *new content; previous content not recorded*; a shell
-call says *Shell command; no structured edit diff recorded (it may have edited files).*; other tools show no Diff
+call says *Shell command; no structured edit diff recorded (it may have edited files).* (alone: a diff with no files
+shows no Layout/Wrap/count row); other tools show no Diff
 region. Raw Input/Output, their Copy and sizes are unchanged. The Diff scrolls inside its own share of the panel
 (at most 55%); a changed diff waits while text in it is selected. It arrives with a page reload once the pane
 server is serving the `diff` field.
@@ -1402,10 +1403,15 @@ the Markdown only, and the 16 MiB wire limit covers the whole reply. A daemon fr
 `include_rows` refuses it with a structured `forbidden_parameter` naming it: the bridge renders once
 more without only that option and answers document-only (no rows), with no remembered capability,
 so the daemon's upgrade shows on the next render. Other errors (a stale row focus included) stay
-errors. Returned Markdown is unchanged;
-`renderedAt` is render completion time, **not** the age of the daemon's cache export.
-`GET /api/glimpse/catalog` returns groups/favorite Docks, keeping partial results if an
-inventory fails. Manual handles remain usable with an empty catalog. Only an explicit
+errors. Returned Markdown is unchanged; the daemon's own status lines on that envelope (the
+⚠️ ARCHIVED NODE banner, each `resolved: … (corrected from …)` handle correction, the *📦 N archived
+subtree(s) … left out* footer) come back as `notices`, never spliced into the Markdown (a plain
+Markdown reply already carries them in its text). A daemon fault's text is its own `message`, never a
+dict's repr. `renderedAt` is render completion time, **not** the age of the daemon's cache export.
+`GET /api/glimpse/catalog` returns groups/favorite Docks in the daemon's order, keeping partial
+results if an inventory fails; each Dock row carries its `depth` among the listed Docks
+(`dock_depths`: `dock.list` rows come depth-first with their ancestor paths, so a Dock nests under the
+nearest earlier Dock whose path prefixes its own, as the extension's Dock tree nests them). Manual handles remain usable with an empty catalog. Only an explicit
 `POST /api/glimpse/cache-refresh` with `{}` refreshes that cache; attempts (including
 failed ones) are limited to one per 30 seconds. Ordinary Render/Refresh never does it.
 
@@ -1452,8 +1458,18 @@ On the desktop it opens in place, never in a new tab: in Claude mode as the conv
 pane with **Close** (both below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
 opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
-- **Choose:** a favorite Dock or a slice group renders on pick (full names, from one catalog read
-  when the page opens); **Paste a handle** reads it as **Node** (its note), **Subtree** or **Dock**;
+- **Choose:** two pickers, as the Workflowy Chrome extension shows them (`static/view-pickers.js`,
+  from one catalog read when the page opens; one open at a time). **Favorite Docks**: every favorite
+  Dock nested under its parent Docks with a faint guide per level, its `[ap:…]` dimmed after the name.
+  **Slice groups**: the extension's pipe-delimited hierarchy by its own code (`parseSliceGroupName`,
+  `buildNestedDisplayItems`, copied verbatim; `tests/view-pickers.test.cjs` runs the extension's copy
+  beside it): `A | B | leaf` nests under the sections A › B, a trailing `[n]` orders a group among its
+  siblings, a leading `[n]` names a dummy expander (a section kept even when empty, ordered by its `[n]`),
+  unindexed entries last and alphabetical; a section without an expander of its own still shows, a
+  duplicate expander shows empty with the extension's warning. Sections start closed and stay as left
+  on this device; a group shows its short name. Both lists use one compact row per entry, never
+  wrapped (a long name scrolls sideways), the chooser's full width; **tap a row** to render it (the
+  current one is marked). **Paste a handle** reads it as **Node** (its note), **Subtree** or **Dock**;
   **Spec** sends a parcel or formal specification (JSON or a group name) as **Parcel**, or a named
   estate / estate payload as **Estate**, as chosen. An odd spec goes to the pane as typed, and its
   refusal is shown. After a render the chooser folds to one line naming the document.
@@ -1462,16 +1478,21 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   which renders the same scope without headings-only or a recent window. A node or symbols render
   their body. A row tap on the phone's default compact view also shows the note's full text.
   The desktop opens full. A ticked/unticked **Headings only** holds for later choices.
-  **Options** (Headings only, Document order / By created / By modified with a direction, recent)
-  re-render the current document at once.
+  **Options** (Headings only; order: **Saved order** = the scope's own, a slice group's saved sort else the
+  outline, **Document order** = the outline whatever was saved, or By created / By modified with a
+  direction; recent) re-render the current document at once. **Full** also drops a pasted
+  specification's own `since` window (the history keeps the spec as pasted); a pasted `content_format:
+  'raw_text'` specification is painted as plain text, as the dock paints it.
 - **Rendered | Source**, **Find in source** (the dock's grammar: words, "quoted phrases", `*`/`?`
   globs; ‹ › wrap; Enter / Shift+Enter; typing in Rendered switches to Source), **Copy MD** (the whole
   Markdown as returned, whatever is mounted) and **Refresh** (the same request again) never touch
   Workflowy's cache. **Refresh cache** (header) is the bridge's explicit, once-per-30-seconds cache
   refresh; it reports completed, failed or *try again in N s*, and does not re-render: tap Refresh.
 - The status line names the document and says *Rendered at ‹time› · daemon cache snapshot* with
-  the applied options and its size: the render time, not the cache's age. A failed render keeps the
-  previous document, labelled *Last successful*, with the error in plain words.
+  the applied options and its size: the render time, not the cache's age. The daemon's status lines
+  for the document (an archived node, a corrected handle, archives left out) show under it. A failed
+  render keeps the previous document, labelled *Last successful*, with the error in plain words, in a
+  band that scrolls inside a fifth of the screen.
 - **Rows** (above the document): the dock's row list, its table of contents, painted by the
   extension's own `GlimpseMd.renderRowList` from the daemon's rows: the same names, indent, guides,
   order, hover times and day lines (under a date sort) as the dock. **Tap a row** to read that
@@ -1708,8 +1729,8 @@ need its own import. Do not clear site data to troubleshoot a Send.
 The page immediately lists **Claude Code host-registered Managers**, live or sleeping,
 newest created first, and keeps refreshing. Any other session (a Conductor, seat, worker, helper, native
 subagent or OpenCode session) opens read-only from **Programs** (see *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
-the top (each button keeps a thumb-sized minimum width, so later views slide the row sideways
-rather than squeezing it) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
+the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
+minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
 conversation filling the middle, and the text box with its four buttons at the bottom. One scroll
 below, **Refine setup** and **Last original** share one row of toggles; each opens its panel below the row.
@@ -1881,7 +1902,7 @@ session across a page reload.
 first tap and kept while you switch tabs (its document, scroll and choices stay); the frame is a
 page container, not a sandbox. It follows ☀ at once, and reads nothing until you choose and nothing
 while hidden; meanwhile the phone page polls only Send receipts and controls, as for Programs. On a
-390 px phone the four tabs keep their thumb width and the row slides: swipe it to reach **View**.
+390 or 375 px phone all four tabs, **View** included, are in view at once.
 
 **Context** shows, one line each, the desktop's context gauge, percent and `current / allowed`
 (e.g. `412K / 1M`) for every live Manager and the selected one (marked), then Dan's
@@ -2175,8 +2196,14 @@ catalog and a missing renderer file; and the row list from the daemon's real `in
 its row DOM equal to the extension's row oracle (case `canonical-no-icons`, America/New_York), no icons, a tap's exact
 focused spec, a repeated node's two occurrences, taps A/B answered in both orders, a failed tap's labelled snapshot, an
 old daemon's late reply, old→new daemon, the 200-row bound and Show all without a request, fold, 390/375 px and wide,
-touch-only taller rows and glare on the painter's inline day labels. `glimpse-view.test.cjs` checks the same controller
-offline in a VM, the row list and its race matrix included.
+touch-only taller rows and glare on the painter's inline day labels; then the two pickers with Dan's real favorite Docks
+and slice-group names (`tests/fixtures/view-pickers-catalog.json`) at 390/375 px and in the desktop embed: one unwrapped
+row each, the chooser's width, sideways scroll, the Docks' nesting, closed sections, a section's [n] order and a pick
+(`?shot=pickers-docks|pickers-groups|pickers-desktop` stops there for a screenshot; `capture_phone_shots.py` has
+`glimpse-docks`/`glimpse-groups`). `glimpse-view.test.cjs` checks the same controller offline in a VM, the row list and
+its race matrix, the pickers, Saved/Document order, Full without a pasted `since`, raw_text and the notices included;
+`view-pickers.test.cjs` runs the extension's own `parseSliceGroupName`/`buildNestedDisplayItems` (taken from the NEXUS
+checkout the pane serves) beside the pane's copy, code and output, and skips that comparison, saying so, without one.
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html`, `/api/usage` and
 `/api/opencode/{events,tool-record}` accepted with the configured Serve headers and refused with remote
 OFF or foreign headers, plus the usage cache's single-flight and gap; `test_opencode_conversation_api.py`

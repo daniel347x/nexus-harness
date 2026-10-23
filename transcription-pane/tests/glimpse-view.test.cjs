@@ -8,6 +8,7 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const root=path.join(__dirname,'../static');
 const source=fs.readFileSync(path.join(root,'glimpse.js'),'utf8');
 const historySource=fs.readFileSync(path.join(root,'view-history.js'),'utf8');  // loaded before glimpse.js, as on the page
+const pickersSource=fs.readFileSync(path.join(root,'view-pickers.js'),'utf8');
 const pageHtml=fs.readFileSync(path.join(root,'glimpse.html'),'utf8');
 // The daemon's real include_rows replies (S1's code), shared with test_glimpse_routes.py.
 const ENVELOPES=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/glimpse-rows/envelopes.json'),'utf8')).records;
@@ -39,7 +40,7 @@ class El {
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
 function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
-  el('g-sort').value='none';el('g-direction').value='desc';el('g-direction').hidden=true;
+  el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;
   const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[]},pending=[];
   let renderReply=body=>({status:200,body:{schemaVersion:1,markdown:'# Doc for '+JSON.stringify(body.value)+'\n',bytes:42,renderedAt:'2026-10-22T07:42:10Z',request:body}});
   const respond=(status,body)=>({ok:status>=200&&status<300,status,json:async()=>body});
@@ -69,18 +70,22 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
     marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{})};
   win.window=win;win.globalThis=win;win.parent=embedded?{}:win;
-  vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(source,win);
+  vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(pickersSource,win);vm.runInContext(source,win);
   return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},
     settle:()=>new Promise(r=>setTimeout(r,5)),
-    pick:(id,i)=>{el('g-'+id).value=String(i);el('g-'+id).fire('change');}};
+    // A tap on the picker row of catalog entry i (view-pickers.js paints one button per entry; expanders open first).
+    pick:(id,i)=>{const row=el('g-'+id).children[0]?.children.find(b=>b.title===(id==='dock'?win.opcGlimpseView.state.catalog.docks:win.opcGlimpseView.state.catalog.groups)[i].name&&b.className.includes('g-pleaf'));
+      if(!row)throw new Error('no picker row for '+id+' '+i);row.click();},
+    rows:id=>el('g-'+id).children[0]?.children||[]};
 }
 const flush=()=>new Promise(r=>setTimeout(r,5));
 
 test('cold start: one catalog read, nothing rendered, no cache refresh; full names listed',async()=>{
   const p=page();await flush();
   assert.deepEqual(p.log.fetches,[['/api/glimpse/catalog','GET']]);
-  assert.deepEqual(p.el('g-dock').children.map(o=>o.textContent),['Choose a Dock…','⭐ Pane Views Dock']);
-  assert.deepEqual(p.el('g-group').children.map(o=>o.textContent),['Choose a slice group…','opc pane']);
+  assert.deepEqual(p.rows('dock').map(o=>o.textContent),['⭐ Pane Views Dock']);
+  assert.deepEqual(p.rows('group').map(o=>o.textContent),['opc pane']);
+  assert.equal(p.el('g-dock-count').textContent,'1');assert.equal(p.el('g-group-count').textContent,'1');
   assert.equal(p.el('g-catalog-status').textContent,'1 favorite Docks · 1 slice groups');
 });
 
@@ -208,7 +213,7 @@ test('a catalog failure is a line, not a blocker; a pasted node still renders',a
   assert.equal(p.api.state.held.label,'Node · 3f3754e2');
   const partial=page({catalog:[200,{schemaVersion:1,docks:[{handle:'d',name:'D'}],groups:[],errors:[{source:'groups',error:'Open a Workflowy tab … no tab'}]}]});await flush();
   assert.equal(partial.el('g-catalog-errors').textContent,'Slice groups unavailable: Open a Workflowy tab … no tab');
-  assert.equal(partial.el('g-dock').children.length,2);
+  assert.equal(partial.rows('dock').length,1);
 });
 
 test('a missing shared renderer is named with the setting and the pane\'s diagnostic; nothing substitutes for it',async()=>{
@@ -497,4 +502,88 @@ test('a clicked handle (handle-links.js): openHandle and ?handle= render it as N
   const s=page({narrow:false,search:'?handle=25a49a99&how=subtree'});await flush();await flush();
   assert.deepEqual(s.log.renders.map(r=>r.value),[{subtree:'25a49a99'}]);
   const none=page({narrow:false,search:'?x=1'});await flush();assert.equal(none.log.renders.length,0);
+});
+
+// ---- the two pickers (view-pickers.js), as the Chrome extension shows them; then the polish batch [ap:830HMA]
+const PICKER_CATALOG={schemaVersion:1,errors:[],
+  docks:[{handle:'d0',name:'🛰️ Project Maps',depth:0},{handle:'d1',name:'[ap:ECOT1S] 🗺️ NEXUS map',depth:1},{handle:'d2',name:'🗺️ PANE map',depth:2},
+    {handle:'d3',name:'WORK',depth:0},{handle:'d4',name:'from a server without depths'}],
+  groups:[{handle:'g-rec',name:'Work|Onboarding|ONBOARDING[0]'},{handle:'x-work',name:'[-5]Work'},{handle:'x-rec',name:'[50]Work|Onboarding'},
+    {handle:'g-core',name:'Nexus|CORE[0]'},{handle:'x-nexus',name:'[1]Nexus'},{handle:'g-last',name:'Nexus | LAST [50]'},{handle:'g-loose',name:'Loose'},
+    {handle:'g-ops',name:'Misc|OPS[0]'},{handle:'x-wmisc',name:'[100]Work|Misc'},{handle:'x-dup',name:'[2]Nexus'}]};
+const label=b=>b.textContent;
+test('Favorite Docks: one row per Dock in the daemon\'s order, indented by its depth, the AP-ID apart; a tap renders it and marks it',async()=>{
+  const p=page({catalog:[200,PICKER_CATALOG]});await flush();
+  const rows=p.rows('dock');
+  assert.deepEqual(rows.map(label),['🛰️ Project Maps','🗺️ NEXUS map[ap:ECOT1S]','🗺️ PANE map','WORK','from a server without depths']);
+  assert.deepEqual(rows.map(b=>b.style.paddingLeft),['8px','24px','40px','8px','8px']);
+  assert.deepEqual(rows[1].children.map(c=>c.className),['g-pname','g-pap'],'the name first, so names line up; the AP-ID trails');
+  assert.ok(rows.every(b=>b.type==='button'&&b.className.includes('g-pleaf')&&b.title===(label(b).endsWith('[ap:ECOT1S]')?'[ap:ECOT1S] '+label(b).replace('[ap:ECOT1S]',''):label(b))));
+  rows[2].click();await flush();
+  assert.deepEqual(p.log.renders.at(-1),{kind:'parcel',value:{dock:'d2'},options:{headings_only:true,include_rows:true}});
+  assert.equal(p.api.state.held.label,'Dock · 🗺️ PANE map');
+  assert.deepEqual(p.rows('dock').map(b=>b.getAttribute('aria-current')),[null,null,'true',null,null]);
+  assert.deepEqual(p.rows('group').map(b=>b.getAttribute('aria-current')).filter(Boolean),[]);
+});
+
+test('slice groups: the extension\'s pipe hierarchy — [n] order, dummy expanders, a synthetic category, a duplicate; collapsed until opened',async()=>{
+  const p=page({catalog:[200,PICKER_CATALOG]});await flush();
+  assert.equal(p.el('g-group-count').textContent,'5','expanders are sections, not groups');
+  const shown=()=>p.rows('group').map(b=>'  '.repeat(Number(b.dataset.depth))+label(b));
+  assert.deepEqual(shown(),['▸Work','▸Nexus','·Nexus (duplicate expander — empty; delete or renumber)','Loose','▸Misc']);
+  const dup=p.rows('group')[2];assert.equal(dup.disabled,true);assert.ok(dup.className.includes('g-pdup'));
+  assert.ok(p.rows('group')[4].className.includes('g-psynth'),'Misc has no expander row of its own');
+  assert.equal(p.rows('group')[0].getAttribute('aria-expanded'),'false');
+  p.rows('group')[0].click();
+  assert.deepEqual(shown(),['▾Work','  ▸Onboarding','  ▸Misc','▸Nexus','·Nexus (duplicate expander — empty; delete or renumber)','Loose','▸Misc']);
+  p.rows('group')[1].click();p.rows('group').find(b=>label(b)==='▸Nexus').click();
+  assert.deepEqual(shown(),['▾Work','  ▾Onboarding','    ONBOARDING','  ▸Misc','▾Nexus','  CORE','  LAST','·Nexus (duplicate expander — empty; delete or renumber)','Loose','▸Misc']);
+  assert.equal(p.log.renders.length,0,'opening a section renders nothing');
+  p.rows('group').find(b=>label(b)==='    ONBOARDING'.trim()).click();await flush();
+  assert.deepEqual(p.log.renders.at(-1),{kind:'parcel',value:{group:'g-rec'},options:{headings_only:true,include_rows:true}});
+  assert.equal(p.api.state.held.label,'Group · ONBOARDING','the short name, as the extension\'s compact surfaces name a group');
+  assert.equal(p.rows('group').find(b=>b.getAttribute('aria-current')==='true').title,'Work|Onboarding|ONBOARDING[0]');
+  p.rows('group')[0].click();
+  assert.deepEqual(shown().slice(0,2),['▸Work','▾Nexus'],'a section closes again; the others stay as they were');
+});
+
+test('L5 order: Saved order sends no sort_by, Document order sends sort_by none; Full drops a pasted spec\'s since; raw_text paints as text',async()=>{
+  const p=page();await flush();p.pick('dock',0);await flush();
+  assert.equal('sort_by' in p.log.renders.at(-1).options,false,'Saved order: the scope\'s own');
+  p.el('g-sort').value='none';p.el('g-sort').fire('change');await flush();
+  assert.equal(JSON.stringify(p.log.renders.at(-1).options),'{"headings_only":true,"sort_by":"none","include_rows":true}');
+  assert.equal(p.el('g-direction').hidden,true);
+  assert.match(p.el('g-asof').textContent,/ · headings only · document order · /);
+  p.el('g-sort').value='saved';p.el('g-sort').fire('change');await flush();
+  const spec={kind:'raw_root',root_uuid:'abcd1234',since:'2026-10-01',content_format:'raw_text'};
+  p.el('g-spec').value=JSON.stringify(spec);p.el('g-spec-render').click();await flush();
+  assert.deepEqual(p.log.renders.at(-1).value,spec);
+  assert.equal(p.log.toHtml.at(-1).opts.contentFormat,'raw_text','a pasted raw_text spec is painted as plain text');
+  p.el('g-full').click();await flush();
+  assert.deepEqual(p.log.renders.at(-1).value,{kind:'raw_root',root_uuid:'abcd1234',content_format:'raw_text'},'Full: the whole document, no since window');
+  assert.equal(p.api.history().root().selection.value.since,'2026-10-01','the history keeps the spec as pasted');
+  p.pick('dock',0);await flush();
+  assert.equal(p.log.toHtml.at(-1).opts.contentFormat,'markdown');
+});
+
+test('L11 the daemon\'s status lines show as notices beside the document, never in its Markdown; a reply without them clears them',async()=>{
+  const p=page();await flush();
+  const lines=['⚠️⚠️⚠️ ARCHIVED NODE · from archive x.json','resolved: abcd1234 Doc (corrected from abcd12345)'];
+  p.setReply(body=>({status:200,body:{schemaVersion:1,markdown:'# Doc\n',bytes:6,renderedAt:'2026-10-23T07:00:00Z',request:body,notices:[...lines,'',7]}}));
+  p.pick('dock',0);await flush();
+  assert.equal(p.el('g-notices').hidden,false);assert.equal(p.el('g-notices').textContent,lines.join('\n'));
+  assert.equal(p.log.toHtml.at(-1).md,'# Doc\n');
+  p.el('g-copy').click();await flush();assert.equal(p.log.clipboard.at(-1),'# Doc\n');
+  p.setReply(body=>({status:200,body:{schemaVersion:1,markdown:'# Other\n',bytes:8,renderedAt:'2026-10-23T07:01:00Z',request:body}}));
+  p.el('g-refresh').click();await flush();
+  assert.equal(p.el('g-notices').hidden,true);
+});
+
+test('L12 a long fault scrolls inside a bounded #g-error; L8 the phone tabs fit; L1 a no-files diff hides its control row',()=>{
+  const css=fs.readFileSync(path.join(root,'glimpse.css'),'utf8');
+  assert.match(css,/#g-error \{[^}]*max-height: 20svh;[^}]*overflow-y: auto;/);
+  assert.match(fs.readFileSync(path.join(root,'m.css'),'utf8'),/@media \(max-width: 440px\) \{ #m-views button \{ flex: 1 1 auto; min-width: 0; padding: 5px 4px; \} \}/);
+  assert.match(fs.readFileSync(path.join(root,'diff-view.js'),'utf8'),/controls\.hidden = !value\?\.files\?\.length;/);
+  assert.match(pageHtml,/<div id="g-dock" class="g-picker-list" aria-label="Favorite Docks" data-opc-no-handles><\/div>/);
+  assert.ok(pageHtml.indexOf('/view-pickers.js')<pageHtml.indexOf('/glimpse.js'),'the pickers load before the page script');
 });

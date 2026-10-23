@@ -9,6 +9,7 @@
 .opc-diff *, .opc-diff *::before, .opc-diff *::after { box-sizing: border-box; }
 .opc-diff [hidden], .opc-diff[hidden] { display: none !important; }
 .opc-diff-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px; border-bottom: 1px solid var(--diff-border); }
+.opc-diff-controls[hidden] { display: none; }  /* a no-files diff: its reason alone */
 .opc-diff-choice { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; }
 .opc-diff select, .opc-diff button { min-height: 44px; font: inherit; color: inherit; background: var(--diff-bg); border: 1px solid var(--diff-border); border-radius: 4px; padding: 6px 10px; }
 .opc-diff input { width: 20px; height: 20px; accent-color: var(--diff-green); }

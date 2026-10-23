@@ -67,7 +67,7 @@
   //   id=opc-pane@opcDiffView.mount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the shared static inline/split recorded-diff reader with coordinate-fitted gutters, whole-hunk tokens, reversible bounds and selection-preserving updates.,
+  //   comment=Owns the shared static inline/split recorded-diff reader with coordinate-fitted gutters, whole-hunk tokens, reversible bounds and selection-preserving updates; a no-files diff shows only its reason (no control row).,
   // ]
   function mount(container, diff, {layout = 'auto', wrap = true} = {}) {
     const doc = container.ownerDocument, win = doc.defaultView || globalThis;
@@ -163,6 +163,7 @@
       stopBatch(); signature = key; pending = null;
       let numberDigits = 4;
       tasks = []; cursor = shown = total = 0; content.replaceChildren(); root.hidden = value === null;
+      controls.hidden = !value?.files?.length;  // a no-files diff (a shell call's reason) shows its reason, not inert controls
       reason.hidden = !value || (value.complete && !value.reason);
       reason.textContent = value?.reason || (value && !value.complete ? 'Incomplete recorded diff' : '');
       for (const file of value?.files || []) {

@@ -223,6 +223,7 @@ class ClientTests(unittest.TestCase):
                 with self.assertRaises(GlimpseError) as caught:
                     self.rows_call()
                 self.assertEqual(caught.exception.error, {"code": "forbidden_parameter", "message": refusal["error"]["message"]})
+                self.assertEqual(str(caught.exception), refusal["error"]["message"])
                 self.assertTrue(caught.exception.error["message"].startswith("forbidden parameter 'include_rows'; allowed parameters:"))
 
     def test_real_fault_transports_and_unchanged_messages(self):
@@ -231,7 +232,8 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(GlimpseError) as caught:
             self.rows_call()
         self.assertEqual(caught.exception.error["code"], "glimpse_request_failed")
-        self.assertEqual(str(caught.exception), str(stale["structuredContent"]["error"]))  # the existing message text
+        # The fault's own message, once: never the dict's repr (which repeats it inside its legacy result).
+        self.assertEqual(str(caught.exception), stale["structuredContent"]["error"]["message"])
         # Without include_rows the structured fault still raises, and keeps its code; a text-only JSON fault stays text.
         self.stub.result = mcp_result(ENVELOPES["unknown_parameter"])
         with self.assertRaises(GlimpseError) as caught:
@@ -239,6 +241,11 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.error["code"], "forbidden_parameter")
         self.stub.result = {"content": [{"type": "text", "text": json.dumps(PRE_S1["forbidden_run"])}]}
         self.assertEqual(self.rows_call(None), json.dumps(PRE_S1["forbidden_run"]))
+        # An isError reply's JSON text names its fault by the message, even without include_rows (no structured code then).
+        self.stub.result["isError"] = True
+        with self.assertRaises(GlimpseError) as caught:
+            self.rows_call(None)
+        self.assertEqual(str(caught.exception), PRE_S1["forbidden_run"]["error"]["message"])
         # String errors carry no structured code, and the bearer value is redacted inside a structured message.
         self.stub.result = {"structuredContent": {"success": False, "error": {"code": "x", "message": "bad secret-stub"}}}
         with self.assertRaises(GlimpseError) as caught:
