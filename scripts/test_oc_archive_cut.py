@@ -132,4 +132,40 @@ class ArchiveCut(unittest.TestCase):
             async def __aenter__(self): return self
             async def __aexit__(self, *exc): pass
         with patch.object(A, "Workflowy", WF), patch.object(A, "read_program", return_value=(root, {}, [row(1, "old")], {}, state)), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(asyncio.run(A.run(argparse.Namespace(program="root", apply=False, list=False))), 0)
+            self.assertEqual(asyncio.run(A.run(argparse.Namespace(program="root", apply=False, list=False,
+                                                                  finished=False, move_root_to="session"))), 0)
+
+    def test_finished_program_cuts_without_keep_writable_and_ignores_frozen_inflight(self):
+        root = {"uuid": "root"}
+        fixture, ledger = row(1, "⚙️ ConductorState"), row(2, "📒 Ledger", tags=["#prog-ledger"])
+        wave = row(3, "📁 Wave A")
+        final = row(4, A.FINAL + " · covers Wave A", wave["uuid"])
+        open_wave = row(5, "📁 Wave B")
+        report = row(6, "Conductor Report · 004", ap="[ap:REPORT]")
+        rows = [fixture, ledger, wave, final, open_wave, report]
+        state = {"in_flight": ["[ap:REPORT] frozen at the last stage"], "active_scopes": ["[ap:REPORT]"]}
+        with self.assertRaisesRegex(ValueError, "--finished"):
+            A.plan_cut(root, rows, {}, state)
+        plan = A.plan_cut(root, rows, {}, state, finished=True)
+        self.assertEqual([e["row"]["uuid"] for e in plan["program"]], [wave["uuid"], report["uuid"]])
+        stays = {e["row"]["uuid"]: e["reasons"] for e in plan["stays"]}
+        self.assertEqual(set(stays), {fixture["uuid"], ledger["uuid"], open_wave["uuid"]})
+        self.assertIn("open scope, no accepted FINAL", stays[open_wave["uuid"]])
+
+    def test_apply_then_move_root(self):
+        root = {"uuid": "root", "name": "Program", "ap_id": "[ap:ROOT]", "tags": []}
+        parent = {"id": "parent", "name": "Manager-Session-001"}
+        state = {"keep_writable": {"written": 100}}
+        calls = []
+        class WF:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *exc): pass
+            async def call(self, family, verb, params):
+                calls.append((verb, params))
+                detail = {"root_node_ids": ["dock"]} if verb == "dock.create" else {"ap_id": "[ap:DOCK]"} if verb == "point.assign_id" else {}
+                return json.dumps({"success": True, "rows": [], "detail": detail})
+        with patch.object(A, "Workflowy", WF), patch.object(A, "read_program", return_value=(root, parent, [row(1, "old")], {}, state)), contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(A.run(argparse.Namespace(program="root", apply=True, list=False, finished=False, move_root_to="session")))
+        moves = [p for v, p in calls if v == "move"]
+        self.assertEqual([(p["node_handle"], p["parent_handle"]) for p in moves],
+                         [(row(1, "old")["uuid"], "dock"), ("root", "session")])

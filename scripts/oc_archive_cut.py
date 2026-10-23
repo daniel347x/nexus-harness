@@ -52,11 +52,17 @@ def is_unit(row):
     return bool(re.match(r"^(?:📁\s*)?(?:(?:Unit|Session|Waypoint)(?:\s|·|$)|[SU]\d+\b)", title(row)))
 
 
-def plan_cut(root, rows, interface, state):
-    """Pure two-level plan: whole records only; an open root scope never moves."""
+def plan_cut(root, rows, interface, state, finished=False):
+    """Pure two-level plan: whole records only; an open root scope never moves.
+
+    finished: a program with no Conductor left to write keep_writable (done, stopped or sealed) is cut as
+    if its list were written now and empty, so only the fixtures and any open scope stay."""
     keep = state.get("keep_writable") or {}
     if not keep.get("written"):
-        raise ValueError("no keep_writable.written in ConductorState; ask the closing Conductor to write it")
+        if not finished:
+            raise ValueError("no keep_writable.written in ConductorState; ask the closing Conductor to write it "
+                             "(or --finished for a program no Conductor will run again)")
+        keep = {"written": datetime.now(timezone.utc).isoformat(), "closed": "the whole program (--finished)", "nodes": []}
     written = timestamp(keep["written"])
     children = defaultdict(list)
     for row in rows:
@@ -106,8 +112,9 @@ def plan_cut(root, rows, interface, state):
         if any(row.get(key) is not None and timestamp(row[key]) >= written for key in ("created_at", "modified_at")):
             mark(row, "touched since written")
     mark_handles(keep.get("nodes"), "keep_writable")
-    mark_handles(state.get("active_scopes"), "active scope")
-    mark_handles(state.get("in_flight"), "in flight")
+    if not finished:  # a finished program's active_scopes / in_flight are frozen words, not live work
+        mark_handles(state.get("active_scopes"), "active scope")
+        mark_handles(state.get("in_flight"), "in flight")
 
     has_waves = any(is_wave(r) for r in direct)
     for row in direct:
@@ -281,10 +288,17 @@ def print_next_calls(root, dock_id, name, number):
 async def run(args):
     async with Workflowy() as wf:
         root, parent, rows, interface, state = await read_program(wf, args.program)
-        plan = plan_cut(root, rows, interface, state)
+        plan = plan_cut(root, rows, interface, state, finished=args.finished)
         print_plan(plan, args.list)
+        if args.move_root_to:
+            print(f"THEN: move the slimmed root {label(root)} from {title(parent)} to the bottom of {args.move_root_to}; "
+                  "the earlier-record Dock stays where the root was.")
         if args.apply:
             await apply_cut(wf, root, parent, plan)
+            if args.move_root_to:
+                await jcall(wf, "node", "move", {"node_handle": root["uuid"], "parent_handle": args.move_root_to,
+                                                 "position": "bottom"})
+                print(f"MOVED ROOT: {label(root)} → {args.move_root_to}", flush=True)
         else:
             print("DRY RUN: nothing written. Use --apply to move.")
     return 0
@@ -294,13 +308,20 @@ async def run(args):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans a two-level whole-subtree earlier-record cut from ConductorState; open scopes stay; --apply moves sequentially and prints export steps without exporting or deleting.,
+#   comment=Plans a two-level whole-subtree earlier-record cut from ConductorState; open scopes stay; --apply moves sequentially and prints export steps without exporting or deleting; --move-root-to then moves the slimmed root (e.g. into the current Manager Session); --finished cuts a program no Conductor will run again as if an empty keep_writable were written now.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program")
     parser.add_argument("--apply", action="store_true", help="move the planned subtrees (default: dry run)")
     parser.add_argument("--list", action="store_true", help="list every Working-notes title to move")
+    parser.add_argument("--move-root-to", metavar="HANDLE",
+                        help="after the cut, move the slimmed program root under this node (e.g. the current Manager "
+                             "Session Dock), so the session it was born in can be exported whole")
+    parser.add_argument("--finished", action="store_true",
+                        help="a program no Conductor will run again (done, stopped or sealed): with no keep_writable "
+                             "in ConductorState, cut as if an empty list were written now (only fixtures and open "
+                             "scopes stay; frozen active_scopes/in_flight are ignored). Never for a running program.")
     args = parser.parse_args(argv)
     try:
         if args.apply:
