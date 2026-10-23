@@ -1447,8 +1447,10 @@ extension's Markdown dock does, by the same code: `static/glimpse.html` loads th
 around the document). `glimpse.js` holds only the request, the returned Markdown with the daemon's
 rows and render spec, and the view/find state; it reads only the bridge routes above. No key, setup
 or model call.
-Open it from the desktop pane's **📄 View** link (a new tab; dictation stays put) or
-`http://127.0.0.1:9911/glimpse.html`, or on the phone as `/m`'s **View** tab (below).
+On the desktop it opens in place, never in a new tab: in Claude mode as the conversation column's **📄 View** pane (the
+**💬 Conversation | 📄 View** switch at the column's top, or the header's **📄 View**), in OpenCode mode as a sheet over the
+pane with **Close** (both below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
+opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
 - **Choose:** a favorite Dock or a slice group renders on pick (full names, from one catalog read
   when the page opens); **Paste a handle** reads it as **Node** (its note), **Subtree** or **Dock**;
@@ -1513,8 +1515,9 @@ point, so selection, copying a whole message, streaming repaints and the readers
   digits-only included (so a date like `20261022` lights up too; opening a non-handle shows View's "did not resolve").
   Not when glued to `ses_`, `cc-`, `#`, `0x`, a path, URL, `=`, `@` or `:`, nor followed by a word character, hyphen
   or `.ext`; never inside a link, a text box, uppercase hex or a 7- or 40-character SHA.
-- **Desktop:** a left-click opens the handle in View: one reused **View** tab, `/glimpse.html?handle=…` (read as
-  Node; View's Node / Subtree / Dock switch changes it). The click does not also open the tool bar or row under it;
+- **Desktop:** a left-click opens the handle in View, in place: the conversation column's View pane in Claude mode, the
+  sheet in OpenCode mode (read as Node; View's Node / Subtree / Dock switch changes it). The click does not also open the
+  tool bar or row under it;
   a drag-selection or a Ctrl/Cmd/Shift/Alt-click is left alone. **Right-click** or a **press-and-hold** (450 ms)
   opens a small menu: **Open in View** · **Copy**. The pointer turns into a hand over a handle.
 - **Phone (`/m`):** a tap opens it in the View tab (from Chat or Programs; Chat and the draft stay as they are);
@@ -1549,13 +1552,20 @@ Strip and sheet cards are whole targets: handles inside them are not decorated (
 - **A program's root:** `[ap:CORE]`, which every Conductor works on; the Conductor rows show it as `[ap:CORE]-NNN`.
 - **A plain handle:** its id (a UUID as its 8 hex) and the node's name.
 - **A pick:** what was chosen (Dock, Slice group, Parcel or Estate).
-- **A conversation turn** (a handle tapped in Chat, the Manager's or a read-only viewed session's): `💬 ‹the session's
-  name› · assistant · 11:02` (or your message, thinking, a tool's input or output), the handle and node name below.
-  `m.js` (`turnAt`) records it at tap time: the session, the row's position (`seq`) and UUID, the kind and, in a tool,
-  input or output. Its pop-up's **Show in conversation** (`opcShowTurn` → `phoneShowTurn`) brings Chat back on that
-  session (its Manager chip, or the viewed session reopened), reads the page around the turn from its position when
-  it is not on screen (⤒ First's one held page, starting 20 rows before it; ↓ Latest returns to the newest), scrolls it
-  into view and flashes it. A tool turn opens at the input or output it came from. Kept like the other roots.
+- **A conversation turn** (a handle tapped in Chat, the Manager's or a read-only viewed session's, or in the desktop
+  conversation): `💬 ‹the session's name› · assistant · 11:02` (or your message, thinking, a tool's input or output), the
+  handle and node name below. `turnAt` records it at tap time (`m.js` on the phone, `sessions.js` on the desktop): the
+  session, the row's position (`seq`) and UUID, the kind and, in a tool, input or output (the phone) or the call (a
+  desktop tool bar). Its pop-up's **Show in conversation** (`opcShowTurn`) brings the conversation back on that session:
+  - **phone** (`phoneShowTurn`): Chat on its Manager chip, or the viewed session reopened; a tool turn opens at the input
+    or output it came from;
+  - **desktop** (`showTurn`): 💬 comes forward, on that session (found in the list by its identity, a subagent under its
+    parent, an OpenCode conversation by its `ses_` id); a thinking turn opens its thinking, a tool turn flashes its bar
+    (never an Inspect).
+
+  Either way the page around the turn is read from its position when it is not on screen (⤒ First's paging, starting 20
+  rows before it, Paused; ↓ Latest returns to the newest), and the turn is scrolled into view and flashed. Kept like the
+  other roots.
 
 **Tapping the root widget opens its pop-up.**
 - **Show** returns to the root, history kept.
@@ -1564,22 +1574,43 @@ Strip and sheet cards are whole targets: handles inside them are not decorated (
   outlined, "you came from here".
 - **A handle in a card** is a new root there, with that card's session active; the root's own handle just shows the root.
 - **A line elsewhere** shows that session (or program) in Programs (phone) or the sidebar: the Show filter back to every
-  session, only its ancestors opened, scrolled to the middle and flashed, never its glance.
+  session, only its ancestors opened, scrolled to the middle and flashed, never its glance. On the desktop View stays on
+  screen beside it.
 
 **Where the cards come from:** View asks the page around it, and nothing is read for them.
-- The page answers through `opcProgramPosition` and `opcRevealSession` (`m.js`); the sidebar's `opcSidebar`
-  (`programPosition`, `positionWhenReady`, `revealInList` in `sessions.js`) answers from the tree the list already
-  draws, matching `socket` (an AP-ID by its core, a UUID by its 8 hex).
+- The page answers through `opcProgramPosition` and `opcRevealSession` (`m.js` on the phone; on the desktop the sidebar
+  page itself, `sessions.js`); the sidebar's `programPosition`, `positionWhenReady` and `revealInList` (`opcSidebar`)
+  answer from the tree the list already draws, matching `socket` (an AP-ID by its core, a UUID by its 8 hex).
 - On the phone, a lookup loads the Programs frame in the background if Programs was never opened.
 - A session past the inventory's list window is not listed; its socket reads as a plain handle.
 
 **How a tap carries its origin:**
 - `handle-links.js` passes the pressed element to the page's opener.
-- `sessions.js` (`originOf`) turns a row's own handle into `{from:'programs', active, position}`.
-- `/m` hands it to View, through `?handle=…&from=…&active=…&where=…` on View's first load.
+- `sessions.js` (`originOf`) turns a row's own handle into `{from:'programs', active, position}`, and a handle in the
+  desktop conversation into `{from:'outside', where, turn}`.
+- `/m` and the desktop pane hand it to View, through `?handle=…&from=…&active=…&where=…&turn=…` on View's first load,
+  else `opcGlimpseView.openHandle`.
 
 **Every tree row shows its own handle at its left:** its socket, or `[ap:CORE]-NNN` on a Conductor, where the scripts'
 title did not already show it.
+
+**The desktop View pane** (Claude mode): the sidebar page's conversation column has a switch at its top,
+**💬 Conversation | 📄 View** (`sessions.html`, `showPane` in `sessions.js`).
+- **📄 View** lies over the conversation, from just below the switch: `glimpse.html` in `desktop-view-frame`, loaded on
+  first use, denser than on the phone (13 px reading type, mouse-sized controls). The conversation stays laid out
+  underneath, out of reach (`inert`), its reads and Following going on, so **💬** brings it back exactly as it was left.
+- **Any handle click on the desktop** opens there as a fresh root, and View comes forward: the conversation and the
+  sidebar through `openInView` → `openView`; the editor page (the inspector, "tapped in the inspector" or "the editor")
+  through `app.js`'s `desktopOpenInView` → the sessions frame's `opcDesktopView`. The header's **📄 View** (a button)
+  shows it. Nothing opens a new tab; `handle-links.js` keeps one reused View tab only for a page with no View around it.
+- **Opening a session from the sidebar** (its row, a subagent, a twin, a "waits on" link) brings 💬 forward; **Select in
+  sidebar** from View's pop-up never does.
+- **OpenCode mode** (CodeNomad's split, no conversation column): View is a sheet over the whole editor page
+  (`index.html` `#view-sheet`, the same `glimpse.html` in its own `desktop-view-frame`), with **Close** (or Escape);
+  dictation keeps its text and gets the focus back. No sidebar is on screen there, so its roots show no program position.
+- **One desktop history:** both frames key it `pane_view_history_v1:desktop`. Whichever is shown again takes up a history
+  the other changed meanwhile (`sync` in `view-history.js`, `resume` in `glimpse.js`) and renders its current entry.
+- A page reload starts on 💬; the history survives it.
 
 ### Remote Claude access through Tailscale Serve (optional; OFF by default)
 
@@ -2021,7 +2052,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all twenty-two `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all twenty-three `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -2117,6 +2148,20 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
 the forest), where a tap came from, the reveal (filter reset, ancestors, in view, flash, no glance), and `/m` answering
 both through its Programs frame. `phone-viewer.html` also taps a handle in a Manager's message (its turn travels with
 it) and shows a turn again, on screen and in another session read from its position.
+`desktop-view.html` loads, at 1400 px, the actual editor page in Claude mode, the actual sidebar page in its frame and
+the actual View page in that page's `desktop-view-frame` (each View frame given `src` gets the same page as `srcdoc`, its
+query inlined), with an inert transport and a 140-row conversation. Real presses on handles cover:
+- **the switch:** 💬 first, View loaded only on first use; View over the conversation from below the switch, the
+  conversation inert; 💬 back at the same scroll, Paused, and Following kept through a reply that arrived meanwhile;
+- **the turn root:** the first handle's URL (handle, where, turn); Show in conversation after ⤒ First (read from
+  `fromSeq=111`, in view, flashed); a thinking turn opening its thinking;
+- **the sidebar:** a session row's socket as a Programs root, its pop-up's card, Select in sidebar flashing the row with
+  View still on screen; a row opened from the sidebar bringing 💬 forward; an entry added in View;
+- **the editor around it:** a handle in the inspector; the header's 📄 View; OpenCode mode's sheet (loaded once, the
+  stored history taken up, a reroot, Close, Escape); the pane taking up the history the sheet changed;
+- **layout:** mouse-sized View controls, 13 px reading type, no sideways page; no page errors.
+
+`?shot=turn|popup|socket|reveal|sheet` stops the run at that state for a Chrome screenshot (`--window-size=1400,1000`).
 `glimpse-view.html` loads the actual View page (`static/glimpse.html`/`.js`/`.css`) with the extension's actual
 marked 15, KaTeX, initializer and `glimpse-md-render.js/.css`, which the fixture server's test-only `/nexus-md/` alias
 serves from the NEXUS checkout in `NEXUS_MD_CHECKOUT`, else `pane-glimpse.json`, else NEXUS main (it says so loudly

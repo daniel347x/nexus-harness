@@ -34,7 +34,14 @@
 <div class="children-foot"><span id="subagents-status" role="status">Choose a primary session to watch its subagents.</span><button id="subagents-refresh" class="link" title="Refresh subagents">refresh</button><button id="subagents-more" class="link" disabled>more</button></div></section>
 </aside>
 <div id="sessions-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Session list width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow the session list; remembered in this browser"></div>
-<section id="history" aria-label="Stored conversation">
+<section id="history" aria-label="Stored conversation" data-pane="conversation">
+<!-- The conversation column's two panes: the conversation, or View (glimpse.html, loaded on first use) over it in place.
+     The conversation stays laid out underneath, so 💬 brings it back exactly as it was left, Following included. -->
+<div id="history-switch" class="pane-switch" role="tablist" aria-label="Conversation or View">
+<button id="pane-conversation" type="button" role="tab" aria-selected="true" title="The conversation, exactly as you left it">💬 Conversation</button>
+<button id="pane-view" type="button" role="tab" aria-selected="false" title="View: NEXUS documents and their history. A handle clicked anywhere in the Manager App opens here">📄 View</button>
+</div>
+<div id="desktop-view" class="desktop-view" role="tabpanel" aria-label="View" hidden><iframe id="desktop-view-frame" title="View: NEXUS documents"></iframe></div>
 <div id="history-topbar"><span id="context-gauge" class="context-gauge" data-known="false" role="img" aria-label="Context gauge: unknown" title="Context: no figure known yet"></span>
 <div id="history-activity" role="status" aria-live="off">Choose a session · activity unknown</div>
 <div id="history-halt" role="status" hidden></div></div>

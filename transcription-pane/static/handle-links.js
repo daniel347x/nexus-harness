@@ -114,8 +114,9 @@ const handleLinks = (() => {
     return null;
   }
 
-  // ---- Open in View: this page's own View opener (glimpse.js, m.js, the sidebar's sessions.js, the desktop pane), else
-  // the page around this frame, else one reused View tab. The opener also gets {node}: the element the handle was
+  // ---- Open in View: this page's own View opener (glimpse.js, m.js, the sidebar's sessions.js with the desktop View
+  // pane, the desktop editor's app.js), else the page around this frame, else (a page with no View anywhere around it;
+  // the desktop and /m never get here) one reused View tab. The opener also gets {node}: the element the handle was
   // pressed in, so it can tell where the tap came from (a session row's socket, Chat, View's own document).
   function openInView(handle, hit = null) {
     const own = globalThis.opcOpenInView, context = {node: hit?.node?.parentElement || null};

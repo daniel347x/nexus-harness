@@ -365,6 +365,12 @@ const glimpseView = (() => {
     if (origin?.from === 'view') return history.push(h, read);
     return history.reroot({handle: h, how: read, origin: origin || {from: 'outside'}});
   }
+  // This View shown again (the desktop's 📄 View switch or link): a history another View of this page context changed
+  // since (the desktop pane and its OpenCode-mode sheet share one) is taken up and its current entry rendered.
+  function resume() {
+    const again = history?.sync();
+    return again ? renderEntry(again) : Promise.resolve(false);
+  }
   // A handle tapped on this page (handle-links.js): in the root's pop-up a new root (its card's session the active one;
   // the root's own handle just shows the root again), anywhere else in View a new entry.
   function openFromPage(handle, context = null) {
@@ -441,7 +447,7 @@ const glimpseView = (() => {
     return readCatalog();
   }
   return {start: glimpseStart, state, choose, render, refresh, full, refreshCache, copy, setView, setFind, navigate, showAll, readCatalog,
-    renderHandle, openHandle, openFromPage, renderSpec, toggleAllRows, history: () => history, BOUND, BATCH, ROW_BOUND};
+    renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;
 globalThis.opcOpenInView = (handle, context) => glimpseView.openFromPage(handle, context);  // a handle tapped on this page: an entry, or a new root from the pop-up

@@ -199,6 +199,12 @@ body.claude-mode .claude-choices button.mini, body.claude-mode #ctx-row button.m
   body.claude-mode #tool-column { flex: 0 0 auto; min-height: 450px; }
   body.claude-mode #claude-viewer { border-top: 1px solid var(--line); height: 80vh; }
 }
+/* OpenCode mode's View: a sheet over the whole pane (index.html #view-sheet), with Close; Claude mode's View is a
+   pane in the conversation column (sessions.css .desktop-view). */
+#view-sheet { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; gap: 4px; padding: 6px 8px 8px; background: var(--bg); }
+#view-sheet[hidden] { display: none; }
+.view-sheet-head { flex: none; display: flex; align-items: baseline; gap: 10px; }
+#view-sheet #desktop-view-frame { flex: 1; min-height: 0; width: 100%; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 #claude-effective { display:inline-block; margin:4px 0 8px; padding:6px 10px; border:1px solid #8392aa; border-radius:6px; background:#252d3b; color:#e1e5eb; font-size:15px; font-weight:650; overflow-wrap:anywhere; }
 #claude-effective[data-state="pending"] { border-color:#d7b77a; }
 #claude-effective[data-state="unverified"] { border-color:#e6a23c; color:#f3c27a; }

@@ -10,7 +10,7 @@
 <body>
   <header>
     <div class="title">🎙️ Manager App</div>
-    <a id="glimpse-link" href="/glimpse.html" target="_blank" rel="noopener" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it (opens in a new tab; dictation stays here)">📄 View</a>
+    <button id="glimpse-link" type="button" class="mini" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. Claude mode: in the conversation column (💬 brings the conversation back); OpenCode mode: over this pane, with Close. Dictation stays as it is">📄 View</button>
     <div id="status" class="status">starting…</div>
   </header>
 
@@ -187,6 +187,12 @@
     <iframe id="claude-sessions-frame" title="Claude sessions and live timeline"></iframe>
   </aside>
   </div>
+  <!-- OpenCode mode has no conversation column: View opens as a sheet over this pane (loaded on first use), with Close.
+       Claude mode opens View in the conversation column's own View pane instead (sessions.html). -->
+  <section id="view-sheet" role="dialog" aria-modal="true" aria-label="View" hidden>
+    <div class="view-sheet-head"><strong>📄 View</strong><span class="dim small">dictation stays as it is</span><span class="spacer"></span><button id="view-sheet-close" type="button" class="mini">Close</button></div>
+    <iframe id="desktop-view-frame" title="View: NEXUS documents"></iframe>
+  </section>
 
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>

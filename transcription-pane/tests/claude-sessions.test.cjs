@@ -77,7 +77,10 @@ test('U7.1 CSS/markup: the sidebar alone wheel-scrolls; program boxes, ribbons a
   assert.deepEqual(allScrollers.map(m=>m[1].trim()),['#sessions-scroll','#history-more-info[open]','#history-live','#history-viewport','#running-tools','#running-tools .running-tool-preview','.event-prose pre','.event-prose table'],'no broad rule elsewhere makes program descendants scrollable; current-tool strip is scoped outside the sidebar');
   for(const m of sidebar.matchAll(/([^{}]+)\{([^{}]*)\}/g))if(/^(?:\.program|\.tree-children|\.tree-node|\.conductor-fold)$/.test(m[1].trim()))assert.doesNotMatch(m[2],/(?:^|;)\s*(?:max-)?height\s*:/,'program content containers grow with their contents, not an inner viewport');
   assert.match(css,/\.program > \.program-head \{ position:sticky; top:0; z-index:1; \}/,'the requested sticky header is not sacrificed');
-  assert.doesNotMatch(html,/<(?:iframe|textarea)|style=["'][^"']*overflow/);
+  // The one frame is the conversation column's View pane (its document scrolls inside itself), never in the sidebar.
+  const viewFrame=/<div id="desktop-view"[^>]*><iframe id="desktop-view-frame"[^>]*><\/iframe><\/div>/;
+  assert.ok(html.indexOf('<section id="history"')>=0 && html.search(viewFrame)>html.indexOf('<section id="history"'),'the View frame lives in the conversation column');
+  assert.doesNotMatch(html.replace(viewFrame,''),/<(?:iframe|textarea)|style=["'][^"']*overflow/);
   assert.doesNotMatch(source.slice(source.indexOf('function treeNode('),source.indexOf('const selectedIn=')),/\.style|scrollTop|addEventListener[^\n]*wheel/,'program rendering creates no inline scroller or wheel handler');
 });
 test('U7.3 markup: collapse-all describes home sections and the Running now exception without changing either glyph',()=>{

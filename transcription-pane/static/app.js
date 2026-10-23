@@ -2164,6 +2164,44 @@ function saveDraft() {
   catch (e) { status('draft NOT saved: browser storage unavailable/full; keep the page open and save text externally', 'err'); return false; }
 }
 
+// ---- View on the desktop, never a new tab: a handle clicked in this page (the inspector, the editor) or the header's
+// 📄 View opens View in the conversation column's own View pane in Claude mode (the sessions frame's opcDesktopView),
+// and in OpenCode mode (CodeNomad's split, no conversation column) as a sheet over this pane, with Close.
+// @beacon[
+//   id=opc-pane@desktopOpenInView,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The desktop editor page's Open in View (handle-links.js through opcOpenInView, and the header's 📄 View with no handle): Claude mode hands the handle (a fresh View root, from the inspector or the editor) to the sessions frame's View pane, waiting for that frame's load when it is not up yet; OpenCode mode opens the View sheet over the pane (glimpse.html in desktop-view-frame, loaded on first use with ?handle=…; a loaded one gets openHandle, or with no handle picks up the stored desktop history, resume). Never a new tab.,
+// ]
+function desktopOpenInView(handle = null, origin = null) {
+  if (document.body?.classList?.contains('claude-mode')) {
+    const frame = $('claude-sessions-frame');
+    const go = () => {
+      let view = null; try { view = frame?.contentWindow?.opcDesktopView || null; } catch (_) { return false; }
+      if (!view) return false;
+      if (handle) view.open(handle, origin || { from: 'outside' }); else view.show('view');
+      return true;
+    };
+    if (!go()) frame?.addEventListener?.('load', go, { once: true });
+    return;
+  }
+  const sheet = $('view-sheet'), frame = $('desktop-view-frame');
+  if (!sheet || !frame?.setAttribute) return;
+  const view = () => { try { return frame.contentWindow?.opcGlimpseView || null; } catch (_) { return null; } };
+  const open = () => void view()?.openHandle(handle, 'node', origin || { from: 'outside' });
+  if (!frame.getAttribute('src')) {
+    const query = new URLSearchParams(handle ? { handle } : {});
+    if (handle) for (const key of ['from', 'where']) if (typeof origin?.[key] === 'string' && origin[key]) query.set(key, origin[key]);
+    frame.setAttribute('src', '/glimpse.html' + (handle ? '?' + query : ''));
+  } else if (handle) { if (view()) open(); else frame.addEventListener('load', open, { once: true }); }
+  else if (sheet.hidden) void view()?.resume?.();
+  sheet.hidden = false;
+}
+function closeViewSheet() { const sheet = $('view-sheet'); if (!sheet || sheet.hidden) return; sheet.hidden = true; $('transcript')?.focus?.(); }
+// Where a handle clicked in this page came from, for View's root widget.
+globalThis.opcOpenInView = (handle, context) => desktopOpenInView(handle,
+  { from: 'outside', where: context?.node?.closest?.('#tool-inspector') ? 'the inspector' : 'the editor' });
+
 // @beacon[
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
@@ -2213,7 +2251,10 @@ function wire() {
   };
   $('ctx-view').onclick = showRefineView;
   $('ctx-close').onclick = () => $('ctx-dialog').close();
+  if ($('glimpse-link')) $('glimpse-link').onclick = () => desktopOpenInView();
+  if ($('view-sheet-close')) $('view-sheet-close').onclick = closeViewSheet;
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('view-sheet')?.hidden === false) { e.preventDefault(); closeViewSheet(); return; }
     const sendKey = (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey)          // Ctrl+Enter
       || (e.key === 'Enter' && e.ctrlKey && e.altKey && e.shiftKey)                       // Ctrl+Alt+Shift+Enter (ULTIMATE ULTIMATE)
       || (e.key === 'F11' && e.shiftKey) || (e.key === 'F4' && !e.ctrlKey && !e.altKey);  // Shift+F11 (AHK) / F4

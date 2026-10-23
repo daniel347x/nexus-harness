@@ -42,7 +42,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=One desktop sidebar and one conversation viewer for both backends: a Claude session or a view-only OpenCode conversation (openOpenCode) goes through the same browse/page/reconcile renderer, the backend decided first in identity, routes and every Claude-only path. The same sidebar renderer powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it, one two-tap Collapse / Show running control replaces ⊟ ⊞, and Read › chips (readChip) ask the phone page around the frame to open a session read-only in its Chat. Its telemetry key explains that forks count only their own time and growth from inherited context.,
+  //   comment=One desktop sidebar and one conversation viewer for both backends: a Claude session or a view-only OpenCode conversation (openOpenCode) goes through the same browse/page/reconcile renderer, the backend decided first in identity, routes and every Claude-only path. The desktop conversation column also holds View (💬 Conversation | 📄 View: showPane, openView, showTurn). The same sidebar renderer powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it, one two-tap Collapse / Show running control replaces ⊟ ⊞, and Read › chips (readChip) ask the phone page around the frame to open a session read-only in its Chat. Its telemetry key explains that forks count only their own time and growth from inherited context.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -599,7 +599,7 @@
         if(sidebarOnly && open) {
           const chip=readChip(open,'↳ '+name,'wait-target');chip.title=link.title;box.append(chip);
         } else {
-          if(open)pressable(link,()=>sid.startsWith('ses_')?void openOpenCode(oc || sid):void browse(row));
+          if(open)pressable(link,()=>{showPane('conversation');sid.startsWith('ses_')?void openOpenCode(oc || sid):void browse(row);});
           box.append(link);
         }
       }
@@ -704,7 +704,7 @@
       if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
       if(readable(row)){button.classList.add('readable');button.append(readChip(claudeOpen(row,desc || type)));}
       button.dataset.anchor='a:'+identityOf(parent)+':'+(row.agentId || row.sessionRef);
-      if(!sidebarOnly)button.onclick=()=>void browse(row);return button;
+      if(!sidebarOnly)button.onclick=()=>{showPane('conversation');void browse(row);};return button;
     }
     // Phone Programs only: Read › asks the phone page around this frame to open the session read-only
     // in its Chat (m.js accepts it only from this frame and origin). The desktop sidebar never shows it.
@@ -976,7 +976,8 @@
     }
     // A handle tapped on this page (handle-links.js): where it came from, for View. A session row's own handle (its socket,
     // a Conductor's [ap:CORE]-NNN, a program row's [ap:CORE]) is a Programs root with that session active and its
-    // position already worked out; any other handle here is a root from elsewhere.
+    // position already worked out; a handle in the desktop conversation roots View at the turn it was tapped in; any
+    // other handle here is a root from elsewhere.
     function originOf(handle,node) {
       const where=sidebarOnly?'Programs':node?.closest?.('#history, #oc-header')?'the conversation':'the sidebar';
       const anchor=node?.closest?.('[data-anchor]')?.dataset.anchor || '',key=handleKey(handle),tree=state.tree;
@@ -984,18 +985,108 @@
       if(it && key && handleKey(String(treeHandle(it) || '').replace(/-\d{3}$/,''))===key)return {from:'programs',active:it.id,where,position:programPosition(handle,it.id)};
       const core=/^p:([A-Z0-9]{6})$/.exec(anchor)?.[1];
       if(core && key==='ap:'+core)return {from:'programs',active:null,where,position:programPosition(handle,null)};
-      return {from:'outside',where};
+      const turn=sidebarOnly?null:turnAt(node);
+      return turn?{from:'outside',where,turn}:{from:'outside',where};
     }
+    // The conversation turn a handle was tapped in (the desktop's turnAt; the phone's is m.js's): this session, the row's
+    // position (seq) and UUID, user / assistant / thinking / tool and, on a tool bar, its call. View keeps it on its root.
+    function turnAt(node) {
+      const article=node?.closest?.('#history-events article.history-event'),s=state.session;if(!article || !s)return null;
+      const row=[...state.rows.values()].find(r=>r.node===article);if(!row || !Number.isSafeInteger(row.seq))return null;
+      const call=row.calls.find(c=>c.node?.contains?.(node) || c.child?.contains?.(node)),thinking=row.thinking.some(b=>b.node?.contains?.(node));
+      const oc=isOpenCode(s),kind=row.facts?.kind || 'assistant';
+      const descriptor={backend:oc?'opencode':'claude',identity:identityOf(s),id:oc?s.id:null,sessionRef:s.sessionRef || null,scopeLabel:state.scope?.label || null,
+        source:s.source || null,uuid:s.uuid || null,executionId:s.executionId || null,parentUuid:s.parentUuid || null,agentId:s.agentId || null};
+      return {session:{kind:!oc && realRole(s)==='manager'?'manager':'viewer',executionId:s.executionId || null,title:displayName(s),label:roleLabel(s),descriptor},
+        seq:row.seq,uuid:rowUuid(row),role:kind,kind:call?'tool':thinking?'thinking':kind,call:call?.id || null,tool:call?.name || null,part:null,
+        time:Number.isFinite(row.time)?row.time:null};
+    }
+    function rowUuid(row) { try{const u=JSON.parse(row.signature).uuid;return typeof u==='string' && u?u:null;}catch(_){return null;} }
     // @beacon[
     //   id=opc-pane@sidebarOpenInView,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=This page's Open in View (handle-links.js calls it with the element pressed): works out where the tap came from (originOf: a session row's socket or a Conductor's or program row's core → a Programs root, that session active, its position attached; anything else → from elsewhere) and hands it to the page around this frame (/m's View tab on the phone, the desktop pane's View), else one reused View tab.,
+    //   comment=This page's Open in View (handle-links.js calls it with the element pressed): works out where the tap came from (originOf: a session row's socket or a Conductor's or program row's core → a Programs root, that session active, its position attached; a handle in the conversation → the turn it was tapped in; anything else → from elsewhere). The desktop opens it in this page's own View pane (openView); the phone's sidebar page hands it to /m around its frame; a sidebar page on its own, with no View around it, falls back to one reused View tab.,
     // ]
     function openInView(handle,context=null) {
       const origin=originOf(handle,context?.node || null);
+      if(openView(handle,origin))return;
       try{const up=view?.parent && view.parent!==view?view.parent.opcOpenInView:null;if(typeof up==='function')return void up(handle,origin);}catch(_){/* not our origin */}
       view?.open?.('/glimpse.html?handle='+encodeURIComponent(handle),'opc-view');
+    }
+    // ---- the desktop View pane: the conversation column's 💬 Conversation | 📄 View (not on the phone's sidebar page).
+    // View lies over the conversation, which stays laid out underneath, out of reach (inert): its scroll, Following and
+    // reads go on, so 💬 brings it back exactly as it was left.
+    function viewApi() { try{return $('desktop-view-frame')?.contentWindow?.opcGlimpseView || null;}catch(_){return null;} }
+    function viewShown() { return $('history')?.dataset?.pane==='view'; }
+    // @beacon[
+    //   id=opc-pane@desktopShowPane,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The desktop conversation column's switch: 'view' shows the View pane over the conversation (glimpse.html in desktop-view-frame, loaded on first use; a View already loaded picks up a history another desktop View changed, resume), the conversation underneath kept laid out and made inert; 'conversation' takes View away and the conversation is exactly as it was left, Following included. A deliberate open of a session from the sidebar brings the conversation forward; Select in sidebar never does. A no-op on the phone's sidebar page.,
+    // ]
+    function showPane(pane,resume=true) {
+      const box=$('history'),frame=$('desktop-view-frame'),panel=$('desktop-view'),switcher=$('history-switch');
+      if(sidebarOnly || !box?.dataset || !frame?.setAttribute || !panel)return false;
+      const show=pane==='view',was=viewShown();
+      if(switcher)box.style?.setProperty?.('--view-top',(switcher.offsetTop+switcher.offsetHeight+3)+'px');
+      box.dataset.pane=show?'view':'conversation';panel.hidden=!show;
+      for(const node of box.children || [])if(node!==switcher && node!==panel)node.inert=show;
+      $('pane-conversation')?.setAttribute('aria-selected',String(!show));$('pane-view')?.setAttribute('aria-selected',String(show));
+      if(show && !frame.getAttribute('src'))frame.src='/glimpse.html';
+      else if(show && !was && resume)void viewApi()?.resume?.();
+      if(!show && was && state.follow && state.session)stickToLatest();
+      return true;
+    }
+    // A handle for View (this page's own taps, or the editor around this frame): a fresh root in the View pane, which
+    // comes forward. A frame not loaded yet starts at /glimpse.html?handle=…&from=…&active=…&where=…&turn=…, a loaded one
+    // gets opcGlimpseView.openHandle, one still loading gets it on load.
+    function openView(handle,origin={from:'outside'}) {
+      const frame=$('desktop-view-frame');if(sidebarOnly || !frame?.setAttribute || !$('desktop-view'))return false;
+      if(!frame.getAttribute('src')) {
+        const query=new URLSearchParams({handle});
+        for(const key of ['from','active','where'])if(typeof origin?.[key]==='string' && origin[key])query.set(key,origin[key]);
+        if(origin?.turn)query.set('turn',JSON.stringify(origin.turn));
+        frame.src='/glimpse.html?'+query;
+      } else if(viewApi())void viewApi().openHandle(handle,'node',origin);
+      else frame.addEventListener('load',()=>void viewApi()?.openHandle(handle,'node',origin),{once:true});
+      showPane('view',false);
+      return true;
+    }
+    // @beacon[
+    //   id=opc-pane@desktopShowTurn,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=View's conversation-turn root on the desktop (Show in conversation): the conversation pane comes forward on that session (already on screen, else found in the list by its identity, a subagent under its parent, an OpenCode conversation by its ses_ id), the window around the turn is read from its position when it is not on screen (⤒ First's paging, from 20 rows before it, Paused; ↓ Latest returns to the newest), then the turn is scrolled to the middle of the conversation and flashed; a thinking turn opens its thinking, a tool turn flashes its bar (never an Inspect).,
+    // ]
+    async function showTurn(turn) {
+      const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
+      showPane('conversation');
+      if(identityOf(state.session)!==d.identity) {
+        if(d.backend==='opencode'){if(typeof d.id!=='string' || !d.id.startsWith('ses_')){notice('That conversation cannot be opened from here.',true);return false;}await openOpenCode(d.id);}
+        else {
+          const listed=()=>state.inventory.find(r=>identityOf(r)===d.identity && Array.isArray(r.scopes));
+          let row=listed();if(!row){await list();row=listed();}
+          if(!row && d.parentUuid && d.agentId)row=await sameSession({parentUuid:d.parentUuid,agentId:d.agentId,role:'subagent',source:d.source}).catch(()=>null);
+          if(!row){notice((turn.session.title || 'That conversation')+' is not listed any more.',true);return false;}
+          await browse(row,row.scopes?.find(s=>s.label===d.scopeLabel) || null);
+        }
+        if(identityOf(state.session)!==d.identity)return false;
+      }
+      const onScreen=loose=>{const rows=[...state.rows.values()];return turn.uuid && !loose?rows.find(r=>rowUuid(r)===turn.uuid):rows.find(r=>r.seq===turn.seq);};
+      let row=onScreen(false);
+      if(!row){await fromStart(Math.max(0,turn.seq-20));row=onScreen(false);}
+      for(let i=0;!row && i<4 && state.next;i++){await loadNewer();row=onScreen(false);}
+      row=row || onScreen(true);
+      if(!row){notice('That turn is not in this conversation any more.',true);return false;}
+      if(turn.kind==='thinking')for(const block of row.thinking)if(!block.node.classList.contains('thinking-empty'))block.node.open=true;
+      const call=turn.call?row.calls.find(c=>c.id===turn.call):null,target=call?.node || row.node;
+      if(state.follow)setFollow(false,{byScroll:true});
+      const viewport=$('history-viewport'),r=target.getBoundingClientRect(),v=viewport.getBoundingClientRect();
+      viewport.scrollTop+=r.top-v.top-Math.max(8,(viewport.clientHeight-Math.min(r.height,viewport.clientHeight))/2);
+      target.classList.remove('reveal-flash');void target.offsetWidth;target.classList.add('reveal-flash');
+      setTimeout(()=>target.classList.remove('reveal-flash'),2600);
+      return true;
     }
     function lineageOpen(key,fallback) { return state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
     function setLineageOpen(key,open) {
@@ -1618,7 +1709,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode sidebar row uses fresh busy/unknown evidence independently of inventory, with named clickable foreground helper waits beside its spinner; desktop opens the conversation, phone opens its glance/tree and read-only helper links.,
+    //   comment=OpenCode sidebar row uses fresh busy/unknown evidence independently of inventory, with named clickable foreground helper waits beside its spinner; desktop opens the conversation (💬 comes forward over View), phone opens its glance/tree and read-only helper links.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -1673,7 +1764,7 @@
         // Desktop: the row opens its whole conversation in the same viewer; the 💬 chip alone opens the glance.
         const selected=ocSelected(r.id);item.classList.toggle('selected',selected);
         button.setAttribute('aria-pressed',String(selected));
-        button.onclick=()=>void openOpenCode(r);
+        button.onclick=()=>{showPane('conversation');void openOpenCode(r);};
         item.append(button,glanceChip());
       }
       const links=waitLinks(waits);if(links)item.append(links);
@@ -1888,7 +1979,7 @@
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;open.setAttribute('aria-pressed',String(isSelected(row)));
-        if(!sidebarOnly)open.onclick=()=>void browse(row);item.append(open);
+        if(!sidebarOnly)open.onclick=()=>{showPane('conversation');void browse(row);};item.append(open);
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
@@ -1899,7 +1990,7 @@
         }
         if(twin) {
           const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
-          link.setAttribute('aria-pressed',String(isSelected(twin)));if(!sidebarOnly)pressable(link,()=>void browse(twin));item.append(link);
+          link.setAttribute('aria-pressed',String(isSelected(twin)));if(!sidebarOnly)pressable(link,()=>{showPane('conversation');void browse(twin);});item.append(link);
         }
         // Its glance (toggleGlance), as on an OpenCode row: the 💬 chip, or on the phone a tap on a row with nothing under it.
         const glanceId=role(row)!=='subagent' && CLAUDE_UUID.test(row.uuid || '')?row.uuid:null,glancing=!!glanceId && state.glances.has(glanceId);
@@ -3536,14 +3627,15 @@
       }
       return added;
     }
-    // Reopens the conversation at its first page, paused (the reading position never moves on its own).
+    // Reopens the conversation at its first page, paused (the reading position never moves on its own), or at a row
+    // position (View's Show in conversation reads the window around a turn this way).
     // Host and OpenCode histories read position 0 explicitly; an OpenCode null cursor would reopen the tail.
-    async function fromStart() {
+    async function fromStart(seq=0) {
       if(!state.session || !state.scope)return 0;
       const session=state.session,scope=state.scope,leaf=state.leaf;
       state.follow=false;state.followPaused=true;state.selectionPause=false;
       reset();state.session=session;state.scope=scope;disclosure();ribbon();
-      state.leaf=leaf;const added=await pageWhenIdle(state.session.source==='host' || isOpenCode(state.session)?{fromSeq:0}:null,'initial');
+      state.leaf=leaf;const added=await pageWhenIdle(seq>0 || state.session.source==='host' || isOpenCode(state.session)?{fromSeq:seq}:null,'initial');
       $('history-viewport').scrollTop=0;return added;
     }
     // @beacon[
@@ -3837,6 +3929,8 @@
       if(sidebarOnly)view?.addEventListener?.('opc-glare',()=>inventory(true));
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))tickGlanceTimes();},1000);
       if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
+      if($('pane-conversation'))$('pane-conversation').onclick=()=>showPane('conversation');
+      if($('pane-view'))$('pane-view').onclick=()=>showPane('view');
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
@@ -3894,7 +3988,7 @@
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 && event.data?.type==='host-launch')state.inventoryNextPoll=0;});
       // The editor launched a New Manager and selected it: show that conversation here too.
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
-        event.data?.type==='browse-session' && typeof event.data.uuid==='string')void browseUuid(event.data.uuid);});
+        event.data?.type==='browse-session' && typeof event.data.uuid==='string'){showPane('conversation');void browseUuid(event.data.uuid);}});
       controls();activity();
       // Clock-only; polling remains independently throttled and pauses when hidden. The call timers
       // repaint their own time cell in place once a second, never the row bodies.
@@ -3910,7 +4004,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner};
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,showPane,openView,showTurn};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
@@ -3919,5 +4013,14 @@
     // View's root widget asks this list where a socket sits and to show a session (through /m, or the desktop pane).
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
+    // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
+    // session shown in the list (View stays on screen), a conversation turn shown again; the editor around this frame
+    // opens handles and the 📄 View link here.
+    if(document.body?.dataset?.view!=='programs') {
+      globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
+      globalThis.opcRevealSession=key=>history.revealInList(key);
+      globalThis.opcShowTurn=turn=>history.showTurn(turn);
+      globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view')});
+    }
   }
 })();

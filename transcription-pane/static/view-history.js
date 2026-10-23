@@ -65,7 +65,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's history for one page context (its own localStorage key, at most 50 entries, the root kept): reroot (from outside View or its pickers: one entry, the root, whose widget looks by kind — a session's socket or a program root shows its program position from the page around, a plain handle its id and node name, a pick what was chosen), push (a handle tapped in the document: cuts the entries after the current one, never a duplicate of it), go/back/forward (re-render without dropping anything) and rendered (names an entry from its reply). Paints the two-row strip, the history sheet and the root's pop-up (cards per session, the tapped one first; a handle there reroots, a line elsewhere is shown in Programs or the sidebar).,
+  //   comment=View's history for one page context (its own localStorage key, at most 50 entries, the root kept): reroot (from outside View or its pickers: one entry, the root, whose widget looks by kind — a session's socket or a program root shows its program position from the page around, a plain handle its id and node name, a pick what was chosen), push (a handle tapped in the document: cuts the entries after the current one, never a duplicate of it), go/back/forward (re-render without dropping anything), rendered (names an entry from its reply) and sync (shown again, it takes up a history another View of the same key changed: the desktop's pane and its OpenCode-mode sheet). Paints the two-row strip, the history sheet and the root's pop-up (cards per session, the tapped one first; a handle there reroots, a line elsewhere is shown in Programs or the sidebar).,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs'}) {
     const $ = id => doc.getElementById('g-' + id);
@@ -81,7 +81,7 @@ const opcViewHistory = (() => {
         const data = {v: VERSION, n: state.n, cursor: state.cursor, entries: state.entries.map(e => ({...e, lookup: e.lookup === 'pending' ? 'pending' : e.lookup || null}))};
         let text = JSON.stringify(data);
         while (text.length > STORE_MAX && data.entries.length > 2) { data.entries.splice(1, 1); data.cursor = Math.max(0, data.cursor - 1); text = JSON.stringify(data); }
-        store.setItem(storageKey, text);
+        store.setItem(storageKey, text); state.stored = text;
       } catch (_) { /* a full or blocked storage keeps the history for this page only */ }
     }
     function cleanEntry(e, first) {
@@ -98,7 +98,7 @@ const opcViewHistory = (() => {
     }
     function load() {
       try {
-        const raw = storage()?.getItem(storageKey); if (!raw) return false;
+        const raw = storage()?.getItem(storageKey); state.stored = raw ?? null; if (!raw) return false;
         const data = JSON.parse(raw);
         if (!data || data.v !== VERSION || !Array.isArray(data.entries) || !data.entries.length) return false;
         const entries = data.entries.slice(0, MAX_ENTRIES).map((e, i) => cleanEntry(e, i === 0));
@@ -163,6 +163,16 @@ const opcViewHistory = (() => {
       const first = root();
       if (first && !first.selection && first.lookup === 'pending') lookup(first);
       paint();
+      return current();
+    }
+    // Two Views of one page context share its key (the desktop's View pane and its OpenCode-mode sheet): when this one is
+    // shown again, a history the other changed since this one last read or wrote it is taken up; else nothing changes.
+    function sync() {
+      let raw = null;
+      try { raw = storage()?.getItem(storageKey) ?? null; } catch (_) { return null; }
+      if (!raw || raw === state.stored) return null;
+      if (!load()) return null;
+      closeAll(); paint();
       return current();
     }
 
@@ -332,7 +342,7 @@ const opcViewHistory = (() => {
       });
     }
     wire();
-    return {state, reroot, push, go, back: () => go(state.cursor - 1), forward: () => go(state.cursor + 1), rendered, restore, current, root, openRoot, openSheet, closeAll,
+    return {state, reroot, push, go, back: () => go(state.cursor - 1), forward: () => go(state.cursor + 1), rendered, restore, sync, current, root, openRoot, openSheet, closeAll,
       inPosition: node => !!node?.closest?.('#g-pos'), positionSession: node => node?.closest?.('[data-pos-id]')?.dataset.posId || null, paint};
   }
   return Object.freeze({create, handleKey, shortHandle, nameFrom, cleanPosition, MAX_ENTRIES, NAME_MAX, STORE_MAX});

@@ -21,7 +21,7 @@ import uuid
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
           'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-glare', 'opencode-conversations',
-          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'phone-caret')
+          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'desktop-view', 'phone-caret')
 # Suites that need a real (trusted) input event run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 TAP_SUITES = ('phone-caret',)
 

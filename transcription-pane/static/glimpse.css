@@ -150,3 +150,20 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-pos-more, .g-pos-hint { color: var(--faint); font-size: 12.5px; }
 .g-hroot[data-kind="turn"] { border-color: #4f9a7a; background: #1a2a25; }
 #g-pos-turn { width: 100%; font-weight: 600; }
+
+/* The desktop View pane (the conversation column's 📄 View, or OpenCode mode's sheet): a mouse and a column beside the
+   sidebar, so the dock's own 13 px reading type and denser controls than the phone's thumb-sized ones. */
+html[data-view-embed="desktop"] :is(textarea, input, select, button) { font-size: 14px; }
+html[data-view-embed="desktop"] button { min-height: 32px; padding: 4px 10px; }
+html[data-view-embed="desktop"] :is(textarea, input, select) { padding: 5px 8px; }
+html[data-view-embed="desktop"] :is(#g-cache, #g-bar > #g-copy, #g-bar > #g-refresh) { padding: 4px 10px; }
+html[data-view-embed="desktop"] :is(#g-pick > summary, #g-spec-box > summary, .g-check) { min-height: 32px; font-size: 14px; }
+html[data-view-embed="desktop"] .g-seg button { min-height: 28px; }
+html[data-view-embed="desktop"] .g-hcard { min-height: 36px; padding: 3px 10px; font-size: 13.5px; }
+html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-now) { min-height: 28px; }
+html[data-view-embed="desktop"] #g-hist-open { flex-basis: 46px; }
+html[data-view-embed="desktop"] :is(#g-prev, #g-next) { flex-basis: 34px; font-size: 18px; }
+html[data-view-embed="desktop"] #g-full { min-height: 28px; }
+html[data-view-embed="desktop"] #g-rows-box > summary { min-height: 30px; }
+html[data-view-embed="desktop"] #g-rows { max-height: 30vh; }
+html[data-view-embed="desktop"] #g-doc { padding: 10px 14px; font-size: 13px; }

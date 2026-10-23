@@ -353,7 +353,17 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 #subagents-block[data-detached]::before { content:"Subagents of the selected session"; display:block; font-size:var(--fs-micro); color:var(--side-group); text-transform:uppercase; letter-spacing:.04em; margin:0 0 2px 2px; }
 
 /* ------------------------------------------------------------------ conversation column */
-#history { display:flex; flex-direction:column; min-height:0; }
+#history { position:relative; display:flex; flex-direction:column; min-height:0; }
+/* 💬 Conversation | 📄 View: the column's two panes. View lies over the conversation (from just below the switch,
+   --view-top), which stays laid out underneath with its scroll and Following; a reload starts on the conversation. */
+.pane-switch { flex:none; align-self:flex-start; display:flex; gap:2px; margin:0 0 3px; padding:2px; border:1px solid var(--ribbon-border); border-radius:6px; background:var(--ribbon-bg); }
+.pane-switch button { padding:1px 10px; font-size:var(--ribbon-fs); line-height:1.35; border:0; border-radius:4px; background:transparent; color:var(--text-2); }
+.pane-switch button:hover { background:var(--surface-3); }
+.pane-switch button[aria-selected=true] { background:var(--surface-hi); color:var(--text); font-weight:650; }
+.desktop-view { position:absolute; left:0; right:0; bottom:0; top:var(--view-top,30px); z-index:4; display:flex; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
+.desktop-view[hidden] { display:none; }
+#desktop-view-frame { flex:1; display:block; width:100%; height:100%; border:0; background:var(--bg); }
+body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-topbar { flex:none; position:sticky; top:0; z-index:1; }
 .context-gauge { position:absolute; z-index:2; left:24px; top:calc(50% - var(--gauge-size) / 2); width:var(--gauge-size); height:var(--gauge-size); border-radius:50%; cursor:help;
   box-shadow:0 0 0 1px var(--gauge-ring);
