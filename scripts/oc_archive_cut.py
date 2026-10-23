@@ -207,7 +207,18 @@ async def read_program(wf, program):
     if state_row is None:
         raise ValueError("no ConductorState under program root; no archive cut")
     _, state_note = await wf.read_note(state_row["uuid"])
-    state = (extract_yaml_block(state_note, "conductor_state") or {}).get("conductor_state") or {}
+    block = extract_yaml_block(state_note, "conductor_state")
+    if block is None and "conductor_state:" in state_note:
+        try:
+            import yaml
+            body = re.search(r"```ya?ml\n(.*?)```", state_note, re.S)
+            yaml.safe_load(body.group(1) if body else state_note)
+            detail = "no conductor_state block found"
+        except Exception as error:  # the parse error says where: line and column
+            detail = " ".join(str(error).split())[:300]
+        raise ValueError(f"ConductorState {label(state_row)}: its conductor_state YAML does not parse ({detail}); "
+                         "ask the Conductor to fix it at its next state write")
+    state = (block or {}).get("conductor_state") or {}
     interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
     return root, parent, rows, interface, state
 
