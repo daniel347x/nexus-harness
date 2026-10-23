@@ -1413,7 +1413,8 @@ results if an inventory fails; each Dock row carries its `depth` among the liste
 (`dock_depths`: `dock.list` rows come depth-first with their ancestor paths, so a Dock nests under the
 nearest earlier Dock whose path prefixes its own, as the extension's Dock tree nests them). Manual handles remain usable with an empty catalog. Only an explicit
 `POST /api/glimpse/cache-refresh` with `{}` refreshes that cache; attempts (including
-failed ones) are limited to one per 30 seconds. Ordinary Render/Refresh never does it.
+failed ones) are limited to one per 30 seconds. Ordinary Render/Refresh never does it, and View
+has no button for it (refresh the cache in Workflowy, or ask an agent).
 
 Keep a Workflowy tab with the NEXUS extension open on the PC for groups, Docks and
 symbols. Without it the diagnostic says: “Open a Workflowy tab with the NEXUS extension
@@ -1458,6 +1459,14 @@ On the desktop it opens in place, never in a new tab: in Claude mode as the conv
 pane with **Close** (both below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
 opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
+- **Layout:** at the very top, always, the two history rows (below, under *View history*); under them one thin
+  **Controls** bar (a hairline with ▸ Controls) that folds everything else above the document: **Choose**
+  (itself still foldable), the toolbar (Rendered | Source, Copy MD, Refresh, Find; on the page opened on its own
+  also the ☀) and the as-of line. Open or closed is remembered on the device (`localStorage`
+  `pane_view_controls_open_v1:‹phone|desktop|page|framed›`); it stands open by itself while nothing is shown yet,
+  a new root chosen in Choose (a picker row, a pasted handle, a spec) folds it, and a root from outside View never
+  opens it. Outside it, never folded: *Compact view* with **Full**, errors, the daemon's notices, the catalog's
+  errors and short notes such as *Copied*. Phone and desktop share this; the desktop is denser.
 - **Choose:** two pickers, as the Workflowy Chrome extension shows them (`static/view-pickers.js`,
   from one catalog read when the page opens; one open at a time). **Favorite Docks**: every favorite
   Dock nested under its parent Docks with a faint guide per level, its `[ap:…]` dimmed after the name.
@@ -1486,13 +1495,12 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 - **Rendered | Source**, **Find in source** (the dock's grammar: words, "quoted phrases", `*`/`?`
   globs; ‹ › wrap; Enter / Shift+Enter; typing in Rendered switches to Source), **Copy MD** (the whole
   Markdown as returned, whatever is mounted) and **Refresh** (the same request again) never touch
-  Workflowy's cache. **Refresh cache** (header) is the bridge's explicit, once-per-30-seconds cache
-  refresh; it reports completed, failed or *try again in N s*, and does not re-render: tap Refresh.
-- The status line names the document and says *Rendered at ‹time› · daemon cache snapshot* with
-  the applied options and its size: the render time, not the cache's age. The daemon's status lines
-  for the document (an archived node, a corrected handle, archives left out) show under it. A failed
-  render keeps the previous document, labelled *Last successful*, with the error in plain words, in a
-  band that scrolls inside a fifth of the screen.
+  Workflowy's cache.
+- The as-of line (in Controls) names the document and says *Rendered at ‹time› · daemon cache snapshot*
+  with the applied options and its size: the render time, not the cache's age. The daemon's status lines
+  for the document (an archived node, a corrected handle, archives left out) show above the document. A
+  failed render keeps the previous document, labelled *Last successful*, with the error in plain words
+  (and *Still showing the last successful: …*), in a band that scrolls inside a fifth of the screen.
 - **Rows** (above the document): the dock's row list, its table of contents, painted by the
   extension's own `GlimpseMd.renderRowList` from the daemon's rows: the same names, indent, guides,
   order, hover times and day lines (under a date sort) as the dock. **Tap a row** to read that
@@ -1562,7 +1570,7 @@ View keeps a **history** (`static/view-history.js`), browser-style:
 - **Storage:** up to 50 entries, the root kept, in `localStorage` under `pane_view_history_v1:‹phone|desktop|page|framed›`
   (one per page context). A reload shows the same entry again, with one render.
 
-**The strip** sits above Choose:
+**The strip** sits at the very top of View, above the Controls bar, and never folds:
 - **row 1** is the root widget, with ⤢ (the whole history, near full screen);
 - **row 2** is ‹ the current entry ›, shown once there is more than the root.
 
@@ -2180,23 +2188,26 @@ query inlined), with an inert transport and a 140-row conversation. Real presses
   View still on screen; a row opened from the sidebar bringing 💬 forward; an entry added in View;
 - **the editor around it:** a handle in the inspector; the header's 📄 View; OpenCode mode's sheet (loaded once, the
   stored history taken up, a reroot, Close, Escape); the pane taking up the history the sheet changed;
-- **layout:** mouse-sized View controls, 13 px reading type, no sideways page; no page errors.
+- **layout:** the history rows on top and the thin Controls bar folded under them (a root from outside never opens
+  it); opened, mouse-sized View controls; 13 px reading type, no sideways page; no page errors.
 
-`?shot=turn|popup|socket|reveal|sheet` stops the run at that state for a Chrome screenshot (`--window-size=1400,1000`).
+`?shot=turn|view-open|popup|socket|reveal|sheet` stops the run at that state for a Chrome screenshot (`--window-size=1400,1000`).
 `glimpse-view.html` loads the actual View page (`static/glimpse.html`/`.js`/`.css`) with the extension's actual
 marked 15, KaTeX, initializer and `glimpse-md-render.js/.css`, which the fixture server's test-only `/nexus-md/` alias
 serves from the NEXUS checkout in `NEXUS_MD_CHECKOUT`, else `pane-glimpse.json`, else NEXUS main (it says so loudly
 when `glimpse-md-render.js` is absent there), with an inert bridge transport: the exact requests (Dock/group picks,
 Node/Subtree/Dock presets, Parcel/Estate specs, options), the compact phone default and Full, painted HTML equal to
 `GlimpseMd.toHtml`, raw HTML (an inline handler included) straight in, table/code/math/money/entities, Source find
-(count, wrap, the grammar's errors), Copy MD whole, Refresh vs Refresh cache, last successful after a no-tab error,
+(count, wrap, the grammar's errors), Copy MD whole, Refresh (never a cache refresh), last successful after a no-tab error,
 the newest choice winning, the 200-block bound and Show all, 390/375 px and wide, glare following, a partial or failed
 catalog and a missing renderer file; and the row list from the daemon's real `include_rows` replies
 (`tests/fixtures/glimpse-rows/`, recorded from S1's code): painted by the real `renderRowList` (spied, never replaced),
 its row DOM equal to the extension's row oracle (case `canonical-no-icons`, America/New_York), no icons, a tap's exact
 focused spec, a repeated node's two occurrences, taps A/B answered in both orders, a failed tap's labelled snapshot, an
 old daemon's late reply, old→new daemon, the 200-row bound and Show all without a request, fold, 390/375 px and wide,
-touch-only taller rows and glare on the painter's inline day labels; then the two pickers with Dan's real favorite Docks
+touch-only taller rows and glare on the painter's inline day labels; the layout (no header, the history rows on top,
+the thin Controls bar open while empty, folded by a pick, opening above a pushed-down document; `?shot=layout-collapsed|
+layout-open|layout-open-chooser`); then the two pickers with Dan's real favorite Docks
 and slice-group names (`tests/fixtures/view-pickers-catalog.json`) at 390/375 px and in the desktop embed: one unwrapped
 row each, the chooser's width, sideways scroll, the Docks' nesting, closed sections, a section's [n] order and a pick
 (`?shot=pickers-docks|pickers-groups|pickers-desktop` stops there for a screenshot; `capture_phone_shots.py` has

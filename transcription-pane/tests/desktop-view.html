@@ -12,7 +12,7 @@
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait',n=900)=>{for(let i=0;i<n;i++){try{if(fn())return true;}catch(_){}await sleep(10);}throw new Error(what+' did not settle');};
   const fx=window.fx={requests:[],unknown:[],viewSrcs:[],viewStore:new Map(),renders:[],errors:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[]};
-  // ?shot=turn|popup|socket|reveal|sheet stops the run there, leaving that state on screen for a Chrome screenshot
+  // ?shot=turn|view-open|popup|socket|reveal|sheet stops the run there, leaving that state on screen for a Chrome screenshot
   // (chrome --headless=new --window-size=1400,1000 --screenshot=… …/desktop-view.html?shot=turn).
   const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
   try{
@@ -144,9 +144,17 @@
     check('the View page knows it is the desktop\'s (data-view-embed="desktop", history key …:desktop) and its root is the turn: 💬 Manager-Session-185 · assistant · time',
       gd.documentElement.dataset.viewEmbed==='desktop'&&fx.viewStore.has('pane_view_history_v1:desktop')&&hist.state.entries.length===1&&
       g('root').querySelector('.g-hcard-title').textContent==='💬 Manager-Session-185 · assistant · '+clock&&g('root').querySelector('.g-hcard-sub').textContent.startsWith('[ap:TURN31] · [ap:TURN31] 📋'));
-    check('desktop density: the View page\'s controls are mouse-sized (Refresh '+Math.round(box(g('refresh')).height)+' px), the document reads at 13 px, no sideways page',
-      box(g('refresh')).height<=36&&gw.getComputedStyle(g('doc')).fontSize==='13px'&&gd.documentElement.scrollWidth<=gd.documentElement.clientWidth+1);
+    const bar=box(g('ctl-toggle')),strip=box(g('hist')),shown=()=>!g('ctl-body').hidden;
+    check('the desktop layout: the history rows at the top, one thin Controls bar ('+Math.round(bar.height)+' px) under them, folded (a root from outside never opens it), then the document',
+      !gd.querySelector('header,#g-cache,#g-catalog-status')&&!shown()&&strip.top<=12&&bar.height<=20&&bar.top>=strip.bottom&&bar.top-strip.bottom<=8&&
+      box(g('scroll')).top-bar.bottom<=10&&!g('bar').getClientRects().length);
     shot('turn');
+    g('ctl-toggle').click();await sleep(20);
+    check('desktop density: the bar opens the controls; they are mouse-sized (Refresh '+Math.round(box(g('refresh')).height)+' px), the document reads at 13 px, no sideways page; kept for the desktop',
+      shown()&&box(g('refresh')).height>0&&box(g('refresh')).height<=36&&box(g('bar')).top>=box(g('pick')).bottom&&gw.getComputedStyle(g('doc')).fontSize==='13px'&&
+      gd.documentElement.scrollWidth<=gd.documentElement.clientWidth+1&&fx.viewStore.get('pane_view_controls_open_v1:desktop')==='1');
+    shot('view-open');
+    g('ctl-toggle').click();await sleep(20);
     // ---- 💬 brings the conversation back exactly as it was left; Following survives a trip to View too
     he('pane-conversation').click();await sleep(30);
     check('💬: View goes, the conversation is exactly where it was left (scrollTop '+leftAt+'), still Paused, no longer inert; View stays loaded',

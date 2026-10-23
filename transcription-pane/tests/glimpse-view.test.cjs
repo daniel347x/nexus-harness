@@ -38,7 +38,7 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;
   const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[]},pending=[];
@@ -68,7 +68,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
   const win={document,fetch,console,setTimeout,clearTimeout,performance,Promise,JSON,Number,Math,Date,Object,String,Array,RegExp,Error,Set,Map,
     navigator:{clipboard:{writeText:t=>{log.clipboard.push(t);return Promise.resolve();}}},
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
-    marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{})};
+    marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{}),...(storage?{localStorage:storage}:{})};
   win.window=win;win.globalThis=win;win.parent=embedded?{}:win;
   vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(pickersSource,win);vm.runInContext(source,win);
   return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},
@@ -86,7 +86,8 @@ test('cold start: one catalog read, nothing rendered, no cache refresh; full nam
   assert.deepEqual(p.rows('dock').map(o=>o.textContent),['⭐ Pane Views Dock']);
   assert.deepEqual(p.rows('group').map(o=>o.textContent),['opc pane']);
   assert.equal(p.el('g-dock-count').textContent,'1');assert.equal(p.el('g-group-count').textContent,'1');
-  assert.equal(p.el('g-catalog-status').textContent,'1 favorite Docks · 1 slice groups');
+  assert.equal(p.el('g-catalog-errors').textContent,'');
+  assert.equal(p.el('g-ctl-body').hidden,false,'nothing shown yet: the controls stand open by themselves');
 });
 
 test('exact B2 requests: a phone Dock is compact; a node renders its body; desktop opens full',async()=>{
@@ -133,16 +134,48 @@ test('options: sort with direction only for a date sort, recent; Full clears hea
   assert.match(p.el('g-asof').textContent,/ · full · by created, newest first · /);
 });
 
-test('Refresh re-sends the current request exactly; only the Refresh cache button refreshes the cache, once per tap',async()=>{
+test('Refresh re-sends the current request exactly; nothing on the page refreshes the daemon\'s cache',async()=>{
   const p=page();await flush();p.pick('dock',0);await flush();
   const before=JSON.stringify(p.log.renders.at(-1));
   p.el('g-refresh').click();await flush();p.el('g-full').click();await flush();p.el('g-source').click();p.el('g-rendered').click();
   assert.equal(JSON.stringify(p.log.renders[1]),before);
   assert.equal(p.log.fetches.filter(([u])=>u==='/api/glimpse/cache-refresh').length,0);
-  p.el('g-cache').click();await flush();
-  assert.equal(p.log.fetches.filter(([u])=>u==='/api/glimpse/cache-refresh').length,1);
-  assert.match(p.el('g-note').textContent,/^Cache refreshed at .+ · tap Refresh to render from it$/);
-  assert.equal(p.log.renders.length,3,'no render rides on the cache refresh');
+  assert.equal(p.api.refreshCache,undefined,'the Refresh cache button is gone');
+  assert.doesNotMatch(pageHtml,/g-cache|Refresh cache|g-catalog-status|<header/);
+});
+
+test('the Controls bar: open by itself while nothing is shown, folded by a pick, remembered per device, never forced open from outside',async()=>{
+  const store=()=>{const m=new Map(),sets=[];return {sets,getItem:k=>m.has(k)?m.get(k):null,setItem:(k,v)=>{sets.push([k,v]);m.set(k,String(v));},removeItem:k=>m.delete(k)};};
+  const s1=store(),p=page({storage:s1});await flush();
+  const shown=x=>!x.el('g-ctl-body').hidden&&x.el('g-ctl-toggle').getAttribute('aria-expanded')==='true';
+  assert.ok(shown(p),'empty View: open');assert.equal(s1.sets.length,0,'an automatic open is not remembered');
+  p.pick('dock',0);await flush();
+  assert.ok(!shown(p),'a pick folds it and the document takes the room');
+  p.el('g-ctl-toggle').click();
+  assert.ok(shown(p));assert.deepEqual(s1.sets.at(-1),['pane_view_controls_open_v1:page','1']);
+  p.el('g-find').value='doc';p.el('g-find').fire('input');p.el('g-refresh').click();await flush();
+  assert.ok(shown(p),'the toolbar\'s own work (find, Refresh, options) keeps it open');
+  p.api.openHandle('[ap:OUT1]','node',{from:'outside'});await flush();
+  assert.ok(shown(p),'opened by hand: a root from outside leaves it open');
+  p.el('g-handle').value='3f3754e2';p.el('g-handle-form').fire('submit');await flush();
+  assert.ok(!shown(p),'a pasted handle folds it too');assert.deepEqual(s1.sets.at(-1),['pane_view_controls_open_v1:page','0']);
+  // a new page on this device: closed, and a root from outside does not force it open
+  const q=page({storage:s1});q.api.openHandle('[ap:OUT2]','node',{from:'outside'});await flush();
+  assert.ok(!shown(q));
+  // remembered open: stays open after a root from outside
+  s1.setItem('pane_view_controls_open_v1:page','1');
+  const r=page({storage:s1});r.api.openHandle('[ap:OUT3]','node',{from:'outside'});await flush();
+  assert.ok(shown(r));
+  // empty View, a tap closes it and it stays closed; a first render that fails with nothing held opens it again (tap or not)
+  const s2=store(),e=page({storage:s2});await flush();
+  e.el('g-ctl-toggle').click();assert.ok(!shown(e));e.api.showStatus?.();assert.ok(!shown(e));
+  const f=page({storage:store()});f.setReply(()=>({status:502,body:{schemaVersion:1,status:'daemon',error:'no tab'}}));
+  f.api.openHandle('[ap:BAD]','node',{from:'outside'});assert.ok(!shown(f),'in flight: folded');await flush();
+  assert.ok(shown(f),'failed with nothing to show: open, so the chooser is there');
+  // the desktop keys its own
+  const s3=store(),dsk=page({storage:s3,embedded:true,narrow:false});await flush();
+  dsk.el('g-ctl-toggle').click();dsk.el('g-ctl-toggle').click();
+  assert.ok(s3.sets.every(([k])=>k==='pane_view_controls_open_v1:framed'),'keyed by the page around');
 });
 
 test('the newest choice wins: an older reply arriving later is dropped',async()=>{
@@ -207,8 +240,8 @@ test('Source and find use the shared compiler and the shared count/current; Rend
 
 test('a catalog failure is a line, not a blocker; a pasted node still renders',async()=>{
   const p=page({catalog:[502,{schemaVersion:1,status:'daemon',error:'daemon unreachable'}]});await flush();
-  assert.equal(p.el('g-catalog-errors').textContent,'Catalog: daemon unreachable');
-  assert.match(p.el('g-catalog-status').textContent,/a pasted handle still works/);
+  assert.equal(p.el('g-catalog-errors').textContent,'Docks and groups unavailable (a pasted handle still works) · daemon unreachable');
+  assert.match(pageHtml,/<div id="g-status"[\s\S]*<div id="g-catalog-errors"><\/div>[\s\S]*<\/div>\s*<!-- The dock's row list/,'outside the Controls bar');
   p.el('g-handle').value='3f3754e2';p.el('g-handle-form').fire('submit');await flush();
   assert.equal(p.api.state.held.label,'Node · 3f3754e2');
   const partial=page({catalog:[200,{schemaVersion:1,docks:[{handle:'d',name:'D'}],groups:[],errors:[{source:'groups',error:'Open a Workflowy tab … no tab'}]}]});await flush();
@@ -418,7 +451,7 @@ test('§7 a failed tap keeps the last document and list as one labelled snapshot
   tapRow(p,2);await flush();
   assert.equal(p.api.state.held,held);assert.equal(p.log.rowLists.length,lists,'no repaint: no row claims the focus that failed');
   assert.match(p.el('g-asof').textContent,/^Last successful: Dock · ⭐ Pane Views Dock · Rendered at /);
-  assert.equal(p.el('g-error').textContent,'⚠ Dock · ⭐ Pane Views Dock › Dock Beta · '+stale);
+  assert.equal(p.el('g-error').textContent,'⚠ Dock · ⭐ Pane Views Dock › Dock Beta · '+stale+'\nStill showing the last successful: Dock · ⭐ Pane Views Dock','outside the folded controls, the error says what is still shown');
   assert.equal(p.el('g-rows').dataset.busy,'false');
   assert.equal(p.log.renders.length,2,'no retry of a failed focus');
 });

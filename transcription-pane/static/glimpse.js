@@ -277,13 +277,15 @@ const glimpseView = (() => {
       $('current').textContent = held.label;
     } else if (!state.error && !state.busy) asof.textContent = 'Choose a Dock or a slice group, or paste a handle.';
     else asof.textContent = '';
+    // The as-of line sits in the controls; with them closed, the error itself says the document is the last successful one.
     $('error').hidden = !state.error;
-    $('error').textContent = state.error ? '⚠ ' + state.error.label + ' · ' + state.error.message : '';
+    $('error').textContent = state.error ? '⚠ ' + state.error.label + ' · ' + state.error.message + (held ? '\nStill showing the last successful: ' + held.label : '') : '';
     const notices = held?.notices || [];
     $('notices').hidden = !notices.length;
     $('notices').textContent = notices.join('\n');
     $('copy').disabled = !held;
     $('refresh').disabled = !state.current;
+    paintControls();
   }
 
   // ---- Copy MD: the whole held Markdown, exactly as the daemon returned it
@@ -300,34 +302,42 @@ const glimpseView = (() => {
     try { navigator.clipboard.writeText(text).then(done, fallback); } catch (_) { fallback(); }
   }
 
-  // ---- Refresh cache: only on this tap; one attempt, never repeated; the reply says what happened
-  async function refreshCache() {
-    const button = $('cache'); button.disabled = true; note('Asking the daemon to refresh its cache…');
-    try {
-      const response = await fetch('/api/glimpse/cache-refresh', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
-      const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
-      if (response.status === 429) note('Cache refresh was tried less than 30 s ago · try again in ' + data.retryAfterSeconds + ' s', true);
-      else if (!response.ok) note('Cache refresh failed: ' + (data.error || 'HTTP ' + response.status), true);
-      else note('Cache refreshed at ' + clock(data.completedAt) + ' · tap Refresh to render from it');
-    } catch (e) { note('No reply from the cache refresh (' + e.message + ') · it may or may not have run; it was not repeated', true); }
-    finally { button.disabled = false; }
+  // ---- the controls: one thin bar over the chooser, the toolbar and the as-of line (the history rows above it never
+  // fold). Open or closed is remembered on this device; while nothing is shown (and no render is on its way) it stands
+  // open by itself, until a tap says otherwise. A root from outside View never opens it.
+  const CTL_KEY = 'pane_view_controls_open_v1:' + embed;
+  const ctl = {open: (() => { try { return globalThis.localStorage?.getItem(CTL_KEY) === '1'; } catch (_) { return false; } })(), tappedEmpty: false};
+  const empty = () => !state.held && !state.busy;
+  function controlsShown() { return ctl.open || (empty() && !ctl.tappedEmpty); }
+  function paintControls() {
+    const shown = controlsShown();
+    $('ctl-body').hidden = !shown;
+    $('ctl-toggle').setAttribute('aria-expanded', String(shown));
   }
+  function toggleControls(open = !controlsShown()) {
+    ctl.open = !!open;
+    if (empty()) ctl.tappedEmpty = true;
+    try { globalThis.localStorage?.setItem(CTL_KEY, ctl.open ? '1' : '0'); } catch (_) { /* not remembered */ }
+    paintControls();
+    return ctl.open;
+  }
+  // A new root chosen in the chooser (a picker row, a pasted handle, a spec): what is rendered was changed by hand, so
+  // the bar folds away and the document takes the room (the chooser itself folds after every render, as before).
+  function chosenHere(rendering) { if (ctl.open) toggleControls(false); else paintControls(); return rendering; }
 
-  // ---- the catalog (favorite Docks, slice groups): read once; a failure never blocks a pasted handle
+  // ---- the catalog (favorite Docks, slice groups): read once; a failure never blocks a pasted handle. Its errors show
+  // under the document's status lines, outside the controls bar, so a closed bar never hides them.
   async function readCatalog() {
-    const status = $('catalog-status'), errors = $('catalog-errors');
+    const errors = $('catalog-errors');
     try {
       const response = await fetch('/api/glimpse/catalog');
       const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
       if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
       state.catalog = {docks: data.docks || [], groups: data.groups || []};
       errors.textContent = (data.errors || []).map(e => (e.source === 'groups' ? 'Slice groups' : 'Docks') + ' unavailable: ' + e.error).join('\n');
-      status.textContent = fmt(state.catalog.docks.length) + ' favorite Docks · ' + fmt(state.catalog.groups.length) + ' slice groups' +
-        ((data.errors || []).length ? ' · some unavailable (see below)' : '');
     } catch (e) {
       state.catalog = {docks: [], groups: []};
-      status.textContent = 'Docks and groups unavailable · a pasted handle still works';
-      errors.textContent = 'Catalog: ' + e.message;
+      errors.textContent = 'Docks and groups unavailable (a pasted handle still works) · ' + e.message;
     }
     $('dock-count').textContent = fmt(state.catalog.docks.length);
     $('group-count').textContent = fmt(state.catalog.groups.filter(g => !opcViewPickers.parseSliceGroupName(g.name).isExpander).length);
@@ -361,8 +371,8 @@ const glimpseView = (() => {
   function pick(kind, index) {
     const row = (kind === 'dock' ? state.catalog?.docks : state.catalog?.groups)?.[Number(index)];
     if (!row || !history) return Promise.resolve(false);
-    return history.reroot({pick: kind, selection: kind === 'dock' ? {label: 'Dock · ' + row.name, kind: 'parcel', value: {dock: row.handle}, body: false}
-      : {label: 'Group · ' + opcViewPickers.groupLabel(row.name), kind: 'parcel', value: {group: row.handle}, body: false}});
+    return chosenHere(history.reroot({pick: kind, selection: kind === 'dock' ? {label: 'Dock · ' + row.name, kind: 'parcel', value: {dock: row.handle}, body: false}
+      : {label: 'Group · ' + opcViewPickers.groupLabel(row.name), kind: 'parcel', value: {group: row.handle}, body: false}}));
   }
 
   // ---- the shared renderer's files: a plain message naming what failed, never a substitute renderer
@@ -393,7 +403,7 @@ const glimpseView = (() => {
   function renderHandle() {
     const handle = $('handle').value.trim();
     if (!handle) { note('Paste a handle first.'); return Promise.resolve(false); }
-    return history.reroot({handle, how: state.how, origin: {from: 'pasted'}});
+    return chosenHere(history.reroot({handle, how: state.how, origin: {from: 'pasted'}}));
   }
   // @beacon[
   //   id=opc-pane@glimpseOpenHandle,
@@ -437,8 +447,8 @@ const glimpseView = (() => {
     let value = text;
     if (text.startsWith('{')) { try { const parsed = JSON.parse(text); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed; } catch (_) { /* sent as typed; the pane says what is wrong */ } }
     const short = text.length > 60 ? text.slice(0, 57) + '…' : text;
-    return history.reroot({pick: kind === 'estate' ? 'estate' : 'parcel',
-      selection: {label: (kind === 'estate' ? 'Estate · ' : 'Parcel · ') + short, kind, value, body: kind === 'parcel' && bodyParcel(value)}});
+    return chosenHere(history.reroot({pick: kind === 'estate' ? 'estate' : 'parcel',
+      selection: {label: (kind === 'estate' ? 'Estate · ' : 'Parcel · ') + short, kind, value, body: kind === 'parcel' && bodyParcel(value)}}));
   }
   function radio(group, attr, value) { for (const b of group.querySelectorAll('[role="radio"]')) b.setAttribute('aria-checked', String(b.dataset[attr] === value)); }
 
@@ -446,7 +456,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers) and wires the chooser (the two pickers, one open at a time), options, Rendered/Source, Source find, Copy MD, Refresh, Refresh cache, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the chooser (the two pickers, one open at a time), options, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -476,7 +486,7 @@ const glimpseView = (() => {
     $('next').addEventListener('click', () => navigate(1));
     $('copy').addEventListener('click', copy);
     $('refresh').addEventListener('click', () => void refresh());
-    $('cache').addEventListener('click', () => void refreshCache());
+    $('ctl-toggle').addEventListener('click', () => toggleControls());
     $('full').addEventListener('click', () => void full());
     $('show-all').addEventListener('click', () => void showAll());
     $('rows-all').addEventListener('click', toggleAllRows);
@@ -490,7 +500,7 @@ const glimpseView = (() => {
     } else { const again = history.restore(); if (again) void renderEntry(again); }
     return readCatalog();
   }
-  return {start: glimpseStart, state, choose, render, refresh, full, refreshCache, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
+  return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;

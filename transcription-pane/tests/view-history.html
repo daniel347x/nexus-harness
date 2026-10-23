@@ -59,7 +59,7 @@
     const frame=document.getElementById('m-glimpse-frame');
     const g=id=>d.getElementById('g-'+id),cs=(n,p)=>w.getComputedStyle(typeof n==='string'?d.querySelector(n):n)[p];
     const load=async(search='')=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page(search);await loaded;w=frame.contentWindow;d=w.document;
-      api=w.opcGlimpseView;await until(()=>api&&api.history()&&!/Reading/.test(g('catalog-status').textContent),'View page');hist=api.history();};
+      api=w.opcGlimpseView;await until(()=>api&&api.history()&&api.state.catalog,'View page');hist=api.history();};
     const settled=()=>until(()=>!api.state.busy,'render');
     const last=()=>fx.renders.at(-1),stored=()=>JSON.parse(fx.store.get(KEY));
     // A tap as the browser delivers it: pointerdown, pointerup, then the click (which handle-links.js swallows).

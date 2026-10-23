@@ -18,20 +18,27 @@ button { min-height: 44px; padding: 8px 12px; cursor: pointer; touch-action: man
 button:disabled { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 
-/* One screen: header, the chooser (folds away after a render on a phone), the document toolbar and status,
-   then the document filling the rest and scrolling inside itself, never the page. */
+/* One screen: the two history rows (always), one thin Controls bar folding the chooser, the document toolbar and the
+   as-of line, the status lines, then the document filling the rest and scrolling inside itself, never the page. */
 #g-page { height: 100vh; height: 100svh; max-width: 1100px; margin: auto; display: flex; flex-direction: column; gap: 6px;
   padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
 html[data-glare-follow] #g-page { padding: 4px 2px 2px; }
-#g-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
-#g-title { margin: 0; font-size: 17px; }
-#g-cache { flex: 0 0 auto; padding: 8px 10px; }
-#g-catalog-status { flex: 1; min-width: 0; font-size: 13px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The Controls bar: a hairline with a small chevron and word, hardly there; the whole width is the target. Open, its
+   body is the chooser (scrolling inside itself), the toolbar and the as-of line, pushing the document down. */
+#g-ctl { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+#g-ctl-toggle { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; width: 100%; height: 22px; min-height: 0; margin: -2px 0; padding: 0 4px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--faint); font-size: 12px; line-height: 1; letter-spacing: .02em; }
+#g-ctl-toggle::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+#g-ctl-toggle:hover, #g-ctl-toggle[aria-expanded="true"] { color: var(--dim); }
+.g-ctl-chev { display: inline-block; width: 1em; text-align: center; transition: transform .12s; }
+#g-ctl-toggle[aria-expanded="true"] .g-ctl-chev { transform: rotate(90deg); }
+#g-ctl-body { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+#g-asof { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; padding: 0 2px; }
+/* ☀ (the page on its own only): at the toolbar's end. In /m and the desktop pane the page around carries it. */
 #g-glare { flex: 0 0 46px; min-height: 40px; padding: 0; display: grid; place-items: center; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
 #g-glare svg { width: 22px; height: 22px; }
 #g-glare[aria-pressed="true"] { border-color: #ffe9a3; background: #ffd75e; color: #2a1d00; }
-/* Embedded in /m: the tab row already says View and carries the ☀ the frame follows. */
-html[data-glare-follow] :is(#g-title, #g-glare) { display: none; }
+html[data-glare-follow] #g-glare { display: none; }
 #g-assets { padding: 8px 10px; border: 1px solid #ff8a7a; border-radius: 8px; background: rgba(255,107,97,.1); color: #ffd0c8; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 #g-pick { flex: 0 1 auto; min-height: 0; max-height: 62svh; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
@@ -96,6 +103,8 @@ html[data-glare-follow] .g-picker { margin-inline: -7px; }
 #g-bar > :is(#g-copy, #g-refresh) { flex: 1 0 auto; padding: 8px 10px; }
 
 #g-status { display: grid; gap: 3px; font-size: 13px; color: var(--dim); min-width: 0; overflow-wrap: anywhere; }
+/* Nothing to say: no line, and no gap for it either. */
+#g-status:not(:has(> :not([hidden], :empty))) { display: none; }
 #g-asof[data-last="true"] { color: var(--running-text); }
 #g-compact { display: flex; align-items: center; gap: 8px; padding: 3px 4px 3px 10px; border-radius: 8px; background: var(--running-bg); color: var(--running-text); }
 #g-compact-text { flex: 1; min-width: 0; }
@@ -185,7 +194,8 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 html[data-view-embed="desktop"] :is(textarea, input, select, button) { font-size: 14px; }
 html[data-view-embed="desktop"] button { min-height: 32px; padding: 4px 10px; }
 html[data-view-embed="desktop"] :is(textarea, input, select) { padding: 5px 8px; }
-html[data-view-embed="desktop"] :is(#g-cache, #g-bar > #g-copy, #g-bar > #g-refresh) { padding: 4px 10px; }
+html[data-view-embed="desktop"] :is(#g-bar > #g-copy, #g-bar > #g-refresh) { padding: 4px 10px; }
+html[data-view-embed="desktop"] #g-ctl-toggle { height: 18px; font-size: 11.5px; }
 html[data-view-embed="desktop"] :is(#g-pick > summary, #g-spec-box > summary, .g-check) { min-height: 32px; font-size: 14px; }
 html[data-view-embed="desktop"] .g-seg button { min-height: 28px; }
 html[data-view-embed="desktop"] .g-hcard { min-height: 36px; padding: 3px 10px; font-size: 13.5px; }

@@ -25,15 +25,9 @@
 </head>
 <body>
   <main id="g-page">
-    <header id="g-head">
-      <h1 id="g-title">View</h1>
-      <span id="g-catalog-status" role="status">Reading Docks and groups…</span>
-      <button id="g-cache" type="button" title="Ask the daemon to re-read Workflowy into its cache (at most once per 30 s); then Refresh">Refresh cache</button>
-      <button id="g-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print, for reading in the sun"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
-    </header>
     <div id="g-assets" role="alert" hidden></div>
     <!-- History (view-history.js): the root widget, then ‹ the current entry ›, and ⤢ the whole list. Whole cards are the
-         targets here, never the handles inside them (data-opc-no-handles). -->
+         targets here, never the handles inside them (data-opc-no-handles). Always at the top, never folded. -->
     <section id="g-hist" aria-label="History" data-opc-no-handles hidden>
       <div id="g-hist-row">
         <button id="g-root" type="button" class="g-hcard g-hroot" aria-haspopup="dialog"></button>
@@ -45,68 +39,79 @@
         <button id="g-fwd" type="button" aria-label="Forward" title="Forward">›</button>
       </div>
     </section>
-    <details id="g-pick" open>
-      <summary><span class="g-pick-label">Choose</span> <span id="g-current">nothing rendered yet</span></summary>
-      <div class="g-pick-body">
-        <!-- The two pickers (view-pickers.js), as the Chrome extension shows them: Docks nested under their parent Docks,
-             slice groups in the pipe hierarchy. One unwrapped row each; a tap renders. Rows are targets, never handles. -->
-        <details id="g-dock-box" class="g-picker">
-          <summary><span class="g-picker-label">Favorite Docks</span> <span id="g-dock-count" class="g-picker-count"></span> <small>tap one to render it</small></summary>
-          <div id="g-dock" class="g-picker-list" aria-label="Favorite Docks" data-opc-no-handles></div>
-        </details>
-        <details id="g-group-box" class="g-picker">
-          <summary><span class="g-picker-label">Slice groups</span> <span id="g-group-count" class="g-picker-count"></span> <small>▸ opens a section</small></summary>
-          <div id="g-group" class="g-picker-list" aria-label="Slice groups" data-opc-no-handles></div>
-        </details>
-        <div id="g-catalog-errors" role="status"></div>
-        <form id="g-handle-form" autocomplete="off">
-          <label for="g-handle">Paste a handle</label>
-          <input id="g-handle" type="text" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="[ap:K7M2QF] or 3f3754e2">
-          <div class="g-seg" role="radiogroup" aria-label="Read the handle as">
-            <button type="button" role="radio" data-how="node" aria-checked="true" title="The node itself with its note">Node</button>
-            <button type="button" role="radio" data-how="subtree" aria-checked="false" title="The node and every descendant">Subtree</button>
-            <button type="button" role="radio" data-how="dock" aria-checked="false" title="An Anchor Dock, as the dock renders it (stops at child Docks)">Dock</button>
+    <!-- Controls: everything else above the document behind one thin bar (open or closed remembered on the device; open by
+         itself while nothing is shown): the chooser, the document toolbar and the as-of line. -->
+    <section id="g-ctl" aria-label="Controls">
+      <button id="g-ctl-toggle" type="button" aria-expanded="false" aria-controls="g-ctl-body" title="Choose what to render; Rendered | Source, Copy MD, Refresh, Find"><span class="g-ctl-chev" aria-hidden="true">▸</span><span class="g-ctl-label">Controls</span></button>
+      <div id="g-ctl-body" hidden>
+        <details id="g-pick" open>
+          <summary><span class="g-pick-label">Choose</span> <span id="g-current">nothing rendered yet</span></summary>
+          <div class="g-pick-body">
+            <!-- The two pickers (view-pickers.js), as the Chrome extension shows them: Docks nested under their parent Docks,
+                 slice groups in the pipe hierarchy. One unwrapped row each; a tap renders. Rows are targets, never handles. -->
+            <details id="g-dock-box" class="g-picker">
+              <summary><span class="g-picker-label">Favorite Docks</span> <span id="g-dock-count" class="g-picker-count"></span> <small>tap one to render it</small></summary>
+              <div id="g-dock" class="g-picker-list" aria-label="Favorite Docks" data-opc-no-handles></div>
+            </details>
+            <details id="g-group-box" class="g-picker">
+              <summary><span class="g-picker-label">Slice groups</span> <span id="g-group-count" class="g-picker-count"></span> <small>▸ opens a section</small></summary>
+              <div id="g-group" class="g-picker-list" aria-label="Slice groups" data-opc-no-handles></div>
+            </details>
+            <form id="g-handle-form" autocomplete="off">
+              <label for="g-handle">Paste a handle</label>
+              <input id="g-handle" type="text" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="[ap:K7M2QF] or 3f3754e2">
+              <div class="g-seg" role="radiogroup" aria-label="Read the handle as">
+                <button type="button" role="radio" data-how="node" aria-checked="true" title="The node itself with its note">Node</button>
+                <button type="button" role="radio" data-how="subtree" aria-checked="false" title="The node and every descendant">Subtree</button>
+                <button type="button" role="radio" data-how="dock" aria-checked="false" title="An Anchor Dock, as the dock renders it (stops at child Docks)">Dock</button>
+              </div>
+              <button id="g-handle-render" type="submit" class="g-go">Render</button>
+            </form>
+            <details id="g-spec-box">
+              <summary>Spec: a parcel or an estate</summary>
+              <textarea id="g-spec" rows="3" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Parcel or estate" placeholder='{"tags":["opc-pane"],"root":"25a49a99"} · a group name · [ap:ESTATE]'></textarea>
+              <div class="g-seg" role="radiogroup" aria-label="Send the spec as">
+                <button type="button" role="radio" data-kind="parcel" aria-checked="true" title="One parcel or formal render specification (glimpse run, or the dock's render for {dock})">Parcel</button>
+                <button type="button" role="radio" data-kind="estate" aria-checked="false" title="A named estate handle or an estate payload (glimpse estate, with its headings)">Estate</button>
+              </div>
+              <button id="g-spec-render" type="button" class="g-go">Render spec</button>
+            </details>
+            <fieldset id="g-options">
+              <legend>Options <small>(apply to the current document at once)</small></legend>
+              <label class="g-check"><input id="g-headings" type="checkbox"> Headings only</label>
+              <select id="g-sort" aria-label="Order"><option value="saved" title="The scope's own order: a slice group's saved sort, else the outline">Saved order</option><option value="none" title="The outline's order, whatever the scope saved">Document order</option><option value="created">By created</option><option value="modified">By modified</option></select>
+              <select id="g-direction" aria-label="Direction" hidden><option value="desc">Newest first</option><option value="asc">Oldest first</option></select>
+              <input id="g-recent" type="text" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Recent" placeholder="recent: last 20 · 1w">
+            </fieldset>
           </div>
-          <button id="g-handle-render" type="submit" class="g-go">Render</button>
-        </form>
-        <details id="g-spec-box">
-          <summary>Spec: a parcel or an estate</summary>
-          <textarea id="g-spec" rows="3" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Parcel or estate" placeholder='{"tags":["opc-pane"],"root":"25a49a99"} · a group name · [ap:ESTATE]'></textarea>
-          <div class="g-seg" role="radiogroup" aria-label="Send the spec as">
-            <button type="button" role="radio" data-kind="parcel" aria-checked="true" title="One parcel or formal render specification (glimpse run, or the dock's render for {dock})">Parcel</button>
-            <button type="button" role="radio" data-kind="estate" aria-checked="false" title="A named estate handle or an estate payload (glimpse estate, with its headings)">Estate</button>
-          </div>
-          <button id="g-spec-render" type="button" class="g-go">Render spec</button>
         </details>
-        <fieldset id="g-options">
-          <legend>Options <small>(apply to the current document at once)</small></legend>
-          <label class="g-check"><input id="g-headings" type="checkbox"> Headings only</label>
-          <select id="g-sort" aria-label="Order"><option value="saved" title="The scope's own order: a slice group's saved sort, else the outline">Saved order</option><option value="none" title="The outline's order, whatever the scope saved">Document order</option><option value="created">By created</option><option value="modified">By modified</option></select>
-          <select id="g-direction" aria-label="Direction" hidden><option value="desc">Newest first</option><option value="asc">Oldest first</option></select>
-          <input id="g-recent" type="text" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Recent" placeholder="recent: last 20 · 1w">
-        </fieldset>
+        <div id="g-bar" role="toolbar" aria-label="Document">
+          <div class="g-seg" role="group" aria-label="Presentation">
+            <button id="g-rendered" type="button" aria-pressed="true">Rendered</button>
+            <button id="g-source" type="button" aria-pressed="false">Source</button>
+          </div>
+          <button id="g-copy" type="button" title="Copy the whole Markdown this document was rendered from">Copy MD</button>
+          <button id="g-refresh" type="button" title="Render the current request again (from the daemon's cache)">Refresh</button>
+          <div id="g-findbox">
+            <input id="g-find" type="search" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Find in source" placeholder="Find in source">
+            <button id="g-prev" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)">‹</button>
+            <span id="g-count" role="status"></span>
+            <button id="g-next" type="button" aria-label="Next match" title="Next match (Enter)">›</button>
+          </div>
+          <!-- ☀ only on the page opened on its own: in /m and the desktop pane the page around carries it. -->
+          <button id="g-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print, for reading in the sun"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
+        </div>
+        <div id="g-asof" role="status">Choose a Dock or a slice group, or paste a handle.</div>
       </div>
-    </details>
-    <div id="g-bar" role="toolbar" aria-label="Document">
-      <div class="g-seg" role="group" aria-label="Presentation">
-        <button id="g-rendered" type="button" aria-pressed="true">Rendered</button>
-        <button id="g-source" type="button" aria-pressed="false">Source</button>
-      </div>
-      <button id="g-copy" type="button" title="Copy the whole Markdown this document was rendered from">Copy MD</button>
-      <button id="g-refresh" type="button" title="Render the current request again (from the daemon's cache)">Refresh</button>
-      <div id="g-findbox">
-        <input id="g-find" type="search" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Find in source" placeholder="Find in source">
-        <button id="g-prev" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)">‹</button>
-        <span id="g-count" role="status"></span>
-        <button id="g-next" type="button" aria-label="Next match" title="Next match (Enter)">›</button>
-      </div>
-    </div>
+    </section>
+    <!-- Outside the bar, never folded away: the compact notice with Full, errors, the daemon's notices, the catalog's
+         errors and short notes. -->
     <div id="g-status" role="status" aria-live="polite">
-      <div id="g-asof">Choose a Dock or a slice group, or paste a handle.</div>
       <div id="g-compact" hidden><span id="g-compact-text"></span> <button id="g-full" type="button">Full</button></div>
       <div id="g-error" hidden></div>
       <!-- The daemon's own status lines for this document (an archived node, a corrected handle, archives left out). -->
       <div id="g-notices" hidden></div>
+      <div id="g-catalog-errors"></div>
       <div id="g-note"></div>
     </div>
     <!-- The dock's row list (its table of contents), painted by the extension's GlimpseMd.renderRowList from the daemon's rows. -->
@@ -141,7 +146,7 @@
   <script src="/nexus-md/glimpse-md-render.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/view-history.js"></script>
   <script src="/view-pickers.js"></script>
-  <script src="/glimpse.js" onerror="document.getElementById('g-catalog-status').textContent='The View page script did not load: /glimpse.js (reload the page; the pane serves it from transcription-pane/static)'"></script>
+  <script src="/glimpse.js" onerror="const a=document.getElementById('g-assets');a.hidden=false;a.textContent='The View page script did not load: /glimpse.js (reload the page; the pane serves it from transcription-pane/static)'"></script>
   <script src="/handle-links.js"></script>
 </body>
 </html>
