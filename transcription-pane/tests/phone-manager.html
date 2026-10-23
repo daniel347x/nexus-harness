@@ -629,6 +629,11 @@
     const hHeld2=jAtHome();jConv.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerId:42,pointerType:'touch',isPrimary:true}));await sleep(20);
     check('a touch elsewhere lets go of a hold whose click never came ['+[hHeld2,jAtHome()]+']',!hHeld2&&jAtHome()&&d.activeElement===box);
     // One continuous scroll through the whole view: a long conversation (tall rows), following at its newest message.
+    // From here the conversation's oldest row counts as loaded: these checks are the strip's geometry, not paging. The
+    // fixture serves no rows above, so an edge page would only fail and add a 35 px status line under the chat (moving
+    // every landmark), and whether a scroll near the top starts one hangs on when headless Chrome delivers the
+    // conversation's scroll event (while the strip drives, or within the scroll intent of an earlier touch).
+    api.state.chat.top=0;
     const jTall=d.createElement('style');jTall.textContent='#m-messages > .m-row { min-height: 1200px; }';d.head.append(jTall);
     jConv.scrollTop=jConv.scrollHeight;jConv.dispatchEvent(new w.Event('scroll'));await sleep(20);
     const jMoves=[],jPtr=(type,y,id=31)=>{jThumb.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:id,pointerType:'touch',isPrimary:true,clientX:jTx,clientY:y}));
@@ -644,8 +649,10 @@
       Math.abs(jView.scrollTop-jChat)<=1&&Math.abs(jConv.scrollTop-(jEnd-100))<=1&&!api.state.follow);
     await jDrag(-100);
     check('back down to the newest message: following again ['+jAt()+']',Math.abs(jView.scrollTop-jChat)<=1&&Math.abs(jConv.scrollTop-jEnd)<=1&&api.state.follow);
-    await jDrag(20);await until(()=>!api.state.pollBusy&&!api.state.chat?.busy);await api.readChat();
-    check('a small drag into the history (inside the 32 px that count as near the end) stops following at once, so the poll leaves it there ['+jAt()+']',
+    // The scroll event the strip's own write raises can come after the lift (when the strip no longer drives): sent here
+    // explicitly, it must not judge following again by the looser 32 px rule.
+    await jDrag(20);jConv.dispatchEvent(new w.Event('scroll'));await until(()=>!api.state.pollBusy&&!api.state.chat?.busy);await api.readChat();
+    check('a small drag into the history (inside the 32 px that count as near the end) stops following at once, so the poll leaves it there, even when the drag\'s scroll event comes after the lift ['+jAt()+']',
       Math.abs(jConv.scrollTop-(jEnd-20))<=1&&!api.state.follow);
     await jDrag(jEnd+500);
     const jFirst=el('messages').firstElementChild.getBoundingClientRect(),jBox=jConv.getBoundingClientRect();

@@ -11,7 +11,7 @@ const phoneManager = (() => {
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
   const state = {managers:[], target:null, selected:null, selectionRevision:0, draftRevision:0, page:crypto.randomUUID(),
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
-    refineAbort:null, follow:true, stripDriving:false, scrollIntent:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
+    refineAbort:null, follow:true, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0,
@@ -2080,7 +2080,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell moves nothing under a tap's finger, whenever the browser places its caret (on iOS after the focus event, against the layout as it is then): the box's text keeps its width (m.css: its right padding holds the strip's room until the shell takes it, so nothing rewraps) and, opened by the box's own focus, the box keeps its place on the screen; home (the text box and its buttons at the bottom of the screen) follows once the frame resizes (the keyboard arriving) and is kept as the keyboard, the box or its status change, until a drag or a touch moves away. A finger on one of the text box's buttons holds the shell still until that tap's click (no home keeping, no shell-off on a blur; the click, a cancelled touch or a touch elsewhere lets go), so iOS's click lands on the button touched instead of the keyboard going away; a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back. A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
+  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell moves nothing under a tap's finger, whenever the browser places its caret (on iOS after the focus event, against the layout as it is then): the box's text keeps its width (m.css: its right padding holds the strip's room until the shell takes it, so nothing rewraps) and, opened by the box's own focus, the box keeps its place on the screen; home (the text box and its buttons at the bottom of the screen) follows once the frame resizes (the keyboard arriving) and is kept as the keyboard, the box or its status change, until a drag or a touch moves away. A finger on one of the text box's buttons holds the shell still until that tap's click (no home keeping, no shell-off on a blur; the click, a cancelled touch or a touch elsewhere lets go), so iOS's click lands on the button touched instead of the keyboard going away; a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back (the scroll event its own write raises, arriving after the lift, is not judged again by the looser rule). A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -2151,7 +2151,9 @@ const phoneManager = (() => {
         open=true; convMoved=convMoved || (node === conv && got !== 0); want-=got;
         if (!whole) { carry=want; break; }
       }
-      if (convMoved) followCheck();  // at once, before a poll can act on a stale follow
+      // At once, before a poll can act on a stale follow; the scroll event this write raises comes later (after the lift,
+      // when the strip no longer drives) and must not decide again by the looser rule (the conversation's scroll listener).
+      if (convMoved) { followCheck(); state.stripConvAt=conv.scrollTop; }
       home=Math.abs(view.scrollTop-homeAt()) < 2;
       return open;
     }
@@ -2409,7 +2411,12 @@ const phoneManager = (() => {
     for (const kind of ['touchstart','touchend','wheel','pointerdown']) conversation.addEventListener(kind,intent,{passive:true});
     conversation.addEventListener('keydown',event=>{ if (['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(event.key)) intent(); });
     conversation.addEventListener('touchmove',()=>{ intent(); edgePage(); },{passive:true});
-    conversation.addEventListener('scroll',()=>{ followCheck(); edgePage(); },{passive:true});
+    // A scroll event at exactly the place the thumb strip left the conversation is the strip's own, already judged at
+    // once (stripScroll); the first scroll anywhere else judges following again.
+    conversation.addEventListener('scroll',()=>{
+      if (state.stripConvAt === null || conversation.scrollTop !== state.stripConvAt) { state.stripConvAt=null; followCheck(); }
+      edgePage();
+    },{passive:true});
     // Outdoor glare mode (glare.js) grows the text: a conversation following its newest message keeps following it.
     window.addEventListener('opc-glare',()=>{if (state.follow) { const n=$('conversation'); n.scrollTop=n.scrollHeight; }});
     document.addEventListener('selectionchange',()=>eachTool(call=>{if (call.deferred) paintTool(call);}));
