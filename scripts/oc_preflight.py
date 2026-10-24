@@ -69,7 +69,11 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              else the StageConfiguration's `standing_attachments`, else none. --no-attachments skips the check.
   program  root resolves and carries a program_interface block · StageConfiguration handle resolves
            brief / authority handles resolve (--brief/--authority, else those named on the newest registry row)
-  prior    the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6),
+  shape    NOTES only, never ❌ (the Universal Brief Template [ap:CDRDBM] is every program's default shape): no Brief
+             cites it · `prompt_author` empty with no Brief line saying why · no `test_analyst` cast row with no Brief
+             line saying why. A Pieces line (`Prompt author: …`, `Test analyst: …`) says why, and so does a planner
+             line ("Shape planner: check the spine" or "Shape planner: first").
+  prior   the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6),
              on either backend (a Claude Code row is asked on the Claude host: busy, background waits, a scheduled
              recovery or unknown ownership = not idle), and no OLDER row's session of either backend is still running
   claude   when the Conductor (--model, else a Claude Code newest registry row) or any cast/seats row runs on Claude
@@ -434,6 +438,60 @@ def cast_from_note(note: str) -> list[dict] | None:
     if parse_error:
         raise ValueError(f"the YAML block holding `cast` does not parse ({parse_error})")
     return None
+
+
+def selection_from_note(note: str, key: str) -> list | None:
+    """StageConfiguration → a list selection such as `prompt_author` ([role, …]). None = the key is nowhere readable ·
+    [] = declared but empty/null. A fence that fails to parse is skipped: the field checks above already report it."""
+    import yaml
+
+    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
+        if not re.search(rf"^\s*{re.escape(key)}\s*:", fence, flags=re.M):
+            continue
+        try:
+            doc = yaml.safe_load(fence)
+        except Exception:  # noqa: BLE001
+            continue
+        val = find_yaml_key(doc, key)
+        if isinstance(val, list):
+            return val
+        return [] if val is None else [val]
+    return None
+
+
+# @beacon[
+#   id=oc_preflight@shape_notes,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Universal Brief Template notes, never a ❌: no Brief cites it; an empty prompt_author or no test_analyst cast row with no Brief line saying why (a planner line, "Shape planner: check the spine" or "first", answers both).,
+# ]
+def shape_notes(r: Report, brief_texts: list[str], prompt_author: list | None, cast_rows: list[dict] | None,
+                sc_read: bool) -> None:
+    """The Universal Brief Template [ap:CDRDBM] is every program's default shape: the Brief cites it and fills a Pieces
+    block, one `- ‹Piece›: ‹choice and why›` line per piece. Only the Brief can say why a piece is left out, so these
+    are NOTES: no Brief cites the template; `prompt_author` empty (or absent) with no `Prompt author:` line; no
+    `test_analyst` cast row with no `Test analyst:` line. A planner line ("Shape planner: check the spine", the usual
+    seeding, or "Shape planner: first") answers the last two: those selections are then set by the Conductor's
+    DECISION adopting the planner's proposal."""
+    text = "\n".join(brief_texts)
+    if not re.search(r"\[ap:CDRDBM\]|universal brief template", text, flags=re.I):
+        r.note("no Brief cites the Universal Brief Template [ap:CDRDBM]",
+               "the default for every program: cite it and fill its Pieces block, one line per piece with why")
+    if not sc_read:
+        return
+    planner_line = bool(re.search(r"shape planner[\s*_]*:[\s*_]*(first|check)", text, flags=re.I))
+
+    def says_why(piece: str) -> bool:
+        return planner_line or bool(re.search(rf"^\W*{piece}[\s*_]*:", text, flags=re.I | re.M))
+
+    if not prompt_author and not says_why(r"prompt[ _-]?authors?"):
+        r.note("StageConfiguration prompt_author empty, and no Brief says why",
+               "light workers are the default: select the light roles, or say why in the Pieces block "
+               "(a 'Prompt author:' line, or a shape-planner line)")
+    if not any(row.get("role") == "test_analyst" for row in cast_rows or []) and not says_why(r"test[ _-]?analysts?"):
+        r.note("no test_analyst cast row, and no Brief says why",
+               "on by default above one or two implementers: add the row, or say why in the Pieces block "
+               "(a 'Test analyst:' line, or a shape-planner line)")
 
 
 def claude_route(agent: str) -> tuple[str, str]:
@@ -1187,6 +1245,8 @@ async def run(args: argparse.Namespace) -> int:
             conductor_source = "--conductor-clauses" if args.conductor_clauses else ""
             seats_cfg: dict | None = None
             cast_rows: list[dict] | None = None
+            prompt_author_sel: list | None = None
+            sc_read = False
             seats_read = False
             attachments: list[dict] | None = (
                 None if args.no_attachments
@@ -1255,6 +1315,8 @@ async def run(args: argparse.Namespace) -> int:
                             except ValueError as e:
                                 r.bad("StageConfiguration seats readable", str(e))
                         if ok:
+                            sc_read = True
+                            prompt_author_sel = selection_from_note(sc_note, "prompt_author")
                             try:
                                 cast_rows = cast_from_note(sc_note)
                             except ValueError as e:
@@ -1388,9 +1450,17 @@ async def run(args: argparse.Namespace) -> int:
             if not authority and newest and newest.get("authority"):
                 authority = str(newest["authority"])
                 r.note(f"authority taken from registry row -{int(newest.get('number') or 0):03d}", authority)
+            brief_texts: list[str] = []
             for h in briefs:
                 ok, detail = await resolve_handle(wf, h)
                 (r.ok if ok else r.bad)(f"brief {h} resolves", detail)
+                if ok:
+                    try:
+                        brief_texts.append((await wf.read_note(h))[1])
+                    except Exception:  # noqa: BLE001 — the shape notes below then say less, never more
+                        pass
+            if brief_texts:
+                shape_notes(r, brief_texts, prompt_author_sel, cast_rows, sc_read)
             if authority:
                 ok, detail = await resolve_handle(wf, authority)
                 (r.ok if ok else r.bad)(f"authority {authority} resolves", detail)

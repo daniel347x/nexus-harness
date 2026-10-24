@@ -251,6 +251,40 @@ class Preflight(unittest.TestCase):
         self.assertEqual(fail, 1)                                        # declared, but no seat clause listed
         self.assertIn("❌ seats.seat_clauses given", text)
 
+    def test_selection_from_note(self):
+        note = "```yaml\nstage_configuration:\n  prompt_author: [spec_author, implementer]\n```"
+        self.assertEqual(oc_preflight.selection_from_note(note, "prompt_author"), ["spec_author", "implementer"])
+        self.assertEqual(oc_preflight.selection_from_note("```yaml\nprompt_author: []\n```", "prompt_author"), [])
+        self.assertEqual(oc_preflight.selection_from_note("```yaml\nprompt_author:\n```", "prompt_author"), [])
+        self.assertIsNone(oc_preflight.selection_from_note("```yaml\ncast: []\n```", "prompt_author"))
+
+    def _shape_notes(self, briefs, prompt_author, cast_rows, sc_read=True) -> tuple[int, str]:
+        out, r = io.StringIO(), oc_preflight.Report()
+        with contextlib.redirect_stdout(out):
+            oc_preflight.shape_notes(r, briefs, prompt_author, cast_rows, sc_read)
+        return r.fail, out.getvalue()
+
+    def test_shape_notes(self):
+        analyst = [{"role": "test_analyst", "agent": "quick-ds41-flash", "model": "", "variant": "max"}]
+        fail, text = self._shape_notes(["Run three designers."], [], [])
+        self.assertEqual(fail, 0)                                         # notes only, never a ❌
+        self.assertIn("no Brief cites the Universal Brief Template", text)
+        self.assertIn("prompt_author empty", text)
+        self.assertIn("no test_analyst cast row", text)
+        brief = ("Brief Template [ap:CDRDBM] (Universal Brief Template).\n\nPieces (Universal Brief Template):\n"
+                 "- Prompt author: none (one-line fix; the Conductor writes the prompt)\n"
+                 "- **Test analyst**: off (one implementer)\n")
+        fail, text = self._shape_notes([brief], [], [])
+        self.assertEqual(text, "")                                        # every piece left out is explained
+        for line in ("- Shape planner: first", "- **Shape planner:** check the spine"):
+            fail, text = self._shape_notes([f"[ap:CDRDBM]\n{line}"], None, [])
+            self.assertEqual(text, "", line)                              # the planner's DECISION sets them later
+        fail, text = self._shape_notes(["[ap:CDRDBM]"], ["implementer"], analyst)
+        self.assertEqual(text, "")
+        fail, text = self._shape_notes(["no template here"], [], [], sc_read=False)
+        self.assertIn("no Brief cites", text)
+        self.assertNotIn("prompt_author", text)                           # no StageConfiguration read: no selection notes
+
     def test_check_seats_earlier_form(self):
         fail, text = self._run_check_seats(oc_preflight.seats_from_note("```yaml\nseats:\n  seat_clause: [ap:1ZGEO8]\n```"))
         self.assertEqual(fail, 0, text)
