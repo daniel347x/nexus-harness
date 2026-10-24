@@ -145,8 +145,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
-                       hms, model_ref_str, msg_text, msg_type, oc_create_session, oc_messages, oc_request, oc_sessions,
-                       oc_status, parse_model_ref, profile_target, quick_policy, resolve_sid, split_session_turns)
+                       extract_yaml_block, hms, model_ref_str, msg_text, msg_type, oc_create_session, oc_messages,
+                       oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid,
+                       split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
 from oc_client import OpenCodeError, oc_get, oc_inbox, oc_models  # noqa: E402
@@ -1499,7 +1500,8 @@ def resolve_map(handle: str) -> str:
 
 
 def program_quick_map(program: str | None) -> str | None:
-    """The Project Map a quick program's root names (`policy.map`), for a fork worker's restamp; None when none."""
+    """The Project Map a program root's `policy.map` names, for a fork worker's restamp; None when none. A quick
+    program's, and still its own after the program is promoted in place to the full procedure ([ap:XUWU84])."""
     if not program:
         return None
 
@@ -1507,8 +1509,13 @@ def program_quick_map(program: str | None) -> str | None:
         async with Workflowy() as wf:
             _, note = await wf.read_note(program)
             return note
-    qp = quick_policy(asyncio.run(_read()))
-    m = qp[0].get("map") if qp else None
+    return root_policy_map(asyncio.run(_read()))
+
+
+def root_policy_map(root_note: str) -> str | None:
+    """`policy.map` from a root note's `policy:` block, whatever its profile; None when absent or null."""
+    pol = (extract_yaml_block(root_note or "", "policy") or {}).get("policy")
+    m = pol.get("map") if isinstance(pol, dict) else None
     return str(m).strip() if m not in (None, "", "null") else None
 
 

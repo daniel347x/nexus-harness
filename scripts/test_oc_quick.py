@@ -5,7 +5,8 @@
 
 Covers the bytes oc_quick, oc_launch and oc_seat decide without I/O: the root note (its program_interface row adoptable
 by oc_launch and bindable by its regex; its policy read back by quick_policy; map null when no map is given; quick_state
-with no support runs or history summary yet), the quick ignition (never INIT), main's launch order (fork and fresh start
+with no support runs or history summary yet; a root promoted in place is no longer quick but keeps its registry and
+Project Map), the quick ignition (never INIT), main's launch order (fork and fresh start
 the worker before the Conductor, scouted leaves it to the Conductor), the fork boundary (recorded, or derived when the Manager forks itself), the fork worker's restamp, the Board
 row and the leading-JSON reader.
 """
@@ -106,6 +107,23 @@ class RootNote(unittest.TestCase):
         other = "```yaml\npolicy:\n  profile: minimal\n  working_directory: /x\n```\n"
         self.assertIsNone(oc_common.quick_policy(other))
         self.assertIsNone(oc_common.quick_policy("no yaml at all"))
+
+    def test_a_promoted_root_is_full_and_keeps_its_registry_and_map(self):
+        # Promotion in place ([ap:XUWU84]): the policy fence becomes an ordinary StageConfiguration and quick_state
+        # becomes quick_history; the program_interface fence is untouched.
+        def promote(text):
+            return text.replace("  profile: quick\n", "  profile: minimal\n").replace("quick_state:\n", "quick_history:\n")
+        promoted = promote(note())
+        self.assertIsNone(oc_common.quick_policy(promoted))           # every later launch composes INIT's ignition
+        block = oc_common.extract_yaml_block(promoted, "policy")
+        self.assertEqual(block["policy"]["profile"], "minimal")
+        self.assertIn("quick_history", block)
+        iface, rows = oc_common.registry_from_note(promoted)
+        self.assertEqual((iface["seed"]["kind"], len(rows)), ("quick", 1))
+        oc_launch._sessions_block(promoted)                           # must not raise
+        self.assertEqual(oc_seat.root_policy_map(promoted), "[ap:K8FSEV]")   # a fork start keeps the map cross-check
+        self.assertIsNone(oc_seat.root_policy_map(promote(note(map_handle=None))))
+        self.assertIsNone(oc_seat.root_policy_map("no yaml at all"))
 
 
 class Ignition(unittest.TestCase):

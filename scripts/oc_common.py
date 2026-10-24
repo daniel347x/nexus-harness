@@ -309,7 +309,7 @@ def claude_live_checker():
 #   id=oc_common@quick_policy,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A quick program's root: (policy, quick_state) when the root note's `policy:` block says `profile: quick` (QUICK PROGRAM [ap:XUWU84]), else None. Read by oc_launch (the quick ignition), oc_seat (a fork's Project Map) and the boom.,
+#   comment=A quick program's root: (policy, quick_state) when the root note's `policy:` block says `profile: quick` (QUICK PROGRAM [ap:XUWU84]), else None, so a root promoted in place to the full procedure is not one. Read by oc_launch (the quick ignition); the boom applies the same test.,
 # ]
 def quick_policy(root_note: str) -> tuple[dict, dict] | None:
     """(policy, quick_state) of a QUICK PROGRAM root, or None when the root is not one. Only `profile: quick` counts:
