@@ -74,7 +74,7 @@ button:disabled { opacity: .5; cursor: default; }
 .m-halt-flag { flex: none; font-size: 13px; line-height: 1; }
 .m-halt-flag[hidden] { display: none; }
 .m-manager[data-halted="true"] { border-color: var(--halt-border); }
-#m-halt { margin: 4px 0 2px; padding: 6px 10px; border: 1px solid var(--halt-border); border-radius: 6px; background: var(--halt-bg); color: var(--halt-text); font-size: 14px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+#m-halt { margin: 4px 0 2px; padding: 6px 10px; border: 1px solid var(--halt-border); border-radius: 6px; background: var(--halt-bg); color: var(--halt-text); font-size: 14px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; white-space: pre-line; }
 #m-halt[hidden] { display: none; }
 /* A session viewed read-only from Programs: its own chip first (role, name, ✕); the Manager underneath stays outlined. */
 .m-viewer { max-width: 90%; gap: 5px; padding: 2px 2px 2px 10px; cursor: default; border: 1px solid #78a5eb; background: #1d2431; font-weight: 600; }

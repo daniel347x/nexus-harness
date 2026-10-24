@@ -308,6 +308,27 @@ class LiveTests(unittest.TestCase):
                 self.assertEqual(live['last_retry'], expected)
                 self.assertEqual(live['owner'], 'owned')
 
+    def test_five_hour_recovery_check_is_projected_read_only_beside_its_halt(self):
+        halt = {'status': 'halted', 'generation': 1, 'rate_limit_type': 'five_hour',
+                'resets_at': 1792829400.0, 'authority': 'usage-limit lockout'}
+        check = {'episode_id': '1792829400.000000', 'resets_at': 1792829400.0, 'due_at': 1792829700.0,
+                 'status': 'scheduled', 'recipient': None,
+                 'message_uuid': '22222222-2222-4222-8222-222222222222', 'failure': None, 'sent_at': None}
+        self.host.record.update(quota_halt=halt, quota_recovery_check=check)
+        before = copy.deepcopy(self.host.record)
+        code, _, inventory = self.request('/api/claude/sessions')
+        self.assertEqual(code, 200)
+        row = inventory['sessions'][0]
+        self.assertEqual(row['liveState']['quota_recovery_check'], check)
+        self.assertEqual(row['liveState']['quota_halt'], halt)
+        self.assertEqual(self.host.record, before, 'projection never rewrites the host record')
+        # The same key is projected as-is and bounded like every other observation; never a hold or a second halt.
+        huge = dict(check, failure='x' * (16 * 1024 + 1))
+        live = self.reader._live_state({**before, 'quota_recovery_check': huge})
+        self.assertEqual(live['quota_recovery_check'], {'status': 'detail-limit',
+                         'message': 'Host observation exceeds viewer metadata bound; not inferred.'})
+        self.assertEqual(live['quota_halt'], halt)
+
     def test_u4_t45_background_command_start_time_and_socket_reach_the_session_row(self):
         task = {'task_id': 'bash', 'run_id': 'run1', 'task_type': 'local_bash', 'tool_use_id': 'tool1',
                 'tool_input': {'name': 'Bash', 'command': '🌈' * 2000, 'description': 'd' * 300,

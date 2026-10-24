@@ -213,7 +213,7 @@ def escalation(record, category):
 #   id=opc@ClaudeSupervisor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One incident feed and journaled single continuations after terminal errors or proved exits; a usage-limit lockout halts instead (quota_halt: no continuation, no timer); silence only observes.,
+#   comment=One incident feed and journaled single continuations after terminal errors or proved exits; usage limits halt cleanly, with a separate five-hour Manager notification alarm (never a session recovery); silence only observes.,
 # ]
 class Supervisor:
     def __init__(self, host, clock=time.time, silence_threshold=600):
@@ -224,6 +224,8 @@ class Supervisor:
         self.actions = {}
         self.attention = {}  # (sid, phase) -> one session's failing part of the tick, cleared by its next clean pass
         self.quota_closers, self.quota_close_next = {}, {}  # sid -> close_halted task / next check (clock seconds)
+        from .quota_wake import QuotaWake
+        self.quota_wake = QuotaWake(host, clock)
 
     def incident(self, record, category, handler='retain', source_cursor=None, mids=None,
                  detail=None, attention=False, key=None):
@@ -263,7 +265,7 @@ class Supervisor:
     #   id=opc@Supervisor.result,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One native result: classified, retry marker cleared (any origin once an authorized interrupt ended the turn), incident; a quota halt's interrupted turn becomes halted; a usage-limit lockout terminal error halts instead of scheduling a continue; a capacity error schedules its one continue.,
+    #   comment=Classifies one native result and clears an ended retry; usage-limit results halt rather than continue (five-hour Manager checks are separate), while an ordinary capacity error schedules its one eligible continue.,
     # ]
     def result(self, session, event, cursor, mids, summary):
         interrupted = bool(session.record.get('interrupt_authorized'))
@@ -290,7 +292,7 @@ class Supervisor:
         lockout = (usage_lockout(event.get('rate_limit_info') or session.record.get('last_rate_limit_info'),
                                  self.clock()) if handler == 'wait_continue_once' else None)
         if lockout:
-            # Dan's rule: a usage-limit lockout never schedules a wake-up for its reset. The turn has already ended.
+            # A usage-limit turn halts; the separate five-hour Manager notice is not a continuation of it.
             self.quota_halt(session, lockout, cursor, mids=mids, interrupt=False)
             return
         if handler == 'wait_continue_once' and not background and mids and all(self.store.get('receipts', session.sid, m) for m in mids):
@@ -311,14 +313,15 @@ class Supervisor:
     #   id=opc@Supervisor.quota_halt,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Usage-limit lockout (usage_lockout): records quota_halt on the session (type, reset, authority), one alert_no_retry incident for Dan, cancels any scheduled recovery, and (mid-retry) ends the turn through the host's own authorized interrupt instead of sleeping to the reset. Never a guard: Send, interrupt, close, resume and restart all stay open.,
+    #   comment=Records a usage-limit halt and alert, cancels generic recovery and interrupts the retry; five_hour also arms the independent reset+300s Manager check. No session continuation or native alarm; operator Send/close/resume/restart remain open.,
     # ]
     def quota_halt(self, session, lockout, cursor, *, mids=None, interrupt=True):
         """Halt this session for a usage-limit lockout. ``interrupt`` (the native retry is sleeping toward the reset):
         the host's authorized interrupt ends the turn, and ``result`` then marks it halted. Otherwise the turn already
-        ended (a terminal error) and it is halted now. Either way nothing is scheduled: the operator's next Send,
-        resume or reconnect is the only way it runs again, as a new generation on whatever login is current."""
+        ended (a terminal error) and it is halted now. No continuation is scheduled for this session. A five-hour
+        halt arms a separate Manager recovery-check notice, which coordinates current work rather than replaying it."""
         record = session.record
+        self.quota_wake.arm(rate_limit_type=lockout['rate_limit_type'], resets_at=lockout.get('resets_at'), record=record)
         halt = quota_halt_active(record)
         status = (halt or {}).get('status')
         unfinished = status == 'failed' or status == 'interrupting'
@@ -339,13 +342,17 @@ class Supervisor:
         resets = lockout.get('resets_at')
         when = (datetime.fromtimestamp(resets).astimezone().isoformat(timespec='minutes')
                 if resets is not None else 'unknown')
+        five_hour = str(lockout['rate_limit_type']).startswith('five_hour')
+        next_action = ('the Manager coordinates five-hour recovery after reset + five minutes' if five_hour
+                       else 'nothing resumes it automatically')
         authority = (f"usage-limit lockout: {lockout['rate_limit_type']}, resets {when} (host quota halt: the turn "
-                     'ends now; nothing resumes it automatically)')
+                     f'ends now; {next_action})')
         incident = (self.store.get('incidents', session.sid, retry_halt['incident_id'])
                     if retry_halt and retry_halt.get('incident_id') else None)
         if incident is None:
             incident = self.incident(record, 'quota_halt', 'alert_no_retry', cursor, mids, {
-                **lockout, 'reason': authority, 'automatic_continuation': 'none: no recovery, no timer at the reset',
+                **lockout, 'reason': authority, 'automatic_continuation': (
+                    'none for this session; separate five-hour Manager check' if five_hour else 'none: no recovery, no timer at the reset'),
                 'queued_inputs': 'cancelled with the turn (their texts stay in the receipts)' if interrupt else None,
                 'way_back': 'a Send, oc_seat resume or a pane reconnect starts a new generation on the current login'},
                 attention=True)
@@ -619,6 +626,7 @@ class Supervisor:
     async def tick(self):
         await self.host.lifecycle_tick()
         now = self.clock()
+        self.quota_wake.tick(now)
         for session in list(self.host.sessions.values()):
             try:
                 self.observe_silence(session, now)

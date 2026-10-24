@@ -1,4 +1,4 @@
-"""Usage-limit lockout (Dan's rule, 2026-10-22): the host ends the turn, halts the session, never wakes it at the reset.
+"""Usage-limit lockout: clean session halt, plus one independent five-hour Manager check (2026-10-24 ruling).
 
 The fixture CLI replays the real frames of that lockout (a rejected five_hour window, one 429 api_retry sleeping to the
 reset, and 2.1.300's aborted_streaming result on interrupt). Fixture waits are test budgets only."""
@@ -69,7 +69,7 @@ def incidents(host, category):
 
 
 @pytest.mark.parametrize("role,text", [("worker", "lockout"), ("conductor", "lockout-wake"), ("Manager", "lockout")])
-def test_lockout_ends_the_turn_halts_and_closes_never_wakes(tmp_path, role, text):
+def test_lockout_ends_the_turn_halts_and_closes_without_session_recovery(tmp_path, role, text):
     async def scenario():
         host, session, clock = await setup(tmp_path, role=role)
         try:
@@ -90,7 +90,7 @@ def test_lockout_ends_the_turn_halts_and_closes_never_wakes(tmp_path, role, text
             [incident] = incidents(host, "quota_halt")
             assert incident["handler"] == "alert_no_retry" and incident["escalation"]["target"] == "Dan"
             assert incident["incident_id"] in record["pending_escalations"]
-            # Nothing ever schedules a continuation, recovery or wake-up: not now, not at the reset, not after it.
+            # No generic continuation or per-session recovery; five-hour Manager checks are separate host records.
             stdin = host.store.path(sid, 1, "stdin").read_bytes()
             clock[0] += 30 * 86400
             for _ in range(5):
@@ -385,3 +385,366 @@ def test_seat_wait_on_a_halted_worker_needs_attention(tmp_path, record):
 def test_seat_phase_of_a_resumed_generation_is_not_halted():
     record = halted_record() | {"generation": 2, "owner": "host", "state": "ready", "pending_escalations": []}
     assert oc_claude.seat_phase(record, receipt={"completed": True})[0] == "done"
+
+
+# ------------------------------------------------------------------- reset+300s Manager notice (inert CLI/fake clock)
+
+async def launch_fixture(host, tmp_path, role="Manager", **labels):
+    row = await host.launch(native_uuid=str(uuid.uuid4()), cwd=str(tmp_path), model="haiku", effort="low",
+                            system_prompt="fixture", role=role, labels=labels)
+    session = host.sessions[row["native_uuid"]]
+    await until(lambda: session.record.get("initialized") and not session.record.get("setting_control_pending"))
+    return session
+
+
+async def quota_tick(host):
+    await host.supervisor.tick()
+    await asyncio.gather(*host.supervisor.quota_wake.tasks.values())
+    await asyncio.sleep(.02)
+
+
+async def notice_sent(host):
+    for _ in range(100):  # fixture observation budget, never a product delivery deadline
+        await quota_tick(host)
+        checks = host.store.records("quota_checks")
+        if checks and all(e["status"] == "sent" for e in checks):
+            return checks
+    raise AssertionError(host.store.records("quota_checks"))
+
+
+def input_lines(host, sid, generation=1):
+    return [json.loads(x) for x in host.store.path(sid, generation, "stdin").read_bytes().splitlines()
+            if json.loads(x)["type"] == "user"]
+
+
+def test_one_0338_halt_notifies_current_manager_at_0415_and_later_episode_rearms(tmp_path):
+    async def scenario():
+        host, conductor, clock = await setup(tmp_path)
+        try:
+            # 2026-10-24 03:38 EDT halt; structured reset 04:10, NOT five hours after detection.
+            reset = 1792829400
+            clock[0] = reset - 32 * 60
+            manager = await launch_fixture(host, tmp_path)
+            mid = await held(conductor)
+            frame(conductor, {"type": "rate_limit_event", "rate_limit_info": {**REAL, "resetsAt": reset}})
+            frame(conductor, {"type": "result", "uuid": "quota-terminal", "is_error": True,
+                               "result": "You've hit your session limit", "user_message_uuid": mid, "result_index": 0})
+            await halted(host, conductor)
+            [episode] = host.store.records("quota_checks")
+            assert episode["due_at"] == reset + 300 and episode["detected_at"] == reset - 32 * 60
+            assert not host.store.records("recoveries")
+            # Other halts/late doorbells and a real guard pause coalesce in that SAME record/UUID.
+            host.supervisor.quota_wake.arm(rate_limit_type="five_hour", resets_at=reset,
+                                           record={**conductor.record, "generation": 2})
+            await host.dispatch({"method": "quota_pause", "params": {"rate_limit_type": "five_hour",
+                                 "resets_at": reset, "program": "[ap:GUARD]", "role": "worker"}})
+            clock[0] = reset + 299
+            await quota_tick(host)
+            assert input_lines(host, manager.sid) == []
+            clock[0] = reset + 300
+            [sent] = await notice_sent(host)
+            [notice] = input_lines(host, manager.sid)
+            assert notice["uuid"] == episode["message_uuid"]
+            text = notice["message"]["content"]
+            assert "AUTOMATED FIVE-HOUR RECOVERY CHECK" in text and "not a new message from Dan" in text
+            assert "[ap:T1TNT3]" in text and "[ap:TEUN9Y]" in text and conductor.record["execution_id"] in text
+            assert "EVERY in-flight" in text and "postcondition" in text and "newer input" in text
+            assert "[ap:GUARD]" in text and sent["recipient"] == manager.record["execution_id"]
+            assert conductor.sid not in host.sessions and host.state(conductor.sid)["generation"] == 1
+            # A duplicate observation AFTER delivery never produces another notice.
+            host.supervisor.quota_wake.arm(rate_limit_type="five_hour", resets_at=reset, record=conductor.record)
+            for _ in range(3):
+                await quota_tick(host)
+            assert len(input_lines(host, manager.sid)) == 1
+            # Another actual window later that night is another episode, not a lifetime one-shot.
+            next_reset = reset + 5 * 3600
+            clock[0] = next_reset - 60
+            host.supervisor.quota_wake.arm(rate_limit_type="five_hour", resets_at=next_reset, record=conductor.record)
+            clock[0] = next_reset + 300
+            checks = await notice_sent(host)
+            assert len(checks) == 2 and len(input_lines(host, manager.sid)) == 2
+            assert len({e["message_uuid"] for e in checks}) == 2
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("saved_status", ["scheduled", "preparing", "sending"])
+def test_alarm_does_not_hold_close_restart_or_busy_and_survives_host_restart(tmp_path, saved_status):
+    async def scenario():
+        from claude_headless.host import Host
+        from claude_headless.restart import partition_unsettled
+        from oc_backend import seat_busy
+        from test_claude_headless_host import auth, builder
+        host, manager, clock = await setup(tmp_path, role="Manager")
+        root = host.root
+        try:
+            clock[0] = NOW
+            # A real native halt; a pending alarm must never keep its process or old login open.
+            await manager.send(str(uuid.uuid4()), "lockout", "ORIGINAL")
+            await halted(host, manager)
+            record = host.state(manager.sid)
+            [episode] = host.store.records("quota_checks")
+            assert record["quota_recovery_check"]["status"] == "scheduled"
+            assert not record.get("pending_recovery") and not record.get("pending_message_uuids")
+            assert partition_unsettled([record])[0] == [] and not seat_busy(record)
+            assert manager.sid not in host.sessions
+            # A host can also stop after selection/preparation or the durable pre-Send row, before Send admission.
+            host.supervisor.quota_wake.save(episode, status=saved_status, recipient=record["execution_id"])
+        finally:
+            await cleanup(host)
+        # Reopen the same durable store: no native session holds the pending timer.
+        host = Host(root, tmp_path / "reopened.sock", builder, auth, clock=lambda: clock[0])
+        try:
+            assert host.store.records("quota_checks")[0]["message_uuid"] == episode["message_uuid"]
+            assert not host.sessions
+            clock[0] = episode["due_at"]
+            [sent] = await notice_sent(host)
+            assert sent["recipient"] == record["execution_id"]
+            resumed = host.state(manager.sid)
+            assert resumed["generation"] == 2
+            assert len(input_lines(host, manager.sid, 2)) == 1
+        finally:
+            await cleanup(host)
+        host = Host(root, tmp_path / "again.sock", builder, auth, clock=lambda: clock[0] + 60)
+        try:
+            for _ in range(3):
+                await quota_tick(host)
+            assert not host.sessions and host.state(manager.sid)["generation"] == 2
+            assert len(input_lines(host, manager.sid, 2)) == 1
+            assert host.store.records("quota_checks")[0]["status"] == "sent"
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_notice_selects_new_current_manager_and_steers_a_busy_turn_lost_reply_is_not_resent(tmp_path):
+    async def scenario():
+        host, older, clock = await setup(tmp_path, role="Manager")
+        try:
+            clock[0] = NOW
+            newer = await launch_fixture(host, tmp_path)
+            older.update(last_input_at=NOW - 100)
+            newer.update(last_input_at=NOW)
+            await held(newer)  # already doing work: notice must use steer, not wait for idle
+            wake = host.supervisor.quota_wake
+            episode = wake.arm(rate_limit_type="five_hour", resets_at=NOW + 60, program="[ap:P]")
+            original = newer.send
+            calls = []
+            async def lost_reply(*args, **kwargs):
+                calls.append((args, kwargs))
+                await original(*args, **kwargs)
+                raise ConnectionError("inert lost Send response")
+            newer.send = lost_reply
+            clock[0] = episode["due_at"]
+            [sent] = await notice_sent(host)
+            assert len(calls) == 1 and calls[0][1]["steer"] is True
+            assert sent["recipient"] == newer.record["execution_id"]
+            receipt = host.store.get("receipts", newer.sid, sent["message_uuid"])
+            assert receipt["kind"] == "steer" and receipt["turn_open_at_send"] is True
+            assert input_lines(host, older.sid) == []
+            assert len(input_lines(host, newer.sid)) == 2  # held input and one notice
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_uncertain_admitted_notice_survives_restart_without_duplicate_or_new_recipient(tmp_path):
+    async def scenario():
+        from claude_headless.host import Host
+        from test_claude_headless_host import auth, builder
+        host, manager, clock = await setup(tmp_path, role="Manager")
+        root = host.root
+        try:
+            wake = host.supervisor.quota_wake
+            episode = wake.arm(rate_limit_type="five_hour", resets_at=NOW + 60, program="[ap:P]")
+            # Exact admission was retained but delivery could have happened without its echo.
+            wake.save(episode, recipient=manager.record["execution_id"], status="sending", submitted="inert")
+            host.store.put("receipts", manager.sid, {"message_uuid": episode["message_uuid"],
+                "generation": 1, "original": "inert", "submitted": "inert", "status": "uncertain",
+                "written": True, "acknowledged": False}, episode["message_uuid"])
+        finally:
+            await cleanup(host)
+        host = Host(root, tmp_path / "reopened.sock", builder, auth, clock=lambda: episode["due_at"])
+        try:
+            newer = await launch_fixture(host, tmp_path)
+            for _ in range(3):
+                await quota_tick(host)
+            [problem] = host.store.records("quota_checks")
+            assert problem["status"] == "delivery_problem" and "never resent" in problem["failure"]
+            assert problem["recipient"] == manager.record["execution_id"]
+            assert input_lines(host, newer.sid) == []
+            assert len(host.store.receipts(manager.sid)) == 1
+            # A late exact echo/receipt resolves the problem without new input.
+            receipt = host.store.get("receipts", manager.sid, episode["message_uuid"])
+            host.store.put("receipts", manager.sid, {**receipt, "acknowledged": True}, episode["message_uuid"])
+            await notice_sent(host)
+            assert input_lines(host, newer.sid) == []
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_missing_manager_or_reset_is_visible_no_weekly_alarm_no_guessed_deadline(tmp_path):
+    async def scenario():
+        host, worker, clock = await setup(tmp_path, role="worker")
+        try:
+            wake = host.supervisor.quota_wake
+            assert wake.arm(rate_limit_type="seven_day", resets_at=NOW + 60, record=worker.record) is None
+            unknown = wake.arm(rate_limit_type="five_hour", resets_at=None, record=worker.record)
+            assert unknown["status"] == "delivery_problem" and unknown["due_at"] is None
+            episode = wake.arm(rate_limit_type="five_hour", resets_at=NOW + 60, program="[ap:P]")
+            clock[0] = episode["due_at"]
+            await quota_tick(host)
+            assert wake.for_record({**worker.record, "quota_halt": {"rate_limit_type": "five_hour", "resets_at": None}})["status"] == "delivery_problem"
+            [problem] = [e for e in host.store.records("quota_checks") if e["due_at"]]
+            assert "no registered Manager" in problem["failure"]
+            manager = await launch_fixture(host, tmp_path)
+            clock[0] += 30  # delivery availability observation cadence, not a new reset
+            for _ in range(10):
+                await quota_tick(host)
+            [notice] = input_lines(host, manager.sid)
+            assert notice["uuid"] == episode["message_uuid"]
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_new_manager_during_reconnect_and_late_halt_evidence_win_before_send(tmp_path):
+    async def scenario():
+        host, old, clock = await setup(tmp_path, role="Manager")
+        try:
+            wake = host.supervisor.quota_wake
+            episode = wake.arm(rate_limit_type="five_hour", resets_at=NOW + 60, program="[ap:EARLY]")
+            old.update(last_input_at=NOW)
+            reconnect = host.reconnect
+            newer = []
+            async def moved_during_reconnect(**kwargs):
+                result = await reconnect(**kwargs)
+                if not newer:
+                    newest = await launch_fixture(host, tmp_path)
+                    newest.update(last_input_at=NOW + 10)
+                    newer.append(newest)
+                    wake.arm(rate_limit_type="five_hour", resets_at=NOW + 60, program="[ap:LATE]")
+                return result
+            host.reconnect = moved_during_reconnect
+            clock[0] = episode["due_at"]
+            [sent] = await notice_sent(host)
+            assert sent["recipient"] == newer[0].record["execution_id"]
+            assert input_lines(host, old.sid) == []
+            [notice] = input_lines(host, newer[0].sid)
+            assert "[ap:EARLY]" in notice["message"]["content"] and "[ap:LATE]" in notice["message"]["content"]
+            assert {r["program"] for r in sent["affected"]} == {"[ap:EARLY]", "[ap:LATE]"}
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_isolated_notice_then_manager_steer_reconciles_interrupted_and_finished_worker(tmp_path):
+    """Deterministic role drivers, inert native pipes: no paid model inference or real quota exhaustion."""
+    async def scenario():
+        host, conductor, clock = await setup(tmp_path, role="conductor")
+        try:
+            manager = await launch_fixture(host, tmp_path)
+            interrupted = await launch_fixture(host, tmp_path, role="worker")
+            finished = await launch_fixture(host, tmp_path, role="worker")
+            finished_mid = str(uuid.uuid4())
+            await finished.send(finished_mid, "finished work already landed", "finished work already landed")
+            await until(lambda: host.store.get("receipts", finished.sid, finished_mid)["completed"])
+            for session in (conductor, interrupted):
+                mid = await held(session)
+                frame(session, {"type": "rate_limit_event", "rate_limit_info": {**REAL, "resetsAt": NOW + 3600}})
+                frame(session, {"type": "result", "uuid": str(uuid.uuid4()), "is_error": True,
+                    "result": "You've hit your session limit", "user_message_uuid": mid, "result_index": 0})
+                await halted(host, session)
+            [episode] = host.store.records("quota_checks")
+            clock[0] = episode["due_at"]
+            [sent] = await notice_sent(host)
+            notice = host.store.get("receipts", manager.sid, sent["message_uuid"])
+            assert "[ap:T1TNT3]" in notice["submitted"]
+            # Inert Manager driver follows the notice: current Conductor receives one NEW recovery steer.
+            resumed = await host.resume_snapshot(conductor.sid)
+            current = host.sessions[conductor.sid]
+            await until(lambda: current.record.get("initialized") and not current.record.get("setting_control_pending"))
+            steer_mid = str(uuid.uuid4())
+            text = "Reconcile every in-flight worker under [ap:T1TNT3]; continue quota-only work and re-arm waits."
+            await host.dispatch({"method": "steer", "params": {"execution_id": resumed["execution_id"],
+                "generation": resumed["generation"], "mid": steer_mid, "submitted": text, "original": text}})
+            await until(lambda: host.store.get("receipts", current.sid, steer_mid)["completed"])
+            # Inert Conductor driver collects the successful result instead of duplicating that worker.
+            assert host.store.get("receipts", finished.sid, finished_mid)["completed"]
+            assert len(input_lines(host, finished.sid)) == 1 and finished.record["generation"] == 1
+            worker_row = await host.resume_snapshot(interrupted.sid)
+            worker = host.sessions[interrupted.sid]
+            await until(lambda: worker.record.get("initialized") and not worker.record.get("setting_control_pending"))
+            worker_mid = str(uuid.uuid4())
+            await worker.send(worker_mid, "continue the same interrupted piece after checking its receipts",
+                              "continue the same interrupted piece after checking its receipts")
+            await until(lambda: host.store.get("receipts", worker.sid, worker_mid)["completed"])
+            assert worker_row["generation"] == 2 and len(input_lines(host, worker.sid, 2)) == 1
+            assert len(host.store.sessions()) == 4 and len(input_lines(host, manager.sid)) == 1
+            assert not host.store.records("recoveries")  # no blind/generic or direct timer-driven worker restart
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_millisecond_and_whole_second_five_hour_family_frames_coalesce(tmp_path):
+    async def scenario():
+        host, worker, clock = await setup(tmp_path, role="worker")
+        try:
+            wake = host.supervisor.quota_wake
+            epoch = 1792829400
+            first = wake.arm(rate_limit_type="five_hour", resets_at=epoch, record=worker.record)
+            second = wake.arm(rate_limit_type="five_hour_future", resets_at=epoch * 1000 + 123, program="[ap:GUARD]")
+            assert first["episode_id"] == second["episode_id"] and first["message_uuid"] == second["message_uuid"]
+            assert len(host.store.records("quota_checks")) == 1 and second["due_at"] == epoch + 300
+            own_reset = epoch + .123
+            summary = wake.for_record({**worker.record, "quota_halt": {
+                "rate_limit_type": "five_hour_future", "resets_at": own_reset}})
+            assert summary["episode_id"] == first["episode_id"] and summary["resets_at"] == own_reset
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_notice_prepares_without_waiting_and_released_receipt_is_delivery_problem(tmp_path):
+    async def scenario():
+        host, manager, clock = await setup(tmp_path, role="Manager")
+        try:
+            wake = host.supervisor.quota_wake
+            episode = wake.arm(rate_limit_type="five_hour", resets_at=NOW + 60, program="[ap:P]")
+            manager.update(setting_control_pending=True)
+            clock[0] = episode["due_at"]
+            await quota_tick(host)
+            [preparing] = host.store.records("quota_checks")
+            assert preparing["status"] == "preparing" and input_lines(host, manager.sid) == []
+            assert all(t.done() for t in wake.tasks.values())  # no host observer sleeping until readiness
+            manager.update(setting_control_pending=False)
+            # A dead-generation input released by reconnect is terminal even when its old status is still accepted.
+            host.store.put("receipts", manager.sid, {"message_uuid": episode["message_uuid"], "status": "accepted",
+                "generation": 1, "released_by_reconnect": {"effects": "uncertain"}}, episode["message_uuid"])
+            await quota_tick(host)
+            [problem] = host.store.records("quota_checks")
+            assert problem["status"] == "delivery_problem" and "never resent" in problem["failure"]
+            assert input_lines(host, manager.sid) == [] and len(host.store.receipts(manager.sid)) == 1
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_weekly_halt_still_arms_nothing_and_claims_no_five_hour_recovery(tmp_path):
+    async def scenario():
+        host, session, clock = await setup(tmp_path, role="worker")
+        try:
+            mid = await held(session)
+            frame(session, {"type": "rate_limit_event", "rate_limit_info": {**REAL, "rateLimitType": "seven_day"}})
+            frame(session, {"type": "result", "uuid": "weekly-limit", "is_error": True,
+                            "result": "You've hit your weekly limit", "user_message_uuid": mid, "result_index": 0})
+            halt = await halted(host, session)
+            assert "nothing resumes it automatically" in halt["authority"]
+            assert "five-hour" not in halt["authority"]
+            assert not host.store.records("quota_checks") and not host.store.records("recoveries")
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())

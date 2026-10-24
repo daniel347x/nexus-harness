@@ -6,7 +6,7 @@ inference, native tools/retries and transcripts. The host adds **no execution/co
 deadline**. It neither purchases usage nor logs in/upgrades. U04 adds one journaled recovery
 `continue` only after an explicit terminal capacity error or proved missing-result process
 exit, never during native retries or because of silence, and never after a usage-limit lockout
-([halt](#usage-limit-lockout-halted-never-woken-at-the-reset)). The U05/U06 viewer/guarded Manager Send
+([halt](#usage-limit-lockout-halted-never-resumed-automatically)). The U05/U06 viewer/guarded Manager Send
 are implemented separately; operator activation/whole-result/ergonomics remain gates. Seats are started
 by the oc_* scripts through `scripts/oc_claude.py` ([Seats](#seats-through-the-oc_-scripts-u1a)).
 
@@ -78,6 +78,8 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
 | `steer` | Same params and idempotency as `send`, accepted **while the session's own turn runs**: the ordinary user line (no `priority`, the native default `"next"`), which Claude Code queues and hands to the model at its next tool step in the same turn (if the turn ends first, it starts the next turn). A steer reaches a busy Claude session at its next tool step; one long-running command delays it until that command ends. Only the open-turn refusal is waived, and with it a native API retry inside that turn (Claude Code holds the queued line through the retry; the turn's `last_retry`/`last_rate_limit_info` evidence is kept): generation, ready, stdout EOF, settings and recovery gates all hold (an open escalation is recorded on the receipt, never a refusal), and an ordinary `send` still waits out a retry; a pending permission request is not a blocker. Receipt `kind:"steer"`, `turn_open_at_send`, and two moments: `queued` (native `command_lifecycle queued`) and `delivered` (its exact replay echo, which arrives only when the model receives it; `acknowledged` too). One result may name it beside the input whose turn it joined (`completed`). An interrupt's `cancel_queued` before delivery makes it `cancelled` and releases it; a process that ends first makes it `uncertain`. Never resent: a lost reply is answered from this receipt. `priority:"now"` is deliberately not used (it ends the turn and cancels a pending permission request). |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
+| `quota_pause` | Real launch-guard pause only: `rate_limit_type:"five_hour"`, structured numeric `resets_at`, optional `program`, `socket_handle`, `role` → coalesced durable recovery-check episode. Never called by preflight/dry-run/usage reads. |
+| `quota_checks` | `{}` → durable five-hour episodes and their exact notification UUID, recipient, deadline and delivery status; read-only inspection, no Send/replay. |
 | `state`, `list` | `state`: `execution_id`, any session at any age; it also answers `last_synthetic_result`, the newest background result (a wake-up turn's last word, which may also name an absorbed input; null when none), read from its own row. `list` answers by default the sessions whose most recent turn (last output, input, generation start or first launch) is within the last **two weeks** (`LIST_WINDOW_DAYS`, health `list_window_days`), plus every live or busy one regardless of age (owner not proved gone, an input awaiting its result, a pending recovery); a record with no timestamp is never taken for old. `all: true` answers everything, `window_days: N` another window, `execution_ids` exactly those ids at any age (ask for an older session by id). `summary: true` omits the bulky detail fields `LIST_SUMMARY_OMITS` (launch argv/paths, tool/MCP lists, effective-settings dumps; the row says `summary: true`; records carry no result copies); `socket` (same AP core) narrows. Unknown parameters and malformed values are ignored and callers re-filter (an older host answers every full record). Whole-inventory checks pass `all` (the guarded restart, prefix resolution, registry/seal/launch checks, `socket` listings); the pane sidebar and the quota/busy lines use the default. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
 | `get_context_usage` | Operator read: exact `execution_id` + current integer `generation`; asks that owned native process for context and applies its role/profile/launch target. Python `await client.context(execution_id,generation)` is the same call. No transcript/catalog/cumulative fallback. |
@@ -270,10 +272,19 @@ continuation acts on stale context. `Supervisor.schedule` withholds it (`recover
 and `Supervisor.consider_recovery` cancels one scheduled earlier. Dan's next Send reconnects the Manager.
 Conductors, seats and workers keep the one journaled automatic continuation.
 
-### Usage-limit lockout: halted, never woken at the reset
+The one exception is a notification, not a continuation: for a **five-hour** usage-limit episode the host
+sends the current Manager one labelled automated recovery check at the structured reset + 300 s
+(*Five-hour recovery check* below). It carries no original input, reconnects only the current Manager if needed,
+and carries Dan's standing quota-only recovery authorization [ap:TEUN9Y]; it asks the Manager to inspect current
+work and coordinate Conductors at existing program authority.
+Generic crash, interrupt, restart and weekly-window Manager continuations stay banned.
 
-Dan's rule (2026-10-22): when the account is out of its usage window, nothing sleeps until the reset
-and nothing is scheduled to wake there. The signature (`supervision.usage_lockout`) is Claude Code's own
+### Usage-limit lockout: halted, never resumed automatically
+
+Dan's rule (2026-10-22): when the account is out of its usage window, no session sleeps until the reset
+and no session is scheduled to wake or continue there. The only scheduled action is the separate five-hour
+Manager recovery check below — one new Manager message, never a blind session continuation; weekly windows have no such
+notice. The signature (`supervision.usage_lockout`) is Claude Code's own
 `rate_limit_event` `rate_limit_info`: `status:"rejected"`, a usage-window `rateLimitType` (`five_hour`,
 `seven_day`, `seven_day_opus`, `seven_day_sonnet`, `seven_day_overage_included`, `overage`, or a newer
 `five_hour…`/`seven_day…` window), no overage in use (`isUsingOverage` not true) or available
@@ -284,12 +295,14 @@ carries no rejected window and keeps the unbounded native retry of the launch pr
 1. The host records `quota_halt` on the session (`status`, `rate_limit_type`, `resets_at`, `authority`,
    `attempts`) and raises one `quota_halt` incident (`alert_no_retry`, escalation target Dan; its
    detail names the reset and the way back). A still-scheduled recovery of the session is cancelled.
+   A `five_hour` halt also arms the Manager recovery check below, coalesced by that structured reset.
 2. Mid-retry it ends the turn through its own correlated `interrupt` control (no signal), authority
    `usage-limit lockout: <type>, resets <time> …`, `cancel_queued:true` (queued inputs are cancelled;
    their texts stay in their receipts). A failed interrupt (`quota_halt_interrupt_failed`) is tried
    again on a later retry frame, at most 3 times; any operator interrupt also ends it.
 3. The interrupted result marks it `halted`. No recovery, crash recovery or `continue` is ever
-   scheduled for a halted generation (`recovery_withheld` / `quota_halt_missing_result` incidents).
+   scheduled for a halted generation (`recovery_withheld` / `quota_halt_missing_result` incidents);
+   the Manager recovery check is a notification, not one.
 4. Every few seconds the supervisor closes a halted process's input once it is provably idle (the
    operator-close holds, plus no wake-up due; an unknown task level is read back first exactly as
    the guarded restart does): `close_reason:"quota_halt"`, status `closing` → `closed`. A background
@@ -304,7 +317,8 @@ carries no rejected window and keeps the unbounded native retry of the launch pr
    `quota_halt` escalation. Nothing here refuses Send, interrupt, close, resume or the guarded restart.
 
 `oc_seat wait`/`oc.sh claude wait` report a halted session as needs attention (exit 4) with one
-`⛔ HALTED: Max usage limit reached (…, resets HH:MM)` line; `info` and `oc.sh sessions` show the same.
+`⛔ HALTED: Max usage limit reached (…, resets HH:MM)` line, naming the five-hour Manager check's state
+when the record carries one and the valid follow-up command; `info` and `oc.sh sessions` show the same.
 
 `recoveries(execution_id?:ID)` returns durable `recovery_id,incident_cursor,source_message_uuids,
 reason,due_at,delay_basis,action_uuid,submitted,status,original_replay:false,effects`.
@@ -322,6 +336,53 @@ so does work a live owner may still be doing (an input its own turn may still an
 background tasks, a native retry); a proved-gone owner, or inputs an earlier generation accepted,
 never do. It does not release the inputs (`release_input` does, and dispositions the recovery with
 them); acknowledgement never blindly cancels/replays an uncertain send.
+
+### Five-hour recovery check: one Manager notice, not a session wake
+
+Dan's 2026-10-24 ruling adds one narrow exception to "a Manager is never continued": after a **five-hour**
+usage-limit episode the host sends the current registered Manager one clearly labelled automated recovery
+check at the structured reset + **300 s**. It is a new request to inspect current work and coordinate
+Conductors, not a replay of the interrupted turn; only its Manager recipient may be reconnected automatically.
+No Conductor or worker is independently resumed by the timer. Weekly (`seven_day…`) windows,
+any other window type, an ordinary capacity 429/529, a crash, an interrupt and a host restart keep the
+existing rule: no Manager continuation.
+
+`quota_wake.QuotaWake` owns one durable episode per reported five-hour reset, normalized to its epoch second
+so seconds/milliseconds fields coalesce (`quota_checks`, independent
+of any native session). `Supervisor.quota_halt` arms it for an observed `five_hour…` halt and coalesces every
+session reporting that same reset, recording each one's program/execution/socket/role and source
+(`quota_halt`). A **real** five-hour refusal from `oc_backend.quota_guard` during a genuine launch arms the
+same episode (`quota_pause`; source `launch_guard`), so a program paused at the 95% guard also gets the
+check. Reading usage, `prepare`, `info`, a dry run, a preflight or any read-only admission arms nothing. A
+structured reset that is genuinely absent is reported, never guessed: the halt stands and no deadline is
+invented.
+
+The episode is `scheduled` when armed and its only deadline is `due_at = resets_at + 300` s. At due time the
+supervisor selects the current Manager by actual input recency (then launch time), reuses a live owner or
+reconnects that exact conversation when its process had ended, waits for native initialization with no
+pending settings control, and steers the notice through the ordinary journaled Send path (an open turn
+receives it at its next tool step; an idle one starts a turn). Statuses are `scheduled` → `preparing` →
+`sending` → `sent`, or `delivery_problem` with the reason; preparation is re-checked each tick and a failed
+pre-admission delivery attempt is retried on a later tick after 30 s. An admitted but uncertain Send is never replayed. The message starts
+`AUTOMATED FIVE-HOUR RECOVERY CHECK — not a new message from Dan.`,
+names the affected sessions and carries **[ap:T1TNT3]**, to be read only on this notification: reconcile
+current registries, ConductorState, successors and newer rulings; leave completed work and unrelated human
+HALTs alone; steer each current quota-paused Conductor once to reconcile every in-flight assignment; recover
+Manager-direct unfinished work; never duplicate a worker or repeat an uncertain mutation without inspecting
+its live postcondition; report briefly. It carries no original input and changes no cast, model or program authority.
+
+The alarm is bookkeeping, not session work: it is not a `pending_recovery`, escalation, busy marker,
+settlement hold or close/restart refusal, it keeps no session busy, and it survives closing every halted
+process and a host restart with its status and recipient. Delivery uses one retained `message_uuid` through
+the ordinary durable receipt: after a lost reply the host reads that receipt again
+(acknowledged/started/completed → `sent`; uncertain, cancelled, withheld or a proved-gone owner →
+`delivery_problem`) and never makes a second semantic Send. `state`/`list` expose the read-only
+`quota_recovery_check` of a record's own `five_hour` halt — `episode_id`, `resets_at`, `due_at`, `status`,
+`recipient`, `message_uuid`, `failure?`, `sent_at?` — associated by that halt's reset; `quota_checks` lists
+episodes and health reports `five_hour_recovery_check: 1` (a guard-only pause has no halted row to carry
+it). The pane appends the notice's own line to the halt text (banner, row hover and glance): *Manager
+recovery check due at …*, *sent*, or *delivery problem …*. Ordinary Send, `oc_seat resume`, interrupt,
+close and the guarded restart are unchanged; the notice adds no gate.
 
 Launch/control models are `haiku`, `sonnet`, `opus`, `fable` or explicit
 `claude-{haiku,sonnet,opus,fable}-VERSION` names (Claude Code 2.1.299 offers Fable 5.1 on Max as
@@ -389,7 +450,7 @@ compaction/memory/fast-mode off, byte watchdog/body-idle off and parsed-event/AP
 hour. **Positive `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` is absent and inherited values are removed.**
 `CLAUDE_CODE_RETRY_WATCHDOG=1` stays on; MaxRetries15 is not a promise every failure retries forever.
 Capacity retries stay unbounded; a usage-limit lockout's retry is ended by the host
-([halt](#usage-limit-lockout-halted-never-woken-at-the-reset)).
+([halt](#usage-limit-lockout-halted-never-resumed-automatically)).
 Sanitization also removes all `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, injected OAuth/helper/simple/bare/
 fast-mode/provider/model-remap/alternate-config-dir settings and inherited turn/budget caps.
 Native model, artifact, transport and managed-policy limits still exist.

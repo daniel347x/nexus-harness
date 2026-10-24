@@ -1350,7 +1350,7 @@ class NativeSession:
 #   id=opc@ClaudeHost,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent native owner service with durable replay incidents and single same-UUID recovery; no pane dependency.,
+#   comment=Independent native owner service with durable replay incidents and single same-UUID recovery; five-hour quota alarms notify only the current Manager through exact receipts, independent of pane and native session lifetime.,
 # ]
 class Host:
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
@@ -2178,9 +2178,10 @@ class Host:
         return {**record, 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid)}
 
     def attention_fields(self, sid):
-        """A failing part of this session's supervision (Supervisor.session_failure), shown on its record. Always
-        set, so a copy of an older answer stored back by a projection never shows a stale value."""
-        return {'supervision_attention': self.supervisor.attention_for(sid) or None}
+        """Current supervision and read-only five-hour notice metadata, never session settlement holds."""
+        record = self.sessions[sid].record if sid in self.sessions else self.store.get('sessions', sid) or {}
+        return {'supervision_attention': self.supervisor.attention_for(sid) or None,
+                'quota_recovery_check': self.supervisor.quota_wake.for_record(record)}
 
     # @beacon[
     #   id=opc@Host.input_hold,
@@ -2465,7 +2466,9 @@ class Host:
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                          'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
-                        'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'],
+                         'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
+                         'quota_pause', 'quota_checks'],
+                    'five_hour_recovery_check': 1,
                     'row_schema': 1, 'rows_backfill': self.rows_health(),
                     # `list` answers the last two weeks plus anything live or busy unless `all`/`window_days`.
                     'list_window_days': LIST_WINDOW_DAYS,
@@ -2510,6 +2513,10 @@ class Host:
                     'pending_unit': {'seats': 'scripts/oc_claude.py core adapter (U1a); oc_seat wiring U1b+'}}
         if method == 'launch':
             return await self.launch(**params)
+        if method == 'quota_pause':
+            return self.supervisor.quota_wake.arm(**params)
+        if method == 'quota_checks':
+            return self.store.records('quota_checks')
         if method == 'resume':
             return await self.resume_snapshot(**params)
         if method == 'reconnect':
@@ -2696,6 +2703,11 @@ class Host:
         finally:
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
+            # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.
+            alarm_tasks = [task for task in self.supervisor.quota_wake.tasks.values() if not task.done()]
+            for task in alarm_tasks:
+                task.cancel()
+            await asyncio.gather(*alarm_tasks, return_exceptions=True)
             self.rows_backfill_task.cancel()
             await asyncio.gather(self.rows_backfill_task, return_exceptions=True)
             running = [task for task in self.collection_tasks.values() if not task.done()]

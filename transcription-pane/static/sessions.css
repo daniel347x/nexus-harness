@@ -381,7 +381,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-activity[data-state=retrying]::before { background:var(--activity-dot-retrying); }
 #history-activity[data-state=permission]::before { background:var(--activity-dot-permission); }
 #history-activity[data-state=busy]::before { background:var(--activity-dot-tool); box-shadow:0 0 6px var(--activity-dot-tool); }
-#history-halt { flex:none; margin:4px 0 0; padding:5px 10px; border:1px solid var(--halt-border); border-radius:5px; background:var(--halt-bg); color:var(--halt-text); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; }
+#history-halt { flex:none; margin:4px 0 0; padding:5px 10px; border:1px solid var(--halt-border); border-radius:5px; background:var(--halt-bg); color:var(--halt-text); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; white-space:pre-line; }
 #history-halt[hidden] { display:none; }
 /* the OpenCode conversation header: where Dan is (title, ses_ id with copy, Open in CodeNomad) */
 .oc-header { flex:none; margin:3px 0 2px; padding:3px 8px; border:1px solid var(--glance-border); border-left:2px solid var(--backend-opencode); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-small); }

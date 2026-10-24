@@ -40,13 +40,13 @@ still use contained JSONL history through `claude_reader.py`. Source, role,
 generation and capabilities are explicit, with honest incidents,
 native retries, silence, background tasks and unknown ownership—not inferred
 busy/idle or task acceptance. Browsing cannot launch/resume/control a process; only an
-explicit Send reconnects a collected/ended registered Manager conversation.
+Send reconnects a collected/ended registered Manager conversation (including the host's scheduled five-hour recovery notice).
 The selected-session banner stays visible above the viewer: Idle, Thinking (observed
 tokens), Writing, Running tool, Retrying or Waiting for permission, with a ticking
 last-event age and the context figure. It is the only status line always shown: the
 session details, scope/leaf, target, paging controls, Tools only, preview lines, status
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
-means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (five-hour), resets 14:50.* plus, for a Manager, *Nothing resumes by itself. Switch accounts or wait for the reset, then Send: it reconnects on the current login.*, else *Nothing resumes by itself; its Conductor (or the Manager) resumes it.*; the row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that line on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
+means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (five-hour), resets 14:50.* The host's five-hour `quota_recovery_check` adds one line: *Manager recovery check due at … / sent / delivery problem …*. The current Manager receives one labelled notice at the structured reset + 5 min and coordinates Conductors; no interrupted turn is replayed. Manual Send/account switching and resume remain available. Other windows have no automatic notice. The row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that text on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
 the **Following / Paused** toggle, **⤒ First** (the conversation's very first message), jumps
 between your messages and between final answers, a thinking open/close switch, Tools only, Subagents,
 **Reload** (just after Subagents; the same newest-turn reload) and, at its right end,

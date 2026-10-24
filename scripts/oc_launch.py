@@ -297,7 +297,7 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat a Conductor on either backend: registry read through row_binding (reservation = no binding of either kind) · the one-active rule across OpenCode and the Claude host · title clash on both · OpenCode create/verify/prompt, or (anthropic/*) Claude launch/verify/ignite · bind (`execution:` for Claude) · self-resume marks the caller's row stopped.,
+#   comment=Seat a Conductor on either backend: registry read through row_binding (reservation = no binding of either kind) · the one-active rule across OpenCode and the Claude host · title clash on both · OpenCode create/verify/prompt, or (anthropic/*) Claude launch/verify/ignite · bind (`execution:` for Claude) · self-resume marks the caller's row stopped. An actual Claude Conductor's five-hour quota refusal arms the host's durable Manager recovery check before it refuses; a dry run never does.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     program = args.program
@@ -413,7 +413,8 @@ async def run(args: argparse.Namespace) -> int:
                     raise oc_backend.SeatError(f"❌ {e}") from None
                 host, records, _ = claude_records(None, required=True)
                 try:
-                    oc_backend.quota_guard(host, role="conductor", records=list(records.values()))
+                    oc_backend.quota_guard(host, role="conductor", records=list(records.values()),
+                                           actual_launch=None if args.dry_run else {"program": program})
                 except oc_backend.SeatError as e:
                     if not args.dry_run:
                         raise

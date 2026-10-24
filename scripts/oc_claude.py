@@ -106,7 +106,7 @@ def released(receipt: dict) -> bool:
 #   id=oc-claude@seat_phase,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One host record (plus its pending recovery and last input's receipt) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back.,
+#   comment=One host record (plus its pending recovery and last input's receipt) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset, the Manager recovery check when the host reports one, and the way back.,
 # ]
 def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
                now: float | None = None) -> tuple[str, list[str]]:
@@ -170,13 +170,34 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
 
 
 def quota_halt_text(record: dict, halt: dict) -> str:
-    """The one line `wait`/`info`/`sessions` give a session halted for a usage-limit lockout (host quota_halt)."""
+    """The one line `wait`/`info`/`sessions` give a session halted for a usage-limit lockout (host quota_halt): the
+    reset, the host's Manager recovery check when the record carries `quota_recovery_check`, and the follow-up that
+    resumes it on a login with quota. A five_hour-family halt says no interrupted turn is replayed and the Manager
+    coordinates recovery; a weekly halt keeps the plain "nothing resumes it automatically"."""
     done = {"interrupting": "the host is ending its turn", "failed": "the host could not end its turn yet (see "
             "incidents)", "closing": "its turn ended; its process is closing", "closed": "its turn ended and its "
             "process closed"}.get(halt.get("status"), "its turn ended")
+    check = record.get("quota_recovery_check")
+    recovery_note = ""
+    if isinstance(check, dict) and check.get("status"):
+        status = str(check.get("status"))
+        due = check.get("due_at")
+        when = f" for {hhmm(due)}" if isinstance(due, (int, float)) else ""
+        if status == "delivery_problem":
+            failure = str(check.get("failure") or "").strip()
+            recovery_note = (" · ⚠️ the Manager's recovery check had a delivery problem"
+                             + (f": {failure[:160]}" if failure else ""))
+        elif status == "sent":
+            recovery_note = " · ⏰ the Manager's recovery check was sent"
+        else:
+            recovery_note = f" · ⏰ the Manager's recovery check is {status}{when}"
+    if str(halt.get("rate_limit_type") or "").startswith("five_hour"):
+        resume = "No interrupted turn is replayed; the Manager coordinates five-hour recovery."
+    else:
+        resume = "Nothing resumes it automatically."
     return (f"⛔ HALTED: Max usage limit reached ({halt.get('rate_limit_type') or '?'}, resets "
-            f"{hhmm(halt.get('resets_at'))}); {done}. Nothing resumes it automatically. Once a login with quota is "
-            f"active, a follow-up (oc_seat resume, or `{HINT} follow-up {record.get('execution_id')} \"…\"`) continues "
+            f"{hhmm(halt.get('resets_at'))}); {done}. {resume}{recovery_note} Once a login with quota is active, a "
+            f"follow-up (`oc.sh claude follow-up {record.get('execution_id')} --prompt \"…\" --no-wait`) continues "
             "the same conversation as a new generation on that login")
 
 
@@ -641,7 +662,7 @@ def new_execution_id() -> str:
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start one Claude session: validate, quota guard + seat cap under a cross-process lock, host launch with immutable labels (fork_from: a native fork of a base cc-…, on a host with seat_fork), print cc- at once, wait ready (settings read back), send, acknowledged.,
+#   comment=Start one Claude session: validate, quota guard + seat cap under a cross-process lock, host launch with immutable labels (fork_from: a native fork of a base cc-…, on a host with seat_fork), print cc- at once, wait ready (settings read back), send, acknowledged. A real five-hour quota refusal records itself once with the host's durable Manager recovery check before the refusal is raised.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -656,7 +677,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     the host has registered it, before the first message is sent, so a later failure still leaves it on screen.
     `fork_from` (a base's cc- id) starts a FORK of that base: a new session holding its whole conversation, in the
     base's cwd and role, from its stored snapshot (system_prompt None = the base's; the host checks the rest). The
-    quota guard and the seat cap apply exactly as to any start."""
+    quota guard and the seat cap apply exactly as to any start; a real five-hour quota refusal is recorded with the
+    host's durable Manager recovery check (program/socket carried along) before the unchanged refusal is raised."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
@@ -674,7 +696,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
         parent = resolve_claude_id(parent, host)
     with start_lock(host):
         if enforce_quota:
-            quota_guard(host, role=role, settings=settings, out=out)
+            quota_guard(host, role=role, settings=settings, out=out,
+                        actual_launch={"program": program, "socket_handle": socket})
         try:
             record = host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
                                system_prompt=system_prompt, role=role, agent=agent, program=program,
