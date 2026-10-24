@@ -4,8 +4,9 @@
     python scripts/test_oc_quick.py -v
 
 Covers the bytes oc_quick, oc_launch and oc_seat decide without I/O: the root note (its program_interface row adoptable
-by oc_launch and bindable by its regex; its policy read back by quick_policy; map null when no map is given), the quick
-ignition, the fork boundary (recorded, or derived when the Manager forks itself), the fork worker's restamp, the Board
+by oc_launch and bindable by its regex; its policy read back by quick_policy; map null when no map is given; quick_state
+with no support runs or history summary yet), the quick ignition (never INIT), main's launch order (fork and fresh start
+the worker before the Conductor, scouted leaves it to the Conductor), the fork boundary (recorded, or derived when the Manager forks itself), the fork worker's restamp, the Board
 row and the leading-JSON reader.
 """
 from __future__ import annotations
@@ -16,6 +17,7 @@ import io
 import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -84,6 +86,22 @@ class RootNote(unittest.TestCase):
         bind = re.compile(r"- number: 1\n([ \t]*)opencode_session_id:[ \t]*null[^\n]*")
         self.assertEqual(len(bind.findall(text)), 1)
 
+    def test_quick_state_starts_with_no_support_and_no_history_summary(self):
+        for route in oc_quick.ROUTES:
+            _, state = oc_common.quick_policy(note(route=route))
+            self.assertEqual(state["support"], [])
+            self.assertIsNone(state["history_summary"])
+
+    def test_first_step_and_orienting_line_name_the_contract_and_its_support(self):
+        text = note()
+        iface, _ = oc_common.registry_from_note(text)
+        self.assertEqual(iface["seed"]["authorization"]["first_step"],
+                         "prepare and run the bounded job with its useful support")
+        first = text.splitlines()[0]
+        self.assertIn(f"QUICK PROGRAM {oc_common.QUICK_PAGE} (not INIT)", first)
+        self.assertIn("Its job is [ap:JOB001]: that note is the contract, first worker's prompt and result; the "
+                      f"Conductor supplies useful support under {oc_common.QUICK_PAGE}.", first)
+
     def test_a_program_without_profile_quick_is_not_quick(self):
         other = "```yaml\npolicy:\n  profile: minimal\n  working_directory: /x\n```\n"
         self.assertIsNone(oc_common.quick_policy(other))
@@ -105,6 +123,79 @@ class Ignition(unittest.TestCase):
     def test_without_a_job_handle(self):
         s = oc_launch.compose_quick_ignition("[ap:ROOT01]", None, True, 3, False)
         self.assertIn("Resuming quick program at [ap:ROOT01]. Registry session number 003.", s)
+
+    def test_names_the_quick_page_root_and_job_never_init(self):
+        for resume in (False, True):
+            s = oc_launch.compose_quick_ignition("[ap:ROOT01]", "[ap:JOB001]", resume, 1, False)
+            for handle in (oc_common.QUICK_PAGE, "[ap:ROOT01]", "[ap:JOB001]"):
+                self.assertIn(handle, s)
+            self.assertNotIn(oc_common.IGNITION_ROOT, s)
+            self.assertNotIn("INIT", s)
+
+
+class LaunchOrder(unittest.TestCase):
+    """main's order of writes and starts: fork and fresh start the primary worker before the Conductor; scouted leaves
+    it to the Conductor. Every Workflowy, session and subprocess step is stubbed."""
+    CONDUCTOR = "cc-12345678-1234-1234-1234-123456789abc"
+    MSGS = [{"type": "user", "id": "u1"}, {"type": "assistant", "id": "a1"}]
+
+    def launch(self, route: str) -> tuple[list[str], str, int]:
+        events, notes = [], []
+
+        async def check(a):
+            return {"parent": {"uuid": "a4601724-2b0f-4806-b976-e36e3580b081"}, "board": None, "map": None}
+
+        async def create_home(a, job_text):
+            events.append("home")
+            return "[ap:ROOT01]", "root-uuid", "[ap:JOB001]"
+
+        async def write_root_and_board(root, text, board, row):
+            events.append("root_note")
+            notes.append(text)
+            return False
+
+        def worker(**kw):
+            events.append("worker")
+            return "ses_worker"
+
+        def conductor(cmd, **kw):
+            events.append("conductor")
+            return argparse.Namespace(returncode=0, stdout=f"sid: {self.CONDUCTOR}\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job.md"
+            job.write_text("## Task\nthree rows instead of two\n", encoding="utf-8")
+            argv = ["oc_quick.py", "--parent", "[ap:DOCK01]", "--title", "t", "--job", str(job), "--route", route,
+                    "--authority", AUTH, "--board", ""] + (["--fork-from", "ses_mgr"] if route == "fork" else [])
+            with patch.object(sys, "argv", argv), patch.object(oc_quick, "check_runtimes"), \
+                 patch.object(oc_quick, "check", check), patch.object(oc_quick, "create_home", create_home), \
+                 patch.object(oc_quick, "write_root_and_board", write_root_and_board), \
+                 patch.object(oc_quick, "load_config", return_value={"manager_session": "213"}), \
+                 patch.object(oc_quick, "resolve_sid", return_value="ses_mgr"), \
+                 patch.object(oc_quick, "oc_messages", return_value=self.MSGS), \
+                 patch.object(oc_seat, "refuse_claude_fork"), \
+                 patch.object(oc_seat, "start_quick", side_effect=worker), \
+                 patch.object(oc_seat, "start_quick_fork", side_effect=worker), \
+                 patch.object(oc_quick.subprocess, "run", side_effect=conductor), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = oc_quick.main()
+        return events, notes[0], rc
+
+    def test_fork_and_fresh_start_the_worker_before_the_conductor(self):
+        for route in ("fork", "fresh"):
+            with self.subTest(route=route):
+                events, text, rc = self.launch(route)
+                self.assertEqual(rc, 0)
+                self.assertEqual(events, ["home", "worker", "root_note", "conductor"])
+                _, state = oc_common.quick_policy(text)
+                self.assertEqual((state["state"], state["worker_sessions"]), ("running", ["ses_worker"]))
+
+    def test_scouted_leaves_the_worker_to_the_conductor(self):
+        events, text, rc = self.launch("scouted")
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["home", "root_note", "conductor"])
+        _, state = oc_common.quick_policy(text)
+        self.assertEqual((state["state"], state["worker_sessions"]), ("seeded", []))
 
 
 class Fork(unittest.TestCase):

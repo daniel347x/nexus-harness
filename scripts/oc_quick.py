@@ -25,9 +25,12 @@ Then, in order:
      curated--suppress · meta-meta--suppress);
   2. the job: `⚡ QUICK · ‹title›` under the root (AP-ID, tag prog-result), its note the job file, verbatim;
   3. fork and fresh routes: the worker starts NOW, before the Conductor, so the work begins as this command returns
-     (oc_seat.start_quick_fork / start_quick). A failed start is recorded in quick_state and left to the Conductor;
-  4. the root note: program_interface (seed accepted; registry row 001 reserved for oc_launch to adopt), policy (this
-     program's StageConfiguration instance, profile quick) and quick_state (running with its worker, or seeded);
+     (oc_seat.start_quick_fork / start_quick). A failed start is recorded in quick_state and left to the Conductor.
+     The scouted route starts no worker here: the Conductor prepares the first primary prompt, with any useful
+     support, then starts it;
+  4. the root note: program_interface (seed accepted, first step: prepare and run the bounded job with its useful
+     support; registry row 001 reserved for oc_launch to adopt), policy (this program's StageConfiguration instance,
+     profile quick) and quick_state (running with its worker, or seeded; no support runs or history summary yet);
   5. the Board row;
   6. the Conductor: oc_launch.py --seeded, which adopts row 001, composes the quick ignition (page, root and job),
      verifies the session, ignites it and binds it.
@@ -106,18 +109,19 @@ def yq(value) -> str:
 #   role=root_note_text,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A quick program's root note: one orienting line · the program_interface fence (seed accepted, registry row 001 reserved for oc_launch to adopt) · the policy + quick_state fence (the program's StageConfiguration instance and its one state).,
+#   comment=A quick program's root note: one orienting line (the job is the contract, first worker's prompt and result; the Conductor supplies useful support) · the program_interface fence (seed accepted, first step: prepare and run the job with its useful support; registry row 001 reserved for oc_launch to adopt) · the policy + quick_state fence (the program's StageConfiguration instance and its one state, support runs and history summary included).,
 # ]
 def root_note_text(*, root: str, job: str, parent: str, route: str, map_handle: str | None, worker: str,
                    fork_from: str | None, before: str | None, continuations: int, authority: str, state: str,
                    worker_sid: str | None, record: str | None, now: str, day: str) -> str:
     """The root note oc_quick writes. program_interface and policy sit in separate fences: oc_launch edits the first
-    (registry), the Conductor the second (quick_state)."""
+    (registry), the Conductor the second (quick_state). quick_state starts with no support runs (`support: []`) and no
+    history summary (`history_summary: null`); the Conductor fills both as it supplies support."""
     fork = f"{{session: {yq(fork_from)}, before: {yq(before)}}}" if fork_from else "null"
     workers = f"[{yq(worker_sid)}]" if worker_sid else "[]"
     return (
-        f"⚡ Quick program, run by ⚡ QUICK PROGRAM {QUICK_PAGE} (not INIT). Its job is {job}: that note is the worker's "
-        "prompt and holds the result.\n\n"
+        f"⚡ Quick program, run by ⚡ QUICK PROGRAM {QUICK_PAGE} (not INIT). Its job is {job}: that note is the contract, "
+        f"first worker's prompt and result; the Conductor supplies useful support under {QUICK_PAGE}.\n\n"
         "```yaml\n"
         "program_interface:\n"
         "  schema_version: 1\n"
@@ -126,7 +130,7 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handle: 
         "    state: accepted\n"
         "    kind: quick\n"
         f"    stage_configuration: {{handle: {yq(root)}, revision: 1}}\n"
-        f"    authorization: {{by: \"Dan\", record: {yq(authority)}, first_step: \"start the job's worker\"}}\n"
+        f"    authorization: {{by: \"Dan\", record: {yq(authority)}, first_step: \"prepare and run the bounded job with its useful support\"}}\n"
         "    acceptance_record: \"quick profile: accepted at launch on the authority above\"\n"
         "  seal: null\n"
         "  sessions:\n"
@@ -153,6 +157,8 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handle: 
         "quick_state:\n"
         f"  state: {state}\n"
         f"  worker_sessions: {workers}\n"
+        "  support: []\n"
+        "  history_summary: null\n"
         "  result: null\n"
         "  question: null\n"
         f"  record: {yq(record)}\n"
@@ -345,7 +351,7 @@ def main() -> int:
     ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
     ap.add_argument("--title", required=True, help="what the job is, in a few words")
     ap.add_argument("--job", required=True, help="the job file (the QUICK PROGRAM template): its text becomes the job "
-                                                  "note, verbatim, which is the worker's prompt")
+                                                  "note, verbatim: the contract and the first worker's prompt")
     ap.add_argument("--route", required=True, choices=ROUTES)
     ap.add_argument("--authority", required=True, help="Dan's words at launch: 'Dan, Manager-Session-NNN, ‹date› — …'")
     ap.add_argument("--map", required=False, default=None,
