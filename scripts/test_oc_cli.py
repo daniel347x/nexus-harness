@@ -271,12 +271,16 @@ class Preflight(unittest.TestCase):
         self.assertIn("no Brief cites the Universal Brief Template", text)
         self.assertIn("prompt_author empty", text)
         self.assertIn("no test_analyst cast row", text)
+        fail, text = self._shape_notes(["[ap:CDRDBM]\n- Implementers: three"], [], [])
+        self.assertEqual(fail, 0)                                         # a plain spine: the Conductor completes it
+        self.assertIn("the Conductor supplies prompt authors", text)
+        self.assertNotIn("planner", text)                                 # no planner line is asked for
         brief = ("Brief Template [ap:CDRDBM] (Universal Brief Template).\n\nPieces (Universal Brief Template):\n"
                  "- Prompt author: none (one-line fix; the Conductor writes the prompt)\n"
                  "- **Test analyst**: off (one implementer)\n")
         fail, text = self._shape_notes([brief], [], [])
         self.assertEqual(text, "")                                        # every piece left out is explained
-        for line in ("- Shape planner: first", "- **Shape planner:** check the spine"):
+        for line in ("- Spine planner: first", "- **Spine planner:** check", "- Support planner: check"):
             fail, text = self._shape_notes([f"[ap:CDRDBM]\n{line}"], None, [])
             self.assertEqual(text, "", line)                              # the planner's DECISION sets them later
         fail, text = self._shape_notes(["[ap:CDRDBM]"], ["implementer"], analyst)

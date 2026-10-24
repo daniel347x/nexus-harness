@@ -70,9 +70,9 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
   program  root resolves and carries a program_interface block · StageConfiguration handle resolves
            brief / authority handles resolve (--brief/--authority, else those named on the newest registry row)
   shape    NOTES only, never ❌ (the Universal Brief Template [ap:CDRDBM] is every program's default shape): no Brief
-             cites it · `prompt_author` empty with no Brief line saying why · no `test_analyst` cast row with no Brief
-             line saying why. A Pieces line (`Prompt author: …`, `Test analyst: …`) says why, and so does a planner
-             line ("Shape planner: check the spine" or "Shape planner: first").
+             cites it · `prompt_author` empty or no `test_analyst` cast row, reported as support the Conductor supplies
+             by default. A Pieces line (`Prompt author: …`, `Test analyst: …`) or a planner line (`Spine planner:
+             first|check`, `Support planner: check`) covers it; a plain spine needs no planner line.
   prior   the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6),
              on either backend (a Claude Code row is asked on the Claude host: busy, background waits, a scheduled
              recovery or unknown ownership = not idle), and no OLDER row's session of either backend is still running
@@ -463,35 +463,36 @@ def selection_from_note(note: str, key: str) -> list | None:
 #   id=oc_preflight@shape_notes,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Universal Brief Template notes, never a ❌: no Brief cites it; an empty prompt_author or no test_analyst cast row with no Brief line saying why (a planner line, "Shape planner: check the spine" or "first", answers both).,
+#   comment=Universal Brief Template notes, never a ❌: no Brief cites it; an empty prompt_author or no test_analyst cast row is reported as support the Conductor supplies by default, unless a Pieces line or a planner line ("Spine planner:" / "Support planner:") covers it. A plain spine needs no planner line.,
 # ]
 def shape_notes(r: Report, brief_texts: list[str], prompt_author: list | None, cast_rows: list[dict] | None,
                 sc_read: bool) -> None:
-    """The Universal Brief Template [ap:CDRDBM] is every program's default shape: the Brief cites it and fills a Pieces
-    block, one `- ‹Piece›: ‹choice and why›` line per piece. Only the Brief can say why a piece is left out, so these
-    are NOTES: no Brief cites the template; `prompt_author` empty (or absent) with no `Prompt author:` line; no
-    `test_analyst` cast row with no `Test analyst:` line. A planner line ("Shape planner: check the spine", the usual
-    seeding, or "Shape planner: first") answers the last two: those selections are then set by the Conductor's
-    DECISION adopting the planner's proposal."""
+    """The Universal Brief Template [ap:CDRDBM] is every program's default shape: the Brief cites it and records a
+    Pieces block, usually just the human's spine, and the Conductor completes the support from the template's defaults
+    with no planner. So these are NOTES, never ❌: no Brief cites the template; `prompt_author` empty (or absent) or no
+    `test_analyst` cast row, each reported as support the Conductor will supply by default. A Pieces line for that piece
+    (`Prompt author: …`, `Test analyst: …`) covers it, and so does a planner line (`Spine planner: first|check`,
+    `Support planner: check`): the Conductor's DECISION adopting the plan then sets those selections. A plain spine
+    needs no planner line."""
     text = "\n".join(brief_texts)
     if not re.search(r"\[ap:CDRDBM\]|universal brief template", text, flags=re.I):
         r.note("no Brief cites the Universal Brief Template [ap:CDRDBM]",
-               "the default for every program: cite it and fill its Pieces block, one line per piece with why")
+               "the default for every program: cite it and record its Pieces block (usually the human's spine)")
     if not sc_read:
         return
-    planner_line = bool(re.search(r"shape planner[\s*_]*:[\s*_]*(first|check)", text, flags=re.I))
+    planner_line = bool(re.search(r"(spine|support) planner[\s*_]*:[\s*_]*(first|check)", text, flags=re.I))
 
-    def says_why(piece: str) -> bool:
+    def covered(piece: str) -> bool:
         return planner_line or bool(re.search(rf"^\W*{piece}[\s*_]*:", text, flags=re.I | re.M))
 
-    if not prompt_author and not says_why(r"prompt[ _-]?authors?"):
-        r.note("StageConfiguration prompt_author empty, and no Brief says why",
-               "light workers are the default: select the light roles, or say why in the Pieces block "
-               "(a 'Prompt author:' line, or a shape-planner line)")
-    if not any(row.get("role") == "test_analyst" for row in cast_rows or []) and not says_why(r"test[ _-]?analysts?"):
-        r.note("no test_analyst cast row, and no Brief says why",
-               "on by default above one or two implementers: add the row, or say why in the Pieces block "
-               "(a 'Test analyst:' line, or a shape-planner line)")
+    if not prompt_author and not covered(r"prompt[ _-]?authors?"):
+        r.note("StageConfiguration prompt_author empty",
+               "the Conductor supplies prompt authors from the Universal defaults; "
+               "a 'Prompt author:' Pieces line records a reason to skip them")
+    if not any(row.get("role") == "test_analyst" for row in cast_rows or []) and not covered(r"test[ _-]?analysts?"):
+        r.note("no test_analyst cast row",
+               "the Conductor starts one by default above two implementers: name its row (or a Brief line); "
+               "a 'Test analyst:' Pieces line records why not")
 
 
 def claude_route(agent: str) -> tuple[str, str]:
