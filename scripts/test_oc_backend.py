@@ -193,7 +193,7 @@ def test_quota_snapshot_takes_the_freshest_frame_by_numeric_cursor_and_honours_r
     stale = B.quota_snapshot([rec(1, info=frame(.95, .5, reset5=NOW - 1), cursor="id:1")], now=NOW)
     assert stale["windows"]["five_hour"] == {"utilization": 0.0, "raw_utilization": .95, "resets_at": NOW - 1,
                                              "reset_passed": True}
-    assert B.quota_snapshot([rec(1), rec(2)], now=NOW) == {"known": False}
+    assert B.quota_snapshot([rec(1), rec(2)], now=NOW)["known"] is False
     assert "unknown" in B.quota_line({"known": False})
     assert "five-hour 20%" in B.quota_line(snap) and "seven-day 10%" in B.quota_line(snap)
 
@@ -207,7 +207,130 @@ def test_quota_snapshot_prefers_the_newest_frame_in_time_after_an_account_switch
     assert snap["source"] == "cc-2" and snap["windows"]["five_hour"]["utilization"] == .03
     # Only the dead account's frame exists, recorded before the current login: it is ignored, the quota is unknown
     # (which warns and passes), so the new account can start seats at once.
-    assert B.quota_snapshot([old], now=NOW, login_at=NOW - 1800) == {"known": False}
+    assert B.quota_snapshot([old], now=NOW, login_at=NOW - 1800)["known"] is False
+
+
+# ------------------------------------------------------------------------------------ account-aware quota
+
+def acct(label, identity, epoch=0, config_dir=None):
+    return {"label": label, "identity": identity, "epoch": epoch, "config_dir": config_dir}
+
+
+PERSONAL = acct("personal", "p" * 64)
+WORK = acct("work", "w" * 64, epoch=3, config_dir="/home/dan/.claude-work")
+
+
+def test_quota_snapshot_uses_only_the_selected_accounts_frames():
+    # The other account's frame is NEWER here: recency must not let it win over the selected account's.
+    work_frame = rec(1, info=frame(.95, .1), cursor="id:1", last_rate_limit_at=NOW - 30, account=WORK)
+    personal_frame = rec(2, info=frame(.2, .1), cursor="id:2", last_rate_limit_at=NOW - 10, account=PERSONAL)
+    snap = B.quota_snapshot([personal_frame, work_frame], now=NOW, account=WORK)
+    assert snap["known"] and snap["source"] == "cc-1"
+    assert snap["account"] == {"label": "work", "epoch": 3, "identity": "w" * 64}
+    assert "account work (login wwwwwwww, epoch 3)" in B.quota_line(snap)
+    # The old account's frame cannot describe - or refuse — the newly selected one.
+    exhausted = rec(3, info=frame(.99, .99, status="rejected"), last_rate_limit_at=NOW - 60, account=PERSONAL)
+    assert B.quota_snapshot([exhausted], now=NOW, account=WORK)["known"] is False
+    assert B.quota_snapshot([personal_frame, work_frame], now=NOW, account=PERSONAL)["source"] == "cc-2"
+
+
+def test_identity_decides_over_a_relabelled_folder():
+    stored = acct("old-name", "s" * 64, epoch=1, config_dir="/home/dan/.claude-work")
+    rows = [rec(1, info=frame(.3, .1), last_rate_limit_at=NOW, account=stored)]
+    assert B.quota_snapshot(rows, now=NOW, account=acct("work", "s" * 64, epoch=4,
+                                                        config_dir="/home/dan/.claude-work"))["known"] is True
+    assert B.quota_snapshot(rows, now=NOW, account=acct("work", "x" * 64, epoch=4,
+                                                        config_dir="/home/dan/.claude-work"))["known"] is False
+
+
+def test_legacy_frames_count_only_for_the_untouched_default_login():
+    row = rec(1, info=frame(.2, .1), last_rate_limit_at=NOW - 60)
+    assert B.quota_snapshot([row], now=NOW, login_at=NOW - 120, account=PERSONAL)["known"] is True
+    assert B.quota_snapshot([row], now=NOW, login_at=NOW - 30, account=PERSONAL)["known"] is False   # before the login
+    assert B.quota_snapshot([row], now=NOW, login_at=NOW - 120, account=acct("personal", "p" * 64,
+                                                                             epoch=1))["known"] is False
+    assert B.quota_snapshot([row], now=NOW, login_at=NOW - 120, account=WORK)["known"] is False
+
+
+def test_a_frame_level_account_marker_wins_over_the_records_generation():
+    row = rec(1, info=frame(.9, .1), last_rate_limit_at=NOW, account=WORK, last_rate_limit_account=PERSONAL)
+    assert B.quota_snapshot([row], now=NOW, account=WORK)["known"] is False
+    assert B.quota_snapshot([row], now=NOW, account=PERSONAL)["known"] is True
+
+
+def test_the_quota_guard_admits_the_selected_account_while_the_old_one_is_exhausted():
+    old = rec(1, info=frame(1.0, .99, status="rejected"), cursor="id:5000", last_rate_limit_at=NOW - 10,
+              account=PERSONAL)
+    lines = []
+    result = B.quota_guard(None, role="worker", settings=S(), records=[old], now=NOW,
+                           out=lines.append, account=WORK)
+    assert result["quota"]["known"] is False and result["quota"]["account"]["label"] == "work"
+    assert lines and "unknown" in lines[0] and "no rate-limit frame for this account" in lines[0]
+    with pytest.raises(SeatError) as e:
+        B.quota_guard(None, role="worker", settings=S(), now=NOW, out=lambda _: None, account=WORK,
+                      records=[rec(2, info=frame(.95, .1), last_rate_limit_at=NOW, account=WORK)])
+    assert e.value.exit_code == B.EXIT_QUOTA
+
+
+def test_credentials_path_follows_the_account_folder(tmp_path):
+    assert B.credentials_path({"label": "work", "config_dir": str(tmp_path / ".claude-work"), "epoch": 2,
+                               "identity": "w" * 64}) == tmp_path / ".claude-work" / ".credentials.json"
+    assert B.credentials_path({"label": "default", "config_dir": None, "epoch": 0,
+                               "identity": "d" * 64}) == Path.home() / ".claude" / ".credentials.json"
+
+
+def test_account_for_label_resolves_the_live_native_login_without_the_selector(monkeypatch):
+    work = acct("work", "w" * 64, epoch=3, config_dir="/home/dan/.claude-work")
+
+    class Accounts:
+        @staticmethod
+        def resolve_account(label):
+            assert label == "work"
+            return {**work, "email": "work@example.invalid", "login_at": NOW}
+
+    monkeypatch.setattr(B, "_accounts_module", lambda: Accounts)
+    monkeypatch.setattr(B, "selected_account", lambda: pytest.fail("an explicit read must not consult the selection"))
+    resolved = B.account_for_label("work")
+    assert resolved["label"] == "work" and resolved["config_dir"] == "/home/dan/.claude-work"
+    assert resolved["identity"] == "w" * 64 and resolved["epoch"] == 3
+    assert B.account_summary(resolved) == {"label": "work", "epoch": 3, "identity": "w" * 64}
+
+
+def test_account_for_label_is_a_clear_loud_failure(monkeypatch):
+    class Missing:
+        @staticmethod
+        def resolve_account(label):
+            raise ValueError(f"{label} is not enrolled; run oc.sh claude_accounts enroll {label} --email EMAIL")
+
+    monkeypatch.setattr(B, "_accounts_module", lambda: Missing)
+    with pytest.raises(SeatError) as error:
+        B.account_for_label("work")
+    assert "cannot read the work Claude account" in str(error.value) and "not enrolled" in str(error.value)
+
+    monkeypatch.setattr(B, "_accounts_module", lambda: None)
+    with pytest.raises(SeatError, match="selector is not installed"):
+        B.account_for_label("work")
+
+    class Empty:
+        @staticmethod
+        def resolve_account(label):
+            return None
+
+    monkeypatch.setattr(B, "_accounts_module", lambda: Empty)
+    with pytest.raises(SeatError, match="returned no account"):
+        B.account_for_label("work")
+
+
+def test_claude_login_time_reads_the_selected_accounts_credential_file(tmp_path, monkeypatch):
+    path = tmp_path / ".credentials.json"
+    path.write_text("{}")
+    seen = []
+    monkeypatch.setattr(B, "credentials_path", lambda account=None: seen.append(account) or path)
+    assert B.claude_login_time(WORK) == path.stat().st_mtime
+    assert seen == [WORK]
+    missing = tmp_path / "missing" / ".credentials.json"
+    monkeypatch.setattr(B, "credentials_path", lambda account=None: missing)
+    assert B.claude_login_time(WORK) is None
 
 
 def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():

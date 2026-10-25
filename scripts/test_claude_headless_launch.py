@@ -148,7 +148,7 @@ def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
     parameters = inspect.signature(launch.build_launch).parameters
     assert list(parameters) == [
         "run_dir", "native_uuid", "cwd", "model", "effort", "system_prompt",
-        "resume", "environ", "workflowy_url", "snapshot_source", "role", "fork_from",
+        "resume", "environ", "workflowy_url", "snapshot_source", "role", "fork_from", "account",
     ]
     assert parameters["run_dir"].default is inspect.Parameter.empty
     for name, parameter in parameters.items():
@@ -290,7 +290,7 @@ def test_safe_record_is_json_serializable_and_free_of_prompt_secret_and_env_valu
         "removed_env_names",
         "thinking_display_requested",
         "role_policy",
-        "collector_envelope",
+        "collector_envelope", "account",
     }
     assert safe["workflowy_url_source"] == "explicit"
     assert safe["cli"] == launch.CLI

@@ -14,6 +14,14 @@
     <button id="glimpse-link" type="button" class="mini" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. Claude mode: in the conversation column (💬 brings the conversation back); OpenCode mode: over this pane, with Close. Dictation stays as it is">📄 View</button>
     <div id="status" class="status">starting…</div>
     <button id="status-history" type="button" class="mini" title="Full Send, Refine and other status messages from this page">Status</button>
+    <div id="claude-account" class="account-switch" data-oc-accounts role="group" aria-label="Claude account">
+      <span class="account-label">Claude account</span>
+      <span class="pill" data-account-current>—</span>
+      <span class="account-identity" data-account-identity></span>
+      <button type="button" class="mini" data-account="personal">Personal</button>
+      <button type="button" class="mini" data-account="work">Work</button>
+      <span class="account-status" data-account-status role="status"></span>
+    </div>
   </header>
 
   <div id="pane-layout">
@@ -201,6 +209,7 @@
   <script src="refine-view.js"></script>
   <script src="status-toast.js"></script>
   <script src="app.js"></script>
+  <script src="account-switch.js"></script>
   <script src="tool-record-text.js"></script>
   <script src="vendor/marked.umd.js"></script>
   <script src="vendor/purify.min.js"></script>

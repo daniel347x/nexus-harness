@@ -3,26 +3,47 @@
 
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh usage
     bash …/oc.sh usage --json
+    bash …/oc.sh usage --account work     # that Claude account explicitly, selected or not (Claude only)
+    bash …/oc.sh usage --provider chatgpt --account work --json    # one configured ChatGPT/Codex account
+    bash …/oc.sh usage --provider chatgpt --list-accounts [--json] # configured entries + live active OpenCode account
 
 Spends no model quota on either side:
   • Claude Max: GET https://api.anthropic.com/api/oauth/usage (what Claude Code's /usage screen reads) with Claude
-    Code's own OAuth token from ~/.claude/.credentials.json → five-hour, weekly (all models) and every model-scoped
-    weekly limit (Fable today). If that call is impossible, it falls back to the host's last native rate-limit frame
+    Code's own OAuth token from the SELECTED account's login folder (~/.claude for the default account, or the
+    account's own CLAUDE_CONFIG_DIR) → five-hour, weekly (all models) and every model-scoped weekly limit (Fable
+    today). Every reading names the account it belongs to (label, epoch and a stable login identity, never the token).
+    `--account ‹label›` reads ONE named account instead — resolved against the live native logins, never selecting it,
+    never touching ChatGPT — so the Manager can see whether the other account has room before a deliberate switch.
+    If that call is impossible, it falls back to the host's newest native rate-limit frame for that SAME account
     (oc_backend.quota_line: five-hour and seven-day only, no Fable). Banked limit resets come from a second GET,
     ?cedar_ember=1&skip_spend=1, sent with Claude Code's CLI User-Agent (any other agent is refused as "surface").
-  • ChatGPT plan: GET https://chatgpt.com/backend-api/wham/usage with ~/.codex/auth.json. Its access token renews
-    automatically within five minutes of expiry (or once on HTTP 401), using Codex's OAuth refresh flow. The complete
-    Codex-format file is replaced atomically, with a private auth.json.usage.bak backup. OpenCode's credentials are
-    NEVER changed. --refresh-codex exercises renewal now. Never run a Codex login/refresh concurrently with this command.
-    An uncertain refresh outcome leaves a private .usage-pending.json journal and blocks automatic reuse of the possibly
-    consumed refresh token; review it/reconnect rather than retrying rotation blindly.
-    The token-sharing OpenCode route supplies neither quota headers nor a token accepted by wham/usage.
+    An old account's cached frame never describes the account Dan just switched to; with no frame for it yet the
+    quota is unknown, not the other account's.
+  • ChatGPT plan: GET https://chatgpt.com/backend-api/wham/usage with ONE account's Codex login — the default
+    ~/.codex/auth.json, or a configured account's own <codex_home>/auth.json. Neither its token nor its quota is ever
+    taken from another account. Its access token renews automatically within five minutes of expiry (or once on
+    HTTP 401), using Codex's OAuth refresh flow. The complete Codex-format file is replaced atomically, with a private
+    auth.json.usage.bak backup. OpenCode's credentials are NEVER changed. --refresh-codex exercises renewal now.
+    Never run a Codex login/refresh concurrently with this command. An uncertain refresh outcome leaves a private
+    .usage-pending.json journal and blocks automatic reuse of the possibly consumed refresh token; review it or
+    reconnect rather than retrying rotation blindly. The token-sharing OpenCode route supplies neither quota headers
+    nor a token accepted by wham/usage.
+    Accounts: ~/.config/opencode-companion/chatgpt-accounts.json maps labels to {codex_home, opencode_credential_id}.
+    `--provider chatgpt --account ‹label›` reads that account's own login, and every reading is stamped with its label
+    and whether OpenCode reports that exact credential active. `--provider chatgpt` without `--account` reads the
+    account OpenCode is actually using (explicit UNKNOWN rather than a guess when that cannot be read); with no
+    registry at all the old default Codex login is read and marked NOT verified. `--provider chatgpt --list-accounts
+    [--json]` shows the configured entries and OpenCode's live active ID/label without reading quota (never a
+    credential value). Active state comes from the secret-free public GET /api/integration list — its first credential
+    connection is the CLI's own "(active)" account — and is a configured binding, not a cryptographic identity proof.
 Every ChatGPT reading names its source and age. On failure the last successful reading is explicitly STALE, never
-treated as current (even across a reset). Cache: $XDG_STATE_HOME/opencode-companion/chatgpt-usage.json. Codex and
-OpenCode can be signed into different accounts: this reading is for the Codex account, not a verified OpenCode match.
-Tokens are never printed. Missing/revoked refresh credentials need `codex login`, not routine access-token expiry.
-Exit 0 when at least one provider answered, 1 when neither did. Study: [ap:K39RWO].
+treated as current (even across a reset). Cache: $XDG_STATE_HOME/opencode-companion/chatgpt-usage.json, or
+chatgpt-usage-<label>.json per configured account — a cache is never shown under another account. Tokens are never
+printed. Missing/revoked refresh credentials need `codex login`, not routine access-token expiry.
+Exit 0 when at least one provider answered, 1 when neither did; a focused read (`--account`, or `--provider`) is 0
+when that reading succeeded and 1 when it did not. Study: [ap:K39RWO].
 """
+
 from __future__ import annotations
 
 import argparse
@@ -49,7 +70,10 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
+import oc_backend  # the Claude account selector (label/config dir/epoch/identity) and the host frame fallback
+import chatgpt_accounts  # the ChatGPT label → CODEX_HOME/OpenCode-credential registry and the live active-account read
+
+CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_RESETS_URL = CLAUDE_USAGE_URL + "?cedar_ember=1&skip_spend=1"  # banked limit resets ("cedar_ember"), [ap:9YSIGI]
@@ -295,21 +319,32 @@ def _claude_resets(data: Any, now: float) -> tuple[list[dict] | None, str | None
 #   id=oc-usage@claude_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads Claude Max quota (five-hour, weekly, model-scoped weekly) with Claude Code's OAuth token; a second GET (?cedar_ember=1, Claude Code's CLI User-Agent) lists banked limit resets as reset_credits, None with reset_credits_error when unreadable (surface refusal, malformed, HTTP failure) and never spoiling the quota reading; never prints the token.,
+#   comment=Reads Claude Max quota (five-hour, weekly, model-scoped weekly) with the reading account's own Claude Code OAuth token (its config dir's .credentials.json, never renewed here; the selected account by default, `account` names another without selecting it), labelling every reading with that account's label/epoch/identity; a second GET (?cedar_ember=1, Claude Code's CLI User-Agent) lists banked limit resets as reset_credits, None with reset_credits_error when unreadable (surface refusal, malformed, HTTP failure) and never spoiling the quota reading; never prints the token.,
 # ]
-def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS, now: float | None = None,
-                 cli_version: str | None = None) -> dict:
-    """{"ok": True, plan, windows: [{label, percent, resets_at}], opus_separate, reset_credits} or {"ok": False, "error": …}."""
+def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: float | None = None,
+                 cli_version: str | None = None, account: dict | None = None) -> dict:
+    """{"ok": True, plan, windows: [{label, percent, resets_at}], opus_separate, reset_credits, account} or
+    {"ok": False, "error": …, "account"}. `creds_path` overrides the selected account's login (tests); `account`
+    pins the selector's record. Every reading says which account it belongs to."""
     now = time.time() if now is None else now
+    missing_account = {"label": None, "epoch": None, "identity": None}
     try:
-        oauth = json.loads(creds_path.read_text())["claudeAiOauth"]
+        selected = oc_backend.selected_account() if account is None else account
+        summary = oc_backend.account_summary(selected)
+        path = Path(creds_path) if creds_path is not None else oc_backend.credentials_path(selected)
+    except Exception as e:  # noqa: BLE001 - a selector failure is a failed reading, never another account's reading
+        detail = (str(e) if isinstance(e, oc_backend.SeatError)
+                  else f"cannot read the selected Claude account ({type(e).__name__})")
+        return {"ok": False, "error": detail, "account": missing_account}
+    try:
+        oauth = json.loads(path.read_text())["claudeAiOauth"]
         token = oauth["accessToken"]
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"no Claude Code login in {creds_path} ({type(e).__name__})"}
+        return {"ok": False, "error": f"no Claude Code login in {path} ({type(e).__name__})", "account": summary}
     expires = oauth.get("expiresAt")
     if isinstance(expires, (int, float)) and expires / 1000 <= now:
         return {"ok": False, "error": f"Claude Code's OAuth token expired at {when(expires / 1000)} "
-                                      "(Claude Code renews it on its next call)"}
+                                      "(Claude Code renews it on its next call)", "account": summary}
     headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
                "Accept": "application/json", "Content-Type": "application/json"}
     try:  # banked resets: their own GET (skip_spend omits the spend ledger the quota read keeps); the CLI's agent
@@ -321,7 +356,7 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS
     try:
         data = fetch(CLAUDE_USAGE_URL, {**headers, "User-Agent": "claude-code/2.1"})
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"usage endpoint: {e}", **banked}
+        return {"ok": False, "error": f"usage endpoint: {e}", "account": summary, **banked}
     windows = []
     shares = {s.get("limit_index"): s for s in data.get("weekly_scoped_shares") or [] if isinstance(s, dict)}
     for i, lim in enumerate(data.get("limits") or []):
@@ -353,16 +388,42 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS
     opus_scoped = any("opus" in w["label"].lower() for w in windows)
     return {"ok": True, "plan": oauth.get("rateLimitTier") or oauth.get("subscriptionType"), "windows": windows,
             "opus_separate": bool(data.get("seven_day_opus")) or opus_scoped,
-            "extra_usage_enabled": bool((data.get("extra_usage") or {}).get("is_enabled")), **banked}
+            "extra_usage_enabled": bool((data.get("extra_usage") or {}).get("is_enabled")), "account": summary,
+            **banked}
 
 
-def claude_frame_line() -> str | None:
-    """Fallback: the host's last native rate-limit frame (no Fable). None when the host is unreachable."""
+def claude_frame_line(rows: list[dict] | None = None, account: dict | None = None) -> str | None:
+    """Fallback: the host's newest native rate-limit frame for the account named (default: the SELECTED one; an
+    explicit read names the other account), or None when the host is unreachable. Frames of any other account are
+    never printed as the current quota."""
     try:
         from oc_backend import connect, quota_line, quota_snapshot
-        return quota_line(quota_snapshot(connect(require_seats=False).call("list")))
+        rows = connect(require_seats=False).call("list") if rows is None else rows
+        return quota_line(quota_snapshot(rows, account=account))
     except Exception:  # noqa: BLE001
         return None
+
+
+# @beacon[
+#   id=oc-usage@account_usage,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=`oc.sh usage --account ‹label›`: one explicitly named Claude account's quota — the label resolved through the live native logins (oc_backend.account_for_label, actual auth status, never a cached folder), that folder's own OAuth token and only that account's host frames as fallback, the reading labelled with its label/epoch/identity; the selected account is neither read nor changed, ChatGPT is untouched, and an unavailable label is a clear failed reading.,
+# ]
+def account_usage(label: str, fetch: Fetch = http_json, now: float | None = None,
+                  cli_version: str | None = None, rows: list[dict] | None = None) -> tuple[dict, str | None]:
+    """(reading, frame_line) for ONE named Claude account, whether or not it is selected.
+
+    The label is resolved against the live native logins, then `claude_usage` reads that account's own login folder;
+    only that account's host frames can stand in for it. Nothing about the selection, the registry or ChatGPT is
+    touched. An unavailable label is a failed reading whose error says why."""
+    try:
+        account = oc_backend.account_for_label(label)
+    except oc_backend.SeatError as e:
+        return {"ok": False, "error": str(e), "account": {"label": label, "epoch": None, "identity": None}}, None
+    reading = claude_usage(fetch, now=now, cli_version=cli_version, account=account)
+    frame = None if reading.get("ok") else claude_frame_line(rows=rows, account=account)
+    return reading, frame
 
 
 # ------------------------------------------------------------------------------------ ChatGPT plan
@@ -427,33 +488,40 @@ def _reset_credits(data: Any, now: float) -> list[dict]:
     return sorted(out, key=lambda c: c["expires_at"] if c["expires_at"] is not None else float("inf"))
 
 
-def _cached_chatgpt(cache_path: Path | None, now: float, error: str, account_key: str | None) -> dict:
-    result = {"ok": False, "error": error}
+def _cached_chatgpt(cache_path: Path | None, now: float, error: str, account_key: str | None,
+                    cache_tag: str | None = None) -> dict:
+    result = {"error": error}
     if cache_path is None:
-        return result
+        return {"ok": False, **result}
     try:
         saved = json.loads(cache_path.read_text())
+        if cache_tag is not None and saved.get("cache_tag") != cache_tag:
+            return {"ok": False, **result,
+                    "notes": ["last reading belongs to a different configured ChatGPT account; not shown"]}
         if account_key and saved.get("account_key") != account_key:
-            return {**result, "notes": ["last reading belongs to a different Codex account; not shown"]}
+            return {"ok": False, **result, "notes": ["last reading belongs to a different Codex account; not shown"]}
         age = now - saved["observed_at"]
         if age < 0 or not isinstance(saved.get("windows"), list) or not saved["windows"]:
-            return result
-        return {**saved, **result, "stale": True, "age_seconds": age,
-                "notes": ["historical Codex-account reading only; NOT current quota or verified OpenCode account"]}
+            return {"ok": False, **result}
+        return {**saved, "ok": False, **result, "stale": True, "age_seconds": age,
+                "notes": ["historical ChatGPT-account reading only; NOT current quota or a verified provider identity"]}
     except Exception:
-        return result
+        return {"ok": False, **result}
 
 
 # @beacon[
 #   id=oc-usage@chatgpt_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads wham quota with auto-renewed Codex credentials; retries one 401 after renewal and falls back only to an explicitly stale account-bound last reading with age; also lists banked weekly resets (soonest expiry first) from wham/rate-limit-reset-credits, quietly omitted on failure; never prints credentials.,
+#   comment=Reads wham quota with one account's auto-renewed Codex credentials (its own auth path, so its own refresh lock/journal/backup/recovery); retries one 401 after renewal and falls back only to an explicitly stale reading bound to the same configured account (cache_tag) and Codex account (account_key); also lists banked weekly resets (soonest expiry first) from wham/rate-limit-reset-credits, quietly omitted on failure; never prints credentials.,
 # ]
 def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: float | None = None,
                   cache_path: Path | None = CHATGPT_CACHE, force_refresh: bool = False,
-                  refresh=refresh_codex_token) -> dict:
-    """Fresh endpoint reading or an explicitly stale last-good snapshot, never stale quota presented as live."""
+                  refresh=refresh_codex_token, cache_tag: str | None = None) -> dict:
+    """Fresh endpoint reading or an explicitly stale last-good snapshot, never stale quota presented as live.
+
+    `auth_path`/`cache_path` name ONE account's login and its private cache; `cache_tag` (a configured account's
+    binding identity) refuses a cache written for another binding, so no account ever shows another's stale reading."""
     now = time.time() if now is None else now
     account_key = None
     notes = []
@@ -488,6 +556,8 @@ def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: f
                     raise RuntimeError("Codex account changed during usage request; try again")
         reading = _chatgpt_payload(data, now)
         reading.update(token_expires_at=jwt_exp(tokens["access_token"]), account_key=account_key, notes=notes)
+        if cache_tag is not None:
+            reading["cache_tag"] = cache_tag
         try:  # banked resets live on their own endpoint; failure never spoils the quota reading
             reading["reset_credits"] = _reset_credits(fetch(CHATGPT_RESET_CREDITS_URL, headers), now)
         except Exception as e:  # noqa: BLE001
@@ -502,9 +572,64 @@ def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: f
         return reading
     except Exception as e:
         error = str(e) if type(e) in (RuntimeError, UsageHTTPError) else f"usage unavailable ({type(e).__name__}); check Codex login/network"
-        reading = _cached_chatgpt(cache_path, now, error, account_key)
+        reading = _cached_chatgpt(cache_path, now, error, account_key, cache_tag)
         reading["notes"] = notes + reading.get("notes", [])
         return reading
+
+
+# @beacon[
+#   id=oc-usage@chatgpt_account_usage,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One ChatGPT reading with its provenance: `--provider chatgpt --account ‹label›` resolves that exact registry entry (its own CODEX_HOME/auth.json, cache, lock/journal), while no label resolves the entry OpenCode is actually using (registry configured) or the legacy default login marked NOT verified (no registry); every success/stale/failure carries `account` with configured label, credential ID and a tri-state active flag — missing/unmapped/unreadable is explicit UNKNOWN, never another account's quota.,
+# ]
+def chatgpt_account_usage(label: str | None = None, fetch: Fetch = http_json, now: float | None = None,
+                          force_refresh: bool = False, refresh=refresh_codex_token,
+                          get: Callable[..., Any] | None = None) -> dict:
+    """One ChatGPT account's quota, stamped with its configured identity and OpenCode's live active state.
+
+    `label` names a configured account explicitly. With no label, a registry resolves which account OpenCode is
+    actually using; with no registry the existing default Codex login is read and marked unverified. A missing,
+    unmapped or unreadable active state is explicit UNKNOWN (active: None), never a guess at another account."""
+    now = time.time() if now is None else now
+    try:
+        registry = chatgpt_accounts.load_registry()
+    except chatgpt_accounts.RegistryError as e:
+        return {"ok": False, "error": str(e), "account": chatgpt_accounts.account_stamp(detail=str(e))}
+    if label is not None:
+        try:
+            account = chatgpt_accounts.lookup_account(registry, label)
+        except chatgpt_accounts.RegistryError as e:
+            return {"ok": False, "error": str(e), "account": chatgpt_accounts.account_stamp(detail=str(e))}
+        active = chatgpt_accounts.opencode_active(get)
+        reading = chatgpt_usage(fetch=fetch, auth_path=account.auth_path, now=now, cache_path=account.cache_path,
+                                force_refresh=force_refresh, refresh=refresh, cache_tag=account.cache_tag)
+        reading["account"] = chatgpt_accounts.account_stamp(account, active, registry)
+        return reading
+    if registry is None:
+        detail = ("no ChatGPT account registry; reading the default Codex login; OpenCode's active account "
+                  "is NOT verified")
+        reading = chatgpt_usage(fetch=fetch, auth_path=CODEX_AUTH, now=now, cache_path=CHATGPT_CACHE,
+                                force_refresh=force_refresh, refresh=refresh)
+        reading["account"] = chatgpt_accounts.account_stamp(detail=detail, binding="default Codex login; UNVERIFIED")
+        return reading
+    active = chatgpt_accounts.opencode_active(get)
+    bound = chatgpt_accounts.active_binding(registry, active)
+    if bound["label"] is None:
+        if bound["known"] and bound["credential_id"]:
+            reason = (f"OpenCode's active OpenAI credential {bound['credential_id']} is not bound to a configured label")
+        else:
+            reason = str(bound.get("detail") or "OpenCode's active OpenAI account is unknown")
+        error = (f"cannot tell which configured ChatGPT account OpenCode is using: {reason}; not reading any "
+                 "configured account (run `oc.sh usage --provider chatgpt --list-accounts`)")
+        return {"ok": False, "error": error,
+                "account": chatgpt_accounts.account_stamp(active=active, registry=registry, detail=reason)}
+    account = registry[bound["label"]]
+    reading = chatgpt_usage(fetch=fetch, auth_path=account.auth_path, now=now, cache_path=account.cache_path,
+                            force_refresh=force_refresh, refresh=refresh, cache_tag=account.cache_tag)
+    reading["account"] = chatgpt_accounts.account_stamp(account, active, registry)
+    reading["account"]["selected_by"] = "opencode-active"
+    return reading
 
 
 # ------------------------------------------------------------------------------------ output
@@ -540,26 +665,43 @@ def _banked_line(credits: list[dict]) -> str:
     return f"   banked resets {total:>3}   next expires {_exp(credits[0])}" + (f"  (then {rest})" if rest else "")
 
 
-def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[str]:
-    lines = []
-    if claude.get("ok"):
-        lines.append(f"🔋 Claude Max ({claude.get('plan') or '?'})")
-        for w in claude["windows"]:
-            tail = ""
-            if w.get("allowance_percent_of_weekly") is not None:
-                tail = (f"  (may use up to {_pct(w['allowance_percent_of_weekly'])} of the weekly total; "
-                        f"so far {_pct(w.get('used_percent_of_weekly'))} of it)")
-            lines.append(f"   {w['label']:<14}{_pct(w['percent']):>5}  resets {when(w['resets_at'])}{tail}")
-        if not claude.get("opus_separate"):
-            lines.append("   Opus: no separate limit (it draws on the weekly total)")
+def _account_tail(reading: dict) -> str:
+    """' · account work (login 1a2b3c4d, epoch 2)' — every Claude reading says whose quota it is."""
+    account = reading.get("account") if isinstance(reading.get("account"), dict) else None
+    return f" · account {oc_backend.account_text(account)}" if account else ""
+
+
+def _chatgpt_account_lines(reading: dict) -> list[str]:
+    """Which configured account this reading belongs to, and whether OpenCode is actually on it."""
+    account = reading.get("account")
+    if not isinstance(account, dict):
+        return ["   account: Codex login (no account record)"]
+    label = account.get("label")
+    if not label:
+        return ["   account: default Codex login (unregistered) — "
+                + str(account.get("detail") or "OpenCode's active account is NOT verified")]
+    credential = account.get("opencode_credential_id")
+    lines = [f"   account: {label} — configured binding to "
+             + (f"OpenCode credential {credential}" if credential else "no OpenCode credential id")]
+    if account.get("active") is True:
+        state = f"ACTIVE (OpenCode credential {account.get('active_credential_id')})"
+    elif account.get("active") is False:
+        active_label, active_id = account.get("active_label"), account.get("active_credential_id")
+        if active_label:
+            state = f"NOT active — OpenCode is on {active_label} ({active_id})"
+        elif active_id:
+            state = f"NOT active — OpenCode's active credential {active_id} is not a configured label"
+        else:
+            state = "NOT active"
     else:
-        lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}")
-        if frame_line:
-            lines.append(f"   last host frame (no Fable limit): {frame_line}")
-    if isinstance(claude.get("reset_credits"), list):
-        lines.append(_banked_line(claude["reset_credits"]))
-    elif claude.get("reset_credits_error"):
-        lines.append(f"   banked resets   unavailable: {claude['reset_credits_error']}")
+        state = str(account.get("detail") or "active account UNKNOWN — unreadable")
+    lines.append(f"   OpenCode: {state}")
+    return lines
+
+
+def render_chatgpt(chatgpt: dict) -> list[str]:
+    """The ChatGPT block for one reading, its account stamp included."""
+    lines = []
     if chatgpt.get("ok") or chatgpt.get("stale"):
         exp = chatgpt.get("token_expires_at")
         lines.append(f"🔋 ChatGPT plan ({chatgpt.get('plan') or '?'})"
@@ -570,8 +712,7 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
         lines.append(f"   source: {chatgpt.get('source') or '?'} · {_as_of(chatgpt)}")
         if chatgpt.get("stale"):
             lines.append(f"   current reading unavailable: {chatgpt.get('error')}")
-        else:
-            lines.append("   account: Codex login; match to OpenCode's selected account is not verified")
+        lines.extend(_chatgpt_account_lines(chatgpt))
         for w in chatgpt["windows"]:
             lines.append(f"   {w['label']:<14}{_pct(w['percent']):>5}  "
                          + ("recorded reset " if chatgpt.get("stale") else "resets ") + when(w['resets_at']))
@@ -587,25 +728,145 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
             lines.append(_banked_line(chatgpt["reset_credits"]))
     else:
         lines.append(f"🔋 ChatGPT plan: unavailable: {chatgpt.get('error')}")
+        if isinstance(chatgpt.get("account"), dict) and chatgpt["account"].get("label"):
+            lines.extend(_chatgpt_account_lines(chatgpt))
     for note in chatgpt.get("notes", []):
         lines.append(f"   note: {note}")
     return lines
+
+
+def render_chatgpt_accounts(data: dict) -> list[str]:
+    """`--list-accounts` lines: configured entries and OpenCode's live active account; no quota was read."""
+    lines = []
+    where = data.get("registry") or "?"
+    if not data.get("configured"):
+        lines.append(f"💬 ChatGPT accounts: no registry at {where}; create one entry per native Codex login")
+    else:
+        lines.append(f"💬 ChatGPT accounts — {where}")
+        rows = data.get("accounts") or []
+        if not rows:
+            lines.append("   (no accounts configured)")
+        for row in rows:
+            state = ("ACTIVE in OpenCode" if row.get("active") is True
+                     else "not active" if row.get("active") is False else "active state UNKNOWN")
+            lines.append(f"   {row.get('label')}  codex_home {row.get('codex_home') or '?'}  "
+                         f"{row.get('opencode_credential_id') or 'no opencode_credential_id'}  "
+                         f"{'auth.json present' if row.get('auth_present') else 'NO auth.json'}  {state}")
+    active = data.get("active") if isinstance(data.get("active"), dict) else {}
+    if active.get("known") and active.get("credential_id"):
+        if active.get("label"):
+            text = (f"OpenCode active OpenAI account: {active['label']} (credential {active['credential_id']}"
+                    + (f", OpenCode label {active['credential_label']!r}" if active.get("credential_label") else "") + ")")
+        else:
+            text = (f"OpenCode active OpenAI credential {active['credential_id']}"
+                    + (f" ({active['credential_label']!r})" if active.get("credential_label") else "")
+                    + " is not bound to a configured label")
+        lines.append(text)
+    else:
+        lines.append(f"OpenCode active OpenAI account: UNKNOWN — {active.get('detail') or 'unreadable'}")
+    return lines
+
+
+def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None) -> list[str]:
+    """The human lines; `chatgpt=None` renders a Claude-only reading (an explicit --account read)."""
+    lines = []
+    if claude is not None:
+        if claude.get("ok"):
+            title = claude.get("plan") or "?"
+            lines.append(f"🔋 Claude Max ({title})" + _account_tail(claude))
+            for w in claude["windows"]:
+                tail = ""
+                if w.get("allowance_percent_of_weekly") is not None:
+                    tail = (f"  (may use up to {_pct(w['allowance_percent_of_weekly'])} of the weekly total; "
+                            f"so far {_pct(w.get('used_percent_of_weekly'))} of it)")
+                lines.append(f"   {w['label']:<14}{_pct(w['percent']):>5}  resets {when(w['resets_at'])}{tail}")
+            if not claude.get("opus_separate"):
+                lines.append("   Opus: no separate limit (it draws on the weekly total)")
+        else:
+            lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}" + _account_tail(claude))
+            if frame_line:
+                lines.append(f"   last host frame (no Fable limit): {frame_line}")
+        if isinstance(claude.get("reset_credits"), list):
+            lines.append(_banked_line(claude["reset_credits"]))
+        elif claude.get("reset_credits_error"):
+            lines.append(f"   banked resets   unavailable: {claude['reset_credits_error']}")
+    if chatgpt is not None:
+        lines.extend(render_chatgpt(chatgpt))
+    return lines
+
+
+def _list_accounts(json_output: bool) -> int:
+    """`--provider chatgpt --list-accounts`: the configured entries and OpenCode's live active ID/label; no quota read."""
+    try:
+        data = chatgpt_accounts.list_accounts()
+    except chatgpt_accounts.RegistryError as exc:
+        if json_output:
+            print(json.dumps({"provider": "chatgpt", "chatgpt_accounts": {"ok": False, "error": str(exc)}}, indent=1))
+        else:
+            print(f"❌ {exc}")
+        return 1
+    if json_output:
+        print(json.dumps({"provider": "chatgpt", "chatgpt_accounts": {"ok": True, **data}}, indent=1))
+    else:
+        print("\n".join(render_chatgpt_accounts(data)))
+    return 0
 
 
 # @beacon[
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc.sh usage`: Claude Max OAuth quota with frame fallback and ChatGPT wham quota with automatic Codex renewal and explicit source/age or stale snapshot, each with its banked resets line; --json and --refresh-codex; never prints tokens or changes OpenCode credentials.,
+#   comment=`oc.sh usage`: Claude Max OAuth quota from the SELECTED account's own login, labelled with its label/epoch/identity and falling back only to that account's host frame, plus ChatGPT wham quota with automatic Codex renewal and explicit source/age or stale snapshot, each with its banked resets line; --account ‹label› reads one named Claude account instead (Claude only, selection unchanged); --provider chatgpt reads one configured ChatGPT account or the one OpenCode is actually using, stamped with its label and live active state (explicit UNKNOWN, never a guess); --provider chatgpt --list-accounts [--json] lists the configured entries and OpenCode's live active ID/label without reading quota; --json and --refresh-codex; never prints tokens or changes OpenCode credentials.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
-                                 epilog="ChatGPT: auto-renews Codex OAuth (private atomic backup); never changes OpenCode credentials. "
-                                        "Do not run Codex login/refresh concurrently. Failed readings fall back explicitly STALE with age.")
+                                 epilog="ChatGPT: each configured account renews only its own Codex OAuth (private atomic "
+                                        "backup); OpenCode credentials are never changed. Do not run Codex login/refresh "
+                                        "concurrently. Failed readings fall back explicitly STALE with age. Active-account "
+                                        "state is OpenCode's public integration list, not a verified provider identity.")
+    ap.add_argument("--provider", choices=("claude", "chatgpt"), metavar="{claude,chatgpt}",
+                    help="read only this provider (default: both); with --account it says which kind of account the "
+                         "label names")
+    ap.add_argument("--account", metavar="LABEL",
+                    help="read this account explicitly: a Claude account (personal/work) by default, or with "
+                         "--provider chatgpt a configured ChatGPT account; nothing is selected or switched")
+    ap.add_argument("--list-accounts", action="store_true",
+                    help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "
+                         "reading no quota")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of lines")
-    ap.add_argument("--refresh-codex", action="store_true", help="renew Codex OAuth now (normally automatic near expiry)")
+    ap.add_argument("--refresh-codex", action="store_true",
+                    help="renew the Codex OAuth of the ChatGPT account being read (ignored by a Claude-only read)")
     args = ap.parse_args(argv)
-    claude, chatgpt = claude_usage(), chatgpt_usage(force_refresh=args.refresh_codex)
+    if args.list_accounts:
+        if args.provider != "chatgpt":
+            ap.error("--list-accounts needs --provider chatgpt")
+        if args.account is not None:
+            ap.error("--list-accounts lists every configured account; it takes no --account")
+        if args.refresh_codex:
+            ap.error("--list-accounts reads no quota and cannot refresh Codex OAuth")
+        return _list_accounts(json_output=args.json)
+    if args.provider == "chatgpt":
+        reading = chatgpt_account_usage(args.account, force_refresh=args.refresh_codex)
+        if args.json:
+            print(json.dumps({"provider": "chatgpt", "account_requested": args.account, "chatgpt": reading}, indent=1))
+        else:
+            print("\n".join(render_chatgpt(reading)))
+        return 0 if reading.get("ok") else 1
+    if args.provider == "claude" or (args.provider is None and args.account is not None):
+        if args.account is not None:
+            claude, frame = account_usage(args.account)
+        else:
+            claude = claude_usage()
+            frame = None if claude.get("ok") else claude_frame_line()
+        if args.json:
+            payload = {"claude": claude, "chatgpt": None, "claude_frame_line": frame}
+            if args.account is not None:
+                payload["account_requested"] = args.account
+            print(json.dumps(payload, indent=1))
+        else:
+            print("\n".join(render(claude, None, frame)))
+        return 0 if claude.get("ok") else 1
+    claude, chatgpt = claude_usage(), chatgpt_account_usage(force_refresh=args.refresh_codex)
     frame = None if claude.get("ok") else claude_frame_line()
     if args.json:
         print(json.dumps({"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame}, indent=1))

@@ -30,6 +30,15 @@ with the host's durable Manager recovery check (`quota_pause`: one notification,
 older host without that method, or a frame with no structured five-hour reset at all, only warns and never changes the
 refusal. Preflight, dry runs and read-only admissions never report.
 
+ACCOUNT. The quota belongs to the account the next launch will use, so only rate-limit frames from the selector's
+current account count (`claude_headless.accounts`: label, epoch and a stable identity, never the token). A host record
+names the account its generation ran under; a frame naming another account is ignored. A legacy frame with no account
+at all counts only for the untouched default login (selector epoch 0, `~/.claude`), and then only when it was recorded
+after that login's credential file was written — the older account-switch cutoff. Nothing left to count means the
+quota is unknown, which warns and never blocks. Every printed quota line names the account it belongs to. An explicit
+read (`oc.sh usage --account ‹label›`) resolves the label through the live native logins (`account_for_label`) and
+reads only that account; it never consults or changes the selection.
+
 EXIT CODES (shared with oc_claude): 0 done · 1 error · 2 still running (call again) · 3 follow-up refused at/past the
 seat's context target · 4 needs attention (an escalation, a failed recovery, a launch that never became ready) ·
 5 UNKNOWN (ownership or the host unreachable: never "done") · 6 Max quota high · 7 seat cap reached · 8 no Claude host ·
@@ -69,6 +78,15 @@ DEFAULTS = {"claude_quota_five_hour": 0.95, "claude_quota_seven_day": 0.97, "cla
 THRESHOLD_ENV = {"claude_quota_five_hour": "OC_CLAUDE_QUOTA_FIVE_HOUR",
                  "claude_quota_seven_day": "OC_CLAUDE_QUOTA_SEVEN_DAY",
                  "claude_max_seats": "OC_CLAUDE_MAX_SEATS"}
+
+# The Claude login a reading belongs to: the selector's label, its config directory (None = the default ~/.claude with
+# CLAUDE_CONFIG_DIR unset), the switch epoch and a stable identity hash of the account behind the login (never a token).
+# A published reading carries label/epoch/identity only; the config directory stays internal (the browser sends and
+# receives labels, never paths).
+ACCOUNT_KEYS = ("label", "epoch", "identity")
+DEFAULT_ACCOUNT = {"label": "default", "config_dir": None, "epoch": 0, "identity": None}
+# A host record's account: a per-frame marker when the host ever writes one, else the generation's account.
+FRAME_ACCOUNT_KEYS = ("last_rate_limit_account", "account")
 
 _CANONICAL = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _AP = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
@@ -400,44 +418,189 @@ def cursor_seq(cursor: Any) -> int:
         return -1
 
 
+def _accounts_module() -> Any:
+    """The account selector module (claude_headless.accounts), or None before it exists (the default login only)."""
+    try:
+        from claude_headless import accounts
+    except ImportError:
+        return None
+    return accounts
+
+
+# @beacon[
+#   id=oc-backend@selected_account,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The Claude login every launch, quota reading and frame filter uses: the selector's {label, config_dir (None for the unset default ~/.claude), epoch, identity}; a selector failure is a loud SeatError, never a silent fall back to another account.,
+# ]
+def selected_account() -> dict:
+    """The selected Claude account. Before the account selector exists the one default login is the only account."""
+    module = _accounts_module()
+    if module is None:
+        return dict(DEFAULT_ACCOUNT)
+    try:
+        selected = module.selected_account()
+    except Exception as e:  # noqa: BLE001 - the selector owns this failure; never guess an account
+        raise SeatError(f"❌ cannot read the selected Claude account ({type(e).__name__}: {e}); "
+                        "fix the account registry before launching, or use the cast row's fallback") from None
+    if not isinstance(selected, dict):
+        raise SeatError("❌ the Claude account selector returned no account; fix the account registry")
+    return {**DEFAULT_ACCOUNT, **selected}
+
+
+# @beacon[
+#   id=oc-backend@account_for_label,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Resolve a fixed personal/work label through the live native logins (claude_headless.accounts.resolve_account) for an explicit read of that account's quota; the selection is neither consulted nor changed, and a label no enrolled Max login currently holds is a loud SeatError.,
+# ]
+def account_for_label(label: str) -> dict:
+    """The Claude account a personal/work label names right now, with its real native identity.
+
+    Used by `oc.sh usage --account ‹label›` so the Manager can inspect the OTHER account without selecting it.
+    `resolve_account` asks each enrolled folder's own `claude auth status`, so a manual login change is never
+    mistaken for the old label. Read-only: nothing about the registry or the selector is written.
+    """
+    module = _accounts_module()
+    resolver = getattr(module, "resolve_account", None) if module is not None else None
+    if resolver is None:
+        raise SeatError("❌ cannot read a named Claude account: the Claude account selector is not installed "
+                        "(oc.sh claude_accounts status)")
+    try:
+        account = resolver(label)
+    except Exception as e:  # noqa: BLE001 - the selector's own message is the useful one, and it never carries a secret
+        detail = str(e) or type(e).__name__
+        raise SeatError(f"❌ cannot read the {label} Claude account: {detail}") from None
+    if not isinstance(account, dict):
+        raise SeatError(f"❌ the Claude account selector returned no account for {label}")
+    return {**DEFAULT_ACCOUNT, **account}
+
+
+def credentials_path(account: dict | None = None) -> Path:
+    """The selected account's native credential file (never opened here): the selector's path, else its config
+    directory's `.credentials.json`; the default account is `~/.claude`, honouring an inherited CLAUDE_CONFIG_DIR
+    only until the selector exists. `account` names an explicit read without selecting it."""
+    module = _accounts_module()
+    resolver = getattr(module, "credentials_path", None) if module is not None else None
+    if resolver is not None:
+        try:
+            return Path(resolver(account))
+        except Exception as e:  # noqa: BLE001 - never fall back to a different login on a selector error
+            raise SeatError(f"❌ cannot locate the selected Claude login ({type(e).__name__}: {e})") from None
+    selected = selected_account() if account is None else account
+    base = selected.get("config_dir") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+    return Path(base) / ".credentials.json"
+
+
+def account_summary(account: dict | None = None) -> dict:
+    """The account a published reading belongs to: label, epoch and identity only (no path, no secret, no token)."""
+    selected = selected_account() if account is None else account
+    return {key: selected.get(key) for key in ACCOUNT_KEYS}
+
+
+def account_text(account: dict | None) -> str:
+    """'work (login 1a2b3c4d, epoch 2)' — one printed reading's account label, identity fragment and epoch."""
+    if not isinstance(account, dict) or not (account.get("label") or account.get("identity")):
+        return "unknown"
+    text = str(account.get("label") or "unknown")
+    details = []
+    if account.get("identity"):
+        details.append(f"login {str(account['identity'])[:8]}")
+    if account.get("epoch") is not None:
+        details.append(f"epoch {account['epoch']}")
+    return text + (f" ({', '.join(details)})" if details else "")
+
+
+def claude_login_time(account: dict | None = None) -> float | None:
+    """When the selected account's Claude login was written (its credential file's mtime), or None if unknown."""
+    try:
+        return credentials_path(account).stat().st_mtime
+    except (OSError, SeatError):
+        return None
+
+
+def _is_unset_default(account: dict) -> bool:
+    """True for the original login: the default folder (CLAUDE_CONFIG_DIR unset; an explicit ~/.claude counts) and a
+    selector that has never moved (epoch 0). Only such a selector may claim a legacy frame with no account."""
+    if account.get("epoch") not in (None, 0):
+        return False
+    config_dir = account.get("config_dir")
+    if not config_dir:
+        return True
+    try:
+        return Path(config_dir).expanduser().resolve() == (Path.home() / ".claude").resolve()
+    except OSError:
+        return False
+
+
+def _frame_account(record: dict) -> dict | None:
+    """The account a host record's rate-limit frame belongs to: a per-frame marker first, then its generation's."""
+    for key in FRAME_ACCOUNT_KEYS:
+        value = record.get(key)
+        if isinstance(value, dict) and value:
+            return value
+    return None
+
+
+def _frame_belongs_to(frame: dict, selected: dict) -> bool:
+    """Whether a frame's account is the selected one. Identity (a hash of the login's account, not its token) decides
+    when both sides carry it — Dan may relabel a folder, but the login behind it is what owns the quota. Without
+    identities, a frame counts only when its epoch and label name the same selection. A frame that cannot be
+    attributed to the selected account never counts (a wrong exhausted frame would block the new account)."""
+    frame_identity, selected_identity = frame.get("identity"), selected.get("identity")
+    if frame_identity and selected_identity:
+        return frame_identity == selected_identity
+    if frame_identity or selected_identity:
+        return False
+    frame_epoch, selected_epoch = frame.get("epoch"), selected.get("epoch")
+    if frame_epoch is not None or selected_epoch is not None:
+        if frame_epoch != selected_epoch:
+            return False
+    frame_label, selected_label = frame.get("label"), selected.get("label")
+    return not (frame_label and selected_label) or frame_label == selected_label
+
+
 # @beacon[
 #   id=oc-backend@quota_snapshot,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The freshest native Max rate-limit frame across host records (by time, cursor as tie-break), ignoring frames recorded before the current Claude login (an account switch): five-hour/seven-day utilization, reset times, exhausted status; a window whose reset has passed counts as reset.,
+#   comment=Only the selected account's frames count (identity decides; a legacy frame counts only for the untouched default login, after its credential file's time), freshest by time with the cursor as tie-break; five-hour/seven-day utilization, reset times, exhausted status and the account itself; a window whose reset has passed counts as reset, and no frame at all is unknown (warns, never blocks).,
 # ]
-def claude_login_time() -> float | None:
-    """When the current Claude login was written (the credentials file's mtime), or None if unknown."""
-    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    try:
-        return (base / ".credentials.json").stat().st_mtime
-    except OSError:
-        return None
-
-
-def quota_snapshot(records: list[dict], now: float | None = None, login_at: float | None = None) -> dict:
-    """{"known": False} when no record carries a rate-limit frame, else the freshest one's windows.
+def quota_snapshot(records: list[dict], now: float | None = None, login_at: float | None = None,
+                   account: dict | None = None) -> dict:
+    """{"known": False, "account": …} when no record carries a rate-limit frame for the selected account, else the
+    freshest one's windows and that account.
 
     Freshest by wall-clock time (`last_rate_limit_at`) first, the cursor sequence only as a tie-break: cursor
-    sequences are per session, so after an account switch an old session's high sequence would otherwise keep
-    the dead account's exhausted frame in charge and refuse every new seat on the new account. For the same
-    reason a frame recorded before the current login (`login_at`, default the credentials file's time) is
-    ignored: it may describe another account. With none left the quota is unknown, which warns and passes."""
+    sequences are per session, so after an account switch an old session's high sequence would otherwise keep a
+    dead frame in charge. Frames of another account are ignored (the quota belongs to the login the next launch
+    uses); a frame with no account at all counts only for the untouched default login and only when recorded after
+    that login was written (`login_at`, default the selected credential file's time). With none left the quota is
+    unknown, which warns and passes."""
+    selected = selected_account() if account is None else account
     now = time.time() if now is None else now
-    login_at = claude_login_time() if login_at is None else login_at
+    login_at = claude_login_time(selected) if login_at is None else login_at
+    legacy_default = _is_unset_default(selected)
     best, best_key = None, None
     for r in records:
         info = r.get("last_rate_limit_info")
         if not isinstance(info, dict) or not info:
             continue
         at = r.get("last_rate_limit_at")
-        if isinstance(login_at, (int, float)) and isinstance(at, (int, float)) and at < login_at:
-            continue
+        frame_account = _frame_account(r)
+        if frame_account is not None:
+            if not _frame_belongs_to(frame_account, selected):
+                continue
+        else:  # recorded before host records named their account
+            if not legacy_default:
+                continue
+            if isinstance(login_at, (int, float)) and isinstance(at, (int, float)) and at < login_at:
+                continue
         key = (at if isinstance(at, (int, float)) else float("-inf"), cursor_seq(r.get("last_rate_limit_cursor")))
         if best is None or key > best_key:
             best, best_key = r, key
     if best is None:
-        return {"known": False}
+        return {"known": False, "account": account_summary(selected)}
     info = best["last_rate_limit_info"]
     windows = {}
     for name, w in (info.get("unifiedWindows") or {}).items():
@@ -457,7 +620,8 @@ def quota_snapshot(records: list[dict], now: float | None = None, login_at: floa
     return {"known": True, "status": info.get("status"), "type": info.get("rateLimitType"), "resets_at": resets,
             "exhausted": exhausted, "status_unknown": status not in QUOTA_ALLOWED_STATUSES + QUOTA_EXHAUSTED_STATUSES,
             "using_overage": bool(info.get("isUsingOverage")), "windows": windows,
-            "source": best.get("execution_id"), "as_of": best.get("last_rate_limit_at")}
+            "source": best.get("execution_id"), "as_of": best.get("last_rate_limit_at"),
+            "account": account_summary(selected)}
 
 
 def hhmm(epoch: Any) -> str:
@@ -468,9 +632,12 @@ def hhmm(epoch: Any) -> str:
 
 
 def quota_line(snap: dict) -> str:
-    """One human line: '🔋 Max quota: five-hour 17% (resets 14:00) · seven-day 3% (resets Mon 09:00)'."""
+    """One human line: '🔋 Max quota: five-hour 17% (resets 14:00) · seven-day 3% (resets Mon 09:00) · account
+    work (login 1a2b3c4d, epoch 2)'; an unknown quota says so, and a known one always names its account."""
     if not snap.get("known"):
-        return "🔋 Max quota: unknown (no rate-limit frame recorded on the host yet)"
+        account = snap.get("account") if isinstance(snap.get("account"), dict) else None
+        return ("🔋 Max quota: unknown (no rate-limit frame for this account on the host yet)"
+                + (f" · account {account_text(account)}" if account else ""))
     parts = []
     for name, label in (("five_hour", "five-hour"), ("seven_day", "seven-day")):
         w = snap["windows"].get(name)
@@ -484,6 +651,9 @@ def quota_line(snap: dict) -> str:
     if isinstance(snap.get("as_of"), (int, float)):
         age = f" · as of {hhmm(snap['as_of'])}"
     line = "🔋 Max quota: " + (" · ".join(parts) or "no utilization windows in the frame") + age
+    account = snap.get("account") if isinstance(snap.get("account"), dict) else None
+    if account:
+        line += f" · account {account_text(account)}"
     if snap.get("exhausted"):
         line += f" · ⏸️ EXHAUSTED ({snap.get('type') or '?'}), resets {hhmm(snap.get('resets_at'))}"
     elif snap.get("status_unknown"):
@@ -562,21 +732,23 @@ def _arm_quota_pause(host: HostConnection, snap: dict, *, role: str, actual_laun
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.95 or seven-day ≥ 0.97 (exit 6) or when 5 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable. A follow-up to a running seat only warns on the quota lines (Dan's ruling); overage and the seat cap still refuse. Only a genuine launch (actual_launch context) records a five-hour refusal with the host's durable Manager recovery check; preflight, dry runs and read-only admissions default to no reporting, and an old host without quota_pause only warns.,
+#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.95 or seven-day ≥ 0.97 (exit 6) or when 5 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable. Only the selected account's frames count, and the printed line names that account (an old account's exhausted frame can never refuse its replacement). A follow-up to a running seat only warns on the quota lines (Dan's ruling); overage and the seat cap still refuse. Only a genuine launch (actual_launch context) records a five-hour refusal with the host's durable Manager recovery check; preflight, dry runs and read-only admissions default to no reporting, and an old host without quota_pause only warns.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
-                follow_up: bool = False, actual_launch: dict | None = None) -> dict:
+                follow_up: bool = False, actual_launch: dict | None = None,
+                account: dict | None = None) -> dict:
     """Admit or refuse one new Claude launch. `follow_up=True` (a message to a seat that already exists, `exclude` = its
     own id): the quota lines (exhausted, five-hour, seven-day) only warn, by Dan's ruling (Manager-Session-185: the
     guard refuses new seats only); overage in use (extra billing beyond Max) and the seat cap (when it wakes an idle
-    seat) still refuse. An unrecognised rate-limit status warns and passes. `actual_launch` is the context of a REAL
+    seat) still refuse. An unrecognised rate-limit status warns and passes. `account` pins the login whose frames
+    count (default: the selector's current account). `actual_launch` is the context of a REAL
     new-seat start (`{"program": …, "socket_handle": …}`, or {} when neither is known): a refusal whose blocking line
     is the five-hour window then records itself once with the host's durable Manager recovery check. It defaults to None,
     so preflight, dry-run and read-only callers never arm anything; a follow-up warning never arms either."""
     settings = load_settings() if settings is None else settings
     rows = host.call("list") if records is None else records
-    snap = quota_snapshot(rows, now)
+    snap = quota_snapshot(rows, now, account=account)
     out(quota_line(snap))
     five, seven = settings["claude_quota_five_hour"], settings["claude_quota_seven_day"]
     fallback = "use the cast row's fallback (INIT's 429 rule), or wait for the reset"

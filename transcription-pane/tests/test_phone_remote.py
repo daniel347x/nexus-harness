@@ -591,5 +591,42 @@ class PhoneRemoteTests(unittest.TestCase):
             server_factory.return_value.serve_forever.assert_called_once_with()
 
 
+class AccountUsageCacheTests(unittest.TestCase):
+    def test_switch_invalidates_old_quota_and_drops_hash_before_browser(self):
+        selected = {'label': 'personal', 'identity': 'a' * 24, 'epoch': 1}
+        jobs = []
+        def run():
+            return {'claude': {'ok': True, 'windows': [{'percent': 99}], 'account': dict(selected)},
+                    'chatgpt': {'ok': True, 'account_key': 'secret-account-hash'},
+                    'claude_frame_line': 'account personal (login aaaaaaaa, epoch 1)'}
+        cache = server.UsageReadings(run=run, start=jobs.append, account_reader=lambda: dict(selected))
+        cache.snapshot()
+        jobs.pop(0)()
+        first = cache.snapshot()
+        self.assertEqual(first['claude']['account'], {'label': 'personal', 'epoch': 1})
+        self.assertNotIn('account_key', first['chatgpt'])
+        self.assertNotIn('aaaaaaaa', first['claudeFrameLine'])
+        selected.update(label='work', identity='b' * 24, epoch=2)
+        switched = cache.snapshot()
+        self.assertNotIn('claude', switched, 'old-account 99% must disappear immediately')
+        self.assertEqual(len(jobs), 1, 'new account is not delayed by the previous account refresh gap')
+        jobs.pop(0)()
+        self.assertEqual(cache.snapshot()['claude']['account']['label'], 'work')
+
+    def test_in_flight_old_account_response_is_never_published(self):
+        selected = {'label': 'personal', 'identity': 'a', 'epoch': 1}
+        jobs = []
+        def run():
+            old = dict(selected)
+            selected.update(label='work', identity='b', epoch=2)
+            return {'claude': {'ok': True, 'windows': [{'percent': 99}], 'account': old},
+                    'chatgpt': {'ok': True}}
+        cache = server.UsageReadings(run=run, start=jobs.append, account_reader=lambda: dict(selected))
+        cache.snapshot()
+        jobs.pop(0)()
+        self.assertIsNone(cache.reading)
+        self.assertNotIn('claude', cache.snapshot())
+
+
 if __name__ == '__main__':
     unittest.main()

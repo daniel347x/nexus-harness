@@ -99,6 +99,17 @@
           <iframe id="m-glimpse-frame" title="View: NEXUS documents (the extension's own renderer)" allow="fullscreen"></iframe>
         </section>
         <section id="m-context" aria-label="Context and allotments" hidden>
+          <h2 class="m-section">Claude account</h2>
+          <div id="m-account" class="m-account" data-oc-accounts role="group" aria-label="Claude account">
+            <div class="m-account-now"><span class="m-account-label">signed in</span>
+              <strong data-account-current>—</strong>
+              <span class="m-account-identity" data-account-identity></span></div>
+            <div class="m-account-buttons">
+              <button type="button" data-account="personal" title="Switch Claude to the personal account">Personal</button>
+              <button type="button" data-account="work" title="Switch Claude to the work account">Work</button>
+            </div>
+            <div class="m-account-status" data-account-status role="status"></div>
+          </div>
           <h2 class="m-section">Manager context</h2>
           <div id="m-context-managers" class="m-meters"></div>
           <h2 class="m-section">Claude Max <span id="m-claude-plan" class="m-plan"></span></h2>
@@ -181,6 +192,7 @@
   <script src="/quota-halt.js"></script>
   <script src="/status-toast.js"></script>
   <script src="/m.js"></script>
+  <script src="/account-switch.js"></script>
   <script src="/teams-break.js"></script>
   <script src="/handle-links.js"></script>
 </body>

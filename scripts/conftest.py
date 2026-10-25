@@ -25,3 +25,15 @@ def _no_live_doorbell_registry(tmp_path, monkeypatch):
     for name in ("CC_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID", "CLAUDE_PID"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OC_DOORBELL_DIR", str(tmp_path / "doorbells"))
+
+
+@pytest.fixture(autouse=True)
+def _no_live_account_selection(monkeypatch):
+    """No test may read the machine's live Claude account selection or credential file: every reading is the default
+    login at epoch 0 unless the test passes `account=` explicitly (or patches this again). Otherwise a run made after
+    Dan switches accounts would read his current login — and legacy frames with no account would stop counting."""
+    from pathlib import Path
+    import oc_backend
+    monkeypatch.setattr(oc_backend, "selected_account", lambda: dict(oc_backend.DEFAULT_ACCOUNT))
+    monkeypatch.setattr(oc_backend, "credentials_path", lambda account=None: Path(
+        (account or oc_backend.DEFAULT_ACCOUNT).get("config_dir") or Path.home() / ".claude") / ".credentials.json")

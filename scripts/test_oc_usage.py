@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -461,3 +462,412 @@ def test_refresh_uses_codex_json_grant_not_opencode_credentials(monkeypatch):
     url, headers, body = seen[0]
     assert url == "https://auth.openai.com/oauth/token" and headers["Content-Type"] == "application/json"
     assert body == {"client_id": oc_usage.CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": "fake-refresh"}
+
+
+# ------------------------------------------------------------------------------------ the selected Claude account
+
+def _account(label="work", epoch=2, identity="a" * 64, config_dir="/home/dan/.claude-work"):
+    return {"label": label, "config_dir": config_dir, "epoch": epoch, "identity": identity}
+
+
+def test_claude_usage_reads_the_selected_accounts_own_login_and_names_it(tmp_path, monkeypatch):
+    work = tmp_path / ".credentials.json"
+    work.write_text(json.dumps({"claudeAiOauth": {"accessToken": "w-tok", "expiresAt": (NOW + 3600) * 1000,
+                                                  "rateLimitTier": "default_claude_max_20x"}}))
+    account = _account()
+    seen = []
+
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: account)
+    monkeypatch.setattr(oc_usage.oc_backend, "credentials_path", lambda chosen=None: work)
+
+    def fetch(url, headers):
+        seen.append(headers["Authorization"])
+        return _cedar() if "cedar_ember" in url else CLAUDE_PAYLOAD
+
+    claude = oc_usage.claude_usage(fetch, now=NOW, cli_version="2.1.300")
+    assert claude["ok"] and claude["plan"] == "default_claude_max_20x"
+    assert claude["account"] == {"label": "work", "epoch": 2, "identity": account["identity"]}
+    assert seen and all(a == "Bearer w-tok" for a in seen)
+    text = "\n".join(oc_usage.render(claude, {"ok": False, "error": "x"}))
+    assert "account work (login aaaaaaaa, epoch 2)" in text and "w-tok" not in text
+
+
+def test_claude_usage_names_the_account_and_login_when_the_credential_is_missing(tmp_path, monkeypatch):
+    missing = tmp_path / "work" / ".credentials.json"
+    account = _account()
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: account)
+    monkeypatch.setattr(oc_usage.oc_backend, "credentials_path", lambda chosen=None: missing)
+    claude = oc_usage.claude_usage(lambda *a: pytest.fail("no token to send"), now=NOW)
+    assert not claude["ok"] and str(missing) in claude["error"]
+    assert claude["account"] == {"label": "work", "epoch": 2, "identity": account["identity"]}
+    text = "\n".join(oc_usage.render(claude, {"ok": False, "error": "x"}))
+    assert "unavailable:" in text and "account work (login aaaaaaaa, epoch 2)" in text
+
+
+def test_a_broken_account_selector_is_a_failed_reading_not_another_accounts(monkeypatch):
+    def broken():
+        raise oc_usage.oc_backend.SeatError("❌ cannot read the selected Claude account (registry)")
+
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", broken)
+    claude = oc_usage.claude_usage(lambda *a: pytest.fail("must not fetch"))
+    assert not claude["ok"] and "selected Claude account" in claude["error"]
+    assert claude["account"]["label"] is None
+
+
+def test_the_frame_fallback_is_the_selected_accounts_frame_only(monkeypatch):
+    account = _account()
+    other = {"label": "personal", "config_dir": None, "epoch": 0, "identity": "p" * 64}
+    later = oc_usage.time.time() + 3600
+    info = {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": later,
+            "unifiedWindows": {"five_hour": {"utilization": 0.99, "resetsAt": later}}}
+    rows = [{"execution_id": "cc-other", "last_rate_limit_info": info, "last_rate_limit_at": NOW - 10,
+             "account": other}]
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: account)
+    line = oc_usage.claude_frame_line(rows)
+    assert "unknown" in line and "EXHAUSTED" not in line and "personal" not in line
+    mine = {"execution_id": "cc-work", "last_rate_limit_info": {**info, "status": "allowed",
+            "unifiedWindows": {"five_hour": {"utilization": 0.12, "resetsAt": later}}},
+            "last_rate_limit_at": NOW - 5, "account": account}
+    assert "five-hour 12%" in oc_usage.claude_frame_line(rows + [mine])
+
+
+# ------------------------------------------------------------------------------------ an explicitly named account
+
+def _work_login(tmp_path, token="w-tok"):
+    folder = tmp_path / ".claude-work"
+    folder.mkdir()
+    (folder / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": token, "expiresAt": (NOW + 3600) * 1000, "rateLimitTier": "default_claude_max_20x"}}))
+    return folder
+
+
+def test_account_usage_reads_the_named_folders_token_and_labels_it_without_selecting_it(tmp_path, monkeypatch):
+    folder = _work_login(tmp_path)
+    work = {"label": "work", "config_dir": str(folder), "epoch": 3, "identity": "w" * 64}
+    monkeypatch.setattr(oc_usage.oc_backend, "account_for_label", lambda label: work)
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account",
+                        lambda: pytest.fail("--account must not read the selection"))
+    monkeypatch.setattr(oc_usage.oc_backend, "credentials_path",
+                        lambda chosen=None: Path(chosen["config_dir"]) / ".credentials.json")
+    seen = []
+
+    def fetch(url, headers):
+        seen.append(headers["Authorization"])
+        return _cedar() if "cedar_ember" in url else CLAUDE_PAYLOAD
+
+    reading, frame = oc_usage.account_usage("work", fetch, now=NOW, cli_version="2.1.300")
+    assert reading["ok"] and frame is None and reading["plan"] == "default_claude_max_20x"
+    assert reading["account"] == {"label": "work", "epoch": 3, "identity": "w" * 64}
+    assert seen and all(auth == "Bearer w-tok" for auth in seen)  # the named folder's token, not ~/.claude's
+    text = "\n".join(oc_usage.render(reading, None))
+    assert "account work (login wwwwwwww, epoch 3)" in text and "w-tok" not in text
+
+
+def test_account_usage_reports_an_unavailable_label_clearly(monkeypatch):
+    def unavailable(label):
+        raise oc_usage.oc_backend.SeatError(
+            f"❌ cannot read the {label} Claude account: {label} is not enrolled; "
+            f"run oc.sh claude_accounts enroll {label} --email EMAIL")
+
+    monkeypatch.setattr(oc_usage.oc_backend, "account_for_label", unavailable)
+    reading, frame = oc_usage.account_usage("work", lambda *a: pytest.fail("no quota request"), now=NOW)
+    assert not reading["ok"] and frame is None and "not enrolled" in reading["error"]
+    assert reading["account"] == {"label": "work", "epoch": None, "identity": None}
+    text = "\n".join(oc_usage.render(reading, None))
+    assert "Claude Max: unavailable:" in text and "account work" in text and "ChatGPT" not in text
+
+
+def test_account_usage_falls_back_only_to_that_accounts_host_frames(tmp_path, monkeypatch):
+    folder = _work_login(tmp_path)
+    work = {"label": "work", "config_dir": str(folder), "epoch": 3, "identity": "w" * 64}
+    personal = {"label": "personal", "config_dir": None, "epoch": 0, "identity": "p" * 64}
+    monkeypatch.setattr(oc_usage.oc_backend, "account_for_label", lambda label: work)
+    monkeypatch.setattr(oc_usage.oc_backend, "credentials_path",
+                        lambda chosen=None: Path(chosen["config_dir"]) / ".credentials.json")
+    later = oc_usage.time.time() + 86400
+    info = {"status": "allowed", "rateLimitType": "five_hour", "resetsAt": later,
+            "unifiedWindows": {"five_hour": {"utilization": 0.12, "resetsAt": later}}}
+    rows = [{"execution_id": "cc-personal", "last_rate_limit_info": {
+                **info, "unifiedWindows": {"five_hour": {"utilization": 0.99, "resetsAt": later}}},
+             "last_rate_limit_at": NOW - 5, "account": personal},
+            {"execution_id": "cc-work", "last_rate_limit_info": info,
+             "last_rate_limit_at": NOW - 60, "account": work}]
+    reading, frame = oc_usage.account_usage(
+        "work", _failed_fetch, now=NOW, rows=rows)
+    assert not reading["ok"] and "five-hour 12%" in frame and "99%" not in frame and "personal" not in frame
+
+
+def _failed_fetch(*_):
+    raise oc_usage.UsageHTTPError(500)
+
+
+def test_usage_account_cli_is_claude_only_and_keeps_the_json_keys(monkeypatch, capsys):
+    reading = {"ok": True, "plan": "max", "windows": [{"label": "weekly", "percent": 41, "resets_at": NOW}],
+               "account": {"label": "work", "epoch": 3, "identity": "w" * 64}}
+    monkeypatch.setattr(oc_usage, "account_usage", lambda label: (reading, None))
+    monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("--account must not read ChatGPT"))
+    assert oc_usage.main(["--account", "work", "--json", "--refresh-codex"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["account_requested"] == "work" and data["chatgpt"] is None and data["claude_frame_line"] is None
+    assert data["claude"]["account"]["label"] == "work"
+
+
+def test_usage_account_cli_prints_one_claude_line_and_fails_clearly(monkeypatch, capsys):
+    reading = {"ok": False, "error": "❌ cannot read the work Claude account: not enrolled",
+               "account": {"label": "work", "epoch": None, "identity": None}}
+    monkeypatch.setattr(oc_usage, "account_usage", lambda label: (reading, None))
+    monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("--account must not read ChatGPT"))
+    assert oc_usage.main(["--account", "work"]) == 1
+    output = capsys.readouterr().out
+    assert "Claude Max: unavailable: ❌ cannot read the work Claude account: not enrolled" in output
+    assert "account work" in output and "ChatGPT" not in output
+
+
+# ------------------------------------------------------------------------------------ the configured ChatGPT accounts
+
+def _chatgpt_home(tmp_path, name, token, account_id="acct"):
+    folder = tmp_path / name
+    folder.mkdir()
+    (folder / "auth.json").write_text(json.dumps({"tokens": {"access_token": token, "account_id": account_id}}))
+    return folder
+
+
+def _chatgpt_registry(tmp_path, entries):
+    path = tmp_path / "chatgpt-accounts.json"
+    path.write_text(json.dumps(entries))
+    return path
+
+
+def _fetch_with(token, calls=None):
+    def fetch(url, headers):
+        if calls is not None:
+            calls.append((url, headers["Authorization"]))
+        assert headers["Authorization"] == f"Bearer {token}"
+        return WHAM_PAYLOAD if url == oc_usage.CHATGPT_USAGE_URL else {"credits": []}
+    return fetch
+
+
+def _active(credential_id="cred_w", label="work", known=True):
+    return {"known": known, "credential_id": credential_id, "credential_label": label, "detail": "stub"}
+
+
+def _two_accounts(tmp_path):
+    personal = _chatgpt_home(tmp_path, "personal-home", _jwt(NOW + 3600), "personal-acct")
+    work = _chatgpt_home(tmp_path, "work-home", _jwt(NOW + 3600), "work-acct")
+    registry = _chatgpt_registry(tmp_path, {
+        "personal": {"codex_home": str(personal), "opencode_credential_id": "cred_p"},
+        "work": {"codex_home": str(work), "opencode_credential_id": "cred_w"}})
+    return registry, personal, work
+
+
+def test_a_configured_chatgpt_account_reads_its_own_login_and_private_cache(tmp_path, monkeypatch):
+    registry, personal, work = _two_accounts(tmp_path)
+    monkeypatch.setenv("OC_CHATGPT_ACCOUNTS", str(registry))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(oc_usage.chatgpt_accounts, "opencode_active", lambda get=None: _active())
+    work_token = json.loads((work / "auth.json").read_text())["tokens"]["access_token"]
+    calls = []
+    reading = oc_usage.chatgpt_account_usage("work", fetch=_fetch_with(work_token, calls), now=NOW)
+    assert reading["ok"] and len(calls) == 2
+    assert {url for url, _ in calls} == {oc_usage.CHATGPT_USAGE_URL, oc_usage.CHATGPT_RESET_CREDITS_URL}
+    account = reading["account"]
+    assert account["label"] == "work" and account["opencode_credential_id"] == "cred_w"
+    assert account["active"] is True and account["active_credential_id"] == "cred_w"
+    assert account["codex_home"] == str(work)
+    cache = oc_usage.chatgpt_accounts.Account("work", work).cache_path
+    saved = json.loads(cache.read_text())
+    assert saved["cache_tag"] == oc_usage.chatgpt_accounts.Account("work", work, "cred_w").cache_tag
+    assert not (tmp_path / "state" / "opencode-companion" / "chatgpt-usage-personal.json").exists()
+    text = "\n".join(oc_usage.render_chatgpt(reading))
+    assert "account: work — configured binding to OpenCode credential cred_w" in text
+    assert "ACTIVE (OpenCode credential cred_w)" in text
+    assert work_token not in text and work_token not in json.dumps(reading)
+
+
+def test_an_explicit_chatgpt_account_is_stamped_inactive_when_opencode_is_elsewhere(tmp_path, monkeypatch):
+    registry, personal, work = _two_accounts(tmp_path)
+    monkeypatch.setenv("OC_CHATGPT_ACCOUNTS", str(registry))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(oc_usage.chatgpt_accounts, "opencode_active",
+                        lambda get=None: _active("cred_p", "personal"))
+    token = json.loads((work / "auth.json").read_text())["tokens"]["access_token"]
+    reading = oc_usage.chatgpt_account_usage("work", fetch=_fetch_with(token), now=NOW)
+    assert reading["ok"] and reading["account"]["active"] is False
+    assert reading["account"]["active_label"] == "personal"
+    text = "\n".join(oc_usage.render_chatgpt(reading))
+    assert "NOT active — OpenCode is on personal (cred_p)" in text
+
+
+def test_an_unreadable_active_state_is_unknown_and_never_fails_the_quota_read(tmp_path, monkeypatch):
+    registry, personal, work = _two_accounts(tmp_path)
+    monkeypatch.setenv("OC_CHATGPT_ACCOUNTS", str(registry))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(oc_usage.chatgpt_accounts, "opencode_active",
+                        lambda get=None: {"known": False, "credential_id": None, "credential_label": None,
+                                          "detail": "OpenCode unavailable (TimeoutError)"})
+    token = json.loads((work / "auth.json").read_text())["tokens"]["access_token"]
+    reading = oc_usage.chatgpt_account_usage("work", fetch=_fetch_with(token), now=NOW)
+    assert reading["ok"] and reading["account"]["active"] is None
+    assert "active account UNKNOWN — OpenCode unavailable (TimeoutError)" in "\n".join(
+        oc_usage.render_chatgpt(reading))
+
+
+def test_no_label_reads_the_account_opencode_is_actually_using(tmp_path, monkeypatch):
+    registry, personal, work = _two_accounts(tmp_path)
+    monkeypatch.setenv("OC_CHATGPT_ACCOUNTS", str(registry))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(oc_usage.chatgpt_accounts, "opencode_active", lambda get=None: _active())
+    work_token = json.loads((work / "auth.json").read_text())["tokens"]["access_token"]
+    reading = oc_usage.chatgpt_account_usage(None, fetch=_fetch_with(work_token), now=NOW)
+    assert reading["ok"] and reading["account"]["label"] == "work"
+    assert reading["account"]["selected_by"] == "opencode-active"
+
+
+@pytest.mark.parametrize("active, why", [
+    (_active("cred_unknown", "mystery"), "not bound to a configured label"),
+    ({"known": False, "credential_id": None, "credential_label": None,
+      "detail": "OpenCode unavailable (URLError)"}, "OpenCode unavailable"),
+])
+def test_no_label_never_guesses_when_the_active_mapping_is_unusable(tmp_path, monkeypatch, active, why):
+    registry, personal, work = _two_accounts(tmp_path)
+    monkeypatch.setenv("OC_CHATGPT_ACCOUNTS", str(registry))
+    monkeypatch.setattr(oc_usage.chatgpt_accounts, "opencode_active", lambda get=None: active)
+    reading = oc_usage.chatgpt_account_usage(None, fetch=lambda *a: pytest.fail("no quota request"), now=NOW)
+    assert not reading["ok"] and why in reading["error"]
+    assert reading["account"]["active"] is None and reading["account"]["label"] is None
+    assert "not reading any configured account" in reading["error"]
+
+
+def test_no_registry_keeps_the_default_codex_login_clearly_unverified(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_CHATGPT_ACCOUNTS", str(tmp_path / "missing.json"))
+    home = _chatgpt_home(tmp_path, "default-codex", _jwt(NOW + 3600))
+    auth = home / "auth.json"
+    cache = tmp_path / "legacy-cache.json"
+    monkeypatch.setattr(oc_usage, "CODEX_AUTH", auth)
+    monkeypatch.setattr(oc_usage, "CHATGPT_CACHE", cache)
+    reading = oc_usage.chatgpt_account_usage(None, fetch=_fetch_with(
+        json.loads(auth.read_text())["tokens"]["access_token"]), now=NOW)
+    assert reading["ok"] and reading["account"]["label"] is None
+    assert reading["account"]["active"] is None and "NOT verified" in reading["account"]["detail"]
+    assert cache.exists()
+    assert "account: default Codex login (unregistered)" in "\n".join(oc_usage.render_chatgpt(reading))
+
+
+def test_a_stale_cache_is_never_shown_under_another_configured_account(tmp_path):
+    personal = _chatgpt_home(tmp_path, "personal-home", _jwt(NOW + 3600))
+    personal_auth = personal / "auth.json"
+    token = json.loads(personal_auth.read_text())["tokens"]["access_token"]
+    cache = tmp_path / "usage.json"
+    personal_tag = oc_usage.chatgpt_accounts.Account("personal", personal, "cred_p").cache_tag
+    good = oc_usage.chatgpt_usage(fetch=_fetch_with(token), auth_path=personal_auth, now=NOW,
+                                  cache_path=cache, cache_tag=personal_tag)
+    assert good["ok"] and json.loads(cache.read_text())["cache_tag"] == personal_tag
+    work_tag = oc_usage.chatgpt_accounts.Account("work", tmp_path / "work-home", "cred_w").cache_tag
+    failed = oc_usage.chatgpt_usage(fetch=lambda *a: pytest.fail("no login"),
+                                    auth_path=tmp_path / "missing-home" / "auth.json", now=NOW + 1,
+                                    cache_path=cache, cache_tag=work_tag)
+    assert not failed["ok"] and not failed.get("windows")
+    assert "different configured ChatGPT account" in failed["notes"][0]
+
+
+def test_chatgpt_cli_reads_one_explicit_account_without_touching_claude(monkeypatch, capsys):
+    reading = {"ok": True, "plan": "pro", "windows": [], "models": {}, "source": "stub", "notes": [],
+               "account": _active()}
+    calls = []
+    monkeypatch.setattr(oc_usage, "chatgpt_account_usage",
+                        lambda label=None, force_refresh=False: calls.append((label, force_refresh)) or reading)
+    monkeypatch.setattr(oc_usage, "claude_usage", lambda *a, **k: pytest.fail("no Claude read"))
+    monkeypatch.setattr(oc_usage, "account_usage", lambda *a, **k: pytest.fail("no Claude read"))
+    assert oc_usage.main(["--provider", "chatgpt", "--account", "work", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["provider"] == "chatgpt" and data["account_requested"] == "work" and data["chatgpt"]["ok"]
+    assert calls == [("work", False)]
+
+
+def test_chatgpt_cli_without_account_asks_for_the_active_mapping_and_can_fail(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(oc_usage, "chatgpt_account_usage",
+                        lambda label=None, force_refresh=False: calls.append((label, force_refresh)) or
+                        {"ok": False, "error": "cannot tell", "account": {"label": None}})
+    monkeypatch.setattr(oc_usage, "claude_usage", lambda *a, **k: pytest.fail("no Claude read"))
+    assert oc_usage.main(["--provider", "chatgpt", "--refresh-codex"]) == 1
+    assert calls == [(None, True)]
+    assert "ChatGPT plan: unavailable: cannot tell" in capsys.readouterr().out
+
+
+def test_list_accounts_cli_is_a_registry_view_not_a_quota_read(monkeypatch, capsys):
+    listing = {"registry": "/tmp/accounts.json", "configured": True,
+               "accounts": [{"label": "personal", "codex_home": "/home/p", "opencode_credential_id": "cred_p",
+                             "auth_present": True, "active": True}],
+               "active": {"known": True, "credential_id": "cred_p", "credential_label": "personal",
+                          "label": "personal", "detail": "stub"}}
+    monkeypatch.setattr(oc_usage.chatgpt_accounts, "list_accounts", lambda: listing)
+    monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda *a, **k: pytest.fail("no quota read"))
+    monkeypatch.setattr(oc_usage, "claude_usage", lambda *a, **k: pytest.fail("no Claude read"))
+    assert oc_usage.main(["--provider", "chatgpt", "--list-accounts", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["provider"] == "chatgpt" and data["chatgpt_accounts"]["ok"] is True
+    assert data["chatgpt_accounts"]["active"]["label"] == "personal"
+    assert oc_usage.main(["--provider", "chatgpt", "--list-accounts"]) == 0
+    output = capsys.readouterr().out
+    assert "ACTIVE in OpenCode" in output and "OpenCode active OpenAI account: personal" in output
+
+
+def test_list_accounts_reports_a_broken_registry_loudly(monkeypatch, capsys):
+    def broken():
+        raise oc_usage.chatgpt_accounts.RegistryError("the registry is not valid JSON")
+
+    monkeypatch.setattr(oc_usage.chatgpt_accounts, "list_accounts", broken)
+    assert oc_usage.main(["--provider", "chatgpt", "--list-accounts", "--json"]) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["chatgpt_accounts"]["ok"] is False and "not valid JSON" in data["chatgpt_accounts"]["error"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["--list-accounts"],
+    ["--provider", "chatgpt", "--list-accounts", "--account", "work"],
+    ["--provider", "chatgpt", "--list-accounts", "--refresh-codex"],
+])
+def test_list_accounts_rejects_misuse(argv):
+    with pytest.raises(SystemExit) as caught:
+        oc_usage.main(argv)
+    assert caught.value.code == 2
+
+
+def test_plain_usage_uses_the_account_aware_chatgpt_read(monkeypatch, capsys):
+    claude = {"ok": True, "plan": "max", "windows": [], "account": {"label": "personal", "epoch": 0,
+                                                                    "identity": "p" * 64}}
+    chatgpt = {"ok": True, "plan": "pro", "windows": [], "models": {}, "source": "stub", "notes": [],
+               "account": {"label": "work"}}
+    monkeypatch.setattr(oc_usage, "claude_usage", lambda: claude)
+    monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda **kw: chatgpt)
+    monkeypatch.setattr(oc_usage, "chatgpt_usage", lambda *a, **k: pytest.fail("plain usage must resolve the account"))
+    assert oc_usage.main(["--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["claude"]["ok"] and data["chatgpt"]["account"]["label"] == "work"
+
+
+def test_provider_claude_reads_only_claude(monkeypatch, capsys):
+    claude = {"ok": True, "plan": "max", "windows": [], "account": {"label": "personal", "epoch": 0,
+                                                                    "identity": "p" * 64}}
+    monkeypatch.setattr(oc_usage, "claude_usage", lambda: claude)
+    monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda *a, **k: pytest.fail("no ChatGPT read"))
+    assert oc_usage.main(["--provider", "claude", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["claude"]["ok"] and data["chatgpt"] is None and "account_requested" not in data
+
+
+def test_a_broken_registry_fails_the_chatgpt_read_without_reading_anything(tmp_path, monkeypatch):
+    path = tmp_path / "chatgpt-accounts.json"
+    path.write_text("{", encoding="utf-8")
+    monkeypatch.setenv("OC_CHATGPT_ACCOUNTS", str(path))
+    reading = oc_usage.chatgpt_account_usage("work", fetch=lambda *a: pytest.fail("no quota request"), now=NOW)
+    assert not reading["ok"] and "not valid JSON" in reading["error"]
+    assert reading["account"]["label"] is None and reading["account"]["active"] is None
+
+
+def test_an_unconfigured_chatgpt_label_is_a_clear_failed_reading(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_CHATGPT_ACCOUNTS", str(tmp_path / "missing.json"))
+    reading = oc_usage.chatgpt_account_usage("work", fetch=lambda *a: pytest.fail("no quota request"), now=NOW)
+    assert not reading["ok"] and "no ChatGPT account registry" in reading["error"]
+    assert reading["account"]["label"] is None

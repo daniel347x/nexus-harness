@@ -213,3 +213,16 @@ body.claude-mode .claude-choices button.mini, body.claude-mode #ctx-row button.m
 #claude-incidents .incident-text { flex:1; color:#f3c27a; }
 body.claude-mode #claude-effective { margin:1px 0 3px; padding:2px 8px; font-size:12.5px; }
 #claude-manager-observation { margin-bottom:6px; font-size:14px; overflow-wrap:anywhere; }
+
+/* Claude account switch (account-switch.js): who is signed in, and the two fixed labels beside the pane status. */
+.account-switch { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.account-switch .account-label { color: var(--dim); }
+.account-switch .pill { max-width: 10em; padding: 1px 9px; }
+.account-switch .account-identity { max-width: 16em; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-switch .account-status { max-width: 26em; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-switch .account-status:empty { display: none; }
+.account-switch .account-identity:empty { display: none; }
+.account-switch button[data-account][aria-pressed="true"] { border-color: var(--green); color: var(--green); }
+.account-switch[data-phase="active"] .account-status { color: var(--green); }
+.account-switch:is([data-phase="refused"], [data-phase="failed"], [data-phase="unknown"]) .account-status { color: var(--amber); }
+.account-switch:is([data-phase="waiting"], [data-phase="switching"]) .account-status { color: var(--blue); }

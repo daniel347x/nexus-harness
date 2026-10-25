@@ -146,6 +146,175 @@ retrofit it. Private evidence: `tmp/headless-prompt-capture/u06c-parity/`, `tmp/
 
 ## Commands
 
+### Personal/work Max accounts: enroll once, switch deliberately
+
+Account selection is explicitly commanded by **Dan or the Manager under his standing ruling
+[ap:4Y02WI]**, never mechanical quota-triggered failover in the host. The on-demand weekly watch
+procedure is [ap:XLM018]; the Manager starts its timer, judges when to halt or let work finish,
+switches only once Claude is quiet, and resumes the programs. Each login stays in its
+native folder; no token copies or custom OAuth client. Identify today's default with
+`~/.local/bin/claude auth status --text`, then enroll the *other* account in a WSL terminal:
+
+```sh
+bash scripts/oc.sh claude_accounts enroll work --email '<work email>'
+# If work already occupies the default, enroll personal instead.
+bash scripts/oc.sh claude_accounts list --json
+bash scripts/oc.sh claude_accounts status --json
+```
+
+This runs native `auth login --claudeai` once with the extra `CLAUDE_CONFIG_DIR`, verifies the
+approved email, and maps the other label to the observed default email. The browser must approve
+the intended account; `--email` merely pre-fills. Enrollment never logs out the default, changes
+the selector or restarts anything. Native authorization may eventually require renewal.
+
+```sh
+# Operator terminal, at a settled boundary:
+bash scripts/claude_restart.sh --account work --close-idle --resume EXACT-MANAGER-UUID
+# From inside a Manager's turn: LAST action, then end the turn:
+bash scripts/oc.sh claude_restart --account personal --close-idle --resume EXACT-MANAGER-UUID
+```
+
+Desktop and phone account controls queue the same guarded operation, without a confirmation
+dialog. They show waiting for work to settle, switching, then the selected account active.
+Only fixed labels reach the server, never paths, commands or credentials. The durable operation
+is queryable after a lost reply/page reload; do not create another operation to recover a reply.
+
+The registry is `~/.config/opencode-companion/claude-accounts.json` (email-to-label mapping and
+enrolled directory paths, no secrets); the selector is
+`~/.local/state/opencode-companion/claude-account.json` (directory, account identity, epoch).
+Labels resolve against each folder's **actual native auth status**, so a later manual default
+login change is not mistaken for the old label. A busy/refused restart never changes selection.
+The transition serializes against new launches, proves all owners and the old host gone, then
+commits selection and starts the replacement. A failure after stop is reported, not silently
+rolled back. Same-UUID Manager resume sends no turn by default. Other conversations reconnect lazily.
+
+Check the other account's room without selecting it: `oc.sh usage --account work --json` (or
+`personal`). This resolves the actual enrolled login, reads its own five-hour/weekly/model-specific
+quota and labels it; no ChatGPT/Codex read or renewal is made. Unknown room stays unknown.
+
+For the Manager's own watch, stop its background timers and doorbell waiters (they hold the guarded
+restart), keep the affected program/current-Conductor and in-flight/wait list in its ordinary
+session record, then queue this as the **last action of the turn**:
+
+```sh
+bash scripts/oc.sh claude_restart --account work --close-idle --resume EXACT-MANAGER-UUID --notify-manager
+```
+
+`--notify-manager` requires `--account` and an exact registered `--resume` Manager. It retains one
+message identity before stopping, finalizes only after the replacement and resume request succeed,
+then the host's existing five-hour check reconnect/exact-receipt path wakes that same Manager with
+`AUTOMATED ACCOUNT SWITCH COMPLETE — not a new message from Dan.` The notice gives active account,
+fresh quota (or an explicit unreadable reason), closed/stopped Claude sessions and [ap:XLM018]. A
+post-stop/selection/start/resume failure instead retains `AUTOMATED ACCOUNT SWITCH FAILED — not a
+new message from Dan.` with the actual account and error. If no host can start, the failed notice
+waits durably for a restored host; the restart log/pop-up reports failure immediately. No admitted
+uncertain message is resent. The notices neither resume Conductors themselves nor replay tools.
+The Manager reconciles every assignment, resumes only switch-paused programs, re-arms doorbells
+and ends this watch (or continues Dan's separately requested standing reminders). OpenCode/GPT
+workers keep running. Plain commands and the account buttons do not opt into this wake.
+
+#### Login folder is not cwd
+
+Home, quick-worker and manager-sessions still use their original working directories. Their
+project instructions and transcript buckets follow cwd. Repository-owned prompt, explicit
+settings (`--setting-sources ""`), strict MCP and launch-local `--agents` files stay independent
+of account selection; sanitization still strips any *inherited* `CLAUDE_CONFIG_DIR`, then injects
+the trusted selection into both auth preflight and child launch. Launch records stamp account
+label/identity/epoch. Usage and launch admission exclude other-account readings.
+
+`~/.claude` is the canonical shared store. The extra directory links **every existing
+non-account child**: projects (including subagents, tool results and memory), file-history,
+skills, plugins, settings.json, history.jsonl, paste-cache, session-env, sessions,
+shell-snapshots, downloads and installation housekeeping; plans, todos, user agents/rules and
+other non-account stores are linked when present. Missing canonical stores are not created by
+enrollment. Links are checked again on switching to the extra account; an existing conflicting
+history/config store is never hidden or overwritten. Native atomic replacement can replace a file
+symlink; the next check reports a conflict rather than discarding user data (disposable cleanup/
+updater stamps and the changelog cache are simply relinked). Directory links
+(notably projects/file-history/plugins) keep native atomic writes inside the canonical store.
+
+Separate: `.credentials.json`, native `.claude.json`, account-state `backups/`, telemetry/statsig,
+remote-settings and policy-limits caches. `cache/model-catalog` remains account-local;
+`cache/changelog.md` is shared by link. Default deliberately keeps `CLAUDE_CONFIG_DIR` **unset**:
+setting it to `~/.claude` would move account state from `~/.claude.json` to
+`~/.claude/.claude.json`. The extra folder's `.claude.json` retains its own OAuth identity and
+feature/model caches. At enrollment/switch it mirrors canonical per-project trust,
+allowedTools, external-include approvals and MCP preferences, plus a small whitelist of global
+UI/install preferences. This is default-to-extra preference synchronization, not a shared
+account-state file. The host's explicit policy remains authoritative; account/organization
+managed policy can legitimately differ, and sharing history does not merge provider accounts.
+
+#### Real two-account acceptance (Manager + Dan, after merge/activation)
+
+1. Enroll the other account and inspect `claude_accounts status --json`; check the two actual
+   emails and active label. Restart the app at a quiet moment and reload desktop and phone.
+   Run `python3 scripts/claude_account_acceptance.py --live --label EXTRA_LABEL` (the label held
+   in the extra folder, not the default). This read-only check verifies real links/preferences
+   and all three folders' launch parity; it does not replace the real native-turn checks below.
+2. Record the current Manager UUID and a distinctive existing history sentence. At idle,
+   use `claude_restart.sh --account B --close-idle --resume UUID`; verify selector/launch
+   label+epoch, same UUID/cwd, same sentence visible, and Send a short new sentence. Verify its
+   append is in the original `~/.claude/projects/<encoded cwd>/<UUID>.jsonl`.
+3. For **each** cwd (`/home/daniel347x`, quick-worker and manager-sessions absolute paths),
+   launch a Manager test conversation using `claude_manager_headless.sh launch --cwd DIR
+   --model claude-sonnet-5-5 --effort low`. Record `launch.json`'s cwd and
+   prompt/settings/MCP/agents SHA256 values under A; after B selection, resume those exact
+   UUIDs and compare (unchanged Workflowy endpoint). Send a short marker under each account;
+   confirm both appends in the **same inode/canonical file**, including access through
+   `<extra>/projects/<encoded cwd>/<UUID>.jsonl`. Close these idle test conversations normally.
+4. `oc.sh usage --json` and the launch guard must label B, not reuse A's high/old frames. The
+   first real B response must succeed under native Max auth. Switch B→A with the same main
+   Manager UUID; verify original and new history remain, and quota labels return to A.
+5. While a harmless real turn is busy, run the **direct** guarded B switch: expect refusal,
+   unchanged selector bytes/epoch and no host signal. Do not interrupt work to force it.
+6. Exercise desktop and phone buttons (A→B→A), including reloading a page while waiting;
+   it must recover the same operation, show active only after completion, and preserve the
+   Manager UUID. No browser OAuth ceremony, confirmation, replayed message or automatic
+   host-decided quota-triggered switch. Resume real programs only on their normal explicit paths.
+7. For the Manager-owned watch, use the queued command with `--notify-manager` after stopping its
+   timers/waiters. With no human Send, verify exactly one labelled completion turn in the same UUID,
+   the new account/quota/closed list, then reconciled Conductor resumes under [ap:4Y02WI]. Failure
+   delivery is covered by isolated tests; never break a live host deliberately to test it.
+
+The scratch parity/native loopback acceptance is not a real-Max enrollment or UI activation
+receipt. Real checks above remain operator work; build/test workers never run them.
+
+### One weekly watch, Claude and ChatGPT
+
+The on-demand Manager procedure [ap:XLM018] covers both providers under [ap:4Y02WI] (Claude)
+and [ap:PMY39V] (ChatGPT). One background timer, judged cadence and remaining-room/burn check;
+recommendations are not hard thresholds. A Claude switch uses the guarded restart/wake above.
+A GPT switch is `opencode auth switch openai LABEL_OR_CREDENTIAL_ID`: no OpenCode restart,
+normally no program halt. New turns resolve the selected account; an in-flight request keeps
+its captured login. A genuine usage-limit request stuck in proxy backoff (30 minutes, up to
+2.5 hours with Retry-After) needs a targeted stop/interrupt and same-piece reconciliation, not
+a fleet restart. `oc.sh seat info ses_ID` shows backoff and the last API error; the procedure
+names the exact interrupt/resume path. Healthy work on either provider is not stopped for the
+other provider's switch.
+
+ChatGPT quota reads need independent file-backed Codex logins, not copied OpenCode tokens.
+Map labels in `~/.config/opencode-companion/chatgpt-accounts.json`:
+
+```json
+{
+  "personal": {"codex_home": "/home/daniel347x/.codex-personal", "opencode_credential_id": "PERSONAL_ID"},
+  "work": {"codex_home": "/home/daniel347x/.codex-work", "opencode_credential_id": "WORK_ID"}
+}
+```
+
+Dan enrolls each home with `cli_auth_credentials_store = "file"` in its `config.toml`, then
+`CODEX_HOME=HOME codex login`, approving the intended ChatGPT account. Both OpenCode accounts
+are separately enrolled through `opencode auth login`; `opencode auth list --format json`
+shows their saved IDs. The binding is operator-supplied, not a token-identity comparison.
+`oc.sh usage --provider chatgpt --list-accounts --json` shows configured entries and actual
+active OpenCode ID from the secret-free integration API. `--provider chatgpt --json` reads
+that active binding; add `--account work` for the other quota. Existing `--account work` alone
+still means Claude. Per-home renewal state and account/binding-specific caches never pool
+credentials or stale readings. Missing/unmapped/unreachable active status stays UNKNOWN.
+With no registry, plain usage retains the default Codex-only reading, not a verified OpenCode
+match. Full enrollment/manual commands: [ap:D8NOYW], *ChatGPT accounts*. Real A→B→A acceptance
+with new turns and active-ID/quota readback remains operator work, not a synthetic-test claim.
+
 ### New Manager from the pane (no shell needed)
 
 The pane's **＋ New Manager** runs exactly `claude_manager_headless.sh launch --model M --effort E`

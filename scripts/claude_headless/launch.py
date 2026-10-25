@@ -319,6 +319,8 @@ reason it is inert.
 """
 
 ENVELOPE_REVIEWED_PROFILE_ENV = frozenset({
+    # Selected native login/storage only, injected after sanitization; no hidden work.
+    "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "ENABLE_TOOL_SEARCH", "API_TIMEOUT_MS",
     "API_FORCE_IDLE_TIMEOUT", "CLAUDE_ENABLE_BYTE_WATCHDOG", "CLAUDE_ENABLE_STREAM_WATCHDOG",
     "CLAUDE_STREAM_IDLE_TIMEOUT_MS", "CLAUDE_CODE_RETRY_WATCHDOG", "CLAUDE_CODE_MAX_RETRIES",
@@ -855,7 +857,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds repository role tools, forced collector gates and launch-local Manager quick agent with Max-only environment; resumes and forks (fork_from: --resume BASE --fork-session --session-id NEW) reuse the stored snapshot bytes and migrate only the Workflowy URL.,
+#   comment=Builds repository role tools and snapshots independently of cwd/account; injects the deliberately selected native login folder after sanitization and records its identity/epoch; resumes and forks preserve snapshot bytes with URL-only MCP migration.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -871,6 +873,7 @@ def build_launch(
     snapshot_source: str | None = None,
     role: str = 'worker',
     fork_from: str | None = None,
+    account: dict | None = None,
 ) -> dict:
     """Build the fixed launch of one persistent headless Claude Code session.
 
@@ -942,6 +945,8 @@ def build_launch(
 
     base_environ = dict(os.environ) if environ is None else dict(environ)
     child_env, removed_env_names = sanitize_environment(base_environ)
+    from .accounts import selected_account, account_environment
+    account = selected_account() if account is None else dict(account)
 
     source = Path(snapshot_source) if snapshot_source is not None else None
     if source is not None and not resume and fork_from is None:
@@ -961,6 +966,10 @@ def build_launch(
             # the profile is silent about it. A deliberate profile value (e.g. DISABLE_CRON=0)
             # stays exactly as written; collector_envelope reports that process ineligible.
             child_env[name] = value
+
+    if 'CLAUDE_CONFIG_DIR' in profile['env']:
+        raise ValueError('CLAUDE_CONFIG_DIR belongs to the account selector, not the settings profile')
+    child_env = account_environment(child_env, account)
 
     if source is None:
         # The generated profile materializes the collector's native gates where the maintained
@@ -1047,6 +1056,7 @@ def build_launch(
     ]
 
     safe = {
+        "account": {key: account.get(key) for key in ('label', 'config_dir', 'identity', 'epoch')},
         "cli": CLI,
         "argv": list(argv),
         "session_id": session_id,
