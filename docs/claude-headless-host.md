@@ -272,12 +272,14 @@ continuation acts on stale context. `Supervisor.schedule` withholds it (`recover
 and `Supervisor.consider_recovery` cancels one scheduled earlier. Dan's next Send reconnects the Manager.
 Conductors, seats and workers keep the one journaled automatic continuation.
 
-The one exception is a notification, not a continuation: for a **five-hour** usage-limit episode the host
+Labelled notifications are exceptions, not continuations: for a **five-hour** usage-limit episode the host
 sends the current Manager one labelled automated recovery check at the structured reset + 300 s
 (*Five-hour recovery check* below). It carries no original input, reconnects only the current Manager if needed,
 and carries Dan's standing quota-only recovery authorization [ap:TEUN9Y]; it asks the Manager to inspect current
 work and coordinate Conductors at existing program authority.
-Generic crash, interrupt, restart and weekly-window Manager continuations stay banned.
+An explicit Manager-owned account switch with `--notify-manager` also sends one labelled outcome
+through that same reconnect/exact-receipt path (below). Generic crash, interrupt, restart and
+weekly-window Manager continuations stay banned; the host never decides to switch accounts.
 
 ### Usage-limit lockout: halted, never resumed automatically
 
@@ -384,6 +386,23 @@ it). The pane appends the notice's own line to the halt text (banner, row hover 
 recovery check due at …*, *sent*, or *delivery problem …*. Ordinary Send, `oc_seat resume`, interrupt,
 close and the guarded restart are unchanged; the notice adds no gate.
 
+### Manager-requested account-switch outcome
+
+`claude_restart.sh --account LABEL --close-idle --resume UUID --notify-manager` opts into one
+labelled message to the exact resumed Manager. The restart stages a `kind:account_switch` record
+in the same independent `quota_checks` store before SIGTERM (not yet due), then finalizes its
+success or post-stop failure with the active account, quota reading and closed/stopped sessions.
+The restart can finalize that durable record while the host is down. A restored host reads it;
+no second transport, native timer, session recovery or settlement hold is introduced.
+
+`QuotaWake.advance` uses its existing reconnect/readiness/steer/receipt path for both kinds.
+Five-hour checks still choose the current Manager; an explicit switch notice keeps the requested
+same-UUID recipient. Labels are `AUTOMATED ACCOUNT SWITCH COMPLETE` and `AUTOMATED ACCOUNT SWITCH
+FAILED`, both followed by `— not a new message from Dan.` and [ap:XLM018]/[ap:4Y02WI]. No uncertain
+admitted input is replayed. When startup fails, delivery must wait until a host is available;
+the detached restart's log/pop-up already reports failure. Without the flag, restart/resume still
+sends nothing. Dan's weekly-watch judgment lives in the Manager, not a quota threshold in this host.
+
 Launch/control models are `haiku`, `sonnet`, `opus`, `fable` or explicit
 `claude-{haiku,sonnet,opus,fable}-VERSION` names (Claude Code 2.1.299 offers Fable 5.1 on Max as
 `fable` → `claude-fable-5-1`, effort low…max). Provider aliases and special paid-context/entitlement routes such as `[1m]` refuse until
@@ -425,7 +444,8 @@ The single inventory, rationale and rollback switches are in
 [Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations-u06c).
 Resume retains the original role policy from `launch.json` (pre-policy runs use append/default),
 as well as immutable prompt/settings/MCP except the audited Workflowy URL token migration. Python code changes require an idle guarded host restart;
-use `scripts/claude_restart.sh`, not an occupied-host stop. The script never sends a turn.
+use `scripts/claude_restart.sh`, not an occupied-host stop. The script sends no turn unless its
+explicit account-switch `--notify-manager` option requests the labelled outcome notice above.
 
 Every Manager launch/resume also generates `agents.json` from `quick-worker/AGENTS.md` via
 `claude_headless.quick_agent.manager_quick_definition`, supplying its file with native `--agents`.

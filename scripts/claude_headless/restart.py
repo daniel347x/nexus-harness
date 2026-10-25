@@ -23,7 +23,9 @@ nothing on a guess and signals nothing on a guess:
    witness;
 6. optionally ``--resume <uuid>`` (the host's stored Manager snapshot) or ``--launch-manager
    --model … --effort …`` (a freshly composed Manager prompt) through the existing manager
-   launcher. Neither ever sends a turn.
+   launcher. Neither sends a turn unless the Manager explicitly requests an account-switch
+   outcome notice with ``--account LABEL --resume UUID --notify-manager``. That one labelled
+   notice uses the host's existing five-hour check delivery path, including post-stop failures.
 
 Exit codes: 0 = restarted (and any requested follow-up succeeded); 3 = REFUSED, nothing was
 signalled; 1 = a phase failed after the SIGTERM (inspect the exact state); 2 = usage; 130 =
@@ -41,6 +43,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 REFUSED_EXIT = 3
 ERROR_EXIT = 1
@@ -273,11 +276,12 @@ def _posix_witness(pid):
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Serialize the guarded stop/account transition against new launches; resolve personal/work from native status before stopping, change the selector only after proved old-host exit, then health-confirm the replacement. A refused restart never changes account.,
+#   comment=Serialize the guarded stop/account transition against new launches; change selection only after proved old-host exit, health-confirm the replacement, and optionally retain one Manager-requested switch-outcome notice. A refused restart never changes account.,
 # ]
 def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
-                    interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None) -> dict:
+                    interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
+                    notify_manager=None) -> dict:
     from .accounts import transition_lock, resolve_account
     try:
         if state_root is not None:
@@ -288,7 +292,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
             selected = resolve_account(account) if account is not None else None
             return _guarded_restart(client, close_idle=close_idle, timeout=timeout, state_root=state_root,
                 witness_fn=witness_fn, clock=clock, sleep=sleep, interval=interval,
-                kill_fn=kill_fn, starter=starter, account=selected)
+                kill_fn=kill_fn, starter=starter, account=selected, notify_manager=notify_manager)
     except (ValueError, RuntimeError, OSError) as error:
         if isinstance(error, (RestartRefused, RestartError)):
             raise
@@ -297,7 +301,8 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
 
 def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                      witness_fn=None, clock=time.monotonic, sleep=time.sleep,
-                     interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None) -> dict:
+                     interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
+                     notify_manager=None) -> dict:
     """Run the guarded restart; every pre-SIGTERM failure is a refusal, nothing signalled.
 
     ``witness_fn``/``clock``/``sleep``/``kill_fn``/``starter`` are injection seams for the inert
@@ -318,6 +323,12 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
             f"claude_host.sh start ({type(error).__name__}: {error})") from error
 
     try:
+        recipient, target = None, None
+        if notify_manager:
+            recipient = 'cc-' + str(uuid.UUID(notify_manager.removeprefix('cc-')))
+            target = next((row for row in rows if row.get('execution_id') == recipient), None)
+            if account is None or target is None or target.get('role') != 'Manager':
+                raise RestartRefused('--notify-manager needs an account and a registered --resume Manager')
         unsettled, historical = partition_unsettled(rows)
         settled = []
         if unsettled and close_idle:
@@ -442,6 +453,16 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                 or witness_fn(host_pid) != final.get("process_witness")):
             raise RestartRefused(
                 "cannot verify the live host's PID/start witness; refusing to signal it")
+        if notify_manager:
+            root = initial.get('state_root')
+            if not root:
+                raise RestartRefused('the inspected host did not report its state root for the switch notice')
+            report['manager_notice'] = {'notice_id': str(uuid.uuid4()), 'state_root': root,
+                                        'recipient': recipient, 'requested_account': account['label'],
+                                        'previous_generation': target.get('generation', 0)}
+            # Retain the exact message identity BEFORE SIGTERM. It is not deliverable until the
+            # outcome is finalized, so the replacement cannot race ahead with a false failure.
+            switch_notice(report, outcome='pending')
     except RestartRefused:
         raise
     except Exception as error:
@@ -495,13 +516,52 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
             "pid": new_pid, "process_witness": health.get("process_witness"),
             "state_root": health.get("state_root"),
         }
-    except RestartError:
-        raise
     except Exception as error:
-        raise RestartError(
+        problem = error if isinstance(error, RestartError) else RestartError(
             f"a phase after the operator SIGTERM failed: {type(error).__name__}: {error}; inspect "
-            "the host's exact state before retrying") from error
+            "the host's exact state before retrying")
+        problem.report = report
+        if report.get('manager_notice'):
+            try:
+                report['manager_notice'] = switch_notice(report, outcome='failed', failure=str(problem))
+            except Exception as notice_error:
+                report['manager_notice_error'] = f'{type(notice_error).__name__}: {notice_error}'
+        if problem is error:
+            raise
+        raise problem from error
     return report
+
+
+# @beacon[
+#   id=opc@account_switch_notice,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Stage/finalize the explicit switch's one durable Manager notice in the inspected host store, even while stopped; include active-account quota and closed sessions, then let the existing quota-wake reconnect/exact-receipt path deliver it.,
+# ]
+def switch_notice(report, *, outcome, failure=None):
+    """No direct Send or new transport: finalize the host's existing independent notice queue."""
+    from .store import Store
+    from .quota_wake import record_account_switch_notice
+    notice = report['manager_notice']
+    account, quota = None, None
+    if outcome != 'pending':
+        try:
+            from .accounts import selected_account
+            account = selected_account()
+            from oc_usage import claude_usage
+            quota = claude_usage(account=account)
+        except Exception as error:
+            quota = {'ok': False, 'error': f'quota read failed ({type(error).__name__})'}
+    store = Store(notice['state_root'])
+    try:
+        episode = record_account_switch_notice(store, notice_id=notice['notice_id'],
+            recipient=notice['recipient'], requested_account=notice['requested_account'],
+            outcome=outcome, report=report, account=({k: account.get(k) for k in ('label', 'identity', 'epoch')}
+                                                  if account else None),
+            quota=({k: quota[k] for k in ('ok', 'windows', 'error') if k in quota} if quota else None), failure=failure)
+        return {**notice, **{k: episode.get(k) for k in ('message_uuid', 'outcome', 'status')}}
+    finally:
+        store.db.close()
 
 
 def run_followup(client, *, resume=None, launch_manager=False, model=None, effort=None) -> dict:
@@ -523,6 +583,21 @@ def run_followup(client, *, resume=None, launch_manager=False, model=None, effor
             socket_path=None, uuid=None, cwd=None, model=model, effort=effort, agent=None,
             program=None, socket_handle=None, parent=None, workflowy_url=None))
     raise ValueError("the follow-up requires --resume <uuid> or --launch-manager")
+
+
+def observed_resume(client, notice):
+    """After a lost launch reply, inspect the exact generation; never issue a second launch."""
+    try:
+        record = client.call('state', execution_id=notice['recipient'])
+        generation = record.get('generation')
+        if (record.get('role') == 'Manager' and record.get('owner') == 'host'
+                and isinstance(generation, int) and generation > notice['previous_generation']
+                and record.get('state') not in ('exited', 'launch_failed', 'launch_blocked')):
+            return {'status': 'resume_observed_after_lost_reply', 'sent': False,
+                    'execution_id': notice['recipient'], 'generation': generation}
+    except Exception:
+        pass  # unresolved is not success; the failure notice asks for current-state reconciliation
+    return None
 
 
 def open_client(args):
@@ -547,14 +622,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--strict', action='store_true',
                         help='reject residual OpenCode warnings in the composition preflight')
     parser.add_argument('--account', choices=('personal', 'work'), default=None,
-                        help='select an enrolled native Max login only after the old host stops')
+                         help='select an enrolled native Max login only after the old host stops')
+    parser.add_argument('--notify-manager', action='store_true',
+                        help='with --account and --resume: one labelled switch outcome message wakes the Manager')
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help=f"bounded observation seconds per wait (default {DEFAULT_TIMEOUT:g}); the host "
                              "itself gets no execution deadline")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--resume", metavar="UUID", default=None,
                        help="after a successful restart, resume the host-owned exact UUID with its stored "
-                            "Manager snapshot; nothing is sent")
+                             "Manager snapshot; nothing is sent unless --notify-manager is requested")
     group.add_argument("--launch-manager", action="store_true",
                        help="after a successful restart, compose and request one fresh Manager launch; "
                             "nothing is sent")
@@ -569,11 +646,13 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Operator guarded restart with optional personal/work account selection after stop, then same-UUID Manager resume or fresh launch; pre-stop refusal leaves selection unchanged and no turn is sent.,
+#   comment=Operator guarded restart/account switch, then same-UUID Manager resume or fresh launch; only explicit --notify-manager queues one labelled account-switch success/failure wake through the existing host notice path. Pre-stop refusal changes no selector.,
 # ]
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.notify_manager and not (args.account and args.resume):
+        parser.error('--notify-manager requires --account and --resume')
     if (args.model or args.effort) and not args.launch_manager:
         parser.error("--model/--effort require --launch-manager")
     if args.launch_manager and not (args.model and args.effort):
@@ -614,12 +693,15 @@ def main(argv=None) -> int:
     try:
         client = open_client(args)
         report = guarded_restart(client, close_idle=args.close_idle, timeout=args.timeout,
-                                 state_root=args.state_root, **({'account': args.account} if args.account else {}))
+                                 state_root=args.state_root, **({'account': args.account} if args.account else {}),
+                                 **({'notify_manager': args.resume} if args.notify_manager else {}))
         report['prompt_preflight'] = prepared
     except RestartRefused as error:
         print(f"REFUSED - nothing was signalled: {error}", file=sys.stderr)
         return REFUSED_EXIT
     except RestartError as error:
+        if getattr(error, 'report', None):
+            print(json.dumps(error.report, ensure_ascii=False, indent=2))
         print(f"ERROR - the host was signalled; inspect before retrying: {error}", file=sys.stderr)
         return ERROR_EXIT
     except KeyboardInterrupt:
@@ -635,8 +717,27 @@ def main(argv=None) -> int:
                 model=args.model, effort=args.effort)
         except Exception as error:
             report["followup_error"] = f"{type(error).__name__}: {error}"
+            observed = observed_resume(client, report['manager_notice']) if args.notify_manager else None
+            if observed:
+                report['followup'] = observed
+                report['followup_warning'] = report.pop('followup_error')
+            elif args.notify_manager:
+                try:
+                    report['manager_notice'] = switch_notice(report, outcome='failed', failure=report['followup_error'])
+                except Exception as notice_error:
+                    report['manager_notice_error'] = f'{type(notice_error).__name__}: {notice_error}'
+            if not observed:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                print(f"the host restarted, but the follow-up failed: {report['followup_error']}",
+                      file=sys.stderr)
+                return ERROR_EXIT
+    if args.notify_manager:
+        try:
+            report['manager_notice'] = switch_notice(report, outcome='complete')
+        except Exception as error:
+            report['manager_notice_error'] = f'{type(error).__name__}: {error}'
             print(json.dumps(report, ensure_ascii=False, indent=2))
-            print(f"the host restarted, but the follow-up failed: {report['followup_error']}",
+            print('the host switched, but its Manager notice could not be finalized; inspect before retrying',
                   file=sys.stderr)
             return ERROR_EXIT
     print(json.dumps(report, ensure_ascii=False, indent=2))

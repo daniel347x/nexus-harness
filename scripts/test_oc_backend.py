@@ -265,7 +265,7 @@ def test_the_quota_guard_admits_the_selected_account_while_the_old_one_is_exhaus
     result = B.quota_guard(None, role="worker", settings=S(), records=[old], now=NOW,
                            out=lines.append, account=WORK)
     assert result["quota"]["known"] is False and result["quota"]["account"]["label"] == "work"
-    assert lines and "unknown" in lines[0] and "no rate-limit frame for the selected account" in lines[0]
+    assert lines and "unknown" in lines[0] and "no rate-limit frame for this account" in lines[0]
     with pytest.raises(SeatError) as e:
         B.quota_guard(None, role="worker", settings=S(), now=NOW, out=lambda _: None, account=WORK,
                       records=[rec(2, info=frame(.95, .1), last_rate_limit_at=NOW, account=WORK)])
@@ -277,6 +277,48 @@ def test_credentials_path_follows_the_account_folder(tmp_path):
                                "identity": "w" * 64}) == tmp_path / ".claude-work" / ".credentials.json"
     assert B.credentials_path({"label": "default", "config_dir": None, "epoch": 0,
                                "identity": "d" * 64}) == Path.home() / ".claude" / ".credentials.json"
+
+
+def test_account_for_label_resolves_the_live_native_login_without_the_selector(monkeypatch):
+    work = acct("work", "w" * 64, epoch=3, config_dir="/home/dan/.claude-work")
+
+    class Accounts:
+        @staticmethod
+        def resolve_account(label):
+            assert label == "work"
+            return {**work, "email": "work@example.invalid", "login_at": NOW}
+
+    monkeypatch.setattr(B, "_accounts_module", lambda: Accounts)
+    monkeypatch.setattr(B, "selected_account", lambda: pytest.fail("an explicit read must not consult the selection"))
+    resolved = B.account_for_label("work")
+    assert resolved["label"] == "work" and resolved["config_dir"] == "/home/dan/.claude-work"
+    assert resolved["identity"] == "w" * 64 and resolved["epoch"] == 3
+    assert B.account_summary(resolved) == {"label": "work", "epoch": 3, "identity": "w" * 64}
+
+
+def test_account_for_label_is_a_clear_loud_failure(monkeypatch):
+    class Missing:
+        @staticmethod
+        def resolve_account(label):
+            raise ValueError(f"{label} is not enrolled; run oc.sh claude_accounts enroll {label} --email EMAIL")
+
+    monkeypatch.setattr(B, "_accounts_module", lambda: Missing)
+    with pytest.raises(SeatError) as error:
+        B.account_for_label("work")
+    assert "cannot read the work Claude account" in str(error.value) and "not enrolled" in str(error.value)
+
+    monkeypatch.setattr(B, "_accounts_module", lambda: None)
+    with pytest.raises(SeatError, match="selector is not installed"):
+        B.account_for_label("work")
+
+    class Empty:
+        @staticmethod
+        def resolve_account(label):
+            return None
+
+    monkeypatch.setattr(B, "_accounts_module", lambda: Empty)
+    with pytest.raises(SeatError, match="returned no account"):
+        B.account_for_label("work")
 
 
 def test_claude_login_time_reads_the_selected_accounts_credential_file(tmp_path, monkeypatch):

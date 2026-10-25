@@ -1,7 +1,8 @@
-"""One durable five-hour recovery-check notice, independent of native session lifetime."""
+"""Durable quota-coordination notices through one reconnect/exact-receipt delivery path."""
 import asyncio
 from datetime import datetime
 import math
+import time
 import uuid
 
 
@@ -17,14 +18,54 @@ def episode_key(reset):
 
 
 def when(value):
-    return datetime.fromtimestamp(value).astimezone().isoformat(timespec='seconds') if value is not None else 'unknown'
+    try:
+        stamp = (datetime.fromtimestamp(value) if isinstance(value, (int, float))
+                 else datetime.fromisoformat(value.replace('Z', '+00:00')))
+        return stamp.astimezone().isoformat(timespec='seconds')
+    except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+        return 'unknown'
+
+
+# @beacon[
+#   id=opc@record_account_switch_notice,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Persists an explicitly requested account-switch notice in the existing quota-check queue: pending before stop, then complete/failed with one retained message UUID; no quota threshold or automatic switch decision.,
+# ]
+def record_account_switch_notice(store, *, notice_id, recipient=None, requested_account=None,
+                                 outcome='pending', report=None, account=None, quota=None,
+                                 failure=None, clock=time.time):
+    """The restart may write this same host store while the host is stopped; no native input here."""
+    key = 'account-switch:' + notice_id
+    episode = store.get('quota_checks', '', key)
+    if episode is None:
+        if not recipient or not requested_account or outcome != 'pending':
+            raise ValueError('an account-switch notice must be staged before the stop')
+        episode = {'episode_id': key, 'kind': 'account_switch', 'detected_at': clock(),
+                   'status': 'pending_switch', 'due_at': None, 'recipient': recipient,
+                   'requested_recipient': recipient, 'requested_account': requested_account,
+                   'message_uuid': str(uuid.uuid4())}
+    elif episode.get('outcome') in ('complete', 'failed'):
+        return episode  # final outcome and its exact input are immutable, even after a lost reply
+    if outcome not in ('pending', 'complete', 'failed'):
+        raise ValueError('invalid account-switch outcome')
+    if outcome != 'pending':
+        phases = (report or {}).get('phases') or {}
+        episode.update(outcome=outcome, status='scheduled', due_at=clock(), finalized_at=clock(), switch_failure=failure,
+                       account=account, quota=quota,
+                       closed=phases.get('closed_idle') or [],
+                       stopped=phases.get('stopped_on_process_tree_proof') or [],
+                       host_exit_observed=bool(phases.get('host_exit_observed')),
+                       host_started=phases.get('host_started'))
+    store.put('quota_checks', '', episode, key)
+    return episode
 
 
 # @beacon[
 #   id=opc@QuotaWake,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Coalesces five-hour halts and real launch pauses by structured reset; reset+300s sends one labelled notice to the current Manager through reconnect and exact Send receipts. Its durable alarm is never session work or a close/restart hold.,
+#   comment=One reconnect/exact-Send-receipt delivery path for five-hour reset+300s checks to the current Manager and explicit account-switch outcomes to the resumed Manager; durable notices never hold session close or restart and never decide to switch.,
 # ]
 class QuotaWake:
     def __init__(self, host, clock):
@@ -95,6 +136,8 @@ class QuotaWake:
                 self.tasks[key] = asyncio.create_task(self.advance(key))
 
     def message(self, episode):
+        if episode.get('kind') == 'account_switch':
+            return self.account_switch_message(episode)
         affected = '\n'.join(' - ' + ' · '.join(str(r[k]) for k in ('program', 'execution_id', 'socket', 'role') if r.get(k))
                              + ' (' + r['source'] + ')' for r in episode['affected'])
         return ("AUTOMATED FIVE-HOUR RECOVERY CHECK — not a new message from Dan.\n\n"
@@ -112,6 +155,38 @@ class QuotaWake:
             "duplicate workers or launch predecessors. Local tool results remain in conversation/host records: use "
             "successful receipts; inspect the specific live postcondition of any uncertain mutation before repeating "
             "it, including outstanding parallel calls. Keep the existing cast/authority and give a short status.")
+
+    def account_switch_message(self, episode):
+        complete = episode['outcome'] == 'complete'
+        account = episode.get('account') or {}
+        quota = episode.get('quota') or {}
+        windows = '; '.join(f"{w.get('label', '?')} {w.get('percent', '?')}% used, resets {when(w.get('resets_at'))}"
+                            for w in quota.get('windows') or []) if quota.get('ok') else ''
+        quota_text = windows or ('unavailable: ' + (quota.get('error') or 'no readable windows'))
+        closed = '\n'.join(' - ' + row for row in episode.get('closed') or []) or ' - none'
+        stopped = '\n'.join(' - ' + row for row in episode.get('stopped') or []) or ' - none'
+        label = 'COMPLETE' if complete else 'FAILED'
+        return (f"AUTOMATED ACCOUNT SWITCH {label} — not a new message from Dan.\n\n"
+            f"Requested at {when(episode['detected_at'])}; outcome recorded at {when(episode.get('finalized_at'))}.\n"
+            f"Requested account: {episode['requested_account']}. Active account: {account.get('label') or 'unknown'} "
+            f"(epoch {account.get('epoch', '?')}).\nQuota: {quota_text}.\n"
+            f"Closed idle Claude sessions:\n{closed}\nStopped on the host's process-tree proof:\n{stopped}\n"
+            f"Old host exit proved: {episode.get('host_exit_observed', False)}. "
+            f"Replacement host health-confirmed: {bool(episode.get('host_started'))}.\n"
+            + ("" if complete else f"Failure: {episode.get('switch_failure') or 'inspect the restart log'}.\n")
+            + "\nRead [ap:XLM018] now. This is the outcome of the Manager's explicit switch under Dan's standing "
+            "ruling [ap:4Y02WI], not mechanical quota failover or a replay of the interrupted turn. "
+            + ("Reconcile current programs, successors, newer rulings and EVERY in-flight assignment; resume each "
+               "current Conductor paused solely for this switch, carrying [ap:4Y02WI] and its switch pending_halt. "
+               "Recover Manager-direct paused work and re-arm wanted doorbells. GPT workers are unaffected by this "
+               "Claude restart; inspect their current state, do not duplicate them or repeat uncertain mutations "
+               "without checking live postconditions. Leave completed "
+               "work and unrelated human HALTs alone. End the quota-watch loop after the final switch, or carry on "
+               "Dan's separately requested standing status reminders. Report account, quota and what resumed."
+               if complete else
+               "Do not claim the switch succeeded or resume programs blindly. Inspect actual account/host state "
+               "and the restart receipt, then report the obstacle and use [ap:D8NOYW] if manual recovery is needed. "
+               "The host has not independently resumed Conductors or replayed tools."))
 
     def reconcile_receipt(self, episode):
         from .host import released_receipt
@@ -136,9 +211,12 @@ class QuotaWake:
         try:
             if self.reconcile_receipt(episode):
                 return
-            record = self.current_manager()
+            intended = episode.get('requested_recipient')
+            record = self.host.state(intended) if intended else self.current_manager()
             if record is None:
                 raise RuntimeError('no registered Manager; alarm retained until one is available')
+            if record.get('role') != 'Manager':
+                raise RuntimeError('notice recipient is not a registered Manager')
             sid, eid = record['native_uuid'], record['execution_id']
             record = await self.host.reconnect(execution_id=eid, generation=record['generation'])
             session = self.host.sessions.get(sid)
@@ -148,7 +226,7 @@ class QuotaWake:
                 self.save(episode, status='preparing', recipient=eid, failure=None)
                 return  # readiness observed on later ticks, no sleeping native turn or wait task
             current = self.current_manager()
-            if current is None or current['native_uuid'] != sid:
+            if not intended and (current is None or current['native_uuid'] != sid):
                 return  # Dan moved to another Manager during reconnect: select again before ANY Send
             episode = self.store.get('quota_checks', '', key)
             text = self.message(episode)

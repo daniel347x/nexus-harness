@@ -35,7 +35,9 @@ current account count (`claude_headless.accounts`: label, epoch and a stable ide
 names the account its generation ran under; a frame naming another account is ignored. A legacy frame with no account
 at all counts only for the untouched default login (selector epoch 0, `~/.claude`), and then only when it was recorded
 after that login's credential file was written — the older account-switch cutoff. Nothing left to count means the
-quota is unknown, which warns and never blocks. Every printed quota line names the account it belongs to.
+quota is unknown, which warns and never blocks. Every printed quota line names the account it belongs to. An explicit
+read (`oc.sh usage --account ‹label›`) resolves the label through the live native logins (`account_for_label`) and
+reads only that account; it never consults or changes the selection.
 
 EXIT CODES (shared with oc_claude): 0 done · 1 error · 2 still running (call again) · 3 follow-up refused at/past the
 seat's context target · 4 needs attention (an escalation, a failed recovery, a launch that never became ready) ·
@@ -446,10 +448,38 @@ def selected_account() -> dict:
     return {**DEFAULT_ACCOUNT, **selected}
 
 
+# @beacon[
+#   id=oc-backend@account_for_label,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Resolve a fixed personal/work label through the live native logins (claude_headless.accounts.resolve_account) for an explicit read of that account's quota; the selection is neither consulted nor changed, and a label no enrolled Max login currently holds is a loud SeatError.,
+# ]
+def account_for_label(label: str) -> dict:
+    """The Claude account a personal/work label names right now, with its real native identity.
+
+    Used by `oc.sh usage --account ‹label›` so the Manager can inspect the OTHER account without selecting it.
+    `resolve_account` asks each enrolled folder's own `claude auth status`, so a manual login change is never
+    mistaken for the old label. Read-only: nothing about the registry or the selector is written.
+    """
+    module = _accounts_module()
+    resolver = getattr(module, "resolve_account", None) if module is not None else None
+    if resolver is None:
+        raise SeatError("❌ cannot read a named Claude account: the Claude account selector is not installed "
+                        "(oc.sh claude_accounts status)")
+    try:
+        account = resolver(label)
+    except Exception as e:  # noqa: BLE001 - the selector's own message is the useful one, and it never carries a secret
+        detail = str(e) or type(e).__name__
+        raise SeatError(f"❌ cannot read the {label} Claude account: {detail}") from None
+    if not isinstance(account, dict):
+        raise SeatError(f"❌ the Claude account selector returned no account for {label}")
+    return {**DEFAULT_ACCOUNT, **account}
+
+
 def credentials_path(account: dict | None = None) -> Path:
     """The selected account's native credential file (never opened here): the selector's path, else its config
     directory's `.credentials.json`; the default account is `~/.claude`, honouring an inherited CLAUDE_CONFIG_DIR
-    only until the selector exists."""
+    only until the selector exists. `account` names an explicit read without selecting it."""
     module = _accounts_module()
     resolver = getattr(module, "credentials_path", None) if module is not None else None
     if resolver is not None:
@@ -606,7 +636,7 @@ def quota_line(snap: dict) -> str:
     work (login 1a2b3c4d, epoch 2)'; an unknown quota says so, and a known one always names its account."""
     if not snap.get("known"):
         account = snap.get("account") if isinstance(snap.get("account"), dict) else None
-        return ("🔋 Max quota: unknown (no rate-limit frame for the selected account on the host yet)"
+        return ("🔋 Max quota: unknown (no rate-limit frame for this account on the host yet)"
                 + (f" · account {account_text(account)}" if account else ""))
     parts = []
     for name, label in (("five_hour", "five-hour"), ("seven_day", "seven-day")):

@@ -148,7 +148,10 @@ retrofit it. Private evidence: `tmp/headless-prompt-capture/u06c-parity/`, `tmp/
 
 ### Personal/work Max accounts: enroll once, switch deliberately
 
-Account selection is **Dan-commanded**, never quota-triggered failover. Each login stays in its
+Account selection is explicitly commanded by **Dan or the Manager under his standing ruling
+[ap:4Y02WI]**, never mechanical quota-triggered failover in the host. The on-demand weekly watch
+procedure is [ap:XLM018]; the Manager starts its timer, judges when to halt or let work finish,
+switches only once Claude is quiet, and resumes the programs. Each login stays in its
 native folder; no token copies or custom OAuth client. Identify today's default with
 `~/.local/bin/claude auth status --text`, then enroll the *other* account in a WSL terminal:
 
@@ -183,7 +186,32 @@ Labels resolve against each folder's **actual native auth status**, so a later m
 login change is not mistaken for the old label. A busy/refused restart never changes selection.
 The transition serializes against new launches, proves all owners and the old host gone, then
 commits selection and starts the replacement. A failure after stop is reported, not silently
-rolled back. Same-UUID Manager resume sends no turn. Other conversations reconnect lazily.
+rolled back. Same-UUID Manager resume sends no turn by default. Other conversations reconnect lazily.
+
+Check the other account's room without selecting it: `oc.sh usage --account work --json` (or
+`personal`). This resolves the actual enrolled login, reads its own five-hour/weekly/model-specific
+quota and labels it; no ChatGPT/Codex read or renewal is made. Unknown room stays unknown.
+
+For the Manager's own watch, stop its background timers and doorbell waiters (they hold the guarded
+restart), keep the affected program/current-Conductor and in-flight/wait list in its ordinary
+session record, then queue this as the **last action of the turn**:
+
+```sh
+bash scripts/oc.sh claude_restart --account work --close-idle --resume EXACT-MANAGER-UUID --notify-manager
+```
+
+`--notify-manager` requires `--account` and an exact registered `--resume` Manager. It retains one
+message identity before stopping, finalizes only after the replacement and resume request succeed,
+then the host's existing five-hour check reconnect/exact-receipt path wakes that same Manager with
+`AUTOMATED ACCOUNT SWITCH COMPLETE — not a new message from Dan.` The notice gives active account,
+fresh quota (or an explicit unreadable reason), closed/stopped Claude sessions and [ap:XLM018]. A
+post-stop/selection/start/resume failure instead retains `AUTOMATED ACCOUNT SWITCH FAILED — not a
+new message from Dan.` with the actual account and error. If no host can start, the failed notice
+waits durably for a restored host; the restart log/pop-up reports failure immediately. No admitted
+uncertain message is resent. The notices neither resume Conductors themselves nor replay tools.
+The Manager reconciles every assignment, resumes only switch-paused programs, re-arms doorbells
+and ends this watch (or continues Dan's separately requested standing reminders). OpenCode/GPT
+workers keep running. Plain commands and the account buttons do not opt into this wake.
 
 #### Login folder is not cwd
 
@@ -242,10 +270,50 @@ managed policy can legitimately differ, and sharing history does not merge provi
 6. Exercise desktop and phone buttons (A→B→A), including reloading a page while waiting;
    it must recover the same operation, show active only after completion, and preserve the
    Manager UUID. No browser OAuth ceremony, confirmation, replayed message or automatic
-   quota-triggered switch. Resume real programs only on their normal explicit paths.
+   host-decided quota-triggered switch. Resume real programs only on their normal explicit paths.
+7. For the Manager-owned watch, use the queued command with `--notify-manager` after stopping its
+   timers/waiters. With no human Send, verify exactly one labelled completion turn in the same UUID,
+   the new account/quota/closed list, then reconciled Conductor resumes under [ap:4Y02WI]. Failure
+   delivery is covered by isolated tests; never break a live host deliberately to test it.
 
 The scratch parity/native loopback acceptance is not a real-Max enrollment or UI activation
 receipt. Real checks above remain operator work; build/test workers never run them.
+
+### One weekly watch, Claude and ChatGPT
+
+The on-demand Manager procedure [ap:XLM018] covers both providers under [ap:4Y02WI] (Claude)
+and [ap:PMY39V] (ChatGPT). One background timer, judged cadence and remaining-room/burn check;
+recommendations are not hard thresholds. A Claude switch uses the guarded restart/wake above.
+A GPT switch is `opencode auth switch openai LABEL_OR_CREDENTIAL_ID`: no OpenCode restart,
+normally no program halt. New turns resolve the selected account; an in-flight request keeps
+its captured login. A genuine usage-limit request stuck in proxy backoff (30 minutes, up to
+2.5 hours with Retry-After) needs a targeted stop/interrupt and same-piece reconciliation, not
+a fleet restart. `oc.sh seat info ses_ID` shows backoff and the last API error; the procedure
+names the exact interrupt/resume path. Healthy work on either provider is not stopped for the
+other provider's switch.
+
+ChatGPT quota reads need independent file-backed Codex logins, not copied OpenCode tokens.
+Map labels in `~/.config/opencode-companion/chatgpt-accounts.json`:
+
+```json
+{
+  "personal": {"codex_home": "/home/daniel347x/.codex-personal", "opencode_credential_id": "PERSONAL_ID"},
+  "work": {"codex_home": "/home/daniel347x/.codex-work", "opencode_credential_id": "WORK_ID"}
+}
+```
+
+Dan enrolls each home with `cli_auth_credentials_store = "file"` in its `config.toml`, then
+`CODEX_HOME=HOME codex login`, approving the intended ChatGPT account. Both OpenCode accounts
+are separately enrolled through `opencode auth login`; `opencode auth list --format json`
+shows their saved IDs. The binding is operator-supplied, not a token-identity comparison.
+`oc.sh usage --provider chatgpt --list-accounts --json` shows configured entries and actual
+active OpenCode ID from the secret-free integration API. `--provider chatgpt --json` reads
+that active binding; add `--account work` for the other quota. Existing `--account work` alone
+still means Claude. Per-home renewal state and account/binding-specific caches never pool
+credentials or stale readings. Missing/unmapped/unreachable active status stays UNKNOWN.
+With no registry, plain usage retains the default Codex-only reading, not a verified OpenCode
+match. Full enrollment/manual commands: [ap:D8NOYW], *ChatGPT accounts*. Real A→B→A acceptance
+with new turns and active-ID/quota readback remains operator work, not a synthetic-test claim.
 
 ### New Manager from the pane (no shell needed)
 
