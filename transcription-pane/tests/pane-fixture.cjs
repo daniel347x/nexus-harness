@@ -6,13 +6,14 @@ const {webcrypto} = require('node:crypto');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
 const core = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
+const contentText = content => typeof content === 'string' ? content : content.map(block => block.text).join('');
 const sseFrame = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
 function messageEvents(response) {
   const j = response || {};
   if (j.error) return [{ type: 'error', error: j.error }];
   const events = [{ type: 'message_start', message: {
     ...j, id: 'msg_offline', type: 'message', role: 'assistant', content: [], stop_reason: null,
-    usage: { input_tokens: 100, output_tokens: 1 },
+    usage: { input_tokens: 100, output_tokens: 1, ...j.usage },
   } }];
   for (const [index, content_block] of (j.content || []).entries()) {
     events.push({ type: 'content_block_start', index, content_block }, { type: 'content_block_stop', index });
@@ -88,4 +89,4 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     fireTimers: async () => { for (const fn of pendingTimers.splice(0)) fn(); await new Promise((resolve) => setImmediate(resolve)); },
     pendingTimers: () => pendingTimers.length };
 }
-module.exports = { pane, sseFrame, messageEvents, streamResponse };
+module.exports = { pane, sseFrame, messageEvents, streamResponse, contentText };

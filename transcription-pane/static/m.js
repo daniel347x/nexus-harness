@@ -7,7 +7,7 @@ const phoneManager = (() => {
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
   const REFUSED = new Set([400,403,404,405,409,413]);
-  const IMPORTABLE = /^refine_(provider|think_level|dictionary|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
+  const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
   const state = {managers:[], target:null, selected:null, selectionRevision:0, draftRevision:0, page:crypto.randomUUID(),
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
@@ -1410,30 +1410,43 @@ const phoneManager = (() => {
     const start=usingSelection ? box.selectionStart : 0, end=usingSelection ? box.selectionEnd : original.length;
     return {original,usingSelection,start,end,transcription:original.slice(start,end)};
   }
-  // The selected Manager's main conversation (50 KiB), read and checked as Refine requires it.
+  // The selected Manager's main conversation, read and checked as Refine requires it: the whole conversation by
+  // default (no byte budget) or an explicitly chosen Budgeted history (the established 50 KiB read).
   async function refineContext(t, revision, signal) {
-    const ctx=await request('/api/claude/context?'+new URLSearchParams({targetRef:t.targetRef,targetRevision:revision,budgetBytes:51200}),undefined,{signal});
+    const mode=contextMode(), query={targetRef:t.targetRef,targetRevision:revision,historyMode:mode};
+    if (mode === 'budgeted') query.budgetBytes=51200;
+    const ctx=await request('/api/claude/context?'+new URLSearchParams(query),undefined,{signal});
     if (ctx.status !== 'stored' || ctx.source !== 'host' || ctx.targetRef !== t.targetRef || ctx.executionId !== t.executionId ||
-        ctx.generation !== t.generation || ctx.targetRevision !== revision || typeof ctx.text !== 'string' || (ctx.scope && ctx.scope !== 'main'))
+        ctx.generation !== t.generation || ctx.targetRevision !== revision || typeof ctx.text !== 'string' || (ctx.scope && ctx.scope !== 'main') ||
+        (ctx.historyMode != null && ctx.historyMode !== mode))
       throw new Error('Selected Manager context mismatch; text kept');
     return ctx;
   }
+  // The shared history setting: whole conversation unless Budgeted history was explicitly chosen.
+  function contextMode() { return setting('refine_history_mode','whole') === 'budgeted' ? 'budgeted' : 'whole'; }
+  // Optional cache-placement hints: the core checks UTF-16 ends and falls back to text-only
+  // partitioning if absent/malformed, never blocking Refine or changing conversation prose.
+  function historyBoundaries(ctx) {
+    return Array.isArray(ctx?.historyBoundaries) ? ctx.historyBoundaries : [];
+  }
+  // The core formats the provider's own reported cache tokens; a router reports none, so nothing is invented.
+  function cacheLine(cache) { return typeof opcRefineCore.cacheSummary === 'function' ? (opcRefineCore.cacheSummary(cache) || '') : ''; }
   // @beacon[
   //   id=opc-pane@phoneRefineRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one phone Refine request assembly (chat history, draft before/after a selection, dictionary, prompt parts) through opcRefineCore.buildRequest; phoneRefine sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
+  //   comment=The one phone Refine request assembly (chat history with its per-block boundaries, draft before/after a selection, dictionary, prompt parts) through opcRefineCore.buildRequest; phoneRefine sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
   // ]
-  function refineRequest(passage, history) {
+  function refineRequest(passage, history, boundaries=[]) {
     const {original,usingSelection,start,end,transcription}=passage;
-    return opcRefineCore.buildRequest({transcription,history,dictionaryTerms:dictionary(),parts:parts(),
+    return opcRefineCore.buildRequest({transcription,history,historyBoundaries:history.trim() ? boundaries : [],dictionaryTerms:dictionary(),parts:parts(),
       draftBefore:usingSelection ? original.slice(0,start) : '',draftAfter:usingSelection ? original.slice(end) : ''});
   }
   // @beacon[
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Selection-or-whole-box Refine retains the full original, reads the Manager context and builds its request with refineRequest (the View's Full prompt shows the same), completes through opcRefineCore, then splices complete unchanged-input output and lights the editor; a completion at xhigh or max adds the red thinking reminder beneath its line.,
+  //   comment=Selection-or-whole-box Refine retains the full original, reads the Manager context in the shared whole/budgeted history mode and builds its request with refineRequest (the View's Full prompt shows the same), completes through opcRefineCore with the request's Anthropic blocks and a stable target cache key, then splices complete unchanged-input output and lights the editor; the provider's own cache read/write counts join the success line, and a completion at xhigh or max adds the red thinking reminder beneath it.,
   // ]
   async function phoneRefine() {
     if (state.viewing) return; // Refine reads a Manager's context; a viewed session has no composer
@@ -1451,10 +1464,11 @@ const phoneManager = (() => {
       const ctx=await refineContext(t,selection,controller.signal);
       if (controller.signal.aborted) throw new Error('Refine cancelled');
       if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original) throw new Error('Manager or text changed; Refine not applied');
-      const requestText=refineRequest(passage,ctx.text), thinking=setting('refine_think_level','medium');
+      const requestText=refineRequest(passage,ctx.text,historyBoundaries(ctx)), thinking=setting('refine_think_level','medium');
       notice('Refining with this Manager’s context and your dictionary…'+(backupNote ? ' '+backupNote : ''));
       const result=await opcRefineCore.callWithRetry({provider:p,model:model(p),apiKey,thinking,
-        system:requestText.system,user:requestText.user,signal:controller.signal});
+        system:requestText.system,user:requestText.user,anthropicUser:requestText.anthropicUser,
+        cacheKey:'claude:'+(t.executionId||t.uuid),signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
       if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original) {
         notice('Refine completed, but the Manager or text changed; your text was kept.'); return remindThinking(thinking);
@@ -1462,7 +1476,8 @@ const phoneManager = (() => {
       const cleaned=result.text.replace(/\s+$/,'');
       box.value=original.slice(0,start)+cleaned+original.slice(end); changedDraft();
       box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined');
-      notice((usingSelection ? 'Refined selection.' : 'Refined.')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
+      const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
+      notice((usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
       remindThinking(thinking);
     } catch (e) { notice((controller.signal.aborted ? 'Refine cancelled; text kept.' : 'Refine failed: '+e.message+' · text kept; tap Refine to retry.'),!controller.signal.aborted); }
     finally { state.refineAbort=null; $('refine').textContent='Refine'; $('refine').dataset.busy='false'; }
@@ -1832,7 +1847,7 @@ const phoneManager = (() => {
     const paint=(ctx, note)=>{
       if (seq !== state.refineViewSeq) return; // closed, or opened again meanwhile
       let built=null, failure='';
-      try { built=refineRequest(passage,ctx ? ctx.text : ''); } catch (e) { failure='Refine would stop here: '+e.message; }
+      try { built=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : []); } catch (e) { failure='Refine would stop here: '+e.message; }
       opcRefineView.render($('rv-body'),{mode:state.refineViewMode,history:ctx ? ctx.text : null,historyNote:note,
         historyDetail:Number.isSafeInteger(ctx?.turns) ? ctx.turns+' prose turns' : '',usingSelection:passage.usingSelection,
         draftBefore:built ? built.draftBefore : passage.original.slice(0,passage.start),draftAfter:built ? built.draftAfter : passage.original.slice(passage.end),

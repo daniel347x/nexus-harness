@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {pane, streamResponse, messageEvents} = require('./pane-fixture.cjs');
+const {pane, streamResponse, messageEvents, contentText} = require('./pane-fixture.cjs');
 const ref = c => c.repeat(32);
 const wire = data => ({ok:true,text:async()=>JSON.stringify(data)});
 function native(options={}) {
@@ -37,7 +37,7 @@ test('native Refine uses reader exact main prose, freezes identity, verifies ful
   f.setResult('refined selection'); const original=f.box.value;
   await f.api.refine();
   assert.equal(f.api.readOriginals()[0].text,original);
-  assert.equal(f.providers.length,1); const submitted=f.providers[0].messages[0].content;
+  assert.equal(f.providers.length,1); const submitted=contentText(f.providers[0].messages[0].content);
   assert.ok(submitted.includes('Function load_rows [ap:ABC123]')); assert.ok(submitted.includes(original.substring(10,23)));
   assert.equal(f.box.value,original.substring(0,10)+'refined selection'+original.substring(23));
   assert.equal(f.api.state.draftRevision,1); assert.equal(f.local.filter(u=>u.includes('/events?')).length,3);
@@ -48,7 +48,7 @@ test('native Refine uses reader exact main prose, freezes identity, verifies ful
 test('required native context HTTP/malformed/budget/identity/epoch/count/limit failures NEVER call provider or silently omit context',async()=>{
   for(const mode of ['http','malformed','budget','identity','epoch','bytes','oversize']) {
     const f=native(); f.box.value=' full original '; const original=f.box.value;
-    if(mode==='budget') f.storage.set('pane_context_kb','401');
+    if(mode==='budget') { f.storage.set('refine_history_mode','budgeted'); f.storage.set('pane_context_kb','401'); }
     f.setRead(async url=>{
       if(url.includes('/events?')) return wire({...f.t,status:'complete',targetInfo:f.t}); // only the required context fails
       if(mode==='http') return {ok:false,status:502,text:async()=>JSON.stringify({error:'outage'})};
@@ -67,7 +67,7 @@ test('explicit no-conversation-context works without a live binding and is disti
   const f=native(); f.api.state.claudeTarget=null; f.storage.set('pane_claude_no_context_v1','true'); f.box.value='dictation';
   f.setRead(()=>{throw new Error('contextless has no implicit source');}); await f.api.refine();
   assert.equal(f.providers.length,1); assert.equal(f.local.length,0); assert.equal(f.box.value,'cleaned dictation');
-  assert.doesNotMatch(f.providers[0].messages[0].content,/Function load_rows/);
+  assert.doesNotMatch(contentText(f.providers[0].messages[0].content),/Function load_rows/);
   f.api.renderTarget(); assert.match(f.el('ctx-info').textContent,/explicit choice/);
   assert.equal(f.el('send-btn').disabled,true); // subscription input remains unqualified
 });
@@ -132,7 +132,7 @@ test('full 25K and 200K multiline Unicode transcription is not context-budget cr
   for(const size of [25000,200000]) {
     const f=native(), text='dictated 😀\n\n'.repeat(Math.ceil(size/14))+'TAIL'; f.box.value=text;
     f.setProvider(()=>streamResponse(messageEvents({content:[{type:'text',text:'first\n'},{type:'text',text:'second 😀'}],stop_reason:'end_turn'})));
-    await f.api.refine(); assert.equal(f.api.readOriginals()[0].text,text); assert.ok(f.providers[0].messages[0].content.includes(text));
+    await f.api.refine(); assert.equal(f.api.readOriginals()[0].text,text); assert.ok(contentText(f.providers[0].messages[0].content).includes(text));
     assert.equal(f.box.value,'first\nsecond 😀');
   }
 });

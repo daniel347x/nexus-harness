@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { pane, messageEvents, streamResponse } = require('./pane-fixture.cjs');
+const { pane, messageEvents, streamResponse, contentText } = require('./pane-fixture.cjs');
 const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
 const source = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
 const goodJSON = text => ({ choices: [{ finish_reason: 'stop', message: { content: text } }], usage: { cost: 0.012 } });
@@ -34,7 +34,7 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   assert.deepEqual(f.addedGlobals, ['opcRefineCore']);
   assert.equal(Object.isFrozen(f.core), true);
   assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'callOnce', 'callWithRetry', 'estimateAnthropicCost',
-    'incompleteResponse', 'protectedBlock', 'readAnthropicStream', 'refineOutputPolicy', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder'].sort());
+    'incompleteResponse', 'protectedBlock', 'readAnthropicStream', 'refineOutputPolicy', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder', 'cacheSummary'].sort());
   assert.deepEqual(f.effects, []);
 });
 
@@ -72,13 +72,14 @@ test('standalone fake-fetch calls complete all providers without deadlines or pa
     assert.equal(calls.length, 1); assert.equal(result.text, 'clean 😀');
     const { url, options, body } = calls[0];
     assert.equal(options.method, 'POST'); assert.equal(body.model, model);
-    assert.equal(body.messages.at(-1).content, request.user);
+    assert.equal(contentText(body.messages.at(-1).content), request.user);
     if (provider === 'anthropic') {
       assert.equal(url, 'https://api.anthropic.com/v1/messages');
-      assert.equal(body.max_tokens, 128000); assert.equal(body.stream, true); assert.equal(body.system, request.system);
+      assert.equal(body.max_tokens, 128000); assert.equal(body.stream, true); assert.equal(contentText(body.system), request.system);
+      assert.deepEqual(body.system[0].cache_control, { type: 'ephemeral', ttl: '1h' });
       assert.equal(body.thinking.type, 'adaptive'); assert.equal(body.output_config.effort, 'medium');
       assert.equal(options.headers['anthropic-dangerous-direct-browser-access'], 'true');
-      assert.equal(result.estimated, true); assert.equal(result.cost, (100 * 5 + 10 * 25) / 1e6);
+      assert.equal(result.estimated, true); assert.equal(result.cost, (100 * 4 + 10 * 20) / 1e6);
     } else {
       assert.equal(url, provider === 'openrouter' ? 'https://openrouter.ai/api/v1/chat/completions' : 'https://api.deepinfra.com/v1/openai/chat/completions');
       assert.equal(body.max_tokens, 8192); assert.equal(body.messages[0].content, request.system);
@@ -113,11 +114,13 @@ test('real production refine calls exported core assembly and provider path with
     assert.equal(options.transcription, 'TargetTerm'); assert.equal(options.history, 'Manager prose');
     assert.equal(options.draftBefore, 'before '); assert.equal(options.draftAfter, ' after');
     assert.equal(call.system, request.system); assert.equal(call.user, request.user);
+    assert.equal(call.anthropicUser, request.anthropicUser);
     assert.equal(call.system, 'effective PC system'); assert.equal(call.thinking, 'high'); assert.equal(call.outputTokens, 12345);
     assert.equal(typeof call.deadline, 'function');
     const wire = f.requests.find(([url]) => url.startsWith('https://'))[1];
-    assert.equal(wire.messages.at(-1).content, request.user);
-    assert.equal(provider === 'anthropic' ? wire.system : wire.messages[0].content, request.system);
+    assert.equal(contentText(wire.messages.at(-1).content), request.user);
+    assert.equal(contentText(provider === 'anthropic' ? wire.system : wire.messages[0].content), request.system);
+    if (provider === 'anthropic') assert.ok(wire.messages[0].content.some(block => block.cache_control));
     assert.equal(wire.max_tokens, 12345); assert.equal(f.box.value, 'before clean after');
     assert.equal(f.api.readOriginals()[0].text, 'before TargetTerm after');
   }

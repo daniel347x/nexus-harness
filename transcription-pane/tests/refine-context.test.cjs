@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const { pane } = require('./pane-fixture.cjs');
+const { pane, contentText } = require('./pane-fixture.cjs');
 
 function fixture(provider = 'anthropic') {
   return pane({ provider, response: provider === 'anthropic'
@@ -21,7 +21,12 @@ function withHistory(f, text) {
 function request(f) {
   const calls = f.requests.filter(([url]) => url.startsWith('https://'));
   assert.equal(calls.length, 1, f.el('status').textContent);
-  return calls[0][1].messages.at(-1).content;
+  return contentText(calls[0][1].messages.at(-1).content); // Anthropic sends text blocks; routed providers send a string
+}
+function systemPrompt(f) {
+  const calls = f.requests.filter(([url]) => url.startsWith('https://'));
+  assert.equal(calls.length, 1, f.el('status').textContent);
+  return contentText(calls[0][1].system);
 }
 function block(user, tag) {
   return user.match(new RegExp(`<${tag}>\n([\\s\\S]*?)\n</${tag}>`))?.[1] ?? null;
@@ -280,7 +285,7 @@ test('all four saved prompt overrides stay intact; the fixed draft fences cannot
   select(f, 'Before.', 'selected', 'After.');
   await f.api.refine();
   const user = request(f);
-  assert.equal(f.requests[0][1].system, 'MY SYSTEM');
+  assert.equal(systemPrompt(f), 'MY SYSTEM');
   assert.match(user, /^MY CONTEXT/); assert.match(user, /MY TRANSCRIPTION/); assert.match(user, /MY FINAL FENCE$/);
   assert.equal(block(user, 'context'), '[USER]\nHistory.', 'an older chat override keeps its own tags');
   assert.equal(block(user, 'draft-before'), 'Before.');

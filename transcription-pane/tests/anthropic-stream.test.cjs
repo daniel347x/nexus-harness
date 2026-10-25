@@ -60,8 +60,19 @@ test('message_start usage plus cumulative message_delta usage is overwritten, no
   const p = fixture([START, begin(0), delta(0, 'cleaned'), stop(0), usageDelta, END]);
   const res = await p.api.callOnce('anthropic', 'claude-opus-5-5', 'offline-only', 'system', 'user', new AbortController());
   assert.equal(res.text, 'cleaned'); assert.equal(res.estimated, true);
-  assert.equal(res.cost, (200 * 5 + 20 * 25 + 30 * 0.5 + 40 * 5) / 1e6);
+  assert.equal(res.cost, (200 * 4 + 20 * 20 + 30 * 0.2 + 40 * 2 * 4) / 1e6);
   assert.equal(p.box.value, 'original brain dump');
+});
+
+test('initial cache TTL buckets survive omitted fields and later cumulative values overwrite without double counting', async () => {
+  const start = { ...START, message: { ...START.message, usage: { input_tokens: 100, output_tokens: 1,
+    cache_read_input_tokens: 2000, cache_creation_input_tokens: 300,
+    cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 } } } };
+  const done = final(); done.usage = { output_tokens: 20, cache_creation_input_tokens: 400, cache_creation: { ephemeral_1h_input_tokens: 300 } };
+  const p = fixture([start, begin(0), delta(0, 'cleaned'), stop(0), done, END]);
+  const result = await p.api.callOnce('anthropic', 'claude-opus-5-5', 'offline-only', 'system', 'user', new AbortController());
+  assert.equal(result.cost, (100 * 4 + 20 * 20 + 2000 * .2 + (100 * 1.25 + 300 * 2) * 4) / 1e6);
+  assert.equal(result.cache.read, 2000); assert.equal(result.cache.write, 400);
 });
 
 test('all stream failures fail closed, retain original, and never automatically retry a started stream', async () => {

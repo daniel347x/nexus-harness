@@ -24,6 +24,8 @@ const K = {
   models: { anthropic: 'refine_anthropic_models_list', openrouter: 'refine_openrouter_models_list', deepinfra: 'refine_deepinfra_models_list' },
   // pane-only
   ctxKb: 'pane_context_kb',
+  // Shared with the phone: 'whole' (default) sends all earlier prose; 'budgeted' keeps the configured byte budget.
+  historyMode: 'refine_history_mode',
   targetMode: 'pane_target_mode',
   lastSent: 'pane_last_sent',
   draft: 'pane_draft',
@@ -43,7 +45,7 @@ const K = {
   toolSplit: 'pane_tool_split_v1',
   detailsOpen: 'pane_claude_details_open_v1',
 };
-const IMPORTABLE = /^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
+const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
   anthropic: { label: 'Anthropic (Claude)', models: ['claude-opus-4-8', 'claude-sonnet-5', 'claude-opus-4-7', 'claude-haiku-4-5', 'claude-opus-5-5'] },
   openrouter: { label: 'OpenRouter', models: ['anthropic/claude-opus-4.8', 'anthropic/claude-sonnet-5', 'anthropic/claude-haiku-4.5'] },
@@ -730,33 +732,49 @@ function messageText(m) {
   return '';
 }
 
+const CONTEXT_SEPARATOR = '\n\n---\n\n';
+// The shared setting: whole conversation unless Budgeted history was explicitly chosen. Any other stored value
+// (an old or invalid one) reads as the default rather than blocking Refine.
+function refineHistoryMode() { return ls.get(K.historyMode) === 'budgeted' ? 'budgeted' : 'whole'; }
+// Optional cache-placement metadata, not conversation authority. The core validates end offsets
+// and falls back to text-only partitioning if they are missing/malformed; the text still Refines.
+function readHistoryBoundaries(value) { return Array.isArray(value) ? value : []; }
+// A stable identity per formatted OpenCode block: the message's own wire id, else this read's newest-first position.
+function contextMessageId(m, ordinal) {
+  for (const key of ['id', 'uuid', 'messageId', 'recordRef']) if (typeof m[key] === 'string' && m[key]) return m[key];
+  return 'order-' + ordinal;
+}
 // @beacon[
 //   id=opc-pane@buildContext,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Refine freezes host context at read time separately from session Send authority; strict native path and OpenCode budgeted prose remain unchanged, and missing context never silently disappears.,
+//   comment=Freeze genuine Refine prose independently of Send authority: whole history and exhausted OpenCode paging by default, or the explicit legacy byte-budgeted tail; carry UTF16 cache boundaries without changing identity or extraction rules.,
 // ]
 async function buildContext(sid, signal) {
+  const mode = refineHistoryMode(), whole = mode === 'whole';
   if (sid && typeof sid === 'object' && sid.backend === 'claude') {
     const frozen = sid, t = frozen.target;
     if (!t || t.scope !== 'main') throw new Error('Claude Refine requires a validated main history target; or explicitly choose no conversation context');
-    const saved = ls.get(K.ctxKb, '50');
-    if (!/^\d+$/.test(saved) || Number(saved) < 5 || Number(saved) > 400) throw new Error('Claude context budget must be 5–400 KiB; saved value not changed');
+    const saved = ls.get(K.ctxKb, '50'), budget = whole ? null : Number(saved) * 1024;
+    if (!whole && (!/^\d+$/.test(saved) || Number(saved) < 5 || Number(saved) > 400)) throw new Error('Claude context budget must be 5–400 KiB; saved value not changed');
     const ctrl = new AbortController(), timeout = setTimeout(()=>ctrl.abort(),12000);
     const cancel = () => ctrl.abort();
     signal?.addEventListener('abort', cancel, {once:true});
     if (signal?.aborted) ctrl.abort();
     try {
-      const query = new URLSearchParams({targetRef:t.targetRef,targetRevision:String(frozen.targetRevision),budgetBytes:String(Number(saved)*1024)});
+      const query = new URLSearchParams({targetRef:t.targetRef,targetRevision:String(frozen.targetRevision),historyMode:mode});
+      if (!whole) query.set('budgetBytes', String(budget)); // whole history: no byte budget is asked for or enforced
       const resp = await fetch('/api/claude/context?' + query, {signal:ctrl.signal,cache:'no-store'});
       const wire = await resp.text();
       if (ctrl.signal.aborted) throw new Error('Claude context read timed out');
       if (utf8len(wire) > 8*1024*1024) throw new Error('Claude context response exceeds limit; not cropped');
       const ctx = JSON.parse(wire);
       if (!resp.ok) throw new Error(ctx.error || 'Claude context HTTP ' + resp.status);
+      if (ctx.schemaVersion === 1 && ctx.historyMode !== undefined && ctx.historyMode !== mode)
+        throw new Error('Claude context history mode mismatch (' + ctx.historyMode + ' while ' + mode + ' was requested); original retained');
       if (ctx.schemaVersion !== 1 || ctx.backend !== 'claude' || ctx.status !== 'stored' ||
           ctx.targetRevision !== frozen.targetRevision || typeof ctx.text !== 'string' ||
-          ctx.bytes !== utf8len(ctx.text) || ctx.bytes > Number(saved)*1024 ||
+          ctx.bytes !== utf8len(ctx.text) || (!whole && ctx.bytes > budget) ||
           !(t.source === 'host' ? ['targetRef','storeRef','sessionRef','scopeRef'] :
             ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','leafUuid']).every(k=>ctx[k] === t[k]) ||
           (t.source === 'host' && (ctx.source !== 'host' || ctx.executionId !== t.executionId || ctx.generation !== t.generation ||
@@ -766,34 +784,46 @@ async function buildContext(sid, signal) {
           !Number.isSafeInteger(ctx.readAt) || ctx.readAt < 0) {
         throw new Error('Claude context identity/epoch/schema mismatch; original retained');
       }
+      const historyBoundaries = readHistoryBoundaries(ctx.historyBoundaries);
       if (!sameRefineTarget(frozen)) throw new Error('Claude context target changed; original retained');
-      return {...ctx, at:new Date(ctx.readAt), lastTokens:[]};
+      return {...ctx, historyMode:mode, historyBoundaries, at:new Date(ctx.readAt), lastTokens:[]};
     } finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
   }
-  const budget = Math.max(5, parseInt(ls.get(K.ctxKb, '50'), 10) || 50) * 1024;
-  const blocks = []; let used = 0, turns = 0, users = 0, lastTokens = [];
+  const saved = ls.get(K.ctxKb, '50');
+  const budget = whole ? null : Math.max(5, parseInt(saved, 10) || 50) * 1024;
+  const entries = []; let used = 0, turns = 0, users = 0, lastTokens = [];
+  const seenCursors = new Set();
   let path = '/api/session/' + encodeURIComponent(sid) + '/message?order=desc&limit=200';
-  for (let page = 0; page < 8 && path && used < budget; page++) {
+  for (let page = 0; path && (whole || used < budget); page++) {
+    if (!whole && page >= 8) break; // Budgeted history keeps today's bounded read; whole history pages to exhaustion
     const r = await oc('GET', path);
     for (const m of r.data || []) {
       if (m.type === 'assistant' && m.tokens && lastTokens.length < 5) lastTokens.push(m);
       const text = messageText(m);
-      if (!text || used >= budget) continue;
+      if (!text || (!whole && used >= budget)) continue;
       const label = m.type === 'user' ? '[USER]' : '[ASSISTANT]';
       let block = label + '\n' + text;
-      const size = utf8len(block) + 7;
-      if (used + size > budget) {
+      const size = utf8len(block) + CONTEXT_SEPARATOR.length;
+      if (!whole && used + size > budget) {
         // Keep the tail of the oldest block that only partly fits.
         const room = budget - used - utf8len(label) - 10;
         if (room < 400) { used = budget; continue; }
         block = label + '\n…' + utf8Tail(text, room);
       }
-      blocks.push(block); used += utf8len(block) + 7; turns++; if (m.type === 'user') users++;
+      entries.push({ id: contextMessageId(m, entries.length), block }); used += utf8len(block) + CONTEXT_SEPARATOR.length;
+      turns++; if (m.type === 'user') users++;
     }
     const next = r.cursor && r.cursor.next;
-    path = next ? '/api/session/' + encodeURIComponent(sid) + '/message?cursor=' + encodeURIComponent(next) + '&limit=200' : null;
+    if (!next) { path = null; break; }
+    if (seenCursors.has(next)) throw new Error('OpenCode context pagination did not advance; history is incomplete');
+    seenCursors.add(next);
+    path = '/api/session/' + encodeURIComponent(sid) + '/message?cursor=' + encodeURIComponent(next) + '&limit=200';
   }
-  return { sid, text: blocks.reverse().join('\n\n---\n\n'), bytes: used, turns, users, lastTokens, at: new Date() };
+  const chronological = entries.reverse();
+  const text = chronological.map((e) => e.block).join(CONTEXT_SEPARATOR);
+  let end = 0;
+  const historyBoundaries = chronological.map((e, i) => { end += (i ? CONTEXT_SEPARATOR.length : 0) + e.block.length; return { id: e.id, end }; });
+  return { sid, text, bytes: whole ? utf8len(text) : used, turns, users, lastTokens, historyMode: mode, historyBoundaries, at: new Date() };
 }
 
 function renderCache(msgs) {
@@ -909,14 +939,16 @@ function refineSelection(box) {
 //   id=opc-pane@refineRequest,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The one PC Refine request assembly (chat history, draft-before/after of a selection, prompt parts, dictionary) through opcRefineCore.buildRequest; refine() sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
+//   comment=The one PC Refine request assembly (chat history with its per-block boundaries, draft-before/after of a selection, prompt parts, dictionary) through opcRefineCore.buildRequest; refine() sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
 // ]
 function refineRequest(full, a, b, usingSel, ctx) {
   const history = ctx && ctx.text.trim() ? ctx.text : '';
   // Chat history (already sent) and the unsent draft around a selection are separate read-only blocks.
   const { draftBefore, draftAfter } = usingSel ? refineSelectionContext(full, a, b) : { draftBefore: '', draftAfter: '' };
   const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
-  return opcRefineCore.buildRequest({ transcription: full.substring(a, b), parts: part, history,
+  // Boundaries describe the history blocks (UTF-16 ends in history); they are empty whenever no history is sent.
+  const historyBoundaries = history && Array.isArray(ctx?.historyBoundaries) ? ctx.historyBoundaries : [];
+  return opcRefineCore.buildRequest({ transcription: full.substring(a, b), parts: part, history, historyBoundaries,
     draftBefore, draftAfter, dictionaryTerms: dictTerms() });
 }
 function ensureKey(p) {
@@ -946,18 +978,25 @@ async function readAnthropicStream(resp, ctrl) {
   return opcRefineCore.readAnthropicStream(resp, ctrl);
 }
 
-function refineCallOptions(p, model, apiKey, system, user, ctrl) {
-  return { provider: p, model, apiKey, system, user, controller: ctrl,
+function refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey) {
+  return { provider: p, model, apiKey, system, user, controller: ctrl, anthropicUser, cacheKey,
     // Preserve the PC's settings read on each existing retry, without page reads inside the core.
     get thinking() { return getThink(); }, get outputTokens() { return getOutputTokens(p, model); },
     deadline: () => state.refineTimeoutEnd };
 }
-async function callOnce(p, model, apiKey, system, user, ctrl) {
-  return opcRefineCore.callOnce(refineCallOptions(p, model, apiKey, system, user, ctrl));
+async function callOnce(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey) {
+  return opcRefineCore.callOnce(refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey));
 }
 
-async function callWithRetry(p, model, apiKey, system, user, ctrl) {
-  return opcRefineCore.callWithRetry(refineCallOptions(p, model, apiKey, system, user, ctrl));
+async function callWithRetry(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey) {
+  return opcRefineCore.callWithRetry(refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey));
+}
+// A stable key per logical Refine target (never targetRef or host generation), so an Anthropic prompt cache
+// survives a generation resume; a deliberate no-context Refine has its own key.
+function refineCacheKey(frozen) {
+  if (frozen.noContext) return 'no-context';
+  if (frozen.backend === 'claude') { const t = frozen.target; return t ? 'claude:' + (t.executionId || t.uuid) : 'no-context'; }
+  return frozen.target?.id ? 'opencode:' + frozen.target.id : 'no-context';
 }
 
 function showRefineRunning(ctrl) {
@@ -991,7 +1030,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); retain context and 256 KiB selection-side guards plus full-original recovery and apply only complete output into unchanged input; a completion at xhigh or max adds the red thinking reminder beneath its status.,
+//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status.,
 // ]
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
@@ -1033,7 +1072,7 @@ async function refine() {
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
         (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context')), 'info');
-    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl), think = getThink();
+    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
     await revalidateRefineTarget(frozen, ctrl.signal, ctx);
     const cleaned = (res.text || '').replace(/\s+$/, '');
     if (!cleaned.trim()) throw incompleteResponse('empty text');
@@ -1041,7 +1080,7 @@ async function refine() {
     const copied = await copyText(cleaned);
     await revalidateRefineTarget(frozen, ctrl.signal, ctx);
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
-    showCost(res.cost, res.estimated, Date.now() - t0);
+    showCost(res.cost, res.estimated, Date.now() - t0, res.cache);
     if (box.value !== full) {
       status('input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : '; clipboard unavailable'), 'err');
       remindThinking(think);
@@ -1068,21 +1107,27 @@ async function refine() {
   }
 }
 
-function showCost(cost, estimated, ms) {
+// The core formats the provider's own reported cache tokens; routers report none, and undefined adds nothing.
+function refineCacheSummary(cache) {
+  return typeof opcRefineCore.cacheSummary === 'function' ? (opcRefineCore.cacheSummary(cache) || '') : '';
+}
+function showCost(cost, estimated, ms, cache) {
   let total = parseFloat(ls.get(K.totalCost, '0')) || 0;
   if (typeof cost === 'number' && !isNaN(cost)) { total += cost; ls.set(K.totalCost, String(total)); }
   const c = typeof cost === 'number' ? (estimated ? '~$' : '$') + (cost < 0.01 ? cost.toFixed(5) : cost.toFixed(4)) : '—';
-  $('cost-info').textContent = 'last: ' + c + ' · ' + (ms / 1000).toFixed(1) + 's   total: $' + total.toFixed(2);
+  const cacheLine = refineCacheSummary(cache);
+  $('cost-info').textContent = 'last: ' + c + ' · ' + (ms / 1000).toFixed(1) + 's'
+    + (cacheLine ? ' · ' + cacheLine : '') + '   total: $' + total.toFixed(2);
 }
 
 // @beacon[
 //   id=opc-pane@showRefineView,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The Refine-context View dialog: reads the context as Refine would, then shows the chat history with the draft before/after the selection, or the Full prompt from refineRequest (exactly what refine() sends); opens scrolled to the end; sends nothing.,
+//   comment=Read the current whole/budgeted context as Refine would (not an older cached selection), then show chat/draft surroundings or the exact Full prompt from refineRequest; open at the end and send nothing.,
 // ]
 async function showRefineView() {
-  const ctx = state.backend === 'claude' ? await refreshContext(false) : state.ctx || (await refreshContext(false));
+  const ctx = await refreshContext(false);
   const noContext = state.backend === 'claude' && ls.get(K.nativeNoContext, 'false') === 'true';
   const missing = state.backend === 'claude' ? (noContext ? 'Conversation context omitted by explicit choice' : 'Context unavailable; required-context Refine is blocked') : '(no session)';
   const { full, a, b, usingSel, target } = refineSelection($('transcript'));
@@ -2092,7 +2137,7 @@ function parseDict(v) {
 }
 // DevTools' copy() returns undefined, which reads like a failure; the wrapper returns a confirmation instead
 // (the count and the key NAMES, never the values, so no API key is echoed into the console).
-const EXPORT_SNIPPET = "(()=>{const o=Object.fromEntries(Object.keys(localStorage).filter(k=>/^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/.test(k)).map(k=>[k,localStorage.getItem(k)]));copy(JSON.stringify(o));return 'Copied '+Object.keys(o).length+' Refine settings: '+Object.keys(o).join(', ')+'. Now paste them into the pane: Refine settings > Import.'})()";
+const EXPORT_SNIPPET = "(()=>{const o=Object.fromEntries(Object.keys(localStorage).filter(k=>/^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/.test(k)).map(k=>[k,localStorage.getItem(k)]));copy(JSON.stringify(o));return 'Copied '+Object.keys(o).length+' Refine settings: '+Object.keys(o).join(', ')+'. Now paste them into the pane: Refine settings > Import.'})()";
 
 function wireSettings() {
   $('provider-select').onchange = (e) => { ls.set(K.provider, e.target.value); renderModelSelect(); };
@@ -2109,8 +2154,18 @@ function wireSettings() {
     ls.set(K.models[p], JSON.stringify(list)); ls.del(K.model[p]); renderModelSelect();
   };
   $('key-clear').onclick = () => { const p = getProvider(); if (confirm('Clear the stored ' + PROVIDERS[p].label + ' API key?')) { ls.del(K.key[p]); status('key cleared', 'ok'); } };
+  $('history-mode').value = refineHistoryMode();
+  $('history-mode').onchange = (e) => {
+    ls.set(K.historyMode, e.target.value === 'budgeted' ? 'budgeted' : 'whole'); // one click back to the whole conversation
+    e.target.value = refineHistoryMode();
+    state.ctx = null;
+    refreshContext();
+  };
   $('ctx-kb').value = ls.get(K.ctxKb, '50');
-  $('ctx-kb').onchange = (e) => { ls.set(K.ctxKb, String(Math.max(5, parseInt(e.target.value, 10) || 50))); refreshContext(); };
+  $('ctx-kb').onchange = (e) => {
+    ls.set(K.ctxKb, String(Math.max(5, parseInt(e.target.value, 10) || 50)));
+    if (refineHistoryMode() === 'budgeted') refreshContext(); // the budget only shapes a budgeted read
+  };
   renderOutputSettings();
   $('output-tokens').onchange = (e) => {
     const n = Number(e.target.value);
@@ -2146,6 +2201,7 @@ function wireSettings() {
     let obj; try { obj = JSON.parse($('import-text').value); } catch (e) { return ($('import-note').textContent = 'not valid JSON'); }
     let n = 0; for (const [k, v] of Object.entries(obj || {})) if (IMPORTABLE.test(k) && typeof v === 'string') { ls.set(k, v); n++; }
     $('import-note').textContent = 'imported ' + n + ' settings'; $('import-text').value = '';
+    if ($('history-mode')) $('history-mode').value = refineHistoryMode();
     renderModelSelect(); renderPart(); renderDict();
   };
   renderModelSelect();

@@ -310,8 +310,76 @@ def utf8_tail(text, size):
     return text.encode("utf-8")[-size:].decode("utf-8", errors="ignore") if size > 0 else ""
 
 
+# Refine history scope. "budgeted" is the long-standing newest-first byte budget;
+# "whole" is the same eligible rows with no budget and no crop, so the provider's
+# cached prefix can grow instead of restarting at a ~50 KiB tail.
+HISTORY_MODES = ("budgeted", "whole")
+HISTORY_SEPARATOR = "\n\n---\n\n"
 
 
+def check_history_mode(value):
+    if type(value) is not str or value not in HISTORY_MODES:
+        raise ReaderError(400, "schema", "historyMode must be 'budgeted' or 'whole'")
+    return value
+
+
+def utf16_units(text):
+    """Length in UTF-16 code units, the unit JavaScript `String.length` and slice use."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+# @beacon[
+#   id=opc-pane@HistoryBlocks,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Shared newest-first eligible-prose accumulator: preserve the legacy UTF8 tail crop when budgeted or serialize every whole-history block, with stable IDs and UTF16 boundaries without duplicating prose in the response.,
+# ]
+class HistoryBlocks:
+    """One exact Refine history serialization from newest-first eligible prose blocks.
+
+    Budgeted preserves the existing accounting byte for byte: newest first,
+    7-byte separators between blocks, and at most one UTF-8-safe tail of the
+    oldest block that does not fit. Whole takes every eligible block, ignoring the
+    budget. `finish` renders the historical `[USER]\\nprose\\n\\n---\\n\\n[ASSISTANT]\\nprose`
+    text plus one cumulative UTF-16 end boundary per included block (the separator
+    after a block is excluded, so `text.slice(previousEnd, end)` is exactly that block,
+    with its leading separator for every block after the first).
+    """
+
+    def __init__(self, mode, budget_bytes):
+        self.mode = check_history_mode(mode)
+        self.budget_bytes = budget_bytes
+        self.blocks = []  # (stable id, formatted block), newest first
+        self.users = 0
+        self._bytes = 0
+
+    def add(self, block_id, label, prose):
+        """Admit one block newest-first: 'fits', 'truncated' (oldest crop) or 'dropped'."""
+        block = label + "\n" + prose
+        if self.mode == "whole":
+            self.blocks.append((block_id, block))
+            return "fits"
+        separator = len(HISTORY_SEPARATOR.encode("utf-8")) if self.blocks else 0
+        room = self.budget_bytes - self._bytes - separator
+        size = len(block.encode("utf-8"))
+        if size > room:
+            remaining = room - len((label + "\n…").encode("utf-8"))
+            if remaining > 0:
+                self.blocks.append((block_id, label + "\n…" + utf8_tail(prose, remaining)))
+                return "truncated"
+            return "dropped"
+        self.blocks.append((block_id, block))
+        self._bytes += separator + size
+        return "fits"
+
+    def finish(self):
+        ordered = list(reversed(self.blocks))
+        text = HISTORY_SEPARATOR.join(block for _, block in ordered)
+        boundaries, end = [], 0
+        for index, (block_id, block) in enumerate(ordered):
+            end += (utf16_units(HISTORY_SEPARATOR) if index else 0) + utf16_units(block)
+            boundaries.append({"id": block_id, "end": end})
+        return text, boundaries
 
 
 def open_contained(root, path):
@@ -1807,8 +1875,15 @@ class ClaudeReader:
             return envelope(targetRef=targetRef, fileEpoch=index.epoch, scopeRef=self._scope_ref(index, scope),
                             leafUuid=leaf_uuid(selected), indexRevision=index.revision, status="valid")
 
-    def context(self, targetRef, targetRevision, budgetBytes=50 * 1024):
-        if type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024:
+    # @beacon[
+    #   id=opc-pane@context,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Frozen Refine history: the same eligible main prose in the historical byte-budgeted tail or the whole uncropped conversation, plus one UTF-16 end boundary per included block for the provider's cached prefix.,
+    # ]
+    def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode="budgeted"):
+        mode = check_history_mode(historyMode)
+        if mode == "budgeted" and (type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024):
             raise ReaderError(400, "schema", "native context budget must be 5–400 KiB")
         if type(targetRevision) is not int or not 0 <= targetRevision <= 2**53 - 1:
             raise ReaderError(400, "schema", "invalid targetRevision")
@@ -1817,7 +1892,7 @@ class ClaudeReader:
             if scope != "main":
                 raise ReaderError(409, "ambiguous", "context requires main path")
             pinned_uid = leaf_uuid(selected)
-            blocks, users, diagnostics = [], 0, []
+            history, diagnostics = HistoryBlocks(mode, budgetBytes), []
             for record in reversed(selected):
                 if record.kind not in ("user", "assistant"):
                     diagnostics.append({"uuid": record.uuid, "reason": "control-or-metadata"})
@@ -1829,19 +1904,13 @@ class ClaudeReader:
                     diagnostics.append({"uuid": record.uuid, "reason": record.reason or "excluded-or-body-limit"})
                     continue
                 label = "[USER]" if record.kind == "user" else "[ASSISTANT]"
-                block = label + "\n" + prose
-                existing = len("\n\n---\n\n".join(reversed(blocks)).encode("utf-8"))
-                separator = 7 if blocks else 0
-                room = budgetBytes - existing - separator
-                if len(block.encode("utf-8")) > room:
-                    remaining = room - len((label + "\n…").encode("utf-8"))
-                    if remaining > 0:
-                        blocks.append(label + "\n…" + utf8_tail(prose, remaining))
-                        users += record.kind == "user"
+                status = history.add(record.uuid or "record:" + record.hash, label, prose)
+                if status != "fits":
+                    if status == "truncated":
+                        history.users += record.kind == "user"
                     break
-                blocks.append(block)
-                users += record.kind == "user"
-            result = "\n\n---\n\n".join(reversed(blocks))
+                history.users += record.kind == "user"
+            result, boundaries = history.finish()
             self._stable(index)  # replacement during projection must not publish a usable context witness
             return envelope(targetRef=targetRef, targetRevision=targetRevision,
                             storeRef=self.stores[index.store]["ref"],
@@ -1849,7 +1918,8 @@ class ClaudeReader:
                             sessionRef=self._ref("session", (index.store, index.path)),
                             scopeRef=self._scope_ref(index, scope), fileEpoch=index.epoch,
                             leafUuid=pinned_uid, indexRevision=index.revision,
-                            text=result, bytes=len(result.encode("utf-8")), turns=len(blocks), users=users,
+                            text=result, bytes=len(result.encode("utf-8")), turns=len(boundaries),
+                            users=history.users, historyMode=mode, historyBoundaries=boundaries,
                             readAt=int(time.time() * 1000), exclusions=diagnostics[:100], status="stored")
 
     def snapshot(self, callRef, fileEpoch):

@@ -132,8 +132,9 @@
           fixture.contexts.push(q);
           if(fixture.contextFailure)return new Response(JSON.stringify(env({status:'incomplete-context',error:'replay still draining'})),{status:409});
           const t=[fixture.A,fixture.B].find(t=>t.targetRef===q.targetRef);
+          const text='[USER] Context for '+t.title+'\\n[ASSISTANT] buildContext handles [ap:ABC123].'+(fixture.longContext?'\\n[ASSISTANT] More context, line by line.'.repeat(300):'');
           data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',executionId:fixture.contextMismatch?'different':t.executionId,
-            generation:t.generation,text:'[USER] Context for '+t.title+'\\n[ASSISTANT] buildContext handles [ap:ABC123].'+(fixture.longContext?'\\n[ASSISTANT] More context, line by line.'.repeat(300):''),turns:2});
+            generation:t.generation,text,turns:2,historyMode:q.historyMode||'budgeted',historyBoundaries:[{id:'context-block-1',end:text.length}]});
         }else if(u.pathname==='/api/claude/reconnect'){
           fixture.reconnects.push(body);const t=target(body),old=t.generation;
           t.generation++;t.targetRef='reconnected-'+t.uuid;t.lifecycle='live';t.capabilities={nativeInput:true,controls:true,reconnect:true};
@@ -173,7 +174,9 @@
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };
     `;
-    const coreProbe=`const originalCore=opcRefineCore;window.opcRefineCore={...originalCore,buildRequest:options=>{fixture.builder=options;return originalCore.buildRequest(options);},callWithRetry:options=>{fixture.coreOptions=options;return originalCore.callWithRetry(options);}};`;
+    // The core double records what m.js hands over; the missing pieces of the settled core contract are shimmed
+    // only here so the phone adapter can be checked before/independently of the core's own tests.
+    const coreProbe=`const originalCore=opcRefineCore;const count=value=>typeof value!=='number'?'—':value<1000?String(value):(Math.round(value/100)/10)+'K';window.opcRefineCore={...originalCore,cacheSummary:originalCore.cacheSummary||(cache=>cache?('cache: read '+count(cache.read)+' · wrote '+count(cache.write)):''),buildRequest:options=>{fixture.builder=options;const built=originalCore.buildRequest(options);return built.anthropicUser?built:{...built,anthropicUser:[{type:'text',text:built.user}]};},callWithRetry:async options=>{fixture.coreOptions=options;const result=await originalCore.callWithRetry(options);return fixture.cacheProbe?{...result,cache:fixture.cacheProbe}:result;}};`;
     let w,d,api,box;
     const frame=document.getElementById('phone');
     const mount=async()=>{
@@ -1031,8 +1034,15 @@
       built.history.includes('Newest Manager')&&built.dictionaryTerms.includes('buildContext')&&provider.messages[0].content==='Imported system'&&
       provider.messages.at(-1).content.includes('<chat-history>')&&provider.messages.at(-1).content.includes('- buildContext')&&provider.model==='fixture/model'&&
       !Object.hasOwn(phoneFixture.coreOptions,'deadline')&&!!phoneFixture.coreOptions.signal);
-    check('Refine validates a 50 KiB selected-Manager context and retains full original',phoneFixture.contexts.at(-1).budgetBytes==='51200'&&phoneFixture.contexts.at(-1).targetRef===A.targetRef&&
+    check('the phone hands the core the history boundaries and an Anthropic block user message under a stable target key',
+      Array.isArray(built.historyBoundaries)&&built.historyBoundaries.length===1&&built.historyBoundaries[0].end===built.history.length&&
+      Array.isArray(phoneFixture.coreOptions.anthropicUser)&&phoneFixture.coreOptions.anthropicUser.map(part=>part.text).join('')===phoneFixture.coreOptions.user&&
+      phoneFixture.coreOptions.cacheKey==='claude:'+A.executionId);
+    check('phone Refine reads the WHOLE selected-Manager conversation by default and retains full original',phoneFixture.contexts.at(-1).historyMode==='whole'&&!Object.hasOwn(phoneFixture.contexts.at(-1),'budgetBytes')&&phoneFixture.contexts.at(-1).targetRef===A.targetRef&&
       el('original').value==='  alpha bravo charlie one two three buildContext  \n'&&phoneFixture.store.get('pane_m_v1:original')===el('original').value);
+    // The shared setting selects the established 50 KiB read, and one phone import carries it.
+    el('import').value=JSON.stringify({refine_history_mode:'budgeted'});el('import').dispatchEvent(new w.Event('change'));
+    check('phone Import settings honours the shared refine_history_mode',phoneFixture.store.get('refine_history_mode')==='budgeted');
     check('completed Refine lights a persistent subtle editor ring',box.classList.contains('m-refined')&&w.getComputedStyle(box).boxShadow!=='none');
     // A Refine completed at xhigh or max says so in red beneath its line (max costs real money on Dan's key); high and below say nothing.
     check('a Refine at medium thinking adds no reminder',el('status').textContent.startsWith('Refined.')&&!el('status').querySelector('.m-think-warn'));
@@ -1043,10 +1053,17 @@
       el('status').firstChild?.nodeType===3&&el('status').firstChild.textContent.startsWith('Refined.')&&maxWarn?.textContent==='Reminder: you are currently set to max'&&
       warnStyle.display==='block'&&warnStyle.color==='rgb(255, 107, 97)'&&parseFloat(warnStyle.fontSize)<parseFloat(w.getComputedStyle(el('status')).fontSize)&&
       phoneFixture.providers.at(-1).reasoning?.effort==='max'&&el('status').querySelectorAll('.m-think-warn').length===1);
+    check('an explicitly chosen Budgeted history sends the established 50 KiB budget',phoneFixture.contexts.at(-1).historyMode==='budgeted'&&phoneFixture.contexts.at(-1).budgetBytes==='51200');
     const xhighWarn=await thinkAt('xhigh');
     check('at xhigh it reads “… extra high”, the earlier one gone with its line',xhighWarn?.textContent==='Reminder: you are currently set to extra high'&&
       el('status').querySelectorAll('.m-think-warn').length===1&&phoneFixture.providers.at(-1).reasoning?.effort==='xhigh');
     check('at high, nothing',!(await thinkAt('high'))&&el('status').textContent.startsWith('Refined.'));
+    phoneFixture.cacheProbe={read:31744,write:1434};
+    edit('  alpha bravo charlie one two three buildContext  \n');
+    await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));
+    check('phone Refine appends the provider-reported cache read/write counts to its success line',
+      el('status').textContent.startsWith('Refined.')&&/cache: read [0-9.]+K · wrote 1\.4K/.test(el('status').textContent));
+    phoneFixture.cacheProbe=null;
     el('thinking').value='medium';el('thinking').dispatchEvent(new w.Event('change'));
     // Below the text box: Refine setup and Last original share one row of toggles; Send receipts are gone.
     const xSet=el('setup-toggle'),xOrig=el('original-toggle'),xRow=()=>[xSet,xOrig].map(b=>b.getBoundingClientRect());

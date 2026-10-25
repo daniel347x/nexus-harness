@@ -43,7 +43,9 @@
     await new Promise(resolve => { frame.onload = resolve; });
     const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id), box = el('transcript');
     check('actual app initializes with inert storage and transport', w.fixture.errors.length === 0 && !!w.fixture.api);
-    const block = (user, tag) => user.match(new RegExp(`<${tag}>\\n([\\s\\S]*?)\\n</${tag}>`))?.[1] ?? null;
+    // Anthropic now carries the user message as cacheable text blocks; their concatenation is the same text.
+    const contentText = content => typeof content === 'string' ? content : content.map(part => part.text).join('');
+    const block = (user, tag) => contentText(user).match(new RegExp(`<${tag}>\\n([\\s\\S]*?)\\n</${tag}>`))?.[1] ?? null;
     const history = '[USER]\nEarlier question.\n\n---\n\n[ASSISTANT]\nEarlier answer.';
     for (const entry of ['button', 'r', 'R', 'start', 'end', 'whitespace', 'whole-widget']) {
       const prefix = entry === 'start' || entry === 'whole-widget' ? '' : entry === 'whitespace' ? ' \n\t' : 'Earlier draft. 😀\n\n';
@@ -57,7 +59,7 @@
       } else box.dispatchEvent(new w.KeyboardEvent('keydown', {key:entry === 'R' ? 'R' : 'r', altKey:true, shiftKey:entry === 'R', bubbles:true, cancelable:true}));
       for (let i = 0; i < 100 && w.fixture.api.state.refineAbort; i++) await sleep(10);
       check(entry + ': exactly one complete provider request', w.fixture.requests.length === oldCount + 1 && w.fixture.api.state.refineAbort === null);
-      const user = w.fixture.requests.at(-1).messages.at(-1).content;
+      const user = contentText(w.fixture.requests.at(-1).messages.at(-1).content);
       check(entry + ': chat history is its own block, never mixed with the draft', block(user, 'chat-history') === history);
       check(entry + ': draft before the selection is separate or absent at the edge', block(user, 'draft-before') === (prefix.trim() ? prefix : null));
       check(entry + ': draft after the selection is separate or absent at the edge', block(user, 'draft-after') === (suffix.trim() ? suffix : null));

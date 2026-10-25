@@ -1723,7 +1723,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel routes account reads/switch/cancel separately; native=0 stops at host summaries, live=1 excludes terminal rows and details=0 skips ledgers. Visible rows alone ask /turns; Send/control and Inspect retain separate authority.,
+    #   comment=Guarded Claude funnel includes explicit whole/budgeted Refine history; account reads/switch/cancel stay separate, native=0 stops at host summaries, live=1 excludes terminal rows and details=0 skips ledgers. Visible rows alone ask /turns; Send/control and Inspect retain separate authority.,
     # ]
     def _claude_route(self, path, query):
         """Route current-work summaries separately from optional transcript history and row facts."""
@@ -1777,7 +1777,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role", "details", "native", "live"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq"},
-                "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes"},
+                "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes", "historyMode"},
                 "/api/claude/artifact": {"artifactRef", "callRef", "fileEpoch"},
                 "/api/claude/tool-record": {"callRef", "fileEpoch"},
             }
@@ -1805,6 +1805,8 @@ class Handler(BaseHTTPRequestHandler):
                         if not re.fullmatch(r"[0-9]{1,16}", args[key]):
                             raise ValueError("invalid integer")
                         args[key] = int(args[key])
+                if "historyMode" in args and args["historyMode"] not in ("whole", "budgeted"):
+                    raise ValueError("historyMode must be whole or budgeted")
             except ValueError as e:
                 raise ReaderError(400, "schema", "invalid Claude query schema") from e
             reader = getattr(self.server, "claude_reader", _claude_reader)

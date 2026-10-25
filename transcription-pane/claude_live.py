@@ -37,7 +37,7 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            HANDLE_LIMIT, INDEX_FILES,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest, check_from_seq,
                            projection, result_projection, scalar, utf8_tail, open_contained,
-                           thinking_projection)
+                           thinking_projection, HistoryBlocks, check_history_mode)
 
 # One viewer request drains durable replay continuations for at most this long before
 # handing the honest partial index back; _settle passes its own absolute observer
@@ -2534,11 +2534,19 @@ class ClaudeFacade:
                             lifecycle=self._lifecycle(state),
                             capabilities=self._capabilities(state))
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.context,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Exact-generation Refine history over host replay or durable rows: the historical byte-budgeted tail or every eligible main block uncropped, with one UTF-16 end boundary per block; native targets delegate unchanged.,
+    # ]
     @reader_operation
-    def context(self, targetRef, targetRevision, budgetBytes=50 * 1024):
+    def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted'):
+        mode = check_history_mode(historyMode)
         if targetRef not in self.handles:
-            return self.history.context(targetRef, targetRevision, budgetBytes)
-        if type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024 or type(targetRevision) is not int or not 0 <= targetRevision <= 2**53 - 1:
+            return self.history.context(targetRef, targetRevision, budgetBytes, mode)
+        if ((mode == 'budgeted' and (type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024))
+                or type(targetRevision) is not int or not 0 <= targetRevision <= 2**53 - 1):
             raise ReaderError(400, 'schema', 'invalid context revision/budget')
         with self.lock:
             kind, (execution, generation) = self._get_target(targetRef)
@@ -2556,7 +2564,7 @@ class ClaudeFacade:
             rows = StoredScope(self, idx, 'main') if stored else [r for r in idx.rows if r['scope'] == 'main']
             diagnostics = self._rows_diagnostics(idx) if stored else idx.diagnostics
             boundary, revision = len(rows), idx.revision
-            blocks, users, exclusions, cache = [], 0, [], {}
+            history, exclusions, cache = HistoryBlocks(mode, budgetBytes), [], {}
             # A replay diagnostic (an unknown block, an overlapping stream, a skipped event)
             # excludes the rows its frame touched and is listed, never the whole conversation.
             damaged = {d['cursor']: d['status'] for d in diagnostics if d['status'] != RESULT_RECEIPT_DIAGNOSTIC}
@@ -2577,16 +2585,12 @@ class ClaudeFacade:
                 if not prose or len(prose.encode()) > BODY_LIMIT:
                     continue
                 label = '[USER]' if row['kind'] == 'user' else '[ASSISTANT]'
-                block = label + '\n' + prose
-                room = budgetBytes - len('\n\n---\n\n'.join(blocks).encode()) - (7 if blocks else 0)
-                if len(block.encode()) > room:
-                    room -= len((label + '\n…').encode())
-                    if room > 0:
-                        blocks.append(label + '\n…' + utf8_tail(prose, room))
-                        users += row['kind'] == 'user'
+                status = history.add(row['uuid'] or row['origin'], label, prose)
+                if status != 'fits':
+                    if status == 'truncated':
+                        history.users += row['kind'] == 'user'
                     break
-                blocks.append(block)
-                users += row['kind'] == 'user'
+                history.users += row['kind'] == 'user'
             # Diagnostics no context row carries (an event skipped whole) are listed first.
             exclusions[:0] = [{'uuid': None, 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
                               for cursor, status in damaged.items() if cursor not in touched][:20]
@@ -2594,7 +2598,7 @@ class ClaudeFacade:
             changed = self._rows_changes(idx, 'main', revision) if stored else rows
             if any(r['body_changed'] > revision and (not stored or r['seq'] < boundary) for r in changed):
                 raise ReaderError(409, 'changed-context', 'frozen host prose changed; reselect')
-            result = '\n\n---\n\n'.join(reversed(blocks))
+            result, boundaries = history.finish()
             leaf = self._ref('leaf', (execution, idx.epoch, 'main', boundary, revision))
             return envelope(targetRef=targetRef, targetRevision=targetRevision, storeRef=self.store_ref,
                 sessionRef=self._ref('session', (execution, generation)), scopeRef=self._ref('scope', (execution, generation, 'main')),
@@ -2603,7 +2607,8 @@ class ClaudeFacade:
                 rowSource='host' if stored else 'fallback',
                 authority=self._authority(archived), archived=archived,
                 contextIdentity=self._ref('context', (execution, generation, idx.epoch, boundary, revision)),
-                text=result, bytes=len(result.encode()), turns=len(blocks), users=users,
+                text=result, bytes=len(result.encode()), turns=len(boundaries), users=history.users,
+                historyMode=mode, historyBoundaries=boundaries,
                 readAt=int(time.time() * 1000), exclusions=exclusions[:100], status='stored')
 
     def _call_row(self, callRef, fileEpoch):

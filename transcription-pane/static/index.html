@@ -152,8 +152,12 @@
       <button id="key-clear" class="mini" title="Clear the stored API key for this provider">🔑 clear key</button>
     </div>
     <div class="row small">
-      <label>context budget <input id="ctx-kb" type="number" min="5" max="400" step="5"> KB</label>
-      <span class="dim">(your messages and the assistant's replies, newest first; tool calls never included)</span>
+      <label>Refine context <select id="history-mode" title="Whole conversation sends every earlier prose turn; Budgeted history keeps the newest turns within the KB budget">
+        <option value="whole">Whole conversation</option>
+        <option value="budgeted">Budgeted history</option>
+      </select></label>
+      <label>budget <input id="ctx-kb" type="number" min="5" max="400" step="5"> KB</label>
+      <span class="dim">(your messages and the assistant's replies; tool calls never included. The budget applies to Budgeted history.)</span>
     </div>
     <div class="row small">
       <label>Refine output cap <input id="output-tokens" type="number" min="1024" step="1"> tokens</label>

@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const vm = require('node:vm');
-const { pane } = require('./pane-fixture.cjs');
+const { pane, contentText } = require('./pane-fixture.cjs');
 const original = 'Start\n\n' + 'brain dump with detail '.repeat(10000) + '\nTAIL: 你好 👩🏽‍💻 e\u0301';
 function anth(reason = 'end_turn') { return { stop_reason: reason, content: [{ type: 'text', text: 'cleaned' }] }; }
 function chat(reason = 'stop') { return { choices: [{ finish_reason: reason, message: { content: 'cleaned' } }] }; }
@@ -39,8 +39,8 @@ test('normal multi-block Anthropic success retains full selection original even 
   assert.equal(p.api.readOriginals()[0].text, 'prefix ORIGINAL suffix');
   assert.match(p.el('status').textContent, /refined ✓.*original in recovery.*clipboard unavailable/);
   // Selection only is the target; unselected body is not folded into transcription.
-  assert.match(p.requests[0][1].messages[0].content, /ORIGINAL/);
-  assert.doesNotMatch(p.requests[0][1].messages[0].content, /prefix ORIGINAL suffix/);
+  assert.match(contentText(p.requests[0][1].messages[0].content), /ORIGINAL/);
+  assert.doesNotMatch(contentText(p.requests[0][1].messages[0].content), /prefix ORIGINAL suffix/);
 });
 
 test('normal provider output applies; explicit overrides and generic/fixed-thinking budgets are preserved', async () => {
@@ -158,12 +158,13 @@ test('history survives new page, bounded eviction/dedupe, recovery preview/resto
 
 test('separate context budget never truncates target; tool calls excluded from Refine context', async () => {
   const p = pane({ response: anth() }); p.box.value = original; p.api.state.target = { id: 'ses_fixture' };
+  p.storage.set('refine_history_mode', 'budgeted'); // this check is about the explicit byte-budgeted read
   vm.runInContext(`oc = async () => ({ data: [
     { type: 'assistant', content: [{type: 'text', text: 'prose'}, {type: 'tool', input: 'NEVER_INCLUDE_TOOL_INPUT'}] },
     { type: 'user', text: '你好 👩🏽‍💻 context '.repeat(20000) }
   ] });`, p.ctx);
   await p.api.refine();
-  const user = p.requests[0][1].messages[0].content;
+  const user = contentText(p.requests[0][1].messages[0].content);
   assert.ok(user.includes(original)); assert.ok(user.includes('prose')); assert.ok(!user.includes('NEVER_INCLUDE_TOOL_INPUT'));
   assert.ok(p.api.state.ctx.bytes <= 50 * 1024);
 });

@@ -56,6 +56,8 @@
       .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineView)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(resolve=>frame.onload=resolve); await sleep(60);
     const w=frame.contentWindow,d=w.document,f=w.fixture,el=id=>d.getElementById(id),box=el('transcript');
+    // Anthropic system/user strings now travel as cacheable text blocks whose concatenation is the same text.
+    const contentText=content=>typeof content==='string'?content:content.map(part=>part.text).join('');
     f.api.state.backend='claude';f.api.state.claudeTarget={...f.target};f.api.renderTarget();
     check('real pane/inspector initialize without errors',f.errors.length===0);
     check('visible Claude no-context checkbox defaults OFF with accessible label',!el('native-context-choice').hidden&&!el('native-no-context').checked&&el('native-no-context').labels.length===1);
@@ -64,7 +66,7 @@
     await f.api.refine();
     check('selection replaced without losing surrounding untrimmed text',box.value===full.slice(0,15)+f.result+full.slice(29));
     check('full original persists in real mock storage before provider',f.api.readOriginals()[0].text===full);
-    check('independent provider receives exact prose and complete selection',f.providers[0].messages[0].content.includes(f.context)&&f.providers[0].messages[0].content.includes(full.slice(15,29)));
+    check('independent provider receives exact prose and complete selection',contentText(f.providers[0].messages[0].content).includes(f.context)&&contentText(f.providers[0].messages[0].content).includes(full.slice(15,29)));
     await sleep(2050);
     check('native Refine stays available after the actual status-button timer',!el('refine-btn').disabled&&el('send-btn').disabled);
     check('native metric absent, no borrowed OpenCode cache',el('cache-info').textContent.includes('—'));
@@ -82,7 +84,7 @@
       shown.length===2&&shown[1].includes('<draft-before>')&&shown[1].includes('selected words')&&scroller.scrollHeight>scroller.clientHeight&&
       scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<=2&&rv('.rv-switch').getBoundingClientRect().height>=16&&f.providers.length===viewSent);
     el('ctx-dialog').close();await f.api.refine();
-    check('View: the Full prompt is exactly the request Refine then sends',f.providers.length===viewSent+1&&f.providers[viewSent].system===shown[0]&&f.providers[viewSent].messages[0].content===shown[1]);
+    check('View: the Full prompt is exactly the request Refine then sends',f.providers.length===viewSent+1&&contentText(f.providers[viewSent].system)===shown[0]&&contentText(f.providers[viewSent].messages[0].content)===shown[1]);
     box.value='selected first\n\nafter it';box.setSelectionRange(0,14);el('ctx-view').click();await sleep(30);
     check('View: reopens in the mode last chosen',!rv('.rv-prompt').hidden&&rv('.rv-switch [data-mode="prompt"]').getAttribute('aria-checked')==='true');
     rv('.rv-switch [data-mode="context"]').click();await sleep(10);

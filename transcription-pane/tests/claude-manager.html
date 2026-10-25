@@ -6,6 +6,8 @@
   const checks=[],sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
   const until=async fn=>{for(let n=0;n<100;n++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
+  // Anthropic system/user strings now travel as cacheable text blocks whose concatenation is the same text.
+  const contentText=content=>typeof content==='string'?content:content.map(part=>part.text).join('');
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html,app,defaults,refineCore,inspector,accountsJS]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','tool-inspector.js','account-switch.js'].map(read));
@@ -150,7 +152,7 @@
     box.dispatchEvent(new w.KeyboardEvent('keydown',{key:'r',altKey:true,bubbles:true,cancelable:true}));
     await until(()=>inert.providers.length===1&&!api.state.refineAbort);
     check('actual Alt+R refines Manager prose using separate provider',box.value===inert.result&&inert.providers.length===1);
-    check('Refine context is genuine human/final prose, never tool/control bodies',inert.providers[0].messages[0].content.includes(inert.context)&&!inert.providers[0].messages[0].content.includes('controls_effective'));
+    check('Refine context is genuine human/final prose, never tool/control bodies',contentText(inert.providers[0].messages[0].content).includes(inert.context)&&!contentText(inert.providers[0].messages[0].content).includes('controls_effective'));
     const long='  BEGIN exact original\n'+('Unicode 😀漢字 é\n\tline\r\n').repeat(12000)+'END exact tail  ';
     draft(long);const original=box.value;
     box.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));

@@ -681,8 +681,12 @@ handling; no cross-origin OPTIONS grant; no-store):
   leaves, separate trace labels, chronological supported prose and bounded call
   summaries, with server/reader-owned `targetInfo`.
 - `GET /api/claude/context` — `targetRef` plus required integer `targetRevision`,
-  optional `budgetBytes` (5–400 KiB, default 50 KiB); genuine main-path prose,
-  newest-first budget, UTF-8-safe oldest tail.
+  optional `historyMode=whole|budgeted` and `budgetBytes`. Refine explicitly requests
+  `whole` by default: every eligible main-path prose turn, without a byte crop.
+  Omitting `historyMode` retains the legacy `budgeted` API behaviour (5–400 KiB,
+  default 50 KiB, newest-first selection with a UTF-8-safe oldest tail). Both modes
+  preserve the same prose exclusions and return `historyMode` plus `historyBoundaries`:
+  stable message IDs and cumulative UTF-16 end offsets in `text`, excluding the following separator.
 - `GET /api/claude/artifact` — `artifactRef` plus originating `callRef`,
   `fileEpoch`; contained explicit saved view, never replacing recorded-stub
   Copy/count.
@@ -779,9 +783,11 @@ or edit/restore/retarget-away-and-back cancels application even when the final
 bytes match. **Refine without conversation context** is an explicit, reload-stable
 choice (`pane_claude_no_context_v1`, default OFF); a failed required read never
 switches it ON. Explicit no-context Refine does not read or revalidate any conversation target.
-Native context budget defaults to 50 KiB and accepts 5–400 KiB
-(outside values are refused, never clamped); native cache is `—`, not OpenCode
-tokens. Refine/provider settings and OpenCode routing are independent. Historical/worker targets
+Refine context defaults to **Whole conversation**. The desktop settings' **Refine context** selector
+can switch to **Budgeted history**, which retains the saved 5–400 KiB budget (default 50 KiB;
+outside values are refused, never clamped). Whole mode does not consult that budget.
+The native conversation cache row is `—`, not OpenCode tokens; Refine's own per-call cache
+result appears with its cost instead. Refine/provider settings and OpenCode routing are independent. Historical/worker targets
 stay view-only; registered Manager Send is the separately guarded native path below.
 Host sessions freeze Refine's own context path at the context read, separately
 from Send authority; `leafRef`/`fileEpoch` pin that path during provider/clipboard
@@ -1311,8 +1317,8 @@ A saved override of a prompt part (Prompt editor, shown as "your override") keep
 **Restore default** picks up the new text. *Import settings* from the widget also imports its system prompt, which
 then counts as an override of the pane's default.
 
-What changed: the **context** is read from OpenCode instead of hand-copied into ten slots: the newest messages
-first, up to a budget (default 50 KB), Dan's messages and the assistant's prose only. **Tool calls are never
+The **context** is read from the selected Claude or OpenCode conversation instead of hand-copied into ten slots:
+the whole earlier conversation by default, Dan's messages and the assistant's prose only. **Tool calls are never
 included**: Anthropic flags tool inputs sent back inside a user message.
 
 **Chat history and the unsent draft are separate.** The request carries up to four read-only/target blocks in
@@ -1326,8 +1332,12 @@ prompt tells the agent the transcription **is** the whole draft; that request la
 Refine entry points (the button and Alt+R / Alt+Shift+R) take this path. Whitespace-only sides are omitted, and
 **Refine without conversation context** suppresses chat history only, never the draft.
 
-**Bounds:** chat history keeps its own configured budget (⚙, default 50 KiB), exactly as for whole-box Refine; the
-draft never shares it. Each draft side is sent **whole** up to a **256 KiB** UTF-8 ceiling; past it, the side keeps
+**History choice:** ⚙ → **Refine context** defaults to **Whole conversation**, with no history crop on desktop,
+phone or the OpenCode path. **Budgeted history** switches back in one selection to today's newest-turn crop,
+using the desktop's saved budget (default 50 KiB). The shared/importable `refine_history_mode` setting defaults
+to `whole`; an older saved byte budget does not change that default. The phone honours the same choice in its
+own browser storage and uses its existing 50 KiB budget when explicitly set to `budgeted`. The history budget
+never includes the unsent draft. Each draft side is sent **whole** up to a **256 KiB** UTF-8 ceiling; past it, the side keeps
 the end nearest the selection (the before-side's tail, the after-side's head) with a `…` marker, counted in the
 bound and never splitting a Unicode code point. The selected transcription is always sent whole. The context row
 describes conversation history; the running Refine status reports the chat-history and both draft sizes.
@@ -1346,10 +1356,28 @@ two modes:
 The View reopens in the mode you last chose. When a required Claude context cannot be read, it shows why and
 offers no prompt, because Refine would not run. The phone page draws the same view through the shared
 `static/refine-view.js` (⋯ → **What Refine sends**). Four editable prompt parts and saved overrides remain unchanged; restore the system default (and the
-chat-history preamble, if overridden) to adopt the new rules. Activate after merge with a pane page reload only; no
-server restart.
+chat-history preamble, if overridden) to adopt the new rules. The whole-history reader/API change needs a
+quiet pane-server restart through `start.sh restart`, then a pane page reload; no Claude host or OpenCode restart.
 
 The `cache` row shows the last assistant turn's tokens and cache reads, straight from OpenCode's records.
+
+**Anthropic Refine prompt caching** is independent of that conversation metric. Direct API requests use
+one-hour cache breakpoints on the system prompt and the current history end; a small in-memory per-target
+memo also marks the previous Refine's history end, so it stays findable after more than 20 new prose blocks.
+Equal boundaries are deduplicated (at most three breakpoints). The history closing wrapper and changing
+dictionary protect-list, draft, transcription and final fence remain uncached at the end. Full prompt still
+shows exactly the concatenated system/user text. The memo stores a boundary/checksum, not prose or keys;
+reload, expiry, edited history or changed model/thinking/prompts may cause a normal cache miss, never an
+automatic crop, extra paid request or refusal. OpenRouter/DeepInfra retain their string-message request shapes
+without these Anthropic cache controls.
+
+The desktop's existing cost line now includes the call's measured **`cache: read 31K · wrote 1.4K`**; the phone
+includes it in Refine's completion status. A cold call normally writes, the next warm call reads the stable
+prefix and writes only new history. Zero means the API reported zero; `—` means no counter was supplied.
+Prefixes below a model's cache minimum are simply not cached. Cost estimates use direct-model list prices,
+separate cache reads and five-minute/one-hour write buckets (1.25×/2× base input; never charge their aggregate
+again). In particular Opus 5.5 uses $4/$20/$0.20 per million input/output/cache-read tokens, Sonnet 5 $2/$10/$0.20.
+The estimate is not an invoice; thinking/output and cold one-hour writes can dominate an individual call.
 
 ### Long inputs and Refine completion safety
 
@@ -1403,10 +1431,10 @@ Protocol references: [Anthropic streaming](https://docs.anthropic.com/en/api/mes
 `anthropics/anthropic-sdk-typescript` `src/core/streaming.ts`, `src/lib/MessageStream.ts`, and
 `src/resources/messages/messages.ts` (SSE events, block deltas, cumulative usage and terminal message_stop).
 
-Conversation **context remains separately budgeted** (default 50 KB, newest user/assistant prose only, no tools).
-Selection Refine sends the same chat history, beside its separately bounded draft blocks, as above. Its partial oldest
-block is cropped by UTF-8 bytes without splitting code points. The transcription target is never cropped to that
-budget: a selection is sent whole, or the entire box if no selection.
+Conversation context is whole by default (user/assistant prose only, no tools). Selection Refine sends the same
+chat history beside its separately bounded draft blocks. Explicit Budgeted history retains the UTF-8-safe
+partial-oldest-block crop; the transcription target never shares that budget: a selection is sent whole,
+or the entire box if no selection.
 
 ### Recovery (not just the clipboard)
 
@@ -2252,7 +2280,7 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   iPhone's native Paste menu, which also auto-selects the passage (and, being a normal paste,
   replaces a selection).
 - **Refine** cleans the selected passage, or the whole box when nothing is selected, using that
-  Manager's own main conversation (50 KiB), your dictionary and the shared browser Refine engine.
+  Manager's own whole main prose conversation by default, your dictionary and the shared browser Refine engine.
   It uses the default prompts, or imported
   prompt-part overrides with the PC's placeholder fallback rule; there is no phone prompt editor.
   **Pasting automatically selects exactly the newly pasted text**, including multiline text or a
@@ -2280,7 +2308,7 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   later press of Send is a genuinely new message. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send.
 - **⋯ → What Refine sends** is the desktop's Refine-context View on a full-screen sheet. It reads
-  this Manager's conversation context as Refine does (the same 50 KiB read and checks) and opens
+  this Manager's conversation context as Refine does (the same whole/budgeted choice and checks) and opens
   scrolled to the bottom. **Context** shows the chat history, then the unselected draft before
   and after the selection, each in its own pane; an empty side is one line. **Full prompt** shows
   the system prompt and user message exactly as Refine would send them, built by the same

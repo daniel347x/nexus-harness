@@ -6,7 +6,21 @@
     openrouter: 'https://openrouter.ai/api/v1/chat/completions',
     deepinfra: 'https://api.deepinfra.com/v1/openai/chat/completions',
   };
-  const ANTHROPIC_PRICING = { opus: [5, 25, 0.5], sonnet: [3, 15, 0.3], haiku: [1, 5, 0.1] }; // $/MTok in, out, cache read
+  // Direct API list prices, $/MTok input/output/cache read (not routed-provider prices).
+  const ANTHROPIC_PRICING = [
+    [/^claude-opus-5-5$/, [4, 20, 0.20]],
+    [/^claude-opus-(?:4-[5-8]|5)$/, [5, 25, 0.50]],
+    [/^claude-(?:opus-4(?:-1)?|3-opus)$/, [15, 75, 1.50]],
+    [/^claude-sonnet-5-5$/, [2, 10, 0.10]],
+    [/^claude-sonnet-5$/, [2, 10, 0.20]],
+    [/^claude-(?:sonnet-4(?:-[56])?|3(?:-[57])?-sonnet)$/, [3, 15, 0.30]],
+    [/^claude-haiku-4-5$/, [1, 5, 0.10]],
+    [/^claude-3-5-haiku$/, [0.80, 4, 0.08]],
+  ];
+  const ANTHROPIC_CACHE = Object.freeze({ type: 'ephemeral', ttl: '1h' });
+  const CACHE_LIFETIME_MS = 60 * 60 * 1000;
+  // One placement hint per logical target; never retains prompt text or an API key.
+  const cacheMemo = new Map();
   const MAX_TOKENS = 8192;
 
   function refineOutputPolicy(p, model) {
@@ -63,27 +77,120 @@
   //   id=opc-pane@buildRefineRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Assemble explicit effective prompt parts and dictionary with history then already-cropped draft-before then protected transcription then draft-after and final fence; no page state or target cropping.,
+  //   comment=Assemble unchanged prompt text plus Anthropic history blocks from UTF16 boundaries; cache before the closing history wrapper and volatile dictionary/draft/transcription; no page state or target cropping.,
   // ]
-  function buildRequest({ transcription, parts, history = '', draftBefore = '', draftAfter = '', dictionaryTerms = [] }) {
+  function buildRequest({ transcription, parts, history = '', historyBoundaries, draftBefore = '', draftAfter = '', dictionaryTerms = [] }) {
     history = history.trim() ? history : '';
     draftBefore = draftBefore.trim() ? draftBefore : '';
     draftAfter = draftAfter.trim() ? draftAfter : '';
-    const user = (history ? substitute(parts.context, { '{{context}}': history }) + '\n\n' : '')
+    const context = history ? substitute(parts.context, { '{{context}}': history }) + '\n\n' : '';
+    const user = context
       + (draftBefore ? substitute(REFINE_DRAFT_BEFORE_PREAMBLE, { '{{draft_before}}': draftBefore }) + '\n\n' : '')
       + protectedBlock(transcription, dictionaryTerms) + substitute(parts.transcription, { '{{transcription}}': transcription }) + '\n\n'
       + (draftAfter ? substitute(REFINE_DRAFT_AFTER_PREAMBLE, { '{{draft_after}}': draftAfter }) + '\n\n' : '')
       + parts.finalfence;
-    return { system: parts.system, user, transcription, history, draftBefore, draftAfter };
+    const placeholder = parts.context.indexOf('{{context}}');
+    const prefix = history ? (placeholder < 0 ? context : parts.context.slice(0, placeholder) + history) : '';
+    let anthropicUser = [];
+    if (prefix.trim()) {
+      if (placeholder >= 0) {
+        const ends = Array.isArray(historyBoundaries) ? historyBoundaries.map(b => b?.end) : [];
+        // Old callers can still supply a string alone. Bad optional boundary metadata changes
+        // only cache placement, never the text sent or permission to Refine.
+        const valid = ends.length && ends.at(-1) === history.length && ends.every((end, i) =>
+          Number.isSafeInteger(end) && end > (i ? ends[i - 1] : 0) &&
+          !(end < history.length && /[\uD800-\uDBFF]/.test(history[end - 1]) && /[\uDC00-\uDFFF]/.test(history[end])));
+        let start = 0;
+        const turns = valid ? ends.map(end => { const text = history.slice(start, end); start = end; return text; })
+          : history.split(/(?=\n\n---\n\n\[(?:USER|ASSISTANT)\]\n)/);
+        turns[0] = parts.context.slice(0, placeholder) + turns[0];
+        anthropicUser = turns.map(text => ({ type: 'text', text }));
+      } else anthropicUser = [{ type: 'text', text: prefix }];
+      anthropicUser.at(-1).cache_control = { ...ANTHROPIC_CACHE };
+    }
+    // Separators belong to the following block. The closing wrapper cannot be cached on
+    // the last history turn: it would move when history grows and destroy that boundary.
+    anthropicUser.push({ type: 'text', text: user.slice(anthropicUser.length ? prefix.length : 0) });
+    return { system: parts.system, user, anthropicUser, transcription, history, draftBefore, draftAfter };
   }
+
+  // The provider verifies real prefix identity. This small checksum is only a placement hint:
+  // an edited/cropped/repartitioned prefix must not inherit an old breakpoint by array index.
+  function prefixFingerprint(blocks, end = blocks.length - 1) {
+    let a = 2166136261, b = 2246822519;
+    for (let i = 0; i <= end; i++) {
+      const text = blocks[i].text, framed = text.length + ':' + text;
+      for (let j = 0; j < framed.length; j++) {
+        const code = framed.charCodeAt(j);
+        a = Math.imul(a ^ code, 16777619); b = Math.imul(b ^ code, 3266489917);
+      }
+    }
+    return (a >>> 0).toString(36) + ':' + (b >>> 0).toString(36) + ':' + (end + 1);
+  }
+
+  // @beacon[
+  //   id=opc-pane@anthropicRefinePrompt,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One-hour system/current-history breakpoints plus an unexpired matching previous-end memo; three markers maximum and all prompt text is sent on a miss; the memo contains no prose or credentials.,
+  // ]
+  function anthropicPrompt({ system, user, anthropicUser, cacheKey, model, thinking }, at) {
+    const blocks = (anthropicUser || [{ type: 'text', text: user }]).map(block => ({ ...block,
+      ...(block.cache_control ? { cache_control: { ...ANTHROPIC_CACHE } } : {}) }));
+    const end = blocks.reduce((last, block, index) => block.cache_control ? index : last, -1);
+    const key = typeof cacheKey === 'string' && cacheKey ? cacheKey : null;
+    const scope = JSON.stringify([model, thinking, prefixFingerprint([{ text: system || '' }])]);
+    const previous = key && cacheMemo.get(key);
+    if (end >= 0 && previous && previous.scope === scope && at - previous.at < CACHE_LIFETIME_MS &&
+        previous.end < end && prefixFingerprint(blocks, previous.end) === previous.fingerprint) {
+      blocks[previous.end].cache_control = { ...ANTHROPIC_CACHE };
+    }
+    const memo = key && end >= 0 ? { key, scope, end, at, fingerprint: prefixFingerprint(blocks, end) } : null;
+    return { system: system?.trim() ? [{ type: 'text', text: system, cache_control: { ...ANTHROPIC_CACHE } }] : system,
+      messages: [{ role: 'user', content: blocks }], memo };
+  }
+
+  function anthropicRates(model, usage) {
+    const m = String(model || '').toLowerCase().replace(/-\d{8}$/, '');
+    if (m === 'claude-haiku-5-5') {
+      const writes = usage.cache_creation_input_tokens ?? ((usage.cache_creation?.ephemeral_5m_input_tokens || 0)
+        + (usage.cache_creation?.ephemeral_1h_input_tokens || 0));
+      return (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + writes > 100000
+        ? [0.50, 2.50, 0.05] : [0.10, 0.50, 0.01];
+    }
+    return ANTHROPIC_PRICING.find(([pattern]) => pattern.test(m))?.[1] || null;
+  }
+
+  // @beacon[
+  //   id=opc-pane@estimateAnthropicRefineCost,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Direct-model input/output/read prices with separate 1.25x five-minute and 2x one-hour writes; never double-charge aggregate creation tokens, and unknown models remain unpriced rather than blocked.,
+  // ]
   function estimateAnthropicCost(model, usage) {
     if (!usage) return null;
-    const m = String(model || '').toLowerCase();
-    const key = Object.keys(ANTHROPIC_PRICING).find((k) => m.includes(k));
-    if (!key) return null;
-    const [inPer, outPer, readPer] = ANTHROPIC_PRICING[key];
+    const rates = anthropicRates(model, usage);
+    if (!rates) return null;
+    const [inPer, outPer, readPer] = rates;
+    const writes5m = usage.cache_creation?.ephemeral_5m_input_tokens || 0;
+    const writes1h = usage.cache_creation?.ephemeral_1h_input_tokens || 0;
+    const unspecified = Math.max(0, (usage.cache_creation_input_tokens || 0) - writes5m - writes1h);
     return ((usage.input_tokens || 0) * inPer + (usage.output_tokens || 0) * outPer
-      + (usage.cache_read_input_tokens || 0) * readPer + (usage.cache_creation_input_tokens || 0) * inPer) / 1e6;
+      + (usage.cache_read_input_tokens || 0) * readPer
+      + (writes5m * 1.25 + (writes1h + unspecified) * 2) * inPer) / 1e6;
+  }
+
+  // @beacon[
+  //   id=opc-pane@refineCacheSummary,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Compact per-call measured cache read/write counts for desktop cost and phone completion lines; absent provider counters stay unknown, routers have no added readout.,
+  // ]
+  function cacheSummary(cache) {
+    if (!cache) return '';
+    const count = value => typeof value !== 'number' ? '—' : value < 1000 ? String(value)
+      : (Math.round(value / 100) / 10) + 'K';
+    return 'cache: read ' + count(cache.read) + ' · wrote ' + count(cache.write);
   }
   function incompleteResponse(reason) {
     const e = new Error('Refine output not accepted (' + reason + '). Original intact in the box/recovery. For an output limit, increase the Refine output budget deliberately or refine smaller selections.');
@@ -117,7 +224,7 @@
   //   id=opc-pane@readAnthropicStream,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared per-call Anthropic SSE buffer by block index; merge cumulative usage and require terminal message_stop/end_turn; malformed partial error or aborted streams never permit paid continuation.,
+  //   comment=Shared per-call Anthropic SSE buffer by block index; merge cumulative usage including cache-TTL buckets and require terminal message_stop/end_turn; malformed partial error or aborted streams never permit paid continuation.,
   // ]
   async function readAnthropicStream(resp, ctrl) {
     if (resp.headers?.get('Content-Type')?.toLowerCase().split(';')[0].trim() !== 'text/event-stream' || !resp.body?.getReader) {
@@ -136,7 +243,13 @@
       for (const k of ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']) {
         if (usage[k] !== undefined && (!Number.isInteger(usage[k]) || usage[k] < 0)) throw incompleteResponse('invalid stream token usage');
       }
+      for (const k of ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens']) {
+        const value = usage.cache_creation?.[k];
+        if (value !== undefined && (!Number.isInteger(value) || value < 0)) throw incompleteResponse('invalid stream cache usage');
+      }
+      const creation = { ...message.usage.cache_creation, ...usage.cache_creation };
       message.usage = { ...message.usage, ...usage }; // cumulative counters overwrite, never add deltas
+      if (Object.keys(creation).length) message.usage.cache_creation = creation;
     };
     const dispatch = () => {
       const name = eventName, raw = data.join('\n'); eventName = ''; data = [];
@@ -233,10 +346,10 @@
   //   id=opc-pane@callOnce,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared explicit-settings provider request with buffered terminal completion and costs; thinking low..max maps to each provider's level (fixed budgets on older Claude, xhigh->high on 4.6); optional caller deadline is reread on every tick and signal-only callers have no deadline.,
+  //   comment=Shared provider call with terminal buffering and measured cache counts; Anthropic uses one-hour system/previous/current history breakpoints and model-specific costs while routers retain string prompts; deadlines and thinking remain caller-owned.,
   // ]
   async function callOnce(options) {
-    const { provider: p, model, apiKey, system, user, thinking: lvl = 'medium',
+    const { provider: p, model, apiKey, system, user, anthropicUser, cacheKey, thinking: lvl = 'medium',
       outputTokens = refineOutputPolicy(p, model).defaultTokens,
       controller: ctrl = new AbortController(), signal, deadline, now = () => Date.now(),
       fetch: transport = (...args) => globalThis.fetch(...args),
@@ -268,7 +381,8 @@
         const cost = j.usage ? (typeof j.usage.estimated_cost === 'number' ? j.usage.estimated_cost : (typeof j.usage.cost === 'number' ? j.usage.cost : null)) : null;
         return { text: txt, cost, estimated: false };
       }
-      const b = { model, max_tokens: outputTokens, stream: true, system, messages: [{ role: 'user', content: user }] };
+      const prompt = anthropicPrompt({ system, user, anthropicUser, cacheKey, model, thinking: lvl }, now());
+      const b = { model, max_tokens: outputTokens, stream: true, system: prompt.system, messages: prompt.messages };
       const m = String(model).toLowerCase();
       if (/claude-3|claude-(opus|sonnet|haiku)-4-[0-5](?![0-9])/.test(m)) {
         const budget = { low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 49152 }[lvl] || 10240;
@@ -291,7 +405,16 @@
       const j = await readAnthropicStream(resp, ctrl);
       if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       const txt = responseText(p, j);
-      return { text: txt, cost: estimateAnthropicCost(model, j.usage), estimated: true };
+      // A failed stream leaves the last successful hint intact. Completion ordering cannot
+      // replace a newer call's hint with an older overlapping call's end.
+      if (prompt.memo && (!cacheMemo.has(prompt.memo.key) || cacheMemo.get(prompt.memo.key).at <= prompt.memo.at)) {
+        const { key, ...memo } = prompt.memo; cacheMemo.set(key, memo);
+      }
+      const usage = j.usage;
+      const writes = usage.cache_creation_input_tokens ?? (usage.cache_creation
+        ? (usage.cache_creation.ephemeral_5m_input_tokens || 0) + (usage.cache_creation.ephemeral_1h_input_tokens || 0) : null);
+      return { text: txt, cost: estimateAnthropicCost(model, usage), estimated: true,
+        cache: { read: usage.cache_read_input_tokens ?? null, write: writes } };
     } catch (err) {
       if (err && err.name === 'AbortError') {
         const e = new Error(ctrl.reason_ === 'user' ? 'Refine canceled.' : 'Refine timed out.');
@@ -331,5 +454,5 @@
 
   globalThis.opcRefineCore = Object.freeze({ buildRequest, callOnce, callWithRetry,
     refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, protectedBlock, responseText, incompleteResponse,
-    readAnthropicStream, estimateAnthropicCost });
+    readAnthropicStream, estimateAnthropicCost, cacheSummary });
 })();
