@@ -461,3 +461,70 @@ def test_refresh_uses_codex_json_grant_not_opencode_credentials(monkeypatch):
     url, headers, body = seen[0]
     assert url == "https://auth.openai.com/oauth/token" and headers["Content-Type"] == "application/json"
     assert body == {"client_id": oc_usage.CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": "fake-refresh"}
+
+
+# ------------------------------------------------------------------------------------ the selected Claude account
+
+def _account(label="work", epoch=2, identity="a" * 64, config_dir="/home/dan/.claude-work"):
+    return {"label": label, "config_dir": config_dir, "epoch": epoch, "identity": identity}
+
+
+def test_claude_usage_reads_the_selected_accounts_own_login_and_names_it(tmp_path, monkeypatch):
+    work = tmp_path / ".credentials.json"
+    work.write_text(json.dumps({"claudeAiOauth": {"accessToken": "w-tok", "expiresAt": (NOW + 3600) * 1000,
+                                                  "rateLimitTier": "default_claude_max_20x"}}))
+    account = _account()
+    seen = []
+
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: account)
+    monkeypatch.setattr(oc_usage.oc_backend, "credentials_path", lambda chosen=None: work)
+
+    def fetch(url, headers):
+        seen.append(headers["Authorization"])
+        return _cedar() if "cedar_ember" in url else CLAUDE_PAYLOAD
+
+    claude = oc_usage.claude_usage(fetch, now=NOW, cli_version="2.1.300")
+    assert claude["ok"] and claude["plan"] == "default_claude_max_20x"
+    assert claude["account"] == {"label": "work", "epoch": 2, "identity": account["identity"]}
+    assert seen and all(a == "Bearer w-tok" for a in seen)
+    text = "\n".join(oc_usage.render(claude, {"ok": False, "error": "x"}))
+    assert "account work (login aaaaaaaa, epoch 2)" in text and "w-tok" not in text
+
+
+def test_claude_usage_names_the_account_and_login_when_the_credential_is_missing(tmp_path, monkeypatch):
+    missing = tmp_path / "work" / ".credentials.json"
+    account = _account()
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: account)
+    monkeypatch.setattr(oc_usage.oc_backend, "credentials_path", lambda chosen=None: missing)
+    claude = oc_usage.claude_usage(lambda *a: pytest.fail("no token to send"), now=NOW)
+    assert not claude["ok"] and str(missing) in claude["error"]
+    assert claude["account"] == {"label": "work", "epoch": 2, "identity": account["identity"]}
+    text = "\n".join(oc_usage.render(claude, {"ok": False, "error": "x"}))
+    assert "unavailable:" in text and "account work (login aaaaaaaa, epoch 2)" in text
+
+
+def test_a_broken_account_selector_is_a_failed_reading_not_another_accounts(monkeypatch):
+    def broken():
+        raise oc_usage.oc_backend.SeatError("❌ cannot read the selected Claude account (registry)")
+
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", broken)
+    claude = oc_usage.claude_usage(lambda *a: pytest.fail("must not fetch"))
+    assert not claude["ok"] and "selected Claude account" in claude["error"]
+    assert claude["account"]["label"] is None
+
+
+def test_the_frame_fallback_is_the_selected_accounts_frame_only(monkeypatch):
+    account = _account()
+    other = {"label": "personal", "config_dir": None, "epoch": 0, "identity": "p" * 64}
+    later = oc_usage.time.time() + 3600
+    info = {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": later,
+            "unifiedWindows": {"five_hour": {"utilization": 0.99, "resetsAt": later}}}
+    rows = [{"execution_id": "cc-other", "last_rate_limit_info": info, "last_rate_limit_at": NOW - 10,
+             "account": other}]
+    monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: account)
+    line = oc_usage.claude_frame_line(rows)
+    assert "unknown" in line and "EXHAUSTED" not in line and "personal" not in line
+    mine = {"execution_id": "cc-work", "last_rate_limit_info": {**info, "status": "allowed",
+            "unifiedWindows": {"five_hour": {"utilization": 0.12, "resetsAt": later}}},
+            "last_rate_limit_at": NOW - 5, "account": account}
+    assert "five-hour 12%" in oc_usage.claude_frame_line(rows + [mine])

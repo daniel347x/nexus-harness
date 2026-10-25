@@ -29,6 +29,11 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET|HEAD /files/<absolute path> one local file for View's images (/files/mnt/e/…; E:/… is /mnt/e/…), streamed with
                                   ETag/Last-Modified revalidation; same origin policy as /m, no folder allowlist
   POST /api/files/meta            {"paths": [...]} → each file's existence, size, mtime, type and image width/height
+  GET  /api/claude/accounts       the selected Claude account, its labels and public identity, and the last switch
+                                  operation (same Claude origin policy; never a login folder path or a secret)
+  POST /api/claude/account-switch one durable, fixed-label switch {schemaVersion 1, backend, account, operationId},
+                                  queued through the existing guarded restart; the same operationId never starts a second
+  GET  /api/claude/account-switch[?operationId=…] the operation's phase: waiting → switching → active (or refused/failed)
 """
 from __future__ import annotations
 
@@ -65,6 +70,7 @@ from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCod
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
 from claude_live import ClaudeFacade  # noqa: E402
 from claude_glance import ClaudeGlance  # noqa: E402
+import claude_accounts  # noqa: E402  (the one durable account-switch operation)
 import claude_launch  # noqa: E402
 from opencode_programs import OpenCodePrograms  # noqa: E402
 from opencode_conversation import OpenCodeConversation, PROVIDER_FIELDS, safe_ref  # noqa: E402
@@ -91,7 +97,7 @@ FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
 # Requests a pane-server restart would cut off mid-way (start.sh restart waits until none runs).
 MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/claude/reconnect",
-                  "/api/claude/launch-manager", "/api/claude/resolve-incident")
+                  "/api/claude/launch-manager", "/api/claude/account-switch", "/api/claude/resolve-incident")
 
 
 # @beacon[
@@ -154,7 +160,7 @@ _activity = PaneActivity()
 #   id=opc-pane@UsageReadings,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The phone Context view's subscription allotments: one cached `oc_usage.py --json` reading (Claude Max windows incl. Fable, ChatGPT windows and model availability), refreshed single-flight in a background thread at most every MIN_GAP seconds; a request never waits on the providers and never receives tokens or the account hash.,
+#   comment=Cached subscription allotments refreshed single-flight per selected Claude account; selection changes immediately invalidate old readings and an in-flight old-account response cannot publish. Browser receives labels/epochs, never tokens or account hashes.,
 # ]
 class UsageReadings:
     FRESH_SECONDS = 120  # an ordinary poll refreshes a reading older than this
@@ -163,7 +169,10 @@ class UsageReadings:
     TIMEOUT = 90         # two provider reads of up to 20 s each, plus the host-frame fallback
     SCRIPT = HERE.parent / "scripts" / "oc_usage.py"
 
-    def __init__(self, run=None, clock=time.time, start=None):
+    def __init__(self, run=None, clock=time.time, start=None, account_reader=None):
+        from claude_headless.accounts import selected_account
+        self.account_reader = account_reader or selected_account
+        self.account_key = None
         self.run, self.clock, self.lock = run or self._run_script, clock, threading.Lock()
         self.start = start or (lambda work: threading.Thread(target=work, name="usage-refresh", daemon=True).start())
         self.reading, self.observed_at, self.error, self.refreshing, self.attempted_at = None, None, None, False, None
@@ -180,13 +189,27 @@ class UsageReadings:
 
     def _refresh(self):
         try:
+            selected = self.account_reader()
+            key = (selected.get('identity'), selected.get('epoch'))
             data = self.run()
             if not isinstance(data, dict) or not isinstance(data.get("claude"), dict) or not isinstance(data.get("chatgpt"), dict):
                 raise RuntimeError("usage tool returned an unexpected reading")
+            current = self.account_reader()
+            if key != (current.get('identity'), current.get('epoch')):
+                return  # a completed reading from the account just left is not current quota
+            claude = copy.deepcopy(data['claude'])
+            marker = claude.get('account')
+            if isinstance(marker, dict):
+                if marker.get('identity') is not None and marker.get('identity') != current.get('identity'):
+                    return
+                claude['account'] = {k: v for k, v in marker.items() if k in ('label', 'epoch')}
             frame = data.get("claude_frame_line")
-            reading = {"claude": data["claude"], "chatgpt": {k: v for k, v in data["chatgpt"].items() if k != "account_key"},
+            if isinstance(frame, str):
+                frame = re.sub(r'login [a-fA-F0-9]+,?\s*', '', frame)
+            reading = {"claude": claude, "chatgpt": {k: v for k, v in data["chatgpt"].items() if k != "account_key"},
                        "claudeFrameLine": frame if isinstance(frame, str) else None}
             with self.lock:
+                self.account_key = key
                 self.reading, self.observed_at, self.error = reading, self.clock(), None
         except Exception as error:  # noqa: BLE001 — the last good reading stays, with the failure beside it
             with self.lock:
@@ -197,7 +220,15 @@ class UsageReadings:
 
     def snapshot(self, force=False):
         now = self.clock()
+        try:
+            account = self.account_reader()
+            key = (account.get('identity'), account.get('epoch'))
+        except Exception:
+            key = ('unavailable', None)  # no stale claim when selection cannot be read
         with self.lock:
+            if self.account_key != key:
+                self.reading, self.observed_at, self.error, self.attempted_at = None, None, None, None
+                self.account_key = key
             age = None if self.observed_at is None else max(0.0, now - self.observed_at)
             due = age is None or age >= (self.FORCE_SECONDS if force else self.FRESH_SECONDS)
             begin = due and not self.refreshing and (self.attempted_at is None or now - self.attempted_at >= self.MIN_GAP)
@@ -217,6 +248,7 @@ class UsageReadings:
 
 
 _usage = UsageReadings()
+_accounts_switch = claude_accounts.AccountSwitch()  # the one durable Claude account-switch operation
 
 
 def configured_claude_reader():
@@ -1484,12 +1516,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude read funnel: native=0 stops at host summaries, live=1 excludes terminal records before paging, details=0 skips transcript ledgers; visible rows alone ask /turns for cosmetic facts. Full native history is explicit; Send/control and Inspect authority retain their separate paths.,
+    #   comment=Guarded Claude funnel: the account status/switch routes dispatch to their own handler first; then native=0 stops at host summaries, live=1 excludes terminal records before paging, details=0 skips transcript ledgers; visible rows alone ask /turns for cosmetic facts. Full native history is explicit; Send/control and Inspect authority retain their separate paths.,
     # ]
     def _claude_route(self, path, query):
         """Route current-work summaries separately from optional transcript history and row facts."""
         try:
             self._claude_origin()
+            if path in ('/api/claude/accounts', '/api/claude/account-switch'):
+                return self._claude_accounts_route(path, query)
             if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect', '/api/claude/resolve-incident',
                         '/api/claude/state', '/api/claude/receipt', '/api/claude/control-receipt'):
                 return self._claude_manager_route(path, query)
@@ -1768,6 +1802,41 @@ class Handler(BaseHTTPRequestHandler):
             start_host=getattr(self.server, 'claude_host_starter', claude_launch.start_host_process),
             run_launch=getattr(self.server, 'claude_run_launch', None))
         return self._json(200, envelope(**result))
+
+    # @beacon[
+    #   id=opc-pane@Handler._claude_accounts_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Claude account switch: GET /api/claude/accounts reads the selected label and the one operation, POST /api/claude/account-switch starts it through the existing guarded restart, and GET /api/claude/account-switch reads the same operation; the browser sends a label and an operation id only, never a path, credential or command.,
+    # ]
+    def _claude_accounts_route(self, path, query):
+        accounts = getattr(self.server, 'claude_accounts', _accounts_switch)
+        if path == '/api/claude/accounts':
+            if self.command != 'GET':
+                raise ReaderError(405, 'method', 'the account status is read-only')
+            if query not in ('', 'refresh=1'):
+                raise ReaderError(400, 'schema', 'the account status takes no query, or refresh=1')
+            return self._json(200, accounts.status(force=query == 'refresh=1'))
+        if self.command == 'POST':
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'pane same-origin JSON account switch only')
+            args = self._bounded_json(4096)
+            if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
+                    or args.get('backend') != 'claude'
+                    or set(args) != {'schemaVersion', 'backend', 'account', 'operationId'}):
+                raise ReaderError(400, 'schema', 'a switch needs exactly schemaVersion, backend, account, operationId')
+            body, code = accounts.switch(args['account'], args['operationId'],
+                                         reader=getattr(self.server, 'claude_reader', _claude_reader))
+            return self._json(code, body)
+        if self.command == 'GET':
+            try:
+                q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=2)
+                if query and (set(q) != {'operationId'} or len(q['operationId']) != 1 or not q['operationId'][0]):
+                    raise ValueError('invalid query')
+            except ValueError as error:
+                raise ReaderError(400, 'schema', 'the switch status takes at most one operationId') from error
+            return self._json(200, accounts.operation(q['operationId'][0] if query else None))
+        raise ReaderError(405, 'method', 'wrong account route method')
 
     # @beacon[
     #   id=opc-pane@Handler._opencode_route,

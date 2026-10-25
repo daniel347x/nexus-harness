@@ -463,3 +463,19 @@ body.m-tune-open { overflow: hidden; }
 /* A turn View's conversation-turn root jumps back to (phoneShowTurn): a short flash on the row. */
 @keyframes m-turn-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #9ac3ff; background: rgba(154,195,255,.16); } 100% { box-shadow: inset 0 0 0 0 transparent; background: transparent; } }
 .m-row.m-flash { animation: m-turn-flash 1.2s ease-out 2; border-radius: 10px; }
+
+/* Claude account switch (account-switch.js): the signed-in login and the two fixed labels, above the meters. */
+.m-account { display: flex; flex-direction: column; gap: 9px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #12161e; }
+.m-account-now { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.m-account-now > :is(.m-account-label, .m-account-identity) { font-size: 12.5px; color: var(--dim); }
+.m-account-now > strong { font-size: 16px; }
+.m-account-identity { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-account-identity:empty { display: none; }
+.m-account-buttons { display: flex; gap: 8px; }
+.m-account-buttons button { flex: 1 1 0; min-height: 42px; font-size: 15px; font-weight: 600; }
+.m-account-buttons button[aria-pressed="true"] { border-color: #5fd06f; color: #b8f3c1; background: #1d3124; }
+.m-account-status { font-size: 12.5px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
+.m-account-status:empty { display: none; }
+.m-account[data-phase="active"] .m-account-status { color: #b8f3c1; }
+.m-account:is([data-phase="refused"], [data-phase="failed"], [data-phase="unknown"]) .m-account-status { color: #ffbdad; }
+.m-account:is([data-phase="waiting"], [data-phase="switching"]) .m-account-status { color: var(--running-text); }

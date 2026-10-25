@@ -146,6 +146,107 @@ retrofit it. Private evidence: `tmp/headless-prompt-capture/u06c-parity/`, `tmp/
 
 ## Commands
 
+### Personal/work Max accounts: enroll once, switch deliberately
+
+Account selection is **Dan-commanded**, never quota-triggered failover. Each login stays in its
+native folder; no token copies or custom OAuth client. Identify today's default with
+`~/.local/bin/claude auth status --text`, then enroll the *other* account in a WSL terminal:
+
+```sh
+bash scripts/oc.sh claude_accounts enroll work --email '<work email>'
+# If work already occupies the default, enroll personal instead.
+bash scripts/oc.sh claude_accounts list --json
+bash scripts/oc.sh claude_accounts status --json
+```
+
+This runs native `auth login --claudeai` once with the extra `CLAUDE_CONFIG_DIR`, verifies the
+approved email, and maps the other label to the observed default email. The browser must approve
+the intended account; `--email` merely pre-fills. Enrollment never logs out the default, changes
+the selector or restarts anything. Native authorization may eventually require renewal.
+
+```sh
+# Operator terminal, at a settled boundary:
+bash scripts/claude_restart.sh --account work --close-idle --resume EXACT-MANAGER-UUID
+# From inside a Manager's turn: LAST action, then end the turn:
+bash scripts/oc.sh claude_restart --account personal --close-idle --resume EXACT-MANAGER-UUID
+```
+
+Desktop and phone account controls queue the same guarded operation, without a confirmation
+dialog. They show waiting for work to settle, switching, then the selected account active.
+Only fixed labels reach the server, never paths, commands or credentials. The durable operation
+is queryable after a lost reply/page reload; do not create another operation to recover a reply.
+
+The registry is `~/.config/opencode-companion/claude-accounts.json` (email-to-label mapping and
+enrolled directory paths, no secrets); the selector is
+`~/.local/state/opencode-companion/claude-account.json` (directory, account identity, epoch).
+Labels resolve against each folder's **actual native auth status**, so a later manual default
+login change is not mistaken for the old label. A busy/refused restart never changes selection.
+The transition serializes against new launches, proves all owners and the old host gone, then
+commits selection and starts the replacement. A failure after stop is reported, not silently
+rolled back. Same-UUID Manager resume sends no turn. Other conversations reconnect lazily.
+
+#### Login folder is not cwd
+
+Home, quick-worker and manager-sessions still use their original working directories. Their
+project instructions and transcript buckets follow cwd. Repository-owned prompt, explicit
+settings (`--setting-sources ""`), strict MCP and launch-local `--agents` files stay independent
+of account selection; sanitization still strips any *inherited* `CLAUDE_CONFIG_DIR`, then injects
+the trusted selection into both auth preflight and child launch. Launch records stamp account
+label/identity/epoch. Usage and launch admission exclude other-account readings.
+
+`~/.claude` is the canonical shared store. The extra directory links **every existing
+non-account child**: projects (including subagents, tool results and memory), file-history,
+skills, plugins, settings.json, history.jsonl, paste-cache, session-env, sessions,
+shell-snapshots, downloads and installation housekeeping; plans, todos, user agents/rules and
+other non-account stores are linked when present. Missing canonical stores are not created by
+enrollment. Links are checked again on switching to the extra account; an existing conflicting
+history/config store is never hidden or overwritten. Native atomic replacement can replace a file
+symlink; the next check reports a conflict rather than discarding user data (disposable cleanup/
+updater stamps and the changelog cache are simply relinked). Directory links
+(notably projects/file-history/plugins) keep native atomic writes inside the canonical store.
+
+Separate: `.credentials.json`, native `.claude.json`, account-state `backups/`, telemetry/statsig,
+remote-settings and policy-limits caches. `cache/model-catalog` remains account-local;
+`cache/changelog.md` is shared by link. Default deliberately keeps `CLAUDE_CONFIG_DIR` **unset**:
+setting it to `~/.claude` would move account state from `~/.claude.json` to
+`~/.claude/.claude.json`. The extra folder's `.claude.json` retains its own OAuth identity and
+feature/model caches. At enrollment/switch it mirrors canonical per-project trust,
+allowedTools, external-include approvals and MCP preferences, plus a small whitelist of global
+UI/install preferences. This is default-to-extra preference synchronization, not a shared
+account-state file. The host's explicit policy remains authoritative; account/organization
+managed policy can legitimately differ, and sharing history does not merge provider accounts.
+
+#### Real two-account acceptance (Manager + Dan, after merge/activation)
+
+1. Enroll the other account and inspect `claude_accounts status --json`; check the two actual
+   emails and active label. Restart the app at a quiet moment and reload desktop and phone.
+   Run `python3 scripts/claude_account_acceptance.py --live --label EXTRA_LABEL` (the label held
+   in the extra folder, not the default). This read-only check verifies real links/preferences
+   and all three folders' launch parity; it does not replace the real native-turn checks below.
+2. Record the current Manager UUID and a distinctive existing history sentence. At idle,
+   use `claude_restart.sh --account B --close-idle --resume UUID`; verify selector/launch
+   label+epoch, same UUID/cwd, same sentence visible, and Send a short new sentence. Verify its
+   append is in the original `~/.claude/projects/<encoded cwd>/<UUID>.jsonl`.
+3. For **each** cwd (`/home/daniel347x`, quick-worker and manager-sessions absolute paths),
+   launch a Manager test conversation using `claude_manager_headless.sh launch --cwd DIR
+   --model claude-sonnet-5-5 --effort low`. Record `launch.json`'s cwd and
+   prompt/settings/MCP/agents SHA256 values under A; after B selection, resume those exact
+   UUIDs and compare (unchanged Workflowy endpoint). Send a short marker under each account;
+   confirm both appends in the **same inode/canonical file**, including access through
+   `<extra>/projects/<encoded cwd>/<UUID>.jsonl`. Close these idle test conversations normally.
+4. `oc.sh usage --json` and the launch guard must label B, not reuse A's high/old frames. The
+   first real B response must succeed under native Max auth. Switch B→A with the same main
+   Manager UUID; verify original and new history remain, and quota labels return to A.
+5. While a harmless real turn is busy, run the **direct** guarded B switch: expect refusal,
+   unchanged selector bytes/epoch and no host signal. Do not interrupt work to force it.
+6. Exercise desktop and phone buttons (A→B→A), including reloading a page while waiting;
+   it must recover the same operation, show active only after completion, and preserve the
+   Manager UUID. No browser OAuth ceremony, confirmation, replayed message or automatic
+   quota-triggered switch. Resume real programs only on their normal explicit paths.
+
+The scratch parity/native loopback acceptance is not a real-Max enrollment or UI activation
+receipt. Real checks above remain operator work; build/test workers never run them.
+
 ### New Manager from the pane (no shell needed)
 
 The pane's **＋ New Manager** runs exactly `claude_manager_headless.sh launch --model M --effort E`

@@ -125,11 +125,19 @@ def subscription_problems(auth):
     return problems
 
 
-async def subscription_preflight():
+# @beacon[
+#   id=opc@subscription_preflight,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Check native Max auth using the same immutable selected login folder as child launch after stripping inherited auth overrides; retains no credentials or email.,
+# ]
+async def subscription_preflight(account=None):
     """Read only native auth status; retain no email, account IDs, credentials or env values."""
     from .launch import CLI, sanitize_environment
     sanitized = sanitize_environment(dict(os.environ))
     env = sanitized[0] if isinstance(sanitized, tuple) else sanitized
+    from .accounts import selected_account, account_environment
+    env = account_environment(env, selected_account() if account is None else account)
     process = await asyncio.create_subprocess_exec(CLI, 'auth', 'status', '--json', env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, _ = await process.communicate()  # no host deadline
@@ -278,7 +286,7 @@ def list_view(records, params, now=None):
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Owns one journaled CLI writer with native state/task projection and proof-gated EOF; forwarded child records stay separate from primary context models and receipts.,
+#   comment=Owns one journaled CLI writer with native state/task projection, account-labelled quota frames and proof-gated EOF; forwarded child records stay separate from primary context models and receipts.,
 # ]
 class NativeSession:
     def __init__(self, host, record, process, lock_fd):
@@ -927,7 +935,7 @@ class NativeSession:
         elif typ == 'rate_limit_event':
             info = event.get('rate_limit_info', {})
             self.update(last_rate_limit_info=info, last_rate_limit_cursor=cursor,
-                        last_rate_limit_at=time.time())
+                        last_rate_limit_at=time.time(), last_rate_limit_account=self.record.get('account'))
             if info.get('isUsingOverage'):
                 self.update(state='launch_blocked', financial_route_attention=True)
                 self.event('financial_route_attention', {'frame_cursor': cursor, 'reason': 'native overage observed'})
@@ -1724,7 +1732,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Registers and spawns one native generation: a fresh launch, a same-UUID resume (stored snapshots, provenance kept), or a FORK (fork_from: a new record from the base's snapshot, forked_from and the base's last call kept); an unstarted fork whose process ended is re-forked from its base, an unstarted plain session restarts empty.,
+    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; one immutable selected account feeds auth preflight and launch and stamps every generation, while resumes/forks preserve stored prompt/config/cwd.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -1736,6 +1744,7 @@ class Host:
         may then be omitted (the base's is used); given, it must be the base's."""
         from .launch import build_launch
         from .context import validate_target
+        from .accounts import launch_gate, selected_account
         validate_target(context_target)
         labels = validate_labels(labels)
         sid = native_id(native_uuid)
@@ -1747,7 +1756,7 @@ class Host:
             raise ValueError('a fork is a new session: fork_from never resumes')
         if system_prompt is None and fork_from is None:
             raise ValueError('system_prompt required')
-        async with self.launch_lock:
+        async with self.launch_lock, launch_gate(self.root):
             old = self.store.get('sessions', sid)
             if old and not resume:
                 raise RuntimeError('UUID already registered; explicit resume required')
@@ -1804,7 +1813,8 @@ class Host:
                     if labels is not None and labels != old.get('labels'):
                         raise ValueError('resume cannot change execution labels')
                     labels = old.get('labels')
-                auth = await (self.auth_check or subscription_preflight)()
+                account = selected_account()
+                auth = await self.auth_check() if self.auth_check else await subscription_preflight(account)
                 generation = old['generation'] + 1 if old else 1
                 run_dir = private_dir(directory / f'g{generation:06d}')
                 # A fork (or a re-fork) is built from the stored snapshot: the base's, or its own unstarted one.
@@ -1813,7 +1823,7 @@ class Host:
                 spec = (self.launch_builder or build_launch)(run_dir, native_uuid=sid, cwd=cwd,
                     model=model, effort=effort, system_prompt=system_prompt, resume=resume and base is None,
                     workflowy_url=workflowy_url,
-                    **({'role': role, **({'snapshot_source': old['run_dir']} if old else {}), **fork_kwargs}
+                    **({'role': role, 'account': account, **({'snapshot_source': old['run_dir']} if old else {}), **fork_kwargs}
                        if not self.launch_builder else {}))
                 if base is not None and old:
                     spec['safe']['resume_strategy'] = 're-fork: an unstarted fork forked from its base again'
@@ -1860,7 +1870,8 @@ class Host:
                 record = {'execution_id': 'cc-' + sid, 'native_uuid': sid, 'backend': 'claude',
                     'generation': generation, 'role': role, 'agent': agent, 'program': program,
                     'socket': socket_handle, 'parent': parent, 'cwd': cwd,
-                    'labels': labels,
+                    'labels': labels, 'account': {key: account.get(key) for key in
+                        ('label', 'config_dir', 'identity', 'epoch')},
                     # A fork's provenance: its base, and the base's last completed call when it was forked (what
                     # its first call should read from the cache); its own first call is kept as it completes.
                     'forked_from': 'cc-' + base['native_uuid'] if base is not None else (old or {}).get('forked_from'),

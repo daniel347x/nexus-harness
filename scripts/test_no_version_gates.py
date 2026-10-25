@@ -31,6 +31,9 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".pytest_cache", "tmp", "scr
 
 # (path relative to the repository, the literal) -> why it is not a version gate.
 ALLOWED = {
+    ("scripts/oc_usage.py", "2.1.300"):
+        "fallback User-Agent for the native OAuth usage endpoint when CLI version discovery fails; "
+        "never compared and never gates tool capability or account selection",
     ("scripts/claude_context_mcp.py", "1.0.0"):
         "our own MCP server's version, reported in serverInfo; nothing compares it",
     ("chrome-extension/codenomad-session-watcher/session-focus.js", "0.20.1"):

@@ -979,6 +979,35 @@ view → open `http://127.0.0.1:9911` on the other side). He works only in this 
 3. **📤 Send** (Ctrl+Enter · Ctrl+Alt+Shift+Enter · Shift+F11 · F4) posts it to the OpenCode session, and
    CodeNomad shows it. Nothing is typed into CodeNomad.
 
+### Claude account switch (desktop header, phone Context)
+
+Dan's two Claude Max accounts live in two native login folders; `scripts/oc.sh claude_accounts` owns the
+label → folder mapping and the selector (its `status --json` supplies the active label, the epoch and the
+public identity). The app only offers the two fixed labels and one durable operation:
+
+- **Desktop** header: `Claude account` · the signed-in label and its email · **Personal** / **Work**.
+- **Phone** → **Context** tab, above the meters: the same label and the two buttons.
+
+A tap posts `{schemaVersion: 1, backend: "claude", account: "personal"|"work", operationId}` to
+`POST /api/claude/account-switch` — a label and this tab's operation id, never a path, credential or
+command. The pane starts the existing queued guarded restart
+(`oc_claude_restart.py --_worker --account ‹label› --close-idle --resume ‹current Manager UUID›`) and
+reports the operation's phase: **waiting** for work to settle (the restart retries every 15 s) →
+**switching** → **‹Work› active**, or a plain **refused** (nothing was signalled; the previous account is
+still active) / **failed**. A selector change alone never confirms success: the queued restart must finish
+successfully. Tapping the account already selected restarts nothing. The newest host-registered Manager
+is resumed by UUID, including when quota-halted/ended; no registered Manager means restart only.
+
+The operation is written to
+`~/.local/state/opencode-companion/transcription-pane/claude-account-switch.json`, so a lost reply, a second
+tab or a pane-server restart reads that same operation instead of starting another. Earlier IDs retain
+their receipts after subsequent switches, so an old retry cannot create another restart.
+`GET /api/claude/accounts` reports the labels, the public identity (email/plan) and the operation;
+`GET /api/claude/account-switch[?operationId=…]` reads it. Both routes use the same origin policy as the
+rest of the pane (`_claude_origin`), so the phone through the Tailscale Serve origin and the desktop on
+loopback behave the same, and no login-folder path or secret ever reaches a browser. The phases are also
+dispatched as a `oc-account-switch` document event for a page that wants to refresh its Claude rows.
+
 ## Teams message breaks (Ctrl+M)
 
 Ported from the TypingMind widget, for marking pasted or dictated Teams messages before Refine and Send.
@@ -2281,6 +2310,13 @@ checkout the pane serves) beside the pane's copy, code and output, and skips tha
 `/api/opencode/{events,tool-record}` accepted with the configured Serve headers and refused with remote
 OFF or foreign headers, plus the usage cache's single-flight and gap; `test_opencode_conversation_api.py`
 checks the OpenCode tool-record against the desktop inspector's own reading of the same bytes.
+`test_pane_accounts.py` covers the Claude account switch offline: the CLI status normalization (labels,
+epoch and the public identity only — never a login folder path or a token), the one durable operation's
+phases (waiting → switching → active, a refusal that leaves the account alone, a failure after the signal),
+the same-operation-id and busy refusals, the one-live-Manager resume, a pane restart reading the same
+record, and both routes' same-origin/Serve guards; `account-switch.test.cjs` drives the actual
+`static/account-switch.js` in a VM: the label-only POST body, waiting → switching → active, a lost reply
+polling the same operation, a reload reusing it, and the unavailable-selector and refusal texts.
 `test_claude_launch.py` does the same for New Manager's two routes, then reads the new Manager
 back from `/api/claude/sessions?role=Manager` before it has any message.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py

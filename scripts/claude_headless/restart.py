@@ -273,11 +273,31 @@ def _posix_witness(pid):
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One guarded restart: refuse on unsettled work with a live or unproved owner (proved-dead records are reported, never blocking), close only explicitly flagged idle sessions, prove every owner gone, witness-checked SIGTERM, fresh host health-confirmed.,
+#   comment=Serialize the guarded stop/account transition against new launches; resolve personal/work from native status before stopping, change the selector only after proved old-host exit, then health-confirm the replacement. A refused restart never changes account.,
 # ]
 def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
-                    interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None) -> dict:
+                    interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None) -> dict:
+    from .accounts import transition_lock, resolve_account
+    try:
+        if state_root is not None:
+            observed = (client.call('health') or {}).get('state_root')
+            if observed and str(Path(observed)) != str(Path(state_root)):
+                raise RestartRefused(f'--state-root {state_root} is not the inspected host state-root {observed}')
+        with transition_lock(root=state_root):
+            selected = resolve_account(account) if account is not None else None
+            return _guarded_restart(client, close_idle=close_idle, timeout=timeout, state_root=state_root,
+                witness_fn=witness_fn, clock=clock, sleep=sleep, interval=interval,
+                kill_fn=kill_fn, starter=starter, account=selected)
+    except (ValueError, RuntimeError, OSError) as error:
+        if isinstance(error, (RestartRefused, RestartError)):
+            raise
+        raise RestartRefused(str(error)) from error
+
+
+def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
+                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
+                     interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None) -> dict:
     """Run the guarded restart; every pre-SIGTERM failure is a refusal, nothing signalled.
 
     ``witness_fn``/``clock``/``sleep``/``kill_fn``/``starter`` are injection seams for the inert
@@ -439,6 +459,12 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                      f"after {timeout:g}s; refusing to start a replacement - inspect it"))
         report["phases"]["host_exit_observed"] = True
 
+        if account is not None:
+            from .accounts import prepare_shared_directory, commit_selection
+            if account.get('config_dir'):
+                report['phases']['shared_stores'] = prepare_shared_directory(account['config_dir'])
+            report['account'] = commit_selection(account)
+
         starter = starter or (
             lambda: start_host_fresh(socket_path, state_root or initial.get("state_root")))
         started = starter() or {}
@@ -520,6 +546,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "native owner refuses the restart")
     parser.add_argument('--strict', action='store_true',
                         help='reject residual OpenCode warnings in the composition preflight')
+    parser.add_argument('--account', choices=('personal', 'work'), default=None,
+                        help='select an enrolled native Max login only after the old host stops')
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help=f"bounded observation seconds per wait (default {DEFAULT_TIMEOUT:g}); the host "
                              "itself gets no execution deadline")
@@ -541,7 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Operator entry point: refuse (exit 3) before any signal, restart (exit 0), then optionally resume or launch one Manager; never sends a turn.,
+#   comment=Operator guarded restart with optional personal/work account selection after stop, then same-UUID Manager resume or fresh launch; pre-stop refusal leaves selection unchanged and no turn is sent.,
 # ]
 def main(argv=None) -> int:
     parser = build_parser()
@@ -586,7 +614,7 @@ def main(argv=None) -> int:
     try:
         client = open_client(args)
         report = guarded_restart(client, close_idle=args.close_idle, timeout=args.timeout,
-                                 state_root=args.state_root)
+                                 state_root=args.state_root, **({'account': args.account} if args.account else {}))
         report['prompt_preflight'] = prepared
     except RestartRefused as error:
         print(f"REFUSED - nothing was signalled: {error}", file=sys.stderr)

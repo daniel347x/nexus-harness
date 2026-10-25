@@ -1,0 +1,572 @@
+"""The Manager App's Claude account switch, offline: the CLI status reading, the one durable
+operation (waiting → switching → active / refused / failed), idempotence across a lost reply or a
+pane restart, and the two same-origin HTTP routes.
+
+No native login is touched: the status reader and the restart process are injected, and a synthetic
+state directory under a temporary HOME keeps every write away from real state.
+"""
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import claude_accounts
+import server
+
+
+class Clock:
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class FakeProc:
+    def __init__(self, pid=4242):
+        self.pid = pid
+        self.code = None
+
+    def poll(self):
+        return self.code
+
+
+class Machine:
+    """The mutable facts a switch reads: the CLI status, the child, the log and the clock."""
+
+    def __init__(self, labels=('personal', 'work'), selected='personal', epoch=4):
+        self.clock = Clock()
+        self.labels = list(labels)
+        self.selected, self.epoch = selected, epoch
+        self.proc = None
+        self.alive = False
+        self.spawns = []
+        self.reads = 0
+
+    def status(self):
+        """The actual shape of scripts/claude_headless/accounts.py::status()."""
+        self.reads += 1
+        accounts = []
+        for label in self.labels:
+            accounts.append({'label': label,
+                             'config_dir': '/home/daniel347x/.claude-work' if label == 'work' else None,
+                             'identity': 'a1b2c3d4e5f6a1b2c3d4e5f6', 'email': label + '@example.test',
+                             'login_at': 1792899593.0,
+                             'auth': {'loggedIn': True, 'authMethod': 'claude.ai',
+                                      'subscriptionType': 'max', 'email': label + '@example.test',
+                                      'accessToken': 'never-a-real-token'}})
+        return {'active': {'label': self.selected,
+                           'config_dir': '/home/daniel347x/.claude-work' if self.selected == 'work' else None,
+                           'identity': 'deadbeefdeadbeefdeadbeef', 'email': self.selected + '@example.test',
+                           'login_at': 1792899593.0, 'epoch': self.epoch},
+                'accounts': accounts}
+
+    def spawn(self, record):
+        self.spawns.append(record)
+        self.proc = FakeProc()
+        self.alive = True
+        return self.proc
+
+    def is_alive(self, pid, witness):
+        return bool(pid) and bool(self.proc) and self.alive and pid == self.proc.pid
+
+    def finish(self, code):
+        self.alive = False
+        if self.proc is not None:
+            self.proc.code = code
+
+
+class SwitchFixture(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.machine = Machine()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def switch(self, **fields):
+        machine = self.machine
+        switch = claude_accounts.AccountSwitch(
+            state_path=self.machine_dir() / 'switch.json', log_path=self.machine_dir() / 'switch.log',
+            run_status=fields.pop('run_status', machine.status), spawn=fields.pop('spawn', machine.spawn),
+            clock=machine.clock, alive=fields.pop('alive', machine.is_alive), **fields)
+        return switch
+
+    def machine_dir(self):
+        path = self.root / 'state'
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def switch_call(self, switch, account, operation_id):
+        answer, code = switch.switch(account, operation_id)
+        return answer, code
+
+    def attempt(self, switch, code, line=1):
+        with open(switch.log_path, 'a', encoding='utf-8') as log:
+            log.write(f'=== attempt {line} 12:00:0{line} exit {code}\n')
+
+
+class StatusReadingTests(SwitchFixture):
+    def test_canonical_status_keeps_labels_identity_and_epoch_only(self):
+        reading = claude_accounts.public_status(self.machine.status())
+        self.assertEqual(reading['selected'], {'label': 'personal', 'epoch': 4, 'identity': {
+            'email': 'personal@example.test', 'plan': 'max', 'loggedIn': True}})
+        self.assertEqual(reading['accounts'][1]['identity'],
+                         {'email': 'work@example.test', 'plan': 'max', 'loggedIn': True})
+        self.assertEqual([row['label'] for row in reading['accounts']], ['personal', 'work'])
+        self.assertEqual([row['active'] for row in reading['accounts']], [True, False])
+        self.assertNotIn('never-a-real-token', json.dumps(reading))
+
+    def test_login_folder_paths_and_secrets_never_reach_a_browser(self):
+        payload = {'selected': {'label': 'work', 'epoch': '7',
+                                'identity': {'email': 'w@example.test', 'plan': 'max',
+                                             'accessToken': 'secret', 'refreshToken': 'secret'}},
+                   'accounts': [{'label': 'personal', 'configDir': '/home/daniel347x/.claude',
+                                 'folder': '/home/daniel347x/.claude', 'enrolled': False},
+                                {'label': 'work', 'config_dir': '/home/daniel347x/.claude-work'}]}
+        reading = claude_accounts.public_status(payload)
+        text = json.dumps(reading)
+        self.assertEqual(reading['selected']['epoch'], 7)
+        self.assertNotIn('/home/daniel347x', text)
+        self.assertNotIn('secret', text)
+        self.assertFalse(next(row for row in reading['accounts'] if row['label'] == 'personal')['enrolled'])
+
+    def test_alias_shapes_are_tolerated(self):
+        reading = claude_accounts.public_status({'current': 'work', 'labels': {'personal': {}, 'work': {}}})
+        self.assertEqual(reading['selected']['label'], 'work')
+        self.assertIsNone(reading['selected']['epoch'])
+        self.assertEqual([row['label'] for row in reading['accounts']], ['personal', 'work'])
+
+    def test_a_status_that_cannot_name_the_selected_label_is_unusable(self):
+        self.assertIsNone(claude_accounts.public_status({'accounts': [{'label': 'personal'}]}))
+        self.assertIsNone(claude_accounts.public_status(['work']))
+        self.assertIsNone(claude_accounts.public_status({}))
+
+    def test_status_reports_an_uninstalled_command_without_running_anything(self):
+        switch = self.switch(run_status=None)
+        with patch.object(claude_accounts, 'STATUS_SCRIPT', self.root / 'missing.py'):
+            reading = switch.status(force=True)
+        self.assertFalse(reading['installed'])
+        self.assertFalse(reading['available'])
+        self.assertEqual(reading['status'], 'unavailable')
+
+
+class Reader:
+    """A facade-shaped reader: only the live Manager inventory the switch reads."""
+
+    def __init__(self, rows):
+        self.rows, self.fields = rows, None
+
+    def sessions(self, **fields):
+        self.fields = fields
+        return {'sessions': self.rows}
+
+
+class OperationTests(SwitchFixture):
+    def test_switch_starts_the_existing_guarded_restart_and_waits(self):
+        switch = self.switch()
+        answer, code = self.switch_call(switch, 'work', 'op-00000001')
+        operation = answer['operation']
+        self.assertEqual(code, 202)
+        self.assertEqual(operation['phase'], 'waiting')
+        self.assertEqual(operation['account'], 'work')
+        self.assertEqual(len(self.machine.spawns), 1)
+        record = self.machine.spawns[0]
+        self.assertEqual(record['account'], 'work')
+        self.assertEqual(record['fromAccount'], 'personal')
+        self.assertEqual(record['epochBefore'], 4)
+        self.assertIsNone(record['managerUuid'])
+        self.assertTrue(switch.state_path.is_file())
+        self.assertEqual(os.stat(switch.state_path).st_mode & 0o777, 0o600)
+        self.attempt(switch, 3)
+        self.assertEqual(switch.operation()['operation']['phase'], 'waiting')
+
+    def test_the_label_change_makes_it_switching_then_active(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        self.attempt(switch, 3)
+        self.attempt(switch, 0, line=2)
+        self.assertEqual(switch.operation()['operation']['phase'], 'switching')
+        self.machine.selected, self.machine.epoch = 'work', 5
+        self.machine.finish(0)
+        self.machine.clock.now += 5
+        operation = switch.operation()['operation']
+        self.assertEqual(operation['phase'], 'active')
+        self.assertIsNotNone(operation['finishedAt'])
+        # A terminal phase is written down: a later flip back does not rewrite history.
+        self.machine.selected = 'personal'
+        self.assertEqual(switch.operation()['operation']['phase'], 'active')
+
+    def test_a_refusal_leaves_the_account_alone_and_says_so(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        self.attempt(switch, 3)
+        self.machine.finish(3)
+        self.machine.clock.now += 5
+        operation = switch.operation()['operation']
+        self.assertEqual(operation['phase'], 'refused')
+        self.assertIn('personal is still active', operation['detail'])
+        self.assertFalse(switch.status(force=True)['selected']['label'] == 'work')
+
+    def test_a_failure_after_the_signal_is_reported_with_its_exit(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        self.attempt(switch, 1)
+        self.machine.finish(1)
+        self.machine.clock.now += 5
+        operation = switch.operation()['operation']
+        self.assertEqual(operation['phase'], 'failed')
+        self.assertIn('exited 1', operation['detail'])
+
+    def test_a_rejected_restart_command_is_a_refusal_not_a_switch(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        self.attempt(switch, 2)
+        self.machine.finish(2)
+        self.machine.clock.now += 5
+        operation = switch.operation()['operation']
+        self.assertEqual(operation['phase'], 'refused')
+        self.assertIn('nothing was signalled', operation['detail'])
+
+    def test_the_same_operation_id_never_starts_a_second_restart(self):
+        switch = self.switch()
+        first, code = switch.switch('work', 'op-00000001')
+        second, again = switch.switch('work', 'op-00000001')
+        self.assertEqual((code, again), (202, 200))
+        self.assertEqual(first['operation']['id'], second['operation']['id'])
+        self.assertEqual(len(self.machine.spawns), 1)
+
+    def test_a_second_id_while_one_is_running_is_refused_without_spawning(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        with self.assertRaises(claude_accounts.AccountError) as caught:
+            switch.switch('personal', 'op-00000002')
+        self.assertEqual(caught.exception.code, 409)
+        self.assertEqual(len(self.machine.spawns), 1)
+
+    def test_switching_to_the_active_label_does_nothing(self):
+        switch = self.switch()
+        body, code = switch.switch('personal', 'op-00000001')
+        self.assertEqual(code, 200)
+        self.assertTrue(body['operation']['alreadyActive'])
+        self.assertEqual(body['operation']['phase'], 'active')
+        self.assertEqual(self.machine.spawns, [])
+
+    def test_an_unenrolled_label_is_refused_before_any_process(self):
+        self.machine.labels = ['personal']
+        switch = self.switch()
+        with self.assertRaises(claude_accounts.AccountError) as caught:
+            switch.switch('work', 'op-00000001')
+        self.assertEqual(caught.exception.code, 409)
+        self.assertIn('enroll', str(caught.exception))
+        self.assertEqual(self.machine.spawns, [])
+
+    def test_unknown_labels_and_bad_operation_ids_are_schema_errors(self):
+        switch = self.switch()
+        for account, identifier, code in (('work', 'short', 400), ('root', 'op-00000001', 400),
+                                          ('work', 'op 1', 400)):
+            with self.subTest(account=account, identifier=identifier):
+                with self.assertRaises(claude_accounts.AccountError) as caught:
+                    switch.switch(account, identifier)
+                self.assertEqual(caught.exception.code, code)
+
+    def test_an_unavailable_status_refuses_the_switch(self):
+        def broken():
+            raise claude_accounts.AccountError(503, 'unavailable', 'not installed')
+        switch = self.switch(run_status=broken)
+        with self.assertRaises(claude_accounts.AccountError) as caught:
+            switch.switch('work', 'op-00000001')
+        self.assertEqual(caught.exception.code, 503)
+        self.assertEqual(self.machine.spawns, [])
+
+    def test_the_one_live_manager_is_resumed(self):
+        reader = Reader([{'uuid': '11111111-1111-4111-8111-111111111111', 'capabilities': {'nativeInput': True}}])
+        switch = self.switch(reader=reader)
+        switch.switch('work', 'op-00000001')
+        self.assertEqual(self.machine.spawns[0]['managerUuid'], '11111111-1111-4111-8111-111111111111')
+        self.assertEqual(reader.fields, {'role': 'Manager'})
+
+    def test_newest_registered_manager_is_resumed_even_when_halted(self):
+        reader = Reader([{'uuid': '11111111-1111-4111-8111-111111111111', 'createdAt': 100,
+                          'capabilities': {'nativeInput': True}},
+                         {'uuid': '22222222-2222-4222-8222-222222222222', 'createdAt': 200,
+                          'state': 'exited', 'capabilities': {'nativeInput': False}}])
+        switch = self.switch(reader=reader)
+        switch.switch('work', 'op-00000001')
+        self.assertEqual(self.machine.spawns[0]['managerUuid'], '22222222-2222-4222-8222-222222222222')
+
+    def test_selector_changed_but_failed_host_start_is_not_active(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        self.machine.selected, self.machine.epoch = 'work', 5
+        self.machine.finish(1)
+        self.machine.clock.now += 5
+        self.assertEqual(switch.operation()['operation']['phase'], 'failed')
+
+    def test_selector_changed_without_success_receipt_is_not_active(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        self.machine.selected, self.machine.epoch = 'work', 5
+        self.machine.alive = False
+        self.machine.clock.now += 5
+        self.assertEqual(switch.operation()['operation']['phase'], 'unknown')
+
+    def test_old_operation_ids_remain_receipts_after_later_switches(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        self.machine.selected, self.machine.epoch = 'work', 5
+        self.machine.finish(0)
+        self.machine.clock.now += 5
+        self.assertEqual(switch.operation()['operation']['phase'], 'active')
+        switch.switch('personal', 'op-00000002')
+        self.machine.selected, self.machine.epoch = 'personal', 6
+        self.machine.finish(0)
+        self.machine.clock.now += 5
+        self.assertEqual(switch.operation()['operation']['phase'], 'active')
+        receipt, code = switch.switch('work', 'op-00000001')
+        self.assertEqual(code, 200)
+        self.assertEqual(receipt['operation']['account'], 'work')
+        self.assertEqual(len(self.machine.spawns), 2)
+        self.assertEqual(switch.operation()['operation']['id'], 'op-00000002')
+        self.assertEqual(switch.operation('op-00000001')['operation']['account'], 'work')
+
+    def test_one_operation_id_cannot_be_rebound_to_another_account(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        with self.assertRaises(claude_accounts.AccountError) as caught:
+            switch.switch('personal', 'op-00000001')
+        self.assertEqual(caught.exception.code, 409)
+        self.assertEqual(len(self.machine.spawns), 1)
+
+    def test_a_pane_restart_reads_the_same_operation(self):
+        switch = self.switch()
+        started = switch.switch('work', 'op-00000001')[0]['operation']
+        self.attempt(switch, 3)
+        # A fresh module instance (the pane server restarted) sees the same durable record and no new spawn.
+        restarted = self.switch()
+        fresh = restarted.operation()['operation']
+        self.assertEqual(fresh['id'], started['id'])
+        self.assertEqual(fresh['phase'], 'waiting')
+        self.assertEqual(len(self.machine.spawns), 1)
+
+    def test_a_corrupt_record_is_ignored_not_trusted(self):
+        switch = self.switch()
+        switch.state_path.write_text('{not json', encoding='utf-8')
+        self.assertEqual(switch.operation()['status'], 'none')
+        switch.switch('work', 'op-00000001')
+        self.assertEqual(switch.operation()['operation']['phase'], 'waiting')
+
+    def test_unknown_operation_id_is_not_found(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        with self.assertRaises(claude_accounts.AccountError) as caught:
+            switch.operation('op-00000009')
+        self.assertEqual(caught.exception.code, 404)
+
+
+class IntegrationContractTests(SwitchFixture):
+    """The exact commands this pane hands the lead's scripts, pinned offline."""
+
+    def test_the_status_command_is_the_documented_one(self):
+        script = self.root / 'oc_claude_accounts.py'
+        script.write_text('', encoding='utf-8')
+        switch = self.switch(run_status=None)
+        payload = json.dumps(self.machine.status())
+        with patch.object(claude_accounts, 'STATUS_SCRIPT', script), \
+                patch.object(claude_accounts.subprocess, 'run',
+                             return_value=SimpleNamespace(returncode=0, stdout=payload, stderr='')) as run:
+            reading = switch.status(force=True)
+        self.assertTrue(reading['available'])
+        self.assertEqual(run.call_args.args[0], ['bash', str(claude_accounts.SCRIPTS / 'oc.sh'),
+                                                 'claude_accounts', 'status', '--json'])
+
+    def test_the_spawn_command_is_the_existing_guarded_restart(self):
+        switch = self.switch()
+        record = {'account': 'work', 'managerUuid': '11111111-1111-4111-8111-111111111111'}
+        with patch.object(claude_accounts.subprocess, 'Popen') as popen:
+            popen.return_value.pid = 1234
+            switch._spawn(record)
+        args = popen.call_args.args[0]
+        self.assertEqual(args[:3], [sys.executable, '-X', 'utf8'])
+        self.assertEqual(args[3], str(claude_accounts.RESTART_WRAPPER))
+        self.assertEqual(args[4], '--_worker')
+        self.assertEqual(args[args.index('--account') + 1], 'work')
+        self.assertIn('--close-idle', args)
+        self.assertEqual(args[args.index('--resume') + 1], record['managerUuid'])
+        self.assertTrue(popen.call_args.kwargs['start_new_session'])
+        self.assertEqual(popen.call_args.kwargs['stdin'], claude_accounts.subprocess.DEVNULL)
+
+    def test_the_restart_wrapper_passes_the_account_and_resume_through(self):
+        sys.path.insert(0, str(claude_accounts.SCRIPTS))
+        import oc_claude_restart
+        seen = {}
+
+        def fake_worker(script, args, timeout, interval):
+            seen.update(script=script, args=args, timeout=timeout, interval=interval)
+            return 0
+
+        argv = ['oc_claude_restart.py', '--_worker', '--timeout', '3600', '--interval', '15',
+                '--account', 'work', '--close-idle', '--resume', '11111111-1111-4111-8111-111111111111']
+        with patch.object(oc_claude_restart, 'worker', fake_worker), patch.object(sys, 'argv', argv):
+            code = oc_claude_restart.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(seen['args'], ['--account', 'work', '--close-idle',
+                                        '--resume', '11111111-1111-4111-8111-111111111111'])
+        self.assertEqual((seen['timeout'], seen['interval']), (3600, 15))
+        self.assertTrue(seen['script'].endswith('claude_restart.sh'))
+
+
+class HttpTests(SwitchFixture):
+    def setUp(self):
+        super().setUp()
+        self.accts = self.switch()
+        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        self.httpd.claude_accounts = self.accts
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join()
+        super().tearDown()
+
+    def call(self, route, *, method='GET', body=None, headers=None):
+        raw = json.dumps(body).encode('utf-8') if body is not None else None
+        data = None
+        if raw is not None:
+            data = raw
+        request = urllib.request.Request(f'http://127.0.0.1:{self.port}{route}', data=data, method=method,
+                                         headers=headers or {})
+        if data is not None:
+            request.add_header('Content-Type', 'application/json')
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read() or b'{}')
+
+    def wire(self, route, *, method='GET', body=None, host, origin, login=None, site=None):
+        raw = json.dumps(body).encode('utf-8') if body is not None else None
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        connection.putrequest(method, route, skip_host=True)
+        connection.putheader('Host', host)
+        if origin:
+            connection.putheader('Origin', origin)
+        if login:
+            connection.putheader('Tailscale-User-Login', login)
+        if site:
+            connection.putheader('Sec-Fetch-Site', site)
+        if raw is not None:
+            connection.putheader('Content-Type', 'application/json')
+            connection.putheader('Content-Length', str(len(raw)))
+        connection.endheaders(raw)
+        response = connection.getresponse()
+        return response.status, json.loads(response.read() or b'{}')
+
+    def test_status_route_reports_labels_without_paths_or_secrets(self):
+        code, body = self.call('/api/claude/accounts')
+        self.assertEqual(code, 200)
+        self.assertTrue(body['available'])
+        self.assertEqual(body['selected']['label'], 'personal')
+        self.assertEqual([row['label'] for row in body['accounts']], ['personal', 'work'])
+        self.assertNotIn('/home/', json.dumps(body))
+        self.assertNotIn('a1b2c3d4e5f6', json.dumps(body))
+        self.assertNotIn('never-a-real-token', json.dumps(body))
+        self.assertIsNone(body['operation'])
+
+    def test_switch_post_and_its_operation_read(self):
+        code, body = self.call('/api/claude/account-switch', method='POST',
+                               body={'schemaVersion': 1, 'backend': 'claude', 'account': 'work',
+                                     'operationId': 'op-00000001'})
+        self.assertEqual(code, 202)
+        self.assertEqual(body['operation']['phase'], 'waiting')
+        code, body = self.call('/api/claude/account-switch?operationId=op-00000001')
+        self.assertEqual(code, 200)
+        self.assertEqual(body['operation']['id'], 'op-00000001')
+        code, body = self.call('/api/claude/accounts')
+        self.assertEqual(body['operation']['id'], 'op-00000001')
+        code, body = self.call('/api/claude/account-switch?operationId=op-00000009')
+        self.assertEqual(code, 404)
+
+    def test_a_repeated_post_is_the_same_operation(self):
+        payload = {'schemaVersion': 1, 'backend': 'claude', 'account': 'work', 'operationId': 'op-00000001'}
+        self.assertEqual(self.call('/api/claude/account-switch', method='POST', body=payload)[0], 202)
+        self.assertEqual(self.call('/api/claude/account-switch', method='POST', body=payload)[0], 200)
+        self.assertEqual(len(self.machine.spawns), 1)
+
+    def test_schema_and_body_guards(self):
+        cases = [
+            {'schemaVersion': 1, 'backend': 'claude', 'account': 'root', 'operationId': 'op-00000001'},
+            {'schemaVersion': 1, 'backend': 'claude', 'account': 'work'},
+            {'schemaVersion': 1, 'backend': 'claude', 'account': 'work', 'operationId': 'op-00000001', 'path': '/x'},
+            {'schemaVersion': 2, 'backend': 'claude', 'account': 'work', 'operationId': 'op-00000001'},
+            {'schemaVersion': 1, 'backend': 'openai', 'account': 'work', 'operationId': 'op-00000001'},
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                code, answer = self.call('/api/claude/account-switch', method='POST', body=body)
+                self.assertEqual(code, 400)
+                self.assertIn('error', answer)
+        self.assertEqual(self.machine.spawns, [])
+
+    def test_a_wrong_content_type_is_refused(self):
+        raw = json.dumps({'schemaVersion': 1, 'backend': 'claude', 'account': 'work',
+                          'operationId': 'op-00000001'}).encode('utf-8')
+        request = urllib.request.Request(f'http://127.0.0.1:{self.port}/api/claude/account-switch',
+                                         data=raw, method='POST',
+                                         headers={'Content-Type': 'text/plain'})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        self.assertEqual(caught.exception.code, 403)
+        self.assertEqual(self.machine.spawns, [])
+
+    def test_a_cross_origin_switch_is_refused(self):
+        code, body = self.call('/api/claude/account-switch', method='POST',
+                               body={'schemaVersion': 1, 'backend': 'claude', 'account': 'work',
+                                     'operationId': 'op-00000001'},
+                               headers={'Origin': 'https://evil.example'})
+        self.assertEqual(code, 403)
+        self.assertEqual(self.machine.spawns, [])
+
+    def test_the_phone_origin_policy_reaches_the_same_routes(self):
+        self.httpd.remote_origin_policy = server.RemoteOriginPolicy(
+            'https://pane.example.ts.net', 'pane.example.ts.net', 'dan@example.test')
+        code, body = self.wire('/api/claude/accounts', host='pane.example.ts.net',
+                               origin='https://pane.example.ts.net', login='dan@example.test', site='same-origin')
+        self.assertEqual(code, 200)
+        self.assertEqual(body['selected']['label'], 'personal')
+        code, body = self.wire('/api/claude/account-switch', method='POST',
+                               body={'schemaVersion': 1, 'backend': 'claude', 'account': 'work',
+                                     'operationId': 'op-00000001'},
+                               host='pane.example.ts.net', origin='https://pane.example.ts.net',
+                               login='dan@example.test')
+        self.assertEqual(code, 202)
+        self.assertEqual(body['operation']['phase'], 'waiting')
+        # The same route from another identity or origin is refused.
+        for headers in ({'login': 'someone@example.test'}, {'origin': 'https://elsewhere.example'},
+                        {'site': 'cross-site'}):
+            with self.subTest(**headers):
+                code, _ = self.wire('/api/claude/accounts', host='pane.example.ts.net',
+                                    origin=headers.get('origin', 'https://pane.example.ts.net'),
+                                    login=headers.get('login', 'dan@example.test'), site=headers.get('site'))
+                self.assertEqual(code, 403)
+
+
+if __name__ == '__main__':
+    unittest.main()

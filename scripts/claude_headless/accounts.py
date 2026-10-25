@@ -1,0 +1,283 @@
+"""Native Claude login folders; secret-free selection, shared stores, no token swapping.
+
+Only an explicit guarded restart commits selection. The default is deliberately
+CLAUDE_CONFIG_DIR *unset*, not ~/.claude (native .claude.json moves when set).
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+LABELS = ('personal', 'work')
+# These contain authentication/account policy, identifiers, or account-bound caches.
+# All other existing children are shared, including future user-authored stores.
+PRIVATE = {'.credentials.json', '.claude.json', 'backups', 'cache', 'telemetry',
+           'statsig', 'remote-settings.json', 'policy-limits.json',
+           'policy-limits.json.stamp.json'}
+RELINKABLE = {'.last-cleanup', '.last-update-result.json'}  # disposable installation housekeeping
+PROJECT_KEYS = {'allowedTools', 'hasTrustDialogAccepted', 'mcpServers', 'mcpContextUris',
+                'enabledMcpjsonServers', 'disabledMcpjsonServers',
+                'hasClaudeMdExternalIncludesApproved', 'hasClaudeMdExternalIncludesWarningShown'}
+PREFERENCE_KEYS = {'hasCompletedOnboarding', 'lastOnboardingVersion', 'installMethod',
+                   'autoUpdates', 'autoUpdatesProtectedForNative', 'theme', 'verbose',
+                   'preferredNotifChannel', 'mcpServers'}
+
+
+def registry_path():
+    return Path.home() / '.config/opencode-companion/claude-accounts.json'
+
+
+def selector_path():
+    return Path.home() / '.local/state/opencode-companion/claude-account.json'
+
+
+def _read(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {} if default is None else default
+
+
+def _write(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_name(path.name + f'.{os.getpid()}.tmp')
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, indent=2)
+            stream.write('\n')
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def credentials_path(account=None):
+    account = selected_account() if account is None else account
+    return Path(account.get('config_dir') or (Path.home() / '.claude')) / '.credentials.json'
+
+
+def account_environment(env, account):
+    """Apply the deliberate selection only AFTER launch sanitization."""
+    env = dict(env)
+    env.pop('CLAUDE_CONFIG_DIR', None)
+    if account.get('config_dir'):
+        env['CLAUDE_CONFIG_DIR'] = str(account['config_dir'])
+    return env
+
+
+def _folder_identity(config_dir, registry):
+    state = Path(config_dir) / '.claude.json' if config_dir else Path.home() / '.claude.json'
+    native = _read(state).get('oauthAccount') or {}
+    email = str(native.get('emailAddress') or '').casefold()
+    key = native.get('accountUuid') or email
+    credential = Path(config_dir or Path.home() / '.claude') / '.credentials.json'
+    try:
+        login_at = credential.stat().st_mtime
+    except FileNotFoundError:
+        login_at = 0
+    # No token or token hash enters records. Unknown native identity stays folder-specific.
+    identity = hashlib.sha256(str(key or ('folder:' + str(credential.parent))).encode()).hexdigest()[:24]
+    label = next((label for label, expected in registry.get('emails', {}).items()
+                  if email and email == expected.casefold()), 'default' if config_dir is None else 'unmapped')
+    return {'label': label, 'config_dir': str(config_dir) if config_dir else None,
+            'identity': identity, 'email': email or None, 'login_at': login_at}
+
+
+# @beacon[
+#   id=opc@selected_claude_account,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Resolve the secret-free selector against the folder's actual native OAuth identity; unset config means the existing default login and inherited directory overrides never select an account.,
+# ]
+def selected_account():
+    registry, selector = _read(registry_path()), _read(selector_path())
+    account = _folder_identity(selector.get('config_dir'), registry)
+    return {**account, 'epoch': selector.get('epoch', 0)}
+
+
+def auth_status(config_dir=None):
+    """Native status; return a whitelist only, never raw CLI diagnostics or credentials."""
+    from .launch import CLI, sanitize_environment
+    env = account_environment(sanitize_environment(dict(os.environ))[0], {'config_dir': config_dir})
+    result = subprocess.run([CLI, 'auth', 'status', '--json'], env=env,
+                            capture_output=True, text=True, timeout=30)
+    try:
+        raw = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        raise ValueError('native auth status unavailable; run claude auth status in the terminal') from None
+    return {key: raw.get(key) for key in ('loggedIn', 'authMethod', 'apiProvider',
+                                        'email', 'accountId', 'subscriptionType')}
+
+
+# @beacon[
+#   id=opc@resolve_claude_account,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Resolve a fixed personal/work label by native auth status in every enrolled folder; the current default folder wins duplicates and no assumed personal/default mapping survives a manual login change.,
+# ]
+def resolve_account(label):
+    if label not in LABELS:
+        raise ValueError('account must be personal or work')
+    registry = _read(registry_path())
+    expected = registry.get('emails', {}).get(label)
+    if not expected:
+        raise ValueError(f'{label} is not enrolled; run oc.sh claude_accounts enroll {label} --email EMAIL')
+    for directory in [None, *registry.get('directories', [])]:
+        status = auth_status(directory)
+        if (status.get('loggedIn') and str(status.get('email') or '').casefold() == expected.casefold()
+                and status.get('authMethod') == 'claude.ai' and status.get('subscriptionType') == 'max'):
+            return {**_folder_identity(directory, registry), 'label': label,
+                    'epoch': _read(selector_path()).get('epoch', 0), 'email': status['email']}
+    raise ValueError(f'no enrolled native Max login currently holds {label}; check claude_accounts status')
+
+
+def commit_selection(account):
+    """Called only under the restart transition lock after old-host exit is proved."""
+    selector = _read(selector_path())
+    value = {key: account.get(key) for key in ('label', 'config_dir', 'identity')}
+    value.update(epoch=int(selector.get('epoch', 0)) + 1, selected_at=time.time())
+    _write(selector_path(), value)
+    return {**account, **value}
+
+
+# @beacon[
+#   id=opc@claude_account_shared_directory,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Link every existing non-account store to canonical ~/.claude without writing its targets; keep native credentials/state/policy caches private and mirror only project trust/tool/MCP preferences into private state.,
+# ]
+def prepare_shared_directory(directory, *, home=None):
+    home = Path.home() if home is None else Path(home)
+    source, directory = home / '.claude', Path(directory)
+    if directory.resolve() == source.resolve():
+        raise ValueError('the default directory must remain unset, never prepared as an extra login')
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    shared, private = [], []
+    # Preflight all conflicts before making a link. Never hide or replace an existing history.
+    entries = list(source.iterdir()) if source.exists() else []
+    for entry in entries:
+        name = entry.name
+        if name in PRIVATE or name.startswith(('.credentials.', '.claude.json.', 'policy-limits.', 'remote-settings.')):
+            private.append(name)
+            continue
+        target = directory / name
+        if target.is_symlink() and target.resolve() == entry.resolve():
+            shared.append(name)
+            continue
+        if (target.exists() or target.is_symlink()) and not (name in RELINKABLE and not target.is_dir()):
+            raise ValueError(f'{target}: existing store is not the canonical link; preserve/migrate it first')
+        shared.append(name)
+    for name in shared:
+        target = directory / name
+        if name in RELINKABLE and (target.exists() or target.is_symlink()) and not (
+                target.is_symlink() and target.resolve() == (source / name).resolve()):
+            target.unlink()
+        if not target.is_symlink():
+            target.symlink_to(source / name, target_is_directory=(source / name).is_dir())
+    # Mixed cache: release notes are installation data, model catalog is account-bound.
+    changelog = source / 'cache/changelog.md'
+    if changelog.exists():
+        cache = directory / 'cache'
+        cache.mkdir(exist_ok=True)
+        target = cache / 'changelog.md'
+        if target.is_dir():
+            raise ValueError(f'{target}: changelog must be a file')
+        if not target.is_symlink() or target.resolve() != changelog.resolve():
+            target.unlink(missing_ok=True)  # disposable release-note cache, never user history/config
+            target.symlink_to(changelog)
+        shared.append('cache/changelog.md')
+    original = _read(home / '.claude.json')
+    destination = _read(directory / '.claude.json')
+    for key in PREFERENCE_KEYS:
+        if key in original:
+            destination[key] = original[key]
+    projects = destination.setdefault('projects', {})
+    for cwd, values in original.get('projects', {}).items():
+        own = projects.setdefault(cwd, {})
+        for key in PROJECT_KEYS:
+            if key in values:
+                own[key] = values[key]
+            else:
+                own.pop(key, None)
+    _write(directory / '.claude.json', destination)
+    return {'shared': sorted(shared), 'private': sorted(private), 'project_preferences': 'mirrored from default'}
+
+
+@contextlib.contextmanager
+def transition_lock(*, root=None, shared=False):
+    """One POSIX transition; a new launch refuses briefly instead of racing the stop."""
+    import fcntl
+    root = Path(root) if root is not None else Path.home() / '.local/state/opencode-companion/claude-headless'
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(root / 'account-transition.lock', os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Claude account/host transition in progress; retry after it settles') from None
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.asynccontextmanager
+async def launch_gate(root):
+    with transition_lock(root=root, shared=True):
+        yield
+
+
+# @beacon[
+#   id=opc@claude_account_enroll,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=One operator native browser enrollment into an extra folder with linked stores; identifies the real default account first, verifies the approved email and records labels without changing the active selector or touching default login.,
+# ]
+def enroll(label, email):
+    if label not in LABELS:
+        raise ValueError('account must be personal or work')
+    email = email.casefold()
+    registry = _read(registry_path())
+    default = auth_status()
+    default_email = str(default.get('email') or '').casefold()
+    if not default.get('loggedIn') or not default_email:
+        raise ValueError('identify/sign into the existing default account first')
+    if default_email == email:
+        registry.setdefault('emails', {})[label] = email
+        _write(registry_path(), registry)
+        return {'label': label, 'config_dir': None, 'auth': default}
+    directory = Path.home() / ('.claude-' + label)
+    links = prepare_shared_directory(directory)
+    from .launch import CLI, sanitize_environment
+    env = account_environment(sanitize_environment(dict(os.environ))[0], {'config_dir': str(directory)})
+    # Inherit the operator's terminal for the native link/code flow, never capture a secret.
+    code = subprocess.call([CLI, 'auth', 'login', '--claudeai', '--email', email], env=env)
+    if code:
+        raise ValueError(f'native login exited {code}; selector unchanged')
+    actual = auth_status(str(directory))
+    if str(actual.get('email') or '').casefold() != email or actual.get('subscriptionType') != 'max':
+        raise ValueError('the approved login is not the requested Max email; registry/selector unchanged')
+    links = prepare_shared_directory(directory)  # native login keeps its own identity; restore canonical preferences
+    registry.setdefault('emails', {})[label] = email
+    other = next(item for item in LABELS if item != label)
+    registry['emails'][other] = default_email
+    registry['directories'] = list(dict.fromkeys([*registry.get('directories', []), str(directory)]))
+    _write(registry_path(), registry)
+    return {'label': label, 'config_dir': str(directory), 'auth': actual, **links}
+
+
+def status():
+    registry = _read(registry_path())
+    rows = []
+    for directory in [None, *registry.get('directories', [])]:
+        auth = auth_status(directory)
+        row = _folder_identity(directory, registry)
+        email = str(auth.get('email') or '').casefold()
+        row['label'] = next((k for k, v in registry.get('emails', {}).items() if v.casefold() == email), row['label'])
+        rows.append({**row, 'auth': auth})
+    return {'active': selected_account(), 'accounts': rows}

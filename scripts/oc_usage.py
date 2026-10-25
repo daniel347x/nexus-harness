@@ -6,10 +6,14 @@
 
 Spends no model quota on either side:
   • Claude Max: GET https://api.anthropic.com/api/oauth/usage (what Claude Code's /usage screen reads) with Claude
-    Code's own OAuth token from ~/.claude/.credentials.json → five-hour, weekly (all models) and every model-scoped
-    weekly limit (Fable today). If that call is impossible, it falls back to the host's last native rate-limit frame
+    Code's own OAuth token from the SELECTED account's login folder (~/.claude for the default account, or the
+    account's own CLAUDE_CONFIG_DIR) → five-hour, weekly (all models) and every model-scoped weekly limit (Fable
+    today). Every reading names the account it belongs to (label, epoch and a stable login identity, never the token).
+    If that call is impossible, it falls back to the host's newest native rate-limit frame for that SAME account
     (oc_backend.quota_line: five-hour and seven-day only, no Fable). Banked limit resets come from a second GET,
     ?cedar_ember=1&skip_spend=1, sent with Claude Code's CLI User-Agent (any other agent is refused as "surface").
+    An old account's cached frame never describes the account Dan just switched to; with no frame for it yet the
+    quota is unknown, not the other account's.
   • ChatGPT plan: GET https://chatgpt.com/backend-api/wham/usage with ~/.codex/auth.json. Its access token renews
     automatically within five minutes of expiry (or once on HTTP 401), using Codex's OAuth refresh flow. The complete
     Codex-format file is replaced atomically, with a private auth.json.usage.bak backup. OpenCode's credentials are
@@ -49,7 +53,9 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
+import oc_backend  # the Claude account selector (label/config dir/epoch/identity) and the host frame fallback
+
+CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_RESETS_URL = CLAUDE_USAGE_URL + "?cedar_ember=1&skip_spend=1"  # banked limit resets ("cedar_ember"), [ap:9YSIGI]
@@ -295,21 +301,32 @@ def _claude_resets(data: Any, now: float) -> tuple[list[dict] | None, str | None
 #   id=oc-usage@claude_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads Claude Max quota (five-hour, weekly, model-scoped weekly) with Claude Code's OAuth token; a second GET (?cedar_ember=1, Claude Code's CLI User-Agent) lists banked limit resets as reset_credits, None with reset_credits_error when unreadable (surface refusal, malformed, HTTP failure) and never spoiling the quota reading; never prints the token.,
+#   comment=Reads Claude Max quota (five-hour, weekly, model-scoped weekly) with the SELECTED account's own Claude Code OAuth token (its config dir's .credentials.json, never renewed here), labelling every reading with that account's label/epoch/identity; a second GET (?cedar_ember=1, Claude Code's CLI User-Agent) lists banked limit resets as reset_credits, None with reset_credits_error when unreadable (surface refusal, malformed, HTTP failure) and never spoiling the quota reading; never prints the token.,
 # ]
-def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS, now: float | None = None,
-                 cli_version: str | None = None) -> dict:
-    """{"ok": True, plan, windows: [{label, percent, resets_at}], opus_separate, reset_credits} or {"ok": False, "error": …}."""
+def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: float | None = None,
+                 cli_version: str | None = None, account: dict | None = None) -> dict:
+    """{"ok": True, plan, windows: [{label, percent, resets_at}], opus_separate, reset_credits, account} or
+    {"ok": False, "error": …, "account"}. `creds_path` overrides the selected account's login (tests); `account`
+    pins the selector's record. Every reading says which account it belongs to."""
     now = time.time() if now is None else now
+    missing_account = {"label": None, "epoch": None, "identity": None}
     try:
-        oauth = json.loads(creds_path.read_text())["claudeAiOauth"]
+        selected = oc_backend.selected_account() if account is None else account
+        summary = oc_backend.account_summary(selected)
+        path = Path(creds_path) if creds_path is not None else oc_backend.credentials_path(selected)
+    except Exception as e:  # noqa: BLE001 - a selector failure is a failed reading, never another account's reading
+        detail = (str(e) if isinstance(e, oc_backend.SeatError)
+                  else f"cannot read the selected Claude account ({type(e).__name__})")
+        return {"ok": False, "error": detail, "account": missing_account}
+    try:
+        oauth = json.loads(path.read_text())["claudeAiOauth"]
         token = oauth["accessToken"]
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"no Claude Code login in {creds_path} ({type(e).__name__})"}
+        return {"ok": False, "error": f"no Claude Code login in {path} ({type(e).__name__})", "account": summary}
     expires = oauth.get("expiresAt")
     if isinstance(expires, (int, float)) and expires / 1000 <= now:
         return {"ok": False, "error": f"Claude Code's OAuth token expired at {when(expires / 1000)} "
-                                      "(Claude Code renews it on its next call)"}
+                                      "(Claude Code renews it on its next call)", "account": summary}
     headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
                "Accept": "application/json", "Content-Type": "application/json"}
     try:  # banked resets: their own GET (skip_spend omits the spend ledger the quota read keeps); the CLI's agent
@@ -321,7 +338,7 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS
     try:
         data = fetch(CLAUDE_USAGE_URL, {**headers, "User-Agent": "claude-code/2.1"})
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"usage endpoint: {e}", **banked}
+        return {"ok": False, "error": f"usage endpoint: {e}", "account": summary, **banked}
     windows = []
     shares = {s.get("limit_index"): s for s in data.get("weekly_scoped_shares") or [] if isinstance(s, dict)}
     for i, lim in enumerate(data.get("limits") or []):
@@ -353,14 +370,17 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path = CLAUDE_CREDENTIALS
     opus_scoped = any("opus" in w["label"].lower() for w in windows)
     return {"ok": True, "plan": oauth.get("rateLimitTier") or oauth.get("subscriptionType"), "windows": windows,
             "opus_separate": bool(data.get("seven_day_opus")) or opus_scoped,
-            "extra_usage_enabled": bool((data.get("extra_usage") or {}).get("is_enabled")), **banked}
+            "extra_usage_enabled": bool((data.get("extra_usage") or {}).get("is_enabled")), "account": summary,
+            **banked}
 
 
-def claude_frame_line() -> str | None:
-    """Fallback: the host's last native rate-limit frame (no Fable). None when the host is unreachable."""
+def claude_frame_line(rows: list[dict] | None = None, account: dict | None = None) -> str | None:
+    """Fallback: the host's newest native rate-limit frame for the SELECTED account (no Fable), or None when the host
+    is unreachable. Frames of the account Dan switched away from are never printed as the current quota."""
     try:
         from oc_backend import connect, quota_line, quota_snapshot
-        return quota_line(quota_snapshot(connect(require_seats=False).call("list")))
+        rows = connect(require_seats=False).call("list") if rows is None else rows
+        return quota_line(quota_snapshot(rows, account=account))
     except Exception:  # noqa: BLE001
         return None
 
@@ -540,10 +560,16 @@ def _banked_line(credits: list[dict]) -> str:
     return f"   banked resets {total:>3}   next expires {_exp(credits[0])}" + (f"  (then {rest})" if rest else "")
 
 
+def _account_tail(reading: dict) -> str:
+    """' · account work (login 1a2b3c4d, epoch 2)' — every Claude reading says whose quota it is."""
+    account = reading.get("account") if isinstance(reading.get("account"), dict) else None
+    return f" · account {oc_backend.account_text(account)}" if account else ""
+
+
 def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[str]:
     lines = []
     if claude.get("ok"):
-        lines.append(f"🔋 Claude Max ({claude.get('plan') or '?'})")
+        lines.append(f"🔋 Claude Max ({claude.get('plan') or '?'})" + _account_tail(claude))
         for w in claude["windows"]:
             tail = ""
             if w.get("allowance_percent_of_weekly") is not None:
@@ -553,7 +579,7 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
         if not claude.get("opus_separate"):
             lines.append("   Opus: no separate limit (it draws on the weekly total)")
     else:
-        lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}")
+        lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}" + _account_tail(claude))
         if frame_line:
             lines.append(f"   last host frame (no Fable limit): {frame_line}")
     if isinstance(claude.get("reset_credits"), list):
@@ -596,7 +622,7 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc.sh usage`: Claude Max OAuth quota with frame fallback and ChatGPT wham quota with automatic Codex renewal and explicit source/age or stale snapshot, each with its banked resets line; --json and --refresh-codex; never prints tokens or changes OpenCode credentials.,
+#   comment=`oc.sh usage`: Claude Max OAuth quota from the SELECTED account's own login, labelled with its label/epoch/identity and falling back only to that account's host frame, plus ChatGPT wham quota with automatic Codex renewal and explicit source/age or stale snapshot, each with its banked resets line; --json and --refresh-codex; never prints tokens or changes OpenCode credentials.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
