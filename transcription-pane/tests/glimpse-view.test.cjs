@@ -38,10 +38,10 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;
-  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[]},pending=[];
+  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],meta:[],lb:[]},pending=[];
   // The Dock list's re-read (the full-screen picker's switches) and the ancestors read: replies the test controls.
   let docksReply=body=>({status:200,body:{schemaVersion:1,...body,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views Dock',favorite:true,local:false,depth:0},
     {handle:'loc-1',name:'Local child',favorite:false,local:true,depth:1},{handle:'all-1',name:'Plain Dock',favorite:false,local:false,depth:0}],errors:[]}});
@@ -56,6 +56,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     if(url==='/api/glimpse/cache-refresh')return respond(200,{schemaVersion:1,attemptedAt:'a',completedAt:'2026-10-22T07:50:03Z'});
     if(url==='/api/glimpse/docks'){const body=JSON.parse(options.body);log.docks.push(body);const r=await docksReply(body);return respond(r.status,r.body);}
     if(url==='/api/glimpse/ancestors'){const body=JSON.parse(options.body);log.ancestors.push(body);const r=await ancestorsReply(body);return respond(r.status,r.body);}
+    if(url==='/api/files/meta'){const body=JSON.parse(options.body);log.meta.push(body);const r=meta?meta(body):{status:200,body:{schemaVersion:1,files:body.paths.map(path=>({path,exists:true,width:1500,height:950}))}};return respond(r.status,r.body);}
     if(String(url).startsWith('/nexus-md/'))return respond(404,{schemaVersion:1,status:'request',error:'Missing NEXUS asset glimpse-md-render.js in checkout /x; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane'});
     throw new Error('unexpected request '+url);
   };
@@ -70,12 +71,12 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
       rows.forEach((row,i)=>{if(opts.sortBy!=='none'&&i%3===0){const sep=new El(null);sep.daysep=true;container.children.push(sep);}
         const el=new El(null);el.rowIndex=i;el.click=()=>{opts.onClick(i,{type:'click'});container.focus();};row._rowEl=el;container.children.push(el);});}}:{})});
   const document={getElementById:el,createElement:tag=>new El(null,tag),createDocumentFragment:()=>Object.assign(new El(null),{fragment:true}),
-    body:new El('body'),execCommand:()=>false};
+    body:new El('body'),execCommand:()=>false,documentElement:{clientHeight:800,dataset:{}}};
   const win={document,fetch,console,setTimeout,clearTimeout,performance,Promise,JSON,Number,Math,Date,Object,String,Array,RegExp,Error,Set,Map,
     navigator:{clipboard:{writeText:t=>{log.clipboard.push(t);return Promise.resolve();}}},
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
-    marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{}),...(storage?{localStorage:storage}:{})};
-  win.window=win;win.globalThis=win;win.parent=embedded?{}:win;
+    marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{}),...(storage?{localStorage:storage}:{}),...(lightbox?{GlimpseLightbox:lightbox(log)}:{})};
+  win.window=win;win.globalThis=win;win.parent=embedded?(around||{}):win;
   prep?.(el);
   vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(pickersSource,win);vm.runInContext(source,win);
   return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},setDocks:f=>{docksReply=f;},setAncestors:f=>{ancestorsReply=f;},
@@ -808,4 +809,68 @@ test('the page carries the dividers, the archives switch and line, both sheets a
   assert.match(css,/#g-rows \{ max-height: var\(--g-rows-max, 34vh\);/);
   assert.match(pageHtml,/<section id="g-psheet" class="g-sheet g-sheet-full"[^>]*data-opc-no-handles hidden>/);
   assert.doesNotMatch(pageHtml.match(/<section id="g-anc"[^>]*>/)[0],/data-opc-no-handles/,'handles in the chain are live');
+});
+
+// ---- images: the lightbox module (a recording stand-in here; glimpse-lightbox.html runs the real one with PhotoSwipe)
+function lightboxStub({imageOnly=true,groups}={}){
+  const two=groups||[{label:'Opus',heading:'Opus · O',images:[{path:'/mnt/e/o/a.png',src:'/mnt/e/o/a.png',mapped:'/files/mnt/e/o/a.png'},{path:'/mnt/e/o/b.png'}]},
+    {label:'Fable',heading:'Fable · F',images:[{path:'/mnt/e/f/c.png'},{src:'https://e.com/r.png',mapped:'https://e.com/r.png',path:null}]}];
+  return log=>Object.freeze({
+    mapImages:(root,mapSrc)=>{log.lb.push(['map',mapSrc('/mnt/e/My Shots/a#1?.png')]);return 1;},
+    sheets:()=>{log.lb.push(['sheets']);return 1;},
+    collect:()=>{log.lb.push(['collect']);return JSON.parse(JSON.stringify(two));},
+    imageOnly:()=>imageOnly,
+    applySizes:(root,lookup)=>log.lb.push(['sizes',lookup('/mnt/e/o/a.png')?.width??null]),
+    wire:(container,options)=>{log.lb.push(['wire',container.id]);log.onOpen=options.onOpen;},
+    open:(groups,options)=>{log.lb.push(['open',options.start,groups.length,options.sizes(groups[0].images[0])?.width??null]);options.onImmersive(true);
+      const c={on:true,isOpen:()=>c.on,close:()=>{if(!c.on)return;c.on=false;log.lb.push(['close']);options.onImmersive(false);options.onClose(0,null);},
+        goTo:i=>log.lb.push(['goTo',i]),refresh:()=>log.lb.push(['refresh'])};log.controller=c;return c;}});
+}
+
+test('a gallery: local paths map to /files/ (each segment encoded), one meta read, the lightbox opens by itself once, immersive on /m',async()=>{
+  const immersive=[],p=page({lightbox:lightboxStub(),embedded:true,narrow:true,around:{opcViewImmersive:on=>immersive.push(on)}});await flush();
+  assert.deepEqual(p.log.lb,[['wire','g-doc']]);
+  p.el('g-handle').value='[ap:PZNQ9J]';p.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.deepEqual(p.log.lb.slice(1,4),[['map','/files/mnt/e/My%20Shots/a%231%3F.png'],['sheets'],['collect']]);
+  assert.deepEqual(p.log.meta,[{paths:['/mnt/e/o/a.png','/mnt/e/o/b.png','/mnt/e/f/c.png']}],'one call, local paths only, each once');
+  assert.deepEqual(p.log.lb.filter(e=>e[0]==='open'),[['open',0,2,1500]],'opened at the first image, sized from the meta reply');
+  assert.deepEqual(immersive,[true],'the phone page is asked for the whole screen');
+  assert.equal(p.el('g-images').hidden,false);assert.equal(p.el('g-images-text').textContent,'4 images · 2 groups');
+  // Back (the lightbox closes): the page gets its screen back; Refresh of the same gallery stays on its contact sheet
+  p.log.controller.close();assert.deepEqual(immersive,[true,false]);
+  p.el('g-refresh').click();await flush();await flush();
+  assert.equal(p.log.lb.filter(e=>e[0]==='open').length,1,'Refresh never reopens it');
+  assert.equal(p.log.meta.length,2,'a fresh reply reads every size again (a regenerated screenshot)');
+  // a tap on an image (wire's onOpen) or the chip opens it there; an open lightbox just moves
+  p.log.onOpen(3);assert.deepEqual(p.log.lb.filter(e=>e[0]==='open').at(-1),['open',3,2,1500]);
+  p.el('g-images-open').click();assert.deepEqual(p.log.lb.at(-1),['goTo',0]);
+  // a new document closes the open lightbox first; being a gallery too, it opens by itself again
+  p.el('g-handle').value='[ap:OTHER1]';p.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.deepEqual(p.log.lb.filter(e=>e[0]==='close'||e[0]==='open').map(e=>e[0]),['open','close','open','close','open']);
+});
+
+test('a document with images and prose: the chip and taps open it, nothing opens by itself; Source shows no images',async()=>{
+  const p=page({lightbox:lightboxStub({imageOnly:false}),narrow:false});await flush();
+  p.el('g-handle').value='[ap:MIXED1]';p.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.equal(p.log.lb.filter(e=>e[0]==='open').length,0);
+  assert.equal(p.el('g-images-text').textContent,'4 images · 2 groups');
+  p.el('g-images-open').click();assert.deepEqual(p.log.lb.at(-1),['open',0,2,1500]);
+  p.log.controller.close();
+  p.el('g-source').click();await flush();
+  assert.equal(p.el('g-images').hidden,true,'Source: no images, no chip');
+  assert.equal(p.log.lb.filter(e=>e[0]==='map').length,1,'Source is never mapped');
+  p.el('g-rendered').click();await flush();
+  assert.equal(p.el('g-images').hidden,false);
+  assert.equal(p.log.meta.length,1,'repainting the same document reads no size twice');
+});
+
+test('a failed meta read still opens the gallery (each image measured once loaded); hidden View opens nothing',async()=>{
+  const p=page({lightbox:lightboxStub(),meta:()=>({status:404,body:{error:'unknown'}})});await flush();
+  p.el('g-handle').value='[ap:PZNQ9J]';p.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.deepEqual(p.log.lb.filter(e=>e[0]==='open'),[['open',0,2,null]]);
+  const hidden=page({lightbox:lightboxStub()});await flush();
+  hidden.win.document.documentElement.clientHeight=0;  // the /m View tab not on screen (its frame display:none)
+  hidden.el('g-handle').value='[ap:PZNQ9J]';hidden.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.equal(hidden.log.lb.filter(e=>e[0]==='open').length,0);
+  assert.equal(hidden.el('g-images').hidden,false,'the chip still offers it');
 });

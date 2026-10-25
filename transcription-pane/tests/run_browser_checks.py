@@ -21,7 +21,7 @@ import uuid
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
           'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-glare', 'opencode-conversations',
-          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'desktop-view', 'phone-caret')
+          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop')
 # Suites that need a real (trusted) input event run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 TAP_SUITES = ('phone-caret',)
 
@@ -49,14 +49,22 @@ def check_nexus_md():
     return root
 
 
+LIGHTBOX_FILES = Path(__file__).resolve().parent / 'fixtures' / 'lightbox'
+LIGHTBOX_ROOT = '/files/mnt/z/lightbox-fixture/'  # the lightbox fixture's images, as the pane's /files/ route names them
+
+
 class NexusMdAlias:
-    """Serve /nexus-md/<file> as the exact bytes of the configured NEXUS checkout (never a checked-in copy)."""
+    """Serve /nexus-md/<file> as the exact bytes of the configured NEXUS checkout (never a checked-in copy), and the
+    lightbox fixture's images at /files/mnt/z/lightbox-fixture/… (test-only: the pane's real /files/ route is server.py's)."""
     def translate_path(self, path):
         clean = urlsplit(path).path
         if clean.startswith('/nexus-md/'):
             root = nexus_md_root()
             target = (root / unquote(clean[len('/nexus-md/'):])).resolve()
             return str(target) if root in target.parents else str(root / 'not-allowed')
+        if clean.startswith(LIGHTBOX_ROOT):
+            target = (LIGHTBOX_FILES / unquote(clean[len(LIGHTBOX_ROOT):])).resolve()
+            return str(target) if LIGHTBOX_FILES in target.parents else str(LIGHTBOX_FILES / 'not-allowed')
         return super().translate_path(path)
 
 

@@ -114,3 +114,8 @@
 /* The Controls bar: still thin, but readable in the sun. */
 :root[data-glare="on"] #g-ctl-toggle { color: #d3dae5; font-size: 13.5px; }
 :root[data-glare="on"] #g-ctl-toggle::after { background: #8796ad; }
+/* The images: the contact sheet's captions, and the lightbox's caption, file line and position (glimpse-lightbox.css). */
+:root[data-glare="on"] #g-doc .glimpse-lb-tile figcaption { color: #fff; }
+:root[data-glare="on"] .glimpse-lb :is(.glimpse-lb-caption) { font-size: 17px; color: #fff; }
+:root[data-glare="on"] .glimpse-lb :is(.glimpse-lb-title, .glimpse-lb-file, .glimpse-lb-wait) { font-size: 14.5px; color: #f1f4f9; }
+:root[data-glare="on"] .glimpse-lb :is(.glimpse-lb-pos, .glimpse-lb-chip) { font-size: 16px; }

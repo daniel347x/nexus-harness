@@ -12,7 +12,10 @@ const glimpseView = (() => {
   const $ = id => document.getElementById('g-' + id);
   const state = {view: 'rendered', how: 'node', specKind: 'parcel', headingsChoice: null, selection: null, current: null, held: null,
     error: null, seq: 0, busy: false, find: {query: '', regex: null, error: '', count: 0, current: -1},
-    painted: '', paintMs: 0, rest: null, total: 0, mountToken: null, catalog: null, rowsAll: false};
+    painted: '', paintMs: 0, rest: null, total: 0, mountToken: null, catalog: null, rowsAll: false,
+    // the rendered document's images (GlimpseLightbox.collect's groups), whether it is a gallery, what /api/files/meta said
+    // of each local path, and the open lightbox
+    images: null, imageOnly: false, imagesUnavailable: false, imageMeta: new Map(), lightbox: null};
   let history = null;  // view-history.js, created at start
   const fmt = n => Number(n || 0).toLocaleString('en-US');
   const clock = iso => { const t = new Date(iso); return Number.isNaN(t.getTime()) ? String(iso) : t.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}); };
@@ -69,7 +72,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The View page's one render request (a choice, an option, Full, Refresh, a row tap or the archives switch): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows, include_archives only when switched on (never the cache refresh); the newest request wins (an older reply is dropped), a success holds the exact Markdown with the daemon's rows, render spec, status lines (notices, shown as status, never in the Markdown) and how many archived subtrees were left out, from that one reply, and paints document and row list, a failure keeps the last document and list labelled last successful with the error in plain words.,
+  //   comment=The View page's one render request (a choice, an option, Full, Refresh, a row tap or the archives switch): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows, include_archives only when switched on (never the cache refresh); the newest request wins (an older reply is dropped), a success holds the exact Markdown with the daemon's rows, render spec, status lines (notices, shown as status, never in the Markdown) and how many archived subtrees were left out, from that one reply, and paints document and row list (an open lightbox closes first); a new document that is nothing but images opens straight into the lightbox (autoOpen; Refresh and option changes of a gallery already shown do not), a failure keeps the last document and list labelled last successful with the error in plain words.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     const seq = ++state.seq;
@@ -96,13 +99,17 @@ const glimpseView = (() => {
     held.view = selection.view || held.request.options || {};
     held.archives = held.request.options?.include_archives === true;
     held.archivesLeftOut = held.archives ? 0 : archivesLeftOut(data, held.notices);
+    // The same gallery again (Refresh, the archives switch) stays on its contact sheet; a new one opens by itself.
+    const shownAgain = state.held?.selection === selection && (state.images?.length || 0) > 0;
     state.held = held; state.error = null; state.busy = false;
     if (selection.entry) history?.rendered(selection.entry, held);
     if (data.markdown.length > 512 * 1024) { note('Painting ' + fmt(data.bytes) + ' bytes…'); await pause(); if (seq !== state.seq) return false; }
     note('');
     $('doc').dataset.busy = 'false'; $('rows').dataset.busy = 'false';
     $('scroll').scrollTop = 0; $('scroll').scrollLeft = 0;
-    paintHeld();
+    state.lightbox?.close();
+    const sized = paintHeld(true);
+    if (!shownAgain) void autoOpen(seq, sized);
     paintRows(!!selection.base);  // a tap keeps the list where it was; a new document starts it at the top
     $('pick').open = false;  // the chooser folds to its one-line summary (the current document); a tap reopens it
     return true;
@@ -145,19 +152,20 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpsePaint,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paints the held Markdown through GlimpseMd.toHtml (Rendered, or Source with the shared find marks and count; a raw_text spec as plain text) and puts that exact HTML in the document; a document past 200 top-level blocks mounts its first 200 with a counted Show all, never cutting the held Markdown. The row list is not repainted here (paintRows, once per reply).,
+  //   comment=Paints the held Markdown through GlimpseMd.toHtml (Rendered, or Source with the shared find marks and count; a raw_text spec as plain text) and mounts that HTML from an inert parse: in Rendered its local image paths become /files/ URLs before any request, paragraphs of images become contact sheets and the images are collected in heading groups for the lightbox (prepareImages); a document past 200 top-level blocks mounts its first 200 with a counted Show all, never cutting the held Markdown. Returns the read of the images' sizes (readImageMeta; every path on a fresh reply, else only unknown ones). The row list is not repainted here (paintRows, once per reply).,
   // ]
-  function paintHeld() {
+  function paintHeld(fresh = false) {
     const held = state.held, doc = $('doc');
-    if (!held) return;
-    if (!globalThis.GlimpseMd) { doc.textContent = 'Cannot paint: the shared renderer did not load (see above). Copy MD still copies the Markdown.'; showStatus(); return; }
+    if (!held) return Promise.resolve(false);
+    if (!globalThis.GlimpseMd) { doc.textContent = 'Cannot paint: the shared renderer did not load (see above). Copy MD still copies the Markdown.'; showStatus(); return Promise.resolve(false); }
     const started = performance.now();
     const html = GlimpseMd.toHtml(held.markdown, {view: state.view, contentFormat: contentFormat(held), findRegex: state.find.regex,
       onSearchState: s => { state.find.count = s.count; state.find.current = s.current; }});
     state.painted = html;
     mountHtml(html);
     state.paintMs = Math.round(performance.now() - started);
-    showFind(); showStatus();
+    showFind(); showStatus(); showImages();
+    return readImageMeta(fresh);
   }
   function take(holder, count) {
     const part = document.createDocumentFragment(); let n = 0;
@@ -165,13 +173,94 @@ const glimpseView = (() => {
     return part;
   }
   function mountHtml(html) {
-    const doc = $('doc'), holder = document.createElement('div');
+    const doc = $('doc'), parse = document.createElement('template');
     state.mountToken = {};  // stops an unfinished Show all of the previous paint
-    holder.innerHTML = html;
+    // An inert parse (a template's content): nothing in it loads until it is mounted, so no image is ever requested at
+    // the raw path its note names.
+    parse.innerHTML = html;
+    const holder = parse.content || parse;
+    prepareImages(holder);
     state.total = holder.children.length;
     doc.replaceChildren(take(holder, BOUND));
     state.rest = holder.firstChild ? holder : null;
     showMore();
+  }
+
+  // ---- images: the lightbox module beside the shared renderer (GlimpseLightbox, /nexus-md/glimpse-lightbox.js, with the
+  // vendored PhotoSwipe) maps, groups and shows them; this page supplies the /files/ URLs, the sizes and the chip
+  const lightboxApi = () => globalThis.GlimpseLightbox || null;
+  const filesUrl = path => '/files' + path.split('/').map(encodeURIComponent).join('/');
+  // The whole document (the part past the 200-block bound included), before it goes live: local paths to /files/…,
+  // contact sheets, the heading groups, and whether it is nothing but images. Source and raw_text show no images.
+  function prepareImages(holder) {
+    const lb = lightboxApi();
+    state.images = null; state.imageOnly = false; state.imagesUnavailable = false;
+    if (state.view !== 'rendered' || !state.held || contentFormat(state.held) !== 'markdown') return;
+    if (!lb) { state.imagesUnavailable = !!holder.querySelector?.('img'); return; }
+    lb.mapImages(holder, filesUrl);
+    lb.sheets(holder);
+    state.images = lb.collect(holder);
+    state.imageOnly = state.images.length > 0 && lb.imageOnly(holder);
+    if (state.imageMeta.size) lb.applySizes(holder, path => state.imageMeta.get(path));
+  }
+  const imageCount = () => (state.images || []).reduce((n, group) => n + group.images.length, 0);
+  // The chip beside the status lines (never folded with the Controls): 🖼️ 145 images · 3 groups; a tap opens the lightbox.
+  function showImages() {
+    const count = imageCount(), groups = state.images?.length || 0;
+    $('images').hidden = !count && !state.imagesUnavailable;
+    $('images-open').hidden = !count;
+    $('images-text').textContent = count ? fmt(count) + (count === 1 ? ' image' : ' images') + (groups > 1 ? ' · ' + fmt(groups) + ' groups' : '') : '';
+    $('images-note').textContent = state.imagesUnavailable ? '🖼️ The image lightbox did not load (/nexus-md/glimpse-lightbox.js): the pane server needs its restart once.' : '';
+  }
+  // Each local image's existence and size (POST /api/files/meta, one call per document): sizes the lightbox before a
+  // slide opens and turns a missing file into a labelled tile. A failed read leaves the lightbox to measure each image.
+  async function readImageMeta(all) {
+    const paths = [...new Set((state.images || []).flatMap(group => group.images.map(image => image.path)).filter(Boolean))]
+      .filter(path => all || !state.imageMeta.has(path));
+    if (!paths.length) return true;
+    try {
+      const response = await fetch('/api/files/meta', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({paths})});
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !Array.isArray(data?.files)) return false;
+      for (const row of data.files) if (row && typeof row.path === 'string') state.imageMeta.set(row.path, row);
+    } catch (_) { return false; }
+    const lb = lightboxApi(), lookup = path => state.imageMeta.get(path);
+    lb?.applySizes($('doc'), lookup);
+    if (state.rest) lb?.applySizes(state.rest, lookup);
+    state.lightbox?.refresh();
+    return true;
+  }
+  // A new document that is nothing but images (a gallery) opens straight into the lightbox, once its sizes are in (or
+  // after a moment without them); Back then lands on its contact sheet. Not while this page is out of sight.
+  async function autoOpen(seq, sized) {
+    if (!state.imageOnly || state.view !== 'rendered') return false;
+    await Promise.race([sized, new Promise(resolve => setTimeout(resolve, 1500))]);
+    const visible = !document.hidden && (document.documentElement?.clientHeight || 0) > 0;
+    if (seq !== state.seq || !state.imageOnly || state.lightbox?.isOpen() || !visible) return false;
+    return openLightbox(0);
+  }
+  // @beacon[
+  //   id=opc-pane@glimpseOpenLightbox,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Opens View's image lightbox (GlimpseLightbox.open, PhotoSwipe) at image index on the document's collected groups as one sequence (from the chip, a tap on an image or tile, or a gallery's automatic opening), sized from /api/files/meta; on /m it asks the page around for the whole screen (opcViewImmersive true, then false), Back closes it (its own history entry) and the last image seen is scrolled into view on the contact sheet; an open lightbox just moves there. Without the library it says so.,
+  // ]
+  function openLightbox(index = 0) {
+    const lb = lightboxApi(), groups = state.images;
+    if (!lb || !groups?.length) return false;
+    if (state.lightbox?.isOpen()) { state.lightbox.goTo(index); return true; }
+    const immersive = aroundFn('opcViewImmersive');
+    state.lightbox = lb.open(groups, {start: index, sizes: image => (image.path ? state.imageMeta.get(image.path) : null),
+      onImmersive: on => immersive?.(on), onClose: (_last, image) => revealImage(image)});
+    if (!state.lightbox) note('The image lightbox could not open: its library (/nexus-md/photoswipe/photoswipe.umd.min.js) did not load; the pane server needs its restart once.', true);
+    return !!state.lightbox;
+  }
+  // Back on the contact sheet, the last image seen is on screen (scrolled inside the document only, never the page).
+  function revealImage(image) {
+    const el = image?.element, box = $('scroll');
+    if (!el?.isConnected || !box.contains?.(el)) return;
+    const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+    if (r.top < b.top || r.bottom > b.bottom) box.scrollTop += r.top - b.top - (box.clientHeight - r.height) / 2;
   }
   async function showAll() {
     const token = state.mountToken, doc = $('doc');
@@ -715,7 +804,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all, and the images (a tap on one opens the lightbox there, the 🖼️ chip at the first); a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -765,6 +854,9 @@ const glimpseView = (() => {
     $('docks-local').addEventListener('change', () => void setDockList('local', $('docks-local').checked));
     $('groups-open').addEventListener('change', () => { sheet.expandAll = $('groups-open').checked; paintSheet(); });
     // Where the node on screen lives
+    // Images: a tap on one (or its tile) opens the lightbox there, the chip at the first; a broken one becomes a labelled tile
+    lightboxApi()?.wire($('doc'), {onOpen: index => openLightbox(index)});
+    $('images-open').addEventListener('click', () => openLightbox(0));
     $('where').addEventListener('click', () => void showAncestors());
     $('anc-close').addEventListener('click', closeAncestors);
     $('anc-copy').addEventListener('click', copyAncestors);
@@ -783,7 +875,7 @@ const glimpseView = (() => {
   }
   return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
-    nodeHandle, applySplits, history: () => history, BOUND, BATCH, ROW_BOUND};
+    nodeHandle, applySplits, openLightbox, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;
 globalThis.opcOpenInView = (handle, context) => glimpseView.openFromPage(handle, context);  // a handle tapped on this page: an entry, or a new root from the pop-up

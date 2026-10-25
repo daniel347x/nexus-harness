@@ -15,10 +15,16 @@
     document.documentElement.setAttribute('data-view-embed', viewEmbed);
     window.glimpseAssetFailures = [];
     function glimpseAssetFailed(node) { window.glimpseAssetFailures.push(node.getAttribute('src') || node.getAttribute('href')); }
+    // The image lightbox (beside the renderer) is optional to painting: without it a document still renders, and a
+    // document with images says the lightbox did not load.
+    window.glimpseLightboxFailures = [];
+    function glimpseLightboxFailed(node) { window.glimpseLightboxFailures.push(node.getAttribute('src') || node.getAttribute('href')); }
   </script>
   <link rel="stylesheet" href="/nexus-md/katex/katex.min.css" onerror="glimpseAssetFailed(this)">
   <link rel="stylesheet" href="/nexus-md/katex-overrides.css" onerror="glimpseAssetFailed(this)">
   <link rel="stylesheet" href="/nexus-md/glimpse-md-render.css" onerror="glimpseAssetFailed(this)">
+  <link rel="stylesheet" href="/nexus-md/photoswipe/photoswipe.css" onerror="glimpseLightboxFailed(this)">
+  <link rel="stylesheet" href="/nexus-md/glimpse-lightbox.css" onerror="glimpseLightboxFailed(this)">
   <link rel="stylesheet" href="/glimpse.css">
   <link rel="stylesheet" href="/glare.css">
   <script src="/glare.js"></script>
@@ -116,6 +122,8 @@
          errors and short notes. -->
     <div id="g-status" role="status" aria-live="polite">
       <div id="g-compact" hidden><span id="g-compact-text"></span> <button id="g-full" type="button">Full</button></div>
+      <!-- The document's images: 🖼️ 145 images · 3 groups; a tap opens the lightbox (a tap on any image opens it there). -->
+      <div id="g-images" hidden><button id="g-images-open" type="button" title="Look at the images full screen: swipe, pinch or double-tap to zoom, the groups on top">🖼️ <span id="g-images-text"></span></button><span id="g-images-note"></span></div>
       <div id="g-error" hidden></div>
       <!-- The daemon's own status lines for this document (an archived node, a corrected handle, archives left out). -->
       <div id="g-notices" hidden></div>
@@ -186,6 +194,8 @@
   <script src="/nexus-md/katex/katex.min.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/marked-katex-init.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/glimpse-md-render.js" onerror="glimpseAssetFailed(this)"></script>
+  <script src="/nexus-md/photoswipe/photoswipe.umd.min.js" onerror="glimpseLightboxFailed(this)"></script>
+  <script src="/nexus-md/glimpse-lightbox.js" onerror="glimpseLightboxFailed(this)"></script>
   <script src="/view-history.js"></script>
   <script src="/view-pickers.js"></script>
   <script src="/glimpse.js" onerror="const a=document.getElementById('g-assets');a.hidden=false;a.textContent='The View page script did not load: /glimpse.js (reload the page; the pane serves it from transcription-pane/static)'"></script>

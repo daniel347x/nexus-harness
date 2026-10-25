@@ -2276,7 +2276,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMaximize,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view, its keyboard shell back at home when the text box still has the keyboard. The maximized text box scrolls as a panel (a runway below its buttons) and has a thumb margin beside the editor: a drag there scrolls, a tap blurs the editor (the escape from the iPad's floating keyboard bar).,
+  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view, its keyboard shell back at home when the text box still has the keyboard. The maximized text box scrolls as a panel (a runway below its buttons) and has a thumb margin beside the editor: a drag there scrolls, a tap blurs the editor (the escape from the iPad's floating keyboard bar). 'glimpse' (no button) is View's frame over the whole screen, edge to edge, while its image lightbox is open (opcViewImmersive).,
   // ]
   function setMaximized(kind) {
     const previous=state.maximized;
@@ -2288,6 +2288,7 @@ const phoneManager = (() => {
       $(panels[name]).classList.toggle('m-maximized-panel',on); button.innerHTML=on ? RESTORE : MAXIMIZE;
       button.setAttribute('aria-pressed',String(on)); button.setAttribute('aria-label',label); button.title=label;
     }
+    $('glimpse').classList.toggle('m-maximized-panel',kind === 'glimpse');
     if (kind !== 'draft') $('composer').scrollTop=0;
     updatePhoneViewport();
     // Maximizing never opens the keyboard by itself; tap into the text to type.
@@ -2298,6 +2299,13 @@ const phoneManager = (() => {
       if (state.follow) { const n=$('conversation'); n.scrollTop=n.scrollHeight; }
       if (previous && !state.maximized) window.scrollTo(0,state.normalScroll || 0);
     });
+  }
+  // View's image lightbox asks for the whole screen while it is open (its frame calls parent.opcViewImmersive): the top bar
+  // and the tab row go away, and come back when it closes. Only while View is the tab on screen.
+  function phoneViewImmersive(on) {
+    if (on) { if (state.view === 'glimpse' && state.maximized !== 'glimpse') setMaximized('glimpse'); }
+    else if (state.maximized === 'glimpse') setMaximized(null);
+    return state.maximized === 'glimpse';
   }
   // @beacon[
   //   id=opc-pane@phonePaste,
@@ -2437,7 +2445,7 @@ const phoneManager = (() => {
     paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
-    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,state};
+    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,viewImmersive:phoneViewImmersive,state};
 })();
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame
 // passes its own origin.
@@ -2447,5 +2455,7 @@ globalThis.opcOpenInView=(handle,origin)=>phoneManager.openInView(handle,origin?
 globalThis.opcProgramPosition=(handle,active)=>phoneManager.programPosition(handle,active);
 globalThis.opcRevealSession=key=>phoneManager.revealSession(key);
 globalThis.opcShowTurn=turn=>phoneManager.showTurn(turn);
+// View's image lightbox (its frame): the whole screen while it is open.
+globalThis.opcViewImmersive=on=>phoneManager.viewImmersive(!!on);
 
 phoneManager.start();

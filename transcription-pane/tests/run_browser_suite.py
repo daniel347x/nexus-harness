@@ -29,7 +29,7 @@ def main():
     receipt = args.receipt_dir.resolve()
     receipt.relative_to(repo / 'tmp')
     receipt.mkdir(parents=True, exist_ok=True)
-    if 'glimpse-view' in args.suites:
+    if {'glimpse-view', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop'} & set(args.suites):
         check_nexus_md()
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(FixtureFiles, directory=str(repo)))
     threading.Thread(target=server.serve_forever, daemon=True).start()

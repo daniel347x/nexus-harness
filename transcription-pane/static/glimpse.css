@@ -128,6 +128,12 @@ html[data-glare-follow] .g-picker { margin-inline: -7px; }
 #g-compact { display: flex; align-items: center; gap: 8px; padding: 3px 4px 3px 10px; border-radius: 8px; background: var(--running-bg); color: var(--running-text); }
 #g-compact-text { flex: 1; min-width: 0; }
 #g-full { flex: 0 0 auto; min-height: 40px; padding: 4px 16px; border-color: #e9c479; background: #4a3a10; color: #fff; font-weight: 600; }
+/* The document's images: one chip opening the lightbox (glimpse-lightbox.css styles the sheet and the lightbox). */
+#g-images { display: flex; align-items: center; gap: 8px; min-width: 0; }
+#g-images-open { flex: 0 1 auto; min-width: 0; min-height: 40px; padding: 4px 14px; border-color: #5d86c4; background: #1f3050; color: #fff; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; }
+#g-images-note { flex: 1; min-width: 0; color: var(--running-text); }
+#g-images-note:empty { display: none; }
 /* A long daemon fault never pushes the document off a phone screen: it scrolls inside its own few lines. */
 #g-error { color: #ffbdad; white-space: pre-wrap; max-height: 20svh; overflow-y: auto; overscroll-behavior: contain; }
 #g-notices { color: var(--running-text); white-space: pre-wrap; max-height: 16svh; overflow-y: auto; }
@@ -256,6 +262,7 @@ html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-now) { min-height: 28px;
 html[data-view-embed="desktop"] #g-hist-open { flex-basis: 46px; }
 html[data-view-embed="desktop"] :is(#g-prev, #g-next) { flex-basis: 34px; font-size: 18px; }
 html[data-view-embed="desktop"] #g-full { min-height: 28px; }
+html[data-view-embed="desktop"] #g-images-open { min-height: 28px; font-size: 13px; }
 html[data-view-embed="desktop"] #g-rows-box > summary { min-height: 30px; }
 html[data-view-embed="desktop"] #g-rows { max-height: var(--g-rows-max, 30vh); }
 html[data-view-embed="desktop"] #g-doc { padding: 10px 14px; font-size: 13px; }

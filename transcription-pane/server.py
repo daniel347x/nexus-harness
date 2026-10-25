@@ -26,12 +26,16 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   same origin policy as /m, read-only, local records only
   GET  /api/opencode/activity      the sidebar's fast busy map (OpenCode's /api/session/active) and every busy
                                   session's still-open tool calls; same origin policy as /m, read-only, cached ~1 s
+  GET|HEAD /files/<absolute path> one local file for View's images (/files/mnt/e/…; E:/… is /mnt/e/…), streamed with
+                                  ETag/Last-Modified revalidation; same origin policy as /m, no folder allowlist
+  POST /api/files/meta            {"paths": [...]} → each file's existence, size, mtime, type and image width/height
 """
 from __future__ import annotations
 
 import copy
 import datetime
 from email.header import decode_header, make_header
+from email.utils import formatdate, parsedate_to_datetime
 import ipaddress
 import json
 import math
@@ -39,6 +43,7 @@ import mimetypes
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -47,7 +52,7 @@ import urllib.error
 import urllib.request
 import uuid
 from typing import NamedTuple
-from urllib.parse import quote, urlencode, urlsplit, parse_qs
+from urllib.parse import quote, unquote, urlencode, urlsplit, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -297,8 +302,142 @@ def load_remote_policy(path=None):
 
 DEFAULT_NEXUS_CHECKOUT = pathlib.Path("/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools")
 NEXUS_MD_FILES = frozenset(("glimpse-md-render.js", "glimpse-md-render.css", "marked.min.js",
-                          "marked-katex-init.js", "katex-overrides.css", "katex/katex.min.js", "katex/katex.min.css"))
+                          "marked-katex-init.js", "katex-overrides.css", "katex/katex.min.js", "katex/katex.min.css",
+                          # the image lightbox beside the renderer, and its vendored PhotoSwipe 5
+                          "glimpse-lightbox.js", "glimpse-lightbox.css", "photoswipe/photoswipe.umd.min.js", "photoswipe/photoswipe.css"))
 GLIMPSE_PAGES = ("glimpse.html", "glimpse.js", "glimpse.css")
+FILE_CHUNK = 256 * 1024          # /files/ streams in chunks, never a whole file in memory
+FILES_META_LIMIT = 4096          # paths per /api/files/meta call (one rendered document's images)
+FILES_META_BODY = 2 * 1024 * 1024
+_image_sizes: dict = {}          # (path, mtime_ns, size) -> (width, height) | None, read once per file version
+
+
+def files_path(raw: str, *, encoded: bool) -> str:
+    """The absolute WSL path a /files/ URL (encoded) or a meta request names: X:/… is /mnt/x/…, nothing relative."""
+    path = unquote(raw, errors="strict") if encoded else raw
+    path = path.replace("\\", "/")
+    drive = re.fullmatch(r"/?([A-Za-z]):/(.*)", path, re.S)
+    if drive:
+        path = f"/mnt/{drive[1].lower()}/{drive[2]}"
+    elif encoded and not path.startswith("/"):
+        path = "/" + path  # /files/mnt/e/… carries the path without its leading slash
+    if not path.startswith("/") or "\x00" in path:
+        raise ValueError("not an absolute path")
+    return path
+
+
+def _exif_orientation(data: bytes):
+    """The EXIF orientation (1-8) in a JPEG APP1 segment's body, else None."""
+    if data[:6] != b"Exif\x00\x00":
+        return None
+    tiff = data[6:]
+    order = {b"II": "little", b"MM": "big"}.get(tiff[:2])
+    if not order or len(tiff) < 8:
+        return None
+    ifd = int.from_bytes(tiff[4:8], order)
+    if ifd + 2 > len(tiff):
+        return None
+    for i in range(int.from_bytes(tiff[ifd:ifd + 2], order)):
+        entry = ifd + 2 + 12 * i
+        if entry + 12 > len(tiff):
+            break
+        if int.from_bytes(tiff[entry:entry + 2], order) == 0x0112:
+            return int.from_bytes(tiff[entry + 8:entry + 10], order)
+    return None
+
+
+def _jpeg_size(f):
+    """A JPEG's displayed size from its first SOF segment, turned by an EXIF orientation of 5-8 (as browsers show it)."""
+    f.seek(2)
+    orientation, scanned = 1, 0
+    while scanned < 16 * 1024 * 1024:
+        marker = f.read(2)
+        if len(marker) < 2 or marker[0] != 0xFF:
+            return None
+        code = marker[1]
+        while code == 0xFF:  # fill bytes
+            byte = f.read(1)
+            if not byte:
+                return None
+            code = byte[0]
+        if code in (0x01, 0xD8) or 0xD0 <= code <= 0xD7:
+            continue  # markers without a length
+        length = int.from_bytes(f.read(2), "big")
+        if length < 2:
+            return None
+        scanned += length
+        if code == 0xE1 and orientation == 1:
+            orientation = _exif_orientation(f.read(length - 2)) or 1
+            continue
+        if 0xC0 <= code <= 0xCF and code not in (0xC4, 0xC8, 0xCC):
+            data = f.read(5)
+            if len(data) < 5:
+                return None
+            height, width = int.from_bytes(data[1:3], "big"), int.from_bytes(data[3:5], "big")
+            return (height, width) if orientation in (5, 6, 7, 8) else (width, height)
+        f.seek(length - 2, 1)
+    return None
+
+
+# @beacon[
+#   id=opc-pane@image_size,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=An image file's width and height from its header alone (PNG IHDR, GIF, WebP VP8/VP8L/VP8X, BMP, JPEG SOF turned by its EXIF orientation), standard library only; None for anything else (an SVG: View measures it once loaded).,
+# ]
+def image_size(path):
+    """(width, height) from the file's header, or None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+            if head.startswith(b"\x89PNG\r\n\x1a\n") and head[12:16] == b"IHDR":
+                return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+            if head[:6] in (b"GIF87a", b"GIF89a"):
+                return int.from_bytes(head[6:8], "little"), int.from_bytes(head[8:10], "little")
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
+                chunk = head[12:16]
+                if chunk == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
+                    return int.from_bytes(head[26:28], "little") & 0x3FFF, int.from_bytes(head[28:30], "little") & 0x3FFF
+                if chunk == b"VP8L" and head[20] == 0x2F:
+                    bits = int.from_bytes(head[21:25], "little")
+                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+                if chunk == b"VP8X":
+                    return int.from_bytes(head[24:27], "little") + 1, int.from_bytes(head[27:30], "little") + 1
+                return None
+            if head[:2] == b"BM" and len(head) >= 26:
+                return int.from_bytes(head[18:22], "little", signed=True), abs(int.from_bytes(head[22:26], "little", signed=True))
+            if head[:2] == b"\xff\xd8":
+                return _jpeg_size(f)
+    except (OSError, IndexError, ValueError):
+        return None
+    return None
+
+
+def file_meta(path: str) -> dict:
+    """One file as View needs it before showing it: exists, bytes, mtime, type, width/height, or why not."""
+    entry = {"path": path, "url": "/files" + quote(path), "exists": False}
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return {**entry, "error": "no such file"}
+    except OSError as error:
+        return {**entry, "error": "not readable: " + (error.strerror or type(error).__name__)}
+    if stat.S_ISDIR(st.st_mode):
+        return {**entry, "error": "is a directory"}
+    if not stat.S_ISREG(st.st_mode):
+        return {**entry, "error": "not a regular file"}
+    if not os.access(path, os.R_OK):
+        return {**entry, "error": "not readable"}
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key not in _image_sizes:
+        if len(_image_sizes) > 20000:
+            _image_sizes.clear()
+        _image_sizes[key] = image_size(path)
+    size = _image_sizes[key]
+    entry.update(exists=True, bytes=st.st_size, mtime=st.st_mtime, type=mimetypes.guess_type(path)[0] or "application/octet-stream")
+    if size and size[0] > 0 and size[1] > 0:
+        entry.update(width=size[0], height=size[1])
+    return entry
 NO_GLIMPSE_TAB = ("Open a Workflowy tab with the NEXUS extension on the PC; groups/Docks/symbols need its settings. "
                   "Raw node/subtree works without it.")
 
@@ -1100,7 +1239,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads and exact shared renderer files; observation remains separate from the inspector mailbox and Send/control.,
+#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files (the image lightbox and PhotoSwipe included) and Dan's local files for View's images (/files/, /api/files/meta); observation remains separate from the inspector mailbox and Send/control.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -1993,7 +2132,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._nexus_md_file,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Serve exact live NEXUS renderer and marked15/KaTeX bytes through the existing origin guard and fixed allowlist with resolved containment; report invalid startup settings by file and reason without serving a file; never fall back to pane assets.,
+    #   comment=Serve exact live NEXUS renderer, marked15/KaTeX, image-lightbox and vendored PhotoSwipe bytes through the existing origin guard and fixed allowlist with resolved containment; report invalid startup settings by file and reason without serving a file; never fall back to pane assets.,
     # ]
     def _nexus_md_file(self, path):
         try:
@@ -2026,12 +2165,128 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return self._glimpse_json(404, {"schemaVersion": 1, "status": "file", "error": "Cannot read NEXUS asset; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane"})
 
+    def _not_modified(self, etag, mtime):
+        """A conditional GET this file version already answers: If-None-Match first, else If-Modified-Since."""
+        match = self.headers.get("If-None-Match")
+        if match is not None:
+            tags = {tag.strip() for tag in match.split(",")}
+            return "*" in tags or etag in tags or "W/" + etag in tags
+        since = self.headers.get("If-Modified-Since")
+        if since:
+            try:
+                return int(mtime) <= parsedate_to_datetime(since).timestamp()
+            except (TypeError, ValueError, IndexError, OverflowError):
+                return False
+        return False
+
+    # @beacon[
+    #   id=opc-pane@Handler._files_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET|HEAD /files/‹absolute path›: one local file for View's images (and the Markdown modal later) behind the same origin guard as /m and /api/glimpse; the path percent-decoded, X:/ meaning /mnt/x/, no folder allowlist or type filter (NOTHING FOR DAN'S OWN GOOD); streamed in chunks with its mimetypes type, Cache-Control no-cache, an mtime+size ETag and Last-Modified, a matching If-None-Match/If-Modified-Since answered 304; a missing, directory or unreadable path is a 404 naming it.,
+    # ]
+    def _files_route(self, path):
+        try:
+            self._claude_origin()
+            if self.command not in ("GET", "HEAD"):
+                raise ToolError(405, "files are GET or HEAD only")
+            try:
+                target = files_path(path.removeprefix("/files/"), encoded=True)
+            except (ValueError, UnicodeError):
+                raise ToolError(400, "invalid file path") from None
+            try:
+                st = os.stat(target)
+            except FileNotFoundError:
+                raise ToolError(404, f"no such file: {target}") from None
+            except OSError:
+                raise ToolError(404, f"not readable: {target}") from None
+            if stat.S_ISDIR(st.st_mode):
+                raise ToolError(404, f"is a directory: {target}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ToolError(404, f"not a regular file: {target}")
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            headers = {"ETag": etag, "Last-Modified": formatdate(st.st_mtime, usegmt=True), "Cache-Control": "no-cache"}
+            if self._not_modified(etag, st.st_mtime):
+                self.send_response(304)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                return
+            try:
+                handle = open(target, "rb")
+            except OSError:
+                raise ToolError(404, f"not readable: {target}") from None
+            with handle:
+                ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype.endswith("javascript"):
+                    ctype += "; charset=utf-8"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(st.st_size))
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                if self.command == "HEAD":
+                    return
+                remaining = st.st_size
+                while remaining > 0:
+                    chunk = handle.read(min(FILE_CHUNK, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except ReaderError as error:
+            return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
+        except ToolError as error:
+            return self._glimpse_json(error.code, {"schemaVersion": 1, "status": "file", "error": str(error)})
+        except (BrokenPipeError, ConnectionResetError):
+            return  # the page went on (a swipe past the image) mid-stream
+
+    # @beacon[
+    #   id=opc-pane@Handler._files_api_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=POST /api/files/meta {paths: up to 4096 absolute paths (/mnt/…, or X:/…)} behind the /files/ guard: one file_meta row per path in order (path as sent, its /files/ url, exists, bytes, mtime, type, width and height from the header, or the error: no such file, is a directory, not readable), so View sizes the lightbox before a slide opens and shows a missing file as a labelled tile.,
+    # ]
+    def _files_api_route(self, path, query):
+        try:
+            self._claude_origin()
+            if path != "/api/files/meta":
+                raise ToolError(404, "unknown files route")
+            if self.command != "POST":
+                raise ToolError(405, "files meta is POST only")
+            if query:
+                raise ToolError(400, "files routes take no query parameters")
+            if self.headers.get_content_type() != "application/json":
+                raise ToolError(400, "files POST requires application/json")
+            data = self._bounded_json(FILES_META_BODY)
+            paths = data.get("paths") if isinstance(data, dict) and set(data) == {"paths"} else None
+            if not isinstance(paths, list) or len(paths) > FILES_META_LIMIT or not all(isinstance(p, str) and p for p in paths):
+                raise ToolError(400, f"meta takes paths: a list of up to {FILES_META_LIMIT} absolute paths")
+            files = []
+            for raw in paths:
+                try:
+                    target = files_path(raw, encoded=False)
+                except ValueError:
+                    files.append({"path": raw, "exists": False, "error": "not an absolute path"})
+                    continue
+                files.append({**file_meta(target), "path": raw})
+            return self._glimpse_json(200, {"schemaVersion": 1, "files": files})
+        except ReaderError as error:
+            return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
+        except ToolError as error:
+            return self._glimpse_json(error.code, {"schemaVersion": 1, "status": "request", "error": str(error)})
+
     def _dispatch(self):
         parsed = urlsplit(self.path)
         if parsed.path.startswith("/api/glimpse/"):
             return self._glimpse_route(parsed.path, parsed.query)
         if parsed.path.startswith("/nexus-md/"):
             return self._nexus_md_file(parsed.path)
+        if parsed.path.startswith("/files/"):
+            return self._files_route(parsed.path)
+        if parsed.path.startswith("/api/files/"):
+            return self._files_api_route(parsed.path, parsed.query)
         if parsed.path.lstrip("/") in GLIMPSE_PAGES and self.command != "GET":
             try:
                 self._claude_origin()
@@ -2116,6 +2371,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path.startswith(("/api/glimpse/", "/nexus-md/")) or path.lstrip("/") in GLIMPSE_PAGES:
             return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "glimpse grants no cross-origin preflight"})
+        if path.startswith(("/files/", "/api/files/")):
+            return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "files grant no cross-origin preflight"})
         if urlsplit(self.path).path in ("/sessions", "/sessions.html", "/sessions.js", "/sessions.css"):
             return self._json(403, {"error": "history page grants no cross-origin preflight"})
         if urlsplit(self.path).path == "/tool-preview-core.js":
