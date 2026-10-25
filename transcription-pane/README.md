@@ -1453,11 +1453,13 @@ symbols. Without it the diagnostic says: “Open a Workflowy tab with the NEXUS 
 on the PC; groups/Docks/symbols need its settings. Raw node/subtree works without it.”
 Raw node/subtree reads have no tab-health or catalog prerequisite. Connection URL and
 bearer-token lookup come from `scripts/oc_view.py`; credentials remain on the server.
-These APIs, `/glimpse.html`, `/glimpse.js`, `/glimpse.css` and all `/nexus-md/` files use
-the same loopback/opt-in Serve origin policy described below, with no cross-origin preflight.
+These APIs, `/glimpse.html`, `/glimpse.js`, `/glimpse.css`, all `/nexus-md/` files and View's image routes
+(`/files/…`, `POST /api/files/meta`, `POST /api/files/list`; below, under *View: images, the lightbox and side by
+side*) use the same loopback/opt-in Serve origin policy described below, with no cross-origin preflight.
 
 `/nexus-md/` serves the extension's **actual files**, not copies or the pane chat's marked18:
-`glimpse-md-render.js/.css`, marked15, the KaTeX initializer/overrides and KaTeX JS/CSS/fonts.
+`glimpse-md-render.js/.css`, marked15, the KaTeX initializer/overrides and KaTeX JS/CSS/fonts, and beside them the
+image lightbox (`glimpse-lightbox.js/.css` and the vendored `photoswipe/photoswipe.umd.min.js/.css`).
 At startup, `~/.config/opencode-companion/pane-glimpse.json` may select their checkout:
 
 ```json
@@ -1529,10 +1531,13 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   **Spec** sends a parcel or formal specification (JSON or a group name) as **Parcel**, or a named
   estate / estate payload as **Estate**, as chosen. An odd spec goes to the pane as typed, and its
   refusal is shown. After a render the chooser folds to one line naming the document.
-- **Compact on a phone:** in `/m` or on a narrow screen a Dock, group, subtree, spec or estate
+- **Compact on a phone:** in `/m` or on a narrow screen a Dock, group, subtree or parcel spec
   starts with **Headings only** (the daemon's own option), labelled *Compact view* with **Full**,
   which renders the same scope without headings-only or a recent window. A node or symbols render
-  their body. A row tap on the phone's default compact view also shows the note's full text.
+  their body. An estate (a spec sent as **Estate**, or a named estate opened from its handle, below) sends
+  `headings_only` only when it is ticked, on the phone too, so each parcel keeps its own read (`{node}` its body,
+  `{dock}` headings); the as-of line says *each parcel's own read*. A row tap on the phone's default compact view
+  also shows the note's full text.
   The desktop opens full. A ticked/unticked **Headings only** holds for later choices.
   **Options** (Headings only; **Include archives 📦**; order: **Saved order** = the scope's own, a slice group's saved sort else the
   outline, **Document order** = the outline whatever was saved, or By created / By modified with a
@@ -1590,6 +1595,103 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   (the guarded pane restart, then a page reload); nothing to configure. Until the daemon is restarted,
   View is the document alone, without an error.
   Evidence so far is offline Chrome fixtures; the iPhone and the live daemon are Dan's first try.
+
+### View: images, the lightbox and side by side
+
+A note can show Dan images: standard Markdown image lines with the file's absolute path, a heading per group
+(`## Opus` then `![card · dark](/mnt/e/…/card-dark.png)`, one line per file). View finds them in whatever it renders
+(a node, a Dock, a group, an estate, a handle tapped in chat). The lightbox is the extension's
+`workflowy-glimpse-cache/glimpse-lightbox.js/.css` (`GlimpseLightbox`, host-neutral, over the vendored PhotoSwipe
+5.4.4), served at `/nexus-md/` and not in the extension's manifest yet; `glimpse.js` supplies the URLs, sizes and
+listings.
+
+- **Map before mount:** in Rendered, an image whose source is a local path (`/mnt/e/…`, `E:/…` with forward slashes,
+  `file://…`) points at the pane's `/files/…` before the HTML goes live (an inert template parse, so nothing is ever
+  requested at the raw path); `http(s):`, `data:` and `blob:` stay. Write a space as `%20`, never the angle-bracket
+  form (the daemon's render drops it). Source and Copy MD keep the exact Markdown.
+- **Contact sheet and chip:** a paragraph of two or more images becomes a grid of captioned tiles (two across a phone
+  held upright, about 220 px wide on the desktop); a single image or one inside a sentence stays inline; a missing file
+  is a dim tile with its path. The caption is the alt text (a `"title"` is a second line; the file name shows small).
+  **Every heading starts a group**, labelled by the heading up to its first ` · ` (a leading `[ap:…]` and trailing
+  `#tags` dropped); images before any heading belong to the document's title. One line outside Controls says
+  **🖼️ 145 images · 3 groups**: a tap opens the lightbox at the first image, a tap on any image or tile opens it there.
+  The whole document is collected, past the 200-block bound too. One `POST /api/files/meta` per document gives the
+  sizes (every path again on Refresh, so a regenerated screenshot shows). A compact (headings-only) render has no notes,
+  so no images: **Full** brings them.
+- **A gallery opens straight away:** a new document that is nothing but images (at least one; besides headings, rules
+  and `render_scope` lines, at most one paragraph of up to 400 characters per heading, plus one) opens straight into
+  the lightbox once its sizes are in (or after 1.5 s); **Back** lands on its contact sheet with the last image seen in
+  view. Refresh or the archives switch on a gallery already shown stays on the sheet. An estate opens straight away
+  only when every entry holds images and none failed.
+- **The lightbox:** black, the image fitted clear of the chrome; the whole document is one sequence (swiping past a
+  group's last image goes on into the next; it stops at the very last). Top: the position within the group (`12 / 42`),
+  the group chips with counts (a tap jumps there), **1:1**, **⛶** where the Fullscreen API is allowed (the View frames
+  carry `allow="fullscreen"`), zoom on a mouse screen, **✕**. Foot: caption, title line, the file name with the whole
+  heading, and the group's filmstrip (tap to jump). A missing file is its own slide saying so with its path; neighbours
+  (±2) preload. **Phone:** swipe; pinch to about 4×; double-tap to zoom at that point and back; drag to pan while
+  zoomed; drag down at fit to close; a tap hides or shows the chrome. On `/m` the View frame goes edge to edge (top bar
+  and tabs away, `opcViewImmersive`). **Desktop keys:** ← →; PageUp/PageDown (↑ ↓ at fit) the previous/next group;
+  Home/End the group's first/last; + − zoom, 0 fit, 1 actual pixels; Space hides the chrome; F fullscreen; Esc. A click
+  on the image zooms (PhotoSwipe's own), a click beside it closes, the wheel zooms at the pointer. **Back** closes it
+  everywhere (it pushes one history entry). Glare brightens its captions.
+- **Live folders and globs:** an image line whose path is a folder (ending in `/`) or a glob (`…/shots/*.png`; `*` and
+  `?` in any segment, `**` reaches into subfolders) is listed when View renders it: one `POST /api/files/list` per
+  paint, every live line again on a fresh reply or Refresh (a folder an agent just added to shows up). Each listed file
+  is one image captioned by its file name without the extension, `-`/`_` read as spaces (`card-dark.png` → *card
+  dark*). A live line **with** alt text is a group of its own named by it (inside the heading around it, until the next
+  heading); one **without** alt joins the heading's group; fixed and live lines mix. Order: natural name order
+  (`shot-2` before `shot-10`, case ignored; a glob by whole path). A folder lists its own files only, image files only
+  (png, jpg/jpeg/jfif, gif, webp, avif, apng, svg, bmp, ico, heic/heif, tif/tiff), dot-files skipped. An empty folder
+  or a glob with no match is a labelled tile (*📁 no images in this folder · path*, *🔎 no image matches · pattern*),
+  a path it cannot list says why (*⚠ no such folder: …*); past 4,096 files the line under the chip says how many show.
+  A live gallery opens straight away too, once its lines are listed.
+- **Side by side (desktop only):** **⧉ Side by side** beside the chip, on a wide page (never on a phone or in `/m`'s
+  frame) for a document of two groups or more, live folders and estates included: any A/B or A/B/C comparison
+  (bake-offs, before/after screenshots). It is its own simple viewer over the pane (`GlimpseLightbox.compare`), two or
+  three panels, the first two or three groups at first; the bar's group chips swap one in or out (lit and numbered when
+  shown; three at most, another then takes the right-most panel's place; one always stays). Each panel: its group, its
+  own position (`7 / 42`) between nudge **‹ ›** with the nudge beside it (`+1`), the image fitted, its caption, title
+  and file name. **← →** (or the bar's ‹ ›) step every panel together by position (image 7 of each), Home/End the first
+  and last step; a panel past its group's last image says so; a panel's own nudge moves it alone for sets that do not
+  line up one for one, and **A** (⟲ Line up) drops the nudges. One shared zoom: + − 0 (fit) 1 (actual pixels), the
+  wheel at the pointer, a drag pans every panel together, so same-size screenshots stay pixel-aligned. A click on a
+  panel's image opens it in the ordinary lightbox over the panels (its keys then; Esc or Back return to them). Space
+  hides the chrome, F fullscreen; Esc, ✕ or Back close it; a new document closes it.
+- **Named estates from a tapped handle:** a handle read as **Node** (tapped in chat, opened from outside, pasted, tapped
+  in View, or from history) whose note is wholly parcel lines renders as that estate (`kind: estate` on the node's
+  uuid), labelled *🏛️ Estate · ‹name› · N parcels* with **Show the node**; on the raw node, *This node is a named estate
+  (its note lists N parcels)* with **Show the estate**. Parcel lines are read as the daemon's estate grammar reads them,
+  one per line: blank lines are fine, a leading *↩ moved from / derived from* line is ignored, the whole note may be one
+  fenced block or one JSON value (a Saved-Tabs export); every other line must be a qualified parcel (short or long
+  form), `{lens}`, `{spec}`, a render_spec blob, a handle, or a slice-group name the catalog lists; a path, URI or
+  settings key never is, and one other line makes it a plain node. The history entry keeps the node's name, **where**
+  shows where the estate node lives, Refresh repeats what is on screen; if the daemon refuses the whole estate, View
+  shows the node with that error above it. An estate of gallery nodes shows its images, chip and lightbox as one gallery
+  does, all its groups in one sequence.
+- **The routes** (`server.py`), behind the same guard as `/m` (`_claude_origin`: loopback same-origin, or the configured
+  Serve origin with its login); no folder allowlist and no type filter, since the pane already sends prompts to Managers
+  that run shells, and a list would only stop Dan's own agents from showing him a file:
+  - `GET|HEAD /files/‹absolute path›` (the leading `/` dropped, each segment percent-encoded; `X:/` maps to `/mnt/x/`):
+    the file streamed in 256 KiB chunks with its type, `Cache-Control: no-cache`, an mtime+size `ETag` and
+    `Last-Modified`, 304 for `If-None-Match` / `If-Modified-Since`; a missing file, a folder or an unreadable path is a
+    404 JSON naming it.
+  - `POST /api/files/meta {"paths": […]}` (up to 4,096): one row per path, in order: the path as sent, `url`, `exists`,
+    `bytes`, `mtime`, `type`, `width`/`height` read from the header (PNG, GIF, WebP, BMP, JPEG turned by its EXIF
+    orientation; cached per file version), or why it cannot be shown.
+  - `POST /api/files/list {"paths": […]}` (up to 256 paths, 4,096 files per call): one row per path: `path`, `kind`
+    (`folder` | `glob`), `total`, `files` (meta rows), `truncated` when cut short, or `error` (*no such folder*, *not a
+    folder*, *not readable*, *not a folder or a glob*, *not an absolute path*); an empty listing is `files: []`.
+- **Limits:** with **Headings only** ticked by hand a tapped handle is read compact, so its note (and an estate in it)
+  does not come back: **Full** brings it. A bare slice-group name counts as a parcel line only when the catalog lists it
+  (a Workflowy tab on the PC). Two galleries in one estate with the same heading names show repeated chip names (the
+  chip's tooltip has the whole heading). Files on another machine are copied to a local folder first. **The Markdown
+  modal can learn the same images, lightbox, side by side and live expansion later** (pseudo-spec [ap:7YRA8U] §6):
+  every piece of `GlimpseLightbox` takes its URLs, sizes and listings from its host; the modal would map local paths to
+  `http://127.0.0.1:9911/files/…` (a loopback rule on `/files/` for workflowy.com's image requests, or the daemon's
+  bytes as `blob:` URLs) and needs a listing source for live lines (this pane's `/api/files/list` under the same rule,
+  or the daemon).
+- **Activation:** the guarded pane restart (the routes and the `/nexus-md/` allowlist are server-side), then a View
+  reload on the phone and the desktop. No daemon or extension change.
 
 ### Clickable handles: open any Anchor Point or short UUID in View
 
@@ -2142,7 +2244,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all twenty-three `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all twenty-eight `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -2150,7 +2252,7 @@ covers user/assistant tables/lists/code, malicious HTML/links, plain streaming t
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
 `fen` game boards (and unreadable `fen` blocks staying code) and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
-the other eighteen retained suites keep their existing virtual-time runner. `teams-break.html` drives
+the other twenty-six retained suites keep their existing virtual-time runner. `teams-break.html` drives
 the actual pane and phone pages with real keyboard events (Ctrl+M, Enter, Ctrl+Enter, 1–9, arrows, undo) and
 inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
@@ -2277,6 +2379,25 @@ row each, the chooser's width, sideways scroll, the Docks' nesting, closed secti
 its race matrix, the pickers, Saved/Document order, Full without a pasted `since`, raw_text and the notices included;
 `view-pickers.test.cjs` runs the extension's own `parseSliceGroupName`/`buildNestedDisplayItems` (taken from the NEXUS
 checkout the pane serves) beside the pane's copy, code and output, and skips that comparison, saying so, without one.
+The image suites (`glimpse-lightbox-fixture.js`) load the actual View page with the extension's actual renderer,
+`glimpse-lightbox.js/.css` and the vendored PhotoSwipe, real PNGs (`tests/fixtures/lightbox/`, written by `make.py`) at
+`/files/mnt/z/lightbox-fixture/…` through the fixture server's test-only alias, and an inert transport for the render,
+`/api/files/meta` and `/api/files/list`: `glimpse-lightbox` (390 px in `/m`'s frame: auto-open, immersive, synthetic
+swipe, pinch, pan and double-tap, the chrome, the missing slide, chips, filmstrip, a `%20` path, Back),
+`glimpse-lightbox-sheet` (the contact sheet, a missing tile, taps, Esc, a fast reopen, Refresh, a mixed document, live
+tiles, inline images, Source, no meta reply), `glimpse-lightbox-desktop` (1400 px: keys, 1:1, + − 0, Space, ⛶, a click
+outside, the fit clearing the chrome), `glimpse-lightbox-live` (live folders and globs, then a tapped estate of
+galleries, at 390 and 1400 px) and `glimpse-lightbox-compare` (side by side: not offered at 390 px; at 1400 px two and
+three groups, stepping, a nudge, Line up, the shared zoom and pan, chips, the lightbox over it, Back, an estate's live
+groups). Two fixture-only shims: headless Chrome under virtual time runs no animation frames in the frame, so a frame is
+a 16 ms timer, and reduced motion is on. `?shot=` names for screenshots are listed at the fixture's top.
+`glimpse-view.test.cjs` also covers the image wiring (one meta read, auto-open, listings, tapped estates, side by side
+offered only on a wide page). `test_files_routes.py` covers `/files/` (exact bytes, HEAD, chunks, the 304s, a new ETag
+after a rewrite, `E:/` and `%20`, named 404s, 400/405/403, the guard), `/api/files/meta` (each format's size, EXIF
+rotation, reasons in order, the request shape, the real bake-off PNGs) and `/api/files/list` (natural order, `*` `?` `**`
+`*/` and a literal `[`, empty and missing paths and wrong kinds in order, `E:/`, `%20` urls, truncation, the guard, the
+real bake-off folder). The module's pure parts (paths, live kinds, captions, labels, groups, the gallery test, keys, side
+by side's picks, stepping, nudges and geometry) are `node tests/js/test_glimpse_lightbox.js` in the NEXUS checkout.
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html`, `/api/usage` and
 `/api/opencode/{events,tool-record}` accepted with the configured Serve headers and refused with remote
 OFF or foreign headers, plus the usage cache's single-flight and gap; `test_opencode_conversation_api.py`
