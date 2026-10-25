@@ -28,9 +28,14 @@ conversation view's session list, always visible (round 6). The only Interrupt i
 one beside Send. The context **view** dialog opens scrolled to the newest context; Escape
 closes it (native dialog). The buttons under the editor (Refine, Send, Interrupt, last sent,
 originals) are compact single-line buttons; the cost totals wrap to their own line when narrow.
-A status line set while a Send or control is uncertain names its
+A status set while a Send or control is uncertain names its
 subject; the confirming receipt replaces it (accepted, then delivered, saying whether the
 retained draft was sent) unless a newer line already did.
+Send/Refine statuses are layout-free toasts on both editor pages (`static/status-toast.js/.css`):
+success/progress fade after three seconds; errors are red and stay until × or a replacement.
+**Status** in the desktop header, or **⋯ → Status messages** on the phone, retains the full notes
+for this page load, including the thinking reminder. **History** on a toast opens the same log.
+This changes presentation only, not receipt ownership, draft clearing or Send/Refine behavior.
 
 Host-registered Manager/Conductor/worker/helper/base sessions use the independent
 headless host's **durable conversation rows** through `claude_live.py` when complete; missing,
@@ -2101,7 +2106,7 @@ gives the reading's age, turning amber with the failure when it is over 5 minute
 failed; a provider's own stale snapshot says so.
 
 Chat, the text box and Programs each have their own **maximize** icon (four outward corners).
-The text box fills the visible phone screen with just its compact button row and status line
+The text box fills the visible phone screen with just its compact button row
 below; the Manager chips, setup and chat stay hidden until you restore. Chat can independently
 fill the screen, as can Programs. The same icon (now four inward corners) returns to the normal
 combined view. Nothing is remounted or cleared, and maximizing never opens the keyboard by
@@ -2110,7 +2115,21 @@ the iPhone keyboard. Beside it, on the right edge, is a thumb-wide margin with a
 not part of the editor: a tap there hides the keyboard, and a drag there scrolls the maximized
 view, which has extra room below its buttons. That is the way out when something iOS floats over
 the page covers the buttons, such as the iPad's bar for a minimized floating keyboard. Outside
-maximize, the text box grows with its text up to about a third of the screen.
+maximize, a phone-sized layout (either **layout viewport** dimension below 500 CSS px, portrait or
+landscape; no user-agent sniffing) keeps the box at **three scrolling lines**, however long the draft.
+An iPad Mini or larger layout keeps growing with its text up to about a third of the screen as before.
+The keyboard's smaller **visual viewport** does not decide this breakpoint. Maximize is still the way
+to see more of a long draft; there is no text-length limit.
+
+**Status never takes space from the conversation or editor.** Send/Refine success and progress notes
+appear over the visible conversation, fading after about three seconds; repeated identical polling
+notes do not keep them alive. Red errors stay until × or a replacement. The full text is scrollable
+inside the toast, and **History** or **⋯ → Status messages** opens every note from this page load,
+including a high-thinking reminder. The log is page-local, not saved across a reload. With the text
+box maximized, the toast is an **i** (or red **!**) in its non-editable thumb margin; tap it for the full
+notes, so an automatic notice never covers dictated text or the action buttons. Other phone views
+do not pop composer notices over their own controls; the notes remain in Status messages on return.
+These browser-only changes activate with a page reload after merge, no server restart.
 
 The combined view has the same way out over the whole screen. While the text box has focus (the
 keyboard is up), the page stops scrolling as a document: it becomes a frame over exactly the
@@ -2124,7 +2143,7 @@ width, about 42 px, short of the box's right edge even with the keyboard down), 
 exactly where it was on the screen. Once the keyboard resizes the frame, the text box and its
 buttons go to the bottom of the screen and stay there as the keyboard settles or the box grows. A
 finger on one of the text box's buttons (Paste, Refine, ⋯ and its items, Send, maximize) holds the
-frame still until that tap's click: a taller status line, the keyboard resizing or the box losing
+frame still until that tap's click: the keyboard resizing or the box losing
 focus waits until the click has landed (or the touch was cancelled, or the next touch lands
 elsewhere), so a tap on Refine with the keyboard up lands on Refine. A drag on
 the strip is one continuous scroll through the whole view: toward the top it brings the chat up to
@@ -2149,7 +2168,7 @@ stores nothing.
 Dictate/type in the box, then use the button row, **Paste · Refine · ⋯ · Send**, with the text
 box's maximize icon after it. Send is last, and the small ⋯ keeps it away from Refine. ⋯ opens a
 small menu above the row with the rarely used actions, **What Refine sends**, **Re-check
-settings**, **Teams message break** and **Strip diagnostics**. It closes on a choice or a tap elsewhere.
+settings**, **Teams message break**, **Strip diagnostics** and **Status messages**. It closes on a choice or a tap elsewhere.
 
 - **Paste** reads the clipboard directly from your tap and selects exactly the pasted passage for
   Refine, without opening the keyboard. At a cursor it pastes there. When text is selected (the
@@ -2183,7 +2202,7 @@ settings**, **Teams message break** and **Strip diagnostics**. It closes on a ch
   disabled from the press until that Send is settled (its exact ACK, a busy Manager's steer
   delivered, a refusal, or a failure before the POST), so a second tap can never send it twice; a
   reload restores the lock from the journal. If still stuck after about 30 seconds, look at the
-  conversation, then use **I checked — release it** under the status line, the lock's way out.
+  conversation, then use **I checked — release it** below the action row, the lock's way out.
   This conditional link records your disposition and preserves the original, making no POST; any
   later press of Send is a genuinely new message. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send.
@@ -2244,7 +2263,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all twenty-eight `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all thirty `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -2261,7 +2280,7 @@ colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw inpu
 output and a Markdown body with Rendered/Source, sanitizing, a selection deferring a repaint, and Wrap
 scrolling inside the reader, never the page; the recorded Diff first in the opened bar with its line numbers,
 colors, Wrap, layout, shell/pending/none states, Show all and its reader stopped when the bar goes), thinking, ↓ Latest,
-the growing text box, all four real buttons (Paste placement and selection included), selection
+the compact phone text box and growing tablet text box, all four real buttons (Paste placement and selection included), selection
 Refine → journaled Send → exact clear, the red thinking reminder at max and xhigh (none at high or below), Send locked
 from the press through the POST to the exact ACK (a second tap sending nothing; a refusal, the release and a reload's
 receipt unlocking it), failure/cancel/edit safety, uncertain receipt-only
@@ -2274,7 +2293,7 @@ grip; one continuous drag from home up through the conversation's history to its
 each part handing over to the next exactly; a small drag into the history ending following so a poll leaves it there; history
 scrolled by touch carried on from where it was; the strip, the frame and the document never moving; a viewport shift mid-drag
 not feeding back; a flick's glide, and a downward flick coming to rest at home; a tap blurring; a finger on a text-box
-button holding the shell still (a taller status line, a keyboard resize and a blur waiting for its click, which lands; a
+button holding the shell still (status toasts taking no layout, a keyboard resize and a blur waiting for its click, which lands; a
 cancelled touch or a touch elsewhere letting go); ⋯ → Strip diagnostics recording
 and copying its log), the View tab (lazy, unsandboxed, loaded once,
 Chat and draft kept, only receipts/controls polled while shown) and the Context view (the sliding four-tab row, gauges
@@ -2315,6 +2334,11 @@ place on the screen are the same at the focus (the shell already on), after it, 
 keyboard, and for a real tap into the maximized editor; a ResizeObserver sees exactly two text widths in all (the combined
 view's and the maximized editor's). Chrome's scroll anchoring is off on the box and the page scrollbar takes no width there,
 as on iOS. `?app=`/`?css=` load another `m.js`/`m.css`: the code before this rule fails it.
+`phone-composer` uses actual markup/modules with isolated Chrome CDP device metrics and touch emulation:
+390×844, rotated 844×390 and iPad Mini 744×1133. A mocked 450px visual viewport stands in for the keyboard,
+without shrinking the layout viewport. It checks the compact phone versus growing tablet draft, keyboard-shell
+home and visible conversation room, maximize/restore, layout-free toasts, three-second fading, sticky errors and
+the full-note log, retaining numbered JSON checks. Run just that check with `--suite phone-composer`.
 `handle-links.html` runs the actual `handle-links.js` on pane markup (prose from the actual message renderer under
 `sessions.css`, a tool-bar `<button>`, a `<summary>`, a `<pre>`, highlight.js tokens, a pressable row, a link, a text box):
 exactly the handles decorated, the rendered DOM unchanged, hits at each handle and none past a line's end, a click/tap
