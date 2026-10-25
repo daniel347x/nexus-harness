@@ -7,10 +7,13 @@
 // desktop View pane (1400 px) with keys and the mouse. Two pages, so each fits the runner's virtual-time budget.
 // glimpse-lightbox-live.html: a gallery of live folder/glob lines (/api/files/list answered from a table, as the pane
 // lists the fixture folder) and a named estate of two galleries tapped as a handle, at 390 px then 1400 px.
+// glimpse-lightbox-compare.html: side by side, not offered at 390 px in /m's frame, then at 1400 px two groups (a
+// before/after note), three (the gallery), nudges, the shared zoom and pan, the lightbox over it, and an estate's live groups.
 // ?shot=phone-open|phone-zoomed|phone-sheet|phone-mixed (the phone page), desktop-open|desktop-sheet (the desktop page),
-// live-open|live-sheet|estate-open|estate-node|estate-desktop (the live page) stops there for a Chrome screenshot.
+// live-open|live-sheet|estate-open|estate-node|estate-desktop (the live page), compare-two|compare-three|compare-zoomed|
+// compare-estate (the compare page) stops there for a Chrome screenshot.
 (async()=>{
-  const PART=['desktop','sheet','live'].includes(document.documentElement.dataset.part)?document.documentElement.dataset.part:'phone';
+  const PART=['desktop','sheet','live','compare'].includes(document.documentElement.dataset.part)?document.documentElement.dataset.part:'phone';
   const t0=performance.now(),checks=[],record=(name,ok)=>{checks.push({name,passed:!!ok});document.getElementById('results').textContent='running… '+checks.length+' at '+Math.round(performance.now()-t0)+' ms: '+name;},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const soft=(name,ok)=>record(name,ok);
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -31,6 +34,10 @@
   const live=['# [ap:LIVE01] ⚗️ live gallery · fixture','','Each line names a folder or a glob; View lists it when it renders.','',
     '## Opus','![Opus]('+ROOT+'o*.png)','','## Fable','![]('+ROOT+'f?.png)','![wide one]('+ROOT+'a1.png)','',
     '## Astra','![Astra](Z:/lightbox-fixture/a%20space/)','','## Nothing there','![empty]('+ROOT+'empty/)','![gone]('+ROOT+'nope/)'].join('\n');
+  // A before/after note: two groups, with prose enough that it does not open by itself
+  const pair=['# [ap:PAIR01] A UI fix, before and after','','The card and the edit screen, before the fix and after it. '+
+    'The review walks through what changed and why, screen by screen, the way a design review does it. '.repeat(4),'',
+    '## Before','![card before]('+ROOT+'o1.png)','![edit before]('+ROOT+'o3.png)','','## After','![card after]('+ROOT+'o2.png)','![edit after]('+ROOT+'o4.png)'].join('\n');
   const SIZES={'o1.png':[1500,950],'o2.png':[1500,950],'o3.png':[1500,950],'o4.png':[1500,950],'f1.png':[1500,950],'f2.png':[1500,950],
     'a1.png':[1500,950],'a2.png':[600,760],'a space/a3.png':[600,760]};
   // What the pane's /api/files/list says of each live path (its natural name order), by path relative to ROOT
@@ -43,7 +50,7 @@
     '# 📄 [2] [ap:LIVE01]','',scope('78c69f00'),'',live].join('\n');
   const fx=window.lightboxFixture={requests:[],renders:[],meta:[],lists:[],immersive:[],errors:[],catalogReads:0,metaReply:null,
     markdown:body=>{const v=JSON.stringify(body.value);return body.kind==='estate'?estate:v.includes('ESTAT1')?'# '+ESTATE_NAME+'\n\n{"node": "[ap:PZNQ9J]"}\n{"node": "[ap:LIVE01]"}':
-      v.includes('MIXED')?mixed:v.includes('LIVE01')?live:gallery;},
+      v.includes('MIXED')?mixed:v.includes('LIVE01')?live:v.includes('PAIR01')?pair:gallery;},
     rows:body=>body.kind==='parcel'&&JSON.stringify(body.value).includes('ESTAT1')?[{uuid:ESTATE_UUID,depth:0,name:ESTATE_NAME,ancestor_path:[],occurrence:0}]:null};
   // The page around the frame: /m's opcViewImmersive (its setMaximized('glimpse')), and its glare follower.
   window.opcViewImmersive=on=>fx.immersive.push(on);
@@ -372,6 +379,122 @@
       key('Escape');await closed();
       const cols=new Set([...g('doc').querySelectorAll('.glimpse-lb-sheet')[3].querySelectorAll('.glimpse-lb-tile')].map(t=>Math.round(t.getBoundingClientRect().left))).size;
       check('the desktop contact sheet of the live Opus, several across; the estate line with its one tap',cols===4&&!g('estate').hidden&&g('estate-toggle').textContent==='Show the node');
+      soft('no page error ['+fx.errors.filter(e=>!/nope\.png|resource error/.test(e)).join('; ')+']',!fx.errors.filter(e=>!/nope\.png|resource error/.test(e)).length);
+    }
+    if(PART==='compare'){
+      const cmp=()=>api.state.compare,root=()=>d.querySelector('.glimpse-cmp'),panels=()=>[...d.querySelectorAll('.glimpse-cmp-panel')];
+      const heads=()=>panels().map(p=>p.querySelector('.glimpse-cmp-name').textContent+' '+p.querySelector('.glimpse-cmp-pos').textContent).join(' | ');
+      const captions=()=>panels().map(p=>p.querySelector('.glimpse-cmp-caption').textContent).join(' | ');
+      const pressed=()=>[...d.querySelectorAll('.glimpse-cmp-chip')].map(c=>c.getAttribute('aria-pressed')==='true'?c.textContent:'·').join('|');
+      const imgOf=k=>panels()[k].querySelector('.glimpse-cmp-img'),viewOf=k=>panels()[k].querySelector('.glimpse-cmp-view');
+      const loaded=()=>until(()=>panels().every(p=>{const img=p.querySelector('.glimpse-cmp-img');return img.hidden||img.complete&&img.naturalWidth>0&&img.style.visibility!=='hidden';}),'panels loaded');
+      const box=k=>{const r=imgOf(k).getBoundingClientRect(),v=viewOf(k).getBoundingClientRect();return {left:r.left-v.left,top:r.top-v.top,width:r.width,height:r.height,vw:v.width,vh:v.height};};
+      const fitted=k=>{const b=box(k);return b.left>=-0.5&&b.top>=-0.5&&b.left+b.width<=b.vw+0.5&&b.top+b.height<=b.vh+0.5&&(Math.abs(b.width-b.vw)<1||Math.abs(b.height-b.vh)<1);};
+      const mouse=(type,x,y,el)=>el.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:7,pointerType:'mouse',isPrimary:true,clientX:x,clientY:y,
+        button:type==='pointermove'?-1:0,buttons:type==='pointerup'?0:1}));
+      const middle=k=>{const v=viewOf(k).getBoundingClientRect();return [Math.round(v.left+v.width/2),Math.round(v.top+v.height/2)];};
+      async function clickPanel(k){const [x,y]=middle(k),el=viewOf(k);mouse('pointerdown',x,y,el);await sleep(30);mouse('pointerup',x,y,el);}
+      async function drag(k,dx){const [x,y]=middle(k),el=viewOf(k);mouse('pointerdown',x,y,el);for(let i=1;i<=6;i++){await sleep(10);mouse('pointermove',x+dx*i/6,y,el);}await sleep(10);mouse('pointerup',x+dx,y,el);await sleep(20);}
+      const rendered=label=>until(()=>api.state.held?.label.includes(label)&&!api.state.busy,'rendered '+label);
+      // ================= /m's View frame, 390 px: never offered
+      await load();
+      api.openHandle('[ap:PAIR01]','node',{from:'outside',where:'Chat'});await rendered('PAIR01');await sleep(200);
+      check('on the phone a note of two groups gets its 🖼️ chip but no side by side',!g('images').hidden&&g('images-text').textContent==='4 images · 2 groups'&&
+        g('images-compare').hidden&&api.openCompare()===false&&!root());
+      // ================= the desktop View pane, 1400 px
+      frame.id='desktop-view-frame';frame.style.width='1400px';frame.style.height='900px';
+      delete window.opcViewImmersive;
+      await load();
+      api.openHandle('[ap:PAIR01]','node',{from:'outside'});await rendered('PAIR01');await sleep(200);
+      check('on the desktop ⧉ Side by side sits beside the 🖼️ chip',!g('images-compare').hidden&&!d.querySelector('.pswp'));
+      g('images-compare').click();await until(()=>root(),'side by side open');await loaded();
+      check('two groups: two panels side by side, each at its first image, with caption and position',panels().length===2&&
+        heads()==='Before 1 / 2 | After 1 / 2'&&captions()==='card before | card after'&&pressed()==='1Before 2|2After 2');
+      check('… each fitted into its own half of the pane, through /files/',fitted(0)&&fitted(1)&&box(0).vw>600&&
+        new URL(imgOf(0).src).pathname==='/files'+ROOT+'o1.png'&&new URL(imgOf(1).src).pathname==='/files'+ROOT+'o2.png');
+      check('the file line names the file and the heading',panels()[1].querySelector('.glimpse-cmp-file').textContent==='o2.png · After');
+      check('Back has its own history entry to close',!!w.history.state?.glimpseCompare);
+      shot('compare-two');
+      key('ArrowRight');await loaded();
+      check('→ steps every panel together',heads()==='Before 2 / 2 | After 2 / 2'&&captions()==='edit before | edit after'&&d.querySelector('.glimpse-cmp-steppos').textContent==='2 / 2');
+      key('ArrowRight');
+      check('… and stops at the last step',heads()==='Before 2 / 2 | After 2 / 2');
+      key('Escape');await until(()=>!root(),'closed');await sleep(50);
+      check('Esc closes it and takes its history entry back',!cmp()&&!w.history.state?.glimpseCompare);
+      // three groups: the gallery opens straight into the lightbox; Esc, then ⧉
+      api.openHandle('[ap:PZNQ9J]','node',{from:'outside'});await opened();
+      key('Escape');await closed();
+      g('images-compare').click();await until(()=>root(),'three open');await loaded();
+      check('three groups: three panels, the first image of each',panels().length===3&&heads()==='Opus 1 / 4 | Fable 1 / 3 | Astra 1 / 3'&&
+        captions()==='card · light | f · one | wide');
+      {const w0=panels()[0].getBoundingClientRect().width,w2=panels()[2].getBoundingClientRect().width;
+        check('… the same width each, about a third of the pane ('+Math.round(w0)+' px)',Math.abs(w0-w2)<2&&w0>420&&w0<470&&fitted(0)&&fitted(2));}
+      shot('compare-three');
+      key('ArrowRight');await loaded();
+      check('→ : image 2 of each',heads()==='Opus 2 / 4 | Fable 2 / 3 | Astra 2 / 3');
+      panels()[1].querySelectorAll('.glimpse-cmp-nudge')[1].click();await loaded();
+      const gone=()=>panels()[1].querySelector('.glimpse-cmp-gone');
+      check('Fable\'s own nudge › moves Fable alone, marked +1: its missing file says so; the others stay',heads()==='Opus 2 / 4 | Fable 3 / 3 | Astra 2 / 3'&&
+        panels()[1].querySelector('.glimpse-cmp-off').textContent==='+1'&&!gone().hidden&&gone().textContent.includes('No such file')&&gone().textContent.includes(ROOT+'nope.png')&&
+        !d.querySelector('.glimpse-cmp-bar .glimpse-cmp-btn[title^="Drop"]').hidden);
+      key('ArrowRight');await loaded();
+      check('→ again: they step together, the nudge kept; past Fable\'s last image its panel says so',heads()==='Opus 3 / 4 | Fable – / 3 | Astra 3 / 3'&&
+        gone().textContent.includes('past the last of Fable\'s 3 images'));
+      key('End');await loaded();
+      check('End: the last step, where only Opus has an image left',heads()==='Opus 4 / 4 | Fable – / 3 | Astra – / 3'&&d.querySelector('.glimpse-cmp-steppos').textContent==='5 / 5');
+      key('Home');await loaded();
+      check('Home: the first step, Fable (one ahead) alone',heads()==='Opus – / 4 | Fable 1 / 3 | Astra – / 3');
+      key('a');await loaded();
+      check('A lines them up again: no nudge, image 1 of each',heads()==='Opus 1 / 4 | Fable 1 / 3 | Astra 1 / 3'&&panels()[1].querySelector('.glimpse-cmp-off').textContent===''&&
+        d.querySelector('.glimpse-cmp-bar .glimpse-cmp-btn[title^="Drop"]').hidden);
+      // one shared zoom and pan
+      key('1');await sleep(30);
+      {const a=box(0),c=box(2);
+        check('1: actual pixels in every panel, the same point of each mid-panel (aligned)',Math.abs(a.width-1500)<1&&Math.abs(c.width-1500)<1&&
+          Math.abs(a.left-c.left)<1&&Math.abs(a.top-c.top)<1&&Math.abs(a.left-(a.vw/2-750))<1&&root().dataset.zoomed==='true');}
+      shot('compare-zoomed');
+      const before=box(2).left;
+      await drag(0,-200);
+      check('a drag in one panel pans them all together ('+Math.round(before)+' → '+Math.round(box(2).left)+')',Math.abs(box(2).left-(before-200))<2&&Math.abs(box(0).left-box(2).left)<1&&
+        !d.querySelector('.pswp'));
+      viewOf(1).dispatchEvent(new w.WheelEvent('wheel',{bubbles:true,cancelable:true,deltaY:-100,clientX:middle(1)[0],clientY:middle(1)[1]}));await sleep(30);
+      check('the wheel zooms every panel at once ('+Math.round(box(0).width)+' px)',Math.abs(box(0).width-1800)<1&&Math.abs(box(2).width-1800)<1);
+      key('0');await sleep(30);
+      check('0: every panel fitted again',fitted(0)&&fitted(1)&&fitted(2)&&root().dataset.zoomed==='false');
+      key('+');await sleep(30);
+      const zoomedIn=box(0).width;
+      key('-');key('-');await sleep(30);
+      check('+ zooms in ('+Math.round(zoomedIn)+' px), − back out to fit, never past it',zoomedIn>box(0).vw*1.2&&fitted(0)&&root().dataset.zoomed==='false');
+      // the chips: a group out and in again
+      d.querySelectorAll('.glimpse-cmp-chip')[2].click();await loaded();
+      check('a lit chip takes its group out: two panels',panels().length===2&&heads()==='Opus 1 / 4 | Fable 1 / 3'&&pressed()==='1Opus 4|2Fable 3|·');
+      d.querySelectorAll('.glimpse-cmp-chip')[2].click();await loaded();
+      check('… and back in, in document order',panels().length===3&&heads()==='Opus 1 / 4 | Fable 1 / 3 | Astra 1 / 3');
+      // a click on a panel's image: the ordinary lightbox over it; its keys win; Esc and Back come back to the panels
+      await clickPanel(2);await opened();
+      check('a click on Astra\'s image opens it in the lightbox, over the panels',ps().currIndex===7&&caption()==='wide'&&!!root());
+      key('ArrowRight');await settle();
+      check('… where the keys are the lightbox\'s (the panels do not step)',ps().currIndex===8&&heads()==='Opus 1 / 4 | Fable 1 / 3 | Astra 1 / 3');
+      key('Escape');await closed();await sleep(50);
+      check('Esc closes the lightbox; side by side is still there, with its history entry',!!root()&&cmp()?.isOpen()&&!!w.history.state?.glimpseCompare&&!w.history.state?.glimpseLightbox);
+      key('ArrowRight');await loaded();
+      check('… and has the keys again',heads()==='Opus 2 / 4 | Fable 2 / 3 | Astra 2 / 3');
+      w.history.back();await until(()=>!root(),'Back closes it');await sleep(50);
+      check('Back closes side by side',!cmp()&&!d.querySelector('.glimpse-cmp'));
+      // an estate of two galleries, one of them live folders: its groups in side by side too
+      api.openHandle('[ap:ESTAT1]','node',{from:'outside'});await opened();
+      key('Escape');await closed();
+      g('images-compare').click();await until(()=>root(),'estate open');await loaded();
+      check('a tapped estate of galleries: its six groups as chips, the first three shown',pressed()==='1Opus 4|2Fable 3|3Astra 3|·|·|·'&&panels().length===3);
+      d.querySelectorAll('.glimpse-cmp-chip')[3].click();await loaded();
+      check('the live Opus chip takes the right-most panel\'s place: Opus beside Opus, the listed file captioned by its name',heads()==='Opus 1 / 4 | Fable 1 / 3 | Opus 1 / 4'&&
+        captions()==='card · light | f · one | o1'&&new URL(imgOf(2).src).pathname==='/files'+ROOT+'o1.png'&&fitted(2));
+      d.querySelectorAll('.glimpse-cmp-chip')[5].click();await loaded();
+      check('… and the live Astra folder (Z:/…%20…/), a portrait sized by its listing, fitted',heads()==='Opus 1 / 4 | Fable 1 / 3 | Astra 1 / 1'&&captions().endsWith('| a3')&&
+        fitted(2)&&box(2).height>box(2).width);
+      shot('compare-estate');
+      d.querySelector('.glimpse-cmp-close').click();await until(()=>!root(),'✕');await sleep(50);
+      check('✕ closes it',!cmp()&&!w.history.state?.glimpseCompare);
       soft('no page error ['+fx.errors.filter(e=>!/nope\.png|resource error/.test(e)).join('; ')+']',!fx.errors.filter(e=>!/nope\.png|resource error/.test(e)).length);
     }
   } catch(e) { if(!e.shot&&!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); if(e.shot)checks.push({name:e.message,passed:true}); }

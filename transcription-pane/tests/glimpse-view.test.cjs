@@ -830,7 +830,10 @@ function lightboxStub({imageOnly=true,groups,live=[]}={}){
     wire:(container,options)=>{log.lb.push(['wire',container.id]);log.onOpen=options.onOpen;},
     open:(groups,options)=>{log.lb.push(['open',options.start,groups.length,options.sizes(groups[0].images[0])?.width??null]);options.onImmersive(true);
       const c={on:true,isOpen:()=>c.on,close:()=>{if(!c.on)return;c.on=false;log.lb.push(['close']);options.onImmersive(false);options.onClose(0,null);},
-        goTo:i=>log.lb.push(['goTo',i]),refresh:()=>log.lb.push(['refresh'])};log.controller=c;return c;}});
+        goTo:i=>log.lb.push(['goTo',i]),refresh:()=>log.lb.push(['refresh'])};log.controller=c;return c;},
+    // side by side: the groups it was given, the first one's size; its controller and options kept for the test
+    compare:(groups,options)=>{log.lb.push(['compare',groups.length,options.sizes(groups[0].images[0])?.width??null]);
+      const c={on:true,isOpen:()=>c.on,close:()=>{if(!c.on)return;c.on=false;log.lb.push(['compare-close']);options.onClose?.();}};log.compare={c,options};return c;}});
 }
 
 test('a gallery: local paths map to /files/ (each segment encoded), one meta read, the lightbox opens by itself once, immersive on /m',async()=>{
@@ -879,6 +882,35 @@ test('a failed meta read still opens the gallery (each image measured once loade
   hidden.el('g-handle').value='[ap:PZNQ9J]';hidden.el('g-handle-form').fire('submit');await flush();await flush();
   assert.equal(hidden.log.lb.filter(e=>e[0]==='open').length,0);
   assert.equal(hidden.el('g-images').hidden,false,'the chip still offers it');
+});
+
+test('side by side: offered on a wide page for two groups or more, never on a phone or in /m; a panel opens the lightbox; a new document closes it',async()=>{
+  const p=page({lightbox:lightboxStub({imageOnly:false}),narrow:false});await flush();
+  assert.match(pageHtml,/<button id="g-images-compare" type="button"[^>]* hidden>⧉ Side by side<\/button>/,'nothing rendered yet: nothing offered');
+  p.el('g-handle').value='[ap:MIXED1]';p.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.equal(p.el('g-images-compare').hidden,false);
+  p.el('g-images-compare').click();
+  assert.deepEqual(p.log.lb.filter(e=>e[0]==='compare'),[['compare',2,1500]],'on the document\'s groups, sized from the meta reply');
+  assert.equal(p.api.openCompare(),true,'already open: nothing new');
+  assert.equal(p.log.lb.filter(e=>e[0]==='compare').length,1);
+  // a click on a panel's image: View's own lightbox over it, at that image
+  p.log.compare.options.onOpen(2);assert.deepEqual(p.log.lb.filter(e=>e[0]==='open').at(-1),['open',2,2,1500]);
+  p.log.controller.close();
+  assert.equal(p.api.state.compare,p.log.compare.c,'closing the lightbox leaves side by side open');
+  // a new document closes it
+  p.el('g-handle').value='[ap:OTHER1]';p.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.ok(p.log.lb.some(e=>e[0]==='compare-close'));assert.equal(p.api.state.compare,null);
+  // one group: nothing to put side by side
+  const one=page({lightbox:lightboxStub({imageOnly:false,groups:[{label:'A',heading:'A',images:[{path:'/mnt/e/a.png'},{path:'/mnt/e/b.png'}]}]}),narrow:false});await flush();
+  one.el('g-handle').value='[ap:ONE001]';one.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.equal(one.el('g-images-open').hidden,false);assert.equal(one.el('g-images-compare').hidden,true);assert.equal(one.api.openCompare(),false);
+  // a phone-sized page, and /m's View frame: never offered
+  for(const opts of [{narrow:true},{narrow:false,embedded:true}]){
+    const phone=page({lightbox:lightboxStub({imageOnly:false}),...opts});await flush();
+    phone.el('g-handle').value='[ap:MIXED1]';phone.el('g-handle-form').fire('submit');await flush();await flush();
+    assert.equal(phone.el('g-images-open').hidden,false);assert.equal(phone.el('g-images-compare').hidden,true,JSON.stringify(opts));
+    assert.equal(phone.api.openCompare(),false);assert.equal(phone.log.lb.filter(e=>e[0]==='compare').length,0);
+  }
 });
 
 // ---- live gallery lines (answer 5): a folder or glob listed through /api/files/list at render time

@@ -14,9 +14,9 @@ const glimpseView = (() => {
     error: null, seq: 0, busy: false, find: {query: '', regex: null, error: '', count: 0, current: -1},
     painted: '', paintMs: 0, rest: null, total: 0, mountToken: null, catalog: null, rowsAll: false,
     // the rendered document's images (GlimpseLightbox.collect's groups), whether it is a gallery, what /api/files/meta said
-    // of each local path, and the open lightbox; its live gallery lines (folders, globs), what /api/files/list said of each,
-    // and the files a fresh listing already sized
-    images: null, imageOnly: false, imagesUnavailable: false, imageMeta: new Map(), lightbox: null,
+    // of each local path, the open lightbox and the open side by side; its live gallery lines (folders, globs), what
+    // /api/files/list said of each, and the files a fresh listing already sized
+    images: null, imageOnly: false, imagesUnavailable: false, imageMeta: new Map(), lightbox: null, compare: null,
     live: [], listings: new Map(), listedNow: new Set()};
   let history = null;  // view-history.js, created at start
   const fmt = n => Number(n || 0).toLocaleString('en-US');
@@ -82,7 +82,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The View page's one render request (a choice, an option, Full, Refresh, a row tap or the archives switch): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows, an estate with headings_only only when ticked, include_archives only when switched on (never the cache refresh); the newest request wins (an older reply is dropped); a handle read as Node whose note is wholly parcel lines (estateParcels) is rendered again as that named estate (estateSelection, Estate · ‹name›) unless Dan asked for the node itself; a success holds the exact Markdown with the daemon's rows, render spec, status lines (notices, shown as status, never in the Markdown) and how many archived subtrees were left out, from that one reply, and paints document and row list (an open lightbox closes first); a new document that is nothing but images (once its live folders are listed) opens straight into the lightbox (autoOpen; Refresh and option changes of a gallery already shown do not), a failure keeps the last document and list labelled last successful with the error in plain words.,
+  //   comment=The View page's one render request (a choice, an option, Full, Refresh, a row tap or the archives switch): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows, an estate with headings_only only when ticked, include_archives only when switched on (never the cache refresh); the newest request wins (an older reply is dropped); a handle read as Node whose note is wholly parcel lines (estateParcels) is rendered again as that named estate (estateSelection, Estate · ‹name›) unless Dan asked for the node itself; a success holds the exact Markdown with the daemon's rows, render spec, status lines (notices, shown as status, never in the Markdown) and how many archived subtrees were left out, from that one reply, and paints document and row list (an open lightbox or side by side closes first); a new document that is nothing but images (once its live folders are listed) opens straight into the lightbox (autoOpen; Refresh and option changes of a gallery already shown do not), a failure keeps the last document and list labelled last successful with the error in plain words.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     const seq = ++state.seq;
@@ -129,7 +129,7 @@ const glimpseView = (() => {
     note('');
     $('doc').dataset.busy = 'false'; $('rows').dataset.busy = 'false';
     $('scroll').scrollTop = 0; $('scroll').scrollLeft = 0;
-    state.lightbox?.close();
+    state.lightbox?.close(); state.compare?.close();
     const sized = paintHeld(true);
     if (!shownAgain) void autoOpen(seq, sized);
     paintRows(!!selection.base);  // a tap keeps the list where it was; a new document starts it at the top
@@ -250,10 +250,12 @@ const glimpseView = (() => {
   }
   const imageCount = () => (state.images || []).reduce((n, group) => n + group.images.length, 0);
   // The chip beside the status lines (never folded with the Controls): 🖼️ 145 images · 3 groups; a tap opens the lightbox.
+  // Beside it on a wide page, ⧉ Side by side for a document with two groups or more.
   function showImages() {
     const count = imageCount(), groups = state.images?.length || 0;
     $('images').hidden = !count && !state.imagesUnavailable;
     $('images-open').hidden = !count;
+    $('images-compare').hidden = !compareOffered();
     $('images-text').textContent = count ? fmt(count) + (count === 1 ? ' image' : ' images') + (groups > 1 ? ' · ' + fmt(groups) + ' groups' : '') : '';
     const cut = state.live.map(path => state.listings.get(path)).filter(Boolean), more = cut.some(listing => listing.truncated);
     $('images-note').textContent = state.imagesUnavailable ? '🖼️ The image lightbox did not load (/nexus-md/glimpse-lightbox.js): the pane server needs its restart once.'
@@ -331,6 +333,23 @@ const glimpseView = (() => {
       onImmersive: on => immersive?.(on), onClose: (_last, image) => revealImage(image)});
     if (!state.lightbox) note('The image lightbox could not open: its library (/nexus-md/photoswipe/photoswipe.umd.min.js) did not load; the pane server needs its restart once.', true);
     return !!state.lightbox;
+  }
+  // Side by side is a wide screen's: offered on the desktop (never on a phone or in /m's frame) for two groups or more.
+  function compareOffered() { return typeof lightboxApi()?.compare === 'function' && (state.images?.length || 0) >= 2 && !narrowPage(); }
+  // @beacon[
+  //   id=opc-pane@glimpseOpenCompare,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Opens View's side-by-side viewer (GlimpseLightbox.compare; the ⧉ Side by side button beside the 🖼️ chip, offered on a wide page only, never on a phone or in /m's frame, for a document of two groups or more, live folders and estates included) on the document's collected groups, the first two or three shown, sized from /api/files/meta; a click on a panel's image opens it in View's own lightbox over it (openLightbox), whose Back and Esc return to the panels; a new document closes it.,
+  // ]
+  function openCompare() {
+    if (!compareOffered()) return false;
+    if (state.compare?.isOpen()) return true;
+    state.lightbox?.close();
+    const viewer = lightboxApi().compare(state.images, {sizes: image => (image.path ? state.imageMeta.get(image.path) : null),
+      onOpen: index => openLightbox(index), onClose: () => { if (state.compare === viewer) state.compare = null; }});
+    state.compare = viewer;
+    return !!viewer;
   }
   // Back on the contact sheet, the last image seen is on screen (scrolled inside the document only, never the page).
   function revealImage(image) {
@@ -998,7 +1017,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first) and the named-estate line's one tap (the node itself, or back to the estate); a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -1037,7 +1056,7 @@ const glimpseView = (() => {
     // The two dividers, kept in their place when the frame changes size (a rotation, the desktop pane's column)
     $('rows-box').addEventListener('toggle', paintSplits);
     splitDivider('ctl'); splitDivider('rows');
-    globalThis.addEventListener?.('resize', applySplits);
+    globalThis.addEventListener?.('resize', () => { applySplits(); showImages(); });  // ⧉ only while the page is wide
     // The pickers full screen: from the Choose line (even folded) and from each compact picker's ⤢ (never its toggle)
     for (const [id, kind] of [['pick-docks', 'dock'], ['pick-groups', 'group'], ['dock-full', 'dock'], ['group-full', 'group']])
       $(id).addEventListener('click', event => { event.preventDefault(); event.stopPropagation?.(); openSheet(kind); });
@@ -1051,6 +1070,7 @@ const glimpseView = (() => {
     // Images: a tap on one (or its tile) opens the lightbox there, the chip at the first; a broken one becomes a labelled tile
     lightboxApi()?.wire($('doc'), {onOpen: index => openLightbox(index)});
     $('images-open').addEventListener('click', () => openLightbox(0));
+    $('images-compare').addEventListener('click', () => openCompare());
     // A named estate: one tap to the node itself, or back
     $('estate-toggle').addEventListener('click', () => void toggleEstate());
     $('where').addEventListener('click', () => void showAncestors());
@@ -1071,7 +1091,7 @@ const glimpseView = (() => {
   }
   return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
-    nodeHandle, applySplits, openLightbox, toggleEstate, estateLines, history: () => history, BOUND, BATCH, ROW_BOUND};
+    nodeHandle, applySplits, openLightbox, openCompare, toggleEstate, estateLines, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;
 globalThis.opcOpenInView = (handle, context) => glimpseView.openFromPage(handle, context);  // a handle tapped on this page: an entry, or a new root from the pop-up
