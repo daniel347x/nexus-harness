@@ -29,7 +29,7 @@ def native_turn_over(record):
 #   id=opc@process_settlement_blockers,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared close/collector/restart holds; the automatic collector holds on every marker, a deliberate operator close or restart only on work a close could lose (others are reported). Silence is never settlement.,
+#   comment=Shared close/collector/restart holds; durable escalations are review-only and survive collection. Automatic collection retains the other marker holds; operator close/restart reports non-work markers. Silence is never settlement.,
 # ]
 def settlement_blockers(record, *, require_native=None, ignore_control=None, automatic=True):
     """Reasons a process must not be closed now.
@@ -38,8 +38,9 @@ def settlement_blockers(record, *, require_native=None, ignore_control=None, aut
     advisory below protect nothing such a close could lose (settings are re-verified by the next
     generation, escalations and protocol evidence stay in the durable feed, a financial-attention
     process is better closed than kept), so they are reported by :func:`settlement_advisories`
-    instead of blocking. The automatic collector keeps every hold: when in doubt it simply leaves
-    the process running, which costs Dan nothing.
+    instead of blocking. Escalations are durable review requests, not unfinished native work:
+    they never block collection or reset its settled age, and remain pending after EOF. The
+    automatic collector retains every other hold below.
     """
     reasons = []
     pending = record.get('pending_message_uuids') or []
@@ -53,7 +54,6 @@ def settlement_blockers(record, *, require_native=None, ignore_control=None, aut
         ('background_tasks', 'registered background task(s) present', False),
         ('native_wake_pending', 'a background task ended; its wake-up turn is due', True),
         ('pending_recovery', 'a scheduled recovery is pending', False),
-        ('pending_escalations', 'pending escalation(s) awaiting operator disposition', True),
         ('protocol_attention', 'protocol attention; work evidence is incomplete', True),
         ('pending_native_requests', 'native permission/dialog request awaiting delivery', False),
         ('native_queued_turns', 'native queued turn(s) pending', False),
@@ -105,10 +105,13 @@ def never_tasked(record):
 
 
 def settlement_advisories(record, *, ignore_control=None):
-    """What a deliberate operator close or restart reports but does not block on."""
+    """What an operator close/restart reports without blocking; escalations never block collection either."""
     full = settlement_blockers(record, ignore_control=ignore_control, require_native=False, automatic=True)
     held = set(settlement_blockers(record, ignore_control=ignore_control, require_native=False, automatic=False))
-    return [reason for reason in full if reason not in held]
+    advisories = [reason for reason in full if reason not in held]
+    if record.get('pending_escalations'):
+        advisories.append('pending escalation(s) awaiting operator disposition')
+    return advisories
 
 
 def owner_proved_gone(record):
