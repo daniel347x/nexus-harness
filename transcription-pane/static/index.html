@@ -4,6 +4,7 @@
   <meta charset="utf-8">
     <title>🎙️ Manager App · OpenCode / Claude</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="status-toast.css">
   <link rel="stylesheet" href="teams-break.css">
   <link rel="stylesheet" href="diff-view.css">
 </head>
@@ -12,6 +13,7 @@
     <div class="title">🎙️ Manager App</div>
     <button id="glimpse-link" type="button" class="mini" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. Claude mode: in the conversation column (💬 brings the conversation back); OpenCode mode: over this pane, with Close. Dictation stays as it is">📄 View</button>
     <div id="status" class="status">starting…</div>
+    <button id="status-history" type="button" class="mini" title="Full Send, Refine and other status messages from this page">Status</button>
   </header>
 
   <div id="pane-layout">
@@ -197,6 +199,7 @@
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>
   <script src="refine-view.js"></script>
+  <script src="status-toast.js"></script>
   <script src="app.js"></script>
   <script src="tool-record-text.js"></script>
   <script src="vendor/marked.umd.js"></script>

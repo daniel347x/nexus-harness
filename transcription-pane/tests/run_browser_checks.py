@@ -21,9 +21,11 @@ import uuid
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
           'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-glare', 'opencode-conversations',
-          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'desktop-view', 'phone-caret')
-# Suites that need a real (trusted) input event run through Windows Node + Chrome CDP: run_tap_browser.cjs.
-TAP_SUITES = ('phone-caret',)
+          'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'desktop-view', 'phone-caret', 'phone-composer', 'desktop-toast')
+# Suites that need a real-time / trusted-event browser run through Windows Node + Chrome CDP: run_tap_browser.cjs.
+CDP_SUITES = ('phone-caret', 'desktop-toast')
+# Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
+DEVICE_SUITES = ('phone-composer',)
 
 
 def nexus_md_root():
@@ -97,17 +99,36 @@ def main():
     try:
         for suite in suites:
             profile = repo / 'tmp' / ('chrome-pane-check-' + uuid.uuid4().hex)
-            if suite == 'message-markdown' and args.real_time_markdown or suite in TAP_SUITES:
+            if suite in DEVICE_SUITES:
                 windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
-                driver = 'run_tap_browser.cjs' if suite in TAP_SUITES else 'run_markdown_browser.cjs'
+                process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
+                    windows(repo / 'transcription-pane/tests' / 'run_phone_device_browser.cjs'),
+                    f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
+                    windows(receipt), windows(profile), windows(args.chrome), suite], capture_output=True, timeout=150)
+                (receipt / (suite + '.stderr')).write_bytes(process.stderr)
+                checks_file = receipt / (suite + '.json')
+                _raw = checks_file.read_text().strip() if checks_file.is_file() else ''
+                try: checks = json.loads(_raw) if _raw else {}
+                except json.JSONDecodeError: checks = {}
+                ok = process.returncode == 0 and checks.get('failed') == 0 and (checks.get('passed') or 0) > 0
+                results.append(dict(suite=suite, exit=process.returncode, passed=ok,
+                                    checks=checks.get('passed'), failures=checks.get('failed'), profile=str(profile)))
+                print(json.dumps(results[-1]), flush=True)
+                (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
+                continue
+            if suite == 'message-markdown' and args.real_time_markdown or suite in CDP_SUITES:
+                windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
+                driver = 'run_tap_browser.cjs' if suite in CDP_SUITES else 'run_markdown_browser.cjs'
                 process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
                     windows(repo / 'transcription-pane/tests' / driver),
                     f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
                     windows(receipt), windows(profile), windows(args.chrome), suite], capture_output=True, timeout=45)
                 (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                 checks_file = receipt / (suite + '.json')
-                checks = json.loads(checks_file.read_text()) if checks_file.is_file() else {}
-                ok = process.returncode == 0 and checks.get('failed') == 0
+                _raw = checks_file.read_text().strip() if checks_file.is_file() else ''
+                try: checks = json.loads(_raw) if _raw else {}
+                except json.JSONDecodeError: checks = {}
+                ok = process.returncode == 0 and checks.get('failed') == 0 and (checks.get('passed') or 0) > 0
                 results.append(dict(suite=suite, exit=process.returncode, passed=ok,
                                     checks=checks.get('passed'), failures=checks.get('failed'),
                                     timings=checks.get('timings'), profile=str(profile)))
@@ -123,7 +144,8 @@ def main():
             (receipt / (suite + '.stderr')).write_bytes(process.stderr)
             dom = process.stdout.decode('utf-8', errors='replace')
             match = re.search(r'<pre id="results">(.*?)</pre>', dom, re.S)
-            checks = json.loads(html.unescape(match[1])) if match else {}
+            try: checks = json.loads(html.unescape(match[1])) if match else {}
+            except json.JSONDecodeError: checks = {}
             if isinstance(checks, list):
                 checks = dict(passed=sum(c.get('passed') is True for c in checks),
                               failed=sum(c.get('passed') is not True for c in checks))

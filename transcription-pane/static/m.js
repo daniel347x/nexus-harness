@@ -49,13 +49,21 @@ const phoneManager = (() => {
     try { saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
     fitDraft();
   }
-  // The box grows with its text up to its CSS cap; the conversation gives up the room.
+  // Layout viewport, never the keyboard's visualViewport: an iPad stays an iPad with its keyboard up.
+  const compactDraft=window.matchMedia('(max-width: 499px), (max-height: 499px)');
+  // @beacon[
+  //   id=opc-pane@phoneFitDraft,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Normal phone-sized layout (either layout viewport dimension below 500 CSS px) keeps three scrolling lines regardless of dictation length; larger layouts retain content autosizing to the CSS cap. Maximize owns its own height. Preserve newest-message following and keyboard-shell home without using keyboard-height guesses.,
+  // ]
   function fitDraft() {
     const box=$('draft'), scroll=$('conversation'), follow=state.follow;
     if (state.maximized === 'draft') { box.style.height=''; return; }
-    box.style.height='auto'; box.style.height=(box.scrollHeight+2)+'px';
+    if (compactDraft.matches) box.style.height=''; // the CSS media query owns the fixed compact height
+    else { box.style.height='auto'; box.style.height=(box.scrollHeight+2)+'px'; }
     if (follow) scroll.scrollTop=scroll.scrollHeight;
-    thumbStrip?.fit();  // with the keyboard up, the grown box keeps its buttons in view
+    thumbStrip?.fit();  // keep the keyboard shell at home, including an iPad's growing box
   }
   function retainOriginal(text) {
     $('original').value = text;
@@ -2349,7 +2357,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
+  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
   // ]
   async function phoneStart() {
     try {
@@ -2358,6 +2366,7 @@ const phoneManager = (() => {
       $('original').value=read(KEYS.original) || '';
     } catch (e) { notice('Phone draft recovery unavailable: '+e.message,true); }
     restoreJournals(); restoreControls(); showSetup(); fitDraft(); setMaximized(null);
+    compactDraft.addEventListener('change',fitDraft);
     wirePasteSelection();
     $('paste').addEventListener('click',phonePaste);
     for (const key of Object.keys(EXTRAS)) $(key+'-toggle').addEventListener('click',()=>setExtra($(EXTRAS[key]).hidden ? key : null));
@@ -2375,6 +2384,7 @@ const phoneManager = (() => {
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
     $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend);
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
+    $('status-history').addEventListener('click',()=>setMoreMenu(false)); // status-toast.js opens the log without changing the draft
     $('recheck').addEventListener('click',()=>{setMoreMenu(false); void phoneRecheck();});
     $('refine-view').addEventListener('click',()=>void phoneRefineView());
     $('teams').addEventListener('click',()=>setMoreMenu(false));  // teams-break.js opens its popover

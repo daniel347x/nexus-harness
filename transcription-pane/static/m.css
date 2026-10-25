@@ -248,6 +248,12 @@ button:disabled { opacity: .5; cursor: default; }
   line-height: 1.4; resize: none; border-radius: 10px; transition: border-color .25s, box-shadow .25s; }
 body[data-thumb="on"]:not(.m-maximized) #m-draft, #m-composer.m-maximized-panel #m-draft { padding-right: 10px; }
 #m-draft:focus { outline: none; border-color: #91baff; }
+/* Phone, portrait or landscape: three lines, with the full draft scrolling INSIDE. Never key this off visualViewport
+   height: opening an iPad keyboard must not turn its growing editor into a phone editor. Maximize remains unrestricted. */
+@media (max-width: 499px), (max-height: 499px) {
+  #m-composer:not(.m-maximized-panel) #m-draft { height: calc(3 * 1.4em + 18px); min-height: 0; max-height: none;
+    overflow-y: auto; overscroll-behavior-y: contain; }
+}
 /* Refine-done cue: the box sits low on the screen, so a green ring (your colour) says it changed. */
 #m-draft.m-refined { border-color: var(--you-accent); box-shadow: 0 0 0 3px rgba(63,207,122,.3), 0 0 18px rgba(63,207,122,.25); animation: m-refined 1.4s ease-out; }
 @keyframes m-refined { 0% { box-shadow: 0 0 0 7px rgba(63,207,122,.55), 0 0 30px rgba(63,207,122,.6); } }

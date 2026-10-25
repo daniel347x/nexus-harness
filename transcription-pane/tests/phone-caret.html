@@ -18,10 +18,10 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const query=new URLSearchParams(location.search),appPath=query.get('app')||'m.js',cssPath=query.get('css')||'m.css';
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,statusToastCss,statusToast]=await Promise.all([
       'm.html',cssPath,'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js',appPath,'tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js'].map(read));
+      'vendor/highlight.min.js','diff-view.js','status-toast.css','status-toast.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     window.caretFixture={errors:[]};
     const mock=`
@@ -39,8 +39,8 @@
     // Safari has no scroll anchoring; Chrome's would quietly re-scroll the box as it rewraps and hide what Dan sees. iOS's
     // page scrollbar overlays the page (no width); a desktop one would come and go with the shell's locked document.
     const safari='#m-draft{overflow-anchor:none}html{scrollbar-width:none}';
-    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+safari+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,app].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+safari+'</style><style>'+statusToastCss+'</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,statusToast,app].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await sleep(300);
     const w=frame.contentWindow,d=w.document,box=d.getElementById('m-draft'),strip=d.getElementById('m-thumb');
     // Forty paragraphs, then the one Dan appends to.
@@ -64,6 +64,8 @@
     await sleep(50);const r=box.getBoundingClientRect(),unfocused=note('before');
     record('the long draft overflows its box, scrolled to its end, not focused',box.scrollHeight>box.clientHeight*3&&box.scrollHeight-box.clientHeight-box.scrollTop<2&&d.activeElement!==box&&
       r.bottom<=w.innerHeight);
+    record('the phone layout keeps that box a fixed three-line window and scrolls the whole draft inside it ['+Math.round(r.height)+' px]',
+      r.height>=76&&r.height<=95&&box.scrollHeight>box.clientHeight*5);
     // The tap: on the last line of the box, at the end of the text.
     record('the driver tapped the box for real',await tap(r.left+60,lastLine(r)));
     const atTap={start:box.selectionStart,end:box.selectionEnd};
