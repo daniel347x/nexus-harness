@@ -2270,6 +2270,7 @@ Dictate/type in the box, then use the button row, **Paste · Refine · ⋯ · Se
 box's maximize icon after it. Send is last, and the small ⋯ keeps it away from Refine. ⋯ opens a
 small menu above the row with the rarely used actions, **What Refine sends**, **Re-check
 settings**, **Teams message break**, **Strip diagnostics** and **Status messages**. It closes on a choice or a tap elsewhere.
+**Interrupt** is first in that menu for emergencies.
 
 - **Paste** reads the clipboard directly from your tap and selects exactly the pasted passage for
   Refine, without opening the keyboard. At a cursor it pastes there. When text is selected (the
@@ -2318,6 +2319,16 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
 - **⋯ → Re-check settings** makes one read-only `get_settings` request, even while busy or held on
   settings, to show the applied model/thinking and clear a matching stale host hold. It sets
   nothing. The status says Send is open, still held (the host's reason), or did not verify.
+- **⋯ → Interrupt** stops only the selected Claude Manager's current turn through the host's native
+  interrupt, with no confirmation. It is enabled while the page says Working and says *Nothing to
+  interrupt: the Manager is idle* otherwise; a fresh state read checks again before the request.
+  The draft and selection stay intact, so Send can immediately explain what happened. The status
+  gives the interruption time or the host's failure; an uncertain reply is checked by its saved
+  control request ID, never repeated (also after reload). Its journal slot is separate from settings
+  controls, so an uncertain setter does not hold the emergency action. No session is closed or
+  restarted, and background tasks are not stopped. Desktop already has **■ Interrupt** beside Send
+  (no equivalent ⋯ menu); its existing confirmation is unchanged. OpenCode sessions remain read-only
+  on the phone, with no abort proxy added. This menu addition needs only a phone page reload, no server restart.
 
 A phone Send appears in the PC's existing polled conversation about a second later while that
 view is visible; drafts and keys do not sync between devices. The phone's draft, selection,
@@ -2386,7 +2397,8 @@ Refine → journaled Send → exact clear, the red thinking reminder at max and 
 from the press through the POST to the exact ACK (a second tap sending nothing; a refusal, the release and a reload's
 receipt unlocking it), failure/cancel/edit safety, uncertain receipt-only
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
-the ⋯ menu with read-only Re-check and What Refine sends (opened at the bottom, the draft panes,
+the ⋯ menu with Interrupt (busy/idle, exact selected target, saved request, refusal, lost reply/reload,
+no confirmation or draft changes), read-only Re-check and What Refine sends (opened at the bottom, the draft panes,
 a Full prompt equal to the request Refine then sends, a failed context read), the three maximize
 views, the combined view's keyboard shell and thumb strip (shown only with the text box focused: the document locked under a
 fixed frame that follows the visual viewport and opens at home, the chat one screen tall, the strip covering nothing, one fixed

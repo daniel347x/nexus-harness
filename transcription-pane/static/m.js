@@ -19,7 +19,7 @@ const phoneManager = (() => {
     // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
     viewing:null, ocActivityBusy:false, ocActivityNext:0,
     // Press and hold a Manager chip: its model/thinking sheet (tune) and the latest control per execution.
-    tune:null, controls:new Map(), controlBusy:new Set()};
+    tune:null, controls:new Map(), controlBusy:new Set(), interruptSending:false};
 
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
   function read(key) { return localStorage.getItem(key); }
@@ -199,6 +199,7 @@ const phoneManager = (() => {
     node.hidden=!line;
   }
   function renderState(data) {
+    renderInterrupt();
     // A viewed session's composer is one line; the draft and its buttons wait for the Manager.
     $('composer').dataset.readonly=String(!!state.viewing); $('readonly').hidden=!state.viewing;
     if (state.viewing) { renderViewerState(); renderJournals(); return; }
@@ -1566,33 +1567,43 @@ const phoneManager = (() => {
     return {model:typeof a?.model === 'string' && a.model ? a.model : null, effort:typeof a?.effort === 'string' && a.effort ? a.effort : null,
       verdict:verified ? 'applied' : unverified ? 'unverified' : 'pending'};
   }
-  function pendingControl(t) {
-    const op=t && state.controls.get(t.executionId);
-    return op && op.target.generation === t.generation && !op.settled && !op.refused ? op : null;
+  // Interrupt has its own slot so an uncertain settings change never holds an emergency stop or loses its receipt.
+  function controlSlot(t, operation) { return t.executionId+(operation === 'interrupt' ? ':interrupt' : ''); }
+  function pendingControl(t, operation=null) {
+    if (!t) return null;
+    const slots=operation === 'interrupt' ? [controlSlot(t,'interrupt')] : [controlSlot(t),controlSlot(t,'interrupt')];
+    return slots.map(key=>state.controls.get(key)).find(op=>op && op.target.generation === t.generation && !op.settled && !op.refused) || null;
   }
-  function controlLabel(op) { return op.operation === 'set_model' ? 'Model '+modelName(op.value) : 'Thinking '+op.value; }
+  function controlLabel(op) { return op.operation === 'interrupt' ? 'Interrupt' : op.operation === 'set_model' ? 'Model '+modelName(op.value) : 'Thinking '+op.value; }
+  function controlError(op) { return !!op.refused || (op.settled && !op.receipt?.applied && !(op.operation === 'interrupt' && op.receipt?.state === 'replied')); }
   function controlNote(op) {
     const r=op.receipt, label=controlLabel(op);
+    if (op.operation === 'interrupt') {
+      if (controlError(op)) return 'Interrupt failed: '+(op.error || r?.disclosure || r?.state || 'refused by the host')+'.';
+      if (r?.state === 'replied') return "Interrupted the Manager's turn at "+new Date(op.repliedAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})+'. Send it a note about what happened.';
+      return 'Interrupt requested · waiting for the host'+(op.error ? ': '+op.error : '')+'; this request is checked, never repeated. Your draft stays.';
+    }
     if (op.refused) return label+' not applied: '+(op.error || 'refused by the host')+' · nothing changed.';
     if (r?.applied) return label+' applied and verified'+(r.effective ? ' · readback: '+modelName(r.effective.model)+' · thinking '+(r.effective.effort || 'unknown') : '')+'.';
     if (op.settled) return label+' not applied: '+(r?.state || 'settled')+(r?.disclosure ? ' · '+r.disclosure : '')+'.';
     return label+' requested · waiting for Claude Code’s applied readback'+(op.error ? ' ('+op.error+')' : '')+'; this request is checked, never repeated.';
   }
-  function saveControl(op) { write(KEYS.control+op.target.executionId,JSON.stringify(op)); state.controls.set(op.target.executionId,op); }
+  function saveControl(op) { const slot=controlSlot(op.target,op.operation); write(KEYS.control+slot,JSON.stringify(op)); state.controls.set(slot,op); }
   function restoreControls() {
     try {
       for (let i=0;i<localStorage.length;i++) {
         const key=localStorage.key(i); if (!key?.startsWith(KEYS.control)) continue;
         try {
           const op=JSON.parse(read(key));
-          if (op?.schemaVersion === 1 && registered(op.target) && key === KEYS.control+op.target.executionId && UUID.test(op.requestId) &&
-              ['set_model','apply_effort'].includes(op.operation) && typeof op.value === 'string') state.controls.set(op.target.executionId,op);
+          if (op?.schemaVersion === 1 && registered(op.target) && key === KEYS.control+controlSlot(op.target,op.operation) && UUID.test(op.requestId) &&
+              (op.operation === 'interrupt' || (['set_model','apply_effort'].includes(op.operation) && typeof op.value === 'string')))
+            state.controls.set(controlSlot(op.target,op.operation),op);
         } catch (_) { /* An unreadable record stays in storage; it never holds a control. */ }
       }
     } catch (_) {}
   }
-  // The desktop's receipt rule (app.js applyClaudeControlReceipt): a setter's reply awaits the applied
-  // readback; refused/failed/unverified/mismatch/unsupported/superseded settle it too.
+  // The desktop's receipt rule: a setter awaits applied readback; Interrupt's native replied ends the
+  // control request, not background work or proof of turn settlement. Terminal failures settle either.
   function applyControlReceipt(op, r) {
     if (!r) { op.error='receipt not found yet'; saveControl(op); return; }
     if (r.request_id !== op.requestId || r.generation !== op.target.generation) throw new Error('control receipt mismatch');
@@ -1600,7 +1611,8 @@ const phoneManager = (() => {
     op.receipt={state:status,applied:r.applied === true,disclosure:typeof r.disclosure === 'string' ? r.disclosure.slice(0,400) : '',
       effective:r.effective && typeof r.effective === 'object' ? {model:typeof r.effective.model === 'string' ? r.effective.model : null,
         effort:typeof r.effective.effort === 'string' ? r.effective.effort : null} : null};
-    op.settled=r.applied === true || CONTROL_SETTLED.has(status); op.error=null;
+    op.settled=r.applied === true || CONTROL_SETTLED.has(status) || (op.operation === 'interrupt' && status === 'replied'); op.error=null;
+    if (op.operation === 'interrupt' && status === 'replied') op.repliedAt=op.repliedAt || Date.now();
     saveControl(op);
   }
   async function pollControls() {
@@ -1611,7 +1623,10 @@ const phoneManager = (() => {
         const data=envelope(await request('/api/claude/control-receipt?'+query(op.target,{requestId:op.requestId})),op.target);
         applyControlReceipt(op,data.controlReceipt);
         if (op.settled) {
-          if (state.tune?.executionId === op.target.executionId) {
+          if (op.operation === 'interrupt') {
+            notice((op.target.executionId === state.selected ? '' : (op.target.title || op.target.executionId)+': ')+controlNote(op),controlError(op));
+            void Promise.all([observeState(),phoneReadChat()]);
+          } else if (state.tune?.executionId === op.target.executionId) {
             const tune=state.tune; tune.status=controlNote(op); tune.error=!op.receipt?.applied; tune.next=0;
             if (op.receipt?.applied) tune.picked[op.operation === 'set_model' ? 'model' : 'effort']=false;
           }
@@ -1621,6 +1636,57 @@ const phoneManager = (() => {
       finally { state.controlBusy.delete(op.requestId); }
     }
     if (state.tune) renderTune();
+    renderInterrupt();
+  }
+  function renderInterrupt() {
+    const t=state.target, waiting=pendingControl(t,'interrupt'), working=busy(t?.liveState);
+    $('interrupt').disabled=!!state.viewing || !writable(t) || !working || state.interruptSending || !!waiting;
+    text($('interrupt-caption'),state.interruptSending ? 'Requesting Interrupt…' : waiting ? 'Interrupt requested · checking its receipt' :
+      !registered(t) ? 'Choose a Manager first' : !writable(t) ? 'Nothing to interrupt: the Manager is not running' :
+      !working ? 'Nothing to interrupt: the Manager is idle' : "Stop the Manager's current turn now");
+  }
+  // @beacon[
+  //   id=opc-pane@phoneInterrupt,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The composer menu's no-confirm emergency Interrupt: fresh state and exact selected Manager/generation, one saved native control intent, existing receipt polling (replied is acknowledged, not background settlement), timestamped status and normal refresh. Never reconnects/closes a session or changes the draft; Send stays independent.,
+  // ]
+  async function phoneInterrupt() {
+    setMoreMenu(false);
+    const t=state.target && {...state.target}, revision=state.selectionRevision;
+    if (state.viewing || !registered(t)) return notice('Choose a Manager to interrupt.');
+    if (state.interruptSending) return;
+    const previous=pendingControl(t,'interrupt');
+    if (previous) { notice(controlNote(previous),controlError(previous)); void pollControls(); return; }
+    let op, posted=false;
+    state.interruptSending=true; renderInterrupt();
+    try {
+      const data=envelope(await request('/api/claude/state?'+query(t)),t);
+      if (state.viewing || state.selectionRevision !== revision || state.target?.targetRef !== t.targetRef || state.target?.generation !== t.generation)
+        throw new Error('selected Manager changed; Interrupt not submitted');
+      if (data.source !== 'host' || data.role !== 'Manager') throw new Error('host Manager authority missing');
+      state.target={...t,capabilities:data.capabilities,lifecycle:data.lifecycle,liveState:data.liveState,liveStateAt:Date.now()}; renderState(data);
+      if (!writable(state.target) || !busy(data.liveState)) return notice('Nothing to interrupt: the Manager is idle.');
+      op={schemaVersion:1,target:{...identity(t),source:'host',role:'Manager',uuid:t.uuid,title:t.title},requestId:crypto.randomUUID(),
+        operation:'interrupt',createdAt:Date.now(),settled:false};
+      saveControl(op);
+      posted=true;
+      const reply=envelope(await request('/api/claude/control',{...identity(t),requestId:op.requestId,operation:'interrupt',
+        reason:'Explicit phone pane operator Interrupt'}),t);
+      applyControlReceipt(op,reply.controlReceipt);
+      notice(controlNote(op),controlError(op));
+    } catch (e) {
+      if (op && posted) {
+        op.refused=REFUSED.has(e.status); op.error=e.message;
+        try { saveControl(op); } catch (_) {}
+      }
+      notice(op && posted ? controlNote(op) : 'Interrupt not submitted: '+e.message,true);
+      if (RESYNC.has(e.code)) state.nextList=0;
+    } finally {
+      if (op) op.nextPoll=Date.now()+CONTROL_POLL_MS;
+      state.interruptSending=false; renderInterrupt();
+      void Promise.all([observeState(),phoneReadChat()]);
+    }
   }
   function phoneOpenTune(executionId) {
     if (!state.managers.some(t=>t.executionId === executionId)) return;
@@ -1759,6 +1825,7 @@ const phoneManager = (() => {
   }
   // ⋯ More: the rarely used actions in a small menu above the button row.
   function setMoreMenu(open) {
+    if (open) renderInterrupt();
     $('more-menu').hidden=!open; $('more').setAttribute('aria-expanded',String(open));
   }
   // ＋ New Manager: the desktop's New Manager (app.js openNewManager / launchNewManager /
@@ -2399,13 +2466,13 @@ const phoneManager = (() => {
       setTimeout(()=>{if (box.value === value && state.draftRevision === revision) box.setSelectionRange(before.start,end);},0);
     });
     // A touch on either action must not discard Safari's textarea range before its click.
-    for (const action of ['paste','refine','draft-max','more','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
+    for (const action of ['paste','refine','draft-max','more','interrupt','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
   }
   // @beacon[
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
+  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (no-confirm Interrupt of the selected Manager's current turn; What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (pending settings and Interrupt receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
   // ]
   async function phoneStart() {
     try {
@@ -2432,6 +2499,7 @@ const phoneManager = (() => {
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
     $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend);
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
+    $('interrupt').addEventListener('click',()=>void phoneInterrupt());
     $('status-history').addEventListener('click',()=>setMoreMenu(false)); // status-toast.js opens the log without changing the draft
     $('recheck').addEventListener('click',()=>{setMoreMenu(false); void phoneRecheck();});
     $('refine-view').addEventListener('click',()=>void phoneRefineView());
@@ -2492,7 +2560,7 @@ const phoneManager = (() => {
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
-    paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
+    paste:phonePaste,refine:phoneRefine,send:phoneSend,interrupt:phoneInterrupt,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,viewImmersive:phoneViewImmersive,state};

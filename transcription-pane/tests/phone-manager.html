@@ -158,13 +158,15 @@
           data={...identity(body),settingsReadback:{applied:true,model:'claude-opus-5-5',effort:'medium',blocks_send:false}};
         }else if(u.pathname==='/api/claude/control'){
           fixture.controls.push(body);
-          const saved=JSON.parse(fixture.store.get('pane_m_v1:control:'+body.executionId)||'null');
+          const saved=JSON.parse(fixture.store.get('pane_m_v1:control:'+body.executionId+(body.operation==='interrupt'?':interrupt':''))||'null');
           fixture.controlSaved.push(saved?.requestId===body.requestId&&saved.operation===body.operation);
           if(fixture.controlRefusal)return new Response(JSON.stringify(env({status:'refused',error:fixture.controlRefusal})),{status:409});
           const applied=fixture.controlMode==='applied';
-          if(applied){if(body.operation==='set_model')fixture.effective.model=body.model;else fixture.effective.effort=body.effort;}
+          if(applied&&body.operation!=='interrupt'){if(body.operation==='set_model')fixture.effective.model=body.model;else fixture.effective.effort=body.effort;}
           const receipt={request_id:body.requestId,execution_id:body.executionId,generation:body.generation,operation:body.operation,
-            state:applied?'applied':'pending',applied,effective:{...fixture.effective},disclosure:'fixture native readback'};
+            state:applied?(body.operation==='interrupt'?'replied':'applied'):fixture.controlMode==='refused-receipt'?'refused':'pending',
+            applied:applied&&body.operation!=='interrupt',effective:{...fixture.effective},
+            disclosure:fixture.controlMode==='refused-receipt'?'fixture native interrupt error':'fixture native readback'};
           fixture.controlReceipts.set(body.requestId,receipt);
           if(fixture.controlMode==='lost')throw new Error('fixture lost control reply');
           data={...identity(body),controlReceipt:receipt};
@@ -1117,7 +1119,7 @@
     const moreKept=touchDown('more');el('more').click();
     check('⋯ keeps the editor range and opens a small menu just above the row: What Refine sends, Re-check settings, Teams message break, Strip diagnostics, Status messages',moreKept&&d.activeElement===box&&
       box.selectionStart===15&&box.selectionEnd===31&&!el('more-menu').hidden&&el('more').getAttribute('aria-expanded')==='true'&&
-      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine-view|m-recheck|m-teams|m-strip-log|m-status-history'&&touchDown('strip-log')&&
+      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-interrupt|m-refine-view|m-recheck|m-teams|m-strip-log|m-status-history'&&touchDown('strip-log')&&
       el('more-menu').getBoundingClientRect().bottom<=el('actions').getBoundingClientRect().top&&el('more-menu').getBoundingClientRect().left>=0);
     const viewKept=touchDown('refine-view'),contextsBefore=phoneFixture.contexts.length,sentBeforeView=phoneFixture.providers.length;el('refine-view').click();
     const rv=sel=>d.querySelector('#m-rv-body '+sel);
@@ -1484,6 +1486,66 @@
     check('usage-limit halt: cleared by the next accepted input, the banner and the chip marker go',el('halt').hidden&&el('halt').textContent===''&&chipOf().dataset.halted==='false'&&
       !chipOf().querySelector('.m-halt-flag').checkVisibility()&&!chipOf().title.includes('⛔'));
     phoneFixture.live=liveBefore;await api.observeState();
+    // Emergency Interrupt lives in the existing composer menu, and uses the existing native-control journal/poller.
+    await api.selectManager(A.executionId);
+    const interruptSlot='pane_m_v1:control:'+A.executionId+':interrupt',idle=()=>({native_session_state:'idle',primary_turn_open:false}),running=()=>({native_session_state:'running',primary_turn_open:true});
+    let confirms=0;w.confirm=()=>{confirms++;return false;};
+    const interrupts=()=>phoneFixture.controls.filter(c=>c.operation==='interrupt'),interruptCount=()=>interrupts().length;
+    const noOtherMutations=[phoneFixture.posts.length,phoneFixture.reconnects.length,phoneFixture.launches.length];
+    edit('The tool was stuck. Please continue from here. 雪');box.setSelectionRange(4,12);
+    const keptDraft=box.value,keptRange=[box.selectionStart,box.selectionEnd],keptRevision=api.state.draftRevision;
+    phoneFixture.live=idle();await api.observeState();el('more').click();let interruptedBefore=interruptCount();
+    check('Interrupt is a captioned menu item, idle disabled in the same state as the page',el('more-menu').contains(el('interrupt'))&&
+      el('interrupt').getAttribute('role')==='menuitem'&&el('interrupt').firstChild.textContent==='Interrupt'&&el('interrupt').disabled&&
+      el('interrupt-caption').textContent==='Nothing to interrupt: the Manager is idle'&&el('state').dataset.busy==='false');
+    el('interrupt').click();await api.interrupt();
+    check('idle Interrupt sends no control, including the direct action path',interruptCount()===interruptedBefore&&el('status').textContent==='Nothing to interrupt: the Manager is idle.');
+    phoneFixture.live=running();await api.observeState();el('more').click();
+    check('Working enables Interrupt, with the normal menu caption',!el('interrupt').disabled&&el('interrupt-caption').textContent==="Stop the Manager's current turn now"&&el('state').dataset.busy==='true');
+    el('interrupt').click();await until(()=>!api.state.interruptSending&&interruptCount()===interruptedBefore+1);
+    let stop=interrupts().at(-1),savedStop=JSON.parse(phoneFixture.store.get(interruptSlot));
+    check('two taps send one journaled interrupt to exactly the selected Manager/generation, no confirmation',confirms===0&&el('more-menu').hidden&&
+      Object.keys(stop).sort().join('|')==='backend|executionId|generation|operation|reason|requestId|schemaVersion|targetRef'&&
+      stop.executionId===A.executionId&&stop.targetRef===api.state.target.targetRef&&stop.generation===api.state.target.generation&&
+      stop.reason==='Explicit phone pane operator Interrupt'&&savedStop.requestId===stop.requestId&&phoneFixture.controlSaved.at(-1)===true);
+    check('native replied reports a timestamp and what to send next, not applied settings or background settlement',
+      /^Interrupted the Manager's turn at \d\d:\d\d\. Send it a note about what happened\.$/.test(el('status').textContent)&&
+      el('status').dataset.error==='false'&&savedStop.settled&&savedStop.receipt.state==='replied'&&!savedStop.receipt.applied);
+    check('Interrupt keeps exact draft/range/revision, leaves Send open, and never sends/reconnects/launches',box.value===keptDraft&&
+      [box.selectionStart,box.selectionEnd].join('|')===keptRange.join('|')&&api.state.draftRevision===keptRevision&&!el('send').disabled&&
+      [phoneFixture.posts.length,phoneFixture.reconnects.length,phoneFixture.launches.length].join('|')===noOtherMutations.join('|'));
+    // A stale busy menu must not interrupt a new idle turn; fresh state wins.
+    phoneFixture.live=idle();interruptedBefore=interruptCount();await api.interrupt();
+    check('busy-to-idle race reads fresh state and makes no interrupt request',interruptCount()===interruptedBefore&&el('interrupt').disabled&&el('status').textContent.includes('Nothing to interrupt'));
+    phoneFixture.live=running();await api.observeState();phoneFixture.controlRefusal='fixture host: exact generation no longer current';await api.interrupt();phoneFixture.controlRefusal=null;
+    check('host HTTP refusal is a visible error in its own words, draft intact',el('status').dataset.error==='true'&&
+      el('status').textContent.includes('fixture host: exact generation no longer current')&&box.value===keptDraft);
+    phoneFixture.controlMode='refused-receipt';await api.interrupt();
+    check('native refused receipt is not success: its host disclosure is visible',el('status').dataset.error==='true'&&el('status').textContent==='Interrupt failed: fixture native interrupt error.');
+    // An old unresolved setter is independent, not an emergency-stop gate or a receipt to overwrite.
+    const setter={schemaVersion:1,target:{...api.state.target},requestId:w.crypto.randomUUID(),operation:'apply_effort',value:'medium',settled:false};
+    api.state.controls.set(A.executionId,setter);
+    phoneFixture.controlMode='lost';interruptedBefore=interruptCount();await api.interrupt();stop=interrupts().at(-1);
+    check('uncertain setter does not block Interrupt; both receipts stay queryable; a lost interrupt reply remains query-only',interruptCount()===interruptedBefore+1&&
+      api.state.controls.get(A.executionId)===setter&&!JSON.parse(phoneFixture.store.get(interruptSlot)).settled&&
+      el('status').textContent.includes('fixture lost control reply')&&!el('send').disabled&&box.value===keptDraft);
+    await api.interrupt();
+    check('a second tap while Interrupt is uncertain never sends a second intent',interruptCount()===interruptedBefore+1);
+    api.state.controls.delete(A.executionId); // test-only pending setter was not persisted or posted
+    await mount();phoneFixture.now+=3000;await api.pollControls();
+    check('reload restores the exact Interrupt request and only reads its receipt',interruptCount()===interruptedBefore+1&&
+      phoneFixture.controlReceiptReads.includes(stop.requestId)&&api.state.controls.get(A.executionId+':interrupt')?.requestId===stop.requestId);
+    Object.assign(phoneFixture.controlReceipts.get(stop.requestId),{state:'replied',applied:false});
+    phoneFixture.now+=3000;await api.pollControls();
+    check('polled native replied settles Interrupt, shows success (not Thinking undefined), and leaves Send/draft alone',
+      el('status').textContent.startsWith("Interrupted the Manager's turn at ")&&el('status').dataset.error==='false'&&
+      api.state.controls.get(A.executionId+':interrupt').settled&&!el('send').disabled&&box.value===keptDraft);
+    phoneFixture.controlMode='applied';interruptedBefore=interruptCount();
+    phoneFixture.afterState=()=>{delete phoneFixture.afterState;api.state.selectionRevision++;};await api.interrupt();
+    check('retarget during the fresh state read cancels Interrupt before its POST',interruptCount()===interruptedBefore&&el('status').textContent.includes('selected Manager changed'));
+    phoneFixture.failStorage=(method,key)=>method==='set'&&key===interruptSlot;await api.interrupt();phoneFixture.failStorage=null;
+    check('failed journal readback makes no unjournaled Interrupt and says not submitted',interruptCount()===interruptedBefore&&el('status').textContent.startsWith('Interrupt not submitted:')&&box.value===keptDraft);
+    phoneFixture.live=idle();await api.observeState();
     check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/usage')||url==='https://openrouter.ai/api/v1/chat/completions'));
     // ---- iPad Mini (744×1133): the existing growing editor, unchanged — even with a keyboard-height visual viewport under
     // 500 px, because the rule is the LAYOUT viewport's smaller dimension, not the keyboard's height.

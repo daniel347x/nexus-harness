@@ -271,6 +271,23 @@ class ManagerTests(unittest.TestCase):
         interrupt.update(operation='interrupt', requestId=str(uuid.uuid4()), reason='deliberate')
         self.assertEqual(self.request('/api/claude/control', 'POST', interrupt)[0], 200)
 
+    def test_phone_interrupt_uses_native_control_authority_and_cancels_only_target_queue(self):
+        self.host.record.update(primary_turn_open=True, native_session_state='running',
+                                pending_message_uuids=['stuck-turn'])
+        rid = str(uuid.uuid4())
+        body = {'schemaVersion': 1, 'backend': 'claude', **self.identity,
+                'requestId': rid, 'operation': 'interrupt', 'reason': 'Explicit phone pane operator Interrupt'}
+        code, reply = self.request('/api/claude/control', 'POST', body)
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(self.host.writes, [{'execution_id': EX, 'generation': self.identity['generation'],
+            'request_id': rid, 'operation': 'interrupt', 'authority': 'explicit pane Manager control',
+            'reason': body['reason'], 'cancel_queued': True}])
+        self.host.controls[rid].update(state='replied', applied=False)
+        self.assertEqual(self.query('control-receipt', requestId=rid)[1]['controlReceipt']['state'], 'replied')
+        self.assertFalse(any(method in ('close_input', 'reconnect', 'launch', 'send', 'steer')
+                             for method, _ in self.host.calls))
+        self.assertEqual(len(self.host.writes), 1)
+
     def test_strict_origin_schema_method_ids_and_no_paths(self):
         body = self.send_body()
         for headers in ({'Origin': 'http://evil.invalid'}, {'Origin': 'http://localhost:'+str(self.port)},
