@@ -23,11 +23,13 @@
 <button id="sessions-collapse" class="icon" data-next="collapse" title="Close every program and freestanding tree (what is inside them stays as it was) and fold the home sections; Running now stays open. Click again for only what is running" aria-label="Collapse programs and home sections">⊟</button>
 <button id="sessions-expand" class="icon" title="Expand every program and the sessions under it" aria-label="Expand all programs">⊞</button>
 <button id="sessions-refresh" class="icon" title="Reload the whole session list now (it also refreshes itself every 10 s)" aria-label="Reload the session list">⟳</button></div>
+<p id="sessions-freshness" role="status">Loading current activity…</p>
 <p id="sessions-notice" role="status" hidden></p>
 <div id="sessions-pinned" hidden></div>
 </div>
 <div id="sessions-scroll">
 <details class="mini-more" id="sessions-info"><summary>list info · key to the telemetry</summary><p id="sessions-status" role="status"></p><p id="sessions-filter-status"></p><div id="telemetry-key" class="tele-key"></div></details>
+<details id="sessions-native-history" class="mini-more"><summary>Stored native history</summary><p>Host sessions above include ended programs. Unmanaged transcripts load only here, not during activity refresh.</p><button id="sessions-load-history" class="link">Load / refresh stored transcripts</button></details>
 <div id="sessions-list"></div>
 </div>
 <section id="subagents-block" class="session-children" aria-label="Selected parent subagents" hidden><div id="subagents-list" class="child-list"></div>

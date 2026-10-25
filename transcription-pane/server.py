@@ -1297,7 +1297,14 @@ class Handler(BaseHTTPRequestHandler):
             reader._stable(index)
             result["summaryUpdates"] = updates
 
+    # @beacon[
+    #   id=opc-pane@Handler._claude_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Guarded Claude read funnel: native=0 stops at host summaries, live=1 excludes terminal records before paging, details=0 skips transcript ledgers; visible rows alone ask /turns for cosmetic facts. Full native history is explicit; Send/control and Inspect authority retain their separate paths.,
+    # ]
     def _claude_route(self, path, query):
+        """Route current-work summaries separately from optional transcript history and row facts."""
         try:
             self._claude_origin()
             if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect', '/api/claude/resolve-incident',
@@ -1328,8 +1335,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, glance.glance(q["uuid"][0], q.get("cwd", [None])[0]))
                 except ValueError as e:
                     raise ReaderError(400, "schema", str(e)) from e
+            if path == "/api/claude/turns":
+                try:
+                    q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
+                    if ("uuid" not in q or set(q) - {"uuid", "cwd"} or
+                            any(len(v) != 1 or not v[0] for v in q.values()) or
+                            re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", q["uuid"][0]) is None):
+                        raise ValueError()
+                except ValueError:
+                    raise ReaderError(400, "schema", "turns needs one Claude uuid and optional cwd") from None
+                reader = getattr(self.server, "claude_reader", _claude_reader)
+                native = reader.history if isinstance(reader, ClaudeFacade) else reader
+                ledger = native.host_turn_ledger(q["uuid"][0], q.get("cwd", [None])[0])
+                return self._json(200, {"schemaVersion": 1, "backend": "claude", "uuid": q["uuid"][0],
+                                       "turnFacts": ledger.summary() if ledger else None})
             schemas = {
-                "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role"},
+                "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role", "details", "native", "live"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq"},
                 "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes"},
@@ -1343,6 +1364,16 @@ class Handler(BaseHTTPRequestHandler):
                 if set(q) - schemas[path] or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
                     raise ValueError("unknown/duplicate/empty field")
                 args = {k: v[0] for k, v in q.items()}
+                details = args.pop("details", "1")
+                if details not in ("0", "1"):
+                    raise ValueError("details must be 0 or 1")
+                native_history = args.pop("native", "1")
+                if native_history not in ("0", "1"):
+                    raise ValueError("native must be 0 or 1")
+                if "live" in args:
+                    if args["live"] not in ("0", "1"):
+                        raise ValueError("live must be 0 or 1")
+                    args["live"] = args["live"] == "1"
                 if "role" in args and args["role"] != "Manager":
                     raise ValueError("unsupported role")
                 for key in ("targetRevision", "budgetBytes", "fromSeq"):
@@ -1353,6 +1384,15 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 raise ReaderError(400, "schema", "invalid Claude query schema") from e
             reader = getattr(self.server, "claude_reader", _claude_reader)
+            if not isinstance(reader, ClaudeFacade) and "live" in args:
+                if args.pop("live"):
+                    raise ReaderError(502, "read-failure", "Claude host inventory unavailable")
+            if path == "/api/claude/sessions" and native_history == "0":
+                if not isinstance(reader, ClaudeFacade):
+                    raise ReaderError(502, "read-failure", "Claude host inventory unavailable")
+                if "storeRef" in args and args["storeRef"] != reader.store_ref:
+                    raise ReaderError(400, "schema", "native=0 requires the host store")
+                args["storeRef"] = reader.store_ref
             method = {"/api/claude/sessions": reader.sessions, "/api/claude/events": reader.events,
                       "/api/claude/subagents": reader.subagents,
                       "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact,
@@ -1372,7 +1412,10 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     try:
                         if hasattr(native_reader, "attach_turn_facts"):
-                            native_reader.attach_turn_facts(result["sessions"])
+                            # Activity/tree summaries must never scan every host transcript. The sidebar
+                            # reads these cosmetic facts only for visible rows, through /claude/turns.
+                            native_reader.attach_turn_facts([r for r in result["sessions"]
+                                if details != "0" or r.get("source") != "host"])
                     except Exception:  # noqa: BLE001
                         pass
                 if path == "/api/claude/events":

@@ -746,20 +746,30 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Snapshot inventory: preserve the unfiltered live-first host/native scan; role=Manager filters exact host roles before paging, newest-created across lifecycle, binds continuations and never falls back to native history or hides host failure.,
+    #   comment=Snapshot inventory: current work and launch ancestors lead host pages; live mode filters terminal records before paging. Host-store/live reads never enter native history or hide an outage. Explicit unfiltered scans retain mirror proofs; Manager mode still filters exact registry roles and all cursor modes stay bound.,
     # ]
     @reader_operation
-    def sessions(self, cursor=None, storeRef=None, workspace=None, role=None):
-        """Page host/native inventory, or only registered Managers newest-created first.
+    def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False):
+        """Page current-work-first host/native inventory, or only Managers newest-created first.
 
         Manager mode never scans native rows and propagates host failures. Cursors bind
-        the selected mode without changing the unfiltered cursor representation.
+        the selected mode without changing the unfiltered cursor representation. Host-store
+        reads stop at host summaries and propagate outages, never falling back to transcripts.
+        Live mode excludes terminal records before ordering/paging, not after a history walk.
         Read health once per fresh host inventory, not per member or continuation. An older
         host, malformed setting or health outage leaves name fading off, never blocks rows.
         """
+        if type(live) is not bool:
+            raise ReaderError(400, 'schema', 'live must be Boolean')
+        if live:
+            if storeRef not in (None, self.store_ref):
+                raise ReaderError(400, 'schema', 'live inventory requires the host store')
+            storeRef = self.store_ref
         if role not in (None, 'Manager'):
             raise ReaderError(400, 'schema', 'unsupported inventory role')
         filters = (storeRef, workspace) if role is None else (storeRef, workspace, role)
+        if live:
+            filters += ('live',)
         list_window_days = None
         with self.lock:
             if role is not None and cursor and cursor not in self.handles:
@@ -780,6 +790,8 @@ class ClaudeFacade:
                     # _inventory_cursor bounds the retained host state.
                     try:
                         records = self._host_list()
+                        if live:
+                            records = [r for r in records if not self._ended(r)]
                         try:
                             health = self._call('health')
                             window = health.get('list_window_days') if isinstance(health, dict) else None
@@ -801,7 +813,7 @@ class ClaudeFacade:
                         successors = self._successors(records)
                         records = [self._inventory_record(r, successors.get(r.get('execution_id'))) for r in records]
                     except ReaderError as error:
-                        if role is not None:
+                        if role is not None or storeRef == self.store_ref:
                             raise  # A host outage is not an empty or native Manager list.
                         native = self.history.sessions(storeRef=storeRef, workspace=workspace)
                         for row in native['sessions']:
@@ -1256,20 +1268,46 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._order_records,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Sidebar order: live ready writable Managers lead the host inventory so a fresh launch is a first-page row, then every other record newest first by creation time (the session's own transcript first record: a fork's own launch message, never its base's copied history), never by name.,
+    #   comment=Sidebar summary order: writable Managers then busy/waiting work and its launch ancestors before historical rows; newest activity/creation first within each priority. Creation remains the session's own transcript launch stamp, never copied fork history or its name.,
     # ]
     def _order_records(self, records):
-        """Live ready writable Managers first, then everything else; each part newest created first.
+        """Current work and its launch ancestors before history; Managers keep their first-page place.
 
         Each record gains `createdAt` (epoch seconds, display order only) for the pane."""
         for record in records:
             if isinstance(record, dict):
                 record['createdAt'] = self._record_created(record)
-        live = [r for r in records if self._capabilities(r)['nativeInput']]
-        rest = [r for r in records if not self._capabilities(r)['nativeInput']]
-        live.sort(key=lambda r: r.get('createdAt') or 0.0, reverse=True)
-        rest.sort(key=lambda r: r.get('createdAt') or 0.0, reverse=True)
-        return live + rest
+        by_id = {r.get('execution_id'): r for r in records}
+        active, ancestors = set(), set()
+        for r in records:
+            tasks = r.get('background_tasks')
+            if not self._ended(r) and (r.get('primary_turn_open') is True or
+                    r.get('pending_message_uuids') or isinstance(tasks, dict) and tasks and not tasks.get('status')):
+                active.add(r.get('execution_id'))
+        for execution in active:
+            seen, current = set(), by_id.get(execution)
+            while current and current.get('execution_id') not in seen:
+                seen.add(current.get('execution_id'))
+                lineage = self._lineage(current) or {}
+                parent = lineage.get('parentSeat') or lineage.get('conductorId')
+                if parent not in by_id:
+                    # Older launches stamp the program/Conductor number but not its id.
+                    parent = next((r.get('execution_id') for r in records
+                        if str(r.get('role')).lower() == 'conductor' and lineage.get('program') and
+                        (self._lineage(r) or {}).get('program') == lineage['program'] and
+                        (self._lineage(r) or {}).get('conductorN') == lineage.get('conductorN')), None)
+                if parent not in by_id or parent in seen:
+                    break
+                ancestors.add(parent)
+                current = by_id[parent]
+        def order(r):
+            execution = r.get('execution_id')
+            priority = 0 if self._capabilities(r)['nativeInput'] else 1 if execution in active else 2 if execution in ancestors else 3
+            recent = r.get('last_activity_at') if priority in (1, 2) else None
+            if type(recent) not in (int, float) or not math.isfinite(recent):
+                recent = r.get('createdAt') or 0.0
+            return priority, -recent
+        return sorted(records, key=order)
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._successors,

@@ -2,8 +2,8 @@
 (() => {
   'use strict';
   const PAGE_BYTES = 8 * 1024 * 1024, WINDOW_BYTES = 16 * 1024 * 1024, WINDOW_EVENTS = 200, BOOKMARKS = 256;
-  // Sidebar: the whole inventory is read (bounded server pages) and each group lists all of its
-  // sessions, GROUP_PAGE at a time behind its own "show more".
+  // Sidebar: host summaries are paged independently of on-demand native history. Each group lists
+  // GROUP_PAGE sessions at a time behind its own "show more"; optional row details are viewport-only.
   const GROUP_PAGE = 30, INVENTORY_PAGES = 1024;
   // Conversation: ▲/▼ clicks queue up to NAV_QUEUE moves; a move loads at most JUMP_PAGES pages;
   // scrolling within EDGE_PX of either end loads the next batch that way.
@@ -42,7 +42,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=One desktop sidebar and one conversation viewer for both backends: a Claude session or a view-only OpenCode conversation (openOpenCode) goes through the same browse/page/reconcile renderer, the backend decided first in identity, routes and every Claude-only path. The desktop conversation column also holds View (💬 Conversation | 📄 View: showPane, openView, showTurn). The same sidebar renderer powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it, one two-tap Collapse / Show running control replaces ⊟ ⊞, and Read › chips (readChip) ask the phone page around the frame to open a session read-only in its Chat. Its telemetry key explains that forks count only their own time and growth from inherited context.,
+  //   comment=Shared desktop sidebar/conversation and phone sidebar-only Programs owner: host summaries and timestamped activity lead, native history is on demand, visible optional facts use two slots. The backend decides browse/page/reconcile routes first; phone row taps/folds/glances and Read chips remain read-only, with no targeting/rename/focus wiring. Desktop Conversation/View, handle roots and the fork-aware telemetry key are retained.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -56,7 +56,7 @@
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       resync:null, resyncBusy:false, resyncWarn:null, readError:null,
-      inventory:[], listWindowDays:null, liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
+      inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
@@ -65,6 +65,7 @@
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
       ocActivity:null, ocActivityBusy:false, ocActivityNextPoll:0, ocActivityAgain:false,
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
+      detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0,
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(),
@@ -299,7 +300,7 @@
       if(isOpenCode(row))return 'opencode · '+(row.busy===true?'busy':row.busy===false?'idle':'activity unknown')+' · view only';
       return `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`+
         (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for Manager-Session-'+row.managerSession:'')+
-        (hostActivityFailure(row)?' · activity last known (host read failed)':'');
+        (hostActivityFailure(row)?' · activity unknown ('+hostActivityFailure(row)+')':'');
     }
     // A row's name without the title prefixes the oc_* scripts write ("[ap:CORE]-001 ▸ ⚡ quick worker ·", a
     // programless quick fork's "Manager-Session-NNN ▸ ⚡ quick fork worker ·"): the tree, the breadcrumb or
@@ -450,29 +451,33 @@
     //   id=opc-pane@liveOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one host-record merge: host-only activity reads bypass the long native inventory scan; newer selected or watched-parent polls still win. Compare inventory observation time, not when its history scan finally finishes; match execution and generation.,
+    //   comment=The host-record merge: strictly newer same-generation activity overrides inventory, then selected/watched-parent polls may win. Observation time is the read's start, never the completion of an older history scan; equal-time inventory rows remain authoritative.,
     // ]
     function liveOf(row) {
       if(!row)return {};
       let listed={...row,...(row.liveState && typeof row.liveState==='object' ? row.liveState : {})},at=state.inventoryAt||0;
       const observed=state.hostActivity.get(row.executionId),fresh=observed?.row;
-      if(row.source==='host' && fresh && fresh.generation===row.generation && observed.at>=at){listed={...listed,...fresh.liveState};at=observed.at;}
+      if(row.source==='host' && fresh && fresh.generation===row.generation && observed.at>at){listed={...listed,...fresh.liveState};at=observed.at;}
       if(state.session?.sessionRef===row.sessionRef && state.liveState && (state.liveStateAt||0)>=at)return {...listed,...state.liveState};
       if(state.childParent && role(state.childParent)!=='subagent' && role(row)!=='subagent' && identityOf(state.childParent)===identityOf(row) &&
           state.parentLive && (state.parentLiveAt||0)>=at)return {...listed,...state.parentLive};
       return listed;
     }
     function hostActivityFailure(row) {
-      const failed=state.hostActivityFailure;if(row?.source!=='host' || !failed)return null;
+      const failed=state.hostActivityFailure;if(row?.source!=='host')return null;
       const selected=state.session?.sessionRef===row.sessionRef?state.liveStateAt || 0:0;
       const parent=identityOf(state.childParent)===identityOf(row)?state.parentLiveAt || 0:0;
-      return Math.max(state.inventoryAt || 0,state.hostActivity.get(row.executionId)?.at || 0,selected,parent)>failed.at?null:failed.error;
+      const observed=state.hostActivity.get(row.executionId),same=observed?.row?.generation===row.generation?observed:null;
+      const at=Math.max(state.inventoryAt || 0,same?.at || 0,selected,parent);
+      if(same?.error && same.at>=Math.max(state.inventoryAt || 0,selected,parent))return same.error;
+      if(failed && at<=failed.at)return 'host read failed: '+failed.error;
+      return !at?'loading current activity':Date.now()-at>OC_EVIDENCE_MS?'last observation stale; refreshing':null;
     }
     // @beacon[
     //   id=opc-pane@activeNow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Claude busy primitive for sidebarActivity: the Manager's OWN turn is running (host primary_turn_open, or a Send still unanswered), from liveOf's newest host record; streamed activity and background subagents never light it.,
+    //   comment=Claude busy primitive for sidebarActivity: its OWN turn is open or a Send unanswered in liveOf's newest host record, and that observation is fresh and readable. Failed/missing/stale reads say unknown, never keep an old running mark; streamed activity and subagents never light it.,
     // ]
     // One rule: the Manager's own turn is running, however it started (Dan's Send or a
     // background-task notification), or a Send is still unanswered. The host's
@@ -481,12 +486,13 @@
     // shape it does not model leaves it stale (183: a notification-started turn ended with
     // 'writing' still showing while a subagent ran), so selected and listed rows disagreed.
     function activeNow(row) {
-      if(row?.source!=='host' || ended(row))return false;
+      if(row?.source!=='host' || ended(row) || hostActivityFailure(row))return false;
       const live=liveOf(row);
       return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0);
     }
     // Background tasks still open, from the same newest host evidence as the busy primitive.
     function backgroundCount(row) {
+      if(hostActivityFailure(row))return 0;
       const tasks=liveOf(row).background_tasks;
       return tasks && typeof tasks==='object' && !Array.isArray(tasks) && !tasks.status ? Object.keys(tasks).length : 0;
     }
@@ -566,7 +572,8 @@
       if(ocSelected(row.id) && Number.isFinite(state.ocObservedAt) && (!fact || state.ocObservedAt>=fact.at))
         fact={busy:state.ocBusyFact,at:state.ocObservedAt,error:state.observationError,calls:state.ocRunningCalls || []};
       if(!fact){const error=ocSelected(row.id) && state.observationError || state.oc.error;
-        return {busy:state.oc.stale || error?null:typeof row.busy==='boolean'?row.busy:null,calls:[],at:null,error};}
+        const at=state.oc.observedAt,stale=state.oc.stale || error || !Number.isFinite(at) || now-at>OC_EVIDENCE_MS;
+        return {busy:stale?null:typeof row.busy==='boolean'?row.busy:null,calls:[],at,error};}
       const stale=!!fact.error || !Number.isFinite(fact.at) || now-fact.at>OC_EVIDENCE_MS;
       return {...fact,busy:stale?null:fact.busy,calls:stale?[]:fact.calls,stale};
     }
@@ -855,7 +862,7 @@
     // A tree node and every node under it.
     function subtree(it) { const out=[it];for(const child of it.children)out.push(...subtree(child));return out; }
     // Program liveness stays distinct from activity: Claude not ended, OpenCode busy in this render's map.
-    function memberLive(it) { return it.backend==='opencode' ? activityOf(it.key).own==='busy' : !ended(it.row); }
+    function memberLive(it) { return it.backend==='opencode' ? activityOf(it.key).own==='busy' : !ended(it.row) && !hostActivityFailure(it.row); }
     function nodeRole(it) {
       if(it.backend==='claude')return realRole(it.row);
       const r=it.row;
@@ -1266,7 +1273,7 @@
     //   id=opc-pane@listOpenCodePrograms,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode's tree rows (program sessions and freestanding quick workers/helpers), read beside (never in front of) the Claude list on their own 15 s cadence; a failure keeps the last rows marked "OpenCode unavailable" and the Claude rows render as before.,
+    //   comment=OpenCode tree metadata on its own 15 s cadence beside the Claude summaries; retain the server's original observedAt so cached busy facts expire honestly. A failure keeps last-known rows marked unavailable; neither metadata nor optional details gate fast activity.,
     // ]
     async function ocList() {
       if(state.ocBusy)return;state.ocBusy=true;
@@ -1274,7 +1281,8 @@
         const data=await json('/api/opencode/programs');
         if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || !Array.isArray(data.sessions))throw new Error('invalid OpenCode program list');
         if(data.status!=='complete')throw new Error(typeof data.error==='string' && data.error?data.error:'status '+data.status);
-        state.oc={rows:data.sessions.filter(r=>r && typeof r.id==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id)),status:'complete',error:null,stale:false};
+        state.oc={rows:data.sessions.filter(r=>r && typeof r.id==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id)),status:'complete',error:null,stale:false,
+          observedAt:typeof data.observedAt==='number' && data.observedAt>0?data.observedAt*1000:null};
       } catch(e) {state.oc={rows:state.oc.rows,status:'unavailable',error:String(e.message || e).slice(0,200),stale:state.oc.rows.length>0};}
       finally {state.ocBusy=false;state.ocNextPoll=Date.now()+OC_POLL_MS;}
       inventory();
@@ -1508,10 +1516,10 @@
       if(changed){inventory();header();}
     }
     // An OpenCode row's turn times are read when the row is first drawn (one small server read, at most
-    // three at a time, cached per session) and kept while the row's own stamps (updated, idle, busy)
+    // in the viewport-only optional lane, cached per session) and kept while the row's own stamps (updated, idle, busy)
     // stand; a busy row re-reads after 10 s. The row's times parenthetical and its hover share them.
     const ocTurnSig=r=>[r.updatedAt,r.idleAt,r.busy===true].join('|');
-    const OC_TURN_SLOTS=3,ocTurnWaiting=[];let ocTurnRunning=0;
+    const OC_TURN_SLOTS=1,ocTurnWaiting=[];let ocTurnRunning=0;
     function ocTurnSlot(task) {
       return new Promise((resolve,reject)=>{
         const run=()=>{ocTurnRunning++;task().then(resolve,reject).finally(()=>{ocTurnRunning--;ocTurnWaiting.shift()?.();});};
@@ -1541,8 +1549,8 @@
       return loading;
     }
     // ------------------------------------------------------------- telemetry (oc.sh telemetry) on tree rows
-    // Each drawn program (or freestanding quick-worker tree) reads its rows' numbers through /api/telemetry: once when
-    // drawn, again when its drawn rows' own stamps move, every 15 s while something in it is busy or waiting, 5 s
+    // Each program (or freestanding quick-worker tree) with a viewport row reads its numbers through /api/telemetry:
+    // again when its drawn rows' own stamps move, every 15 s while something in it is busy or waiting, 5 s
     // after "computing", 30 s after a failure. The server recomputes only when a session's records changed.
     const TELE_ACTIVE_MS=15000,TELE_MIN_MS=5000,TELE_RETRY_MS=30000,TELE_SIDS=40;
     function teleStamp(it) {
@@ -1550,14 +1558,14 @@
       return it.id+'='+(it.backend==='claude'?[r.turnFacts?.lastAt,r.turnFacts?.status]:[r.updatedAt,r.idleAt,r.busy===true]).join(',');
     }
     // A drawn tree row (by its session id) joins its program's read, or its freestanding tree's.
-    function teleWant(id) {
+    function teleWant(id,node) {
       const it=state.tree?.byId.get(id),wanted=state.teleWanted;
       if(!it || !wanted)return;
       let root=it;while(root.parent)root=root.parent;
       const key=it.home.forest?'f:'+root.id:'p:'+it.home.core;
       let w=wanted.get(key);
-      if(!w){w={program:it.home.forest?null:it.home.core,sids:new Set(),stamps:new Set(),active:activityOf(it.home.forest?root.key:it.home.key).any};wanted.set(key,w);}
-      w.sids.add(it.id);w.stamps.add(teleStamp(it));
+      if(!w){w={program:it.home.forest?null:it.home.core,sids:new Set(),stamps:new Set(),nodes:[],active:activityOf(it.home.forest?root.key:it.home.key).any};wanted.set(key,w);}
+      w.sids.add(it.id);w.stamps.add(teleStamp(it));if(node)w.nodes.push(node);
     }
     function teleFlush() {
       const wanted=state.teleWanted,now=Date.now();state.teleWanted=null;
@@ -1565,8 +1573,54 @@
         const sig=[...w.stamps].sort().join('|'),r=state.teleReads.get(key);
         if(r?.loading || (r && now-r.at<(r.error?TELE_RETRY_MS:TELE_MIN_MS)))continue;
         if(r && !r.error && r.sig===sig && !(w.active && now-r.at>=TELE_ACTIVE_MS))continue;
-        void teleRead(key,w,sig);
+        detailWant('tele:'+key,w.nodes,w.active,0,()=>teleRead(key,w,sig));
       }
+      detailFlush();
+    }
+    // @beacon[
+    //   id=opc-pane@sidebarDetails,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Two optional sidebar detail reads at most; only viewport rows qualify, active work and newest activity lead, and a redraw discards queued collapsed/offscreen work. Inventory and activity never join this queue or wait for telemetry.,
+    // ]
+    function detailFlush() {
+      if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
+      const onScreen=node=>{
+        if(!node || node.isConnected===false)return false;
+        if(typeof node.getBoundingClientRect!=='function')return true;
+        const r=node.getBoundingClientRect(),scroll=$('sessions-scroll')?.getBoundingClientRect?.();
+        return r.bottom>Math.max(0,scroll?.top || 0) && r.top<Math.min(view?.innerHeight || 1000,scroll?.bottom || Infinity);
+      };
+      const pending=[...state.detailWanted].filter(([key,w])=>!state.detailRunning.has(key) && w.nodes.some(onScreen))
+        .sort((a,b)=>Number(b[1].active)-Number(a[1].active) || b[1].recent-a[1].recent);
+      while(state.detailRunning.size<2 && pending.length){
+        const [key,w]=pending.shift();state.detailWanted.delete(key);state.detailRunning.add(key);
+        Promise.resolve().then(w.read).catch(()=>{}).finally(()=>{state.detailRunning.delete(key);detailFlush();});
+      }
+    }
+    function detailWant(key,nodes,active,recent,read) {state.detailWanted.set(key,{nodes:Array.isArray(nodes)?nodes:[nodes],active,recent:recent || 0,read});}
+    async function claudeTurns(row) {
+      const old=state.claudeTurns.get(row.uuid),now=Date.now();
+      if(old?.loading || old && old.generation===row.generation && now-old.at<(old.error?30000:old.data?.status==='scanning'?5000:ended(row)?Infinity:10000))return;
+      state.claudeTurns.set(row.uuid,{...old,loading:true});
+      try {
+        const data=await json('/api/claude/turns?'+new URLSearchParams({uuid:row.uuid,...(row.cwd?{cwd:row.cwd}:{})}));envelope(data);
+        if(data.uuid!==row.uuid)throw new Error('invalid Claude turn facts');
+        state.claudeTurns.set(row.uuid,{data:data.turnFacts,generation:row.generation,at:Date.now()});
+        if(JSON.stringify(old?.data)!==JSON.stringify(data.turnFacts))inventory();
+      } catch(e) {state.claudeTurns.set(row.uuid,{...old,generation:row.generation,loading:false,error:String(e.message || e),at:Date.now()});}
+    }
+    function sidebarFreshness() {
+      const node=$('sessions-freshness');if(!node)return;
+      const oc=state.ocActivity,host=state.hostActivityAt;
+      const ocFresh=!!oc && !oc.error && Date.now()-oc.observedAt<=OC_EVIDENCE_MS;
+      const hostFresh=!!host && !state.hostActivityFailure && Date.now()-host<=OC_EVIDENCE_MS;
+      const text=hostFresh && ocFresh?'Current activity checked'+(state.inventoryBusy?' · session list loading':''):
+        'Updating current activity… '+[!hostFresh?'Claude Code':null,!ocFresh?'OpenCode':null].filter(Boolean).join(' · ')+
+        (state.hostActivityFailure || oc?.error?' (unavailable; retrying)':'');
+      node.textContent=text;node.title='Running marks require an activity observation less than 15 seconds old. Session history and telemetry load separately, only visible row details are read.';
+      const signature=[hostFresh,ocFresh].join('|');
+      if(state.freshnessSignature!==signature){state.freshnessSignature=signature;inventory();}
     }
     // @beacon[
     //   id=opc-pane@teleRead,
@@ -1723,7 +1777,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode sidebar row uses fresh busy/unknown evidence independently of inventory, with named clickable foreground helper waits beside its spinner; desktop opens the conversation (💬 comes forward over View), phone opens its glance/tree and read-only helper links.,
+    //   comment=OpenCode sidebar row uses timestamped busy/unknown evidence with foreground helper links; turn times and telemetry enter the viewport-only optional lane after paint, never fan out while collapsed/offscreen. Desktop opens its conversation; phone keeps the glance/tree and read-only links.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -1742,7 +1796,7 @@
       statusNode.title=[fact.at?'Busy/idle observed '+clock(fact.at/1000):'Busy/idle from the session inventory',fact.error,state.oc.stale?'Session names/metadata are last known; inventory unavailable':null].filter(Boolean).join('\n');
       meta.append(backendChip('opencode'),statusNode);
       // Its own first and latest turn last on the line, once read (the same read as the hover); its telemetry under it.
-      teleWant(r.id);
+      teleWant(r.id,button);
       const tele=teleSpan(r.id,entry.own!=='quiet');
       let shown=null;
       const showTimes=()=>{
@@ -1761,8 +1815,9 @@
         'Click to read its whole conversation here (view only); 💬 opens a quick glance under this row.';
       const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,how].filter(Boolean).join('\n');
       button.title=title();
-      const hover=()=>void ocTurns(r).then(()=>{button.title=title();showTimes();});
-      button.onpointerenter=hover;button.onfocus=hover;hover();
+      const hover=()=>{detailWant('turn:'+r.id,button,entry.any,r.updatedAt || r.createdAt,()=>ocTurns(r).then(()=>{button.title=title();showTimes();}));detailFlush();};
+      button.onpointerenter=hover;button.onfocus=hover;
+      detailWant('turn:'+r.id,button,entry.any,r.updatedAt || r.createdAt,()=>ocTurns(r).then(()=>{button.title=title();showTimes();}));
       const glanceChip=()=>{
         const chip=element('span','💬','oc-glance-chip');chip.title=(open?'Close':'Open')+' a glance at this OpenCode session';
         chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(open));pressable(chip,()=>void toggleGlance(r.id));return chip;
@@ -1860,9 +1915,10 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush; teleFit fits each row's telemetry grid to its row after the swap), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList, never longer than LIST_HOLD_MS; inventory(true) never waits); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; every Claude and OpenCode session row has a read-only glance (toggleGlance: a 💬 chip); a host session halted for a usage-limit lockout carries ⛔ after its name (haltOf), its line on hover and in its glance; phone sidebar-only rows retain expand/copy/glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents, else its glance; a row with something under it keeps its glance on the 💬 chip).,
+    //   comment=Rebuild the shared desktop/phone tree from fresh activity, folds, meters and role groups; register drawn turn facts/telemetry for the viewport-only two-slot lane after paint, replacing queued hidden work. Preserve listAnchor/restoreList, touch/scroll holds and selected rows beyond paging; fit telemetry after the swap. Phone taps, Read chips, glances and quota-halt flags retain their read-only behavior.,
     // ]
     function inventory(now=false) {
+      for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
@@ -1892,7 +1948,7 @@
       // Nor under a finger on the list or a moving scroll (a tap is never held back): settleList redraws once it rests,
       // or once it has been held LIST_HOLD_MS.
       if(now!==true && !state.listHint && listBusy()){state.inventoryDirty=true;if(!state.listHeldAt)state.listHeldAt=Date.now();settleList();return;}
-      state.inventoryDirty=false;state.listHeldAt=0;state.teleWanted=new Map(); // the drawn tree rows' telemetry reads (teleFlush, below)
+      state.inventoryDirty=false;state.listHeldAt=0;state.teleWanted=new Map();state.detailWanted=new Map();
       const folds=new Map(tree.programs.map(p=>[p.key,conductorRuns(p)]));
       const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
@@ -1985,7 +2041,8 @@
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
         // A tree row's telemetry (oc.sh telemetry) on its own lines under that one, one line per run.
         const treeRow=!!(node || crumb) && typeof row.executionId==='string',tele=treeRow?teleSpan(row.executionId,entry.own!=='quiet'):null;
-        if(treeRow)teleWant(row.executionId);
+        if(treeRow)teleWant(row.executionId,open);
+        if(row.source==='host' && CLAUDE_UUID.test(row.uuid || ''))detailWant('turn:'+row.uuid,open,entry.any,row.turnFacts?.lastAt || row.createdAt,()=>claudeTurns(row));
         open.append(meta);
         if(tele)open.append(tele);
         if(node?.note)open.append(element('span',node.note,'session-note'));
@@ -2337,15 +2394,15 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reads the WHOLE session inventory and its first-page host list-window setting; first scan fills as it arrives, refresh atomically swaps rows and setting (mid-walk it only adds sessions not listed yet, as their page arrives, so a new session never waits for a long or failing walk), failure retains the last complete inventory plus those additions. Stamp the host snapshot when the read starts, so finishing a long history scan cannot overwrite newer activity. Missing settings disable root-name fading.,
+    //   comment=Pages host summaries with native=0/details=0 by default; only a deliberate Stored native history read walks transcripts, once, and later host refreshes retain it. Publish new host rows as pages arrive and stamp observations at read start, so old scans never overwrite newer activity; failures retain the last list visibly.,
     // ]
-    async function list() {
+    async function list(withHistory=false) {
       state.inventoryBusy=true;
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
       try {
         do {
-          const data=await json('/api/claude/sessions'+(cursor?'?cursor='+encodeURIComponent(cursor):''),{signal:state.listAbort.signal});
+          const data=await json('/api/claude/sessions?details=0'+(withHistory?'':'&native=0')+(cursor?'&cursor='+encodeURIComponent(cursor):''),{signal:state.listAbort.signal});
           if(generation!==state.listGeneration)return; envelope(data);
           if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
           if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance; refresh scan');
@@ -2356,6 +2413,7 @@
           if(pages===0)state.hostStoreRef=data.sessions.find(row=>row.source==='host')?.storeRef || null;
           if(pages===0)listWindowDays=typeof data.listWindowDays==='number' && Number.isFinite(data.listWindowDays) && data.listWindowDays>0?data.listWindowDays:null;
           rows.push(...data.sessions);diagnostics.push(...(Array.isArray(data.diagnostics)?data.diagnostics:[]));status=data.status;
+          for(const row of data.sessions)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at});
           cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
           if(++pages>=INVENTORY_PAGES && cursor)throw new Error('inventory longer than '+INVENTORY_PAGES+' server pages; showing what was read');
           // The first scan fills the list as it arrives; a refresh replaces it only when complete, but a session it has
@@ -2367,12 +2425,17 @@
             const fresh=data.sessions.filter(row=>!known.has(key(row)));
             if(fresh.length){state.inventory=[...state.inventory,...fresh];inventory();}
           }
-          if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
+          // A deliberate native-history walk yields between pages; current activity has its own lane.
+          if(cursor)await new Promise(resolve=>setTimeout(resolve,withHistory?250:0));
         } while(cursor);
-        state.inventory=rows;state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;inventory();
-        message('sessions-status',`${status} · ${rows.length} sessions · the whole inventory (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
+        if(withHistory){state.nativeHistory=rows.filter(row=>row.source!=='host');state.nativeHistoryLoaded=true;}
+        else {state.hostActivityAt=at;state.hostActivityFailure=null;}
+        const ids=new Set(rows.map(row=>row.sessionRef));
+        state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;inventory();
+        message('sessions-status',`${status} · ${rows.length} sessions · ${withHistory?'host and stored history':'host inventory; stored native history loads on request'} (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
       } catch(e) {if(generation===state.listGeneration){
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
+        if(!withHistory && !rows.length)state.hostActivityFailure={at:Date.now(),error:String(e.message || e)};
         // Another pane tab restarting the server's scan answers 409: try again shortly, not in ten seconds.
         if(e.code===409)state.listRetry=(state.listRetry || 0)+1;
         message('sessions-status','List unavailable: '+e.message+(state.inventory.length?' · the last list read stays shown':'')+' · ⟳ starts a new scan.',true);}}
@@ -2383,7 +2446,7 @@
     //   id=opc-pane@pollHostActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Refresh Claude activity every ten visible seconds independently of history scanning; complete observations win by timestamp, failures preserve prior evidence but label it last-known on each affected row, never guess idle or change controls.,
+    //   comment=Claude activity every three visible seconds from transcript-free live=1 host summaries: no terminal history on this lane. Publish each page/new work immediately, then mark disappeared live rows unknown. Failures stop running claims without fabricating idle; no transcript walk, target or control changes.,
     // ]
     async function pollHostActivity() {
       const store=state.hostStoreRef || state.inventory.find(row=>row.source==='host')?.storeRef;
@@ -2392,21 +2455,28 @@
       const rows=[],seen=new Set(),at=Date.now();let cursor=null,pages=0;
       try {
         do {
-          const data=await json('/api/claude/sessions?storeRef='+encodeURIComponent(store)+(cursor?'&cursor='+encodeURIComponent(cursor):''));envelope(data);
+          const data=await json('/api/claude/sessions?details=0&live=1&storeRef='+encodeURIComponent(store)+(cursor?'&cursor='+encodeURIComponent(cursor):''));envelope(data);
           if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
           if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance');
           for(const row of data.sessions)if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
           rows.push(...data.sessions);cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
+          for(const row of data.sessions)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at});
+          const known=new Map(state.inventory.map(row=>[row.executionId || row.sessionRef,row]));
+          for(const row of data.sessions)known.set(row.executionId || row.sessionRef,row);
+          state.inventory=[...known.values()];if(pages===0 || !cursor)inventory();
           if(++pages>=INVENTORY_PAGES && cursor)throw new Error('host inventory longer than '+INVENTORY_PAGES+' server pages');
           if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
         } while(cursor);
         for(const row of rows)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at});
-        state.hostActivityFailure=null;inventory();
+        const present=new Set(rows.map(row=>row.executionId));
+        for(const row of state.inventory)if(row.source==='host' && !ended(row) && !present.has(row.executionId))
+          state.hostActivity.set(row.executionId,{row,at,error:'not in the current host inventory'});
+        state.hostActivityFailure=null;state.hostActivityAt=at;inventory();
       } catch(e) {
         // Keep the last host facts, but never silently pass them off as a current observation.
         state.hostActivityFailure={at:Date.now(),error:String(e.message || e)};inventory();
       }
-      finally {state.hostActivityBusy=false;state.hostActivityNextPoll=Date.now()+10000;}
+      finally {state.hostActivityBusy=false;state.hostActivityNextPoll=Date.now()+3000;}
     }
     function reset() {
       clearTimeout(state.targetAction?.timer);state.targetAction=null;
@@ -2545,7 +2615,7 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The ribbon's one-click Reconnect: reads the whole list again (fresh server handles), finds the same conversation by its stable identity (host execution, else source + UUID; a subagent through its parent) or, with nothing selected, the newest Manager, clears the fold's stale lines and reloads it at its newest turn, Following. An OpenCode conversation reopens the same ses_ at its newest turn directly: no list, no Manager fallback, no Claude route; its events read alone says whether it still exists.,
+    //   comment=Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and reloads newest Following. No selection opens the newest Manager; OpenCode reopens the same ses_ directly without any Claude list or fallback.,
     // ]
     async function reconnect({afterRestart=null}={}) {
       if(state.reconnecting)return;state.reconnecting=true;ribbon();
@@ -2561,7 +2631,8 @@
             'Reconnected: '+sessionName(row)+' · its newest turn');
           return;
         }
-        const before=state.inventoryAt;await list();if(state.inventoryAt===before)await list(); // one retry: another tab may hold the scan
+        const withHistory=!!was && (role(was)==='subagent'?state.childParent?.source:was.source)!=='host';
+        const before=state.inventoryAt;await list(withHistory);if(state.inventoryAt===before)await list(withHistory); // one retry: another tab may hold the scan
         const row=was?await sameSession(was):newestManager();
         if(!row){notice(was?'Reconnect: '+sessionName(was)+' is no longer listed; choose a session':'Reconnect: no Manager is listed yet',true);return;}
         if(afterRestart){
@@ -2659,7 +2730,7 @@
     //   id=opc-pane@resyncHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Resync after void handles: fresh list, same conversation by identity, then checked fromSeq rows from its oldest resident position; conversation-only subagent events re-deliver under fresh handles, a mismatch falls back to reload and only real failure shows orange. An OpenCode conversation (its index epoch lost to a pane restart or eviction) skips the list: the same ses_ is re-read by position, and a mismatch reloads that same conversation's tail.,
+    //   comment=Resync void handles from fresh host summaries (native history only for the selected stored conversation), match the same identity and verify fromSeq rows from its oldest resident position. Child activity re-delivers, mismatches reload, real failures warn; OpenCode still re-reads that same ses_ by position with no Claude inventory.,
     // ]
     async function resync() {
       const job=state.resync;
@@ -2672,7 +2743,8 @@
           let row;
           if(isOpenCode(was))row=openCodeSession(was); // never the Claude list, a Manager or a subagents read
           else {
-            const before=state.inventoryAt;await list();
+            const withHistory=!!was && (role(was)==='subagent'?state.childParent?.source:was.source)!=='host';
+            const before=state.inventoryAt;await list(withHistory);
             if(state.resync!==job)return;
             if(state.inventoryAt===before)return retryResync(job,'the session list could not be read');
             row=await sameSession(was);
@@ -3225,6 +3297,7 @@
     // Agent IDs running under this explicit parent, from liveOf's newest native
     // background-task registry only (local_agent or the older untyped task shape).
     function runningAgents(parentRow) {
+      if(hostActivityFailure(parentRow))return new Set();
       const ids=new Set(),tasks=liveOf(parentRow).background_tasks;
       if(tasks && typeof tasks==='object' && !tasks.status)for(const [id,t] of Object.entries(tasks))if(!t || t.task_type==='local_agent' || t.task_type===undefined)ids.add(id);
       return ids;
@@ -3818,7 +3891,7 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Visible-page refreshes keep inventory, Claude host activity, fast OpenCode busy/call facts and open glances on independent cadences; neither a slow history scan nor a cached tree delays OpenCode activity. Phone Programs remains sidebar-only; desktop conversation paging and viewport guards are unchanged.,
+    //   comment=Visible-page refreshes keep host summaries, Claude activity, fast OpenCode busy/call facts and glances independent of the two-slot optional-detail lane; refresh the visible freshness caption and admit newly visible details without walking native history. Phone remains sidebar-only; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
@@ -3832,6 +3905,8 @@
          if(!state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
         // Open glances on their own modest cadence, only while open: never part of the reads above.
         if(state.glances.size && !state.glancePolling && Date.now()>=state.glanceNextPoll)void pollGlances();
+        detailFlush();
+        sidebarFreshness();
         if(sidebarOnly)return;
         if(state.focus && Date.now()>=state.focusNextPoll)void focusPoll();
         if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
@@ -3906,7 +3981,7 @@
       if(scroller?.addEventListener) {
         scroller.addEventListener('scroll',()=>{
           if(state.listOwnTop===null || Math.abs(scroller.scrollTop-state.listOwnTop)>=1)state.listScrolledAt=Date.now();
-          state.listOwnTop=null;rememberList();
+          state.listOwnTop=null;rememberList();detailFlush();
         },{passive:true});
         const touched=()=>{state.listTouch=true;state.listTouchAt=Date.now();};
         scroller.addEventListener('touchstart',touched,{passive:true});scroller.addEventListener('touchmove',touched,{passive:true});
@@ -3935,6 +4010,8 @@
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
       $('sessions-refresh').onclick=()=>{void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
+      $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
+      $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
       if($('sessions-expand'))$('sessions-expand').onclick=()=>setAllPrograms(true);
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
@@ -4017,7 +4094,7 @@
       },2000);
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
-      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,detailFlush,sidebarFreshness,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn};
   }

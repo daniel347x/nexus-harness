@@ -284,9 +284,12 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 ### History page and API
 
 `sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
-embedded and standalone views. **Sidebar (round 6):** the browser reads the WHOLE inventory
-(the server's bounded pages back to back; a refresh swaps the finished list at once, a refused
-one keeps the last list) and groups it: **Manager Sessions** first among the home groups (true Managers only), then
+embedded and standalone views. **Sidebar:** opening reads the whole **host summary** inventory,
+not native transcripts. Busy/waiting sessions and their launch ancestors lead the host pages;
+the OpenCode inventory is read alongside it. **Stored native history** is collapsed above the list:
+opening it (or its Load / refresh button) reads unmanaged transcripts once, retaining them through
+later host refreshes. It never starts a repeating history walk. A refresh swaps the finished host
+list at once; a refused read keeps the last list. Groups are **Manager Sessions** first among the home groups (true Managers only), then
 **Full programs** and **Quick programs** (round 7, below), then **Quick workers and helpers · quick-worker**,
 **manager-sessions folder · not Managers**, and one **Other** for all remaining non-program sessions,
 without per-folder subsections. The role decides a home section (Manager → Manager Sessions; quick worker or
@@ -307,8 +310,10 @@ mentions a Manager Session never makes a session a Manager; a worker or Conducto
 title (without the scripts' `[ap:CORE]-001 ▸ ⚡ quick worker ·` prefix) and, outside a program,
 "for Manager-Session-NNN". A Claude row's status line ends with the models and thinking levels its own turns
 recorded, e.g. `(Opus 5.5 · high)` or `(Opus 5.5, Fable 5.1 · medium, high)` (up to three models, else
-`multiple models`; levels only when every turn recorded one), from `turnFacts`: the server's incremental read of that
-session's own native transcript (`ClaudeReader.turn_ledger`, 32 MiB per request), shown only once read to its end.
+`multiple models`; levels only when every turn recorded one), from `turnFacts`. Host inventory/activity
+requests use `details=0`: only a row in the viewport asks `/api/claude/turns` for its own incremental
+native-transcript ledger (`ClaudeReader.turn_ledger`, 32 MiB per request), shown only once read to its end.
+Unseen rows' facts and aggregates that need them remain unknown rather than scanning hidden transcripts.
 Every row (Claude rows, native subagents, OpenCode rows; desktop and phone Programs) also shows its first and
 latest turn as a second parenthetical right of the models (an OpenCode row: right of its status; a subagent: its own
 line), `(first 2026-10-08 21:14 ET · last 2026-10-18 23:52 ET)`, 24-hour Eastern time (DST-correct). It wraps
@@ -317,9 +322,10 @@ known yet reads `—`, and nothing is shown while neither is known.
 Hovering any row shows the same two times on two lines,
 with `First: Thu Oct 15, 7:02 PM ET` on line 1 and `Last: Thu Oct 15, 9:48 PM ET` on line 2, before all the existing details (DST-correct; a past year is named). A turn is
 any own user or assistant record (prompt, answer, tool call or result). Claude rows take them from the same ledger
-(`turnFacts.firstAt`/`lastAt`, already in the inventory: no extra read); OpenCode rows read `/api/opencode/turns`
-once when the row is first drawn (at most three reads at a time; only rows on the page, so closed programs and
-unpaged rows read nothing), kept while the row's updated/idle stamps stand (a busy row re-reads after 10 s, a failed
+(`turnFacts.firstAt`/`lastAt`, lazily read for visible host rows); OpenCode rows read `/api/opencode/turns`
+when the row enters the viewport. Turn facts and telemetry share **two optional reads at most**, with active
+work and newest activity first; a collapse or redraw drops queued hidden rows. Closed programs, offscreen and
+unpaged rows read nothing. Times are kept while the row's updated/idle stamps stand (a busy row re-reads after 10 s, a failed
 read after 30 s). Forks exclude copied base turns from these times and Claude's session-wide model/level facts;
 their own launch message names the boundary (OpenCode also uses launch metadata and creation time).
 An end not recorded, not read yet, or behind an unreadable record says `unknown`.
@@ -387,7 +393,7 @@ Other models' non-helper sessions still show none. `so far` ends the live run's 
 active in the last 15 minutes. Hover (desktop) or a tap on it (phone) gives every run's labelled long form, the CLI's
 own fields (`start-up 50.3 KT · edit@57.2 KT · … · 0/0/96/14 min · ⚑2`; a follow-up's `carried … · src@…`), with its ⚑
 flags and notes. Each page's collapsed **list info · key to the telemetry** block (top of the list) holds a
-plain-words key to all of this (`TELE_KEY` in `sessions.js`). Rows read `GET /api/telemetry?program=CORE` (one per drawn program) or `?sid=…`
+plain-words key to all of this (`TELE_KEY` in `sessions.js`). Viewport rows read `GET /api/telemetry?program=CORE` (one per program with a visible row) or `?sid=…`
 (one per freestanding tree, up to 40): again when the drawn rows' own stamps move, every 15 s while something in it is
 busy or waiting, 5 s after `computing`, 30 s after a failure (the last numbers stay). The server
 (`pane_telemetry.PaneTelemetry`) computes in-process with `oc_telemetry.pane_program`/`pane_session`, one worker
@@ -405,12 +411,15 @@ otherwise its recorded or seat title, otherwise a short UUID; the full UUID is o
 small copy button. **✎ Rename** (on hover and on the selected row) turns the name into an input:
 Enter or leaving it saves, Escape cancels, an empty name restores the automatic one; it writes the
 same display-only `session-names.json` as New Manager. A thin outline marks the entry (session or
-subagent) whose conversation is on screen. The whole list refreshes ten seconds after its preceding
+subagent) whose conversation is on screen. The host list refreshes ten seconds after its preceding
 scan finishes while visible, and after an observed launch/readiness transition. Claude running/waiting
-marks refresh independently every ten seconds through the same API's host-only `storeRef` query:
-they never wait for the native-history pages to finish. A slow scan finishing later cannot overwrite
-that newer activity; failed or missing observations never guess a session idle. A failed host-only read
-labels affected rows **activity last known (host read failed)** until newer evidence arrives. This is shared by the
+marks refresh independently every three seconds through transcript-free `live=1` host-only summaries:
+only nonterminal host records travel, not hundreds of ended sessions. Newly discovered live work is
+added immediately; a disappeared live row becomes unknown until the host inventory confirms its end.
+OpenCode activity retains its two-second lane; neither uses the optional-detail queue. A visible caption
+says **Updating current activity…** until both sources have been checked, then **Current activity checked**.
+A slow scan finishing later cannot overwrite newer activity. Failed, missing or older-than-15-second
+observations say **activity unknown**, never idle or a still-current running mark. This is shared by the
 desktop sidebar and phone Programs view. A **divider** between the list and the
 conversation sets the list's width (drag it, or focus it and use Left/Right, Home/End; 16–70 % of
 the page, default 34 %, remembered in this browser).
@@ -572,7 +581,9 @@ boundaries are visible and require Reload/reselect, never spliced offsets.
 Endpoints (fixed listener-port loopback/same-origin only; strict query/method
 handling; no cross-origin OPTIONS grant; no-store):
 
-- `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`; whole inventory
+- `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`, optional `native=0` (host only),
+  `details=0` (no host transcript ledger), `live=1` (nonterminal host records only, before paging);
+  the default API retains whole inventory
   paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff. Rows carry display-only
   `displayRole`/`roleSource`, `managerSession`, `hostTwin` and a chosen name's `nameSource`.
   Program rows also carry `lineage` (program core, kind, `conductorN`, `conductorId`, `parentSeat`,
@@ -581,11 +592,15 @@ handling; no cross-origin OPTIONS grant; no-store):
   `/api/claude/subagents` carry display-only `turnFacts` (`status`, `records`, first-use `models`/`levels`,
   `modelsComplete`, `levelsComplete`; `firstAt`/`lastAt` epoch seconds of its own first and last turn
   record, `lastAt` only once read to its end; absent when unknown).
+- `GET /api/claude/turns` — one canonical `uuid`, optional `cwd` lookup hint (same contained
+  transcript roots as the glance); the visible host row's `turnFacts`, or null when none is recorded.
+  This cosmetic read never confers conversation, Send or control authority.
 - `GET /api/opencode/programs` — no query; OpenCode's session list and busy map read server-side
   (Basic auth stays in the server), cached 8 s, returned as tree rows (`opencode_programs.program_rows`):
   program sessions with their `program`, freestanding quick workers and helpers without one, each with its
   display-only `socket` (the job Anchor Point it works for). Past 8 s the last answer is served at once while one background
-  refresh (up to 120 s) runs, so a slow OpenCode never empties the tree; only the very first read waits
+  refresh (up to 120 s) runs; `observedAt` stays the original busy-read timestamp, never the cache's
+  delivery time, so stale running state cannot look current. Only the very first read waits
   (10 s). OpenCode down answers `status:"unavailable"` with the reason.
 - `GET /api/opencode/activity` — no query; independent fast `active` session IDs, source `observedAt`
   (epoch seconds), and each active session's `runningCalls` plus `toolStatus`. One-second cache, single
@@ -1898,7 +1913,7 @@ keeps watching the list for that launch.
 Running now, program → Conductors → workers → helpers, freestanding quick-worker trees, role
 filters, fold/expand, busy/waiting states, native-subagent expanders and glances (both backends).
 The sidebar loads only on the first tap and stays mounted when you return to **Chat**; switching
-views never changes your Manager or draft. It reads the existing `/api/claude/{sessions,subagents,glance}`
+views never changes your Manager or draft. It reads `/api/claude/{sessions,subagents,glance,turns}`
 and `/api/opencode/{programs,glance,turns}` routes, already covered by
 the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js` in sidebar-only
 mode, not a copied program renderer: no targeting, rename, launch or CodeNomad focus actions are

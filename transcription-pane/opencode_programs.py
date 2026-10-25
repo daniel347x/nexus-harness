@@ -347,7 +347,7 @@ class OpenCodePrograms:
             busy = self._busy(GLANCE_TIMEOUT)
             return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
                     "sessions": program_rows(sessions, busy, self.clock()), "read": len(sessions),
-                    "windowDays": WINDOW_DAYS}
+                    "windowDays": WINDOW_DAYS, "observedAt": self.clock()}
         except Unavailable as e:
             return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "error": str(e), "sessions": []}
 
@@ -364,7 +364,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/programs: OpenCode's session list and busy map read server-side (Basic auth never leaves the server), cached 8 s; past that the last answer is served at once while one background refresh (up to 120 s) runs, so a slow OpenCode never empties the tree; a failure answers status unavailable with the reason, never an empty success.,
+    #   comment=GET /api/opencode/programs: server-side session list and busy map cached 8 s then served while one background refresh runs; observedAt remains the source busy-read time so cached running state cannot look newly current. Failures are unavailable, never empty success; Basic auth stays here.,
     # ]
     def programs(self) -> dict:
         now = self.clock()

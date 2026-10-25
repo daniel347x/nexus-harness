@@ -30,17 +30,55 @@ function fixture(transport,{opencode,telemetry,storage,sidebarOnly=false}={}) {
   let mail=env({epoch:'mail',revision:1,selection:null});
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
     // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
-    if(url.startsWith('/api/opencode/')){ocRequests.push(url);const d=await opencode?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
+    if(url.startsWith('/api/opencode/')){ocRequests.push(url);let d=await opencode?.(url);if(url==='/api/opencode/programs' && d?.status==='complete')d={observedAt:(clock ?? Date.now())/1000,...d};return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
     // Telemetry reads are their own channel too (never counted with the Claude reads): offline unless a test answers.
     if(url.startsWith('/api/telemetry')){teleRequests.push(url);const d=await telemetry?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'telemetry',status:'unavailable',error:'offline fixture',sessions:{}}));}
     requests.push([url,opts]);let data=await transport?.(url,opts);
-    if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
+    if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/turns'))data=env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return new Response(JSON.stringify(data));
   }};
   vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
   return {api,doc,el,requests,ocRequests,teleRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
+test('Programs opens host summaries only; native history is one deliberate read and stays through later host refreshes',async()=>{
+  const native={...host,source:'linux-history',sessionRef:'native-old',executionId:null,uuid:'native-old',title:'An unmanaged transcript'};
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:new URLSearchParams(url.split('?')[1]).get('native')==='0'?[host]:[host,native],status:'complete',hasMore:false}):undefined);
+  await f.api.list();assert.equal(f.api.state.inventory.length,1);assert.match(f.requests[0][0],/details=0&native=0/);
+  await f.api.list(true);assert.equal(f.api.state.inventory.length,2);assert.equal(f.api.state.nativeHistoryLoaded,true);
+  await f.api.list();assert.equal(f.api.state.inventory.length,2,'a fast host refresh keeps deliberately loaded native history');
+  assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/sessions') && !url.includes('native=0')).length,1);
+});
+test('Programs Reconnect refreshes native handles only for the stored conversation actually selected',async()=>{
+  const native={...host,source:'linux-history',sessionRef:'native-old',executionId:null,uuid:'native-uuid',title:'Stored conversation'};
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[{...native,sessionRef:'native-fresh'}],status:'complete',hasMore:false}):url.startsWith('/api/claude/events')?page([],{sessionRef:'native-fresh'}):undefined);
+  f.api.state.session=native;await f.api.reconnect();
+  assert.equal(f.api.state.session.sessionRef,'native-fresh');
+  assert.ok(f.requests.some(([url])=>url==='/api/claude/sessions?details=0'),'selected stored conversation re-acquires its native row instead of reusing expired cached handles');
+});
+test('Programs cached visible Claude facts reach program aggregates before the tree is rebuilt',()=>{
+  const f=fixture(),row=cond(1,'FACTS1',1);f.api.state.inventory=[row];f.api.state.inventoryAt=Date.now();
+  f.api.state.claudeTurns.set(row.uuid,{generation:row.generation,data:{status:'complete',firstAt:100,lastAt:150}});f.api.inventory();
+  assert.equal(f.api.state.tree.programs[0].facts.duration,50);
+});
+test('Programs optional details have two slots, newest active work leads, collapsed/offscreen work is not read, and activity bypasses them',async()=>{
+  const f=fixture(undefined,{opencode:url=>url==='/api/opencode/activity'?{schemaVersion:1,backend:'opencode',status:'complete',observedAt:100,active:[],sessions:[]}:undefined});
+  f.setNow(100000);const started=[],release=[];
+  const node={isConnected:true,getBoundingClientRect:()=>({top:10,bottom:20})};
+  for(const [key,active,recent] of [['history',false,999],['older-active',true,10],['newer-active',true,20]])
+    f.api.state.detailWanted.set(key,{nodes:[node],active,recent,read:()=>{started.push(key);return new Promise(resolve=>release.push(resolve));}});
+  f.api.state.detailWanted.set('offscreen',{nodes:[{...node,getBoundingClientRect:()=>({top:2000,bottom:2100})}],active:true,recent:1000,read:()=>{throw Error('offscreen read');}});
+  f.api.detailFlush();await f.flush();assert.deepEqual(started,['newer-active','older-active']);assert.equal(f.api.state.detailRunning.size,2);
+  await f.api.pollOpenCodeActivity();assert.equal(f.ocRequests.filter(url=>url==='/api/opencode/activity').length,1,'fresh activity never waits on optional reads');
+  f.api.state.detailWanted=new Map(); // a collapse/filter redraw drops work that is no longer drawn
+  for(const finish of release)finish();await f.flush();await f.flush();assert.deepEqual(started,['newer-active','older-active']);
+});
+test('Programs never promotes an un-timestamped or stale cached OpenCode busy fact to current running',()=>{
+  const f=fixture();f.setNow(100000);const row={id:'ses_loading0001',busy:true};
+  f.api.state.oc={rows:[row],status:'complete',stale:false};assert.equal(f.api.ocEvidence(row).busy,null);
+  f.api.state.oc.observedAt=80000;assert.equal(f.api.ocEvidence(row).busy,null);
+  f.api.state.oc.observedAt=99000;assert.equal(f.api.ocEvidence(row).busy,true);
+});
 // Every session row in the sidebar, across its groups.
 const sidebarItems=f=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-pinned'));walk(f.el('sessions-list'));return found;};
 // Heading labels/counts are independent of the new section controls (also works on archived bases).
@@ -1056,7 +1094,7 @@ test('Dan: an OpenCode row reads its turn times once when first drawn, cached wh
   const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0];
    assert.match(button().title,/^first turn: unknown \(turn times still being read\)\nlast turn: unknown \(turn times still being read\)\n/);
    assert.equal(find(button(),'session-times').length,0,'no times line before they are read');
-   assert.deepEqual(f.ocRequests.filter(u=>u.includes('/turns')),['/api/opencode/turns?id='+oc.id],'read once, when the row is first drawn');
+    assert.deepEqual(f.ocRequests.filter(u=>u.includes('/turns')),[],'optional details are queued after the row is painted');
   await f.flush();await f.flush();
    assert.match(button().title,/^First: Thu Oct 15, 7:02 PM ET\nLast: Thu Oct 15, 9:48 PM ET\n/);
    assert.equal(find(button(),'session-times')[0].textContent,'(first 2026-10-15 19:02 ET · last 2026-10-15 21:48 ET)');
@@ -1227,7 +1265,7 @@ test('U9.A3: lazy OpenCode hover has two leading lines before, after and across 
   f.setNow(Date.parse('2026-10-17T16:00:00Z'));f.api.state.lineageOpen.set('p:U9HOOC',true);await f.api.list();await f.api.ocList();
   const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0],tail=[oc.title,oc.id,'OpenCode · quick-worker · '+oc.model,'Click to read its whole conversation here (view only); 💬 opens a quick glance under this row.'];
   assert.deepEqual(button().title.split('\n'),['first turn: unknown (turn times still being read)','last turn: unknown (turn times still being read)',...tail]);
-  assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,1);await f.flush();await f.flush();button().onfocus();await f.flush();await f.flush();
+   assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,0);await f.flush();await f.flush();button().onfocus();await f.flush();await f.flush();
   const expected=['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET',...tail];assert.deepEqual(button().title.split('\n'),expected);
   f.api.inventory();assert.deepEqual(button().title.split('\n'),expected);assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,1);
 });
@@ -1310,7 +1348,7 @@ test('U10.fade setting: two host windows change the same first-complete inventor
     assert.equal(name.classList.contains('program-name-age'),expected!==null);
     assert.equal(name.getAttribute('style'),expected===null?undefined:'--program-name-fade:'+expected*100+'%');
   }
-  assert.ok(f.requests.every(([url])=>url==='/api/claude/sessions'),'no per-program or separate browser setting read');
+  assert.ok(f.requests.every(([url])=>url.startsWith('/api/claude/sessions?')),'no per-program or separate browser setting read');
 });
 test('U10.fade first turn: a rare follow-up changes latest and duration but never brightens the program name',async()=>{
   const now=at('2026-10-17T16:00:00Z'),start=now-10*86400,row=cond(400,'U10OLD',1,{createdAt:start,turnFacts:u9Facts(start,start+300)});
@@ -1483,7 +1521,7 @@ test('U1 watched-parent evidence is timestamped, separate from the selected chil
     lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{primary_turn_open:false,background_tasks:{}}};
   const child={...host,source:'native',role:'subagent',sessionRef:'u1-watched-child',parentUuid:parent.uuid,agentId:'a1',title:'native child'};
   const other={...parent,sessionRef:'u1-next',uuid:U(162),executionId:cc(162),sessionLabel:'Manager-Session-162'};
-  const f=fixture(sessionsOf(parent,other));await f.api.list();
+  const f=fixture(sessionsOf(parent,other));f.setNow(4000);await f.api.list();f.api.state.hostActivity.clear();
   Object.assign(f.api.state,{session:child,childParent:parent,children:[child],inventoryAt:2000,
     parentLiveAt:3000,parentLive:{primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}},
     liveStateAt:4000,liveState:{primary_turn_open:true,background_tasks:{different:{task_type:'local_agent'}}}});
@@ -1545,14 +1583,14 @@ test('finished Claude rows settle on the host cadence while a ten-minute native 
     assert.equal(find(now,'session-item').filter(n=>n.classList.contains('active')).length,2);
     assert.equal(find(now,'waiting-flag').length,1);
     assert.equal(f.api.state.inventory.length,6,'activity updates never remove sessions from the inventory');
-    assert.equal(f.requests.some(([url,opts])=>opts?.method==='POST' || !url.startsWith('/api/claude/sessions')),false);
+    assert.equal(f.requests.some(([url,opts])=>opts?.method==='POST' || !/^\/api\/claude\/(sessions|turns)/.test(url)),false);
     // The old host snapshot arrives after ten minutes of native paging: it must not relight a finished turn.
     f.setNow(701000);release();await refresh;
-    assert.doesNotMatch(sidebarGroup(f,'Running now').textContent,/finished quick|finished Manager|STATUS/);
-    assert.match(sidebarGroup(f,'Running now').textContent,/still running/);
+    assert.equal(sidebarGroup(f,'Running now'),undefined,'a ten-minute-old observation is unknown, never relit by the old scan');
+    assert.match(f.el('sessions-list').textContent,/activity unknown/);
   }
 });
-test('host activity keeps positive running evidence on a failed or missing read, pauses hidden, and never overlaps',async()=>{
+test('host activity labels failed or missing observations unknown without claiming idle, pauses hidden, and never overlaps',async()=>{
   const storeRef='host-store',quick=seat(904,{}, {storeRef,lineage:undefined,state:'ready',lifecycle:'pending',liveState:{primary_turn_open:false}});
   let mode='busy',release,reads=0;
   const f=fixture(url=>{
@@ -1564,7 +1602,7 @@ test('host activity keeps positive running evidence on a failed or missing read,
   },{sidebarOnly:true});
   f.setNow(100000);await f.api.list();f.api.state.inventoryNextPoll=Infinity;
   await f.api.poll();await f.flush();assert.ok(sidebarGroup(f,'Running now'));
-  for(const next of ['fail','missing']){mode=next;f.setNow(f.api.state.hostActivityNextPoll);await f.api.poll();await f.flush();assert.ok(sidebarGroup(f,'Running now'),next+' is not idle evidence');}
+  for(const next of ['fail','missing']){mode=next;f.setNow(f.api.state.hostActivityNextPoll);await f.api.poll();await f.flush();assert.equal(sidebarGroup(f,'Running now'),undefined,next+' is not current running evidence');assert.match(f.el('sessions-list').textContent,/activity unknown/);}
   mode='hold';f.setNow(f.api.state.hostActivityNextPoll);f.doc.hidden=true;const before=reads;
   await f.api.poll();assert.equal(reads,before);f.doc.hidden=false;
   await f.api.poll();await f.flush();await f.api.poll();assert.equal(reads,before+1);release();await f.flush();
@@ -1672,7 +1710,7 @@ test('T2.6: the first and only complete cold-start list already lifts an active 
 test('U2 partial first scans cannot seed the hold, and filtered grouping ignores pinning, stubs and the hold',async()=>{
   const quick=seat(261,{}, {lineage:undefined,title:'partial quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
   const f=fixture();const initial=f.api.state.placed;f.api.setSidebarHover(true);
-  f.api.state.inventory=[quick];f.api.state.listPartial=true;f.api.inventory();
+  f.api.state.inventory=[quick];f.api.state.inventoryAt=Date.now();f.api.state.listPartial=true;f.api.inventory();
   assert.equal(f.api.state.placed,initial);assert.equal(initial.size,0);assert.ok(sidebarGroup(f,'Running now'));
   quick.liveState={primary_turn_open:false};f.api.state.listPartial=false;f.api.inventory();
   assert.equal(sidebarGroup(f,'Running now'),undefined,'a transient partial-list lift cannot hold into the first complete render');

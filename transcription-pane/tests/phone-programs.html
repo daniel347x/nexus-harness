@@ -94,7 +94,9 @@
             data=env({sessions:[quietBranch,quietLeaf,freeWorker,freeHelper,twin,history,runningChild],hasMore:false,status:'complete'});
           }else data=env({sessions:[manager,conductor,worker,helper,...fixture.extra],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
         }else if(u.pathname==='/api/opencode/programs'){
-          fixture.ocReads++;data=ocv({status:'complete',error:null,sessions:[ocHelper,ocFreeWorker,ocFreeHelper]});
+          fixture.ocReads++;data=ocv({status:'complete',error:null,observedAt:Date.now()/1000,sessions:[ocHelper,ocFreeWorker,ocFreeHelper]});
+        }else if(u.pathname==='/api/claude/turns'){
+          data=env({uuid:q.uuid,turnFacts:q.uuid===conductor.uuid?conductor.turnFacts:null});
         }else if(u.pathname==='/api/opencode/activity'){
           data=ocv({status:'complete',observedAt:Date.now()/1000,active:[ocHelper,ocFreeWorker,ocFreeHelper].filter(r=>r.busy).map(r=>r.id),sessions:[]});
         }else if(u.pathname==='/api/opencode/glance'){
@@ -186,10 +188,10 @@
       !d.getElementById('history-events')&&!d.getElementById('history-target')&&!d.getElementById('subagents-list')&&
       typeof w.opcToolPreview?.preview==='function'&&typeof w.opcToolText?.size==='function');
 
-    check('the cold read is the whole paginated Claude inventory with the OpenCode list beside it, nothing selected',
-      await until(()=>$('sessions-status').textContent.includes('whole inventory')&&d.querySelector('.oc-item')&&$('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'))&&
-      fx.sessionPages.slice(0,2).join('|')==='|phone-programs-2'&&fx.requests[0][0]==='/api/claude/sessions'&&fx.requests[0][1]==='GET'&&fx.ocReads>=1&&
-      $('sessions-status').textContent.includes('complete · 11 sessions · the whole inventory (2 server pages)')&&
+    check('the cold read asks for paginated host summaries, never native history, with the OpenCode list beside it and nothing selected',
+      await until(()=>$('sessions-status').textContent.includes('host inventory')&&d.querySelector('.oc-item')&&$('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'))&&
+      fx.sessionPages.slice(0,2).join('|')==='|phone-programs-2'&&fx.requests[0][0]==='/api/claude/sessions?details=0&native=0'&&fx.requests[0][1]==='GET'&&fx.ocReads>=1&&
+      $('sessions-status').textContent.includes('stored native history loads on request (2 server pages)')&&
       $('sessions-filter-status').textContent==='12 shown · 12 listed · 11 in the whole inventory · OpenCode: 3 sessions'&&
       $('sessions-pinned').hidden&&$('sessions-notice').hidden);
 
@@ -230,6 +232,7 @@
       !ocFree().classList.contains('active')&&ocFree().querySelector('.session-meta').textContent.replace(/ \(first [^)]*\)$/,'')==='OpenCode idle · succeeded · flash · $0.002'&&
       ocFreeHelperRow().querySelector('.session-crumb')===null&&ocHelperRow().querySelector('.session-note')===null);
 
+    ocHelperRow().scrollIntoView({block:'center'});await sleep(0);
     await until(()=>!!ocHelperRow()?.querySelector('.session-times'));
     check('every row shows its own first and latest turn, YYYY-MM-DD HH:MM ET, right of the models (Claude) or the status (OpenCode, read once per row)',
       [...d.querySelectorAll('#sessions-list .session-item:not(.oc-item) .session-times')].some(n=>n.textContent==='(first 2026-10-18 01:06 ET · last 2026-10-18 01:16 ET)'&&n.previousElementSibling.previousElementSibling.className==='session-models')&&
@@ -543,7 +546,7 @@
       $('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'));
 
     await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
-    const allowed=new Set(['/api/claude/sessions','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance']);
+    const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance']);
     check('every request the phone made was a read-only GET from the seven shared endpoints — no events, context, mailbox, send, rename, control, target or focus work',
       fx.requests.length>=6&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
       !fx.requests.some(([url])=>/events|context|mailbox|tool-selection|inspect|rename|send|control|reconnect|focus|launch/.test(url))&&
