@@ -7,6 +7,7 @@
   <title>Managers</title>
   <link rel="manifest" href="/m.webmanifest">
   <link rel="stylesheet" href="/m.css">
+  <link rel="stylesheet" href="/account-switch.css">
   <link rel="stylesheet" href="/status-toast.css">
   <link rel="stylesheet" href="/teams-break.css">
   <link rel="stylesheet" href="/diff-view.css">
@@ -99,21 +100,24 @@
           <iframe id="m-glimpse-frame" title="View: NEXUS documents (the extension's own renderer)" allow="fullscreen"></iframe>
         </section>
         <section id="m-context" aria-label="Context and allotments" hidden>
-          <h2 class="m-section">Claude account</h2>
+          <h2 class="m-section">Claude Max</h2>
           <div id="m-account" class="m-account" data-oc-accounts role="group" aria-label="Claude account">
-            <div class="m-account-now"><span class="m-account-label">signed in</span>
+            <div class="m-account-now"><span class="m-account-label">Active login</span>
               <strong data-account-current>—</strong>
               <span class="m-account-identity" data-account-identity></span></div>
             <div class="m-account-buttons">
-              <button type="button" data-account="personal" title="Switch Claude to the personal account">Personal</button>
-              <button type="button" data-account="work" title="Switch Claude to the work account">Work</button>
+              <button type="button" data-account="personal" title="View Personal quota only">Personal</button>
+              <button type="button" data-account="work" title="View Work quota only">Work</button>
             </div>
+            <strong data-account-viewing></strong>
+            <div id="m-claude" data-account-quotas></div>
+            <div class="account-quota-foot"><span data-account-quota-status></span><button type="button" class="m-small" data-account-refresh>Refresh quota</button></div>
+            <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button><button type="button" data-account-cancel hidden>Cancel switch</button></div>
+            <div class="account-hint">Account names only view quota. Switch restarts the Claude host when running work is quiet, then resumes the Manager.</div>
             <div class="m-account-status" data-account-status role="status"></div>
           </div>
           <h2 class="m-section">Manager context</h2>
           <div id="m-context-managers" class="m-meters"></div>
-          <h2 class="m-section">Claude Max <span id="m-claude-plan" class="m-plan"></span></h2>
-          <div id="m-claude" class="m-meters"></div>
           <h2 class="m-section">ChatGPT <span id="m-chatgpt-plan" class="m-plan"></span></h2>
           <div id="m-chatgpt" class="m-meters"></div>
           <h2 class="m-section">Banked resets</h2>

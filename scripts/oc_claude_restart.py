@@ -21,6 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_restart import popup  # noqa: E402
+from claude_headless.restart import RestartControl, CANCELLED_EXIT  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 LOG = Path("/tmp/opencode/oc_claude_restart.log")
@@ -35,14 +36,40 @@ def refusal_reason(out: str) -> str:
     return (out.strip().splitlines() or ["(no output)"])[-1][:600]
 
 
-def worker(script: str, args: list[str], timeout: int, interval: int) -> int:
+# @beacon[
+#   id=opc@queued_claude_restart_worker,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Retry guarded restarts while busy; a pane-owned durable gate cancels waits quietly and is passed to each child for the atomic pre-stop decision. Never signal a waiting child based on log timing.,
+# ]
+def worker(script: str, args: list[str], timeout: int, interval: int, control=None) -> int:
+    """Queue the existing restart; observe cancellation during waits and after in-flight attempts."""
+    def cancelled():
+        return control is not None and control.phase() == 'cancelled'
+
+    def wait(seconds):
+        deadline = time.monotonic() + seconds
+        while True:
+            if cancelled():
+                return True
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            time.sleep(min(left, 0.2) if control is not None else left)
+
     t0, attempt = time.time(), 0
-    time.sleep(3)
+    if wait(3):
+        return CANCELLED_EXIT
     while True:
+        if cancelled():
+            return CANCELLED_EXIT
         attempt += 1
-        r = subprocess.run(["bash", script, *args], capture_output=True, text=True)
+        gate = ['--_control', str(control.path)] if control is not None else []
+        r = subprocess.run(["bash", script, *args, *gate], capture_output=True, text=True)
         out = (r.stdout + r.stderr).strip()
         print(f"=== attempt {attempt} {time.strftime('%H:%M:%S')} exit {r.returncode}\n{out}", flush=True)
+        if cancelled():
+            return CANCELLED_EXIT
         if r.returncode != REFUSED:
             break
         if time.time() - t0 > timeout:
@@ -50,7 +77,8 @@ def worker(script: str, args: list[str], timeout: int, interval: int) -> int:
                   f"Nothing was signalled: the guarded restart still refused after {timeout}s "
                   f"({attempt} attempts).\n\n{refusal_reason(out)}")
             return REFUSED
-        time.sleep(interval)
+        if wait(interval):
+            return CANCELLED_EXIT
     tail = "\n".join(out.splitlines()[-6:])
     if r.returncode == 0:
         follow = ("and the Manager was resumed" if "--resume" in args
@@ -71,13 +99,16 @@ def main() -> int:
     ap.add_argument("--interval", type=int, default=15, help="seconds between attempts (default 15)")
     ap.add_argument("--_worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--_script", default=str(HERE / "claude_restart.sh"), help=argparse.SUPPRESS)
+    ap.add_argument('--_control', type=Path, default=None, help=argparse.SUPPRESS)
     a, passthrough = ap.parse_known_args()
     if a._worker:
-        return worker(a._script, passthrough, a.timeout, a.interval)
+        return worker(a._script, passthrough, a.timeout, a.interval,
+                      **({'control': RestartControl(a._control)} if a._control else {}))
     LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(LOG, "w") as log:
         subprocess.Popen([sys.executable, "-X", "utf8", __file__, "--_worker", "--timeout", str(a.timeout),
-                          "--interval", str(a.interval), "--_script", a._script, *passthrough],
+                          "--interval", str(a.interval), "--_script", a._script,
+                          *(['--_control', str(a._control)] if a._control else []), *passthrough],
                          stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          start_new_session=True, env=os.environ.copy())
     print(f"🔁 Claude host restart queued (claude_restart.sh {' '.join(passthrough) or '(no options)'}): it retries "

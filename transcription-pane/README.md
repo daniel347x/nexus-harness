@@ -984,23 +984,33 @@ view → open `http://127.0.0.1:9911` on the other side). He works only in this 
 3. **📤 Send** (Ctrl+Enter · Ctrl+Alt+Shift+Enter · Shift+F11 · F4) posts it to the OpenCode session, and
    CodeNomad shows it. Nothing is typed into CodeNomad.
 
-### Claude account switch (desktop header, phone Context)
+### Claude accounts: view quota, switch deliberately, cancel a waiting switch
 
 Dan's two Claude Max accounts live in two native login folders; `scripts/oc.sh claude_accounts` owns the
 label → folder mapping and the selector (its `status --json` supplies the active label, the epoch and the
 public identity). The app only offers the two fixed labels and one durable operation:
 
-- **Desktop** header: `Claude account` · the signed-in label and its email · **Personal** / **Work**.
-- **Phone** → **Context** tab, above the meters: the same label and the two buttons.
+- **Phone → Context → Claude Max:** tap **Personal** or **Work** to view that account's own 5-hour,
+  weekly and Fable-weekly percentages used and the countdown/time to each reset. The **green ring**
+  stays on the active login; the **blue selection** and **Viewing Work · NOT active; Personal stays
+  active** line identify what is shown. Viewing never switches, even while another switch waits.
+- **Desktop header:** the same active label/email and read-only account buttons. Tapping an account
+  opens **Quota & switching**, with that account's readings and the separate action buttons.
+- Only **Switch to Work** (or Personal) requests a switch. No confirmation dialog. It restarts the
+  host once running Claude work is quiet, then resumes the newest registered Manager by UUID.
+- **Cancel switch** is available throughout the wait, including after a page reload. It ends that
+  queued operation as **cancelled**, leaves the login unchanged and immediately re-enables Switch.
+  Once old-process stopping/closing begins, cancellation is unavailable and the UI says it is too late.
+  Running Claude sessions retain their original login; that is why the switch needs a quiet restart.
 
-A tap posts `{schemaVersion: 1, backend: "claude", account: "personal"|"work", operationId}` to
+The explicit Switch posts `{schemaVersion: 1, backend: "claude", account: "personal"|"work", operationId}` to
 `POST /api/claude/account-switch` — a label and this tab's operation id, never a path, credential or
 command. The pane starts the existing queued guarded restart
 (`oc_claude_restart.py --_worker --account ‹label› --close-idle --resume ‹current Manager UUID›`) and
 reports the operation's phase: **waiting** for work to settle (the restart retries every 15 s) →
 **switching** → **‹Work› active**, or a plain **refused** (nothing was signalled; the previous account is
 still active) / **failed**. A selector change alone never confirms success: the queued restart must finish
-successfully. Tapping the account already selected restarts nothing. The newest host-registered Manager
+successfully. Viewing the account already selected restarts nothing. The newest host-registered Manager
 is resumed by UUID, including when quota-halted/ended; no registered Manager means restart only.
 
 The operation is written to
@@ -1008,10 +1018,24 @@ The operation is written to
 tab or a pane-server restart reads that same operation instead of starting another. Earlier IDs retain
 their receipts after subsequent switches, so an old retry cannot create another restart.
 `GET /api/claude/accounts` reports the labels, the public identity (email/plan) and the operation;
-`GET /api/claude/account-switch[?operationId=…]` reads it. Both routes use the same origin policy as the
+`GET /api/claude/account-switch[?operationId=…]` reads it. Cancel posts
+`{schemaVersion:1, backend:"claude", operationId}` to `/api/claude/account-switch/cancel`.
+A per-operation durable gate and interprocess lock arbitrate **cancelled** versus **stopping** before
+the first old-process close/stop; cancellation does not race a process signal inferred from log text.
+The waiting worker observes cancellation and exits quietly. Earlier operation IDs cannot cancel a
+newer operation. All routes use the same origin policy as the
 rest of the pane (`_claude_origin`), so the phone through the Tailscale Serve origin and the desktop on
 loopback behave the same, and no login-folder path or secret ever reaches a browser. The phases are also
 dispatched as a `oc-account-switch` document event for a page that wants to refresh its Claude rows.
+
+`GET /api/usage?account=personal|work[&refresh=1]` reads that label's own native login without selecting
+it or reading/renewing GPT credentials. Each account has an independent bounded background cache;
+the browser preloads both enrolled labels, labels the age and rejects another account's response.
+Missing windows/reset times stay unknown; a passed reset does not show an old percentage as current.
+The default `/api/usage`, GPT block and sidebar remain current-account readings. Phone banked Claude
+resets are explicitly labelled **active account**, independent of the quota view toggle.
+Activation: guarded pane-only restart, then reload desktop and phone pages. No Claude host restart
+is needed to activate these view/cancel controls; an actual deliberate account switch still restarts it.
 
 ## Teams message breaks (Ctrl+M)
 
@@ -2460,8 +2484,11 @@ epoch and the public identity only — never a login folder path or a token), th
 phases (waiting → switching → active, a refusal that leaves the account alone, a failure after the signal),
 the same-operation-id and busy refusals, the one-live-Manager resume, a pane restart reading the same
 record, and both routes' same-origin/Serve guards; `account-switch.test.cjs` drives the actual
-`static/account-switch.js` in a VM: the label-only POST body, waiting → switching → active, a lost reply
-polling the same operation, a reload reusing it, and the unavailable-selector and refusal texts.
+`static/account-switch.js` in a VM: account-name taps never POST, separate active/viewed state,
+account-labelled percentages/reset countdowns, foreign/late-response isolation, passed-reset unknown,
+the explicit label-only Switch, waiting → switching → active, waiting Cancel (also a lost reply),
+same-ID reload recovery, and unavailable-selector/refusal text. The actual-markup phone/desktop
+suites also exercise these controls with inert account/status/usage transports.
 `test_claude_launch.py` does the same for New Manager's two routes, then reads the new Manager
 back from `/api/claude/sessions?role=Manager` before it has any message.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py

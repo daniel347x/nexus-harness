@@ -4,6 +4,7 @@
   <meta charset="utf-8">
     <title>🎙️ Manager App · OpenCode / Claude</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="account-switch.css">
   <link rel="stylesheet" href="status-toast.css">
   <link rel="stylesheet" href="teams-break.css">
   <link rel="stylesheet" href="diff-view.css">
@@ -15,11 +16,21 @@
     <div id="status" class="status">starting…</div>
     <button id="status-history" type="button" class="mini" title="Full Send, Refine and other status messages from this page">Status</button>
     <div id="claude-account" class="account-switch" data-oc-accounts role="group" aria-label="Claude account">
-      <span class="account-label">Claude account</span>
+      <span class="account-label">Claude · active</span>
       <span class="pill" data-account-current>—</span>
       <span class="account-identity" data-account-identity></span>
       <button type="button" class="mini" data-account="personal">Personal</button>
       <button type="button" class="mini" data-account="work">Work</button>
+      <details class="account-details" data-account-details>
+        <summary>Quota &amp; switching</summary>
+        <div class="account-sheet">
+          <strong data-account-viewing></strong>
+          <div data-account-quotas></div>
+          <div class="account-quota-foot"><span data-account-quota-status></span><button type="button" class="mini" data-account-refresh>Refresh quota</button></div>
+          <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button><button type="button" data-account-cancel hidden>Cancel switch</button></div>
+          <div class="account-hint">Switch restarts the Claude host after running work finishes, then resumes the Manager. Account names only view quota.</div>
+        </div>
+      </details>
       <span class="account-status" data-account-status role="status"></span>
     </div>
   </header>

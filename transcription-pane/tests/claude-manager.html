@@ -8,7 +8,7 @@
   const until=async fn=>{for(let n=0;n<100;n++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,app,defaults,refineCore,inspector]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','tool-inspector.js'].map(read));
+    const [html,app,defaults,refineCore,inspector,accountsJS]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','tool-inspector.js','account-switch.js'].map(read));
     const reading=await read('tool-reading.js');
     const shared=await(await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js',base))).text();
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),ref=c=>c.repeat(32),env=x=>({schemaVersion:1,backend:'claude',...x});
@@ -36,6 +36,15 @@
       inert.requests.push({url,method:opts.method||'GET',body});
       const t=targets.get(body?.targetRef||q.get('targetRef'))||manager;
       if(path==='/api/tool-selection')return response({epoch:'inert',revision:0,selection:null});
+      if(path==='/api/claude/accounts')return response(env({available:true,selected:{label:'personal',identity:{email:'personal@fixture.invalid',plan:'Max'}},
+        accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:null}));
+      if(path==='/api/usage'){
+        const label=q.get('account'),work=label==='work',now=Date.now()/1000;
+        if(!['personal','work'].includes(label))throw new Error('quota read must name its account');
+        return response({schemaVersion:1,backend:'usage',ageSeconds:20,now,refreshing:false,claude:{ok:true,account:{label},windows:[
+          {label:'five-hour',percent:work?72:41,resets_at:now+3600},{label:'weekly',percent:work?81:45,resets_at:now+172800},
+          {label:'Fable weekly',percent:work?63:40,resets_at:now+259200}]}});
+      }
       if(path==='/api/claude/events')return response(env({...t,targetInfo:t,status:'complete',events:[],branches:[],diagnostics:[]}));
       if(path==='/api/claude/context')return response(env({...t,targetRevision:Number(q.get('targetRevision')),text:inert.context,bytes:new TextEncoder().encode(inert.context).length,turns:2,users:1,readAt:Date.now(),status:'stored'}));
       if(path==='/api/claude/state')return response({...identity(t),liveState:live()});
@@ -98,7 +107,7 @@
     async function mount(){
       const ready=new Promise(r=>frame.onload=r);
       frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,wire,refine,send,sendClaude,pollClaudeManager,controlClaude,initializeClaudeJournal,renderClaudeManager,renderTarget,acceptClaudeTarget,initializeTargetState,invalidateTarget,draftChanged,saveDraft,readOriginals,setBackend};wire();initializeClaudeJournal();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
+        .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(accountsJS)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,wire,refine,send,sendClaude,pollClaudeManager,controlClaude,initializeClaudeJournal,renderClaudeManager,renderTarget,acceptClaudeTarget,initializeTargetState,invalidateTarget,draftChanged,saveDraft,readOriginals,setBackend};wire();initializeClaudeJournal();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
       await ready;await sleep(30);w=frame.contentWindow;d=w.document;api=w.fixture.api;el=id=>d.getElementById(id);box=el('transcript');
       if(!api)throw new Error('Manager functions are not present yet: '+w.fixture.errors.join('; '));
     }
@@ -111,6 +120,20 @@
     // Assertions below exercise the production functions and real labeled controls;
     // only host/provider IO and browser-local storage are inert.
     check('actual pane Manager functions and scripts initialize cleanly',inert.errors.length===0);
+    {
+      const root=el('claude-account'),personal=root.querySelector('[data-account="personal"]'),work=root.querySelector('[data-account="work"]');
+      const quota=()=>root.querySelector('.account-quota-percent');
+      await until(()=>quota()?.textContent==='41% used');draft('Account viewing leaves Manager dictation alone.');work.click();
+      await until(()=>quota()?.textContent==='72% used');
+      check('Manager pane integrates the actual shared account module and CSS: Work is read-only, its sheet opens, Personal stays active and dictation is untouched',
+        root.querySelector('[data-account-details]').open&&root.querySelector('[data-account-viewing]').textContent==='Viewing Work · NOT active; Personal stays active'&&
+        personal.dataset.active==='true'&&work.dataset.active==='false'&&work.getAttribute('aria-pressed')==='true'&&
+        w.getComputedStyle(personal).outlineStyle==='solid'&&w.getComputedStyle(personal).outlineColor==='rgb(76, 217, 100)'&&
+        root.querySelector('[data-account-quotas]').querySelectorAll('.account-quota').length===3&&
+        w.getComputedStyle(quota().parentNode).display==='grid'&&box.value==='Account viewing leaves Manager dictation alone.'&&
+        !inert.requests.some(r=>r.method==='POST')&&inert.confirmations.length===0);
+      personal.click();root.querySelector('[data-account-details]').open=false;draft('');
+    }
      check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
      // Round 5: only Dan's listed controls stay visible; the rest sits behind "details", collapsed by default.
      const shown=id=>el(id).getBoundingClientRect().width>0;
@@ -239,7 +262,17 @@
     check('background state/receipt observation never steals dictation focus',d.activeElement===box);
     check('full-width Manager controls remain within editor',el('claude-manager-panel').getBoundingClientRect().right<=el('pane-editor').getBoundingClientRect().right+1);
     frame.style.width='420px';await sleep(50);
-    check('420px Manager controls wrap without horizontal overflow or crushed dictation',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('claude-manager-panel').getBoundingClientRect().right<=frame.clientWidth+1);
+    check('420px Manager controls wrap without horizontal overflow or crushed dictation '+JSON.stringify({page:d.documentElement.scrollWidth,frame:frame.clientWidth,draftHeight:box.clientHeight,
+      panelRight:el('claude-manager-panel').getBoundingClientRect().right,overflow:[...d.body.querySelectorAll('*')].filter(n=>n.getBoundingClientRect().width&&n.getBoundingClientRect().right>frame.clientWidth+1).slice(0,12).map(n=>[n.id||n.className,Math.round(n.getBoundingClientRect().right)])}),
+      d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('claude-manager-panel').getBoundingClientRect().right<=frame.clientWidth+1);
+    {
+      const root=el('claude-account'),details=root.querySelector('[data-account-details]');
+      root.querySelector('[data-account="work"]').click();await sleep(20);
+      const sheet=root.querySelector('.account-sheet').getBoundingClientRect();
+      check('420px account quota sheet stays inside the page, with active login and view kept separate',details.open&&sheet.left>=0&&sheet.right<=frame.clientWidth+1&&
+        d.documentElement.scrollWidth<=frame.clientWidth+1&&root.querySelector('[data-account="personal"]').dataset.active==='true');
+      details.open=false;
+    }
     // Batch B: a collected conversation sleeps, stays selectable, and Send reconnects it.
     await select(sleeping);
     check('collected Manager reads sleeping (reconnects on Send) and keeps Send enabled',

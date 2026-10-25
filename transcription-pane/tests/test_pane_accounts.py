@@ -177,6 +177,60 @@ class Reader:
 
 
 class OperationTests(SwitchFixture):
+    def test_cancel_waiting_is_durable_idempotent_and_replay_does_not_spawn(self):
+        switch = self.switch()
+        first = switch.switch('work', 'op-00000001')[0]['operation']
+        self.assertTrue(first['canCancel'])
+        cancelled = switch.cancel('op-00000001')['operation']
+        self.assertEqual(cancelled['phase'], 'cancelled')
+        self.assertFalse(cancelled['canCancel'])
+        self.assertEqual(self.machine.selected, 'personal')
+        restarted = self.switch()
+        self.assertEqual(restarted.operation()['operation']['phase'], 'cancelled')
+        self.assertEqual(restarted.cancel('op-00000001')['operation']['phase'], 'cancelled')
+        self.assertEqual(restarted.switch('work', 'op-00000001')[0]['operation']['phase'], 'cancelled')
+        self.assertEqual(len(self.machine.spawns), 1)
+        # Controls unlock immediately, without waiting for the old helper's next observation.
+        restarted.switch('work', 'op-00000002')
+        self.assertEqual(len(self.machine.spawns), 2)
+        self.assertTrue(restarted.operation()['operation']['canCancel'])
+
+    def test_cancel_gate_survives_crash_before_operation_receipt_save(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        record = switch._read_record()
+        claude_accounts.RestartControl(record['controlPath']).cancel()
+        self.assertEqual(self.switch().operation()['operation']['phase'], 'cancelled')
+
+    def test_stopping_gate_immediately_disables_cancel_before_log_or_selector_changes(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        claude_accounts.RestartControl(switch._read_record()['controlPath']).begin_stopping()
+        operation = switch.operation()['operation']
+        self.assertEqual(operation['phase'], 'switching')
+        self.assertFalse(operation['canCancel'])
+        with self.assertRaises(claude_accounts.AccountError) as caught:
+            switch.cancel('op-00000001')
+        self.assertEqual((caught.exception.code, caught.exception.status), (409, 'too-late'))
+        self.assertEqual(self.machine.selected, 'personal')
+
+    def test_cancel_rejects_unknown_or_malformed_id(self):
+        switch = self.switch()
+        for identifier, code in [('short', 400), ('op-00000009', 404)]:
+            with self.assertRaises(claude_accounts.AccountError) as caught:
+                switch.cancel(identifier)
+            self.assertEqual(caught.exception.code, code)
+
+    def test_missing_legacy_gate_never_grants_log_based_cancellation(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        record = switch._read_record()
+        record.pop('controlPath')
+        switch._save(record)
+        self.assertFalse(switch.operation()['operation']['canCancel'])
+        with self.assertRaises(claude_accounts.AccountError):
+            switch.cancel('op-00000001')
+
     def test_switch_starts_the_existing_guarded_restart_and_waits(self):
         switch = self.switch()
         answer, code = self.switch_call(switch, 'work', 'op-00000001')
@@ -436,6 +490,12 @@ class HttpTests(SwitchFixture):
         self.accts = self.switch()
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_accounts = self.accts
+        self.httpd.usage_readings = server.UsageReadings(
+            run_account=lambda label: {'claude': {'ok': True, 'windows': [{'label': 'five-hour', 'percent': 23}],
+                                                     'account': {'label': label, 'identity': label + '-secret'}},
+                                      'chatgpt': None},
+            label_reader=lambda label: {'label': label, 'identity': label + '-secret'},
+            start=lambda work: work())
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
@@ -510,6 +570,35 @@ class HttpTests(SwitchFixture):
         self.assertEqual(self.call('/api/claude/account-switch', method='POST', body=payload)[0], 200)
         self.assertEqual(len(self.machine.spawns), 1)
 
+    def test_named_usage_route_reads_without_switching_or_exposing_private_identity(self):
+        code, body = self.call('/api/usage?account=work&refresh=1')
+        self.assertEqual(code, 200)
+        self.assertEqual(body['account'], 'work')
+        self.assertEqual(body['claude']['account']['label'], 'work')
+        self.assertNotIn('work-secret', json.dumps(body))
+        self.assertNotIn('chatgpt', body)
+        self.assertEqual(self.machine.selected, 'personal')
+        self.assertEqual(self.machine.spawns, [])
+        for query in ('account=root', 'account=work&account=personal', 'account=', 'refresh=0',
+                      'account=work&path=x', 'refresh=1&refresh=1'):
+            self.assertEqual(self.call('/api/usage?' + query)[0], 400)
+
+    def test_cancel_route_schema_origin_reload_and_too_late(self):
+        self.accts.switch('work', 'op-00000001')
+        route = '/api/claude/account-switch/cancel'
+        args = {'schemaVersion': 1, 'backend': 'claude', 'operationId': 'op-00000001'}
+        self.assertEqual(self.call(route, method='POST', body=args, headers={'Origin': 'https://evil.example'})[0], 403)
+        for bad in ({**args, 'account': 'work'}, {**args, 'backend': 'claude-accounts'}, {**args, 'schemaVersion': True}):
+            self.assertEqual(self.call(route, method='POST', body=bad)[0], 400)
+        self.assertEqual(self.call(route)[0], 405)
+        self.assertEqual(self.call(route, method='POST', body=args)[1]['operation']['phase'], 'cancelled')
+        self.httpd.claude_accounts = self.switch()
+        self.assertEqual(self.call('/api/claude/accounts')[1]['operation']['phase'], 'cancelled')
+        self.httpd.claude_accounts.switch('work', 'op-00000002')
+        record = self.httpd.claude_accounts._read_record()
+        claude_accounts.RestartControl(record['controlPath']).begin_stopping()
+        self.assertEqual(self.call(route, method='POST', body={**args, 'operationId': 'op-00000002'})[0], 409)
+
     def test_schema_and_body_guards(self):
         cases = [
             {'schemaVersion': 1, 'backend': 'claude', 'account': 'root', 'operationId': 'op-00000001'},
@@ -566,6 +655,103 @@ class HttpTests(SwitchFixture):
                                     origin=headers.get('origin', 'https://pane.example.ts.net'),
                                     login=headers.get('login', 'dan@example.test'), site=headers.get('site'))
                 self.assertEqual(code, 403)
+
+
+class NamedUsageTests(unittest.TestCase):
+    def cache(self, **fields):
+        return server.UsageReadings(
+            account_reader=lambda: {'identity': 'selected-personal', 'epoch': 4},
+            label_reader=fields.pop('label_reader', lambda label: {'identity': label + '-private', 'epoch': 4}),
+            **fields)
+
+    @staticmethod
+    def reading(label, percent):
+        return {'claude': {'ok': True, 'account': {'label': label, 'identity': label + '-private', 'epoch': 4},
+                           'windows': [{'label': 'five-hour', 'percent': percent, 'resets_at': '2026-10-26T00:00:00Z'}]},
+                'chatgpt': None}
+
+    def test_both_view_caches_are_labelled_separate_and_age_independently(self):
+        now, seen, jobs = [1000.0], [], []
+        def named(label):
+            seen.append(label)
+            return self.reading(label, 10 if label == 'personal' else 85)
+        cache = self.cache(run_account=named, run=lambda: self.fail('view cannot read default/GPT'),
+                           start=jobs.append, clock=lambda: now[0])
+        self.assertEqual(cache.snapshot(account='work')['status'], 'loading')
+        self.assertEqual(seen, [])
+        jobs.pop(0)()
+        work = cache.snapshot(account='work')
+        self.assertEqual((work['account'], work['claude']['windows'][0]['percent']), ('work', 85))
+        self.assertNotIn('private', json.dumps(work))
+        now[0] += 7
+        cache.snapshot(account='personal')
+        jobs.pop(0)()
+        self.assertEqual(cache.snapshot(account='personal')['claude']['windows'][0]['percent'], 10)
+        self.assertEqual(cache.snapshot(account='work')['ageSeconds'], 7)
+        self.assertEqual(seen, ['work', 'personal'])
+
+    def test_named_read_command_uses_account_flag_and_never_default_provider(self):
+        cache = self.cache(start=lambda work: work())
+        with patch.object(server.subprocess, 'run', return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(self.reading('work', 85)))) as run:
+            self.assertEqual(cache.snapshot(account='work')['status'], 'ready')
+        self.assertEqual(run.call_args.args[0], [sys.executable, str(cache.SCRIPT), '--account', 'work', '--json'])
+
+    def test_unknown_and_failed_named_readings_never_borrow_other_account(self):
+        cache = self.cache(run_account=lambda label: {'claude': {'ok': False, 'error': 'not signed in'}, 'chatgpt': None},
+                           start=lambda work: work())
+        body = cache.snapshot(account='work')
+        self.assertFalse(body['claude']['ok'])
+        self.assertEqual(body['claude']['account']['label'], 'work')
+        self.assertNotIn('windows', body['claude'])
+        bad = self.cache(run_account=lambda label: self.reading('personal', 99), start=lambda work: work())
+        self.assertNotIn('claude', bad.snapshot(account='work'))
+        self.assertIn('another account', bad.snapshot(account='work')['error'])
+
+    def test_named_resolution_stays_off_the_foreground_read_path(self):
+        jobs = []
+        cache = self.cache(run_account=lambda label: self.reading(label, 12), start=jobs.append,
+                           label_reader=lambda label: self.fail('must not resolve native auth before queued job'))
+        self.assertEqual(cache.snapshot(account='work')['status'], 'loading')
+        self.assertEqual(len(jobs), 1)
+
+    def test_changed_named_login_clears_old_reading_and_rejects_inflight_identity(self):
+        identity, now, jobs = ['work-private'], [1000.0], []
+        def run(label):
+            reading = self.reading(label, 85)
+            identity[0] = 'renewed-work-private'
+            return reading
+        cache = self.cache(run_account=run, start=jobs.append, clock=lambda: now[0],
+                           label_reader=lambda label: {'identity': identity[0], 'epoch': 4})
+        cache.snapshot(account='work')
+        jobs.pop(0)()
+        self.assertNotIn('claude', cache.snapshot(account='work'))
+        # A subsequent fresh reading may publish only the identity actually resolved for this label.
+        def own(label):
+            value = self.reading(label, 12)
+            value['claude']['account']['identity'] = identity[0]
+            return value
+        cache.run_account = own
+        now[0] += 30
+        cache.snapshot(account='work')
+        jobs.pop(0)()
+        self.assertEqual(cache.snapshot(account='work')['claude']['windows'][0]['percent'], 12)
+
+    def test_login_change_during_refresh_also_drops_an_existing_cached_reading(self):
+        identity, now, jobs = ['work-private'], [1000.0], []
+        cache = self.cache(run_account=lambda label: self.reading(label, 85), start=jobs.append,
+                           clock=lambda: now[0], label_reader=lambda label: {'identity': identity[0], 'epoch': 4})
+        cache.snapshot(account='work')
+        jobs.pop(0)()
+        self.assertEqual(cache.snapshot(account='work')['claude']['windows'][0]['percent'], 85)
+        def changed(label):
+            identity[0] = 'different-login'
+            return self.reading(label, 99)
+        cache.run_account = changed
+        now[0] += 120
+        cache.snapshot(account='work')
+        jobs.pop(0)()
+        self.assertNotIn('claude', cache.snapshot(account='work'))
 
 
 if __name__ == '__main__':

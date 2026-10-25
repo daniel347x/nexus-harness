@@ -18,11 +18,14 @@ test('a historical successful switch never overrides the current selected label'
 
 function element(attrs = {}) {
   return {
-    attrs: { ...attrs }, textContent: '', title: '', disabled: false, listeners: {},
+    attrs: { ...attrs }, textContent: '', title: '', disabled: false, hidden: false, listeners: {}, children: [], className: '',
     getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
     setAttribute(name, value) { this.attrs[name] = String(value); },
     addEventListener(name, handler) { this.listeners[name] = handler; },
-    classList: { toggle() {} },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    get outerHTML() { return this.className + this.textContent + this.children.map(n=>n.outerHTML).join(''); },
+    classList: { values: new Set(), toggle(name, on) { if(on)this.values.add(name);else this.values.delete(name); }, contains(name) { return this.values.has(name); } },
   };
 }
 
@@ -33,10 +36,17 @@ function panel() {
   const personal = element({ 'data-account': 'personal' });
   const work = element({ 'data-account': 'work' });
   const buttons = [personal, work];
+  const viewing = element(), switchButton = element(), cancel = element(), quotas = element(), quotaStatus = element(), refresh = element();
   const parts = {
     '[data-account-current]': current,
     '[data-account-identity]': identity,
     '[data-account-status]': status,
+    '[data-account-viewing]': viewing,
+    '[data-account-switch]': switchButton,
+    '[data-account-cancel]': cancel,
+    '[data-account-quotas]': quotas,
+    '[data-account-quota-status]': quotaStatus,
+    '[data-account-refresh]': refresh,
   };
   const root = {
     attrs: {},
@@ -45,7 +55,7 @@ function panel() {
     setAttribute(name, value) { this.attrs[name] = String(value); },
     getAttribute(name) { return this.attrs[name] ?? null; },
   };
-  return { root, current, identity, status, personal, work, buttons };
+  return { root, current, identity, status, personal, work, buttons, viewing, switchButton, cancel, quotas, quotaStatus, refresh };
 }
 
 function accounts({ selected = 'personal', epoch = 4, available = true, installed = true, operation = null, error = null } = {}) {
@@ -63,10 +73,16 @@ function accounts({ selected = 'personal', epoch = 4, available = true, installe
 
 function operation(phase, account = 'work', detail = '') {
   return { id: 'op-1', account, fromAccount: 'personal', phase, detail,
-    startedAt: 1, updatedAt: 2, finishedAt: phase === 'active' ? 3 : null, durationSeconds: 2 };
+    startedAt: 1, updatedAt: 2, finishedAt: phase === 'active' ? 3 : null, durationSeconds: 2, canCancel: phase === 'waiting' };
 }
 
-function boot({ routes, storage = new Map(), body = accounts() } = {}) {
+function quota(label, percent = label === 'work' ? 12 : 76) {
+  return { schemaVersion: 1, backend: 'usage', now: Date.now()/1000, ageSeconds: 120, refreshing: false,
+    claude: { ok:true, account:{label}, windows:[{label:'five-hour',percent,resets_at:Date.now()/1000+7200},
+      {label:'weekly',percent:34,resets_at:Date.now()/1000+172800},{label:'Fable weekly',percent:56,resets_at:Date.now()/1000+172800}] } };
+}
+
+function boot({ routes, storage = new Map(), body = accounts(), quotaRoute } = {}) {
   const ui = panel();
   const requests = [], events = [], timers = [];
   let nextTimer = 1;
@@ -75,6 +91,7 @@ function boot({ routes, storage = new Map(), body = accounts() } = {}) {
     readyState: 'complete',
     querySelectorAll(selector) { return selector === '[data-oc-accounts]' ? [ui.root] : []; },
     querySelector() { return null; },
+    createElement() { return element(); },
     addEventListener() {},
     dispatchEvent(event) { events.push(event); return true; },
   };
@@ -91,8 +108,13 @@ function boot({ routes, storage = new Map(), body = accounts() } = {}) {
     fetch: async (url, options) => {
       requests.push({ url, method: (options && options.method) || 'GET',
         body: options && options.body ? JSON.parse(options.body) : null });
+      if (url.startsWith('/api/usage')) {
+        const label = new URL(url, 'http://fixture').searchParams.get('account');
+        const reply = quotaRoute ? await quotaRoute(label, url) : {status:200,body:quota(label)};
+        return {ok:reply.status===200,status:reply.status,json:async()=>reply.body};
+      }
       const next = replies.shift();
-      const answer = typeof next === 'function' ? next(url, options) : next;
+      const answer = await (typeof next === 'function' ? next(url, options) : next);
       if (answer instanceof Error) throw answer;
       const reply = answer || { status: 200, body: body };
       return { ok: reply.status >= 200 && reply.status < 300, status: reply.status, json: async () => reply.body };
@@ -115,19 +137,21 @@ function boot({ routes, storage = new Map(), body = accounts() } = {}) {
     } };
 }
 
-test('the mount paints the signed-in account and enables the other label', async () => {
+test('the mount rings the active login, selects its view and keeps both view buttons enabled', async () => {
   const page = boot();
   await tick();
   assert.equal(page.ui.current.textContent, 'Personal');
   assert.equal(page.ui.identity.textContent, 'personal@example.test · max');
   assert.equal(page.ui.personal.getAttribute('aria-pressed'), 'true');
   assert.equal(page.ui.work.getAttribute('aria-pressed'), 'false');
-  assert.equal(page.ui.personal.disabled, true, 'the active account has nothing to switch to');
+  assert.equal(page.ui.personal.disabled, false, 'the active account can be viewed');
   assert.equal(page.ui.work.disabled, false);
+  assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
+  assert.equal(page.ui.switchButton.disabled, true);
   assert.equal(page.ui.status.textContent, '');
 });
 
-test('a tap posts the label and the operation id only, and paints waiting → switching → active', async () => {
+test('only explicit Switch posts the label and ID; active ring stays through waiting and switching', async () => {
   const page = boot({ routes: [
     { status: 200, body: accounts() },
     { status: 202, body: { schemaVersion: 1, backend: 'claude-accounts', operation: operation('waiting') } },
@@ -138,15 +162,24 @@ test('a tap posts the label and the operation id only, and paints waiting → sw
   await tick();
   page.ui.work.listeners.click();
   await tick();
+  assert.equal(page.requests.filter(r=>r.method==='POST').length,0);
+  assert.match(page.ui.viewing.textContent,/Viewing Work · NOT active; Personal stays active/);
+  page.ui.switchButton.listeners.click();
+  await tick();
   const post = page.requests.find((request) => request.method === 'POST');
   assert.deepEqual(post.body, { schemaVersion: 1, backend: 'claude', account: 'work', operationId: 'op-1' });
   assert.deepEqual(Object.keys(post.body).sort(), ['account', 'backend', 'operationId', 'schemaVersion']);
-  assert.equal(page.ui.personal.disabled, true);
-  assert.equal(page.ui.work.disabled, true);
-  assert.match(page.ui.status.textContent, /waiting for work to settle/);
+  assert.equal(page.ui.personal.disabled, false);
+  assert.equal(page.ui.work.disabled, false);
+  assert.equal(page.ui.switchButton.disabled, true);
+  assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
+  assert.equal(page.ui.cancel.hidden, false);
+  assert.match(page.ui.status.textContent, /Waiting for running Claude work to finish/);
 
   await page.fire();
-  assert.match(page.ui.status.textContent, /switching to Work/);
+  assert.match(page.ui.status.textContent, /Switching to Work/);
+  assert.match(page.ui.status.textContent,/Too late to cancel/);
+  assert.equal(page.ui.cancel.hidden,true);
   await page.fire();
   assert.equal(page.ui.status.textContent, 'Work active');
   assert.equal(page.events.at(-1).type, 'oc-account-switch');
@@ -165,6 +198,7 @@ test('a lost POST reply polls the same operation instead of posting twice', asyn
   ] });
   await tick();
   page.ui.work.listeners.click();
+  page.ui.switchButton.listeners.click();
   await tick();
   const posts = page.requests.filter((request) => request.method === 'POST');
   assert.equal(posts.length, 1);
@@ -182,17 +216,18 @@ test('a reload reads the operation its tab remembered instead of posting again',
   ] });
   await tick();
   assert.equal(page.requests.filter((request) => request.method === 'POST').length, 0);
-  assert.equal(page.requests.at(-1).url, '/api/claude/account-switch?operationId=op-1');
-  assert.match(page.ui.status.textContent, /switching to Work/);
+  assert.ok(page.requests.some(r=>r.url==='/api/claude/account-switch?operationId=op-1'));
+  assert.match(page.ui.status.textContent, /Switching to Work/);
 });
 
-test('an unavailable selector disables both buttons and says why', async () => {
+test('an unavailable selector disables switching, not viewing, and says why', async () => {
   const page = boot({ routes: [
     { status: 200, body: accounts({ available: false, installed: false, error: 'the claude_accounts command is not installed in this checkout' }) },
   ] });
   await tick();
-  assert.equal(page.ui.personal.disabled, true);
-  assert.equal(page.ui.work.disabled, true);
+  assert.equal(page.ui.personal.disabled, false);
+  assert.equal(page.ui.work.disabled, false);
+  assert.equal(page.ui.switchButton.disabled,true);
   assert.equal(page.ui.current.textContent, '—');
   assert.match(page.ui.status.textContent, /not installed/);
   assert.equal(page.ui.root.getAttribute('data-phase'), 'unavailable');
@@ -206,8 +241,9 @@ test('before the one-time enrollment it says how to enrol, and starts nothing', 
     operation: null, error: null } }] });
   await tick();
   assert.equal(page.ui.current.textContent, 'Default');
-  assert.equal(page.ui.personal.disabled, true);
-  assert.equal(page.ui.work.disabled, true);
+  assert.equal(page.ui.personal.disabled, false);
+  assert.equal(page.ui.work.disabled, false);
+  assert.equal(page.ui.switchButton.disabled,true);
   assert.match(page.ui.status.textContent, /enroll work/);
   assert.equal(page.ui.root.getAttribute('data-phase'), 'unconfigured');
   assert.equal(page.requests.filter((request) => request.method === 'POST').length, 0);
@@ -223,10 +259,85 @@ test('a refused switch says nothing was signalled', async () => {
   ] });
   await tick();
   page.ui.work.listeners.click();
+  page.ui.switchButton.listeners.click();
   await tick();
   await page.fire();
   assert.match(page.ui.status.textContent, /nothing was signalled/);
-  assert.equal(page.ui.personal.getAttribute('aria-pressed'), 'true');
+  assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
   assert.equal(page.ui.root.getAttribute('data-phase'), 'refused');
   assert.equal(page.storage.has('pane_claude_account_switch_v1'), false);
+});
+
+test('viewing either account uses its own quota and reset; green and blue remain independent', async () => {
+  const page = boot(); await tick();
+  page.ui.work.listeners.click(); await tick();
+  assert.match(page.ui.quotas.outerHTML,/12% used/);
+  assert.match(page.ui.quotas.outerHTML,/Resets in 2h/);
+  assert.match(page.ui.quotaStatus.textContent,/Work quota · read 2 min ago/);
+  assert.equal(page.ui.work.getAttribute('aria-pressed'),'true');
+  assert.equal(page.ui.work.getAttribute('data-active'),'false');
+  assert.equal(page.ui.personal.getAttribute('data-active'),'true');
+  page.ui.personal.listeners.click(); await tick();
+  assert.match(page.ui.quotas.outerHTML,/76% used/);
+  assert.equal(page.requests.filter(r=>r.method==='POST').length,0);
+});
+
+test('late quota for the other account never replaces the viewed account', async () => {
+  let release;
+  const page=boot({quotaRoute:label=>label==='work'?new Promise(resolve=>release=()=>resolve({status:200,body:quota(label)})):
+    Promise.resolve({status:200,body:quota(label)})});
+  await tick();page.ui.work.listeners.click();page.ui.personal.listeners.click();
+  release();await tick();
+  assert.match(page.ui.quotas.outerHTML,/76% used/);
+  assert.doesNotMatch(page.ui.quotas.outerHTML,/12% used/);
+});
+
+test('a foreign quota label is never displayed and a passed reset never shows its old percentage', async () => {
+  const page=boot({quotaRoute:label=>({status:200,body:quota(label==='work'?'personal':label)})});
+  await tick();page.ui.work.listeners.click();await tick();
+  assert.match(page.ui.quotas.outerHTML,/account label mismatch/);
+  const old=quota('personal');old.claude.windows[0].resets_at=old.now-1;
+  const expired=boot({quotaRoute:()=>({status:200,body:old})});await tick();
+  assert.match(expired.ui.quotas.outerHTML,/Reset passed · new reading needed/);
+  assert.doesNotMatch(expired.ui.quotas.outerHTML,/76%/);
+});
+
+test('Cancel while waiting is terminal, leaves Personal ringed and immediately re-enables Switch', async () => {
+  const cancelled=operation('cancelled','work','Switch cancelled; personal is still active');
+  const page=boot({routes:[{status:200,body:accounts({operation:operation('waiting')})},
+    {status:200,body:{operation:operation('waiting')}},{status:200,body:{operation:cancelled}},
+    {status:200,body:accounts({operation:cancelled})}]});
+  await tick();page.ui.work.listeners.click();await tick();
+  assert.equal(page.ui.cancel.hidden,false);
+  page.ui.cancel.listeners.click();await tick();
+  const posts=page.requests.filter(r=>r.method==='POST');
+  assert.equal(posts.length,1);assert.equal(posts[0].url,'/api/claude/account-switch/cancel');
+  assert.deepEqual(posts[0].body,{schemaVersion:1,backend:'claude',operationId:'op-1'});
+  assert.equal(page.ui.personal.getAttribute('data-active'),'true');
+  assert.equal(page.ui.switchButton.disabled,false);assert.equal(page.ui.cancel.hidden,true);
+  assert.match(page.ui.status.textContent,/cancelled/);
+});
+
+test('a lost Cancel reply recovers that operation, never posting a new switch', async () => {
+  const page=boot({routes:[{status:200,body:accounts({operation:operation('waiting')})},
+    {status:200,body:{operation:operation('waiting')}},new Error('reply lost'),
+    {status:200,body:{operation:operation('cancelled','work','Cancelled')}},
+    {status:200,body:accounts({operation:operation('cancelled','work','Cancelled')})}]});
+  await tick();page.ui.cancel.listeners.click();await tick();
+  assert.equal(page.requests.filter(r=>r.method==='POST').length,1);
+  assert.equal(page.ui.root.getAttribute('data-phase'),'cancelled');
+  assert.equal(page.storage.has('pane_claude_account_switch_v1'),false);
+});
+
+test('a slow pre-Cancel status read cannot resurrect a cancelled wait', async () => {
+  let release;
+  const cancelled=operation('cancelled','work','Cancelled');
+  const page=boot({routes:[{status:200,body:accounts({operation:operation('waiting')})},
+    ()=>new Promise(resolve=>release=()=>resolve({status:200,body:{operation:operation('waiting')}})),
+    {status:200,body:{operation:cancelled}},{status:200,body:accounts({operation:cancelled})}]});
+  // Route answers can themselves be asynchronous, like a real slow GET.
+  await tick();page.ui.cancel.listeners.click();await tick();
+  if(release)release();await tick();
+  assert.equal(page.ui.root.getAttribute('data-phase'),'cancelled');
+  assert.equal(page.ui.cancel.hidden,true);
 });

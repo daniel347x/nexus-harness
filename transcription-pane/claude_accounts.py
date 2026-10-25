@@ -12,6 +12,8 @@ module only reads that answer and starts the guarded restart that applies anothe
    a registered Manager is observed, ``--resume <uuid>`` for the newest Manager (even halted/ended), so the same conversation continues
   under the new login. The wrapper retries every 15 s while busy work refuses the restart, so
   "Dan tapped the button" never has to be repeated;
+* ``cancel`` atomically cancels the waiting worker through its durable restart gate; after the
+  first old-process close/stop begins cancellation is refused, never decided from log timing;
 * the one operation is recorded on disk (owner-only JSON under
   ``~/.local/state/opencode-companion/transcription-pane/``). A lost browser reply, a second tab
   or a pane-server restart observes the **same** operation instead of starting another.
@@ -59,6 +61,8 @@ from claude_reader import ReaderError
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 SCRIPTS = REPO / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+from claude_headless.restart import RestartControl  # noqa: E402
 STATUS_SCRIPT = SCRIPTS / 'oc_claude_accounts.py'
 RESTART_WRAPPER = SCRIPTS / 'oc_claude_restart.py'
 STATE_PATH = Path.home() / '.local/state/opencode-companion/transcription-pane/claude-account-switch.json'
@@ -71,8 +75,8 @@ SCHEMA_VERSION = 1
 BACKEND = 'claude-accounts'
 REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{8,64}')
 ATTEMPT = re.compile(r'^=== attempt [0-9]+ [^\n]* exit (-?[0-9]+)\s*$', re.M)
-PHASES = ('waiting', 'switching', 'active', 'refused', 'failed', 'unknown')
-TERMINAL = ('active', 'refused', 'failed', 'unknown')
+PHASES = ('waiting', 'switching', 'active', 'refused', 'failed', 'unknown', 'cancelled')
+TERMINAL = ('active', 'refused', 'failed', 'unknown', 'cancelled')
 # The wrapper's own retry window and cadence (oc_claude_restart.py defaults): an hour of waiting
 # costs nothing, and a stuck switch lands as a plain "still busy" answer.
 RESTART_TIMEOUT = 3600
@@ -217,10 +221,10 @@ def _alive(pid, witness):
 #   id=opc-pane@AccountSwitch,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Durable fixed-label account operations with replay-safe IDs: reuse the queued guarded restart and newest registered Manager UUID even when halted; only a successful restart receipt confirms active, never selector change alone; no browser paths/commands/credentials.,
+#   comment=Durable fixed-label switches and waiting cancellation with replay-safe IDs; share the restart's atomic pre-stop gate so cancellation never races a close/stop or selector change; resume the newest registered Manager and confirm active only from successful restart receipts.,
 # ]
 class AccountSwitch:
-    """The one durable Claude account switch the pane offers."""
+    """The one durable Claude account switch and its atomic waiting-only cancellation."""
 
     def __init__(self, *, state_path=STATE_PATH, log_path=LOG_PATH, run_status=None, spawn=None,
                  clock=time.time, alive=_alive, reader=None, timeout=RESTART_TIMEOUT,
@@ -347,7 +351,8 @@ class AccountSwitch:
                         'alreadyActive': True, 'detail': f'{account} is already active', 'startedAt': now,
                         'updatedAt': now, 'finishedAt': now, 'durationSeconds': 0.0}
                 self._save(done)
-                return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'operation': done}, 200
+                return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
+                        'operation': {**done, 'canCancel': False}}, 200
             record = {
                 'schemaVersion': SCHEMA_VERSION, 'id': operation_id, 'account': account,
                 'fromAccount': selected, 'epochBefore': snapshot['selected']['epoch'],
@@ -355,6 +360,9 @@ class AccountSwitch:
                 'finishedAt': None, 'phase': None, 'detail': None, 'pid': None, 'procStart': None,
                 'exitCode': None, 'timeout': self.timeout, 'interval': self.interval,
             }
+            control = RestartControl(self.state_path.with_name(f'{self.state_path.stem}-{operation_id}.control.json'))
+            control.initialize()
+            record['controlPath'] = str(control.path)
             self._save(record)
             try:
                 proc = self.spawn(record)
@@ -372,6 +380,40 @@ class AccountSwitch:
             self._save(record)
             return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
                     'operation': self._public_operation(record)}, 202
+
+    # @beacon[
+    #   id=opc-pane@AccountSwitch.cancel,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Cancel one exact durable operation only while its interprocess restart gate is waiting; terminal cancelled survives reload/replay and prevents in-flight attempts from ever closing/stopping or selecting. Refuse once stopping wins; never kill based on a log.,
+    # ]
+    def cancel(self, operation_id):
+        """Cancel the queued action, not a host; a child already inspecting must still pass the gate."""
+        if not isinstance(operation_id, str) or not REQUEST_ID.fullmatch(operation_id):
+            raise AccountError(400, 'schema', 'operationId must be 8-64 letters, digits, _ or -')
+        with self.lock:
+            record = self._read_record(operation_id)
+            if record is None:
+                raise AccountError(404, 'notfound', 'no such switch operation; read the account status again')
+            current = self._public_operation(record)
+            if current['phase'] in TERMINAL:
+                return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'operation': current}
+            gate = record.get('controlPath')
+            if not gate:
+                raise AccountError(409, 'unavailable', 'this older operation has no durable cancellation gate; cancellation cannot be safely confirmed')
+            try:
+                accepted = RestartControl(gate).cancel()
+            except (OSError, ValueError):
+                raise AccountError(503, 'unavailable', 'the cancellation gate could not be read; no cancellation was confirmed') from None
+            if not accepted:
+                raise AccountError(409, 'too-late', 'the old Claude host is already stopping; cancellation is no longer available')
+            # The gate was durably written first. Even a crash before this receipt is recovered as
+            # cancelled by _public_operation, and the worker can never cross the stopping boundary.
+            record.update(phase='cancelled', finishedAt=self.clock(), updatedAt=self.clock(),
+                          detail='switch cancelled; the account was not changed')
+            self._save(record)
+            return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
+                    'operation': self._public_operation(record)}
 
     def _manager_uuid(self, reader):
         """Newest host-registered Manager, even when quota-halted/ended.
@@ -394,10 +436,16 @@ class AccountSwitch:
         args = [sys.executable, '-X', 'utf8', str(RESTART_WRAPPER), '--_worker',
                 '--timeout', str(self.timeout), '--interval', str(self.interval),
                 '--account', record['account'], '--close-idle']
+        if record.get('controlPath'):
+            args += ['--_control', record['controlPath']]
         if record.get('managerUuid'):
             args += ['--resume', record['managerUuid']]
         self.log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(self.log_path, 'wb') as log:
+        # A cancelled child may finish printing after a new operation starts. Replace the inode,
+        # rather than truncate it, so its old stdout cannot corrupt the new operation's receipts.
+        fd, name = tempfile.mkstemp(prefix='.claude-switch-log-', dir=self.log_path.parent)
+        os.replace(name, self.log_path)
+        with os.fdopen(fd, 'wb') as log:
             return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                     start_new_session=True, cwd=str(REPO), env=os.environ.copy())
 
@@ -483,6 +531,12 @@ class AccountSwitch:
             record = dict(record)
             if record.get('phase') in TERMINAL:
                 return self._project(record, record['phase'], record.get('detail') or '', self.clock())
+            gate_phase = self._control_phase(record)
+            if gate_phase == 'cancelled':
+                record.update(phase='cancelled', detail='switch cancelled; the account was not changed',
+                              finishedAt=self.clock(), updatedAt=self.clock())
+                self._save(record)
+                return self._project(record, 'cancelled', record['detail'], self.clock())
             exit_code = self._exit_code(record)
             if exit_code is not None:
                 record['exitCode'] = exit_code
@@ -499,7 +553,7 @@ class AccountSwitch:
             active_now = selected.get('label') == target
             detail = ''
             if running:
-                phase = 'switching' if (active_now or attempt == 0) else 'waiting'
+                phase = 'switching' if (gate_phase == 'stopping' or active_now or attempt == 0) else 'waiting'
             elif code == 0 and active_now:
                 phase = 'active'
             elif code == 0 and snapshot is None:
@@ -527,10 +581,10 @@ class AccountSwitch:
                 phase = 'unknown'
                 detail = 'the switch helper ended without a recorded result; read the account status'
             if not detail:
-                detail = {'waiting': f'waiting for work to settle before switching to {target}',
-                          'switching': (f'{target} selected; the host is restarting and resuming the Manager'
-                                        if record.get('managerUuid') else
-                                        f'{target} selected; the host is restarting (no live Manager to resume)'),
+                detail = {'waiting': f'waiting for running Claude work to finish before switching to {target}',
+                          'switching': (f'the old Claude host is stopping; restarting on {target} and resuming the Manager'
+                                         if record.get('managerUuid') else
+                                         f'the old Claude host is stopping; restarting on {target} (no Manager to resume)'),
                           'active': f'{target} active'}.get(phase, '')
             if phase in TERMINAL and not (phase == 'unknown' and snapshot is None):
                 record.update(phase=phase, detail=detail, finishedAt=self.clock(), updatedAt=self.clock())
@@ -540,10 +594,18 @@ class AccountSwitch:
                 self._save(record)
             return self._project(record, phase, detail, self.clock())
 
+    @staticmethod
+    def _control_phase(record):
+        try:
+            return RestartControl(record['controlPath']).phase() if record.get('controlPath') else None
+        except (OSError, ValueError):
+            return None  # missing/legacy gates never grant cancellation
+
     def _project(self, record, phase, detail, now):
         started = record.get('startedAt') if isinstance(record.get('startedAt'), (int, float)) else now
         return {'id': record['id'], 'account': record['account'], 'fromAccount': record.get('fromAccount'),
                 'phase': phase, 'detail': detail, 'startedAt': started,
+                'canCancel': phase == 'waiting' and self._control_phase(record) == 'waiting',
                 'updatedAt': now if phase in TERMINAL else record.get('updatedAt') or now,
                 'finishedAt': record.get('finishedAt') if phase in TERMINAL else None,
                 'durationSeconds': max(0.0, now - started),

@@ -9,7 +9,7 @@ body {
   font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
   display: flex; flex-direction: column; gap: 6px;
 }
-header { display: flex; align-items: baseline; gap: 12px; }
+header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .title { font-weight: 700; font-size: 15px; }
 .dim { color: var(--dim); }
 .small { font-size: 12px; }
@@ -215,14 +215,15 @@ body.claude-mode #claude-effective { margin:1px 0 3px; padding:2px 8px; font-siz
 #claude-manager-observation { margin-bottom:6px; font-size:14px; overflow-wrap:anywhere; }
 
 /* Claude account switch (account-switch.js): who is signed in, and the two fixed labels beside the pane status. */
-.account-switch { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.account-switch { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 12px; min-width: 0; max-width: 100%; position: relative; }
 .account-switch .account-label { color: var(--dim); }
 .account-switch .pill { max-width: 10em; padding: 1px 9px; }
 .account-switch .account-identity { max-width: 16em; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-switch .account-status { max-width: 26em; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-switch .account-status:empty { display: none; }
 .account-switch .account-identity:empty { display: none; }
-.account-switch button[data-account][aria-pressed="true"] { border-color: var(--green); color: var(--green); }
+.account-switch button[data-account][aria-pressed="true"] { background: #24354c; color: #e3eeff; }
+.account-switch button[data-account][data-active="true"] { outline: 2px solid var(--green); outline-offset: 2px; border-color: var(--green); }
 .account-switch[data-phase="active"] .account-status { color: var(--green); }
 .account-switch:is([data-phase="refused"], [data-phase="failed"], [data-phase="unknown"]) .account-status { color: var(--amber); }
 .account-switch:is([data-phase="waiting"], [data-phase="switching"]) .account-status { color: var(--blue); }

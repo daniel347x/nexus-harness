@@ -12,7 +12,7 @@
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html','seen-latest.js',
       'vendor/highlight.min.js','diff-view.js','diff-view.css','status-toast.css','status-toast.js'].map(read));
-    const quotaHalt=await read('quota-halt.js'); // m.html loads it right before m.js
+    const [quotaHalt,accountsJS,accountsCSS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -31,6 +31,7 @@
           thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'THINKING_SECRET <script>not markup<\/script>'},{blockIndex:1,availability:'omitted',streaming:false,text:''}]}),
         event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET'),event(15,'assistant','Final **answer** after the tools.')],eventQueue:[],failStorage:null,clipboardWrites:[],
       readouts:{},contextReads:[],usageReads:[],usage:null,launches:[],
+      accountPosts:[],accountCancels:[],accountUsageReads:[],accountOperation:null,accountPhase:'waiting',accountUsage:{},
       // Native model/thinking controls: the host's applied readback, its control receipts and what was saved before each POST.
       effective:{model:'claude-opus-5-5',effort:'high'},controlMode:'applied',controlReceipts:new Map(),controlReceiptReads:[],controlSaved:[],controlRefusal:null,
       // ＋ New Manager: the host lists a fresh launch at once, still starting and with no message yet.
@@ -74,7 +75,16 @@
         }
         const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null;
         let data;
-        if(u.pathname==='/api/claude/sessions'){
+        if(u.pathname==='/api/claude/accounts'){
+          data=env({available:true,selected:{label:'personal',identity:{email:'personal@fixture.invalid',plan:'Max 20×'}},
+            accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:fixture.accountOperation});
+        }else if(u.pathname==='/api/claude/account-switch'&&options.method==='POST'){
+          fixture.accountPosts.push(body);data=env({operation:fixture.accountOperation={id:body.operationId,account:body.account,phase:fixture.accountPhase,canCancel:fixture.accountPhase==='waiting'}});
+        }else if(u.pathname==='/api/claude/account-switch/cancel'){
+          fixture.accountCancels.push(body);data=env({operation:fixture.accountOperation={...fixture.accountOperation,phase:'cancelled',canCancel:false,detail:'Switch cancelled; Personal stays active.'}});
+        }else if(u.pathname==='/api/claude/account-switch'){
+          data=env({operation:fixture.accountOperation});
+        }else if(u.pathname==='/api/claude/sessions'){
           if(q.role!=='Manager')throw new Error('role not repeated');
           data=env(q.cursor?{sessions:fixture.rows.slice(2),hasMore:false,status:'complete'}:{sessions:fixture.rows.slice(0,2),hasMore:true,nextCursor:'managers-page-2',status:'complete'});
         }else if(u.pathname==='/api/claude/events'){
@@ -87,6 +97,16 @@
             ...(fixture.readouts[t.executionId]?{contextReadout:fixture.readouts[t.executionId]}:{}),
             ...(q.fromSeq==='0'&&fixture.firstPage||{}),...(past?{}:fixture.eventQueue.shift()||{})});
         }else if(u.pathname==='/api/usage'){
+          if(q.account){
+            fixture.accountUsageReads.push(q);
+            const work=q.account==='work',at=s=>new Date(fixture.now+s*1000).toISOString();
+            data={schemaVersion:1,backend:'usage',ageSeconds:70,refreshing:false,now:fixture.now/1000,
+              claude:fixture.accountUsage[q.account]||{ok:true,account:{label:q.account},windows:[
+                {label:'five-hour',percent:work?72:41,resets_at:at(work?3600:9060)},
+                {label:'weekly',percent:work?81:45,resets_at:at(work?172800:50400)},
+                {label:'Fable weekly',percent:work?63:40,resets_at:at(work?259200:50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]}};
+            return new Response(JSON.stringify(data));
+          }
           fixture.usageReads.push(u.search);
           if(!fixture.usage)return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture refused'}),{status:403});
           data={...fixture.usage,now:fixture.now/1000};
@@ -157,8 +177,8 @@
     let w,d,api,box;
     const frame=document.getElementById('phone');
     const mount=async()=>{
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,coreProbe,seenLatest,quotaHalt,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style></head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,coreProbe,seenLatest,quotaHalt,accountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -843,11 +863,52 @@
       phoneFixture.contextReads.length===1&&phoneFixture.contextReads[0].sessionRef===A.sessionRef&&phoneFixture.contextReads[0].scopeRef===A.scopes[0].scopeRef&&
       phoneFixture.contextReads[0].fromSeq==='9007199254740991'&&!phoneFixture.contextReads[0].targetRef&&!phoneFixture.contextReads[0].cursor);
     const claudeText=meters('claude').map(n=>n.querySelector('.m-meter-label').textContent+' '+n.querySelector('.m-meter-percent').textContent).join('|');
-    check('Claude Max shows its five-hour, weekly and Fable weekly windows, each with its percent and when it resets ['+claudeText+']',
-      claudeText==='5-hour 41%|Weekly 45%|Fable weekly 40%'&&el('claude-plan').textContent==='Max 20×'&&phoneFixture.usageReads[0]==='?refresh=1'&&
-      meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('resets ')&&meters('claude')[0].querySelector('.m-meter-sub').textContent.endsWith(' · in 2h 31m')&&
-      meters('claude')[1].querySelector('.m-meter-sub').textContent.endsWith(' · in 14h')&&
-      meters('claude')[2].querySelectorAll('.m-meter-sub')[1]?.textContent==='up to 50% of weekly · 20% of weekly used');
+    check('Claude shows one shared account-labelled set of five-hour, weekly and Fable quotas, percent used and reset countdowns ['+claudeText+']',
+      claudeText==='5-hour 41% used|Weekly 45% used|Fable weekly 40% used'&&!el('claude-plan')&&phoneFixture.usageReads[0]==='?refresh=1'&&
+      el('account').contains(el('claude'))&&el('claude').matches('[data-account-quotas]')&&
+      meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 2h 31m · ')&&
+      meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 14h 0m · ')&&
+      meters('claude')[2].querySelectorAll('.account-quota-reset')[1]?.textContent==='Up to 50% of weekly · 20% of weekly used');
+    {
+      const root=el('account'),a=sel=>root.querySelector(sel),personal=a('[data-account="personal"]'),work=a('[data-account="work"]');
+      const accountApi=w.OCAccounts.get(root),switcher=a('[data-account-switch]'),cancel=a('[data-account-cancel]');
+      const personalRing=w.getComputedStyle(personal).outlineColor;
+      check('phone: Personal starts active with a visible green ring; viewing has its own pressed state',personal.dataset.active==='true'&&work.dataset.active==='false'&&
+        w.getComputedStyle(personal).outlineStyle==='solid'&&personalRing==='rgb(95, 208, 111)'&&personal.getAttribute('aria-pressed')==='true'&&phoneFixture.accountPosts.length===0);
+      work.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='72% used');
+      check('phone: tapping Work shows its own three quotas and resets, not Personal; its name sends no POST and the active green ring stays Personal',
+        meters('claude').map(n=>n.querySelector('.m-meter-percent').textContent).join('|')==='72% used|81% used|63% used'&&
+        meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 1h 0m · ')&&
+        meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 2d 0h · ')&&
+        meters('claude')[2].querySelector('.m-meter-sub').textContent.startsWith('Resets in 3d 0h · ')&&
+        a('[data-account-viewing]').textContent==='Viewing Work · NOT active; Personal stays active'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
+        personal.dataset.active==='true'&&work.dataset.active==='false'&&w.getComputedStyle(personal).outlineColor===personalRing&&
+        w.getComputedStyle(work).outlineStyle!=='solid'&&phoneFixture.accountPosts.length===0&&phoneFixture.accountCancels.length===0&&
+        switcher.textContent==='Switch to Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='work'&&q.refresh==='1'));
+      switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting);
+      const posted=phoneFixture.accountPosts[0];
+      check('phone: only explicit Switch posts once with label and durable operation ID; waiting explains the quiet restart and offers Cancel',
+        phoneFixture.accountPosts.length===1&&Object.keys(posted).sort().join('|')==='account|backend|operationId|schemaVersion'&&
+        posted.account==='work'&&posted.backend==='claude'&&posted.schemaVersion===1&&typeof posted.operationId==='string'&&posted.operationId.length>10&&
+        JSON.parse(w.sessionStorage.getItem('pane_claude_account_switch_v1')).id===posted.operationId&&switcher.disabled&&!cancel.hidden&&
+        /Running sessions keep their original login.*quiet host restart; the Manager resumes afterwards/.test(a('[data-account-status]').textContent));
+      personal.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='41% used');
+      work.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='72% used');
+      check('phone: either quota remains viewable while waiting; viewing never queues another switch',!personal.disabled&&!work.disabled&&phoneFixture.accountPosts.length===1&&
+        personal.dataset.active==='true'&&!cancel.hidden&&switcher.disabled);
+      cancel.click();await until(()=>root.dataset.phase==='cancelled'&&!switcher.disabled);
+      check('phone: Cancel posts only the same ID, becomes terminal and re-enables immediately without changing the active account',phoneFixture.accountCancels.length===1&&
+        Object.keys(phoneFixture.accountCancels[0]).sort().join('|')==='backend|operationId|schemaVersion'&&phoneFixture.accountCancels[0].operationId===posted.operationId&&
+        phoneFixture.accountCancels[0].backend==='claude'&&phoneFixture.accountCancels[0].schemaVersion===1&&cancel.hidden&&root.dataset.busy==='false'&&
+        personal.dataset.active==='true'&&work.dataset.active==='false'&&a('[data-account-current]').textContent==='Personal'&&!w.sessionStorage.getItem('pane_claude_account_switch_v1'));
+      phoneFixture.accountPhase='switching';switcher.click();await until(()=>root.dataset.phase==='switching');
+      check('phone: once the host is stopping, Cancel is absent and the reason is plain; viewing still works',cancel.hidden&&switcher.disabled&&!personal.disabled&&!work.disabled&&
+        /old host is stopping or restarting. Too late to cancel/.test(a('[data-account-status]').textContent)&&phoneFixture.accountPosts.length===2&&
+        phoneFixture.accountPosts[1].operationId!==posted.operationId&&personal.dataset.active==='true');
+      // End this synthetic operation without a host or a two-second poll in the fixture's later remounts.
+      w.clearTimeout(accountApi.state.timer);accountApi.state.pendingId=null;accountApi.state.operation=null;phoneFixture.accountOperation=null;
+      w.sessionStorage.removeItem('pane_claude_account_switch_v1');personal.click();await accountApi.refresh();
+    }
     check('ChatGPT shows its weekly window and Astra availability; the reading’s age is a quiet footer',
       meters('chatgpt')[0].querySelector('.m-meter-percent').textContent==='39%'&&meters('chatgpt')[0].querySelector('.m-meter-sub').textContent.endsWith(' · in 4d 12h')&&
       meters('chatgpt')[1].querySelector('.m-meter-label').textContent==='gpt-6-astra'&&meters('chatgpt')[1].querySelector('.m-meter-sub').textContent==='available now'&&
@@ -859,7 +920,7 @@
     const bankedNotes=()=>[...el('banked').querySelectorAll('.m-note')].map(n=>n.textContent+(n.dataset.flag ? ' ['+n.dataset.flag+']' : '')).join('|');
     const bankedSubs=i=>[...meters('banked')[i].querySelectorAll('.m-meter-sub')].map(n=>n.textContent).join('|');
     check('Banked resets: how many per source (Claude first, a grant’s count included), each one’s local expiry to the minute with a countdown, soonest first, an expired one dropped, one within 24 h flagged urgent, a Claude grant’s limits named ['+bankedNotes()+' · '+bankedText()+']',
-      bankedNotes()==='Claude · 2 available|ChatGPT · 2 available'&&
+      bankedNotes()==='Claude (active account) · 2 available|ChatGPT · 2 available'&&
       bankedText()==='2× '+stamp(nowSeconds()+3*86400+7200)+' in 3d 2h -|'+stamp(nowSeconds()+21*3600+40*60)+' in 21h 40m urgent|'+stamp(nowSeconds()+8*86400+3600)+' in 8d 1h -'&&
       bankedSubs(0)==='clears 5-hour + weekly'&&
       /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d-\d\d \d\d:\d\d$/.test(meters('banked')[1].querySelector('.m-meter-label').textContent)&&
@@ -870,33 +931,36 @@
       chatgpt:{...phoneFixture.usage.chatgpt,ok:false,stale:true,error:'usage endpoint returned no rate-limit object',age_seconds:10730,
         models:{'gpt-6-astra':{available:false,available_at:nowSeconds()+3600}}}};
     const usageReads=phoneFixture.usageReads.length;
+    await until(()=>w.OCAccounts.get(el('account')).state.quotaBusy.size===0);
+    phoneFixture.accountUsage.personal={ok:false,account:{label:'personal'},error:'usage endpoint: HTTP 500'};
+    el('account').querySelector('[data-account-refresh]').click();
     el('usage-refresh').click();await settle('usage refresh',()=>phoneFixture.usageReads.length===usageReads+1&&el('claude').textContent.includes('HTTP 500'));
-    check('a stale or failed reading says so: its age, the failure, the provider’s own stale snapshot and the host-frame fallback',
+    check('a failed account quota stays explicitly unavailable, never another account or an unlabelled host-frame fallback; GPT keeps its stale snapshot',
       phoneFixture.usageReads.at(-1)==='?refresh=1'&&el('usage-status').parentNode.dataset.stale==='true'&&
       el('usage-status').textContent==='Reading is 15 min old · last refresh failed: usage tool exited 1 without a JSON reading'&&
-      el('claude').querySelector('.m-note[data-flag=error]')?.textContent==='Unavailable: usage endpoint: HTTP 500'&&el('claude').textContent.includes('Last host frame (no Fable figure): 5h 41% · 7d 45%')&&
+      el('claude').textContent==='Quota unavailable: usage endpoint: HTTP 500'&&!el('claude').textContent.includes('41%')&&
       el('chatgpt').querySelector('.m-note[data-flag=warn]')?.textContent==='Stale: last reading 3 h ago · current reading unavailable: usage endpoint returned no rate-limit object'&&
       meters('chatgpt')[0].dataset.flag==='stale'&&meters('chatgpt')[0].querySelector('.m-meter-sub').textContent.startsWith('recorded reset ')&&
       meters('chatgpt')[1].querySelector('.m-meter-sub').textContent==='historical availability only');
     check('a stale reading’s banked resets stay listed, marked as of the last reading; a failed Claude reading leaves its resets unknown ['+bankedNotes()+']',
-      bankedNotes()==='Claude: banked resets unknown · usage endpoint: HTTP 500 [error]|ChatGPT · 2 available · as of the last reading [warn]'&&
+      bankedNotes()==='Claude (active account): banked resets unknown · usage endpoint: HTTP 500 [error]|ChatGPT · 2 available · as of the last reading [warn]'&&
       meters('banked').length===2&&meters('banked')[0].dataset.flag==='urgent'&&meters('banked')[1].dataset.flag==='stale');
     const claudeOk={ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[]};
     phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:null,reset_credits_error:'refused for this client (ineligible_reason: surface)'},
       chatgpt:{...phoneFixture.usage.chatgpt,ok:true,stale:false,reset_credits:null}};
     el('usage-refresh').click();await settle('banked resets unreadable',()=>bankedNotes().includes('ChatGPT: banked resets could not be read'));
     check('a failed banked-reset read says so, with its reason, never zero ['+bankedNotes()+']',
-      bankedNotes()==='Claude: banked resets could not be read · refused for this client (ineligible_reason: surface) [error]|ChatGPT: banked resets could not be read [error]'&&
+      bankedNotes()==='Claude (active account): banked resets could not be read · refused for this client (ineligible_reason: surface) [error]|ChatGPT: banked resets could not be read [error]'&&
       meters('banked').length===0);
     phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:[{expires_at:nowSeconds()+5*3600,granted_at:null,title:'Thanks',count:1,
       clears:['seven_day'],usable_now:false,paused:true}]},chatgpt:{...phoneFixture.usage.chatgpt,reset_credits:[]}};
-    el('usage-refresh').click();await settle('a Claude grant within 24 h',()=>bankedNotes().startsWith('Claude · 1 available'));
+    el('usage-refresh').click();await settle('a Claude grant within 24 h',()=>bankedNotes().startsWith('Claude (active account) · 1 available'));
     check('a Claude grant within 24 h turns red with the limits it clears and that it is held but not usable now; an empty list is none banked ['+bankedNotes()+' · '+bankedText()+']',
-      bankedNotes()==='Claude · 1 available|ChatGPT · none banked'&&bankedText()===stamp(nowSeconds()+5*3600)+' in 5h urgent'&&
+      bankedNotes()==='Claude (active account) · 1 available|ChatGPT · none banked'&&bankedText()===stamp(nowSeconds()+5*3600)+' in 5h urgent'&&
       bankedSubs(0)==='⚠ use it within 24 h or lose it|clears weekly|held · not usable right now');
     phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:[]}};
-    el('usage-refresh').click();await settle('a verified Claude zero',()=>bankedNotes().startsWith('Claude · none banked'));
-    check('a verified Claude zero (no grant) reads none banked, not an error',bankedNotes()==='Claude · none banked|ChatGPT · none banked'&&meters('banked').length===0);
+    el('usage-refresh').click();await settle('a verified Claude zero',()=>bankedNotes().startsWith('Claude (active account) · none banked'));
+    check('a verified Claude zero (no grant) reads none banked, not an error',bankedNotes()==='Claude (active account) · none banked|ChatGPT · none banked'&&meters('banked').length===0);
     phoneFixture.readouts[A.executionId]={state:'unavailable',reason:'no matching-generation host call and the generation cutoff is unknown'};
     phoneFixture.now+=11000;await api.readContexts();
     check('a newer unknown read keeps the last measured figure, marked as last known (the desktop gauge’s rule)',

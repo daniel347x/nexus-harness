@@ -35,6 +35,7 @@ no pane, no OpenCode restart.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -42,6 +43,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -50,6 +52,77 @@ ERROR_EXIT = 1
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_POLL_SECONDS = 0.25
 START_TIMEOUT_SECONDS = 60.0
+CANCELLED_EXIT = 4
+
+
+# @beacon[
+#   id=opc@claude_restart_control,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Per-operation durable cancellation gate shared by pane and queued restart: flock serializes waiting-to-cancelled against waiting-to-stopping before any old-process close/stop; a cancelled gate can never start stopping.,
+# ]
+class RestartControl:
+    """A private local control file, never a browser-supplied path or a log-based decision.
+
+    Only waiting -> cancelled or waiting -> stopping is allowed. The lock is held solely for
+    this atomic decision/write, not across a restart or any host contact. A stale/missing file
+    fails closed. Stopping is sticky across refused attempts (idle EOFs may already be sent).
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    @contextmanager
+    def _locked(self):
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(self.path) + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _read(self):
+        value = json.loads(self.path.read_text(encoding='utf-8'))
+        if not isinstance(value, dict) or value.get('phase') not in ('waiting', 'stopping', 'cancelled'):
+            raise ValueError('invalid restart cancellation control')
+        return value['phase']
+
+    def _write(self, phase):
+        fd, name = tempfile.mkstemp(prefix='.restart-control-', dir=self.path.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump({'phase': phase}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.path)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+
+    def initialize(self):
+        with self._locked():
+            if self.path.exists():
+                raise ValueError('restart cancellation control already exists')
+            self._write('waiting')
+
+    def phase(self):
+        with self._locked():
+            return self._read()
+
+    def cancel(self):
+        with self._locked():
+            phase = self._read()
+            if phase == 'waiting':
+                self._write('cancelled')
+            return phase != 'stopping'
+
+    def begin_stopping(self):
+        with self._locked():
+            if self._read() == 'cancelled':
+                raise RestartRefused('account switch cancelled; nothing was stopped or selected')
+            self._write('stopping')
 
 
 class RestartRefused(RuntimeError):
@@ -276,12 +349,12 @@ def _posix_witness(pid):
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Serialize the guarded stop/account transition against new launches; change selection only after proved old-host exit, health-confirm the replacement, and optionally retain one Manager-requested switch-outcome notice. A refused restart never changes account.,
+#   comment=Serialize guarded stop/account selection against launches; an optional durable cancellation gate atomically wins or closes before any old-process stop/close, then selection changes only after proved old-host exit and replacement health is confirmed.,
 # ]
 def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
                     interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
-                    notify_manager=None) -> dict:
+                    notify_manager=None, control=None) -> dict:
     from .accounts import transition_lock, resolve_account
     try:
         if state_root is not None:
@@ -292,7 +365,8 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
             selected = resolve_account(account) if account is not None else None
             return _guarded_restart(client, close_idle=close_idle, timeout=timeout, state_root=state_root,
                 witness_fn=witness_fn, clock=clock, sleep=sleep, interval=interval,
-                kill_fn=kill_fn, starter=starter, account=selected, notify_manager=notify_manager)
+                kill_fn=kill_fn, starter=starter, account=selected, notify_manager=notify_manager,
+                control=control)
     except (ValueError, RuntimeError, OSError) as error:
         if isinstance(error, (RestartRefused, RestartError)):
             raise
@@ -302,12 +376,13 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
 def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                      witness_fn=None, clock=time.monotonic, sleep=time.sleep,
                      interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
-                     notify_manager=None) -> dict:
+                     notify_manager=None, control=None) -> dict:
     """Run the guarded restart; every pre-SIGTERM failure is a refusal, nothing signalled.
 
     ``witness_fn``/``clock``/``sleep``/``kill_fn``/``starter`` are injection seams for the inert
     tests; production callers leave them alone. ``starter`` defaults to
-    ``start_host_fresh(socket, state_root)`` on the inspected endpoint.
+    ``start_host_fresh(socket, state_root)`` on the inspected endpoint. ``control`` is the pane's
+    optional cross-process gate, claimed before the first idle close/settle or host signal.
     """
     witness_fn = witness_fn or _posix_witness
     kill_fn = kill_fn or _sigterm
@@ -331,9 +406,11 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                 raise RestartRefused('--notify-manager needs an account and a registered --resume Manager')
         unsettled, historical = partition_unsettled(rows)
         settled = []
-        if unsettled and close_idle:
+        if unsettled and close_idle and (control is None or all(reasons == [UNKNOWN_LEVEL] for _, reasons in unsettled)):
             # Finished work never blocks a restart: a session held only by an unknown task level
             # is settled by the host's native readback (or, failing that, its process-tree proof).
+            if control is not None:
+                control.begin_stopping()
             settled = settle_unknown_levels(client, unsettled, witness_fn=witness_fn,
                                             timeout=timeout, clock=clock, sleep=sleep,
                                             interval=interval)
@@ -396,6 +473,8 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                 raise RestartRefused(
                     f"refusing to close {session_label(record)}: its recorded PID/start witness is "
                     "not verifiably alive; review it before restarting")
+            if control is not None:
+                control.begin_stopping()
             client.call("close_input", execution_id=record.get("execution_id"),
                         generation=record.get("generation"))
             closed.append(session_label(record))
@@ -453,6 +532,8 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                 or witness_fn(host_pid) != final.get("process_witness")):
             raise RestartRefused(
                 "cannot verify the live host's PID/start witness; refusing to signal it")
+        if control is not None:
+            control.begin_stopping()
         if notify_manager:
             root = initial.get('state_root')
             if not root:
@@ -624,7 +705,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--account', choices=('personal', 'work'), default=None,
                          help='select an enrolled native Max login only after the old host stops')
     parser.add_argument('--notify-manager', action='store_true',
-                        help='with --account and --resume: one labelled switch outcome message wakes the Manager')
+                         help='with --account and --resume: one labelled switch outcome message wakes the Manager')
+    parser.add_argument('--_control', type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help=f"bounded observation seconds per wait (default {DEFAULT_TIMEOUT:g}); the host "
                              "itself gets no execution deadline")
@@ -646,7 +728,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Operator guarded restart/account switch, then same-UUID Manager resume or fresh launch; only explicit --notify-manager queues one labelled account-switch success/failure wake through the existing host notice path. Pre-stop refusal changes no selector.,
+#   comment=Operator guarded restart/account switch with optional private pane cancellation gate before old-process stopping; then same-UUID Manager resume or fresh launch and explicit-only Manager outcome notice. Pre-stop refusal changes no selector.,
 # ]
 def main(argv=None) -> int:
     parser = build_parser()
@@ -694,7 +776,8 @@ def main(argv=None) -> int:
         client = open_client(args)
         report = guarded_restart(client, close_idle=args.close_idle, timeout=args.timeout,
                                  state_root=args.state_root, **({'account': args.account} if args.account else {}),
-                                 **({'notify_manager': args.resume} if args.notify_manager else {}))
+                                 **({'notify_manager': args.resume} if args.notify_manager else {}),
+                                 **({'control': RestartControl(args._control)} if args._control else {}))
         report['prompt_preflight'] = prepared
     except RestartRefused as error:
         print(f"REFUSED - nothing was signalled: {error}", file=sys.stderr)

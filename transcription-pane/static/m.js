@@ -1954,7 +1954,7 @@ const phoneManager = (() => {
   }
   // Banked rate-limit resets, one entry per source that reports them, each reading carrying a
   // reset_credits list of the same shape (a Claude grant adds count and clears).
-  const BANKED_SOURCES=[{name:'Claude',reading:u=>u?.claude},{name:'ChatGPT',reading:u=>u?.chatgpt}];
+  const BANKED_SOURCES=[{name:'Claude (active account)',reading:u=>u?.claude},{name:'ChatGPT',reading:u=>u?.chatgpt}];
   const WEEKDAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   const CLEARS={five_hour:'5-hour',seven_day:'weekly'};
   // "Thu 10-22 15:24": the phone's local time, to the minute.
@@ -2011,15 +2011,11 @@ const phoneManager = (() => {
     if (state.view !== 'context') return;
     fillMeters($('context-managers'),contextRows().map(managerMeter));
     const u=state.usage, now=u ? u.now+(Date.now()-u.receivedAt)/1000 : Date.now()/1000;
-    const claude=u?.claude, chatgpt=u?.chatgpt, waiting=!u ? (state.usageError ? 'Allotments unavailable: '+state.usageError : 'Reading allotments…') : 'Reading allotments…';
-    text($('claude-plan'),claude?.ok ? planLabel(claude.plan) : ''); text($('chatgpt-plan'),chatgpt?.plan || '');
-    const claudeNodes=!claude ? [noteNode(waiting)] : claude.ok ? [
-      ...(claude.windows || []).map(w=>meterNode({fill:Number.isFinite(w.percent) ? w.percent : null,label:windowLabel(w.label),percent:percentText(w.percent),
-        sub:[resetText(w.resets_at,now),w.allowance_percent_of_weekly != null ? 'up to '+percentText(w.allowance_percent_of_weekly)+' of weekly · '+
-          percentText(w.used_percent_of_weekly)+' of weekly used' : '']})),
-      ...(claude.extra_usage_enabled ? [noteNode('Extra usage is on')] : [])] :
-      [noteNode('Unavailable: '+(claude.error || 'unknown'),'error'),...(u.claudeFrameLine ? [noteNode('Last host frame (no Fable figure): '+u.claudeFrameLine)] : [])];
-    fillMeters($('claude'),claudeNodes);
+    const chatgpt=u?.chatgpt, waiting=!u ? (state.usageError ? 'Allotments unavailable: '+state.usageError : 'Reading allotments…') : 'Reading allotments…';
+    // Claude's account-labelled reader owns its own view, cache and meters; this read remains the
+    // active-account banked resets and unchanged GPT block, never an inactive account's substitute.
+    window.OCAccounts?.get($('account'))?.paintQuota();
+    text($('chatgpt-plan'),chatgpt?.plan || '');
     const stale=!!chatgpt?.stale, chatgptAge=Number.isFinite(u?.chatgptAgeSeconds) ? u.chatgptAgeSeconds+(Date.now()-u.receivedAt)/1000 : null;
     const chatgptNodes=!chatgpt ? [noteNode(waiting)] : chatgpt.ok || stale ? [
       ...(stale ? [noteNode('Stale: last reading '+(chatgptAge === null ? 'of unknown age' : ago(chatgptAge))+' · current reading unavailable: '+(chatgpt.error || 'unknown'),'warn')] : []),
@@ -2069,7 +2065,7 @@ const phoneManager = (() => {
       // nothing until Dan chooses, and nothing at all while hidden.
       const frame=$('glimpse-frame'); if (!frame.getAttribute('src')) frame.src='/glimpse.html';
     } else if (view === 'context') {
-      state.contextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(true); void poll();
+      state.contextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(true); void window.OCAccounts?.get($('account'))?.refresh(); void poll();
     } else { state.nextList=0; void poll(); }
   }
   function updatePhoneViewport() {
