@@ -608,6 +608,39 @@
     const redraw=async done=>{const pages=fx.sessionPages.length;$('sessions-refresh').click();return until(()=>fx.sessionPages.length>=pages+2&&done());};
     check('the list does not lean on the browser\'s scroll anchoring (WebKit has none): its own anchoring is the only one',
       w.getComputedStyle(scroller).overflowAnchor==='none');
+    // Inside a program, the preceding row can be partly hidden by its sticky header. Holding that
+    // row's TOP is not holding the worker being read: late telemetry grows its bottom and pushes
+    // that worker off screen. Exercise the real renderer, not just a row outside the program.
+    const insideRead=()=>itemOf('a nested worker').querySelector('.session-open');
+    const insideAt=()=>insideRead().getBoundingClientRect().top-scroller.getBoundingClientRect().top;
+    const oldTele=fx.history.state.tele.get(fx.rows.conductor.executionId);
+    scroller.scrollTop+=insideAt()-90;await sleep(400);
+    const insideY=insideAt(),headerBottom=groupOf('Running now').querySelector('.program-head').getBoundingClientRect().bottom-scroller.getBoundingClientRect().top;
+    const preceding=itemOf('-001').querySelector('.session-open').getBoundingClientRect();
+    check('precondition: the worker is read inside the expanded program, with its predecessor occluded by the sticky header',
+      Math.abs(insideY-90)<2&&preceding.top<scroller.getBoundingClientRect().top+headerBottom&&preceding.bottom>scroller.getBoundingClientRect().top);
+    const lateSegments=Array.from({length:7},(_,i)=>({...oldTele.segments[0],key:'late-'+i,kind:'follow_up',label:'resumed',short:'context 35.6 → 522 KT · 126 min',line:'resumed · context 35.6 → 522 KT · 126 min'}));
+    fx.history.state.tele.set(fx.rows.conductor.executionId,{...oldTele,segments:[...oldTele.segments,...lateSegments]});
+    fx.history.inventory(true);await sleep(60);
+    check('late telemetry in the partly occluded preceding row keeps the worker being read at the same pixel ('+Math.round((insideAt()-insideY)*100)/100+' px)',Math.abs(insideAt()-insideY)<1.5);
+    fx.history.state.tele.set(fx.rows.conductor.executionId,oldTele);fx.history.inventory(true);await sleep(60);
+    const beforeSiblings=[...fx.history.state.inventory],lateUuid='00000090-0000-4000-8000-000000000000',lateId='cc-'+lateUuid;
+    const lateSibling={...fx.rows.conductor,uuid:lateUuid,executionId:lateId,sessionRef:'session-delayed-sibling',role:'worker',displayRole:'worker',createdAt:1011.5,title:'A sibling arriving after the active row',liveState:{primary_turn_open:false},turnFacts:null,
+      scopes:[{scopeRef:'scope-delayed-sibling',label:'main'}],lineage:{program:'TREE01',kind:'seat',conductorN:1,conductorId:fx.rows.conductor.executionId,title:'A sibling arriving after the active row'}};
+    // The preference exists before its row is listed: saved expand state must apply when late children arrive.
+    fx.history.state.lineageOpen.set('s:'+lateId,true);
+    fx.history.state.inventory.push(lateSibling);fx.history.inventory(true);await sleep(60);
+    check('a late sibling inserted above the active branch inside a saved-expanded program leaves the read row in place',
+      !!itemOf('A sibling arriving after the active row')&&Math.abs(insideAt()-insideY)<1.5);
+    const programReadHead=()=>[...d.querySelectorAll('.program-head')].find(n=>n.dataset.anchor==='p:TREE01');
+    programReadHead().click();await sleep(0);programReadHead().click();await sleep(60);
+    scroller.scrollTop+=insideAt()-insideY;await sleep(400);
+    const childrenAfterOpen=Array.from({length:4},(_,i)=>{const uuid='0000009'+(i+1)+'-0000-4000-8000-000000000000';return {...lateSibling,uuid,executionId:'cc-'+uuid,sessionRef:'late-child-'+i,title:'Late child '+i,createdAt:1011.6+i/100,
+      lineage:{program:'TREE01',kind:'helper',conductorN:1,parentSeat:lateId,title:'Late child '+i}};});
+    fx.history.state.inventory.push(...childrenAfterOpen);fx.history.inventory(true);await sleep(60);
+    check('collapse/re-expand during loading keeps the saved inner branch open; its later descendants do not move the read row',
+      !!itemOf('Late child 3')&&Math.abs(insideAt()-insideY)<1.5);
+    fx.history.state.inventory=beforeSiblings;fx.history.inventory(true);await sleep(60);
     scroller.scrollTop+=at()-60;await sleep(60);
     const y0=at(),top0=scroller.scrollTop;
     check('precondition: scrolled down to read the Manager row ('+Math.round(top0)+' px), Running now above it',

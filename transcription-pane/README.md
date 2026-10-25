@@ -489,7 +489,17 @@ first** (round 8): within a group running programs lead, then newest. **Running 
 every *active* root entry — full or quick program, Manager Session or other session — except the pinned Manager. A session is active while its turn is open (the spinner:
 `primary_turn_open` or an unanswered Send) or while it is **waiting** (turn closed, a background task still
 open in `background_tasks`: it is woken when one completes); a program is active when any session in it is,
-so the whole program moves there. Each lifted or pinned entry leaves a dim, non-clickable stub in its home group, under that group's normal paging; home counts still include it. Running now lists Managers first, then programs, then other sessions. While the pointer is over the list, lifted entries stay there until it leaves; new activity still appears. A program's header sticks at the top of the scrolling list while its tree is on screen. The list holds its reading position through every refresh: whatever is added, removed or resized above the rows on screen (a program starting or going quiet in Running now, a longer name or telemetry line), those rows stay where they are, and a tapped row stays under the pointer. It is the list's own anchoring (`listAnchor` in `sessions.js`; the browser's is off, since a whole-list redraw defeats it and iOS WebKit has none). It sets whole-pixel scroll positions and carries what rounding leaves over into the next redraw, so on WebKit (which drops a scroll position's fraction) the rows being read never creep. Every active program carries one complete tan rectangle, including its own root row when
+so the whole program moves there. Each lifted or pinned entry leaves a dim, non-clickable stub in its home group,
+under that group's normal paging; home counts still include it. Running now lists Managers first, then programs,
+then other sessions. While the pointer is over the list, lifted entries stay there until it leaves; new activity
+still appears. A program's header sticks at the top of the scrolling list while its tree is on screen.
+The list holds the row being read through late sibling/descendant arrivals, telemetry growth and refreshes,
+including inside a saved-expanded program or one reopened mid-load. Its explicit `listAnchor` prefers row
+starts **below the sticky header**, not an earlier row partly hidden behind it: pinning that predecessor's
+top did not prevent its growing bottom from pushing the reader away. A tapped row/head still stays under
+the finger. The anchor is captured before a redraw's layout changes and also around asynchronous turn-time
+updates; it does not rely on CSS scroll anchoring. Whole-pixel positions and carried rounding slack prevent
+WebKit creep. Every active program carries one complete tan rectangle, including its own root row when
 collapsed or expanded; it paints above the sticky header, so an old dim name still visibly runs
 (the row outlines when the Show filter flattens the tree are unchanged). Waiting Claude rows, Managers included, show a small **waiting** flag:
 hover for each background task's shared compact command preview and “waiting, not blocked”. Recorded

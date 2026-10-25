@@ -42,7 +42,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared desktop sidebar/conversation and phone sidebar-only Programs owner: host summaries and timestamped activity lead, native history is on demand, visible optional facts use two slots. The backend decides browse/page/reconcile routes first; phone row taps/folds/glances and Read chips remain read-only, with no targeting/rename/focus wiring. Desktop Conversation/View, handle roots and the fork-aware telemetry key are retained.,
+  //   comment=Shared desktop sidebar/conversation and phone sidebar-only Programs owner: current work leads and optional facts use two slots; readable-row anchors below sticky headers keep later detail/sibling arrivals from moving the reader. Backend-first conversation routes, on-demand native history, read-only phone actions, desktop View and the fork-aware telemetry key are retained.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -1777,7 +1777,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode sidebar row uses timestamped busy/unknown evidence with foreground helper links; turn times and telemetry enter the viewport-only optional lane after paint, never fan out while collapsed/offscreen. Desktop opens its conversation; phone keeps the glance/tree and read-only links.,
+    //   comment=OpenCode row uses timestamped activity/helper links and viewport-only optional details; a late turn-times update explicitly preserves the readable list anchor before changing row height, not just via ResizeObserver. Desktop opens its conversation; phone retains read-only glance/tree links.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -1800,11 +1800,13 @@
       const tele=teleSpan(r.id,entry.own!=='quiet');
       let shown=null;
       const showTimes=()=>{
+        const reading=button.isConnected?listAnchor():null;
         const t=state.ocTurns.get(r.id),d=t && t.sig===ocTurnSig(r) && !t.error?t.data:null;
         const times=d?rowTimes(d.firstAt,d.lastAt,ocTurnLine(r)):null;
         for(const node of shown || [])node.remove();
         shown=times?[element('span',' '),times]:null;
         meta.classList.toggle('meta-times',!!times);for(const node of shown || [])meta.append(node);
+        if(reading){restoreList(reading);rememberList();}
       };
       showTimes();
       button.append(meta);
@@ -1844,32 +1846,40 @@
     // ------------------------------------------------------------- the list's reading position
     // Every redraw replaces the whole list, which leaves the browser's own scroll anchoring nothing to hold
     // (and iOS WebKit, Chrome on iOS included, has none), so the list keeps its own: rows carry data-anchor
-    // keys that survive redraws and section moves; the anchor is the first few rows at or below the top of
-    // the visible list, each with its distance from that top. A program head is measured at its program's
-    // own top (where it sits in the list), so a head stuck at the top is never a passive anchor.
+    // keys that survive redraws and section moves. Prefer rows whose starts are readable BELOW the sticky
+    // program header: an earlier partly covered row can grow at its bottom and push the row being read
+    // away without moving its own top. Partial rows remain fallbacks, not the first anchor. A stuck
+    // program head itself is never passive; a deliberate tap still anchors it under the finger.
     const LIST_ANCHORS=6,LIST_SETTLE_MS=300,LIST_HOLD_MS=6000;
     function anchorBox(node) { return node.classList.contains('program-head')?node.parentNode:node; }
     // @beacon[
     //   id=opc-pane@listAnchor,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sidebar list's own scroll anchoring (desktop and phone Programs; iOS WebKit has none and a whole-list redraw defeats the browser's): captures the first visible data-anchor rows and their offsets; restoreList puts the first one still drawn back after each inventory() swap and on ResizeObserver changes, at a whole-pixel scroll position (WebKit drops the fraction), its leftover (listSlack) taken off the next capture so rounding never adds up across redraws; a tapped row anchors first (listHint) and background redraws wait under a finger or a moving scroll (settleList), at most LIST_HOLD_MS (a lost touch end never freezes the list; any click lands a held redraw at once).,
+    //   comment=Explicit desktop/phone reading anchors: first prefer row starts below the sticky program header, with partially covered rows only as fallbacks, so late sibling/telemetry growth cannot pin an obscured predecessor and push the reader away. Stable keys/offsets survive redraws; tapped heads, whole-pixel WebKit slack and touch-scroll holds are retained.,
     // ]
     function listAnchor() {
       const scroller=$('sessions-scroll'),list=$('sessions-list');
       // At the very top, nothing is held: new rows simply appear above, as before.
       if(!scroller?.getBoundingClientRect || !list?.querySelectorAll || !scroller.clientHeight || !(scroller.scrollTop>0))return null;
-      const top=scroller.getBoundingClientRect().top,bottom=top+scroller.clientHeight,rows=[];
+      const top=scroller.getBoundingClientRect().top,bottom=top+scroller.clientHeight,rows=[],partial=[];
+      const nodes=list.querySelectorAll('[data-anchor]');let readableTop=top;
+      for(const node of nodes)if(node.classList.contains('program-head')){
+        const r=node.getBoundingClientRect();
+        if(r.top<=top+0.5 && r.bottom>top && anchorBox(node).getBoundingClientRect().top<r.top-0.5)
+          readableTop=Math.max(readableTop,r.bottom);
+      }
       // What the last restore could not place (whole-pixel scroll positions: restoreList) is taken off while the list is
       // still where it put it, so each redraw aims at the place Dan was reading, never at the last rounding of it.
       const slack=state.listSlackTop===scroller.scrollTop?state.listSlack:0;
-      for(const node of list.querySelectorAll('[data-anchor]')) {
-        const r=node.getBoundingClientRect();if(!r.height || r.bottom<=top)continue;
-        if(r.top>=bottom || rows.length>=LIST_ANCHORS)break;
+      for(const node of nodes) {
+        const r=node.getBoundingClientRect();if(!r.height || r.bottom<=readableTop)continue;
+        if(r.top>=bottom)break;
         const y=anchorBox(node).getBoundingClientRect().top;if(r.top>y+0.5)continue; // a stuck head
-        rows.push({key:node.dataset.anchor,group:node.closest('.session-group')?.dataset.group,y:y-top-slack});
+        (r.top>=readableTop-0.5?rows:partial).push({key:node.dataset.anchor,group:node.closest('.session-group')?.dataset.group,y:y-top-slack});
       }
-      return rows.length?rows:null;
+      const anchors=[...rows,...partial].slice(0,LIST_ANCHORS);
+      return anchors.length?anchors:null;
     }
     // Remembered while the list is on screen (a hidden list keeps the last one for when it shows again).
     function rememberList() { if($('sessions-scroll')?.clientHeight)state.listAnchor=listAnchor(); }
@@ -1915,9 +1925,10 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild the shared desktop/phone tree from fresh activity, folds, meters and role groups; register drawn turn facts/telemetry for the viewport-only two-slot lane after paint, replacing queued hidden work. Preserve listAnchor/restoreList, touch/scroll holds and selected rows beyond paging; fit telemetry after the swap. Phone taps, Read chips, glances and quota-halt flags retain their read-only behavior.,
+    //   comment=Rebuild the desktop/phone tree while capturing its readable-row anchor before any layout/child changes; restore it after the swap and telemetry fit. Deferred siblings and saved-open descendants must not move the reader. Keep touch/scroll holds, two-slot viewport details, paging exceptions and read-only phone actions.,
     // ]
     function inventory(now=false) {
+      const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
       // Open (live, writable) sessions first, then everything newest created first: the
@@ -2236,7 +2247,6 @@
         fragment.append(box);
       }
       // The rows being read keep their place on screen across the swap (listAnchor), whatever moved above them.
-      const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
       $('sessions-list').replaceChildren(fragment);
       teleFit();restoreList(reading);rememberList();
