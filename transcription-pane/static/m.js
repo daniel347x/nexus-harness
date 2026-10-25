@@ -1431,6 +1431,21 @@ const phoneManager = (() => {
   }
   // The core formats the provider's own reported cache tokens; a router reports none, so nothing is invented.
   function cacheLine(cache) { return typeof opcRefineCore.cacheSummary === 'function' ? (opcRefineCore.cacheSummary(cache) || '') : ''; }
+  // The last successful Refine's cache counters and cost, kept in this browser and shown at the top of Refine setup
+  // until the next Refine replaces it (the status line is overwritten by the next Send).
+  function showLastRefine() {
+    const el=$('last-refine'); if (!el) return;
+    let line=''; try { line=read(NS+'last_refine') || ''; } catch (_) {}
+    el.textContent=line; el.hidden=!line;
+  }
+  function recordLastRefine(cache, result) {
+    const c=result && typeof result.cost === 'number' ? result.cost*100 : null;
+    const cost=c === null ? '' : ' · '+(result.estimated ? '≈' : '')+(c < 1 ? c.toFixed(2) : c.toFixed(1))+'¢';
+    const when=new Date().toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+    try { write(NS+'last_refine','Last Refine ('+when+'): '+(cache || 'no cache counters from this provider')+cost); } catch (_) {}
+    showLastRefine();
+  }
+  showLastRefine();
   // @beacon[
   //   id=opc-pane@phoneRefineRequest,
   //   slice_labels=opc-pane,
@@ -1446,7 +1461,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Selection-or-whole-box Refine retains the full original, reads the Manager context in the shared whole/budgeted history mode and builds its request with refineRequest (the View's Full prompt shows the same), completes through opcRefineCore with the request's Anthropic blocks and a stable target cache key, then splices complete unchanged-input output and lights the editor; the provider's own cache read/write counts join the success line, and a completion at xhigh or max adds the red thinking reminder beneath it.,
+  //   comment=Selection-or-whole-box Refine retains the full original, reads the Manager context in the shared whole/budgeted history mode and builds its request with refineRequest (the View's Full prompt shows the same), completes through opcRefineCore with the request's Anthropic blocks and a stable target cache key, then splices complete unchanged-input output and lights the editor; the provider's own cache read/write counts join the success line and the Last Refine line at the top of Refine setup (with the cost), and a completion at xhigh or max adds the red thinking reminder beneath it.,
   // ]
   async function phoneRefine() {
     if (state.viewing) return; // Refine reads a Manager's context; a viewed session has no composer
@@ -1477,6 +1492,7 @@ const phoneManager = (() => {
       box.value=original.slice(0,start)+cleaned+original.slice(end); changedDraft();
       box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined');
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
+      recordLastRefine(cache,result);
       notice((usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
       remindThinking(thinking);
     } catch (e) { notice((controller.signal.aborted ? 'Refine cancelled; text kept.' : 'Refine failed: '+e.message+' · text kept; tap Refine to retry.'),!controller.signal.aborted); }
