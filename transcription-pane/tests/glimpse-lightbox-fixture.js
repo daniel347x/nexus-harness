@@ -5,10 +5,12 @@
 // /api/files/meta replies. glimpse-lightbox.html runs it as /m's View frame (390 px, id m-glimpse-frame) with this page
 // as /m around it (opcViewImmersive), touch gestures by synthetic pointer events; glimpse-lightbox-desktop.html as the
 // desktop View pane (1400 px) with keys and the mouse. Two pages, so each fits the runner's virtual-time budget.
-// ?shot=phone-open|phone-zoomed|phone-sheet|phone-mixed (the phone page), desktop-open|desktop-sheet (the desktop page)
-// stops there for a Chrome screenshot.
+// glimpse-lightbox-live.html: a gallery of live folder/glob lines (/api/files/list answered from a table, as the pane
+// lists the fixture folder) and a named estate of two galleries tapped as a handle, at 390 px then 1400 px.
+// ?shot=phone-open|phone-zoomed|phone-sheet|phone-mixed (the phone page), desktop-open|desktop-sheet (the desktop page),
+// live-open|live-sheet|estate-open|estate-node|estate-desktop (the live page) stops there for a Chrome screenshot.
 (async()=>{
-  const PART=['desktop','sheet'].includes(document.documentElement.dataset.part)?document.documentElement.dataset.part:'phone';
+  const PART=['desktop','sheet','live'].includes(document.documentElement.dataset.part)?document.documentElement.dataset.part:'phone';
   const t0=performance.now(),checks=[],record=(name,ok)=>{checks.push({name,passed:!!ok});document.getElementById('results').textContent='running… '+checks.length+' at '+Math.round(performance.now()-t0)+' ms: '+name;},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const soft=(name,ok)=>record(name,ok);
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -23,12 +25,26 @@
   const mixed=['# Notes with a few images','',
     'This is a real document: '+'it talks about the screenshots at some length, the way a design review does, before and after showing them. '.repeat(5),'',
     '![inline one]('+ROOT+'o1.png) sits inside a sentence.','',
-    '![shots folder]('+ROOT+')','![shots glob]('+ROOT+'*.png)','',
+    '![shots folder]('+ROOT+'empty/)','![shots glob]('+ROOT+'x*.png)','',
     '![pair a]('+ROOT+'f1.png)','![pair b]('+ROOT+'f2.png)'].join('\n');
+  // Live lines: globs, a folder written with a drive letter and %20, a fixed line mixed in, an empty folder, a missing one
+  const live=['# [ap:LIVE01] ⚗️ live gallery · fixture','','Each line names a folder or a glob; View lists it when it renders.','',
+    '## Opus','![Opus]('+ROOT+'o*.png)','','## Fable','![]('+ROOT+'f?.png)','![wide one]('+ROOT+'a1.png)','',
+    '## Astra','![Astra](Z:/lightbox-fixture/a%20space/)','','## Nothing there','![empty]('+ROOT+'empty/)','![gone]('+ROOT+'nope/)'].join('\n');
   const SIZES={'o1.png':[1500,950],'o2.png':[1500,950],'o3.png':[1500,950],'o4.png':[1500,950],'f1.png':[1500,950],'f2.png':[1500,950],
     'a1.png':[1500,950],'a2.png':[600,760],'a space/a3.png':[600,760]};
-  const fx=window.lightboxFixture={requests:[],renders:[],meta:[],immersive:[],errors:[],catalogReads:0,metaReply:null,
-    markdown:body=>JSON.stringify(body.value).includes('MIXED')?mixed:gallery};
+  // What the pane's /api/files/list says of each live path (its natural name order), by path relative to ROOT
+  const LISTS={'o*.png':['o1.png','o2.png','o3.png','o4.png'],'f?.png':['f1.png','f2.png'],'a space/':['a space/a3.png'],'empty/':[],'x*.png':[],
+    'nope/':{error:'no such folder: '+ROOT+'nope/'}};
+  // A named estate of two galleries (recipe B): its Node read is two parcel lines; the estate is the daemon's assembled document
+  const ESTATE_UUID='e57a7e00-0000-4000-8000-0000000000e5',ESTATE_NAME='[ap:ESTAT1] 🏛️ two galleries (recipe B)';
+  const scope=uuid=>'> render_scope: {"kind":"lightning_rod","root_uuid":"'+uuid+'","selection_kind":"symbols"}';
+  const estate=['# 🏛️ ESTATE · '+ESTATE_NAME+' · handle '+ESTATE_UUID+' · 2 entries · 2 rendered','','# 📄 [1] [ap:PZNQ9J]','',scope('97828139'),'',gallery,'','---','',
+    '# 📄 [2] [ap:LIVE01]','',scope('78c69f00'),'',live].join('\n');
+  const fx=window.lightboxFixture={requests:[],renders:[],meta:[],lists:[],immersive:[],errors:[],catalogReads:0,metaReply:null,
+    markdown:body=>{const v=JSON.stringify(body.value);return body.kind==='estate'?estate:v.includes('ESTAT1')?'# '+ESTATE_NAME+'\n\n{"node": "[ap:PZNQ9J]"}\n{"node": "[ap:LIVE01]"}':
+      v.includes('MIXED')?mixed:v.includes('LIVE01')?live:gallery;},
+    rows:body=>body.kind==='parcel'&&JSON.stringify(body.value).includes('ESTAT1')?[{uuid:ESTATE_UUID,depth:0,name:ESTATE_NAME,ancestor_path:[],occurrence:0}]:null};
   // The page around the frame: /m's opcViewImmersive (its setMaximized('glimpse')), and its glare follower.
   window.opcViewImmersive=on=>fx.immersive.push(on);
   window.opcGlare=Object.freeze({on:()=>false});
@@ -48,8 +64,13 @@
       const u=new URL(String(url),parent.location.href);fx.requests.push([u.pathname,options.method||'GET']);
       if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
       if(u.pathname==='/api/glimpse/catalog'){fx.catalogReads++;return json(200,{schemaVersion:1,docks:[],groups:[],errors:[],readAt:'2026-10-24T07:00:00Z'});}
-      if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown=fx.markdown(body);
-        return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-24T07:42:10Z',request:body});}
+      if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown=fx.markdown(body),rows=fx.rows(body);
+        return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-24T07:42:10Z',request:body,...(rows?{rows}:{})});}
+      if(u.pathname==='/api/files/list'){const body=JSON.parse(options.body);fx.lists.push(body);
+        const lists=${JSON.stringify(LISTS)},sizes=${JSON.stringify(SIZES)},root=${JSON.stringify(ROOT)};
+        return json(200,{schemaVersion:1,lists:body.paths.map(path=>{const got=lists[path.slice(root.length)],kind=path.endsWith('/')?'folder':'glob';
+          if(!got)return {path,files:[],total:0,error:'no such folder: '+path};if(got.error)return {path,files:[],total:0,error:got.error};
+          return {path,kind,total:got.length,files:got.map(n=>({path:root+n,url:'/files'+encodeURI(root+n),exists:true,bytes:1,mtime:1,type:'image/png',width:sizes[n][0],height:sizes[n][1]}))};})});}
       if(u.pathname==='/api/files/meta'){const body=JSON.parse(options.body);fx.meta.push(body);if(fx.metaReply)return fx.metaReply(body);
         const sizes=${JSON.stringify(SIZES)},root=${JSON.stringify(ROOT)};
         return json(200,{schemaVersion:1,files:body.paths.map(path=>{const size=sizes[path.slice(root.length)];
@@ -197,10 +218,12 @@
       check('Refresh of the gallery stays on its contact sheet',fx.immersive.length===opensBefore&&!d.querySelector('.pswp')&&fx.meta.length>=2);
       api.openHandle('[ap:MIXED1]','node',{from:'outside'});await until(()=>api.state.held?.label.includes('MIXED1')&&!api.state.busy,'mixed');await sleep(400);
       check('a document with prose and images does not open by itself; its chip does',!d.querySelector('.pswp')&&g('images-text').textContent==='3 images');
-      const live=[...g('doc').querySelectorAll('.glimpse-lb-tile[data-live]')];
-      check('a folder or glob line waits as a labelled tile (expanded by a later unit), never requested, never in the lightbox',live.length===2&&
-        live[0].querySelector('.glimpse-lb-note').textContent==='📁 folder · '+ROOT&&live[1].querySelector('.glimpse-lb-note').textContent==='🔎 files matching · '+ROOT+'*.png'&&
-        live.every(t=>!t.querySelector('img').getAttribute('src'))&&!rawRequests().length);
+      const liveTiles=[...g('doc').querySelectorAll('.glimpse-lb-tile[data-live]')];
+      check('an empty folder and a glob with no match are labelled tiles saying so, never silently nothing, never requested, never in the lightbox',liveTiles.length===2&&
+        liveTiles[0].querySelector('.glimpse-lb-note').textContent==='📁 no images in this folder · '+ROOT+'empty/'&&
+        liveTiles[1].querySelector('.glimpse-lb-note').textContent==='🔎 no image matches · '+ROOT+'x*.png'&&
+        liveTiles.every(t=>t.dataset.liveState==='empty'&&!t.querySelector('img').getAttribute('src'))&&!rawRequests().length&&
+        JSON.stringify(fx.lists.at(-1)?.paths)===JSON.stringify([ROOT+'empty/',ROOT+'x*.png']));
       const inline=g('doc').querySelector('p > img[data-glimpse-lb]');
       check('an image inside a sentence stays inline, and opens the lightbox when tapped',inline&&!inline.closest('.glimpse-lb-tile'));
       shot('phone-mixed');
@@ -279,6 +302,77 @@
       check('the desktop contact sheet sets the tiles about 220 px wide, several across',desktopCols===4);
       shot('desktop-sheet');
       soft('no page error on the desktop ['+fx.errors.filter(e=>!/nope\.png|resource error/.test(e)).join('; ')+']',!fx.errors.filter(e=>!/nope\.png|resource error/.test(e)).length);
+    }
+    if(PART==='live'){
+      const chips=()=>[...d.querySelectorAll('.glimpse-lb-chip')].map(c=>c.textContent).join('|');
+      // ================= /m's View frame, 390 px: an agent handed Dan a gallery of live folder/glob lines
+      await load();
+      api.openHandle('[ap:LIVE01]','node',{from:'outside',where:'Chat'});
+      await opened();
+      check('one listing for the document\'s five live lines, in document order (Z:/ and %20 as the WSL path)',fx.lists.length===1&&
+        JSON.stringify(fx.lists[0].paths)===JSON.stringify([ROOT+'o*.png',ROOT+'f?.png',ROOT+'a space/',ROOT+'empty/',ROOT+'nope/']));
+      check('a gallery of live lines opens straight into the lightbox once they are listed',ps().currIndex===0&&JSON.stringify(fx.immersive)==='[true]');
+      check('the groups: Opus (its line\'s alt text), Fable (no alt: the heading\'s, the fixed line mixed in), Astra',chips()==='Opus 4|Fable 3|Astra 1'&&pos()==='1 / 4');
+      check('each listed file captioned by its name, the group on the file line',caption()==='o1'&&q('.glimpse-lb-file').textContent==='o1.png · Opus');
+      check('only the fixed line\'s size was read: the listing sized the rest',fx.meta.length===1&&JSON.stringify(fx.meta[0].paths)===JSON.stringify([ROOT+'a1.png']));
+      await until(()=>slideImg()?.complete&&slideImg().naturalWidth===1500,'live first image');
+      check('the listed file shows through /files/, no raw path requested',new URL(slideImg().src).pathname==='/files'+ROOT+'o1.png'&&!rawRequests().length);
+      shot('live-open');
+      for(let i=0;i<4;i++)await swipe(-260);
+      check('swiping on past Opus: Fable\'s glob, then its fixed line',ps().currIndex===4&&chipOn()===1&&pos()==='1 / 3'&&caption()==='f1');
+      await swipe(-260);await swipe(-260);
+      check('… the fixed line mixed in among the listed files',ps().currIndex===6&&caption()==='wide one');
+      await swipe(-260);
+      await until(()=>slideImg()?.complete&&slideImg().naturalWidth===600,'a3 loaded');
+      check('Astra: the folder written as Z:/…/a%20space/, a portrait 600×760 sized by its listing',ps().currIndex===7&&chipOn()===2&&
+        ps().currSlide.width===600&&ps().currSlide.height===760&&new URL(slideImg().src).pathname==='/files'+ROOT+'a%20space/a3.png');
+      w.history.back();await closed();
+      const tiles=[...g('doc').querySelectorAll('.glimpse-lb-tile')],notes=[...g('doc').querySelectorAll('.glimpse-lb-tile[data-live] .glimpse-lb-note')].map(n=>n.textContent);
+      check('Back lands on the contact sheet: the listed files as tiles under their headings (a folder of one file too)',tiles.length===10&&
+        tiles[0].querySelector('figcaption').textContent==='o1'&&tiles[7].querySelector('figcaption').textContent==='a3'&&
+        g('doc').querySelectorAll('.glimpse-lb-sheet').length===4&&g('images-text').textContent==='8 images · 3 groups');
+      check('an empty folder and a missing one are labelled tiles saying so',JSON.stringify(notes)===JSON.stringify(['📁 no images in this folder · '+ROOT+'empty/','⚠ no such folder: '+ROOT+'nope/']));
+      shot('live-sheet');
+      // Refresh lists again: a folder an agent has just added to (the same files here: nothing moves, nothing reopens)
+      const opens=fx.immersive.length;
+      g('refresh').click();await until(()=>!api.state.busy&&fx.lists.length===2,'relist');await sleep(300);
+      check('Refresh lists the live lines again and stays on the contact sheet',fx.immersive.length===opens&&!d.querySelector('.pswp')&&
+        g('doc').querySelectorAll('.glimpse-lb-tile').length===10);
+      // ================= a named estate of two galleries, tapped as a handle (recipe B)
+      api.openHandle('[ap:ESTAT1]','node',{from:'outside',where:'Chat'});
+      await opened();
+      check('the handle is read as Node, then rendered as its estate: each parcel its own read (no headings_only), by the node\'s uuid',
+        JSON.stringify(fx.renders.slice(-2).map(r=>[r.kind,r.value,r.options]))===JSON.stringify([['parcel',{node:'[ap:ESTAT1]'},{headings_only:false,include_rows:true}],['estate',ESTATE_UUID,{}]]));
+      check('an estate that is all galleries opens straight away, its galleries\' groups in one sequence',chips()==='Opus 4|Fable 3|Astra 3|Opus 4|Fable 3|Astra 1'&&ps().currIndex===0);
+      shot('estate-open');
+      d.querySelectorAll('.glimpse-lb-chip')[3].click();await settle();
+      check('… the second gallery\'s live Opus too',ps().currIndex===10&&caption()==='o1'&&chipOn()===3);
+      w.history.back();await closed();
+      check('labelled Estate · ‹name›, with one tap to see the node itself',!g('estate').hidden&&g('estate-text').textContent==='🏛️ Estate · '+ESTATE_NAME+' · 2 parcels'&&
+        g('estate-toggle').textContent==='Show the node'&&api.state.held.label==='Estate · '+ESTATE_NAME&&g('images-text').textContent==='18 images · 6 groups');
+      g('estate-toggle').click();await until(()=>!api.state.busy&&api.state.held?.selection?.raw,'the node');await sleep(200);
+      check('the node itself: its two parcel lines as written, and one tap back',g('doc').textContent.includes('{"node": "[ap:PZNQ9J]"}')&&!d.querySelector('.pswp')&&
+        g('estate-text').textContent==='🏛️ This node is a named estate (its note lists 2 parcels)'&&g('estate-toggle').textContent==='Show the estate');
+      shot('estate-node');
+      g('estate-toggle').click();await opened();
+      check('… back to the estate (a new document: its gallery opens again)',api.state.held.selection.kind==='estate'&&fx.renders.at(-1).kind==='estate');
+      key('Escape');await closed();
+      // ================= the desktop View pane, 1400 px: the same estate, keys
+      frame.id='desktop-view-frame';frame.style.width='1400px';frame.style.height='900px';
+      delete window.opcViewImmersive;
+      await load();
+      check('the desktop embed',d.documentElement.dataset.viewEmbed==='desktop');
+      api.openHandle('[ap:ESTAT1]','node',{from:'outside'});await opened();
+      check('on the desktop the tapped estate opens straight away too, no headings_only sent',fx.renders.at(-1).kind==='estate'&&JSON.stringify(fx.renders.at(-1).options)==='{}'&&
+        chips()==='Opus 4|Fable 3|Astra 3|Opus 4|Fable 3|Astra 1');
+      for(let i=0;i<3;i++){key('PageDown');await settle();}
+      check('PageDown steps group by group into the second gallery\'s live lines',ps().currIndex===10&&chipOn()===3);
+      await until(()=>slideImg()?.complete,'desktop live image');
+      shot('estate-desktop');
+      key('Escape');await closed();
+      const cols=new Set([...g('doc').querySelectorAll('.glimpse-lb-sheet')[3].querySelectorAll('.glimpse-lb-tile')].map(t=>Math.round(t.getBoundingClientRect().left))).size;
+      check('the desktop contact sheet of the live Opus, several across; the estate line with its one tap',cols===4&&!g('estate').hidden&&g('estate-toggle').textContent==='Show the node');
+      soft('no page error ['+fx.errors.filter(e=>!/nope\.png|resource error/.test(e)).join('; ')+']',!fx.errors.filter(e=>!/nope\.png|resource error/.test(e)).length);
     }
   } catch(e) { if(!e.shot&&!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); if(e.shot)checks.push({name:e.message,passed:true}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

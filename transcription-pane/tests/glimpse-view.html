@@ -186,7 +186,8 @@
     g('spec-box').open=true;g('spec').value='{"tags":["opc-pane"],"root":"25a49a99"}';g('spec-render').click();await settled();
     check('a Parcel spec in JSON goes as its object',JSON.stringify(last())==='{"kind":"parcel","value":{"tags":["opc-pane"],"root":"25a49a99"},"options":{"headings_only":true,"include_rows":true}}');
     d.querySelector('[data-kind="estate"]').click();g('spec').value='[ap:ESTATE1]';g('spec-render').click();await settled();
-    check('an Estate handle goes as kind estate, exactly as typed',JSON.stringify(last())==='{"kind":"estate","value":"[ap:ESTATE1]","options":{"headings_only":true}}');
+    check('an Estate handle goes as kind estate, exactly as typed, each parcel keeping its own read (no headings_only unless ticked)',
+      JSON.stringify(last())==='{"kind":"estate","value":"[ap:ESTATE1]","options":{}}'&&!g('headings').checked);
     fx.renderReply=()=>({status:400,body:{schemaVersion:1,status:'request',error:'invalid JSON render specification'}});
     d.querySelector('[data-kind="parcel"]').click();g('spec').value='{"node": oops';g('spec-render').click();await settled();
     check('an odd spec is passed on as typed and the pane\'s refusal is shown, not a local one',last().value==='{"node": oops'&&g('error').textContent.includes(' · invalid JSON render specification\nStill showing the last successful: '));

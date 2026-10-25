@@ -14,8 +14,10 @@ const glimpseView = (() => {
     error: null, seq: 0, busy: false, find: {query: '', regex: null, error: '', count: 0, current: -1},
     painted: '', paintMs: 0, rest: null, total: 0, mountToken: null, catalog: null, rowsAll: false,
     // the rendered document's images (GlimpseLightbox.collect's groups), whether it is a gallery, what /api/files/meta said
-    // of each local path, and the open lightbox
-    images: null, imageOnly: false, imagesUnavailable: false, imageMeta: new Map(), lightbox: null};
+    // of each local path, and the open lightbox; its live gallery lines (folders, globs), what /api/files/list said of each,
+    // and the files a fresh listing already sized
+    images: null, imageOnly: false, imagesUnavailable: false, imageMeta: new Map(), lightbox: null,
+    live: [], listings: new Map(), listedNow: new Set()};
   let history = null;  // view-history.js, created at start
   const fmt = n => Number(n || 0).toLocaleString('en-US');
   const clock = iso => { const t = new Date(iso); return Number.isNaN(t.getTime()) ? String(iso) : t.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}); };
@@ -41,10 +43,17 @@ const glimpseView = (() => {
     if ($('archives').checked) o.include_archives = true;
     return o;
   }
-  // A parcel also asks for its row list (the daemon's rows and resolved spec, beside the same Markdown); an estate never.
-  function requestOptions(kind) { return kind === 'parcel' ? {...options(), include_rows: true} : options(); }
+  // A parcel also asks for its row list (the daemon's rows and resolved spec, beside the same Markdown); an estate never,
+  // and an estate sends headings_only only when Dan ticked it: each parcel keeps its own default read ({node} its body,
+  // {dock} headings), as the estate grammar defines.
+  function requestOptions(kind) {
+    if (kind === 'parcel') return {...options(), include_rows: true};
+    const o = options();
+    if (!o.headings_only) delete o.headings_only;
+    return o;
+  }
   function applied(o, archives = o.include_archives) {
-    const parts = [o.headings_only ? 'headings only' : 'full'];
+    const parts = [o.headings_only === undefined ? 'each parcel\'s own read' : o.headings_only ? 'headings only' : 'full'];
     if (o.recent) parts.push('recent ' + o.recent);
     if (dated(o.sort_by)) parts.push('by ' + o.sort_by + ', ' + (o.sort_direction === 'asc' ? 'oldest first' : 'newest first'));
     else if (o.sort_by === 'none') parts.push('document order');
@@ -61,9 +70,10 @@ const glimpseView = (() => {
     return count > 0 ? count : 0;
   }
   // A choice from the catalog, the handle presets or the spec box. Its default (compact for broad scopes on a
-  // phone, the body for a node or symbols) applies unless Headings only was set by hand; then it renders.
+  // phone, the body for a node or symbols, each parcel's own read for an estate) applies unless Headings only was set
+  // by hand; then it renders.
   function choose(selection) {
-    if (state.headingsChoice === null) $('headings').checked = narrowPage() && !selection.body;
+    if (state.headingsChoice === null) $('headings').checked = selection.kind !== 'estate' && narrowPage() && !selection.body;
     const done = render(selection);
     paintPickers();  // the chosen Dock or group is marked in its picker (a handle marks neither)
     return done;
@@ -72,7 +82,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The View page's one render request (a choice, an option, Full, Refresh, a row tap or the archives switch): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows, include_archives only when switched on (never the cache refresh); the newest request wins (an older reply is dropped), a success holds the exact Markdown with the daemon's rows, render spec, status lines (notices, shown as status, never in the Markdown) and how many archived subtrees were left out, from that one reply, and paints document and row list (an open lightbox closes first); a new document that is nothing but images opens straight into the lightbox (autoOpen; Refresh and option changes of a gallery already shown do not), a failure keeps the last document and list labelled last successful with the error in plain words.,
+  //   comment=The View page's one render request (a choice, an option, Full, Refresh, a row tap or the archives switch): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows, an estate with headings_only only when ticked, include_archives only when switched on (never the cache refresh); the newest request wins (an older reply is dropped); a handle read as Node whose note is wholly parcel lines (estateParcels) is rendered again as that named estate (estateSelection, Estate · ‹name›) unless Dan asked for the node itself; a success holds the exact Markdown with the daemon's rows, render spec, status lines (notices, shown as status, never in the Markdown) and how many archived subtrees were left out, from that one reply, and paints document and row list (an open lightbox closes first); a new document that is nothing but images (once its live folders are listed) opens straight into the lightbox (autoOpen; Refresh and option changes of a gallery already shown do not), a failure keeps the last document and list labelled last successful with the error in plain words.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     const seq = ++state.seq;
@@ -99,10 +109,22 @@ const glimpseView = (() => {
     held.view = selection.view || held.request.options || {};
     held.archives = held.request.options?.include_archives === true;
     held.archivesLeftOut = held.archives ? 0 : archivesLeftOut(data, held.notices);
+    // A handle read as Node that is a named estate shows that estate (its history entry keeps the node's own name); asked
+    // for the node itself (raw), it says it is one.
+    held.parcels = selection.bare && !selection.focus ? estateParcels(held) : 0;
+    if (held.parcels && !selection.raw) {
+      if (selection.entry) history?.rendered(selection.entry, held);
+      const shown = await render(estateSelection(selection, held, held.parcels));
+      if (shown || state.seq !== seq + 1 || !state.error) return shown;
+      // The estate itself could not be rendered: the node, with that error kept above it (its line offers the estate again)
+      const failed = state.error, again = await render({...selection, raw: true});
+      if (again && !state.error) { state.error = failed; showStatus(); }
+      return again;
+    }
     // The same gallery again (Refresh, the archives switch) stays on its contact sheet; a new one opens by itself.
     const shownAgain = state.held?.selection === selection && (state.images?.length || 0) > 0;
     state.held = held; state.error = null; state.busy = false;
-    if (selection.entry) history?.rendered(selection.entry, held);
+    if (selection.entry && !selection.estateOf) history?.rendered(selection.entry, held);
     if (data.markdown.length > 512 * 1024) { note('Painting ' + fmt(data.bytes) + ' bytes…'); await pause(); if (seq !== state.seq) return false; }
     note('');
     $('doc').dataset.busy = 'false'; $('rows').dataset.busy = 'false';
@@ -152,12 +174,15 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpsePaint,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paints the held Markdown through GlimpseMd.toHtml (Rendered, or Source with the shared find marks and count; a raw_text spec as plain text) and mounts that HTML from an inert parse: in Rendered its local image paths become /files/ URLs before any request, paragraphs of images become contact sheets and the images are collected in heading groups for the lightbox (prepareImages); a document past 200 top-level blocks mounts its first 200 with a counted Show all, never cutting the held Markdown. Returns the read of the images' sizes (readImageMeta; every path on a fresh reply, else only unknown ones). The row list is not repainted here (paintRows, once per reply).,
+  //   comment=Paints the held Markdown through GlimpseMd.toHtml (Rendered, or Source with the shared find marks and count; a raw_text spec as plain text) and mounts that HTML from an inert parse: in Rendered its local image paths become /files/ URLs before any request, live folder/glob lines are expanded from their listings, paragraphs of images become contact sheets and the images are collected in heading groups for the lightbox (prepareImages); a document past 200 top-level blocks mounts its first 200 with a counted Show all, never cutting the held Markdown. Then settleImages: the live lines listed (/api/files/list: all again on a fresh reply, else those not listed yet) and the document painted again if that changed it, then the images' sizes read (readImageMeta; every path a listing did not size on a fresh reply, else only unknown ones); returns that promise, its .listed once the listing is painted. The row list is not repainted here (paintRows, once per reply).,
   // ]
   function paintHeld(fresh = false) {
+    return paintDocument() ? settleImages(fresh) : Promise.resolve(false);
+  }
+  function paintDocument() {
     const held = state.held, doc = $('doc');
-    if (!held) return Promise.resolve(false);
-    if (!globalThis.GlimpseMd) { doc.textContent = 'Cannot paint: the shared renderer did not load (see above). Copy MD still copies the Markdown.'; showStatus(); return Promise.resolve(false); }
+    if (!held) return false;
+    if (!globalThis.GlimpseMd) { doc.textContent = 'Cannot paint: the shared renderer did not load (see above). Copy MD still copies the Markdown.'; showStatus(); return false; }
     const started = performance.now();
     const html = GlimpseMd.toHtml(held.markdown, {view: state.view, contentFormat: contentFormat(held), findRegex: state.find.regex,
       onSearchState: s => { state.find.count = s.count; state.find.current = s.current; }});
@@ -165,7 +190,22 @@ const glimpseView = (() => {
     mountHtml(html);
     state.paintMs = Math.round(performance.now() - started);
     showFind(); showStatus(); showImages();
-    return readImageMeta(fresh);
+    return true;
+  }
+  // After a paint: the live gallery lines listed (on a fresh reply every one again, a folder an agent has just added to;
+  // else only those not listed yet), the document painted again when that changed it (its scroll kept), then the sizes.
+  // The promise resolves with the size read; its .listed once the listing is painted.
+  function settleImages(fresh) {
+    const held = state.held, current = () => state.held === held;
+    if (fresh) state.listedNow = new Set();
+    const asked = (state.live || []).filter(path => fresh || !state.listings.has(path)).slice(0, 256);
+    const listed = (asked.length ? readListings(asked) : Promise.resolve(false)).then(changed => {
+      if (changed && current() && state.view === 'rendered') { const box = $('scroll'), top = box.scrollTop; paintDocument(); box.scrollTop = top; }
+      return changed;
+    });
+    const sized = listed.then(() => (current() ? readImageMeta(fresh) : false));
+    sized.listed = listed;
+    return sized;
   }
   function take(holder, count) {
     const part = document.createDocumentFragment(); let n = 0;
@@ -191,13 +231,18 @@ const glimpseView = (() => {
   const lightboxApi = () => globalThis.GlimpseLightbox || null;
   const filesUrl = path => '/files' + path.split('/').map(encodeURIComponent).join('/');
   // The whole document (the part past the 200-block bound included), before it goes live: local paths to /files/…,
-  // contact sheets, the heading groups, and whether it is nothing but images. Source and raw_text show no images.
+  // each live folder/glob line as the files it listed (a line not listed yet waits as its labelled tile), contact sheets,
+  // the heading groups, and whether it is nothing but images. Source and raw_text show no images.
   function prepareImages(holder) {
     const lb = lightboxApi();
-    state.images = null; state.imageOnly = false; state.imagesUnavailable = false;
+    state.images = null; state.imageOnly = false; state.imagesUnavailable = false; state.live = [];
     if (state.view !== 'rendered' || !state.held || contentFormat(state.held) !== 'markdown') return;
     if (!lb) { state.imagesUnavailable = !!holder.querySelector?.('img'); return; }
     lb.mapImages(holder, filesUrl);
+    if (typeof lb.livePaths === 'function') {
+      state.live = lb.livePaths(holder);
+      if (state.live.length) lb.expandLive(holder, path => state.listings.get(path) || null, filesUrl);
+    }
     lb.sheets(holder);
     state.images = lb.collect(holder);
     state.imageOnly = state.images.length > 0 && lb.imageOnly(holder);
@@ -210,13 +255,16 @@ const glimpseView = (() => {
     $('images').hidden = !count && !state.imagesUnavailable;
     $('images-open').hidden = !count;
     $('images-text').textContent = count ? fmt(count) + (count === 1 ? ' image' : ' images') + (groups > 1 ? ' · ' + fmt(groups) + ' groups' : '') : '';
-    $('images-note').textContent = state.imagesUnavailable ? '🖼️ The image lightbox did not load (/nexus-md/glimpse-lightbox.js): the pane server needs its restart once.' : '';
+    const cut = state.live.map(path => state.listings.get(path)).filter(Boolean), more = cut.some(listing => listing.truncated);
+    $('images-note').textContent = state.imagesUnavailable ? '🖼️ The image lightbox did not load (/nexus-md/glimpse-lightbox.js): the pane server needs its restart once.'
+      : more ? ' The folders and globs list ' + fmt(cut.reduce((n, l) => n + (l.total || l.files.length), 0)) + ' images; the first ' + fmt(cut.reduce((n, l) => n + l.files.length, 0)) + ' are shown.' : '';
   }
   // Each local image's existence and size (POST /api/files/meta, one call per document): sizes the lightbox before a
   // slide opens and turns a missing file into a labelled tile. A failed read leaves the lightbox to measure each image.
+  // On a fresh reply every path is read again, except the files its live listings have just sized.
   async function readImageMeta(all) {
     const paths = [...new Set((state.images || []).flatMap(group => group.images.map(image => image.path)).filter(Boolean))]
-      .filter(path => all || !state.imageMeta.has(path));
+      .filter(path => all ? !state.listedNow.has(path) : !state.imageMeta.has(path));
     if (!paths.length) return true;
     try {
       const response = await fetch('/api/files/meta', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({paths})});
@@ -230,10 +278,39 @@ const glimpseView = (() => {
     state.lightbox?.refresh();
     return true;
   }
-  // A new document that is nothing but images (a gallery) opens straight into the lightbox, once its sizes are in (or
-  // after a moment without them); Back then lands on its contact sheet. Not while this page is out of sight.
+  // @beacon[
+  //   id=opc-pane@glimpseReadListings,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Lists the document's live gallery lines (a folder ending in /, or a glob such as …/shots/*.png) in one POST /api/files/list: each line's listing is held by its path (the image files in the pane's natural name order, an empty list, or the error its tile shows; a pane server without the route says it needs its restart once), each listed file's row is its size for the lightbox; resolves whether what the document shows changed, so settleImages paints it again only then.,
+  // ]
+  async function readListings(paths) {
+    let rows = null, failure = '';
+    try {
+      const response = await fetch('/api/files/list', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({paths})});
+      const data = await response.json().catch(() => null);
+      if (response.ok && Array.isArray(data?.lists)) rows = data.lists;
+      else failure = response.status === 404 ? 'could not list it: the pane server needs its restart once' : 'could not list it: ' + (data?.error || 'HTTP ' + response.status);
+    } catch (e) { failure = 'could not list it: ' + e.message; }
+    let changed = false;
+    paths.forEach((path, i) => {
+      const row = rows ? rows.find(r => r?.path === path) || rows[i] : null;
+      const files = Array.isArray(row?.files) ? row.files.filter(f => f && typeof f.path === 'string') : [];
+      const listing = row ? {files, total: Number(row.total) || files.length, truncated: row.truncated === true, error: row.error || ''} : {files: [], total: 0, truncated: false, error: failure || 'could not list it'};
+      for (const file of files) { state.imageMeta.set(file.path, file); state.listedNow.add(file.path); }
+      const before = state.listings.get(path), names = l => l.files.map(f => f.path).join('\n') + '\n' + l.error;
+      if (!before || names(before) !== names(listing)) changed = true;
+      state.listings.set(path, listing);
+    });
+    return changed;
+  }
+  // A new document that is nothing but images (a gallery) opens straight into the lightbox, once its live folders are
+  // listed and its sizes are in (or after a moment without them); Back then lands on its contact sheet. Not while this
+  // page is out of sight.
   async function autoOpen(seq, sized) {
-    if (!state.imageOnly || state.view !== 'rendered') return false;
+    if (state.view !== 'rendered') return false;
+    await sized.listed;  // a live folder's images are part of what the gallery holds
+    if (seq !== state.seq || !state.imageOnly) return false;
     await Promise.race([sized, new Promise(resolve => setTimeout(resolve, 1500))]);
     const visible = !document.hidden && (document.documentElement?.clientHeight || 0) > 0;
     if (seq !== state.seq || !state.imageOnly || state.lightbox?.isOpen() || !visible) return false;
@@ -403,6 +480,13 @@ const glimpseView = (() => {
     $('arch').hidden = !(left || included);
     $('arch-text').textContent = included ? '📦 Archives included (read-only, marked 📦)' : '📦 ' + fmt(left) + ' archived subtree' + (left === 1 ? ' was' : 's were') + ' left out';
     $('arch-toggle').textContent = included ? 'Leave them out' : 'Include them';
+    // A named estate opened from its handle: what it is, and one tap to the node itself (or back to the estate)
+    const estate = held?.selection?.estateOf, rawEstate = held?.selection?.raw && held.parcels;
+    const parcels = n => fmt(n) + (n === 1 ? ' parcel' : ' parcels');
+    $('estate').hidden = !(estate || rawEstate);
+    $('estate-text').textContent = estate ? '🏛️ Estate · ' + estate.name + ' · ' + parcels(estate.parcels)
+      : rawEstate ? '🏛️ This node is a named estate (its note lists ' + parcels(held.parcels) + ')' : '';
+    $('estate-toggle').textContent = estate ? 'Show the node' : 'Show the estate';
     $('where').hidden = !nodeHandle();
     $('copy').disabled = !held;
     $('refresh').disabled = !state.current;
@@ -680,11 +764,13 @@ const glimpseView = (() => {
   // ---- the chooser: catalog picks render at once; a pasted handle reads as Node, Subtree or Dock; a spec is
   // sent as the Parcel or the Estate chosen here (never guessed)
   // One history entry on screen: a pick's own selection, or a handle read as Node, Subtree or Dock (into the handle box).
+  // A handle read as Node is bare: its node decides, so a named estate renders as that estate (render).
   function renderEntry(entry) {
     if (entry.selection) return choose({...entry.selection, entry: entry.id});
     const how = ['node', 'subtree', 'dock'].includes(entry.how) ? entry.how : 'node';
     state.how = how; $('handle').value = entry.handle; radio($('handle-form'), 'how', how);
-    return choose({label: {node: 'Node', subtree: 'Subtree', dock: 'Dock'}[how] + ' · ' + entry.handle, kind: 'parcel', value: {[how]: entry.handle}, body: how === 'node', entry: entry.id});
+    return choose({label: {node: 'Node', subtree: 'Subtree', dock: 'Dock'}[how] + ' · ' + entry.handle, kind: 'parcel', value: {[how]: entry.handle}, body: how === 'node',
+      entry: entry.id, ...(how === 'node' ? {bare: true} : {})});
   }
   // The handle box (a pasted handle): a fresh history rooted at it.
   function renderHandle() {
@@ -696,7 +782,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseOpenHandle,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…&turn=…): a fresh history rooted at it, read as Node unless told otherwise; origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket; {from:'outside', where, turn} for a conversation, turn being the conversation turn it was tapped in, which then roots the history; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead.,
+  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…&turn=…): a fresh history rooted at it, read as Node unless told otherwise (a node whose note lists parcels then renders as that named estate); origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket; {from:'outside', where, turn} for a conversation, turn being the conversation turn it was tapped in, which then roots the history; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead.,
   // ]
   function openHandle(handle, how = 'node', origin = null) {
     const h = String(handle || '').trim();
@@ -729,6 +815,113 @@ const glimpseView = (() => {
     const keys = Object.keys(value).filter(k => !['alias', 'title', 'root'].includes(k));
     return keys.length === 1 && (keys[0] === 'node' || keys[0] === 'symbols');
   }
+
+  // ---- named estates: a node whose note is wholly parcel lines (estates [ap:D2XQXO], skill [ap:CDE6YO] §8), recognised
+  // as the daemon's estate grammar recognises one parcel per line (glimpse_estate_payload's _parse_note_lines with
+  // simple_form's validity): blank lines are fine, a leading "↩ moved from" / "↩ derived from" provenance is inert, the
+  // note may be one fenced block or one whole JSON payload (a Saved-Tabs export); a bare name must be a slice group the
+  // catalog lists (else, without a catalog, the node stays a node). One other line, and it is a plain node: never the
+  // daemon's tolerant scan for JSON inside prose.
+  const PARCEL_FORMS = ['group', 'dock', 'tags', 'symbols', 'node', 'subtree'], BLOB_KEYS = ['kind', 'group_id', 'root_uuid', 'lightning', 'selection'];
+  const PARCEL_SETTINGS = ['roles', 'read', 'load', 'note', 'view', 'entries'], SPEC_KINDS = ['raw_root', 'slice', 'slice_override', 'lightning_rod'];
+  const PARCEL_HANDLE = /^(?:\[ap:[A-Za-z0-9]+\]|\[[0-9a-f]{8}(?:[0-9a-f-]*[0-9a-f])?\]|[0-9a-f]{8}(?:[0-9a-f-]*[0-9a-f])?)$/i;
+  const isObject = v => !!v && typeof v === 'object' && !Array.isArray(v), filled = v => typeof v === 'string' && !!v.trim();
+  function looseJson(text) {
+    try { return {ok: true, value: JSON.parse(text)}; } catch (_) { /* below */ }
+    if (text.includes('\u00a0')) { try { return {ok: true, value: JSON.parse(text.replace(/\u00a0/g, ' '))}; } catch (_) { /* not JSON */ } }
+    return {ok: false};
+  }
+  // A bare string: a handle (in a note it can only be a Dock; the daemon says so if it is not), else a slice-group name
+  // the catalog lists (its id, its whole name, or its short name after the last |); a path or URI is never a parcel.
+  function bareParcel(text, groups) {
+    const s = String(text).trim();
+    if (!s || s.includes('://') || /^[/~]/.test(s) || s.includes('\\')) return false;
+    if (PARCEL_HANDLE.test(s)) return true;
+    const low = s.toLowerCase(), short = name => String(name || '').split('|').pop().trim().toLowerCase();
+    return (groups || []).some(g => g.handle === s || String(g.name || '').trim().toLowerCase() === low || short(g.name) === low);
+  }
+  // One decoded entry, valid as the daemon's _coerce_entry takes it: a qualified parcel (short, or the long {ref, kind}),
+  // {lens}, a {spec} wrapper, a bare render_spec blob, or a string.
+  function parcelEntry(v, groups) {
+    if (typeof v === 'string') return bareParcel(v, groups);
+    if (!isObject(v)) return false;
+    const has = k => Object.prototype.hasOwnProperty.call(v, k), keys = Object.keys(v), kind = String(v.kind ?? '').trim().toLowerCase();
+    if (has('ref') || kind === 'file' || kind === 'uri') {
+      if (PARCEL_SETTINGS.some(has) || !['slice_group', 'dock', 'node'].includes(kind) || !filled(v.ref) || keys.some(k => !['ref', 'kind', 'how', 'descend', 'alias'].includes(k))) return false;
+      if (has('how') && (kind !== 'node' || !['note', 'subtree'].includes(String(v.how).trim().toLowerCase()))) return false;
+      return !has('descend') || kind === 'dock' && typeof v.descend === 'boolean';
+    }
+    if (has('lens')) return isObject(v.lens) && keys.every(k => ['lens', 'alias', 'title'].includes(k));
+    const forms = PARCEL_FORMS.filter(has);
+    if (has('descend') && !has('dock')) return false;
+    if (forms.length && BLOB_KEYS.some(has)) return false;
+    if (isObject(v.spec)) return true;
+    if (!forms.length) return SPEC_KINDS.includes(kind) || ['group_id', 'root_uuid', 'lightning', 'selection'].some(k => v[k] != null);
+    if (forms.length > 1 || PARCEL_SETTINGS.some(has)) return false;
+    const form = forms[0], value = v[form];
+    const allowed = form === 'group' ? ['group', 'alias', 'title', 'url'] : form === 'node' || form === 'subtree' ? [form, 'alias']
+      : form === 'dock' ? ['dock', 'alias', 'descend', 'recursive'] : [form, 'alias', 'root'];
+    if (keys.some(k => !allowed.includes(k))) return false;
+    if (form === 'tags' || form === 'symbols') return Array.isArray(value) && value.length > 0 && value.every(filled) && filled(v.root);
+    if (form === 'dock' && ['descend', 'recursive'].some(k => has(k) && typeof v[k] !== 'boolean')) return false;
+    return filled(value);
+  }
+  // How many parcels a note lists, or 0 when it is not wholly a named estate.
+  // @beacon[
+  //   id=opc-pane@glimpseEstateLines,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Whether a node's note is wholly a named estate, as the daemon's one-parcel-per-line grammar reads it: blank lines and a leading ↩ provenance skipped, one whole fenced block or one whole JSON payload (a Saved-Tabs export) allowed, then every line a parcel (a qualified short or long form, {lens}, {spec}, a render_spec blob, a handle, or a slice-group name the catalog lists; never a path or URI); returns the parcel count, 0 for a plain node (one other line is enough; no tolerant scan for JSON inside prose).,
+  // ]
+  function estateLines(note, groups) {
+    const lines = String(note || '').split(/\r?\n/);
+    let start = 0;
+    while (start < lines.length && (!lines[start].trim() || /^↩ (?:moved|derived) from /.test(lines[start]))) start++;
+    let text = lines.slice(start).join('\n').trim();
+    const fence = /^```[ \t]*[A-Za-z0-9_+.-]*[ \t]*\r?\n([\s\S]*?)```$/.exec(text);
+    if (fence) text = fence[1].trim();
+    if (!text) return 0;
+    const whole = looseJson(text);  // one JSON value, a pretty-printed payload (a Saved-Tabs export) included, is not lines
+    if (whole.ok && Array.isArray(whole.value)) return whole.value.length && whole.value.some(e => parcelEntry(e, groups)) ? whole.value.length : 0;
+    if (whole.ok && isObject(whole.value)) return parcelEntry(whole.value, groups) ? 1 : 0;
+    let count = 0;
+    for (const raw of text.split('\n')) {
+      const line = raw.trim();
+      if (!line) continue;
+      const json = looseJson(line);
+      if (!json.ok && /[{[]/.test(line) && !PARCEL_HANDLE.test(line)) return 0;  // braces that are not JSON: prose
+      if (Array.isArray(json.value) || !parcelEntry(json.ok ? json.value : line, groups)) return 0;
+      count++;
+    }
+    return count;
+  }
+  // The parcels a Node read's note lists (the reply is "# ‹its name›" then the note), or 0.
+  function estateParcels(held) {
+    const markdown = String(held?.markdown || ''), name = /^#[ \t][^\n]*(?:\n|$)/.exec(markdown);
+    return estateLines(name ? markdown.slice(name[0].length) : markdown, state.catalog?.groups || []);
+  }
+  // The estate a Node read named: the daemon's glimpse.estate on that node (its uuid, from the reply's row), labelled
+  // Estate · ‹its name›; the node read stays at hand for one tap back (estateOf.node).
+  // @beacon[
+  //   id=opc-pane@glimpseEstateSelection,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The re-render of a tapped or pasted handle whose Node read is a named estate (render calls it when estateParcels counts parcels and Dan did not ask for the node itself): kind estate on the node's uuid, so the daemon renders every parcel with its own default read (no headings_only unless ticked), labelled Estate · ‹the node's name› with the parcel count; the history entry keeps the node's name, and the estate line's one tap (toggleEstate) shows the raw node or comes back. A gallery estate opens straight into the lightbox like a gallery node.,
+  // ]
+  function estateSelection(node, held, parcels) {
+    const name = opcViewHistory.nameFrom(held) || node.value?.node || '';
+    const handle = held.rows?.[0]?.uuid || node.value?.node;
+    const {raw: _raw, ...plain} = node;
+    return {label: 'Estate · ' + name, kind: 'estate', value: handle, body: false, entry: node.entry,
+      estateOf: {node: plain, name, parcels, handle}};
+  }
+  // One tap: from the estate to the node itself (its note as written), or back.
+  function toggleEstate() {
+    const held = state.held, selection = held?.selection;
+    if (selection?.estateOf) return choose({...selection.estateOf.node, raw: true});
+    if (selection?.raw && held.parcels) return choose(estateSelection(selection, held, held.parcels));
+    return Promise.resolve(false);
+  }
   function renderSpec() {
     const text = $('spec').value.trim(), kind = state.specKind;
     if (!text) { note('Type a parcel or an estate first.'); return Promise.resolve(false); }
@@ -743,12 +936,13 @@ const glimpseView = (() => {
   // ---- where the node on screen lives: its ancestors, the daemon's node.ancestors chain (F3: H1 = the root, ⚓ ⭐ Ⓛ 🗺️ 📄
   // markers, the leaf UUID), painted by the shared renderer in a pop-up over View
   // The one node the document is about: a tapped row, else a Node / Subtree / Dock handle (picked, pasted or opened from
-  // outside, or a parcel naming one), else a formal spec's raw root; a slice group, a tag or symbol selection or an
-  // estate has none.
+  // outside, or a parcel naming one), else a formal spec's raw root, else a named estate's own node; a slice group, a tag
+  // or symbol selection or an estate typed as a spec has none.
   function nodeHandle(held = state.held) {
     const selection = held?.selection;
     if (!selection) return null;
     if (typeof selection.focus?.uuid === 'string' && selection.focus.uuid) return selection.focus.uuid;
+    if (selection.estateOf) return selection.estateOf.handle || null;  // a named estate shown: where its node lives
     const value = (selection.base || selection).value;
     if (!value || typeof value !== 'object' || Array.isArray(value) || selection.kind === 'estate') return null;
     for (const key of ['node', 'subtree', 'dock']) if (typeof value[key] === 'string' && value[key].trim()) return value[key].trim();
@@ -804,7 +998,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all, and the images (a tap on one opens the lightbox there, the 🖼️ chip at the first); a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first) and the named-estate line's one tap (the node itself, or back to the estate); a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -857,6 +1051,8 @@ const glimpseView = (() => {
     // Images: a tap on one (or its tile) opens the lightbox there, the chip at the first; a broken one becomes a labelled tile
     lightboxApi()?.wire($('doc'), {onOpen: index => openLightbox(index)});
     $('images-open').addEventListener('click', () => openLightbox(0));
+    // A named estate: one tap to the node itself, or back
+    $('estate-toggle').addEventListener('click', () => void toggleEstate());
     $('where').addEventListener('click', () => void showAncestors());
     $('anc-close').addEventListener('click', closeAncestors);
     $('anc-copy').addEventListener('click', copyAncestors);
@@ -875,7 +1071,7 @@ const glimpseView = (() => {
   }
   return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
-    nodeHandle, applySplits, openLightbox, history: () => history, BOUND, BATCH, ROW_BOUND};
+    nodeHandle, applySplits, openLightbox, toggleEstate, estateLines, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;
 globalThis.opcOpenInView = (handle, context) => glimpseView.openFromPage(handle, context);  // a handle tapped on this page: an entry, or a new root from the pop-up

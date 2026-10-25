@@ -1,4 +1,5 @@
-"""View's local files: GET|HEAD /files/… and POST /api/files/meta through the shared Handler guard, on scratch files."""
+"""View's local files: GET|HEAD /files/…, POST /api/files/meta and POST /api/files/list (live gallery folders and globs)
+through the shared Handler guard, on scratch files."""
 from email.utils import formatdate
 import http.client
 import json
@@ -55,7 +56,8 @@ def webp(kind, width, height):
     return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
 
 
-class FilesRouteTests(unittest.TestCase):
+class FilesHarness(unittest.TestCase):
+    """Scratch files and a real Handler on an ephemeral loopback port."""
     def setUp(self):
         # Scratch on the repository's own drive (/mnt/e/…), so E:/… names the same file.
         tmp = pathlib.Path(__file__).resolve().parents[2] / "tmp"
@@ -100,6 +102,8 @@ class FilesRouteTests(unittest.TestCase):
         code, headers, body = self.request("/api/files/meta", "POST", {"paths": paths}, **kwargs)
         return code, json.loads(body)
 
+
+class FilesRouteTests(FilesHarness):
     def test_get_streams_exact_bytes_with_revalidation_headers(self):
         code, headers, body = self.request(self.url(self.shot))
         self.assertEqual(code, 200)
@@ -225,7 +229,7 @@ class FilesRouteTests(unittest.TestCase):
         self.assertEqual(self.meta([])[1], {"schemaVersion": 1, "files": []})
         self.assertEqual(self.request("/api/files/meta")[0], 405)
         self.assertEqual(self.request("/api/files/meta?x=1", "POST", {"paths": []})[0], 400)
-        self.assertEqual(self.request("/api/files/list", "POST", {"paths": []})[0], 404)
+        self.assertEqual(self.request("/api/files/other", "POST", {"paths": []})[0], 404)
 
     @unittest.skipUnless((BAKEOFF / "card-dark.png").is_file(), "the bake-off screenshots are not on this machine")
     def test_meta_sizes_on_the_bakeoff_screenshots(self):
@@ -237,6 +241,122 @@ class FilesRouteTests(unittest.TestCase):
             self.assertEqual((result["files"][1]["width"], result["files"][1]["height"]), (600, 760))
         code, headers, body = self.request(self.url(BAKEOFF / "card-dark.png"))
         self.assertEqual((code, headers["Content-Type"], body[:8]), (200, "image/png", b"\x89PNG\r\n\x1a\n"))
+
+
+class FilesListTests(FilesHarness):
+    """POST /api/files/list: a live gallery line's folder or glob, expanded at render time (View's answer 5)."""
+    def setUp(self):
+        super().setUp()
+        self.live = self.shot.parent / "live"
+        (self.live / "sub").mkdir(parents=True)
+        for name in ("shot-10.png", "shot-2.png", "Shot-1.PNG", "b.jpg", "a.webp", "README.md", ".hidden.png", "notes.txt"):
+            (self.live / name).write_bytes(png(40, 25) if name.endswith(".png") or name.endswith(".PNG") else b"\xff\xd8x" if name == "b.jpg" else b"x")
+        (self.live / "sub" / "deep 1.png").write_bytes(png(12, 8))
+        (self.live / "folder.png").mkdir()  # a folder named like an image is not a file
+        (self.dir / "empty").mkdir()
+
+    def listing(self, paths, **kwargs):
+        code, headers, body = self.request("/api/files/list", "POST", {"paths": paths}, **kwargs)
+        return code, json.loads(body)
+
+    def names(self, row):
+        return [pathlib.Path(f["path"]).relative_to(self.live).as_posix() for f in row["files"]]
+
+    def test_a_folder_lists_its_own_images_in_natural_name_order(self):
+        code, result = self.listing([str(self.live) + "/"])
+        self.assertEqual(code, 200)
+        row = result["lists"][0]
+        self.assertEqual((row["path"], row["kind"], row["total"]), (str(self.live) + "/", "folder", 5))
+        self.assertEqual(self.names(row), ["a.webp", "b.jpg", "Shot-1.PNG", "shot-2.png", "shot-10.png"],
+                         "images only (no README, text, dot-file, sub-folder or folder named .png), shot-2 before shot-10, case folded")
+        first = next(f for f in row["files"] if f["path"].endswith("shot-2.png"))
+        self.assertEqual({k: first[k] for k in ("exists", "type", "width", "height")}, {"exists": True, "type": "image/png", "width": 40, "height": 25})
+        self.assertEqual(first["url"], "/files" + quote(first["path"]))
+        self.assertIn("/My%20Shots/live/", first["url"], "a space is %20 in each file's url")
+        self.assertNotIn("truncated", row)
+        # a folder named without its trailing slash is a folder too
+        self.assertEqual(self.names(self.listing([str(self.live)])[1]["lists"][0]), self.names(row))
+
+    def test_a_glob_lists_what_it_matches(self):
+        cases = {"*.png": ["shot-2.png", "shot-10.png"], "shot-?.png": ["shot-2.png"], "*": ["a.webp", "b.jpg", "Shot-1.PNG", "shot-2.png", "shot-10.png"],
+                 "**/*.png": ["shot-2.png", "shot-10.png", "sub/deep 1.png"], "*/*.png": ["sub/deep 1.png"]}
+        code, result = self.listing([str(self.live / pattern) for pattern in cases])
+        self.assertEqual(code, 200)
+        for (pattern, expected), row in zip(cases.items(), result["lists"]):
+            with self.subTest(pattern=pattern):
+                self.assertEqual((row["kind"], self.names(row), row["total"]), ("glob", expected, len(expected)))
+        # [ is literal (a folder name with brackets), never a character class
+        odd = self.dir / "run [1]"
+        odd.mkdir()
+        (odd / "x.png").write_bytes(png(2, 2))
+        (self.dir / "run 1").mkdir()
+        (self.dir / "run 1" / "y.png").write_bytes(png(2, 2))
+        row = self.listing([str(odd / "*.png")])[1]["lists"][0]
+        self.assertEqual([pathlib.Path(f["path"]).name for f in row["files"]], ["x.png"])
+
+    def test_empty_missing_and_wrong_paths_say_why_in_request_order(self):
+        missing = self.dir / "nope"
+        paths = [str(self.dir / "empty") + "/", str(self.dir / "empty" / "*.png"), str(missing) + "/", str(missing / "*.png"),
+                 str(self.shot) + "/", str(self.shot), "relative/shots/", str(self.live) + "/"]
+        code, result = self.listing(paths)
+        self.assertEqual(code, 200)
+        rows = result["lists"]
+        self.assertEqual([r["path"] for r in rows], paths, "each row names the path as sent")
+        self.assertEqual([(r.get("kind"), r["total"], r["files"]) for r in rows[:2]], [("folder", 0, []), ("glob", 0, [])], "empty is no error")
+        self.assertEqual([r.get("error") for r in rows[2:7]], ["no such folder: " + str(missing) + "/", "no such folder: " + str(missing),
+                                                               "not a folder: " + str(self.shot), "not a folder or a glob: " + str(self.shot),
+                                                               "not an absolute path"])
+        self.assertTrue(all(r["files"] == [] and r["total"] == 0 for r in rows[2:7]))
+        self.assertEqual(rows[7]["total"], 5, "a bad path never spoils the next one")
+
+    def test_drive_letter_form_lists_the_same_folder(self):
+        posix = str(self.live) + "/"
+        self.assertTrue(posix.startswith("/mnt/e/"), posix)
+        drive = "E:/" + posix[len("/mnt/e/"):]
+        code, result = self.listing([drive, drive + "*.png", "e:/" + posix[len("/mnt/e/"):]])
+        self.assertEqual(code, 200)
+        rows = result["lists"]
+        self.assertEqual(rows[0]["path"], drive, "the row names the path as sent")
+        self.assertEqual(self.names(rows[0]), ["a.webp", "b.jpg", "Shot-1.PNG", "shot-2.png", "shot-10.png"])
+        self.assertTrue(rows[0]["files"][0]["path"].startswith("/mnt/e/"), "each file as a WSL path, the one View maps to /files/")
+        self.assertEqual(self.names(rows[1]), ["shot-2.png", "shot-10.png"])
+        self.assertEqual(self.names(rows[2]), self.names(rows[0]))
+
+    def test_at_most_the_limit_files_a_call_the_cut_rows_say_truncated(self):
+        old = server.FILES_LIST_LIMIT
+        server.FILES_LIST_LIMIT = 3
+        try:
+            rows = self.listing([str(self.live) + "/", str(self.live / "*.png")])[1]["lists"]
+        finally:
+            server.FILES_LIST_LIMIT = old
+        self.assertEqual([(len(r["files"]), r["total"], r.get("truncated")) for r in rows], [(3, 5, True), (0, 2, True)])
+
+    def test_same_guard_and_a_strict_request(self):
+        serve = [("Tailscale-User-Login", LOGIN)]
+        self.assertEqual(self.listing([str(self.live) + "/"], headers=[("Sec-Fetch-Site", "cross-site")])[0], 403)
+        self.assertEqual(self.listing([str(self.live) + "/"], headers=[("Origin", "https://workflowy.com")])[0], 403)
+        self.assertEqual(self.listing([str(self.live) + "/"], headers=serve, host=AUTHORITY)[0], 403, "remote OFF")
+        config = self.dir / "pane-remote.json"
+        config.write_text(json.dumps({"origin": ORIGIN, "login": LOGIN}), encoding="utf-8")
+        self.httpd.remote_origin_policy = server.load_remote_policy(config)
+        code, result = self.listing([str(self.live) + "/"], headers=serve + [("Origin", ORIGIN)], host=AUTHORITY)
+        self.assertEqual((code, result["lists"][0]["total"]), (200, 5))
+        self.assertEqual(self.listing([str(self.live) + "/"], headers=[("Tailscale-User-Login", "someone@else.test")], host=AUTHORITY)[0], 403)
+        for data in ({}, {"paths": "x"}, {"paths": [1]}, {"paths": [""]}, {"paths": [], "extra": 1}, {"paths": ["/x/"] * (server.FILES_LIST_PATHS + 1)}):
+            with self.subTest(data=str(data)[:60]):
+                self.assertEqual(self.request("/api/files/list", "POST", data)[0], 400)
+        self.assertEqual(self.listing([])[1], {"schemaVersion": 1, "lists": []})
+        self.assertEqual(self.request("/api/files/list")[0], 405)
+        self.assertEqual(self.request("/api/files/list?x=1", "POST", {"paths": []})[0], 400)
+        self.assertEqual(self.request("/api/files/list", "OPTIONS")[0], 403)
+
+    @unittest.skipUnless((BAKEOFF / "card-dark.png").is_file(), "the bake-off screenshots are not on this machine")
+    def test_the_bakeoff_folder_lists_its_screenshots(self):
+        row = self.listing([str(BAKEOFF) + "/"])[1]["lists"][0]
+        names = [pathlib.Path(f["path"]).name for f in row["files"]]
+        self.assertEqual(len(names), len([p for p in BAKEOFF.iterdir() if p.suffix == ".png"]))
+        self.assertIn("card-dark.png", names)
+        self.assertTrue(all((f["width"], f["height"]) == (1500, 950) for f in row["files"] if f["path"].endswith("card-dark.png")))
 
 
 class NexusLightboxAssetTests(unittest.TestCase):

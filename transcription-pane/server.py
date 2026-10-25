@@ -36,6 +36,7 @@ import copy
 import datetime
 from email.header import decode_header, make_header
 from email.utils import formatdate, parsedate_to_datetime
+import glob
 import ipaddress
 import json
 import math
@@ -309,6 +310,11 @@ GLIMPSE_PAGES = ("glimpse.html", "glimpse.js", "glimpse.css")
 FILE_CHUNK = 256 * 1024          # /files/ streams in chunks, never a whole file in memory
 FILES_META_LIMIT = 4096          # paths per /api/files/meta call (one rendered document's images)
 FILES_META_BODY = 2 * 1024 * 1024
+FILES_LIST_PATHS = 256           # folder/glob lines per /api/files/list call (one rendered document's live gallery lines)
+FILES_LIST_LIMIT = 4096          # files listed per call, all its folders and globs together
+# What a live gallery line lists: the image files a browser shows (a folder's other files, its README say, are left out).
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".jfif", ".pjpeg", ".gif", ".webp", ".avif", ".apng", ".svg", ".bmp", ".ico",
+                  ".heic", ".heif", ".tif", ".tiff")
 _image_sizes: dict = {}          # (path, mtime_ns, size) -> (width, height) | None, read once per file version
 
 
@@ -438,6 +444,44 @@ def file_meta(path: str) -> dict:
     if size and size[0] > 0 and size[1] > 0:
         entry.update(width=size[0], height=size[1])
     return entry
+
+
+def natural_key(text: str):
+    """Names as people read them: digit runs compare as numbers (shot-2 before shot-10), letters case-folded; exact ties
+    then by the name as written."""
+    parts = [part for part in re.split(r"([0-9]+)", text) if part]
+    return [(0, int(part)) if part[0] in "0123456789" else (1, part.casefold()) for part in parts], text
+
+
+# @beacon[
+#   id=opc-pane@list_images,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The files one live gallery line names: the images directly in a folder (a path ending in /, or naming a folder), or every image a glob matches (* and ? in any segment, ** across folders, [ literal), dot-files left out, in natural name order (shot-2 before shot-10; a glob's by whole path, so by folder); no folder allowlist. Raises ValueError naming why (no such folder, not a folder, not readable, not a folder or a glob).,
+# ]
+def list_images(path: str):
+    """(kind, paths) for a folder or glob path; ValueError with the reason a gallery tile shows."""
+    image = lambda name: not name.startswith(".") and name.lower().endswith(IMAGE_SUFFIXES)
+    if "*" in path or "?" in path:
+        segments = path.split("/")
+        fixed = next(i for i, segment in enumerate(segments) if "*" in segment or "?" in segment)
+        base = "/".join(segments[:fixed]) or "/"
+        if not os.path.isdir(base):
+            raise ValueError(("no such folder: " if not os.path.exists(base) else "not a folder: ") + base)
+        found = [p for p in glob.glob(path.replace("[", "[[]"), recursive=True) if image(os.path.basename(p)) and os.path.isfile(p)]
+        return "glob", sorted(found, key=natural_key)
+    if not path.endswith("/") and not os.path.isdir(path):
+        raise ValueError(("not a folder or a glob: " if os.path.exists(path) else "no such folder: ") + path)
+    try:
+        with os.scandir(path) as entries:
+            found = [entry.path for entry in entries if image(entry.name) and entry.is_file()]
+    except FileNotFoundError:
+        raise ValueError("no such folder: " + path) from None
+    except NotADirectoryError:
+        raise ValueError("not a folder: " + path.rstrip("/")) from None
+    except OSError as error:
+        raise ValueError("not readable: " + path + (" (" + error.strerror + ")" if error.strerror else "")) from None
+    return "folder", sorted(found, key=lambda p: natural_key(os.path.basename(p)))
 NO_GLIMPSE_TAB = ("Open a Workflowy tab with the NEXUS extension on the PC; groups/Docks/symbols need its settings. "
                   "Raw node/subtree works without it.")
 
@@ -2246,20 +2290,22 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._files_api_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=POST /api/files/meta {paths: up to 4096 absolute paths (/mnt/…, or X:/…)} behind the /files/ guard: one file_meta row per path in order (path as sent, its /files/ url, exists, bytes, mtime, type, width and height from the header, or the error: no such file, is a directory, not readable), so View sizes the lightbox before a slide opens and shows a missing file as a labelled tile.,
+    #   comment=POST /api/files/meta {paths: up to 4096 absolute paths (/mnt/…, or X:/…)} behind the /files/ guard: one file_meta row per path in order (path as sent, its /files/ url, exists, bytes, mtime, type, width and height from the header, or the error: no such file, is a directory, not readable), so View sizes the lightbox before a slide opens and shows a missing file as a labelled tile; POST /api/files/list (the live gallery lines' folders and globs) goes to _files_list_route behind the same guard.,
     # ]
     def _files_api_route(self, path, query):
         try:
             self._claude_origin()
-            if path != "/api/files/meta":
+            if path not in ("/api/files/meta", "/api/files/list"):
                 raise ToolError(404, "unknown files route")
             if self.command != "POST":
-                raise ToolError(405, "files meta is POST only")
+                raise ToolError(405, "files routes are POST only")
             if query:
                 raise ToolError(400, "files routes take no query parameters")
             if self.headers.get_content_type() != "application/json":
                 raise ToolError(400, "files POST requires application/json")
             data = self._bounded_json(FILES_META_BODY)
+            if path == "/api/files/list":
+                return self._files_list_route(data)
             paths = data.get("paths") if isinstance(data, dict) and set(data) == {"paths"} else None
             if not isinstance(paths, list) or len(paths) > FILES_META_LIMIT or not all(isinstance(p, str) and p for p in paths):
                 raise ToolError(400, f"meta takes paths: a list of up to {FILES_META_LIMIT} absolute paths")
@@ -2276,6 +2322,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
         except ToolError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": "request", "error": str(error)})
+
+    # @beacon[
+    #   id=opc-pane@Handler._files_list_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=POST /api/files/list {paths: up to 256 folder or glob paths (/mnt/…/shots/, …/*.png, or X:/…)}, behind the /files/ guard (_files_api_route): one row per path in order (path as sent, kind folder|glob, total, the image files list_images finds in natural name order as file_meta rows with their /files/ url and size, or the error a tile shows: no such folder, not a folder, not readable); at most 4096 files a call, a cut-off row says truncated. View expands a live gallery line with it at render time; no folder allowlist.,
+    # ]
+    def _files_list_route(self, data):
+        paths = data.get("paths") if isinstance(data, dict) and set(data) == {"paths"} else None
+        if not isinstance(paths, list) or len(paths) > FILES_LIST_PATHS or not all(isinstance(p, str) and p for p in paths):
+            raise ToolError(400, f"list takes paths: a list of up to {FILES_LIST_PATHS} folder or glob paths")
+        budget, lists = FILES_LIST_LIMIT, []
+        for raw in paths:
+            try:
+                kind, found = list_images(files_path(raw, encoded=False))
+            except ValueError as error:
+                lists.append({"path": raw, "files": [], "total": 0, "error": str(error)})
+                continue
+            shown = found[:budget]
+            budget -= len(shown)
+            row = {"path": raw, "kind": kind, "total": len(found), "files": [file_meta(p) for p in shown]}
+            if len(shown) < len(found):
+                row["truncated"] = True
+            lists.append(row)
+        return self._glimpse_json(200, {"schemaVersion": 1, "lists": lists})
 
     def _dispatch(self):
         parsed = urlsplit(self.path)

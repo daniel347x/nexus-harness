@@ -38,10 +38,10 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,list}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;
-  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],meta:[],lb:[]},pending=[];
+  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],meta:[],list:[],lb:[]},pending=[];
   // The Dock list's re-read (the full-screen picker's switches) and the ancestors read: replies the test controls.
   let docksReply=body=>({status:200,body:{schemaVersion:1,...body,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views Dock',favorite:true,local:false,depth:0},
     {handle:'loc-1',name:'Local child',favorite:false,local:true,depth:1},{handle:'all-1',name:'Plain Dock',favorite:false,local:false,depth:0}],errors:[]}});
@@ -57,6 +57,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     if(url==='/api/glimpse/docks'){const body=JSON.parse(options.body);log.docks.push(body);const r=await docksReply(body);return respond(r.status,r.body);}
     if(url==='/api/glimpse/ancestors'){const body=JSON.parse(options.body);log.ancestors.push(body);const r=await ancestorsReply(body);return respond(r.status,r.body);}
     if(url==='/api/files/meta'){const body=JSON.parse(options.body);log.meta.push(body);const r=meta?meta(body):{status:200,body:{schemaVersion:1,files:body.paths.map(path=>({path,exists:true,width:1500,height:950}))}};return respond(r.status,r.body);}
+    if(url==='/api/files/list'){const body=JSON.parse(options.body);log.list.push(body);if(!list)throw new Error('unexpected listing');const r=await list(body);return respond(r.status,r.body);}
     if(String(url).startsWith('/nexus-md/'))return respond(404,{schemaVersion:1,status:'request',error:'Missing NEXUS asset glimpse-md-render.js in checkout /x; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane'});
     throw new Error('unexpected request '+url);
   };
@@ -122,7 +123,8 @@ test('the spec box sends Parcel or Estate as chosen, never guessed; odd specs pa
   p.el('g-spec').value='opc · pane slice group';p.el('g-spec-render').click();await flush();
   assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":"opc · pane slice group","options":{"headings_only":true,"include_rows":true}}');
   as('estate');p.el('g-spec').value='[ap:ESTATE1]';p.el('g-spec-render').click();await flush();
-  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"estate","value":"[ap:ESTATE1]","options":{"headings_only":true}}');
+  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"estate","value":"[ap:ESTATE1]","options":{}}','an estate keeps each parcel\'s own read, even on a phone');
+  assert.equal(p.el('g-headings').checked,false);
   as('parcel');p.el('g-spec').value='{"node": oops';p.el('g-spec-render').click();await flush();
   assert.equal(p.log.renders.at(-1).value,'{"node": oops');
 });
@@ -812,13 +814,17 @@ test('the page carries the dividers, the archives switch and line, both sheets a
 });
 
 // ---- images: the lightbox module (a recording stand-in here; glimpse-lightbox.html runs the real one with PhotoSwipe)
-function lightboxStub({imageOnly=true,groups}={}){
+function lightboxStub({imageOnly=true,groups,live=[]}={}){
   const two=groups||[{label:'Opus',heading:'Opus · O',images:[{path:'/mnt/e/o/a.png',src:'/mnt/e/o/a.png',mapped:'/files/mnt/e/o/a.png'},{path:'/mnt/e/o/b.png'}]},
     {label:'Fable',heading:'Fable · F',images:[{path:'/mnt/e/f/c.png'},{src:'https://e.com/r.png',mapped:'https://e.com/r.png',path:null}]}];
   return log=>Object.freeze({
     mapImages:(root,mapSrc)=>{log.lb.push(['map',mapSrc('/mnt/e/My Shots/a#1?.png')]);return 1;},
+    // live lines: the folders/globs this document names; expanded, their listed files join a group of their own
+    livePaths:()=>[...live],
+    expandLive:(root,lookup)=>{const got=live.map(p=>lookup(p));log.lb.push(['expand',got.map(l=>l?(l.error?'error: '+l.error:l.files.length):null)]);
+      log.listed=got.every(l=>l&&!l.error)?got.flatMap(l=>l.files.map(f=>f.path)):null;return 0;},
     sheets:()=>{log.lb.push(['sheets']);return 1;},
-    collect:()=>{log.lb.push(['collect']);return JSON.parse(JSON.stringify(two));},
+    collect:()=>{log.lb.push(['collect']);const out=JSON.parse(JSON.stringify(two));if(live.length&&log.listed)out.push({label:'Shots',heading:'Shots',images:log.listed.map(path=>({path}))});return out;},
     imageOnly:()=>imageOnly,
     applySizes:(root,lookup)=>log.lb.push(['sizes',lookup('/mnt/e/o/a.png')?.width??null]),
     wire:(container,options)=>{log.lb.push(['wire',container.id]);log.onOpen=options.onOpen;},
@@ -873,4 +879,142 @@ test('a failed meta read still opens the gallery (each image measured once loade
   hidden.el('g-handle').value='[ap:PZNQ9J]';hidden.el('g-handle-form').fire('submit');await flush();await flush();
   assert.equal(hidden.log.lb.filter(e=>e[0]==='open').length,0);
   assert.equal(hidden.el('g-images').hidden,false,'the chip still offers it');
+});
+
+// ---- live gallery lines (answer 5): a folder or glob listed through /api/files/list at render time
+const listedFiles={'/mnt/e/shots/':['/mnt/e/shots/s1.png','/mnt/e/shots/s2.png'],'/mnt/e/f/*.png':['/mnt/e/f/g1.png']};
+const listReply=(files=listedFiles)=>body=>({status:200,body:{schemaVersion:1,lists:body.paths.map(path=>({path,kind:path.endsWith('/')?'folder':'glob',
+  total:(files[path]||[]).length,files:(files[path]||[]).map(f=>({path:f,url:'/files'+f,exists:true,width:800,height:600}))}))}});
+test('a live folder: one listing per document, painted again with its files, sized by the listing; the gallery opens once they are in',async()=>{
+  let files=listedFiles;
+  const p=page({lightbox:lightboxStub({live:['/mnt/e/shots/','/mnt/e/f/*.png']}),embedded:true,narrow:true,around:{opcViewImmersive:()=>{}},list:body=>listReply(files)(body)});await flush();
+  p.el('g-handle').value='[ap:LIVE01]';p.el('g-handle-form').fire('submit');await flush();await flush();await flush();
+  assert.deepEqual(p.log.list,[{paths:['/mnt/e/shots/','/mnt/e/f/*.png']}],'one call for every live line of the document');
+  assert.deepEqual(p.log.lb.filter(e=>e[0]==='expand'),[['expand',[null,null]],['expand',[2,1]]],'painted first with its tiles waiting, then with the listed files');
+  assert.equal(p.log.toHtml.length,2);
+  assert.deepEqual(p.log.meta,[{paths:['/mnt/e/o/a.png','/mnt/e/o/b.png','/mnt/e/f/c.png']}],'the listed files are already sized: never read twice');
+  const order=p.log.lb.map(e=>e[0]),opened=order.indexOf('open');
+  assert.ok(opened>order.lastIndexOf('expand'),'the gallery opened only once its folders were listed');
+  assert.equal(p.el('g-images-text').textContent,'7 images · 3 groups');
+  assert.equal(p.api.state.imageMeta.get('/mnt/e/shots/s1.png').width,800);
+  p.log.controller.close();
+  // Refresh lists again (a folder an agent has added to): the same files paint nothing more; new ones repaint
+  p.el('g-refresh').click();await flush();await flush();await flush();
+  assert.equal(p.log.list.length,2);assert.equal(p.log.toHtml.length,3,'the same listing: no second paint');
+  files={...listedFiles,'/mnt/e/shots/':[...listedFiles['/mnt/e/shots/'],'/mnt/e/shots/s3.png']};
+  p.el('g-refresh').click();await flush();await flush();await flush();
+  assert.equal(p.log.list.length,3);assert.equal(p.log.toHtml.length,5,'a new file: painted again');
+  assert.deepEqual(p.log.lb.filter(e=>e[0]==='expand').at(-1),['expand',[3,1]]);
+  assert.equal(p.log.lb.filter(e=>e[0]==='open').length,1,'Refresh never reopens it');
+  // Source and back: no listing again, the held listings expand at once
+  p.el('g-source').click();await flush();p.el('g-rendered').click();await flush();
+  assert.equal(p.log.list.length,3);assert.deepEqual(p.log.lb.filter(e=>e[0]==='expand').at(-1),['expand',[3,1]]);
+});
+
+test('a live line a pane server cannot list yet (404) says so on its tile; nothing opens by itself without its images',async()=>{
+  const p=page({lightbox:lightboxStub({live:['/mnt/e/shots/'],groups:[]}),list:()=>({status:404,body:{error:'unknown files route'}})});await flush();
+  p.el('g-handle').value='[ap:LIVE01]';p.el('g-handle-form').fire('submit');await flush();await flush();await flush();
+  assert.deepEqual(p.log.lb.filter(e=>e[0]==='expand').at(-1),['expand',['error: could not list it: the pane server needs its restart once']]);
+  assert.equal(p.log.lb.filter(e=>e[0]==='open').length,0);
+  assert.equal(p.api.state.listings.get('/mnt/e/shots/').files.length,0);
+});
+
+// ---- named estates (answer 3): a tapped or pasted handle whose note lists parcels renders as that estate
+const ESTATE_UUID='5e7a7e00-0000-4000-8000-000000000001',ESTATE_NAME='[ap:ESTAT1] 🏛️ Bake-off estate #gallery';
+function estateReplies(p,note='{"node": "[ap:GAL001]"}\n\n{"dock": "[ap:DOCK01]"}'){
+  p.setReply(body=>{
+    if(body.kind==='estate')return {status:200,body:{schemaVersion:1,markdown:'# 🏛️ ESTATE · '+ESTATE_NAME+'\n\n# 📄 [1] [ap:GAL001]\n',bytes:40,renderedAt:'2026-10-24T09:00:00Z',request:body}};
+    const v=body.value,md=(v.node||v.subtree)==='[ap:ESTAT1]'?'# '+ESTATE_NAME+'\n\n'+note:'# [ap:PLAIN1] Notes\n\nJust prose about {"node": "[ap:GAL001]"} and more.';
+    return {status:200,body:{schemaVersion:1,markdown:md,bytes:md.length,renderedAt:'2026-10-24T09:00:00Z',request:body,
+      rows:[{uuid:ESTATE_UUID,depth:0,name:md.slice(2,md.indexOf('\n')),ancestor_path:[],occurrence:0}],render_spec:{kind:'lightning_rod',root_uuid:ESTATE_UUID}}};
+  });
+}
+test('estateLines: the estate grammar\'s one parcel per line (blank lines fine); one other line and it is a plain node',async()=>{
+  const p=page();await flush();
+  const groups=[{handle:'grp-1',name:'opc pane'},{handle:'grp-2',name:'Onboarding | Pipeline'}],n=note=>p.api.estateLines(note,groups);
+  const estates=[['{"node": "[ap:G1]"}\n{"node": "[ap:G2]"}',2],['\n{"dock": "[ap:D1]", "descend": true}\n\n{"subtree": "3f3754e2"}\n',2],
+    ['{"tags": ["x", "y"], "root": "[ap:R1]"}',1],['{"symbols": ["fn"], "root": "7834ca3d"}',1],['{"ref": "[ap:P1]", "kind": "node", "how": "subtree"}',1],
+    ['{"ref": "opc pane", "kind": "slice_group"}',1],['{"lens": {"kind": "group", "group_handle": "x"}, "alias": "L"}',1],
+    ['{"alias": "Tab", "spec": {"kind": "raw_root", "root_uuid": "x"}}',1],['{"kind": "lightning_rod", "root_uuid": "abc"}',1],
+    ['opc pane\n"Pipeline"\n[ap:DOCK01]\n3f3754e2\ngrp-2',5],['↩ moved from Inbox (abcd1234) · 2026-10-01\n\n{"node": "[ap:G1]"}',1],
+    ['```json\n{"node": "[ap:G1]"}\n{"group": "opc pane"}\n```',2],['[\n  {"alias": "A", "spec": {"kind": "raw_root", "root_uuid": "x"}},\n  {"group": "opc pane"}\n]',2],
+    ['{"node":\u00a0"[ap:G1]"}',1],['{"dock": "[ap:D1]", "recursive": false, "alias": "D"}',1]];
+  for(const [note,count] of estates)assert.equal(n(note),count,note);
+  const plain=['','  \n ','Hello world','opc pane\nsome prose here','See {"node": "[ap:G1]"} for the gallery','{"node": "[ap:G1]"}\nand a sentence',
+    '![shot](/mnt/e/x.png)','/mnt/e/x/shots/','https://example.com/a','{"node": ""}','{"node": "[ap:G1]", "roles": ["recon"]}','{"dock": "x", "descend": "yes"}',
+    '{"node": "a", "dock": "b"}','{"node": "x", "kind": "raw_root"}','{"ref": "E:\\\\x", "kind": "file"}','{"tags": [], "root": "r"}','{"foo": 1}','20261022',
+    '```\n{"node": "[ap:G1]"}\n```\nThen prose','[1, 2]','{"subtree": "x", "descend": true}','{"ref": "x", "kind": "node", "descend": true}'];
+  for(const note of plain)assert.equal(n(note),0,JSON.stringify(note));
+  assert.equal(p.api.estateLines('opc pane',[]),0,'a bare name without the catalog stays a plain node');
+});
+
+test('a tapped handle whose note lists parcels renders as that estate (each parcel its own read); one tap shows the node, one tap back',async()=>{
+  const p=page();await flush();estateReplies(p);
+  p.api.openHandle('[ap:ESTAT1]','node',{from:'outside',where:'Chat'});await flush();await flush();
+  assert.deepEqual(p.log.renders.map(r=>[r.kind,JSON.stringify(r.value),JSON.stringify(r.options)]),[
+    ['parcel','{"node":"[ap:ESTAT1]"}','{"headings_only":false,"include_rows":true}'],['estate',JSON.stringify(ESTATE_UUID),'{}']]);
+  assert.equal(p.api.state.held.label,'Estate · '+ESTATE_NAME);
+  assert.equal(p.el('g-estate').hidden,false);
+  assert.equal(p.el('g-estate-text').textContent,'🏛️ Estate · '+ESTATE_NAME+' · 2 parcels');
+  assert.equal(p.el('g-estate-toggle').textContent,'Show the node');
+  assert.equal(p.api.history().current().name,ESTATE_NAME,'the history entry keeps the node\'s own name');
+  assert.equal(p.el('g-rows-box').hidden,true,'an estate has no row list');
+  assert.equal(p.api.nodeHandle(),ESTATE_UUID,'where: the estate\'s own node');
+  assert.match(p.el('g-asof').textContent,/ · each parcel's own read · /);
+  assert.equal(p.el('g-compact').hidden,true);
+  p.el('g-estate-toggle').click();await flush();
+  assert.deepEqual([p.log.renders.length,p.log.renders[2].kind,JSON.stringify(p.log.renders[2].value)],[3,'parcel','{"node":"[ap:ESTAT1]"}'],'the node itself, its note as written');
+  assert.equal(p.el('g-estate-text').textContent,'🏛️ This node is a named estate (its note lists 2 parcels)');
+  assert.equal(p.el('g-estate-toggle').textContent,'Show the estate');
+  p.el('g-refresh').click();await flush();
+  assert.deepEqual([p.log.renders.length,p.log.renders[3].kind],[4,'parcel'],'Refresh keeps the node');
+  p.el('g-estate-toggle').click();await flush();
+  assert.deepEqual([p.log.renders.length,p.log.renders[4].kind,p.log.renders[4].value],[5,'estate',ESTATE_UUID],'back to the estate in one request');
+  p.el('g-refresh').click();await flush();
+  assert.deepEqual([p.log.renders.length,p.log.renders[5].kind],[6,'estate'],'Refresh of the estate is the estate again');
+  // history: back to it later reads the node, then shows the estate again
+  await p.api.history().go(0);await flush();
+  assert.deepEqual(p.log.renders.slice(6).map(r=>r.kind),['parcel','estate']);
+});
+
+test('estate options: headings_only only when ticked by hand; a plain note, a typed {node} parcel and a Subtree read are never estates',async()=>{
+  const desk=page({narrow:false});await flush();estateReplies(desk);
+  desk.el('g-handle').value='[ap:ESTAT1]';desk.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.deepEqual(desk.log.renders.at(-1).options,{},'the desktop sends no headings_only for an estate either');
+  desk.el('g-headings').checked=true;desk.el('g-headings').fire('change');await flush();
+  assert.deepEqual([desk.log.renders.at(-1).kind,desk.log.renders.at(-1).options],['estate',{headings_only:true}],'ticked: the call overrides every parcel');
+  assert.equal(desk.el('g-compact').hidden,false);
+  desk.el('g-headings').checked=false;desk.el('g-headings').fire('change');await flush();
+  assert.deepEqual(desk.log.renders.at(-1).options,{},'unticked: each parcel\'s own read again');
+  const p=page();await flush();estateReplies(p);
+  p.el('g-handle').value='[ap:PLAIN1]';p.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.equal(p.log.renders.length,1,'prose with JSON inside is a plain node');assert.equal(p.el('g-estate').hidden,true);
+  const seg=p.el('g-spec-box').querySelector('.g-seg');seg.fire('click',{target:{closest:()=>({dataset:{kind:'parcel'}})}});
+  p.el('g-spec').value='{"node": "[ap:ESTAT1]"}';p.el('g-spec-render').click();await flush();await flush();
+  assert.deepEqual([p.log.renders.length,p.log.renders.at(-1).kind],[2,'parcel'],'{node} asks for the node on its own');
+  assert.equal(p.el('g-estate').hidden,true);
+  p.el('g-handle').value='[ap:ESTAT1]';p.el('g-handle-form').querySelector('.g-seg').fire('click',{target:{closest:()=>({dataset:{how:'subtree'}})}});
+  p.el('g-handle-form').fire('submit');await flush();await flush();
+  assert.deepEqual([p.log.renders.length,JSON.stringify(p.log.renders.at(-1).value)],[3,'{"subtree":"[ap:ESTAT1]"}']);
+});
+
+test('an estate of galleries opens straight into the lightbox as a gallery node does',async()=>{
+  const p=page({lightbox:lightboxStub(),embedded:true,around:{opcViewImmersive:()=>{}}});await flush();estateReplies(p);
+  p.api.openHandle('[ap:ESTAT1]','node',{from:'outside'});await flush();await flush();await flush();
+  assert.equal(p.api.state.held.selection.kind,'estate');
+  assert.deepEqual(p.log.lb.filter(e=>e[0]==='open'),[['open',0,2,1500]]);
+});
+
+test('an estate that cannot be rendered at all shows the node itself, the estate\'s error above it, and offers the estate again',async()=>{
+  const p=page();await flush();let fail=true;
+  // the daemon refuses the whole estate (every parcel failed) until fail is cleared
+  estateReplies({setReply:f=>p.setReply(body=>body.kind==='estate'&&fail?{status:502,body:{schemaVersion:1,status:'daemon',error:'Open a Workflowy tab with the NEXUS extension on the PC'}}:f(body))});
+  p.api.openHandle('[ap:ESTAT1]','node',{from:'outside'});await flush();await flush();await flush();
+  assert.deepEqual(p.log.renders.map(r=>r.kind),['parcel','estate','parcel']);
+  assert.equal(p.api.state.held.selection.raw,true);
+  assert.equal(p.el('g-error').hidden,false);
+  assert.match(p.el('g-error').textContent,/^⚠ Estate · \[ap:ESTAT1\] 🏛️ Bake-off estate #gallery · Open a Workflowy tab/);
+  assert.equal(p.el('g-estate-toggle').textContent,'Show the estate');
+  fail=false;p.el('g-estate-toggle').click();await flush();
+  assert.deepEqual([p.log.renders.at(-1).kind,p.el('g-error').hidden,p.el('g-estate-toggle').textContent],['estate',true,'Show the node']);
 });
