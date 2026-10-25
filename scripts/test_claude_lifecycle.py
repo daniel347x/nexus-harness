@@ -120,8 +120,54 @@ def test_real_launch_from_parent_claude_context_reaches_native_proof_collection(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('resume', [False, True], ids=['current-generation', 'inherited-incident'])
+def test_open_escalation_does_not_pin_idle_process(tmp_path, resume):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            incident = host.supervisor.incident(session.record, 'unknown', 'escalate',
+                detail={'reason': 'an old diagnostic still needs review'}, attention=True)
+            incident_before = copy.deepcopy(incident)
+            iid = incident['incident_id']
+            session.update()
+            if resume:
+                # Like Manager-Session-208: the incident belongs to an earlier process,
+                # but stays pending after a deliberate same-conversation reconnect.
+                await host.dispatch({'method': 'close_input', 'params': {
+                    'execution_id': session.sid, 'generation': session.generation}})
+                await until(lambda: session.record.get('owner') == 'gone')
+                await host.reconnect(execution_id=session.sid, generation=session.generation)
+                session = host.sessions[session.sid]
+                await until(lambda: session.record.get('native_session_state') == 'idle' and
+                    session.record.get('background_level_known') and
+                    not session.record.get('setting_control_pending'))
+                assert session.generation > incident['generation']
+            assert session.record['pending_escalations'] == [iid]
+            assert settlement_blockers(session.record, require_native=True) == []
+            assert settlement_advisories(session.record) == [
+                'pending escalation(s) awaiting operator disposition']
+            assert session.settled_since == clock.value
+            clock.value += host.collection_threshold - 1
+            assert not await collect_session(host, session)  # no shorter idle threshold
+            assert session.process.returncode is None
+            clock.value += 2
+            assert await collect_session(host, session)
+            await until(lambda: session.record.get('owner') == 'gone')
+            stored = host.state(session.sid)
+            assert stored['close_reason'] == 'collected'
+            assert stored['pending_escalations'] == [iid]  # collection is not a disposition
+            assert stored['collection_proof']['response_cursor']
+            assert stored['collection_proof']['snapshot_cursor']
+            assert host.store.get('incidents', session.sid, iid) == incident_before
+            writes = host.store.path(session.sid, session.generation, 'stdin').read_text().splitlines()
+            assert not any(json.loads(line).get('type') == 'user' for line in writes)
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
 OPERATOR_ADVISORY = [{'setting_control_pending': True}, {'settings_mismatch': True},
-                     {'pending_escalations': ['incident']}, {'protocol_attention': True},
+                     {'protocol_attention': True},
                      {'pending_control_requests': ['unknown-control']}]
 
 
@@ -134,7 +180,7 @@ OPERATOR_ADVISORY = [{'setting_control_pending': True}, {'settings_mismatch': Tr
     {'pending_native_requests': {'dialog': {'subtype': 'request_user_dialog'}}},
     {'setting_control_pending': True}, {'settings_mismatch': True},
     {'native_retry_active': True}, {'pending_recovery': 'scheduled'},
-    {'pending_escalations': ['incident']}, {'protocol_attention': True},
+    {'pending_message_uuids': ['unanswered']}, {'protocol_attention': True},
     {'background_level_known': False}, {'native_session_state': 'unknown'},
     {'pending_control_requests': ['unknown-control']}, {'native_queued_turns': 1},
     {'infrastructure_error': 'IOError'},
@@ -143,7 +189,7 @@ def test_all_work_and_unknown_holds_protect_collector_and_direct_close(tmp_path,
     async def run():
         host, serving, session, clock = await setup(tmp_path)
         try:
-            session.update(**values)
+            session.update(pending_escalations=['incident'], **values)
             clock.value += 10000
             before = host.store.path(session.sid, 1, 'stdin').read_bytes()
             assert not await collect_session(host, session)

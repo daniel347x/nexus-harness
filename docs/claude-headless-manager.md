@@ -402,10 +402,13 @@ The durable close reason is **collected**, with settled age and both native proo
 
 Holds include accepted inputs; native running/requires_action/queued turns; Bash/Agent/background
 tasks; permission/dialog requests awaiting delivery; any native control reply; settings pending or
-mismatched; native retry; recovery; escalation; infrastructure/protocol attention; and ownership
-uncertainty. One predicate serves direct `close_input`, collection and guarded restart: the
-automatic collector holds on every marker; a deliberate operator close or guarded restart holds
-only on work a close could lose and reports settings, escalation, protocol, financial and
+mismatched; native retry; recovery; infrastructure/protocol attention; and ownership uncertainty.
+**Pending escalations are review requests, not native work:** they do not reset the settled age or
+block collection, including incidents retained from an earlier generation. Their full evidence and
+pending status survive collection in the durable incident feed; collection never resolves them.
+One predicate serves direct `close_input`, collection and guarded restart: the automatic collector
+keeps the other marker holds above; a deliberate operator close or guarded restart holds only on
+work a close could lose and reports settings, escalation, protocol, financial and
 pending-control markers instead (`settlement_advisories`, `reported_not_blocking` in the restart
 report), and may close a `launch_blocked` process. Legacy
 pre-state-push generations retain explicit operator-close compatibility only and are **never**

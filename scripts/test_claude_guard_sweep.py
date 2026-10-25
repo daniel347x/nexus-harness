@@ -60,7 +60,7 @@ def test_operator_close_and_restart_hold_only_on_work_a_close_could_lose():
               'setting_control_pending': True, 'financial_route_attention': True,
               'pending_control_requests': ['c']}
     assert settlement_blockers(record, require_native=False, automatic=False) == []
-    assert len(settlement_blockers(record, require_native=False)) == 6           # the collector holds
+    assert len(settlement_blockers(record, require_native=False)) == 5           # review alone never pins a process
     assert len(settlement_advisories(record)) == 6                                # and the operator is told
     for hold in ({'pending_message_uuids': ['m']}, {'background_tasks': {'t': {}}}, {'native_retry_active': True},
                  {'pending_native_requests': {'p': {}}}, {'native_queued_turns': 1}, {'pending_recovery': 'r'}):

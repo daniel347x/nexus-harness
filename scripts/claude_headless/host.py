@@ -339,11 +339,11 @@ class NativeSession:
     #   id=opc@NativeSession.close_input,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The shared-predicate EOF admission point; native work arriving before the writer closes input revokes the authorization.,
+    #   comment=The shared-predicate EOF admission point; durable escalation review survives collection, and native work arriving before the writer closes input revokes the authorization.,
     # ]
     def close_input(self, *, reason='manual', settled_age=None):
         from .settlement import settlement_blockers
-        # A deliberate operator close holds only on work it could lose; the collector holds on all.
+        # Operator close waives advisory markers; collection also ignores durable escalation review.
         blockers = settlement_blockers(self.record, ignore_control=(self.settlement_probe or {}).get('request_id'),
                                        automatic=reason == 'collected')
         if blockers:
