@@ -38,10 +38,14 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;
-  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[]},pending=[];
+  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[]},pending=[];
+  // The Dock list's re-read (the full-screen picker's switches) and the ancestors read: replies the test controls.
+  let docksReply=body=>({status:200,body:{schemaVersion:1,...body,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views Dock',favorite:true,local:false,depth:0},
+    {handle:'loc-1',name:'Local child',favorite:false,local:true,depth:1},{handle:'all-1',name:'Plain Dock',favorite:false,local:false,depth:0}],errors:[]}});
+  let ancestorsReply=body=>({status:200,body:{schemaVersion:1,handle:body.handle,uuids:body.uuids,markdown:'# ⦿ Root\n## • '+body.handle+' Leaf\n',bytes:20,renderedAt:'2026-10-24T08:00:00Z'}});
   let renderReply=body=>({status:200,body:{schemaVersion:1,markdown:'# Doc for '+JSON.stringify(body.value)+'\n',bytes:42,renderedAt:'2026-10-22T07:42:10Z',request:body}});
   const respond=(status,body)=>({ok:status>=200&&status<300,status,json:async()=>body});
   const fetch=async(url,options={})=>{
@@ -50,6 +54,8 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     if(url==='/api/glimpse/render'){const body=JSON.parse(options.body);log.renders.push(body);
       const reply=await renderReply(body);if(reply==='defer')return new Promise(resolve=>pending.push(r=>resolve(respond(r.status,r.body))));return respond(reply.status,reply.body);}
     if(url==='/api/glimpse/cache-refresh')return respond(200,{schemaVersion:1,attemptedAt:'a',completedAt:'2026-10-22T07:50:03Z'});
+    if(url==='/api/glimpse/docks'){const body=JSON.parse(options.body);log.docks.push(body);const r=await docksReply(body);return respond(r.status,r.body);}
+    if(url==='/api/glimpse/ancestors'){const body=JSON.parse(options.body);log.ancestors.push(body);const r=await ancestorsReply(body);return respond(r.status,r.body);}
     if(String(url).startsWith('/nexus-md/'))return respond(404,{schemaVersion:1,status:'request',error:'Missing NEXUS asset glimpse-md-render.js in checkout /x; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane'});
     throw new Error('unexpected request '+url);
   };
@@ -70,8 +76,9 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
     marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{}),...(storage?{localStorage:storage}:{})};
   win.window=win;win.globalThis=win;win.parent=embedded?{}:win;
+  prep?.(el);
   vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(pickersSource,win);vm.runInContext(source,win);
-  return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},
+  return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},setDocks:f=>{docksReply=f;},setAncestors:f=>{ancestorsReply=f;},
     settle:()=>new Promise(r=>setTimeout(r,5)),
     // A tap on the picker row of catalog entry i (view-pickers.js paints one button per entry; expanders open first).
     pick:(id,i)=>{const row=el('g-'+id).children[0]?.children.find(b=>b.title===(id==='dock'?win.opcGlimpseView.state.catalog.docks:win.opcGlimpseView.state.catalog.groups)[i].name&&b.className.includes('g-pleaf'));
@@ -619,4 +626,186 @@ test('L12 a long fault scrolls inside a bounded #g-error; L8 the phone tabs fit;
   assert.match(fs.readFileSync(path.join(root,'diff-view.js'),'utf8'),/controls\.hidden = !value\?\.files\?\.length;/);
   assert.match(pageHtml,/<div id="g-dock" class="g-picker-list" aria-label="Favorite Docks" data-opc-no-handles><\/div>/);
   assert.ok(pageHtml.indexOf('/view-pickers.js')<pageHtml.indexOf('/glimpse.js'),'the pickers load before the page script');
+});
+
+// ---- the View pane's room and context (2026-10-24): dividers, include archives, full-screen pickers, where it lives
+const FOOTER='📦 3 archived subtree(s) under this scope were left out; include_archives=true includes them (rules: system(verb=\'describe\', params={\'of\': \'archives.list\', \'detail\': \'full\'}))';
+const memory=()=>{const m=new Map(),sets=[];return {m,sets,getItem:k=>m.has(k)?m.get(k):null,setItem:(k,v)=>{sets.push([k,v]);m.set(k,String(v));},removeItem:k=>m.delete(k)};};
+
+test('include archives: off sends nothing; the switch and the footer\'s one tap re-send the current request with only include_archives changed',async()=>{
+  const p=page();await flush();
+  p.setReply(body=>({status:200,body:{schemaVersion:1,markdown:'# D\n',bytes:4,renderedAt:'2026-10-24T07:42:10Z',request:body,notices:['resolved: x',FOOTER],
+    ...(body.options.include_archives?{}:{archivesLeftOut:3})}}));
+  p.pick('dock',0);await flush();
+  assert.equal(JSON.stringify(p.log.renders.at(-1).options),'{"headings_only":true,"include_rows":true}','off by default: never a false');
+  // the daemon's agent-facing footer becomes a plain line with one tap; its other status lines stay
+  assert.equal(p.el('g-notices').textContent,'resolved: x');
+  assert.equal(p.el('g-arch').hidden,false);
+  assert.equal(p.el('g-arch-text').textContent,'📦 3 archived subtrees were left out');
+  assert.equal(p.el('g-arch-toggle').textContent,'Include them');
+  p.el('g-arch-toggle').click();await flush();
+  assert.equal(JSON.stringify(p.log.renders.at(-1)),'{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":true,"include_rows":true,"include_archives":true}}');
+  assert.equal(p.el('g-archives').checked,true,'the Options switch follows');
+  assert.equal(p.el('g-arch-text').textContent,'📦 Archives included (read-only, marked 📦)');
+  assert.equal(p.el('g-arch-toggle').textContent,'Leave them out');
+  assert.match(p.el('g-asof').textContent,/ · archives included · /);
+  p.pick('group',0);await flush();
+  assert.equal(p.log.renders.at(-1).options.include_archives,true,'a later choice keeps the switch');
+  p.el('g-archives').checked=false;p.el('g-archives').fire('change');await flush();
+  assert.equal('include_archives' in p.log.renders.at(-1).options,false);
+  assert.equal(p.el('g-arch-text').textContent,'📦 3 archived subtrees were left out');
+  // a plain Markdown reply (an estate) carries the footer in its text: found at its end
+  const q=page();await flush();
+  q.setReply(body=>({status:200,body:{schemaVersion:1,markdown:'# Estate\n\ntext\n\n'+FOOTER.replace('3 archived','1 archived')+'\n',bytes:9,renderedAt:'2026-10-24T07:42:10Z',request:body}}));
+  q.pick('dock',0);await flush();
+  assert.equal(q.el('g-arch-text').textContent,'📦 1 archived subtree was left out');
+  // nothing left out, nothing included: no line
+  const r=page();await flush();r.pick('dock',0);await flush();
+  assert.equal(r.el('g-arch').hidden,true);
+});
+
+test('include archives on a tapped row: the tap asks for it, and switching it keeps the tapped row',async()=>{
+  const p=await dockWithRows();
+  p.el('g-archives').checked=true;p.el('g-archives').fire('change');await flush();
+  assert.equal(p.log.renders.at(-1).options.include_archives,true);
+  tapRow(p,3);await flush();
+  const sent=p.log.renders.at(-1);
+  assert.deepEqual(sent.options,{include_rows:true,include_archives:true});
+  p.el('g-arch-toggle').click();await flush();
+  assert.deepEqual(p.log.renders.at(-1),{...sent,options:{include_rows:true}},'the same focused request, archives left out');
+});
+
+test('the Dock switches: All / Local re-read the Docks alone, mark ⭐ and Ⓛ, are remembered per device; a failure goes back to the list shown',async()=>{
+  const s=memory(),p=page({storage:s});await flush();
+  assert.deepEqual(p.log.fetches,[['/api/glimpse/catalog','GET']],'cold start: the catalog only');
+  p.api.openSheet('dock');
+  assert.equal(p.el('g-psheet').hidden,false);assert.equal(p.el('g-psheet-title').textContent,'Favorite Docks');
+  p.el('g-docks-all').checked=true;p.el('g-docks-all').fire('change');await flush();
+  assert.deepEqual(p.log.docks.at(-1),{all:true,local:false});
+  assert.deepEqual(s.sets.at(-1),['pane_view_dock_list_v1:page','{"all":true,"local":false}']);
+  assert.equal(p.el('g-psheet-title').textContent,'All Docks');assert.equal(p.el('g-dock-label').textContent,'All Docks');
+  assert.equal(p.el('g-dock-count').textContent,'3');
+  const sheetRows=()=>p.el('g-psheet-list').children[0].children;
+  assert.deepEqual(sheetRows().map(b=>b.textContent),['⭐ Pane Views Dock⭐','Local child','Plain Dock'],'⭐ on an all-Docks list');
+  p.el('g-docks-local').checked=true;p.el('g-docks-local').fire('change');await flush();
+  assert.deepEqual(p.log.docks.at(-1),{all:true,local:true});
+  assert.deepEqual(sheetRows().map(b=>b.textContent),['⭐ Pane Views Dock⭐','Local childⓁ','Plain Dock']);
+  assert.equal(sheetRows()[1].dataset.depth,'1');
+  // a new page on this device reads the remembered list after the catalog
+  const q=page({storage:s});await flush();await flush();
+  assert.deepEqual(q.log.fetches.map(f=>f[0]),['/api/glimpse/catalog','/api/glimpse/docks']);
+  assert.equal(q.el('g-dock-label').textContent,'All + local Docks');
+  // a pane server not restarted yet (404): the list shown stays, the switches go back to it, and it says so
+  const r=page();await flush();r.api.openSheet('dock');
+  r.setDocks(()=>({status:404,body:{schemaVersion:1,status:'request',error:'unknown glimpse route'}}));
+  r.el('g-docks-all').checked=true;r.el('g-docks-all').fire('change');await flush();
+  assert.equal(r.el('g-docks-all').checked,false);
+  assert.match(r.el('g-psheet-status').textContent,/^⚠ All Docks unavailable, still showing Favorite Docks: unknown glimpse route \(this list needs the pane server restarted once\)$/);
+  assert.equal(r.el('g-dock-count').textContent,'1');
+});
+
+test('the full-screen picker: a filter keeps a match\'s parent Docks, a tap closes it and renders a fresh root; groups open every section',async()=>{
+  const docks=[{handle:'a',name:'Shelf',depth:0},{handle:'b',name:'[ap:NEEDLE] Needle Dock',depth:1},{handle:'c',name:'Other',depth:1},{handle:'d',name:'Far',depth:0}];
+  const groups=[{handle:'g1',name:'Pane | View [1]'},{handle:'g2',name:'Pane | Send [2]'},{handle:'g3',name:'Top'}];
+  const p=page({catalog:[200,{schemaVersion:1,docks,groups,errors:[]}]});await flush();
+  p.api.openSheet('dock');
+  p.el('g-psheet-filter').value='needle';p.el('g-psheet-filter').fire('input');
+  const rows=()=>p.el('g-psheet-list').children[0].children;
+  assert.deepEqual(rows().map(b=>b.title),['Shelf','[ap:NEEDLE] Needle Dock']);
+  assert.match(rows()[0].className,/g-pctx/);assert.doesNotMatch(rows()[1].className,/g-pctx/);
+  assert.equal(p.el('g-psheet-count').textContent,'1 of 4');
+  rows()[1].click();await flush();
+  assert.equal(p.el('g-psheet').hidden,true);
+  assert.deepEqual(p.log.renders.at(-1).value,{dock:'b'});
+  assert.equal(p.api.history().root().selection.label,'Dock · [ap:NEEDLE] Needle Dock');
+  p.api.openSheet('group');
+  assert.equal(p.el('g-psheet-docks').hidden,true);assert.equal(p.el('g-psheet-groups').hidden,false);
+  assert.deepEqual(rows().map(b=>b.textContent),['▸Pane','Top'],'sections closed, as in the compact picker');
+  p.el('g-groups-open').checked=true;p.el('g-groups-open').fire('change');
+  assert.deepEqual(rows().map(b=>b.textContent),['▾Pane','View','Send','Top']);
+  p.el('g-psheet-filter').value='send';p.el('g-psheet-filter').fire('input');
+  assert.deepEqual(rows().map(b=>b.textContent),['▾Pane','Send']);assert.equal(p.el('g-psheet-count').textContent,'1 of 3');
+  p.el('g-psheet-filter').value='zzz';p.el('g-psheet-filter').fire('input');
+  assert.equal(p.el('g-psheet-status').textContent,'Nothing matches “zzz”.');
+  p.el('g-psheet-close').click();assert.equal(p.el('g-psheet').hidden,true);
+  // the Choose line's buttons and each compact picker's ⤢ open it, never toggling their details
+  let prevented=0;const ev={preventDefault(){prevented++;},stopPropagation(){}};
+  p.el('g-pick-groups').fire('click',ev);assert.equal(p.el('g-psheet').hidden,false);assert.equal(p.el('g-psheet-title').textContent,'Slice groups');
+  p.el('g-dock-full').fire('click',ev);assert.equal(p.el('g-psheet-title').textContent,'Favorite Docks');assert.equal(prevented,2);
+});
+
+test('where it lives: one node on screen shows the button; it reads node.ancestors once per chain and a handle in it opens in View',async()=>{
+  const p=page();await flush();
+  p.pick('group',0);await flush();
+  assert.equal(p.el('g-where').hidden,true,'a slice group is no one node');
+  p.el('g-handle').value='[ap:LEAF01]';p.el('g-handle-form').fire('submit');await flush();
+  assert.equal(p.el('g-where').hidden,false);
+  p.el('g-where').click();await flush();
+  assert.deepEqual(p.log.ancestors,[{handle:'[ap:LEAF01]',uuids:'leaf'}]);
+  assert.equal(p.el('g-anc').hidden,false);assert.equal(p.el('g-anc-title').textContent,'Where [ap:LEAF01] lives');
+  assert.equal(p.log.toHtml.at(-1).md,'# ⦿ Root\n## • [ap:LEAF01] Leaf\n','painted by the shared renderer');
+  assert.equal(p.el('g-anc-doc').innerHTML,'<section data-shared># ⦿ Root\n## • [ap:LEAF01] Leaf\n</section>');
+  p.el('g-anc-close').click();p.el('g-where').click();await flush();
+  assert.equal(p.log.ancestors.length,1,'the same chain is not read twice');
+  p.el('g-anc').querySelector('.g-seg').fire('click',{target:{closest:()=>({dataset:{uuids:'every-level'}})}});await flush();
+  assert.deepEqual(p.log.ancestors.at(-1),{handle:'[ap:LEAF01]',uuids:'every-level'});
+  p.el('g-anc-copy').click();await flush();assert.equal(p.log.clipboard.at(-1),'# ⦿ Root\n## • [ap:LEAF01] Leaf\n');
+  // a handle tapped inside the chain: a new entry in View, the pop-up closed
+  const inside={closest:sel=>sel==='#g-anc'?{}:null};
+  p.win.opcOpenInView('3f3754e2',{node:inside});await flush();
+  assert.equal(p.el('g-anc').hidden,true);
+  assert.deepEqual(p.log.renders.at(-1).value,{node:'3f3754e2'});
+  assert.equal(p.api.history().state.entries.length,2);
+  // a Dock pick and a tapped row are one node too (the row by its uuid); an estate never
+  assert.equal(p.api.nodeHandle({selection:{kind:'parcel',value:{dock:'d0c4'}}}),'d0c4');
+  assert.equal(p.api.nodeHandle({selection:{kind:'parcel',value:{group:'g'},focus:{uuid:'row-uuid'}}}),'row-uuid');
+  assert.equal(p.api.nodeHandle({selection:{kind:'parcel',value:{kind:'raw_root',root_uuid:'r00t'}}}),'r00t');
+  assert.equal(p.api.nodeHandle({selection:{kind:'estate',value:{node:'x'}}}),null);
+  assert.equal(p.api.nodeHandle({selection:{kind:'parcel',value:{tags:['t'],root:'x'}}}),null);
+  // a failure says why
+  p.setAncestors(()=>({status:404,body:{schemaVersion:1,status:'request',error:'unknown glimpse route'}}));
+  p.el('g-where').click();await flush();
+  assert.equal(p.el('g-anc-status').textContent,'⚠ Could not read where it lives: unknown glimpse route (this needs the pane server restarted once)');
+});
+
+test('the dividers: a drag or the keys set the list\'s max-height, bounded by its content and the document\'s 64 px, remembered per device',async()=>{
+  const s=memory();
+  const prep=el=>{const page=el('g-page');page.style.setProperty=(k,v)=>{page.style[k]=v;};
+    el('g-rows').scrollHeight=300;el('g-rows').getBoundingClientRect=()=>({top:0,left:0,width:100,height:100,bottom:100,right:100});
+    el('g-scroll').getBoundingClientRect=()=>({top:0,left:0,width:100,height:250,bottom:250,right:100});};
+  const p=page({storage:s,prep});await flush();
+  const divider=p.el('g-rows-split'),style=p.el('g-page').style;
+  divider.fire('pointerdown',{button:0,pointerId:7,clientY:100});
+  divider.fire('pointermove',{pointerId:7,clientY:150});
+  assert.equal(style['--g-rows-max'],'150px');
+  divider.fire('pointermove',{pointerId:9,clientY:400});assert.equal(style['--g-rows-max'],'150px','another pointer is ignored');
+  divider.fire('pointermove',{pointerId:7,clientY:900});assert.equal(style['--g-rows-max'],'286px','no further than the document\'s 64 px (100 + 250 − 64)');
+  divider.fire('pointerup',{pointerId:7});
+  assert.deepEqual(s.sets.at(-1),['pane_view_splits_v1:page','{"rows":0.715}'],'a fraction of the page (286 / 400)');
+  divider.fire('keydown',{key:'ArrowDown'});assert.equal(style['--g-rows-max'],'120px','Down: 5% of the page more than the list is now (100 + 20)');
+  divider.fire('keydown',{key:'Home'});assert.equal(style['--g-rows-max'],'40px');
+  p.el('g-ctl-split').fire('keydown',{key:'End'});assert.ok('--g-ctl-max' in style);
+  // a new page on this device starts from the stored fractions
+  const q=page({storage:s,prep});await flush();
+  assert.equal(q.el('g-page').style['--g-rows-max'],'40px');
+  // each divider shows only beside what it sizes
+  assert.equal(q.el('g-ctl-split').hidden,false,'empty View: the controls stand open');
+  q.setReply(body=>ok(body,envelope('anchor_dock')));q.pick('dock',0);await flush();
+  assert.equal(q.el('g-ctl-split').hidden,true,'folded controls: no divider under them');
+  assert.equal(q.el('g-rows-split').hidden,false,'a row list: its divider');
+  q.el('g-rows-box').open=false;q.el('g-rows-box').fire('toggle');assert.equal(q.el('g-rows-split').hidden,true);
+  q.el('g-rows-box').open=true;q.el('g-rows-box').fire('toggle');assert.equal(q.el('g-rows-split').hidden,false);
+});
+
+test('the page carries the dividers, the archives switch and line, both sheets and the where button; touch-action none on the handles',()=>{
+  const css=fs.readFileSync(path.join(root,'glimpse.css'),'utf8');
+  for(const id of ['g-ctl-split','g-rows-split','g-archives','g-arch','g-arch-toggle','g-psheet','g-psheet-filter','g-docks-all','g-docks-local','g-groups-open','g-pick-docks','g-pick-groups','g-dock-full','g-group-full','g-where','g-anc','g-anc-doc'])
+    assert.match(pageHtml,new RegExp('id="'+id+'"'),id);
+  assert.match(pageHtml,/<div id="g-rows-split" class="g-split" role="separator" aria-orientation="horizontal" tabindex="0"/);
+  assert.ok(pageHtml.indexOf('id="g-rows-box"')<pageHtml.indexOf('id="g-rows-split"')&&pageHtml.indexOf('id="g-rows-split"')<pageHtml.indexOf('id="g-scroll"'));
+  assert.match(css,/\.g-split \{[^}]*touch-action: none;/);
+  assert.match(css,/#g-ctl-body \{[^}]*max-height: var\(--g-ctl-max, 62svh\); overflow-y: auto;/);
+  assert.match(css,/#g-rows \{ max-height: var\(--g-rows-max, 34vh\);/);
+  assert.match(pageHtml,/<section id="g-psheet" class="g-sheet g-sheet-full"[^>]*data-opc-no-handles hidden>/);
+  assert.doesNotMatch(pageHtml.match(/<section id="g-anc"[^>]*>/)[0],/data-opc-no-handles/,'handles in the chain are live');
 });

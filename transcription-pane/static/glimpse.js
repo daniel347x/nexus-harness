@@ -29,21 +29,33 @@ const glimpseView = (() => {
   // Order: Saved order sends nothing (the scope's own: a group's saved sort, else the outline); Document order sends
   // sort_by 'none' (the outline, whatever was saved); a date sort carries its direction.
   const dated = sort => sort === 'created' || sort === 'modified';
+  // Include archives (Options, off by default) is sent only when on: include_archives true, never a false.
   function options() {
     const o = {headings_only: $('headings').checked}, sort = $('sort').value, recent = $('recent').value.trim();
     if (dated(sort)) { o.sort_by = sort; o.sort_direction = $('direction').value; }
     else if (sort === 'none') o.sort_by = 'none';
     if (recent) o.recent = recent;
+    if ($('archives').checked) o.include_archives = true;
     return o;
   }
   // A parcel also asks for its row list (the daemon's rows and resolved spec, beside the same Markdown); an estate never.
   function requestOptions(kind) { return kind === 'parcel' ? {...options(), include_rows: true} : options(); }
-  function applied(o) {
+  function applied(o, archives = o.include_archives) {
     const parts = [o.headings_only ? 'headings only' : 'full'];
     if (o.recent) parts.push('recent ' + o.recent);
     if (dated(o.sort_by)) parts.push('by ' + o.sort_by + ', ' + (o.sort_direction === 'asc' ? 'oldest first' : 'newest first'));
     else if (o.sort_by === 'none') parts.push('document order');
+    if (archives) parts.push('archives included');
     return parts.join(' · ');
+  }
+  // The daemon's footer for archived subtrees it left out ("📦 9 archived subtree(s) under this scope were left out;
+  // include_archives=true includes them …"): from the reply's count, its notices, or the end of a plain Markdown reply.
+  const ARCHIVES_LINE = /📦\s*(\d+)\s+archived subtree\(s\)[^\n]*left out/;
+  function archivesLeftOut(data, notices) {
+    if (Number.isSafeInteger(data.archivesLeftOut) && data.archivesLeftOut > 0) return data.archivesLeftOut;
+    const line = notices.find(n => ARCHIVES_LINE.test(n)) || ARCHIVES_LINE.exec(String(data.markdown).slice(-2000))?.[0];
+    const count = line ? Number(ARCHIVES_LINE.exec(line)[1]) : 0;
+    return count > 0 ? count : 0;
   }
   // A choice from the catalog, the handle presets or the spec box. Its default (compact for broad scopes on a
   // phone, the body for a node or symbols) applies unless Headings only was set by hand; then it renders.
@@ -57,7 +69,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The View page's one render request (a choice, an option, Full, Refresh or a row tap): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows (never the cache refresh); the newest request wins (an older reply is dropped), a success holds the exact Markdown with the daemon's rows, render spec and status lines (notices, shown as status, never in the Markdown) from that one reply and paints document and row list, a failure keeps the last document and list labelled last successful with the error in plain words.,
+  //   comment=The View page's one render request (a choice, an option, Full, Refresh, a row tap or the archives switch): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows, include_archives only when switched on (never the cache refresh); the newest request wins (an older reply is dropped), a success holds the exact Markdown with the daemon's rows, render spec, status lines (notices, shown as status, never in the Markdown) and how many archived subtrees were left out, from that one reply, and paints document and row list, a failure keeps the last document and list labelled last successful with the error in plain words.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     const seq = ++state.seq;
@@ -82,6 +94,8 @@ const glimpseView = (() => {
       rows: Array.isArray(data.rows) ? data.rows : null, spec: data.render_spec && typeof data.render_spec === 'object' ? data.render_spec : null,
       notices: Array.isArray(data.notices) ? data.notices.filter(line => typeof line === 'string' && line.trim()) : []};
     held.view = selection.view || held.request.options || {};
+    held.archives = held.request.options?.include_archives === true;
+    held.archivesLeftOut = held.archives ? 0 : archivesLeftOut(data, held.notices);
     state.held = held; state.error = null; state.busy = false;
     if (selection.entry) history?.rendered(selection.entry, held);
     if (data.markdown.length > 512 * 1024) { note('Painting ' + fmt(data.bytes) + ' bytes…'); await pause(); if (seq !== state.seq) return false; }
@@ -109,6 +123,17 @@ const glimpseView = (() => {
     return render(selection);
   }
   function applyOptions() { $('direction').hidden = !dated($('sort').value); if (state.selection) void render(state.selection.base || state.selection); }
+  // Include archives on or off (the Options switch, or the one tap beside the daemon's footer): the current request again,
+  // exactly, with only include_archives changed (a tapped row stays the tapped row); later choices keep the switch.
+  function setArchives(on) {
+    $('archives').checked = !!on;
+    const now = state.current;
+    if (!now) { showStatus(); return Promise.resolve(false); }
+    const request = JSON.parse(JSON.stringify(now.request));
+    request.options = {...(request.options || {})};
+    if (on) request.options.include_archives = true; else delete request.options.include_archives;
+    return render(now.selection, request);
+  }
   // The held reply's own content format: a pasted raw_text specification is painted as plain text, as the dock does.
   function contentFormat(held) {
     const value = held.request?.value, asked = value && typeof value === 'object' ? value.content_format : null;
@@ -172,7 +197,7 @@ const glimpseView = (() => {
   // ]
   function paintRows(keepScroll = false) {
     const held = state.held, box = $('rows-box'), list = $('rows'), painter = globalThis.GlimpseMd?.renderRowList;
-    if (!held?.rows || typeof painter !== 'function') { box.hidden = true; list.replaceChildren(); $('rows-more').hidden = true; return; }
+    if (!held?.rows || typeof painter !== 'function') { box.hidden = true; list.replaceChildren(); $('rows-more').hidden = true; paintSplits(); return; }
     const top = keepScroll ? list.scrollTop : 0, focus = held.selection.focus, rows = held.rows;
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const index = focus ? rows.findIndex(r => r.uuid === focus.uuid && r.occurrence === focus.occurrence && same(r.ancestor_path, focus.ancestor_path)) : -1;
@@ -183,6 +208,7 @@ const glimpseView = (() => {
     $('rows-count').textContent = fmt(rows.length) + (rows.length === 1 ? ' row' : ' rows');
     list.scrollTop = top;
     boundRows();
+    paintSplits();
   }
   // The first ROW_BOUND rows show; the later painted rows and day lines are hidden, never removed or left unpainted.
   function boundRows() {
@@ -207,7 +233,7 @@ const glimpseView = (() => {
     const view = {...held.view, headings_only: value.headings_only};
     const base = held.selection.base || held.selection, name = String(row.name ?? row.text ?? '').trim() || '(untitled)';
     void render({label: base.label + ' › ' + name, kind: 'parcel', value: base.value, body: base.body, base, focus, view},
-      {kind: 'parcel', value, options: {include_rows: true}});
+      {kind: 'parcel', value, options: {include_rows: true, ...($('archives').checked ? {include_archives: true} : {})}});
   }
 
   // ---- Rendered | Source and Source find (the shared compiler's grammar; marks and count from sourceHtml)
@@ -280,26 +306,35 @@ const glimpseView = (() => {
     // The as-of line sits in the controls; with them closed, the error itself says the document is the last successful one.
     $('error').hidden = !state.error;
     $('error').textContent = state.error ? '⚠ ' + state.error.label + ' · ' + state.error.message + (held ? '\nStill showing the last successful: ' + held.label : '') : '';
-    const notices = held?.notices || [];
+    // The daemon's status lines, but its agent-facing archives footer becomes the plain line with its one tap below.
+    const notices = (held?.notices || []).filter(line => !ARCHIVES_LINE.test(line));
     $('notices').hidden = !notices.length;
     $('notices').textContent = notices.join('\n');
+    const left = held?.archivesLeftOut || 0, included = !!held?.archives;
+    $('arch').hidden = !(left || included);
+    $('arch-text').textContent = included ? '📦 Archives included (read-only, marked 📦)' : '📦 ' + fmt(left) + ' archived subtree' + (left === 1 ? ' was' : 's were') + ' left out';
+    $('arch-toggle').textContent = included ? 'Leave them out' : 'Include them';
+    $('where').hidden = !nodeHandle();
     $('copy').disabled = !held;
     $('refresh').disabled = !state.current;
     paintControls();
   }
 
   // ---- Copy MD: the whole held Markdown, exactly as the daemon returned it
-  function copy() {
-    const held = state.held;
-    if (!held) return note('Nothing rendered yet.');
-    const text = held.markdown, done = () => note('Copied the whole Markdown · ' + fmt(held.bytes) + ' bytes');
+  function copyText(text, done, failed) {
     const fallback = () => {
       const area = document.createElement('textarea'); area.value = text; area.setAttribute('readonly', ''); area.style.position = 'fixed'; area.style.opacity = '0';
       document.body.append(area); area.select(); let ok = false;
       try { ok = document.execCommand('copy'); } catch (_) { /* reported below */ }
-      area.remove(); if (ok) done(); else note('Copy unavailable in this browser · use Source and select the text', true);
+      area.remove(); if (ok) done(); else failed();
     };
     try { navigator.clipboard.writeText(text).then(done, fallback); } catch (_) { fallback(); }
+  }
+  function copy() {
+    const held = state.held;
+    if (!held) return note('Nothing rendered yet.');
+    copyText(held.markdown, () => note('Copied the whole Markdown · ' + fmt(held.bytes) + ' bytes'),
+      () => note('Copy unavailable in this browser · use Source and select the text', true));
   }
 
   // ---- the controls: one thin bar over the chooser, the toolbar and the as-of line (the history rows above it never
@@ -313,6 +348,7 @@ const glimpseView = (() => {
     const shown = controlsShown();
     $('ctl-body').hidden = !shown;
     $('ctl-toggle').setAttribute('aria-expanded', String(shown));
+    paintSplits();
   }
   function toggleControls(open = !controlsShown()) {
     ctl.open = !!open;
@@ -325,8 +361,96 @@ const glimpseView = (() => {
   // the bar folds away and the document takes the room (the chooser itself folds after every render, as before).
   function chosenHere(rendering) { if (ctl.open) toggleControls(false); else paintControls(); return rendering; }
 
+  // ---- the two dividers: under the open Controls (how tall they may get before scrolling inside themselves) and between
+  // the row list and the document. A thumb or a mouse drags each (pointer capture; touch-action none on the handle), the
+  // keys move it (Up/Down 5%, Home/End). Each sets a max-height, so a short list or folded chooser takes only its own
+  // height and the document the rest; a drag stops at the content's own height and keeps the document 64 px. Remembered
+  // on this device as a fraction of the page's height (localStorage pane_view_splits_v1:‹embed›).
+  const SPLIT_KEY = 'pane_view_splits_v1:' + embed, MIN_PART = 40, MIN_DOC = 64;
+  const SPLITS = {ctl: {target: 'ctl-body', prop: '--g-ctl-max'}, rows: {target: 'rows', prop: '--g-rows-max'}};
+  const splits = (() => { try { const v = JSON.parse(globalThis.localStorage?.getItem(SPLIT_KEY) || '{}'); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch (_) { return {}; } })();
+  const pageHeight = () => $('page').clientHeight || 0;
+  const boxHeight = node => node.getBoundingClientRect?.().height || 0;
+  function setSplit(name, px) { $('page').style.setProperty?.(SPLITS[name].prop, Math.round(px) + 'px'); }
+  // The stored fractions, as px of this page's height; then the document keeps its 64 px (a rotation, a smaller frame).
+  function applySplits() {
+    const h = pageHeight(); if (!h) return;
+    for (const name of Object.keys(SPLITS)) { const f = Number(splits[name]); if (f > 0 && f < 1) setSplit(name, Math.max(MIN_PART, f * h)); }
+    fitSplits();
+  }
+  // The row list gives way first, then the controls; nothing stored changes.
+  function fitSplits() {
+    let deficit = MIN_DOC - boxHeight($('scroll'));
+    if (!pageHeight() || deficit <= 0) return;
+    for (const name of ['rows', 'ctl']) {
+      const target = $(SPLITS[name].target), h = boxHeight(target), cut = Math.min(deficit, Math.max(0, h - MIN_PART));
+      if (target.hidden || cut <= 0) continue;
+      setSplit(name, h - cut); deficit -= cut;
+      if (deficit <= 0) break;
+    }
+  }
+  // A divider shows only beside what it sizes: the open Controls; a row list shown and unfolded.
+  function paintSplits() {
+    $('ctl-split').hidden = $('ctl-body').hidden;
+    $('rows-split').hidden = $('rows-box').hidden || !$('rows-box').open;
+    fitSplits();
+  }
+  // @beacon[
+  //   id=opc-pane@glimpseSplitDivider,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One of View's two horizontal dividers (below the open Controls, between the row list and the document) for a thumb on iOS WebKit or a mouse: pointer capture on a 26 px handle with touch-action none, the drag setting its target's max-height in px (at least 40, at most the content's own height and what keeps the document 64 px), Up/Down 5% steps and Home/End; the result is remembered per device as a fraction of the page height.,
+  // ]
+  function splitDivider(name) {
+    const divider = $(name + '-split'), target = () => $(SPLITS[name].target);
+    let drag = null;
+    // How tall the target may get now: its content's own height, and what leaves the document MIN_DOC.
+    const natural = node => (node.scrollHeight || 0) + Math.max(0, (node.offsetHeight || 0) - (node.clientHeight || 0));
+    const limit = () => { const node = target(), h = boxHeight(node); return Math.max(MIN_PART, Math.min(natural(node) || h, h + Math.max(0, boxHeight($('scroll')) - MIN_DOC))); };
+    const set = px => { const value = Math.max(MIN_PART, Math.min(limit(), px)); setSplit(name, value); divider.setAttribute('aria-valuenow', String(Math.round(value))); return value; };
+    const save = px => {
+      const h = pageHeight(); if (!h) return;
+      splits[name] = Math.round(px / h * 1000) / 1000;
+      try { globalThis.localStorage?.setItem(SPLIT_KEY, JSON.stringify(splits)); } catch (_) { /* this page only */ }
+    };
+    const finish = () => {
+      if (!drag) return;
+      const px = drag.px; drag = null;
+      divider.classList.remove('dragging'); document.body?.classList?.remove('g-dragging');
+      if (px !== null) save(px);
+    };
+    divider.addEventListener('pointerdown', event => {
+      if (event.button) return;  // the main button; a touch or a pen reports 0
+      event.preventDefault(); divider.focus?.({preventScroll: true});
+      try { divider.setPointerCapture?.(event.pointerId); } catch (_) { /* the drag still works over the handle */ }
+      drag = {id: event.pointerId, y: event.clientY, start: boxHeight(target()), max: limit(), px: null};
+      divider.classList.add('dragging'); document.body?.classList?.add('g-dragging');
+    });
+    divider.addEventListener('pointermove', event => {
+      if (!drag || drag.id !== event.pointerId) return;
+      event.preventDefault();
+      drag.px = Math.max(MIN_PART, Math.min(drag.max, drag.start + event.clientY - drag.y));
+      setSplit(name, drag.px); divider.setAttribute('aria-valuenow', String(Math.round(drag.px)));
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) divider.addEventListener(type, finish);
+    divider.addEventListener('keydown', event => {
+      const h = pageHeight(), now = boxHeight(target());
+      let px = null;
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') px = now + (event.key === 'ArrowUp' ? -1 : 1) * h * 0.05;
+      else if (event.key === 'Home') px = MIN_PART;
+      else if (event.key === 'End') px = limit();
+      if (px === null) return;
+      event.preventDefault(); save(set(px));
+    });
+  }
+
   // ---- the catalog (favorite Docks, slice groups): read once; a failure never blocks a pasted handle. Its errors show
-  // under the document's status lines, outside the controls bar, so a closed bar never hides them.
+  // under the document's status lines, outside the controls bar, so a closed bar never hides them. The Dock list's two
+  // switches (All Docks, Local Docks; the full-screen picker) are remembered on this device and re-read the Docks alone.
+  const DOCKS_KEY = 'pane_view_dock_list_v1:' + embed;
+  const dockList = (() => { try { const v = JSON.parse(globalThis.localStorage?.getItem(DOCKS_KEY) || '{}'); return {all: v?.all === true, local: v?.local === true}; } catch (_) { return {all: false, local: false}; } })();
+  state.docksShown = {all: false, local: false};  // what the Dock list on screen is (the catalog's: the favorites)
+  const dockLabel = shown => (shown.all ? 'All' : 'Favorite') + (shown.local ? ' + local' : '') + ' Docks';
   async function readCatalog() {
     const errors = $('catalog-errors');
     try {
@@ -339,10 +463,43 @@ const glimpseView = (() => {
       state.catalog = {docks: [], groups: []};
       errors.textContent = 'Docks and groups unavailable (a pasted handle still works) · ' + e.message;
     }
-    $('dock-count').textContent = fmt(state.catalog.docks.length);
-    $('group-count').textContent = fmt(state.catalog.groups.filter(g => !opcViewPickers.parseSliceGroupName(g.name).isExpander).length);
+    paintCounts();
     paintPickers();
+    if (dockList.all || dockList.local) await readDocks();
   }
+  function paintCounts() {
+    $('dock-count').textContent = fmt(state.catalog.docks.length);
+    $('dock-label').textContent = dockLabel(state.docksShown); $('dock').setAttribute('aria-label', dockLabel(state.docksShown));
+    $('group-count').textContent = fmt(state.catalog.groups.filter(g => !opcViewPickers.parseSliceGroupName(g.name).isExpander).length);
+  }
+  // @beacon[
+  //   id=opc-pane@glimpseReadDocks,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Re-reads View's Dock list as the full-screen picker's switches ask (POST /api/glimpse/docks {all, local}: dock.list favorites_only false and/or include_local, rows with depth and ⭐/Ⓛ marks) and repaints both Dock pickers; the newest read wins; a failure keeps the list on screen, puts the switches back to what it is and says so (a 404 means the pane server still needs its restart).,
+  // ]
+  async function readDocks() {
+    const seq = ++sheet.reads, asked = {...dockList};
+    sheet.status = 'Reading ' + dockLabel(asked) + '…'; paintSheet();
+    let error = '';
+    try {
+      const response = await fetch('/api/glimpse/docks', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(asked)});
+      const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
+      if (!response.ok) throw new Error((data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this list needs the pane server restarted once)' : ''));
+      if (seq !== sheet.reads) return false;
+      if (data.errors?.length) error = data.errors.map(e => e.error).join('\n');
+      else { state.catalog = {...(state.catalog || {groups: []}), docks: Array.isArray(data.docks) ? data.docks : []}; state.docksShown = asked; }
+    } catch (e) {
+      if (seq !== sheet.reads) return false;
+      error = e.message;
+    }
+    if (error) { Object.assign(dockList, state.docksShown); saveDockList(); }
+    sheet.status = error ? '⚠ ' + dockLabel(asked) + ' unavailable, still showing ' + dockLabel(state.docksShown) + ': ' + error : '';
+    if (state.catalog) { paintCounts(); paintPickers(); } else paintSheet();
+    return !error;
+  }
+  function saveDockList() { try { globalThis.localStorage?.setItem(DOCKS_KEY, JSON.stringify(dockList)); } catch (_) { /* this page only */ } }
+  function setDockList(key, on) { dockList[key] = !!on; saveDockList(); return readDocks(); }
 
   // ---- the two pickers (view-pickers.js): Docks nested under their parent Docks, slice groups in the extension's pipe
   // hierarchy; the open slice-group sections are remembered on this device, as the extension remembers them per session
@@ -359,12 +516,53 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpsePaintPickers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Repaints View's two pickers from the catalog read once (view-pickers.js paintDocks/paintGroups): the current Dock or group marked, the remembered open slice-group sections; a row tap picks (pick), an expander tap opens or closes its section (toggleSection, kept in localStorage). Opening one picker closes the other.,
+  //   comment=Repaints View's two pickers, and the full-screen one when open, from the catalog (view-pickers.js paintDocks/paintGroups; the Docks as the switches last read them, ⭐ marked on an all-Docks list and Ⓛ on a local one): the current Dock or group marked, the remembered open slice-group sections; a row tap picks (pick), an expander tap opens or closes its section (toggleSection, kept in localStorage). Opening one compact picker closes the other.,
   // ]
   function paintPickers() {
     if (!state.catalog || !globalThis.opcViewPickers) return;
-    opcViewPickers.paintDocks($('dock'), state.catalog.docks, {selected: chosen('dock'), onPick: i => pick('dock', i)});
+    opcViewPickers.paintDocks($('dock'), state.catalog.docks, {selected: chosen('dock'), marks: {favorite: state.docksShown.all, local: state.docksShown.local}, onPick: i => pick('dock', i)});
     opcViewPickers.paintGroups($('group'), state.catalog.groups, {selected: chosen('group'), expanded: openSections, onPick: i => pick('group', i), onToggle: toggleSection});
+    paintSheet();
+  }
+
+  // ---- a picker full screen (the whole frame, so the whole phone screen): the same list in big rows, a filter, for the
+  // Docks the two switches; a tap renders it and closes the sheet (Close, the backdrop or Escape close it too)
+  const sheet = {kind: 'dock', filter: '', expandAll: false, reads: 0, status: ''};
+  // @beacon[
+  //   id=opc-pane@glimpsePickerSheet,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Opens View's Dock or slice-group picker over the whole frame (⚓ Docks / Groups on the Choose line, ⤢ on each compact picker): the catalog's list in big wrapped rows scrolled to the current one, a name filter (a Dock keeps the Docks it nests under; groups open every section), the Dock switches All Docks and Local Docks (readDocks) and Open every section for groups; a row tap closes it and renders that pick as a fresh root.,
+  // ]
+  function openSheet(kind) {
+    sheet.kind = kind === 'group' ? 'group' : 'dock'; sheet.filter = ''; $('psheet-filter').value = '';
+    $('psheet').hidden = false;
+    paintSheet();
+    $('psheet-list').querySelector?.('[aria-current="true"]')?.scrollIntoView?.({block: 'center'});
+    if (!globalThis.matchMedia?.('(pointer: coarse)').matches) $('psheet-filter').focus?.();  // a keyboard at hand; never a phone's
+  }
+  function closeSheet() { $('psheet').hidden = true; }
+  function paintSheet() {
+    if ($('psheet').hidden || !globalThis.opcViewPickers) return;
+    const dock = sheet.kind === 'dock', list = $('psheet-list'), catalog = state.catalog || {docks: [], groups: []}, q = sheet.filter.trim();
+    $('psheet-docks').hidden = !dock; $('psheet-groups').hidden = dock;
+    $('docks-all').checked = dockList.all; $('docks-local').checked = dockList.local; $('groups-open').checked = sheet.expandAll;
+    let shown, total;
+    if (dock) {
+      const filter = opcViewPickers.dockFilter(catalog.docks, q);
+      opcViewPickers.paintDocks(list, catalog.docks, {selected: chosen('dock'), marks: {favorite: state.docksShown.all, local: state.docksShown.local}, filter,
+        onPick: i => { closeSheet(); void pick('dock', i); }});
+      $('psheet-title').textContent = dockLabel(state.docksShown);
+      total = catalog.docks.length; shown = filter ? filter.matches.size : total;
+    } else {
+      opcViewPickers.paintGroups(list, catalog.groups, {selected: chosen('group'), expanded: openSections, expandAll: sheet.expandAll, filter: q,
+        onPick: i => { closeSheet(); void pick('group', i); }, onToggle: toggleSection});
+      $('psheet-title').textContent = 'Slice groups';
+      const leaves = catalog.groups.filter(g => !opcViewPickers.parseSliceGroupName(g.name).isExpander);
+      total = leaves.length; shown = q ? leaves.filter(g => String(g.name || '').toLowerCase().includes(q.toLowerCase())).length : total;
+    }
+    $('psheet-count').textContent = (q ? fmt(shown) + ' of ' : '') + fmt(total);
+    $('psheet-status').textContent = sheet.status || (!state.catalog ? 'Reading the catalog…' : q && !shown ? 'Nothing matches “' + q + '”.' : '');
   }
   // A pick from the catalog starts a fresh history rooted at it (its root card names the Dock or the group: a group by
   // its short name, as the extension's compact surfaces name it).
@@ -428,6 +626,7 @@ const glimpseView = (() => {
   // the root's own handle just shows the root again), anywhere else in View a new entry.
   function openFromPage(handle, context = null) {
     const node = context?.node || null;
+    if (node?.closest?.('#g-anc')) { closeAncestors(); return history.push(handle, 'node'); }  // an ancestor, opened in View
     if (history.inPosition(node)) {
       const root = history.root(), key = opcViewHistory.handleKey;
       if (root && !root.selection && key(root.handle) && key(root.handle) === key(handle)) return history.go(0);
@@ -452,11 +651,71 @@ const glimpseView = (() => {
   }
   function radio(group, attr, value) { for (const b of group.querySelectorAll('[role="radio"]')) b.setAttribute('aria-checked', String(b.dataset[attr] === value)); }
 
+  // ---- where the node on screen lives: its ancestors, the daemon's node.ancestors chain (F3: H1 = the root, ⚓ ⭐ Ⓛ 🗺️ 📄
+  // markers, the leaf UUID), painted by the shared renderer in a pop-up over View
+  // The one node the document is about: a tapped row, else a Node / Subtree / Dock handle (picked, pasted or opened from
+  // outside, or a parcel naming one), else a formal spec's raw root; a slice group, a tag or symbol selection or an
+  // estate has none.
+  function nodeHandle(held = state.held) {
+    const selection = held?.selection;
+    if (!selection) return null;
+    if (typeof selection.focus?.uuid === 'string' && selection.focus.uuid) return selection.focus.uuid;
+    const value = (selection.base || selection).value;
+    if (!value || typeof value !== 'object' || Array.isArray(value) || selection.kind === 'estate') return null;
+    for (const key of ['node', 'subtree', 'dock']) if (typeof value[key] === 'string' && value[key].trim()) return value[key].trim();
+    if (typeof value.ref === 'string' && value.ref.trim() && (value.kind === 'node' || value.kind === 'dock')) return value.ref.trim();
+    if (typeof value.root_uuid === 'string' && value.root_uuid && !value.group_id && !value.group_name && !value.lightning) return value.root_uuid;
+    return null;
+  }
+  const anc = {seq: 0, key: null, markdown: '', uuids: 'leaf'};
+  // @beacon[
+  //   id=opc-pane@glimpseAncestors,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The where button (beside the root card, shown while one node is rendered: nodeHandle) opens View's ancestors pop-up: POST /api/glimpse/ancestors {handle, uuids} reads the daemon's node.ancestors F3 Markdown (Leaf UUID, or Every level for a UUID under each ancestor) and paints it with GlimpseMd.toHtml; the newest read wins, the same chain is not read twice, a failure says why (a 404: the pane server still needs its restart); Copy copies the Markdown; a handle tapped in it opens in View and closes it.,
+  // ]
+  async function showAncestors(uuids = anc.uuids) {
+    const handle = nodeHandle();
+    if (!handle) return false;
+    $('anc').hidden = false;
+    anc.uuids = uuids === 'every-level' ? 'every-level' : 'leaf'; radio($('anc'), 'uuids', anc.uuids);
+    $('anc-title').textContent = 'Where ' + opcViewHistory.shortHandle(handle) + ' lives';
+    const key = handle + ' ' + anc.uuids;
+    if (key === anc.key && anc.markdown) return true;  // already on screen
+    const seq = ++anc.seq, doc = $('anc-doc');
+    anc.key = key; anc.markdown = '';
+    $('anc-status').textContent = 'Reading where it lives…'; doc.dataset.busy = 'true';
+    try {
+      const response = await fetch('/api/glimpse/ancestors', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({handle, uuids: anc.uuids})});
+      const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
+      if (!response.ok) throw new Error((data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this needs the pane server restarted once)' : ''));
+      if (typeof data.markdown !== 'string') throw new Error('the reply carried no Markdown');
+      if (seq !== anc.seq) return false;
+      anc.markdown = data.markdown;
+    } catch (e) {
+      if (seq !== anc.seq) return false;
+      anc.key = null; doc.dataset.busy = 'false';
+      $('anc-status').textContent = '⚠ Could not read where it lives: ' + e.message;
+      return false;
+    }
+    $('anc-status').textContent = ''; doc.dataset.busy = 'false';
+    if (globalThis.GlimpseMd) doc.innerHTML = GlimpseMd.toHtml(anc.markdown, {view: 'rendered', contentFormat: 'markdown', findRegex: null});
+    else doc.textContent = anc.markdown;
+    $('anc-scroll').scrollTop = 0;
+    return true;
+  }
+  function closeAncestors() { $('anc').hidden = true; }
+  function copyAncestors() {
+    if (!anc.markdown) return;
+    copyText(anc.markdown, () => { $('anc-status').textContent = 'Copied the ancestor chain'; },
+      () => { $('anc-status').textContent = 'Copy unavailable in this browser · select the text'; });
+  }
+
   // @beacon[
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the chooser (the two pickers, one open at a time), options, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all; a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -490,7 +749,29 @@ const glimpseView = (() => {
     $('full').addEventListener('click', () => void full());
     $('show-all').addEventListener('click', () => void showAll());
     $('rows-all').addEventListener('click', toggleAllRows);
-    showFind(); showStatus();
+    $('archives').addEventListener('change', () => void setArchives($('archives').checked));
+    $('arch-toggle').addEventListener('click', () => void setArchives(!state.held?.archives));
+    // The two dividers, kept in their place when the frame changes size (a rotation, the desktop pane's column)
+    $('rows-box').addEventListener('toggle', paintSplits);
+    splitDivider('ctl'); splitDivider('rows');
+    globalThis.addEventListener?.('resize', applySplits);
+    // The pickers full screen: from the Choose line (even folded) and from each compact picker's ⤢ (never its toggle)
+    for (const [id, kind] of [['pick-docks', 'dock'], ['pick-groups', 'group'], ['dock-full', 'dock'], ['group-full', 'group']])
+      $(id).addEventListener('click', event => { event.preventDefault(); event.stopPropagation?.(); openSheet(kind); });
+    $('psheet-close').addEventListener('click', closeSheet);
+    $('psheet').addEventListener('click', event => { if (event.target === $('psheet')) closeSheet(); });
+    $('psheet-filter').addEventListener('input', () => { sheet.filter = $('psheet-filter').value; paintSheet(); });
+    $('docks-all').addEventListener('change', () => void setDockList('all', $('docks-all').checked));
+    $('docks-local').addEventListener('change', () => void setDockList('local', $('docks-local').checked));
+    $('groups-open').addEventListener('change', () => { sheet.expandAll = $('groups-open').checked; paintSheet(); });
+    // Where the node on screen lives
+    $('where').addEventListener('click', () => void showAncestors());
+    $('anc-close').addEventListener('click', closeAncestors);
+    $('anc-copy').addEventListener('click', copyAncestors);
+    $('anc').addEventListener('click', event => { if (event.target === $('anc')) closeAncestors(); });
+    $('anc').querySelector('.g-seg').addEventListener('click', event => { const uuids = event.target.closest?.('[data-uuids]')?.dataset.uuids; if (uuids) void showAncestors(uuids); });
+    document.addEventListener?.('keydown', event => { if (event.key !== 'Escape') return; if (!$('anc').hidden) closeAncestors(); else if (!$('psheet').hidden) closeSheet(); });
+    showFind(); showStatus(); applySplits();
     const search = globalThis.location?.search || '', asked = search ? new URLSearchParams(search) : null;
     if (asked?.get('handle')) {
       const origin = {from: asked.get('from') || 'outside'};
@@ -501,7 +782,8 @@ const glimpseView = (() => {
     return readCatalog();
   }
   return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
-    renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, history: () => history, BOUND, BATCH, ROW_BOUND};
+    renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
+    nodeHandle, applySplits, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;
 globalThis.opcOpenInView = (handle, context) => glimpseView.openFromPage(handle, context);  // a handle tapped on this page: an entry, or a new root from the pop-up

@@ -328,11 +328,11 @@ def load_glimpse_settings(path=None):
 
 
 def glimpse_options(options):
-    """Validate only the public view overrides (plus the row-list opt-in); never silently drop an option."""
-    if not isinstance(options, dict) or set(options) - {"headings_only", "sort_by", "sort_direction", "recent", "recent_by", "ancestor_notes", "include_rows"}:
+    """Validate only the public view overrides (plus the row-list and archives opt-ins); never silently drop an option."""
+    if not isinstance(options, dict) or set(options) - {"headings_only", "sort_by", "sort_direction", "recent", "recent_by", "ancestor_notes", "include_rows", "include_archives"}:
         raise ToolError(400, "invalid glimpse options")
     for key, value in options.items():
-        if key in ("headings_only", "ancestor_notes", "include_rows"):
+        if key in ("headings_only", "ancestor_notes", "include_rows", "include_archives"):
             valid = isinstance(value, bool)
         elif key == "sort_by":
             valid = value in ("none", "created", "modified")
@@ -459,7 +459,8 @@ def dock_depths(items):
 
 
 def glimpse_catalog_rows(result, key):
-    """Normalize daemon inventories without changing their visual order; a Dock row also carries its depth."""
+    """Normalize daemon inventories without changing their visual order; a Dock row also carries its depth and its
+    favorite/local marks (when the daemon gives them)."""
     if isinstance(result, str):
         result = strict_json(result)
     if isinstance(result, dict) and result.get("success") is False:
@@ -475,7 +476,12 @@ def glimpse_catalog_rows(result, key):
         name = item.get("name") or item.get("topic")
         if not isinstance(handle, str) or not isinstance(name, str):
             raise GlimpseError(f"Workflowy {key} inventory row lacks handle/name")
-        rows.append({"handle": handle, "name": name})
+        row = {"handle": handle, "name": name}
+        # dock.list detail=full marks each Dock favorite and/or local: the pickers show ⭐ / Ⓛ from these.
+        for mark, field in (("favorite", "is_favorite"), ("local", "is_local")):
+            if key == "docks" and isinstance(item.get(field), bool):
+                row[mark] = item[field]
+        rows.append(row)
     if key == "docks":
         for row, depth in zip(rows, dock_depths(result[source_key])):
             row["depth"] = depth
@@ -497,6 +503,14 @@ def glimpse_notices(reply):
     if isinstance(left_out, dict) and isinstance(left_out.get("line"), str) and left_out["line"].strip():
         lines.append(left_out["line"])
     return lines
+
+
+def glimpse_archives_left_out(reply):
+    """How many archived subtrees the daemon left out of a row envelope's render (its footer's count), else None:
+    View offers include_archives in one tap from it."""
+    left_out = reply.get("archives_left_out")
+    count = left_out.get("count") if isinstance(left_out, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else None
 
 
 def safe_segment(value):
@@ -1766,13 +1780,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded finite NEXUS read funnels preserve daemon Markdown; a parcel's include_rows forwards the daemon's canonical rows and resolved render_spec beside it unchanged, plus the finalizer's status lines (archived banner, corrected handles, archives left out) as notices, and a pre-include_rows daemon's structured forbidden_parameter for exactly that option gets one retry without it (document-only). Catalog is partial (Dock rows carry their depth) and only explicit cache-refresh attempts are throttled for thirty seconds.,
+    #   comment=Guarded finite NEXUS read funnels preserve daemon Markdown; a parcel's include_rows forwards the daemon's canonical rows and resolved render_spec beside it unchanged, plus the finalizer's status lines (archived banner, corrected handles, archives left out) as notices and the left-out count as archivesLeftOut, and a pre-include_rows daemon's structured forbidden_parameter for exactly that option gets one retry without it (document-only); include_archives is a boolean view option forwarded to run, estate and dock.render. Catalog is partial (Dock rows carry their depth and favorite/local marks); docks re-reads the Dock inventory as all and/or local (dock.list favorites_only false / include_local); ancestors returns node.ancestors' F3 Markdown for one handle; only explicit cache-refresh attempts are throttled for thirty seconds.,
     # ]
     def _glimpse_route(self, path, query):
         """Read-only browser boundary; no tab-health prerequisite, local composer or row builder."""
         try:
             self._claude_origin()
-            methods = {"/api/glimpse/render": "POST", "/api/glimpse/catalog": "GET", "/api/glimpse/cache-refresh": "POST"}
+            methods = {"/api/glimpse/render": "POST", "/api/glimpse/catalog": "GET", "/api/glimpse/cache-refresh": "POST",
+                       "/api/glimpse/docks": "POST", "/api/glimpse/ancestors": "POST"}
             if path not in methods:
                 raise ToolError(404, "unknown glimpse route")
             if self.command != methods[path]:
@@ -1813,6 +1828,38 @@ class Handler(BaseHTTPRequestHandler):
                 except GlimpseError as error:
                     return self._glimpse_json(502, {"schemaVersion": 1, "status": "daemon", "error": str(error), "attemptedAt": attempted})
                 return self._glimpse_json(200, {"schemaVersion": 1, "attemptedAt": attempted, "completedAt": now()})
+            if path.endswith("/docks"):
+                # View's Dock picker: every Dock (not just favorites) and/or the local Docks, as dock.list lists them;
+                # {} is exactly the catalog's favorites call. A failure is reported beside an empty list, never a 5xx.
+                if not isinstance(data, dict) or set(data) - {"all", "local"} or not all(isinstance(v, bool) for v in data.values()):
+                    raise ToolError(400, "docks takes only boolean all and local")
+                params = {"detail": "full", "favorites_only": not data.get("all", False)}
+                if data.get("local"):
+                    params["include_local"] = True
+                response = {"schemaVersion": 1, "all": data.get("all", False), "local": data.get("local", False), "docks": [], "errors": []}
+                client = None
+                try:
+                    client = factory()
+                    response["docks"] = glimpse_catalog_rows(client.call("anchor", "dock.list", params), "docks")
+                except (GlimpseError, ValueError, TypeError) as error:
+                    detail = str(error) if isinstance(error, GlimpseError) else "Malformed Workflowy inventory reply"
+                    if client is not None and hasattr(client, "safe_error"):
+                        detail = client.safe_error(detail)
+                    response["errors"].append({"source": "docks", "error": NO_GLIMPSE_TAB + " " + detail})
+                response["readAt"] = now()
+                return self._glimpse_json(200, response)
+            if path.endswith("ancestors"):
+                # Where one node lives: the daemon's own F3 ancestor chain (H1 = root, ⚓ ⭐ Ⓛ 🗺️ 📄 markers), as Markdown.
+                if not isinstance(data, dict) or set(data) - {"handle", "uuids"} or not isinstance(data.get("handle"), str):
+                    raise ToolError(400, "ancestors takes a handle and optional uuids")
+                handle, uuids = data["handle"].strip(), data.get("uuids", "leaf")
+                if not handle or len(handle) > 200 or "\n" in handle or "\r" in handle or uuids not in ("leaf", "every-level", "none"):
+                    raise ToolError(400, "ancestors needs one handle and uuids leaf, every-level or none")
+                markdown = factory().call("node", "ancestors", {"node_handle": handle, "uuids": uuids})
+                if not isinstance(markdown, str):
+                    raise GlimpseError("Workflowy ancestors did not return Markdown text")
+                return self._glimpse_json(200, {"schemaVersion": 1, "handle": handle, "uuids": uuids, "markdown": markdown,
+                                                "bytes": len(markdown.encode("utf-8")), "renderedAt": now()})
             if not isinstance(data, dict) or set(data) - {"kind", "value", "options"} or data.get("kind") not in ("parcel", "estate") or "value" not in data:
                 raise ToolError(400, "expected kind parcel/estate, value, and optional options")
             options = glimpse_options(data.get("options", {}))
@@ -1858,7 +1905,7 @@ class Handler(BaseHTTPRequestHandler):
                 if any(term in message.lower() for term in ("no live workflowy tab", "no workflowy tab", "connected tab", "no tab", "browser storage", "no connected workflowy")):
                     message = NO_GLIMPSE_TAB + " " + message
                 raise GlimpseError(message) from None
-            rows = spec = None
+            rows = spec = left_out = None
             notices = []
             if params.get("include_rows") is True and isinstance(reply, dict):
                 # The daemon's {markdown, rows, render_spec?} envelope: rows and spec are forwarded as they came, and the
@@ -1867,6 +1914,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(rows, list) or not (spec is None or isinstance(spec, dict)):
                     raise GlimpseError("Workflowy render returned a malformed row-list envelope")
                 notices = glimpse_notices(reply)
+                left_out = glimpse_archives_left_out(reply)
             else:
                 markdown = reply
             if not isinstance(markdown, str):
@@ -1879,6 +1927,8 @@ class Handler(BaseHTTPRequestHandler):
                 response["render_spec"] = spec
             if notices:
                 response["notices"] = notices
+            if left_out:
+                response["archivesLeftOut"] = left_out
             return self._glimpse_json(200, response)
         except ReaderError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})

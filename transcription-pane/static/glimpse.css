@@ -32,7 +32,20 @@ html[data-glare-follow] #g-page { padding: 4px 2px 2px; }
 #g-ctl-toggle:hover, #g-ctl-toggle[aria-expanded="true"] { color: var(--dim); }
 .g-ctl-chev { display: inline-block; width: 1em; text-align: center; transition: transform .12s; }
 #g-ctl-toggle[aria-expanded="true"] .g-ctl-chev { transform: rotate(90deg); }
-#g-ctl-body { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+/* The open Controls scroll inside themselves past --g-ctl-max (the divider below them sets it; 62% of the page until
+   then), so the chooser, toolbar and as-of line never push the document off the screen. */
+#g-ctl-body { flex: 0 1 auto; min-height: 0; max-height: var(--g-ctl-max, 62svh); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+#g-ctl-body > * { flex-shrink: 0; }
+/* The two dividers (below the open Controls; between the row list and the document): a hairline with an iOS-style grip,
+   26 px tall for a thumb but only 6 px of layout (it overlaps its neighbours' gaps); the whole height is the target. */
+.g-split { flex: 0 0 auto; position: relative; z-index: 3; height: 26px; margin: -10px 0; display: grid; place-items: center; cursor: row-resize;
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; outline: none; }
+.g-split::before { content: ''; position: absolute; left: 6px; right: 6px; top: 50%; height: 1px; background: var(--line); }
+.g-split::after { content: ''; position: relative; width: 46px; height: 6px; border-radius: 3px; background: #7a879c; box-shadow: 0 0 0 2px #151922; transition: width .12s, background-color .12s; }
+.g-split:hover::after, .g-split:focus-visible::after { background: #9ac3ff; width: 60px; }
+.g-split.dragging::after { background: #9ac3ff; width: 72px; }
+.g-split.dragging::before, .g-split:focus-visible::before { background: #5d86c4; }
+body.g-dragging { cursor: row-resize; user-select: none; -webkit-user-select: none; }
 #g-asof { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; padding: 0 2px; }
 /* ☀ (the page on its own only): at the toolbar's end. In /m and the desktop pane the page around carries it. */
 #g-glare { flex: 0 0 46px; min-height: 40px; padding: 0; display: grid; place-items: center; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
@@ -41,10 +54,14 @@ html[data-glare-follow] #g-page { padding: 4px 2px 2px; }
 html[data-glare-follow] #g-glare { display: none; }
 #g-assets { padding: 8px 10px; border: 1px solid #ff8a7a; border-radius: 8px; background: rgba(255,107,97,.1); color: #ffd0c8; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-#g-pick { flex: 0 1 auto; min-height: 0; max-height: 62svh; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
-#g-pick > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 12px; font-size: 15px; cursor: pointer; }
+#g-pick { min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
+#g-pick > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 6px 6px 12px; font-size: 15px; cursor: pointer; }
 .g-pick-label { font-weight: 600; }
 #g-current { flex: 1; min-width: 0; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ⚓ Docks / Groups on the Choose line, and ⤢ on each compact picker: the full-screen pickers, one tap away. */
+.g-pick-full { flex: 0 0 auto; min-height: 36px; padding: 4px 10px; border-color: #5d86c4; background: #1f3050; color: #fff; font-size: 14px; font-weight: 600; }
+.g-pick-full + .g-pick-full { margin-left: -4px; }
+.g-picker-full { flex: 0 0 auto; min-height: 34px; min-width: 44px; padding: 0 10px; font-size: 18px; line-height: 1; }
 .g-pick-body { display: grid; gap: 6px; padding: 0 10px 10px; min-width: 0; }
 .g-pick-body label, #g-options legend { font-size: 13px; color: var(--dim); }
 .g-pick-body small { color: var(--faint); }
@@ -72,6 +89,8 @@ html[data-glare-follow] #g-glare { display: none; }
 .g-pdup { color: var(--faint); font-weight: 400; }
 .g-pchev { flex: 0 0 1em; color: var(--dim); font-style: normal; text-align: center; }
 .g-pnote { color: #ffbdad; font-size: .85em; font-weight: 400; }
+.g-pmark { flex: 0 0 auto; margin-left: 2px; color: #f0d39a; font-size: .9em; }
+.g-pctx { color: var(--dim); }  /* a Dock kept only as the parent of a filter match */
 /* A phone: the pickers run nearly edge to edge (the chooser's own padding given back). */
 @media (max-width: 700px) { .g-picker { margin-inline: -7px; } }
 html[data-glare-follow] .g-picker { margin-inline: -7px; }
@@ -112,12 +131,16 @@ html[data-glare-follow] .g-picker { margin-inline: -7px; }
 /* A long daemon fault never pushes the document off a phone screen: it scrolls inside its own few lines. */
 #g-error { color: #ffbdad; white-space: pre-wrap; max-height: 20svh; overflow-y: auto; overscroll-behavior: contain; }
 #g-notices { color: var(--running-text); white-space: pre-wrap; max-height: 16svh; overflow-y: auto; }
+/* Archived subtrees left out (one tap includes them) or included (one tap leaves them out). */
+#g-arch { display: flex; align-items: center; gap: 8px; padding: 2px 4px 2px 10px; border-radius: 8px; background: rgba(154,195,255,.08); color: var(--dim); }
+#g-arch-text { flex: 1; min-width: 0; }
+#g-arch-toggle { flex: 0 0 auto; min-height: 36px; padding: 4px 14px; border-color: #5d86c4; background: #1f3050; color: #fff; font-weight: 600; }
 #g-note:empty { display: none; }
 #g-note[data-error="true"] { color: #ffbdad; }
 
 /* The document: the dock's render region (its 13 px, its colours) in a container that scrolls both ways inside
    itself, so a wide table, code block, formula or raw HTML never widens the page. */
-#g-scroll { flex: 1 1 0; min-height: 120px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 10px; background: #14181c; }
+#g-scroll { flex: 1 1 0; min-height: 64px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 10px; background: #14181c; }
 #g-doc { min-width: 0; padding: 10px 14px; color: #e8eaed; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; line-height: 1.45;
   overflow-wrap: break-word; cursor: text; }
 #g-doc .katex-display { overflow-x: auto; overflow-y: hidden; }
@@ -130,12 +153,13 @@ html[data-glare-follow] .g-picker { margin-inline: -7px; }
 #g-rows-box > summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 12px; font-size: 14px; color: var(--dim); cursor: pointer; }
 .g-rows-label { font-weight: 600; color: #e4e8ef; }
 #g-rows-box > summary small { flex: 1; min-width: 0; color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#g-rows { max-height: 34vh; overflow: auto; overscroll-behavior: contain; padding: 2px 0 4px; border-top: 1px solid var(--line); outline: none; }
+/* --g-rows-max: the divider under the list sets it (until then a third of the page, a fifth on a phone). */
+#g-rows { max-height: var(--g-rows-max, 34vh); overflow: auto; overscroll-behavior: contain; padding: 2px 0 4px; border-top: 1px solid var(--line); outline: none; }
 #g-rows[data-busy="true"] { opacity: .55; }
 #g-rows-more { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 4px 12px 6px; border-top: 1px solid var(--line); font-size: 13px; color: var(--dim); }
 #g-rows-all { min-height: 40px; font-weight: 600; }
-@media (max-width: 700px) { #g-rows { max-height: 22svh; } }
-html[data-glare-follow] #g-rows { max-height: 22svh; }
+@media (max-width: 700px) { #g-rows { max-height: var(--g-rows-max, 22svh); } }
+html[data-glare-follow] #g-rows { max-height: var(--g-rows-max, 22svh); }
 /* A finger needs a taller row than a mouse: touch screens only, so the desktop keeps the dock's own row geometry. */
 @media (pointer: coarse) { #g-rows .glimpse-md-dock-row { padding-top: 6px; padding-bottom: 6px; } }
 /* A phone (or the /m frame): larger reading type. */
@@ -156,6 +180,10 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-hcard-wrap { white-space: normal; overflow-wrap: anywhere; color: inherit; font-size: 14px; }
 .g-hcard-n { color: var(--faint); font-size: 12px; }
 #g-hist-open { flex: 0 0 52px; padding: 0 6px; border-radius: 12px; font-size: 18px; display: grid; place-items: center; line-height: 1; }
+/* where: the ancestors of the node on screen (a small tree with the node at its foot). */
+#g-where { flex: 0 0 52px; padding: 2px 4px; border-radius: 12px; display: grid; place-items: center; align-content: center; gap: 1px; line-height: 1; color: #cfe0ff; border-color: #4f6b96; }
+#g-where svg { width: 22px; height: 22px; }
+#g-where span { font-size: 11px; color: var(--dim); }
 #g-hist-count { display: block; font-size: 12px; color: var(--dim); }
 #g-back, #g-fwd { flex: 0 0 44px; min-height: 36px; padding: 0; font-size: 21px; border-radius: 10px; }
 #g-now { flex: 1 1 auto; min-width: 0; min-height: 36px; padding: 4px 10px; border-radius: 10px; text-align: left; font-size: 13px; color: var(--dim);
@@ -188,6 +216,31 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-pos-more, .g-pos-hint { color: var(--faint); font-size: 12.5px; }
 .g-hroot[data-kind="turn"] { border-color: #4f9a7a; background: #1a2a25; }
 #g-pos-turn { width: 100%; font-weight: 600; }
+/* A picker full screen: the whole frame (the whole phone screen), big rows that wrap to two lines, the list scrolling. */
+.g-sheet-full { padding: 0; }
+.g-sheet-full .g-sheet-panel { width: min(760px, 100%); border-width: 0 1px; border-radius: 0;
+  padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+#g-psheet .g-sheet-head .g-picker-count { flex: 0 0 auto; }
+.g-psheet-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0 18px; }
+#g-psheet-status { font-size: 13px; color: var(--running-text); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20svh; overflow-y: auto; }
+#g-psheet-status:empty { display: none; }
+#g-psheet-list { flex: 1 1 auto; min-height: 0; max-height: none; border: 1px solid var(--line); border-radius: 10px; background: #151922; }
+#g-psheet-list .g-plist { width: auto; }
+#g-psheet-list .g-prow { min-height: 46px; padding-top: 7px; padding-bottom: 7px; font-size: 16px; white-space: normal; border-bottom: 1px solid rgba(57,66,84,.45); }
+#g-psheet-list .g-pname { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; min-width: 0; }
+/* The ancestors pop-up: the daemon's chain in the shared renderer, scrolling inside the panel. */
+#g-anc-status { font-size: 13px; color: var(--running-text); overflow-wrap: anywhere; }
+#g-anc-status:empty { display: none; }
+#g-anc-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 10px; background: #14181c; }
+#g-anc-doc { padding: 8px 12px; color: #e8eaed; font-size: 14px; line-height: 1.45; overflow-wrap: break-word; }
+#g-anc-doc[data-busy="true"] { opacity: .55; }
+/* One compact line per level, indented by its depth (H1 = the root), so a whole chain reads on one phone screen; the
+   key, legend and → UUID lines small and dim. */
+#g-anc-doc :is(h1, h2, h3, h4, h5, h6) { margin: 0 0 6px; padding: 4px 0 4px 8px; border: 0; border-left: 2px solid #3a4a63; font-size: 15px; line-height: 1.35; font-weight: 600; }
+#g-anc-doc h2 { margin-left: 10px; } #g-anc-doc h3 { margin-left: 20px; } #g-anc-doc h4 { margin-left: 30px; }
+#g-anc-doc h5 { margin-left: 40px; } #g-anc-doc h6 { margin-left: 50px; }
+#g-anc-doc p { margin: 4px 0 8px; font-size: 12.5px; color: var(--dim); }
+#g-anc .g-seg { flex: 0 0 auto; }
 
 /* The desktop View pane (the conversation column's 📄 View, or OpenCode mode's sheet): a mouse and a column beside the
    sidebar, so the dock's own 13 px reading type and denser controls than the phone's thumb-sized ones. */
@@ -204,8 +257,12 @@ html[data-view-embed="desktop"] #g-hist-open { flex-basis: 46px; }
 html[data-view-embed="desktop"] :is(#g-prev, #g-next) { flex-basis: 34px; font-size: 18px; }
 html[data-view-embed="desktop"] #g-full { min-height: 28px; }
 html[data-view-embed="desktop"] #g-rows-box > summary { min-height: 30px; }
-html[data-view-embed="desktop"] #g-rows { max-height: 30vh; }
+html[data-view-embed="desktop"] #g-rows { max-height: var(--g-rows-max, 30vh); }
 html[data-view-embed="desktop"] #g-doc { padding: 10px 14px; font-size: 13px; }
 html[data-view-embed="desktop"] .g-picker > summary { min-height: 30px; font-size: 14px; }
 html[data-view-embed="desktop"] .g-prow { min-height: 0; padding-top: 2px; padding-bottom: 2px; font-size: 13px; }
 html[data-view-embed="desktop"] .g-picker-list { max-height: 46vh; }
+html[data-view-embed="desktop"] :is(.g-pick-full, .g-picker-full, #g-arch-toggle) { min-height: 28px; font-size: 13px; }
+html[data-view-embed="desktop"] #g-psheet-list .g-prow { min-height: 32px; padding-top: 4px; padding-bottom: 4px; font-size: 14px; }
+html[data-view-embed="desktop"] #g-where { flex-basis: 46px; }
+html[data-view-embed="desktop"] #g-anc-doc { font-size: 13px; }

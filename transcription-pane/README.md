@@ -1394,7 +1394,8 @@ without a model, conversation, SDK installation or daemon restart. POST JSON
 `{"kind":"parcel","value":{"node":"<handle>"}}` for a node, or use a group,
 subtree, Dock, tags/symbols or saved formal render specification. `kind:"estate"`
 uses the daemon's estate output, including its headings. Optional view overrides are
-`headings_only`, `sort_by`, `sort_direction`, `recent`, `recent_by`, `ancestor_notes`;
+`headings_only`, `sort_by`, `sort_direction`, `recent`, `recent_by`, `ancestor_notes` and
+`include_archives` (a boolean, forwarded to `glimpse.run`, `glimpse.estate` and `anchor.dock.render`);
 direction requires explicit `created`/`modified` sorting. A parcel may also ask
 `include_rows: true` (never an estate): the reply then adds the daemon's own `rows` (its modal
 row authority's canonical rows: `uuid`, `ancestor_path`, `occurrence`, `depth`, `name`, times)
@@ -1406,12 +1407,18 @@ so the daemon's upgrade shows on the next render. Other errors (a stale row focu
 errors. Returned Markdown is unchanged; the daemon's own status lines on that envelope (the
 ⚠️ ARCHIVED NODE banner, each `resolved: … (corrected from …)` handle correction, the *📦 N archived
 subtree(s) … left out* footer) come back as `notices`, never spliced into the Markdown (a plain
-Markdown reply already carries them in its text). A daemon fault's text is its own `message`, never a
+Markdown reply already carries them in its text), and the footer's count as `archivesLeftOut`. A daemon fault's text is its own `message`, never a
 dict's repr. `renderedAt` is render completion time, **not** the age of the daemon's cache export.
 `GET /api/glimpse/catalog` returns groups/favorite Docks in the daemon's order, keeping partial
 results if an inventory fails; each Dock row carries its `depth` among the listed Docks
 (`dock_depths`: `dock.list` rows come depth-first with their ancestor paths, so a Dock nests under the
-nearest earlier Dock whose path prefixes its own, as the extension's Dock tree nests them). Manual handles remain usable with an empty catalog. Only an explicit
+nearest earlier Dock whose path prefixes its own, as the extension's Dock tree nests them) and its
+`favorite` / `local` marks (`dock.list`'s `is_favorite` / `is_local`). `POST /api/glimpse/docks` with
+`{"all": bool, "local": bool}` re-reads the Docks alone: `all` is `dock.list favorites_only: false`,
+`local` adds `include_local: true`, `{}` is exactly the catalog's favorites call; a failure comes back
+as `errors` beside an empty list. `POST /api/glimpse/ancestors` with `{"handle": "…", "uuids":
+"leaf"|"every-level"|"none"}` (default `leaf`) returns `node.ancestors`' Markdown (the F3 chain) as
+`markdown`. Manual handles remain usable with an empty catalog. Only an explicit
 `POST /api/glimpse/cache-refresh` with `{}` refreshes that cache; attempts (including
 failed ones) are limited to one per 30 seconds. Ordinary Render/Refresh never does it, and View
 has no button for it (refresh the cache in Workflowy, or ask an agent).
@@ -1465,8 +1472,15 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   also the ☀) and the as-of line. Open or closed is remembered on the device (`localStorage`
   `pane_view_controls_open_v1:‹phone|desktop|page|framed›`); it stands open by itself while nothing is shown yet,
   a new root chosen in Choose (a picker row, a pasted handle, a spec) folds it, and a root from outside View never
-  opens it. Outside it, never folded: *Compact view* with **Full**, errors, the daemon's notices, the catalog's
-  errors and short notes such as *Copied*. Phone and desktop share this; the desktop is denser.
+  opens it. Outside it, never folded: *Compact view* with **Full**, errors, the daemon's notices, the archives
+  line, the catalog's errors and short notes such as *Copied*. Phone and desktop share this; the desktop is denser.
+- **Dividers:** two horizontal grips (a hairline with an iOS-style pill, 26 px tall for a thumb): one under the open
+  Controls (how tall they may get; past that they scroll inside themselves, 62% of the page until dragged), one between
+  the row list and the document. Drag either with a thumb or a mouse (pointer capture, `touch-action: none` on the
+  grip), or focus it and press Up/Down (5% of the page) or Home/End. Each sets a maximum height: a drag stops at the
+  content's own height and always leaves the document 64 px, so a short list or a folded chooser takes only its own
+  height. Remembered per device as a fraction of the page height (`localStorage` `pane_view_splits_v1:‹embed›`), so a
+  rotation keeps the proportion; a grip shows only beside what it sizes (open Controls, an unfolded row list).
 - **Choose:** two pickers, as the Workflowy Chrome extension shows them (`static/view-pickers.js`,
   from one catalog read when the page opens; one open at a time). **Favorite Docks**: every favorite
   Dock nested under its parent Docks with a faint guide per level, its `[ap:…]` dimmed after the name.
@@ -1478,7 +1492,15 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   duplicate expander shows empty with the extension's warning. Sections start closed and stay as left
   on this device; a group shows its short name. Both lists use one compact row per entry, never
   wrapped (a long name scrolls sideways), the chooser's full width; **tap a row** to render it (the
-  current one is marked). **Paste a handle** reads it as **Node** (its note), **Subtree** or **Dock**;
+  current one is marked). **Full screen:** **⚓ Docks** and **Groups** on the Choose line (there even while Choose is
+  folded) and **⤢** on each picker open the same list over the whole frame (the whole phone screen): big rows wrapping
+  to two lines, scrolled to the current one, a **Filter by name** box (a Dock keeps the Docks it nests under, dimmed;
+  groups open every section), and a tap renders and closes it (**Close**, the backdrop or Escape close it too). The
+  Docks there have two switches, as `anchor.dock.list` has them: **All Docks** (not just ⭐ favorites:
+  `favorites_only: false`) and **Local Docks Ⓛ** (`include_local`); a list with them marks ⭐ and Ⓛ after each name,
+  the compact picker follows (its title says *All + local Docks*), and the choice is remembered per device
+  (`pane_view_dock_list_v1:‹embed›`), read again after the catalog on the next load. A failed read keeps the list on
+  screen and says so. Slice groups have **Open every section** (the extension's expand-all). **Paste a handle** reads it as **Node** (its note), **Subtree** or **Dock**;
   **Spec** sends a parcel or formal specification (JSON or a group name) as **Parcel**, or a named
   estate / estate payload as **Estate**, as chosen. An odd spec goes to the pane as typed, and its
   refusal is shown. After a render the chooser folds to one line naming the document.
@@ -1487,9 +1509,11 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   which renders the same scope without headings-only or a recent window. A node or symbols render
   their body. A row tap on the phone's default compact view also shows the note's full text.
   The desktop opens full. A ticked/unticked **Headings only** holds for later choices.
-  **Options** (Headings only; order: **Saved order** = the scope's own, a slice group's saved sort else the
+  **Options** (Headings only; **Include archives 📦**; order: **Saved order** = the scope's own, a slice group's saved sort else the
   outline, **Document order** = the outline whatever was saved, or By created / By modified with a
-  direction; recent) re-render the current document at once. **Full** also drops a pasted
+  direction; recent) re-render the current document at once. **Include archives** (off by default; sent only when on)
+  renders the current request again with `include_archives: true` (a tapped row stays that row) and holds for later
+  choices; the export archives' subtrees then appear read-only, marked 📦. **Full** also drops a pasted
   specification's own `since` window (the history keeps the spec as pasted); a pasted `content_format:
   'raw_text'` specification is painted as plain text, as the dock paints it.
 - **Rendered | Source**, **Find in source** (the dock's grammar: words, "quoted phrases", `*`/`?`
@@ -1498,7 +1522,10 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   Workflowy's cache.
 - The as-of line (in Controls) names the document and says *Rendered at ‹time› · daemon cache snapshot*
   with the applied options and its size: the render time, not the cache's age. The daemon's status lines
-  for the document (an archived node, a corrected handle, archives left out) show above the document. A
+  for the document (an archived node, a corrected handle) show above the document; its archives-left-out footer
+  becomes one plain line, *📦 N archived subtrees were left out* with **Include them** (one tap turns Include archives
+  on), or *📦 Archives included* with **Leave them out** (from the reply's `archivesLeftOut`, its notices, or the end
+  of a plain Markdown reply such as an estate's). A
   failed render keeps the previous document, labelled *Last successful*, with the error in plain words
   (and *Still showing the last successful: …*), in a band that scrolls inside a fifth of the screen.
 - **Rows** (above the document): the dock's row list, its table of contents, painted by the
@@ -1509,12 +1536,20 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   **Headings only** or a wide page keeps the spec's setting. A repeated node's other occurrence is its
   own row, and the whole list returns with it, the tapped
   row marked. Options and Full then apply to the chosen document again; Refresh repeats the focused
-  view. The region folds to one line; on a phone it scrolls inside a short band so the document stays
-  readable. Past 200 rows it shows the first 200 with *Showing 200 of N rows* and **Show all** (and
+  view. The region folds to one line; it scrolls inside a band (a fifth of a phone's screen, a third of the page
+  elsewhere, until the divider under it is dragged) so the document stays readable. Ctrl/Cmd/Shift multi-row
+  selection is not wired here: a modified tap reads that one row like a plain tap. Past 200 rows it shows the first 200 with *Showing 200 of N rows* and **Show all** (and
   back), display only: every row is painted and held, nothing is fetched. The phone shows no
   📘/bullet/halo icons: those come from Workflowy's live page, which the daemon's rows do not carry.
   An estate has no list; a daemon or renderer checkout from before the row list shows the document
   alone, as before.
+- **Where it lives:** while one node is on screen (a Node, Subtree or Dock handle, a picked Dock, a tapped row, a
+  formal spec's raw root; never a slice group, tag/symbol selection or estate) a **where** button (a small tree icon)
+  sits between the root card and ⤢. It opens a pop-up with that node's ancestors, `node.ancestors`' own text (the F3
+  chain: H1 = the Workflowy root, one heading per level, the node as the last • line, ⚓ ⭐ Ⓛ ✓ 🗺️ 📄 markers and the
+  size metrics), painted by the shared renderer; **Leaf UUID** (F3, the default) or **Every level** (a UUID under each
+  ancestor), **Copy** (the Markdown), **Close** / backdrop / Escape. A handle in it opens in View as a new entry and
+  closes the pop-up. One read per chain and mode.
 - A document past 200 top-level blocks mounts the first 200 with *Showing 200 of N blocks* and
   **Show all**, which adds the rest in batches; Source holds every byte; tables, code and formulas
   scroll inside the document, never the page.

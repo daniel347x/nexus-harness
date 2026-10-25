@@ -19,6 +19,8 @@ from glimpse_client import GlimpseError
 RENDER = "/api/glimpse/render"
 CATALOG = "/api/glimpse/catalog"
 REFRESH = "/api/glimpse/cache-refresh"
+DOCKS = "/api/glimpse/docks"
+ANCESTORS = "/api/glimpse/ancestors"
 ASSETS = ("glimpse-md-render.js", "glimpse-md-render.css", "marked.min.js", "marked-katex-init.js",
           "katex-overrides.css", "katex/katex.min.js", "katex/katex.min.css", "katex/fonts/KaTeX_Main-Regular.woff2")
 # The daemon's real include_rows replies (S1's code, in-process MCP) and the pre-S1 daemon's refusals.
@@ -202,10 +204,84 @@ class RouteTests(unittest.TestCase):
                                              "📦 2 archived subtree(s) under this scope were left out"])
         self.assertEqual(result["markdown"], envelope["markdown"])
         self.assertEqual(result["rows"], envelope["rows"])
+        self.assertEqual(result["archivesLeftOut"], 2, "the footer's count: View offers include_archives from it")
         self.client.script = [envelope]
         self.assertNotIn("notices", self.render({"node": "abcd1234"}, {"include_rows": True})[2])
         self.client.script = [{**envelope, "archives_left_out": {"count": 0, "line": " "}, "resolved_corrections": "x"}]
-        self.assertNotIn("notices", self.render({"node": "abcd1234"}, {"include_rows": True})[2])
+        result = self.render({"node": "abcd1234"}, {"include_rows": True})[2]
+        self.assertNotIn("notices", result)
+        self.assertNotIn("archivesLeftOut", result)
+
+    def test_include_archives_is_a_boolean_option_forwarded_to_every_render(self):
+        on = {"include_archives": True}
+        self.assertEqual(self.render({"node": "abcd1234"}, on)[0], 200)
+        self.assertEqual(self.client.calls[-1], ("glimpse", "run", {"render_spec": {"node": "abcd1234"}, "as_markdown": True, "include_archives": True}))
+        self.assertEqual(self.render({"dock": "abcd1234"}, {**on, "include_rows": True})[0], 200)
+        self.assertEqual(self.client.calls[-1], ("anchor", "dock.render", {"dock_handle": "abcd1234", "as_markdown": True,
+                                                                         "descend_policy": "stop_at_child_anchors", "include_archives": True, "include_rows": True}))
+        self.assertEqual(self.render("[ap:ESTATE1]", on, kind="estate")[0], 200)
+        self.assertEqual(self.client.calls[-1], ("glimpse", "estate", {"handle": "[ap:ESTATE1]", "mode": "output", "as_markdown": True, "include_archives": True}))
+        self.client.calls.clear()
+        for bad in ({"include_archives": "yes"}, {"include_archives": 1}, {"include_archives": None}):
+            self.assertEqual(self.render({"node": "abcd1234"}, bad)[0], 400)
+        self.assertEqual(self.client.calls, [])
+
+    def test_docks_route_reads_all_and_local_inventories(self):
+        self.client.docks = {"success": True, "docks": [
+            {"id": "fav", "name": "Fav", "is_favorite": True, "is_local": False, "path": ["Root", "Fav #d--fav"]},
+            {"id": "loc", "name": "Loc", "is_favorite": False, "is_local": True, "path": ["Root", "Fav #d--fav", "Loc #d--local"]},
+            {"id": "plain", "name": "Plain", "path": ["Root", "Plain #d"]}]}
+        for data, params in (({}, {"detail": "full", "favorites_only": True}),
+                             ({"all": True}, {"detail": "full", "favorites_only": False}),
+                             ({"local": True}, {"detail": "full", "favorites_only": True, "include_local": True}),
+                             ({"all": True, "local": True}, {"detail": "full", "favorites_only": False, "include_local": True}),
+                             ({"all": False, "local": False}, {"detail": "full", "favorites_only": True})):
+            with self.subTest(data=data):
+                self.client.calls.clear()
+                code, _, result = self.request(DOCKS, data=data)
+                self.assertEqual(code, 200, result)
+                self.assertEqual(self.client.calls, [("anchor", "dock.list", params)])
+                self.assertEqual((result["all"], result["local"]), (data.get("all", False), data.get("local", False)))
+                self.assertEqual(result["errors"], [])
+                self.assertEqual(result["docks"], [{"handle": "fav", "name": "Fav", "favorite": True, "local": False, "depth": 0},
+                                                   {"handle": "loc", "name": "Loc", "favorite": False, "local": True, "depth": 1},
+                                                   {"handle": "plain", "name": "Plain", "depth": 0}])
+        self.client.calls.clear()
+        for bad in ({"all": 1}, {"favorites_only": False}, [], {"local": "true"}):
+            self.assertEqual(self.request(DOCKS, data=bad)[0], 400)
+        self.assertEqual(self.request(DOCKS, method="GET")[0], 405)
+        self.assertEqual(self.request(DOCKS + "?all=1", data={})[0], 400)
+        self.assertEqual(self.client.calls, [])
+        self.client.failure = lambda family, verb, p: verb == "dock.list"
+        code, _, result = self.request(DOCKS, data={"all": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["docks"], [])
+        self.assertEqual(result["errors"][0]["source"], "docks")
+        self.assertIn(server.NO_GLIMPSE_TAB, result["errors"][0]["error"])
+
+    def test_ancestors_route_returns_the_daemons_f3_markdown(self):
+        self.client.markdown = "Key: ⚓ Dock\n\n# ⦿ 🗡️ Workflowy Root\n## ⦿ Shelf ⚓ ⭐\n### • [ap:LEAF01] Leaf\n\n→ `f149bfe4-68b2-460a-9a6c-b9acaafd80bd`"
+        code, headers, result = self.request(ANCESTORS, data={"handle": " [ap:LEAF01] "})
+        self.assertEqual(code, 200, result)
+        self.assertEqual(self.client.calls, [("node", "ancestors", {"node_handle": "[ap:LEAF01]", "uuids": "leaf"})])
+        self.assertEqual(result["markdown"], self.client.markdown)
+        self.assertEqual(result["bytes"], len(self.client.markdown.encode()))
+        self.assertEqual((result["handle"], result["uuids"]), ("[ap:LEAF01]", "leaf"))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(self.request(ANCESTORS, data={"handle": "f149bfe4", "uuids": "every-level"})[0], 200)
+        self.assertEqual(self.client.calls[-1], ("node", "ancestors", {"node_handle": "f149bfe4", "uuids": "every-level"}))
+        self.client.calls.clear()
+        for bad in ({}, {"handle": ""}, {"handle": "a\nb"}, {"handle": "x" * 201}, {"handle": "abcd1234", "uuids": "all"},
+                    {"handle": "abcd1234", "metrics": False}, {"handle": 3}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.request(ANCESTORS, data=bad)[0], 400)
+        self.assertEqual(self.request(ANCESTORS, method="GET")[0], 405)
+        self.assertEqual(self.client.calls, [])
+        self.client.script = [GlimpseError("Node not found: abcd1234")]
+        code, _, result = self.request(ANCESTORS, data={"handle": "abcd1234"})
+        self.assertEqual((code, result["status"], result["error"]), (502, "daemon", "Node not found: abcd1234"))
+        self.client.script = [{"not": "markdown"}]
+        self.assertEqual(self.request(ANCESTORS, data={"handle": "abcd1234"})[0], 502)
 
     def test_refresh_is_explicit_throttled_including_failure(self):
         for failure in (False, True):
@@ -262,7 +338,8 @@ class RouteTests(unittest.TestCase):
 
     def test_guard_before_client_and_file_reads_and_no_preflight(self):
         for path, method, data in ((RENDER, "POST", {"kind": "parcel", "value": {"node": "abcd1234"}}),
-                                   (CATALOG, "GET", None), (REFRESH, "POST", {}),
+                                   (CATALOG, "GET", None), (REFRESH, "POST", {}), (DOCKS, "POST", {"all": True}),
+                                   (ANCESTORS, "POST", {"handle": "abcd1234"}),
                                    ("/nexus-md/marked.min.js", "GET", None), ("/glimpse.html", "GET", None),
                                    ("/glimpse.js", "GET", None), ("/glimpse.css", "GET", None)):
             with self.subTest(path=path):

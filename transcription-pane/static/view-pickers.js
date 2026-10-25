@@ -1,10 +1,11 @@
 'use strict';
 
 // View's two pickers (glimpse.html: the phone's View tab and the desktop View pane), as the Workflowy Chrome extension
-// shows them: Favorite Docks nested under their parent Docks (the pane server gives each Dock its depth), and slice
-// groups in the extension's pipe-delimited hierarchy (expanders, [n] ordering, dummy expander groups). One compact row
-// per entry, never wrapped: the list scrolls sideways for a long name. A tap on a row picks it; a tap on an expander
-// opens or closes it. No request of its own: glimpse.js hands it the catalog it read and does the render.
+// shows them: Docks (the favorites, or every Dock and/or the local ones) nested under their parent Docks (the pane server
+// gives each Dock its depth and its ⭐/Ⓛ marks), and slice groups in the extension's pipe-delimited hierarchy (expanders,
+// [n] ordering, dummy expander groups). One compact row per entry, never wrapped: the list scrolls sideways for a long
+// name (the full-screen picker's CSS wraps them). A tap on a row picks it; a tap on an expander opens or closes it. No
+// request of its own: glimpse.js hands it the catalog it read and does the render.
 const opcViewPickers = (() => {
   // ---- The extension's own slice-group grammar, copied verbatim from the NEXUS extension
   // (workflowy-glimpse-cache/glimpse-cache-client.js: parseSliceGroupName, buildNestedDisplayItems). tests/
@@ -143,19 +144,37 @@ const opcViewPickers = (() => {
   function span(list, cls, text) { const s = (list.ownerDocument || document).createElement('span'); s.className = cls; s.textContent = text; return s; }
   function holder(list) { const inner = (list.ownerDocument || document).createElement('div'); inner.className = 'g-plist'; return inner; }
 
+  const depthOf = dock => Number.isInteger(dock?.depth) && dock.depth > 0 ? dock.depth : 0;
+  // A filter over the Dock list (the full-screen picker): the Docks whose name holds the query, with the Docks they nest
+  // under kept as context so the nesting still reads; null for an empty query.
+  function dockFilter(docks, query) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return null;
+    const keep = new Set(), matches = new Set(), stack = [];
+    docks.forEach((dock, i) => {
+      while (stack.length && depthOf(docks[stack[stack.length - 1]]) >= depthOf(dock)) stack.pop();
+      if (String(dock.name || '').toLowerCase().includes(q)) { matches.add(i); keep.add(i); for (const j of stack) keep.add(j); }
+      stack.push(i);
+    });
+    return {keep, matches};
+  }
+
   // @beacon[
   //   id=opc-pane@paintDockPicker,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paints View's Favorite Docks picker: one unwrapped row per Dock in the daemon's visual order, indented by its depth among the listed Docks (the pane server's dock_depths; 0 from a server without it), its [ap:…] dimmed after the name (names line up by depth); the current Dock marked; a tap calls onPick(index into docks).,
+  //   comment=Paints View's Dock picker (compact, or full screen): one row per Dock in the daemon's visual order, indented by its depth among the listed Docks (the pane server's dock_depths; 0 from a server without it), its [ap:…] dimmed after the name (names line up by depth), then ⭐ for a favorite and Ⓛ for a local Dock where marks asks for them; a filter (dockFilter) shows only the matches and the Docks they nest under (dimmed); the current Dock marked; a tap calls onPick(index into docks).,
   // ]
-  function paintDocks(list, docks, {selected = null, onPick} = {}) {
+  function paintDocks(list, docks, {selected = null, onPick, marks = {}, filter = null} = {}) {
     const inner = holder(list);
     docks.forEach((dock, i) => {
-      const depth = Number.isInteger(dock.depth) && dock.depth > 0 ? dock.depth : 0, name = String(dock.name || '');
-      const b = rowButton(list, 'g-pleaf', depth, name), ap = name.match(/^\s*(\[ap:[A-Za-z0-9]+\])\s*/);
+      if (filter && !filter.keep.has(i)) return;
+      const depth = depthOf(dock), name = String(dock.name || '');
+      const b = rowButton(list, 'g-pleaf' + (filter && !filter.matches.has(i) ? ' g-pctx' : ''), depth, name), ap = name.match(/^\s*(\[ap:[A-Za-z0-9]+\])\s*/);
       if (ap) b.append(span(list, 'g-pname', name.slice(ap[0].length)), span(list, 'g-pap', ap[1]));  // names line up; the AP-ID trails
       else b.append(span(list, 'g-pname', name));
+      const mark = (marks.favorite && dock.favorite ? '⭐' : '') + (marks.local && dock.local ? 'Ⓛ' : '');
+      if (mark) b.append(span(list, 'g-pmark', mark));
       if (selected && dock.handle === selected) b.setAttribute('aria-current', 'true');
       b.addEventListener('click', () => onPick?.(i));
       inner.append(b);
@@ -167,11 +186,13 @@ const opcViewPickers = (() => {
   //   id=opc-pane@paintGroupPicker,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paints View's slice-group picker through the extension's own buildNestedDisplayItems/parseSliceGroupName (copied verbatim): expanders (a stored [n]Path dummy group, or a category with no row of its own) open and close on a tap, collapsed by default as in the extension; a duplicate expander shows empty with the extension's warning; a leaf shows its last segment and picks onPick(index into groups); the current group's row is marked.,
+  //   comment=Paints View's slice-group picker (compact, or full screen) through the extension's own buildNestedDisplayItems/parseSliceGroupName (copied verbatim): expanders (a stored [n]Path dummy group, or a category with no row of its own) open and close on a tap, collapsed by default as in the extension unless expandAll (the extension's own switch) opens every section; a filter keeps only the groups whose full name holds it, every section open; a duplicate expander shows empty with the extension's warning; a leaf shows its last segment and picks onPick(index into groups); the current group's row is marked.,
   // ]
-  function paintGroups(list, groups, {selected = null, expanded = new Set(), onPick, onToggle} = {}) {
-    const inner = holder(list), items = groups.map((g, i) => ({name: String(g.name || ''), handle: g.handle, i}));
-    for (const item of buildNestedDisplayItems(items, parseSliceGroupName, expanded, false)) {
+  function paintGroups(list, groups, {selected = null, expanded = new Set(), onPick, onToggle, expandAll = false, filter = ''} = {}) {
+    const inner = holder(list), q = String(filter || '').trim().toLowerCase();
+    let items = groups.map((g, i) => ({name: String(g.name || ''), handle: g.handle, i}));
+    if (q) items = items.filter(g => !parseSliceGroupName(g.name).isExpander && g.name.toLowerCase().includes(q));
+    for (const item of buildNestedDisplayItems(items, parseSliceGroupName, expanded, expandAll || !!q)) {
       if (item.kind === 'leaf') {
         const b = rowButton(list, 'g-pleaf', item.depth, item.group.name);
         b.append(span(list, 'g-pname', item.name || item.group.name));
@@ -192,6 +213,6 @@ const opcViewPickers = (() => {
     list.replaceChildren(inner);
   }
 
-  return {parseSliceGroupName, buildNestedDisplayItems, groupLabel, paintDocks, paintGroups};
+  return {parseSliceGroupName, buildNestedDisplayItems, groupLabel, dockFilter, paintDocks, paintGroups};
 })();
 globalThis.opcViewPickers = opcViewPickers;
