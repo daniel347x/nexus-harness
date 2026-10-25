@@ -737,6 +737,140 @@ class NamedUsageTests(unittest.TestCase):
         jobs.pop(0)()
         self.assertEqual(cache.snapshot(account='work')['claude']['windows'][0]['percent'], 12)
 
+    def test_default_and_named_view_of_the_active_label_share_one_reading(self):
+        now, jobs, seen = [1000.0], [], []
+
+        def named(label):
+            seen.append(label)
+            return self.reading(label, 42)
+
+        def gpt():
+            return {'chatgpt': {'ok': True, 'windows': [{'label': 'weekly', 'percent': 10}]}}
+
+        cache = server.UsageReadings(
+            account_reader=lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4},
+            run_account=named, run_chatgpt=gpt, clock=lambda: now[0], start=jobs.append)
+        cache.snapshot(force=True)
+        self.assertEqual(len(jobs), 2, 'one active-account read plus one independent GPT read')
+        jobs.pop(0)()
+        jobs.pop(0)()
+        default = cache.snapshot()
+        self.assertEqual((default['claude']['windows'][0]['percent'], default['chatgpt']['windows'][0]['percent']), (42, 10))
+        self.assertNotIn('account', default)
+        self.assertIsNone(cache.selected.reading, 'the active label is the one account cache, not a second reader')
+        before = len(jobs)
+        named_view = cache.snapshot(account='personal')
+        self.assertEqual((named_view['account'], named_view['claude']['windows'][0]['percent']), ('personal', 42))
+        self.assertEqual(len(jobs), before, 'the named view of the active label is the same cached reading')
+        self.assertEqual(seen, ['personal'], 'the active account endpoint is read once, not once per view')
+        self.assertEqual(named_view['ageSeconds'], default['ageSeconds'])
+
+    def test_provider_backoff_blocks_even_a_deliberate_read_and_keeps_stale_windows(self):
+        now, jobs = [1000.0], []
+
+        def limited(label):
+            return {'claude': {'ok': False, 'stale': True,
+                               'windows': [{'label': 'five-hour', 'percent': 77, 'resets_at': '2026-10-26T00:00:00Z'}],
+                               'error': 'HTTP 429', 'note': 'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
+                               'rate_limited': True, 'retry_at': now[0] + 600,
+                               'observed_at': now[0] - 400, 'age_seconds': 400,
+                               'account': {'label': label, 'identity': label + '-private', 'epoch': 4}},
+                    'claude_frame_line': None}
+
+        cache = server.UsageReadings(
+            account_reader=lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4},
+            run_account=limited, run_chatgpt=lambda: {'chatgpt': {'ok': True, 'windows': [], 'age_seconds': 0}},
+            clock=lambda: now[0], start=jobs.append)
+        cache.snapshot(force=True)
+        jobs.pop(0)()
+        jobs.pop(0)()
+        body = cache.snapshot(force=True)
+        self.assertFalse(body['claude']['ok'])
+        self.assertTrue(body['claude']['stale'])
+        self.assertEqual(body['claude']['windows'][0]['percent'], 77, 'the last good windows stay visible')
+        self.assertAlmostEqual(body['ageSeconds'], 400.0, 'the provider age rides beside the pane age')
+        self.assertEqual(body['retryAt'], now[0] + 600)
+        self.assertIn('retry time', body['claude']['note'])
+        self.assertEqual(jobs, [], 'a known retry_at stops the script even when Dan asks for a refresh')
+        now[0] += 31
+        cache.snapshot(force=True)
+        self.assertEqual(len(jobs), 1, 'GPT is not held back by the Claude retry gate')
+        jobs.pop(0)()
+        still = cache.snapshot(force=True)
+        self.assertEqual(still['claude']['windows'][0]['percent'], 77)
+        self.assertGreater(still['retryAt'], now[0])
+        now[0] += 601
+        cache.snapshot(force=True)
+        self.assertEqual(len(jobs), 2, 'after the gate the due providers read again')
+
+    def test_each_deliberate_read_asks_the_cli_for_one_provider_and_never_selects(self):
+        now, jobs = [1000.0], []
+
+        def scripted(argv, **kwargs):
+            provider = argv[argv.index('--provider') + 1] if '--provider' in argv else None
+            if provider == 'chatgpt':
+                payload = {'chatgpt': {'ok': True, 'windows': []}}
+            elif '--account' in argv:
+                label = argv[argv.index('--account') + 1]
+                payload = {'claude': {'ok': True, 'windows': [], 'account': {'label': label, 'identity': label + '-private'}},
+                           'claude_frame_line': None}
+            else:
+                payload = {'claude': {'ok': True, 'windows': [], 'account': {'label': 'default', 'identity': 'x'}},
+                           'claude_frame_line': None}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr='')
+
+        cache = server.UsageReadings(
+            account_reader=lambda: {'label': 'default', 'identity': 'x', 'epoch': 1},
+            label_reader=lambda label: {'label': label, 'identity': label + '-private', 'epoch': 1},
+            clock=lambda: now[0], start=jobs.append)
+        cache.snapshot(force=True)
+        with patch.object(server.subprocess, 'run', side_effect=scripted) as run:
+            jobs.pop(0)()
+            jobs.pop(0)()
+        self.assertEqual(sorted(c.args[0] for c in run.call_args_list),
+                         sorted([[sys.executable, str(cache.SCRIPT), '--provider', 'chatgpt', '--json'],
+                                 [sys.executable, str(cache.SCRIPT), '--provider', 'claude', '--refresh', '--json']]))
+        cache.snapshot(account='work', force=True)
+        with patch.object(server.subprocess, 'run', side_effect=scripted) as run:
+            jobs.pop(0)()
+        self.assertEqual(run.call_args.args[0],
+                          [sys.executable, str(cache.SCRIPT), '--account', 'work', '--refresh', '--json'])
+
+    def test_short_provider_retry_resumes_before_normal_ttl_without_another_manual_click(self):
+        now, jobs = [1000.0], []
+        reading = self.reading('personal', 42)
+        reading['claude'].update(ok=False, stale=True, rate_limited=True, retry_at=1075,
+                                 observed_at=1000, age_seconds=30)
+        cache = server.UsageReadings(
+            account_reader=lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4},
+            run_account=lambda label: reading, clock=lambda: now[0], start=jobs.append)
+        now[0] = 1030
+        cache.snapshot(account='personal', force=True)
+        jobs.pop(0)()
+        now[0] = 1074
+        cache.snapshot(account='personal')
+        self.assertEqual(jobs, [])
+        now[0] = 1075
+        cache.snapshot(account='personal')
+        self.assertEqual(len(jobs), 1, 'retry_at, not the ordinary 120s TTL, ends the wait')
+
+    def test_the_active_label_reads_the_selector_not_a_second_named_resolution(self):
+        now, jobs = [1000.0], []
+
+        def scripted(argv, **kwargs):
+            return SimpleNamespace(returncode=0, stderr='', stdout=json.dumps(
+                {'claude': {'ok': True, 'windows': [], 'account': {'label': 'personal', 'identity': 'personal-private'}},
+                 'claude_frame_line': None}))
+
+        cache = server.UsageReadings(account_reader=lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4},
+                                     clock=lambda: now[0], start=jobs.append)
+        cache.snapshot(force=True)
+        with patch.object(server.subprocess, 'run', side_effect=scripted) as run:
+            jobs.pop(0)()  # the active label's one Claude cache; GPT stays queued
+        self.assertEqual(run.call_args.args[0],
+                         [sys.executable, str(cache.SCRIPT), '--provider', 'claude', '--refresh', '--json'])
+        self.assertEqual(cache.snapshot(account='personal')['claude']['account'], {'label': 'personal'})
+
     def test_login_change_during_refresh_also_drops_an_existing_cached_reading(self):
         identity, now, jobs = ['work-private'], [1000.0], []
         cache = self.cache(run_account=lambda label: self.reading(label, 85), start=jobs.append,

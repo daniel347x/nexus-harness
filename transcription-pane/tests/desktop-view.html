@@ -136,7 +136,7 @@
         quotas().map(n=>n.querySelector('.m-meter-sub').textContent.split(' · ')[0]).join('|')==='Resets in 1h 0m|Resets in 2d 0h|Resets in 3d 0h'&&
         work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&personal.dataset.active==='true'&&work.dataset.active==='false'&&
         w.getComputedStyle(personal).outlineColor===ring&&w.getComputedStyle(work).outlineStyle!=='solid'&&fx.accountPosts.length===0&&
-        switcher.textContent==='Switch to Work'&&!switcher.disabled&&fx.requests.some(u=>u==='/api/usage?account=work&refresh=1'));
+        switcher.textContent==='Switch to Work'&&!switcher.disabled&&fx.requests.some(u=>u==='/api/usage?account=work'));
       switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting,'waiting switch');const posted=fx.accountPosts[0];
       check('desktop: explicit Switch sends exactly one labelled request with persisted ID; waiting explains the quiet host restart and offers Cancel',
         fx.accountPosts.length===1&&Object.keys(posted).sort().join('|')==='account|backend|operationId|schemaVersion'&&

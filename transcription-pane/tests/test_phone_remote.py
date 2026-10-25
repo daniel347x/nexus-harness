@@ -290,24 +290,27 @@ class PhoneRemoteTests(unittest.TestCase):
     def test_phone_usage_route_has_the_phone_origin_policy_and_answers_from_its_cache(self):
         runs = []
 
-        def run():
-            runs.append(1)
+        def claude():
+            runs.append('claude')
             return {'claude': {'ok': True, 'plan': 'max', 'windows': [{'label': 'five-hour', 'kind': 'session', 'percent': 23, 'resets_at': '2026-10-19T03:00:00Z'}],
-                               'reset_credits': [], 'reset_credits_error': None},
-                    'chatgpt': {'ok': True, 'plan': 'pro', 'windows': [{'label': 'weekly', 'percent': 41, 'resets_at': 1792400000}],
-                                'models': {'astra': {'available': True, 'available_at': None}}, 'account_key': 'a' * 64,
-                                'observed_at': 1000.0, 'age_seconds': 0, 'stale': False,
-                                'reset_credits': [{'expires_at': 1792700640.0, 'granted_at': 1790108640.0, 'title': 'Rate limit reset'}]},
+                               'reset_credits': [], 'reset_credits_error': None, 'observed_at': 1000.0, 'age_seconds': 0, 'stale': False},
                     'claude_frame_line': None}
 
-        # Synchronous start: the reading is in place before the response is written. Never the real tool.
-        self.httpd.usage_readings = server.UsageReadings(run=run, start=lambda work: work())
+        def chatgpt():
+            runs.append('chatgpt')
+            return {'chatgpt': {'ok': True, 'plan': 'pro', 'windows': [{'label': 'weekly', 'percent': 41, 'resets_at': 1792400000}],
+                                'models': {'astra': {'available': True, 'available_at': None}}, 'account_key': 'a' * 64,
+                                'observed_at': 1000.0, 'age_seconds': 0, 'stale': False,
+                                'reset_credits': [{'expires_at': 1792700640.0, 'granted_at': 1790108640.0, 'title': 'Rate limit reset'}]}}
+
+        # Synchronous start: the readings are in place before the response is written. Never the real tool.
+        self.httpd.usage_readings = server.UsageReadings(run=claude, run_chatgpt=chatgpt, start=lambda work: work())
         route = '/api/usage'
         self.assertEqual(self.request(route, self.headers())[0], 403)
         self.assertEqual(runs, [])
         code, headers, data = self.request(route, [('Host', f'127.0.0.1:{self.port}')])
         self.assertEqual((code, data['backend'], data['status']), (200, 'usage', 'ready'))
-        self.assertEqual(len(runs), 1)
+        self.assertEqual(sorted(runs), ['chatgpt', 'claude'], 'one read per provider, never one reading for both')
         self.enable()
         for site in (None, 'same-origin', 'none'):
             code, headers, data = self.request(route, self.headers(site=site))
@@ -318,9 +321,9 @@ class PhoneRemoteTests(unittest.TestCase):
             self.assertNotIn('account_key', data['chatgpt'])
             self.assertEqual(data['claude']['reset_credits'], [])
             self.assertEqual(data['chatgpt']['reset_credits'], [{'expires_at': 1792700640.0, 'granted_at': 1790108640.0, 'title': 'Rate limit reset'}])
-        self.assertEqual(len(runs), 1, 'a fresh cached reading never re-reads the providers')
+        self.assertEqual(len(runs), 2, 'a fresh cached reading never re-reads the providers')
         self.assertEqual(self.request(route + '?refresh=1', self.headers())[0], 200)
-        self.assertEqual(len(runs), 1, 'refresh=1 still honours the minimum gap')
+        self.assertEqual(len(runs), 2, 'refresh=1 still honours the minimum gap')
         self.assertEqual(self.request(route + '?refresh=2', self.headers())[0], 400)
         self.assertEqual(self.request(route + '?x=1', self.headers())[0], 400)
         self.assertEqual(self.request(route, self.headers(), 'POST', {})[0], 405)
@@ -329,7 +332,7 @@ class PhoneRemoteTests(unittest.TestCase):
                        self.headers(site='same-site'), self.headers(origin='https://foreign.invalid'),
                        self.headers() + [('Tailscale-User-Login', LOGIN)]):
             self.assertEqual(self.request(route, fields)[0], 403)
-        self.assertEqual(len(runs), 1)
+        self.assertEqual(len(runs), 2)
         self.assertEqual(self.host.writes, [])
 
     def test_telemetry_route_has_the_phone_origin_policy_and_a_strict_query(self):
@@ -369,37 +372,48 @@ class PhoneRemoteTests(unittest.TestCase):
         self.assertEqual(self.host.writes, [])
 
     def test_usage_readings_refresh_once_at_a_time_keep_the_last_good_reading_and_respect_the_gap(self):
-        now, started, results = [1000.0], [], []
-        readings = server.UsageReadings(run=lambda: results.pop(0)() if callable(results[0]) else results.pop(0),
+        now, started, claude_results, gpt_results = [1000.0], [], [], []
+        readings = server.UsageReadings(run=lambda: claude_results.pop(0)() if callable(claude_results[0]) else claude_results.pop(0),
+                                        run_chatgpt=lambda: gpt_results.pop(0),
                                         clock=lambda: now[0], start=started.append)
-        good = {'claude': {'ok': True, 'windows': []}, 'chatgpt': {'ok': False, 'stale': True, 'age_seconds': 600, 'account_key': 'x'}}
+        claude_good = {'ok': True, 'windows': []}
+        gpt_stale = {'ok': False, 'stale': True, 'age_seconds': 600}
         first = readings.snapshot()
-        self.assertEqual((first['status'], first['refreshing'], len(started)), ('loading', True, 1))
+        self.assertEqual((first['status'], first['refreshing'], len(started)), ('loading', True, 2))
         readings.snapshot(force=True)
-        self.assertEqual(len(started), 1, 'one refresh at a time')
-        results.append(good)
-        started.pop(0)()
+        self.assertEqual(len(started), 2, 'one refresh per provider at a time')
+        claude_results.append({'claude': claude_good})
+        gpt_results.append({'chatgpt': gpt_stale})
+        started.pop(0)()  # Claude
+        started.pop(0)()  # ChatGPT
         now[0] += 10
         ready = readings.snapshot()
-        self.assertEqual((ready['status'], ready['ageSeconds'], ready['chatgptAgeSeconds'], ready['refreshing']), ('ready', 10.0, 610.0, False))
-        self.assertNotIn('account_key', ready['chatgpt'])
+        self.assertEqual((ready['status'], ready['ageSeconds'], ready['chatgptAgeSeconds'], ready['refreshing']),
+                         ('ready', 10.0, 610.0, False))
+        self.assertNotIn('account_key', json.dumps(ready['chatgpt']))
         self.assertEqual(started, [], 'a 10 s reading is fresh')
         now[0] += 25
         readings.snapshot(force=True)
-        self.assertEqual(len(started), 1, 'an opened view refreshes a reading older than FORCE_SECONDS')
-
+        self.assertEqual(len(started), 2, 'a deliberate read refreshes a reading older than FORCE_SECONDS')
+        # Claude's failure keeps its last good reading; GPT's own cache refreshes independently.
         def fail():
             raise RuntimeError('usage endpoint: HTTP 500')
 
-        results.append(fail)
+        claude_results.append(fail)
+        gpt_results.append({"chatgpt": gpt_stale})
+        started.pop(0)()
         started.pop(0)()
         failed = readings.snapshot(force=True)
-        self.assertEqual((failed['status'], failed['error'], failed['claude']['ok']), ('ready', 'usage endpoint: HTTP 500', True))
+        self.assertEqual((failed['status'], failed['error'], failed['claude']['ok']),
+                         ('ready', 'usage endpoint: HTTP 500', True))
+        self.assertFalse(failed['refreshing'])
         self.assertEqual(started, [], 'a failure waits out MIN_GAP before the next attempt')
         now[0] += server.UsageReadings.MIN_GAP
         readings.snapshot(force=True)
-        self.assertEqual(len(started), 1)
-        results.append(['not', 'a', 'reading'])
+        self.assertEqual(len(started), 2, 'the failed provider waits out MIN_GAP; GPT is due on its own')
+        claude_results.append(['not', 'a', 'reading'])
+        gpt_results.append({"chatgpt": gpt_stale})
+        started.pop(0)()
         started.pop(0)()
         self.assertEqual(readings.snapshot()['error'], 'usage tool returned an unexpected reading')
 
@@ -595,13 +609,18 @@ class AccountUsageCacheTests(unittest.TestCase):
     def test_switch_invalidates_old_quota_and_drops_hash_before_browser(self):
         selected = {'label': 'personal', 'identity': 'a' * 24, 'epoch': 1}
         jobs = []
-        def run():
+        def named(label):
             return {'claude': {'ok': True, 'windows': [{'percent': 99}], 'account': dict(selected)},
-                    'chatgpt': {'ok': True, 'account_key': 'secret-account-hash'},
                     'claude_frame_line': 'account personal (login aaaaaaaa, epoch 1)'}
-        cache = server.UsageReadings(run=run, start=jobs.append, account_reader=lambda: dict(selected))
+        def chatgpt():
+            return {'chatgpt': {'ok': True, 'account_key': 'secret-account-hash'}}
+        cache = server.UsageReadings(run_account=named, run_chatgpt=chatgpt, start=jobs.append,
+                                     account_reader=lambda: dict(selected),
+                                     label_reader=lambda label: {'label': label, 'identity': 'a' * 24, 'epoch': 1})
         cache.snapshot()
-        jobs.pop(0)()
+        self.assertEqual(len(jobs), 2, 'the active label and GPT read independently')
+        jobs.pop(0)()  # the active label's one account cache
+        jobs.pop(0)()  # ChatGPT
         first = cache.snapshot()
         self.assertEqual(first['claude']['account'], {'label': 'personal', 'epoch': 1})
         self.assertNotIn('account_key', first['chatgpt'])
@@ -609,23 +628,25 @@ class AccountUsageCacheTests(unittest.TestCase):
         selected.update(label='work', identity='b' * 24, epoch=2)
         switched = cache.snapshot()
         self.assertNotIn('claude', switched, 'old-account 99% must disappear immediately')
-        self.assertEqual(len(jobs), 1, 'new account is not delayed by the previous account refresh gap')
+        self.assertEqual(len(jobs), 1, 'the new account is not delayed by the previous account cache')
         jobs.pop(0)()
         self.assertEqual(cache.snapshot()['claude']['account']['label'], 'work')
 
-    def test_in_flight_old_account_response_is_never_published(self):
+    def test_in_flight_old_account_response_is_never_published_as_the_active_view(self):
         selected = {'label': 'personal', 'identity': 'a', 'epoch': 1}
         jobs = []
-        def run():
+        def named(label):
             old = dict(selected)
             selected.update(label='work', identity='b', epoch=2)
-            return {'claude': {'ok': True, 'windows': [{'percent': 99}], 'account': old},
-                    'chatgpt': {'ok': True}}
-        cache = server.UsageReadings(run=run, start=jobs.append, account_reader=lambda: dict(selected))
+            return {'claude': {'ok': True, 'windows': [{'percent': 99}], 'account': old}}
+        cache = server.UsageReadings(run_account=named, run_chatgpt=lambda: {'chatgpt': {'ok': True}},
+                                     start=jobs.append, account_reader=lambda: dict(selected),
+                                     label_reader=lambda label: {'label': 'personal', 'identity': 'a', 'epoch': 1})
         cache.snapshot()
-        jobs.pop(0)()
-        self.assertIsNone(cache.reading)
-        self.assertNotIn('claude', cache.snapshot())
+        jobs.pop(0)()  # the in-flight personal read, which flips the selection to work
+        self.assertNotIn('claude', cache.snapshot(), 'the active view waits for the new login, never the old reading')
+        self.assertEqual(cache.snapshot(account='personal')['claude']['windows'][0]['percent'], 99,
+                         'the named personal view keeps its own isolated last-good reading')
 
 
 if __name__ == '__main__':

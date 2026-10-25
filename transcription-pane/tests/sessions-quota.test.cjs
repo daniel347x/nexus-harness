@@ -76,6 +76,24 @@ test('each known gauge carries the time to its reset: h m under a day, d h beyon
   assert.deepEqual(left(stale)[3],['5d','']);
 });
 
+test('a stale Claude last-good reading keeps its windows with the provider age and names the retry time',()=>{
+  const base=reading().claude;
+  const u=reading({ageSeconds:700,retryAt:NOW+600,
+    claude:{...base,ok:false,stale:true,rate_limited:true,retry_at:NOW+600,note:'waiting for the provider retry time',error:'HTTP 429'}});
+  const gauges=quotaGauges(u,NOW);
+  assert.deepEqual(brief(gauges).slice(0,3),[['claude','5h',56,'stale'],['claude','wk',3,'stale'],['claude','Fable',4,'stale']]);
+  assert.match(gauges[0].title,/stale: last good reading · waiting for the provider retry time/);
+  assert.match(gauges[0].title,/rate limited: next read in 10m/);
+  assert.match(gauges[0].title,/read 12 min ago/);
+  const none=quotaGauges(reading({claude:{ok:false,stale:true,rate_limited:true,retry_at:NOW+60,note:'waiting',windows:[]}}),NOW);
+  assert.deepEqual(brief(none).slice(0,3),[['claude','5h',null,'unknown'],['claude','wk',null,'unknown'],['claude','Fable',null,'unknown']]);
+  assert.match(none[0].title,/unknown: waiting/);
+  const noGood=quotaGauges(reading({claude:{ok:false,rate_limited:true,note:'waiting for the provider retry time',retry_at:NOW+300,error:'HTTP 429'}}),NOW);
+  assert.deepEqual(brief(noGood).slice(0,3),[['claude','5h',null,'unknown'],['claude','wk',null,'unknown'],['claude','Fable',null,'unknown']]);
+  assert.match(noGood[0].title,/unknown: Claude allotments unavailable: waiting for the provider retry time · next read in 5m/);
+  assert.doesNotMatch(noGood[0].title,/HTTP 429/);
+});
+
 test('narrow rows give up the bracketed time first (short, then gone), then the provider words, then the window names',()=>{
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   const width=sel=>+new RegExp('@container \\(max-width:(\\d+)px\\) \\{ \\.'+sel+' \\{ display:none').exec(css)[1];

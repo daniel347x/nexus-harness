@@ -1,10 +1,11 @@
 /* Subscription allotments at a glance: one quiet row in the desktop sidebar (sessions.html, under
    ＋ New Manager, above the Show filter). It reads the pane's cached GET /api/usage, the same reading
-   the phone's Context view shows: the server single-flights `oc.sh usage --json` and bounds provider
-   reads, so this page only polls the cache (every 60 s while the page is visible, sooner while a
-   refresh is under way); clicking the row asks for a fresh reading (refresh=1, still server-bounded).
-   Each gauge shows the share USED (fills and turns green → orange → red) and, in brackets, the time
-   until that window resets; unknown is a grey "?", never zero. The phone page never loads this file. */
+   the phone's Context view shows: the server gives each Claude login one bounded cache (beside an
+   independent GPT cache), so this page only polls the cache (every 60 s while the page is visible,
+   sooner while a refresh is under way); clicking the row asks for a fresh reading (refresh=1, still
+   server-bounded and never before a provider's retry time). Each gauge shows the share USED (fills
+   and turns green → orange → red) and, in brackets, the time until that window resets; unknown is a
+   grey "?", never zero. The phone page never loads this file. */
 (() => {
   'use strict';
   const POLL_MS = 60000, PENDING_MS = 5000, RETRY_MS = 20000, TIMEOUT_MS = 12000, STALE_SECONDS = 300;
@@ -51,7 +52,7 @@
   //   id=opc-pane@quotaGauges,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sidebar quota row's rule: one gauge per window an /api/usage snapshot reports (Claude five-hour/weekly/Fable weekly, every ChatGPT window); a provider with no or a failed reading, a missing percent, or a window that reset after the reading is a grey "?" (never zero); a known figure carries the time left to its reset (left: major/minor, null when unknown); an old reading or ChatGPT's stale one stays visible but marked stale; tooltips carry used/left, reset time and freshness.,
+  //   comment=Sidebar quota row's rule: one gauge per window an /api/usage snapshot reports (Claude five-hour/weekly/Fable weekly, every ChatGPT window); a provider with no reading, a missing percent, or a window that reset after the reading is a grey "?" (never zero); a known figure carries the time left to its reset (left: major/minor, null when unknown); a stale Claude or ChatGPT last-good reading stays visible but marked stale with its provider age, and a rate-limit backoff is a quiet countdown in the tooltip; tooltips carry used/left, reset time and freshness.,
   // ]
   function quotaGauges(u, now, fetchError = null) {
     const age = u && finite(u.ageSeconds) ? u.ageSeconds : null;
@@ -80,12 +81,23 @@
         ...(stale ? ['stale: the current reading is unavailable, this is the last one'] : old ? ['stale: this reading is old'] : []), ...tail].join('\n')};
     };
     const out = [], claude = u.claude, chatgpt = u.chatgpt;
+    const claudeNote = claude ? String(claude.note || claude.error || '').slice(0, 200) : '';
+    const claudeRetry = claude && finite(claude.retry_at) && claude.retry_at > now ? claude.retry_at - now : null;
     if (!claude) out.push(...placeholders('claude', 'not read yet'));
-    else if (!claude.ok) out.push(...placeholders('claude', 'Claude allotments unavailable: ' + String(claude.error || 'unknown').slice(0, 200) + failed));
-    else for (const w of claude.windows || []) out.push(gauge('claude', w, {plan: planLabel(claude.plan), readAge: age,
-      extra: [...(w.allowance_percent_of_weekly != null ? ['up to ' + w.allowance_percent_of_weekly + '% of weekly · ' +
-        (finite(w.used_percent_of_weekly) ? percentText(w.used_percent_of_weekly) : '?') + ' of weekly used'] : []),
-        ...(claude.extra_usage_enabled ? ['extra usage is on'] : [])]}));
+    else if (!claude.ok && !claude.stale) {
+      const why = String(claude.note || claude.error || 'unknown').slice(0, 200);
+      out.push(...placeholders('claude', 'Claude allotments unavailable: ' + why +
+        (claudeRetry !== null ? ' · next read in ' + span(claudeRetry) : '') + failed));
+    } else {
+      const extra = [...(claude.stale && claudeNote ? ['stale: last good reading · ' + claudeNote] : claudeNote && !claude.ok ? [claudeNote] : []),
+        ...(claudeRetry !== null ? ['rate limited: next read in ' + span(claudeRetry)] : [])];
+      for (const w of claude.windows || []) out.push(gauge('claude', w, {plan: planLabel(claude.plan), readAge: age, stale: !!claude.stale,
+        extra: [...extra,
+          ...(w.allowance_percent_of_weekly != null ? ['up to ' + w.allowance_percent_of_weekly + '% of weekly · ' +
+            (finite(w.used_percent_of_weekly) ? percentText(w.used_percent_of_weekly) : '?') + ' of weekly used'] : []),
+          ...(claude.extra_usage_enabled ? ['extra usage is on'] : [])]}));
+      if (!(claude.windows || []).length) out.push(...placeholders('claude', claudeNote || 'the last reading has no windows'));
+    }
     const gptAge = finite(u.chatgptAgeSeconds) ? u.chatgptAgeSeconds : age;
     if (!chatgpt) out.push(...placeholders('chatgpt', 'not read yet'));
     else if (!chatgpt.ok && !chatgpt.stale) out.push(...placeholders('chatgpt', 'ChatGPT allotments unavailable: ' + String(chatgpt.error || 'unknown').slice(0, 200) + failed));
@@ -137,7 +149,7 @@
   //   id=opc-pane@createQuotaBar,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop sidebar quota row (sessions.html #quota-bar, never the phone): polls the cached GET /api/usage every 60 s while visible (5 s while the server is refreshing, 20 s after a failure), a click or Enter asks refresh=1 (server-bounded), repaints every 30 s so freshness, the bracketed time left and passed resets stay true.,
+  //   comment=Desktop sidebar quota row (sessions.html #quota-bar, never the phone): polls the cached GET /api/usage every 60 s while visible (5 s while the server is refreshing, 20 s after a failure), a click or Enter asks refresh=1 (server-bounded and waits out a provider backoff), repaints every 30 s so freshness, the bracketed time left and passed resets stay true.,
   // ]
   function createQuotaBar(bar, {fetch = globalThis.fetch, doc = bar.ownerDocument} = {}) {
     const state = {usage: null, receivedAt: 0, error: null, busy: false, timer: 0, due: 0};

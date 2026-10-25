@@ -14,9 +14,17 @@ Spends no model quota on either side:
     today). Every reading names the account it belongs to (label, epoch and a stable login identity, never the token).
     `--account ‹label›` reads ONE named account instead — resolved against the live native logins, never selecting it,
     never touching ChatGPT — so the Manager can see whether the other account has room before a deliberate switch.
+    All callers (pane and CLI) share one private identity-keyed snapshot: ordinary quota TTL 120s, banked resets
+    1h, an interprocess lock and persistent 429 Retry-After/backoff (shared across readers per account/endpoint).
+    Primary quota is read first; its 429 stops all GETs, while a secondary banked-only 429 never hides healthy quota.
+    --refresh deliberately asks for both after
+    the existing 30s minimum, never through a provider backoff. A failed refresh keeps last-good windows explicitly
+    historical with their original observed_at/age_seconds; it never restamps old quota as current.
     If that call is impossible, it falls back to the host's newest native rate-limit frame for that SAME account
     (oc_backend.quota_line: five-hour and seven-day only, no Fable). Banked limit resets come from a second GET,
     ?cedar_ember=1&skip_spend=1, sent with Claude Code's CLI User-Agent (any other agent is refused as "surface").
+    Secret-free endpoint/caller/status receipts: $XDG_STATE_HOME/opencode-companion/claude-usage/requests.jsonl
+    (bounded to 1 MiB); private snapshots and shared backoff live beside it. No tokens or server bodies are logged.
     An old account's cached frame never describes the account Dan just switched to; with no frame for it yet the
     quota is unknown, not the other account's.
   • ChatGPT plan: GET https://chatgpt.com/backend-api/wham/usage with ONE account's Codex login — the default
@@ -51,6 +59,7 @@ import base64
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -59,6 +68,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -85,14 +95,36 @@ CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CHATGPT_CACHE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "opencode-companion/chatgpt-usage.json"
 TIMEOUT = 20
+CLAUDE_CACHE_DIR = CHATGPT_CACHE.parent / "claude-usage"
+CLAUDE_TTL = 120
+CLAUDE_BANKED_TTL = 3600
+CLAUDE_MIN_GAP = 30
+_CLAUDE_CACHE_DEFAULT = object()
 
 Fetch = Callable[[str, dict], Any]  # (url, headers) -> parsed JSON; raises on failure
 
 
 class UsageHTTPError(RuntimeError):
-    def __init__(self, status: int, code: str = ""):
-        self.status, self.code = status, code
+    def __init__(self, status: int, code: str = "", retry_after: float | None = None):
+        self.status, self.code, self.retry_after = status, code, retry_after
         super().__init__(f"HTTP {status}" + (f" ({code})" if code else ""))
+
+
+def _retry_after(value: str | None) -> float | None:
+    """Retry-After's delta seconds or HTTP date; malformed/non-finite values are absent."""
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            seconds = max(0.0, date.timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -116,7 +148,7 @@ def _request_json(url: str, headers: dict, body: dict | None = None) -> Any:
                 code = candidate
         except Exception:  # noqa: BLE001
             pass
-        raise UsageHTTPError(e.code, code) from None
+        raise UsageHTTPError(e.code, code, _retry_after((e.headers or {}).get("Retry-After"))) from None
     except Exception as e:  # do not echo server bodies, request headers or tokens
         raise RuntimeError(f"request failed ({type(e).__name__})") from None
 
@@ -280,6 +312,185 @@ def jwt_exp(token: str) -> float | None:
 
 # ------------------------------------------------------------------------------------ Claude Max
 
+# @beacon[
+#   id=oc-usage@claude_request,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=One Claude usage GET with bounded private secret-free receipts: actual endpoint attempts record account label, active/named view, parent caller, status and latency only, never request headers, credentials or provider bodies; diagnostics cannot fail a quota read.,
+# ]
+def _claude_request(fetch: Fetch, url: str, headers: dict, summary: dict) -> Any:
+    """Secret-free endpoint receipts: account label, parent caller, status and latency, never headers/bodies."""
+    started, status = time.time(), "error"
+    try:
+        result = fetch(url, headers)
+        status = 200
+        return result
+    except UsageHTTPError as error:
+        status = error.status
+        raise
+    finally:
+        if fetch is http_json:
+            try:
+                parent = Path(f"/proc/{os.getppid()}/cmdline").read_bytes().split(b"\0")
+                caller = next((Path(p.decode()).name for p in parent if p.endswith((b".py", b".sh"))), "other")
+                event = {"at": started, "account": summary.get("label"), "pid": os.getpid(),
+                         "ppid": os.getppid(), "caller": caller,
+                         "view": "named" if "--account" in sys.argv else "active",
+                         "endpoint": "banked" if url == CLAUDE_RESETS_URL else "quota", "status": status,
+                         "seconds": round(time.time() - started, 3)}
+                CLAUDE_CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+                path = CLAUDE_CACHE_DIR / "requests.jsonl"
+                import fcntl
+                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a+") as out:
+                    fcntl.flock(out, fcntl.LOCK_EX)
+                    if os.fstat(out.fileno()).st_size > 1024 * 1024:
+                        out.seek(0)
+                        out.truncate()
+                    out.write(json.dumps(event) + "\n")
+            except Exception:
+                pass  # diagnostics must never break the reading
+
+
+def _claude_cached_snapshot(state: dict, summary: dict, now: float) -> dict:
+    """Compose provenance without ever restamping a last-good measurement as a fresh read."""
+    latest = copy.deepcopy(state.get("latest") or {"ok": False, "error": "no Claude quota reading yet"})
+    good = copy.deepcopy(state.get("last_good") or {})
+    reading = latest if latest.get("ok") else {**good, **latest}
+    if good and not latest.get("ok"):
+        reading["stale"] = True
+    observed = reading.get("observed_at")
+    reading.update(account=summary, age_seconds=max(0.0, now - observed) if isinstance(observed, (int, float)) else None)
+    if isinstance(observed, (int, float)) and now - observed >= CLAUDE_TTL:
+        reading["stale"] = True
+    if isinstance(state.get("banked_at"), (int, float)):
+        reading["reset_credits_observed_at"] = state["banked_at"]
+        reading["reset_credits_age_seconds"] = max(0.0, now - state["banked_at"])
+    if not isinstance(reading.get("reset_credits"), list) and isinstance(state.get("banked"), dict):
+        reading.update(copy.deepcopy(state["banked"]))
+        reading["reset_credits_stale"] = True
+    if isinstance(reading.get("reset_credits"), list):
+        reading["reset_credits"] = [g for g in reading["reset_credits"]
+                                    if g.get("expires_at") is None or g["expires_at"] > now]
+    retry_at = state.get("retry_at", 0)
+    if retry_at > now:
+        reading["retry_at"] = retry_at
+        if latest.get("rate_limited"):
+            reading["note"] = ("Claude quota refresh is waiting for the provider's retry time. "
+                               + ("Last reading kept." if good else "No reading yet."))
+    banked_retry = state.get("banked_retry_at", 0)
+    if banked_retry > now:
+        reading.update(reset_credits_rate_limited=True, reset_credits_retry_at=banked_retry,
+                       reset_credits_stale=True,
+                       reset_credits_note="Claude banked reset refresh is waiting for the provider's retry time.")
+    return reading
+
+
+def _claude_backoff(count: int, retry_after: float | None) -> float:
+    return (max(CLAUDE_MIN_GAP, retry_after) if isinstance(retry_after, (int, float))
+            else min(1800, 120 * 2 ** (min(10, count) - 1)))
+
+
+# @beacon[
+#   id=oc-usage@shared_claude_usage,
+#   slice_labels=opc-basic,opc-claude-seats,opc-pane,
+#   kind=ast,
+#   comment=One private identity-keyed Claude snapshot across pane and CLI processes: flock coalesces callers, ordinary quota/banked TTLs 120s/1h and deliberate refresh 30s; primary 429 gates all reads, secondary banked 429 has its own shared Retry-After/backoff so healthy quota remains readable. Last-good ages survive failure and lock contention; never makes unlocked requests.,
+# ]
+def _shared_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
+                         selected: dict, directory: Path, force: bool, fixed_now: bool) -> dict:
+    """Disk is the final network admission gate, including when the pane restarts or a CLI races it."""
+    import fcntl
+    summary = oc_backend.account_summary(selected)
+    identity = str(selected.get("identity") or ("folder:" + str(path.resolve().parent)))
+    key = hashlib.sha256(identity.encode()).hexdigest()
+    cache = Path(directory) / (key + ".json")
+    state = {}
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(cache.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "a") as lock:
+            deadline = time.monotonic() + TIMEOUT * 2 + 5
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("another Claude quota reader is still refreshing; try again shortly")
+                    time.sleep(.05)
+            if not fixed_now:
+                now = time.time()  # waiting for another process never freezes the freshness clock
+            try:
+                candidate = json.loads(cache.read_text())
+                if isinstance(candidate, dict) and candidate.get("identity") == identity:
+                    state = candidate
+            except (OSError, ValueError):
+                pass
+            attempted = state.get("attempted_at")
+            good = state.get("last_good") or {}
+            observed = good.get("observed_at")
+            limited = bool((state.get("latest") or {}).get("rate_limited"))
+            fresh = (not limited and isinstance(observed, (int, float)) and 0 <= now - observed <
+                     (CLAUDE_MIN_GAP if force else CLAUDE_TTL))
+            gap = isinstance(attempted, (int, float)) and now - attempted < (CLAUDE_MIN_GAP if force or limited else CLAUDE_TTL)
+            if state.get("retry_at", 0) > now or gap or fresh:
+                return _claude_cached_snapshot(state, summary, now)
+            state.update(identity=identity, attempted_at=now)
+            # Record admission before I/O. A killed reader cannot cause immediate retries by every caller.
+            _atomic_private(cache, (json.dumps(state) + "\n").encode())
+            banked = state.get("banked")
+            banked_at = state.get("banked_at")
+            banked_ttl = CLAUDE_MIN_GAP if force else CLAUDE_BANKED_TTL
+            if not isinstance(banked_at, (int, float)) or not 0 <= now - banked_at < banked_ttl:
+                banked = None
+            if state.get("banked_retry_at", 0) > now:
+                banked = copy.deepcopy(state.get("banked") or {"reset_credits": None})
+                banked.update(reset_credits_rate_limited=True, reset_credits_retry_at=state["banked_retry_at"])
+            try:
+                reading = _read_claude_usage(fetch, path, now, cli_version, selected, _banked=banked)
+            except Exception as error:
+                reading = {"ok": False, "error": "Claude usage response unavailable (" + type(error).__name__ + ")"}
+            if not fixed_now:
+                now = time.time()  # Retry-After starts at the response, never at a slow request's start.
+            reading.update(source="api/oauth/usage · Claude Code login", stale=False)
+            if reading.get("reset_credits") is not None and banked is None:
+                state["banked"] = {"reset_credits": reading["reset_credits"]}
+                state["banked_at"] = now
+                state.update(banked_retry_at=0, banked_rate_limit_count=0)
+            if "reset_credits_retry_after" in reading:
+                count = min(10, int(state.get("banked_rate_limit_count", 0)) + 1)
+                delay = _claude_backoff(count, reading.pop("reset_credits_retry_after"))
+                state.update(banked_rate_limit_count=count, banked_retry_at=now + delay)
+                reading["reset_credits_retry_at"] = state["banked_retry_at"]
+            if reading.get("ok"):
+                reading.update(observed_at=now, age_seconds=0)
+                state["last_good"] = {k: copy.deepcopy(v) for k, v in reading.items() if k not in
+                                      ("rate_limited", "retry_after", "retry_at", "note", "reset_credits_rate_limited",
+                                       "reset_credits_retry_after", "reset_credits_retry_at", "reset_credits_note")}
+            if reading.get("rate_limited"):
+                count = min(10, int(state.get("rate_limit_count", 0)) + 1)
+                delay = _claude_backoff(count, reading.pop("retry_after", None))
+                state.update(rate_limit_count=count, retry_at=now + delay)
+                reading["retry_at"] = state["retry_at"]
+            else:
+                state.update(rate_limit_count=0, retry_at=0)
+            state["latest"] = reading
+            _atomic_private(cache, (json.dumps(state) + "\n").encode())
+            return _claude_cached_snapshot(state, summary, now)
+    except Exception as error:
+        # No unlocked fallback: broken cache admission must not turn many callers into a provider storm.
+        if not state:
+            try:  # Atomic replacements make a lock-free LAST-GOOD read safe; never use it to admit requests.
+                candidate = json.loads(cache.read_text())
+                if isinstance(candidate, dict) and candidate.get("identity") == identity:
+                    state = candidate
+            except (OSError, ValueError):
+                pass
+        state["latest"] = {"ok": False, "error": "Claude quota cache unavailable (" + type(error).__name__ + ")"}
+        return _claude_cached_snapshot(state, summary, now)
+
+
 def claude_cli_version(versions: Path = CLAUDE_VERSIONS) -> str:
     """The newest installed Claude Code version (its folder name), else a known-good one."""
     try:
@@ -319,23 +530,36 @@ def _claude_resets(data: Any, now: float) -> tuple[list[dict] | None, str | None
 #   id=oc-usage@claude_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads Claude Max quota (five-hour, weekly, model-scoped weekly) with the reading account's own Claude Code OAuth token (its config dir's .credentials.json, never renewed here; the selected account by default, `account` names another without selecting it), labelling every reading with that account's label/epoch/identity; a second GET (?cedar_ember=1, Claude Code's CLI User-Agent) lists banked limit resets as reset_credits, None with reset_credits_error when unreadable (surface refusal, malformed, HTTP failure) and never spoiling the quota reading; never prints the token.,
+#   comment=Claude Max quota from one identity-keyed cross-process snapshot for pane and CLI; ordinary quota/banked TTLs 120s/1h, deliberate refresh 30s, shared Retry-After/backoff per primary/banked endpoint. Secondary banked limits cannot starve healthy quota; failures retain historical windows and their real age, never renew credentials.,
 # ]
 def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: float | None = None,
-                 cli_version: str | None = None, account: dict | None = None) -> dict:
-    """{"ok": True, plan, windows: [{label, percent, resets_at}], opus_separate, reset_credits, account} or
-    {"ok": False, "error": …, "account"}. `creds_path` overrides the selected account's login (tests); `account`
-    pins the selector's record. Every reading says which account it belongs to."""
-    now = time.time() if now is None else now
+                 cli_version: str | None = None, account: dict | None = None, *,
+                 cache_dir=_CLAUDE_CACHE_DEFAULT, force: bool = False) -> dict:
+    """One account's quota, with persistent shared admission for real endpoint callers.
+
+    Injected fetches remain uncached unless cache_dir is supplied (offline fixtures); cache_dir=None
+    explicitly disables caching. Failure keeps same-identity last-good windows marked stale, not current.
+    """
     missing_account = {"label": None, "epoch": None, "identity": None}
     try:
         selected = oc_backend.selected_account() if account is None else account
-        summary = oc_backend.account_summary(selected)
         path = Path(creds_path) if creds_path is not None else oc_backend.credentials_path(selected)
     except Exception as e:  # noqa: BLE001 - a selector failure is a failed reading, never another account's reading
         detail = (str(e) if isinstance(e, oc_backend.SeatError)
                   else f"cannot read the selected Claude account ({type(e).__name__})")
         return {"ok": False, "error": detail, "account": missing_account}
+    if cache_dir is _CLAUDE_CACHE_DEFAULT:
+        cache_dir = CLAUDE_CACHE_DIR if fetch is http_json else None
+    if cache_dir is not None:
+        return _shared_claude_usage(fetch, path, time.time() if now is None else now, cli_version,
+                                    selected, Path(cache_dir), force, fixed_now=now is not None)
+    return _read_claude_usage(fetch, path, time.time() if now is None else now, cli_version, selected)
+
+
+def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
+                       selected: dict, _banked: dict | None = None) -> dict:
+    """Primary quota first; its 429 stops further GETs, while secondary banked limits cannot hide healthy quota."""
+    summary = oc_backend.account_summary(selected)
     try:
         oauth = json.loads(path.read_text())["claudeAiOauth"]
         token = oauth["accessToken"]
@@ -347,16 +571,31 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: 
                                       "(Claude Code renews it on its next call)", "account": summary}
     headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
                "Accept": "application/json", "Content-Type": "application/json"}
-    try:  # banked resets: their own GET (skip_spend omits the spend ledger the quota read keeps); the CLI's agent
-        resets, resets_error = _claude_resets(fetch(CLAUDE_RESETS_URL, {
-            **headers, "User-Agent": f"claude-cli/{cli_version or claude_cli_version()} (external, cli)"}), now)
-    except Exception as e:  # noqa: BLE001
-        resets, resets_error = None, f"read failed ({e if isinstance(e, UsageHTTPError) else type(e).__name__})"
-    banked = {"reset_credits": resets, **({"reset_credits_error": resets_error} if resets_error else {})}
+    quota_error = None
     try:
-        data = fetch(CLAUDE_USAGE_URL, {**headers, "User-Agent": "claude-code/2.1"})
+        data = _claude_request(fetch, CLAUDE_USAGE_URL, {**headers, "User-Agent": "claude-code/2.1"}, summary)
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"usage endpoint: {e}", "account": summary, **banked}
+        safe_request_error = type(e) is RuntimeError and re.fullmatch(r"request failed \([A-Za-z_][A-Za-z_0-9]*\)", str(e))
+        detail = str(e) if isinstance(e, UsageHTTPError) or safe_request_error else type(e).__name__
+        quota_error = {"ok": False, "error": f"usage endpoint: {detail}", "account": summary}
+        if isinstance(e, UsageHTTPError) and e.status == 429:
+            return {**quota_error, "rate_limited": True, "retry_after": e.retry_after,
+                    **copy.deepcopy(_banked or {})}
+    banked = copy.deepcopy(_banked)
+    if banked is None:
+        try:  # banked resets: skip_spend omits the spend ledger; the native CLI's agent is required
+            resets, resets_error = _claude_resets(_claude_request(fetch, CLAUDE_RESETS_URL, {
+                **headers, "User-Agent": f"claude-cli/{cli_version or claude_cli_version()} (external, cli)"}, summary), now)
+        except Exception as e:  # noqa: BLE001
+            resets, resets_error = None, f"read failed ({e if isinstance(e, UsageHTTPError) else type(e).__name__})"
+            if isinstance(e, UsageHTTPError) and e.status == 429:
+                banked = {"reset_credits_rate_limited": True, "reset_credits_retry_after": e.retry_after}
+        banked = {**(banked or {}), "reset_credits": resets,
+                  **({"reset_credits_error": resets_error} if resets_error else {})}
+    if quota_error is not None:
+        return {**quota_error, **banked}
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "usage endpoint returned no quota object", "account": summary, **banked}
     windows = []
     shares = {s.get("limit_index"): s for s in data.get("weekly_scoped_shares") or [] if isinstance(s, dict)}
     for i, lim in enumerate(data.get("limits") or []):
@@ -386,6 +625,8 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: 
                 windows.append({"label": label, "kind": key, "percent": w.get("utilization"),
                                 "resets_at": w.get("resets_at")})
     opus_scoped = any("opus" in w["label"].lower() for w in windows)
+    if not windows:
+        return {"ok": False, "error": "usage endpoint returned no quota windows", "account": summary, **banked}
     return {"ok": True, "plan": oauth.get("rateLimitTier") or oauth.get("subscriptionType"), "windows": windows,
             "opus_separate": bool(data.get("seven_day_opus")) or opus_scoped,
             "extra_usage_enabled": bool((data.get("extra_usage") or {}).get("is_enabled")), "account": summary,
@@ -408,20 +649,21 @@ def claude_frame_line(rows: list[dict] | None = None, account: dict | None = Non
 #   id=oc-usage@account_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc.sh usage --account ‹label›`: one explicitly named Claude account's quota — the label resolved through the live native logins (oc_backend.account_for_label, actual auth status, never a cached folder), that folder's own OAuth token and only that account's host frames as fallback, the reading labelled with its label/epoch/identity; the selected account is neither read nor changed, ChatGPT is untouched, and an unavailable label is a clear failed reading.,
+#   comment=Named Claude quota without selection or ChatGPT reads: resolve the label against native logins, then reuse the same identity-keyed cache and 429 backoff as the active view and CLI; force requests the existing 30s minimum only outside provider backoff; failed reads fall back only to that account's host frames.,
 # ]
 def account_usage(label: str, fetch: Fetch = http_json, now: float | None = None,
-                  cli_version: str | None = None, rows: list[dict] | None = None) -> tuple[dict, str | None]:
+                  cli_version: str | None = None, rows: list[dict] | None = None, *,
+                  force: bool = False) -> tuple[dict, str | None]:
     """(reading, frame_line) for ONE named Claude account, whether or not it is selected.
 
-    The label is resolved against the live native logins, then `claude_usage` reads that account's own login folder;
-    only that account's host frames can stand in for it. Nothing about the selection, the registry or ChatGPT is
-    touched. An unavailable label is a failed reading whose error says why."""
+    The label is resolved against the live native logins, then `claude_usage` reads that account's own login folder
+    through the shared snapshot/backoff; only that account's host frames can stand in for it. Nothing about the
+    selection, the registry or ChatGPT is touched. An unavailable label is a failed reading whose error says why."""
     try:
         account = oc_backend.account_for_label(label)
     except oc_backend.SeatError as e:
         return {"ok": False, "error": str(e), "account": {"label": label, "epoch": None, "identity": None}}, None
-    reading = claude_usage(fetch, now=now, cli_version=cli_version, account=account)
+    reading = claude_usage(fetch, now=now, cli_version=cli_version, account=account, force=force)
     frame = None if reading.get("ok") else claude_frame_line(rows=rows, account=account)
     return reading, frame
 
@@ -771,23 +1013,34 @@ def render(claude: dict, chatgpt: dict | None, frame_line: str | None = None) ->
     """The human lines; `chatgpt=None` renders a Claude-only reading (an explicit --account read)."""
     lines = []
     if claude is not None:
-        if claude.get("ok"):
+        if claude.get("ok") or claude.get("stale"):
             title = claude.get("plan") or "?"
-            lines.append(f"🔋 Claude Max ({title})" + _account_tail(claude))
+            lines.append(f"🔋 Claude Max ({title})" + _account_tail(claude)
+                         + (" · STALE — historical reading, NOT current quota" if claude.get("stale") else ""))
+            if claude.get("observed_at") is not None:
+                lines.append("   " + _as_of(claude))
             for w in claude["windows"]:
                 tail = ""
                 if w.get("allowance_percent_of_weekly") is not None:
                     tail = (f"  (may use up to {_pct(w['allowance_percent_of_weekly'])} of the weekly total; "
                             f"so far {_pct(w.get('used_percent_of_weekly'))} of it)")
-                lines.append(f"   {w['label']:<14}{_pct(w['percent']):>5}  resets {when(w['resets_at'])}{tail}")
+                lines.append(f"   {w['label']:<14}{_pct(w['percent']):>5}  "
+                             + ("recorded reset " if claude.get("stale") else "resets ") + when(w['resets_at']) + tail)
             if not claude.get("opus_separate"):
                 lines.append("   Opus: no separate limit (it draws on the weekly total)")
         else:
             lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}" + _account_tail(claude))
             if frame_line:
                 lines.append(f"   last host frame (no Fable limit): {frame_line}")
+        if claude.get("note"):
+            lines.append("   " + claude["note"] + (f" Retry after {when(claude['retry_at'])}." if claude.get("retry_at") else ""))
+        elif claude.get("stale") and claude.get("error"):
+            lines.append("   current reading unavailable: " + claude["error"])
         if isinstance(claude.get("reset_credits"), list):
             lines.append(_banked_line(claude["reset_credits"]))
+        elif claude.get("reset_credits_note"):
+            lines.append("   banked resets: " + claude["reset_credits_note"]
+                         + (f" Retry after {when(claude['reset_credits_retry_at'])}." if claude.get("reset_credits_retry_at") else ""))
         elif claude.get("reset_credits_error"):
             lines.append(f"   banked resets   unavailable: {claude['reset_credits_error']}")
     if chatgpt is not None:
@@ -816,7 +1069,7 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc.sh usage`: Claude Max OAuth quota from the SELECTED account's own login, labelled with its label/epoch/identity and falling back only to that account's host frame, plus ChatGPT wham quota with automatic Codex renewal and explicit source/age or stale snapshot, each with its banked resets line; --account ‹label› reads one named Claude account instead (Claude only, selection unchanged); --provider chatgpt reads one configured ChatGPT account or the one OpenCode is actually using, stamped with its label and live active state (explicit UNKNOWN, never a guess); --provider chatgpt --list-accounts [--json] lists the configured entries and OpenCode's live active ID/label without reading quota; --json and --refresh-codex; never prints tokens or changes OpenCode credentials.,
+#   comment=Subscription quota CLI: Claude active/named reads share an identity-keyed private cache and provider backoff with pane readers; --refresh requests a deliberate Claude refresh (30s minimum, never bypasses 429). ChatGPT account/renewal/list behavior remains independent; --json retains provenance and stale age, never tokens or OpenCode credential changes.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
@@ -834,6 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "
                          "reading no quota")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of lines")
+    ap.add_argument("--refresh", action="store_true", help="deliberately refresh Claude quota/banked resets (30s minimum; returns cached during provider backoff)")
     ap.add_argument("--refresh-codex", action="store_true",
                     help="renew the Codex OAuth of the ChatGPT account being read (ignored by a Claude-only read)")
     args = ap.parse_args(argv)
@@ -854,9 +1108,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if reading.get("ok") else 1
     if args.provider == "claude" or (args.provider is None and args.account is not None):
         if args.account is not None:
-            claude, frame = account_usage(args.account)
+            claude, frame = account_usage(args.account, **({"force": True} if args.refresh else {}))
         else:
-            claude = claude_usage()
+            claude = claude_usage(**({"force": True} if args.refresh else {}))
             frame = None if claude.get("ok") else claude_frame_line()
         if args.json:
             payload = {"claude": claude, "chatgpt": None, "claude_frame_line": frame}
@@ -866,7 +1120,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("\n".join(render(claude, None, frame)))
         return 0 if claude.get("ok") else 1
-    claude, chatgpt = claude_usage(), chatgpt_account_usage(force_refresh=args.refresh_codex)
+    claude, chatgpt = claude_usage(**({"force": True} if args.refresh else {})), chatgpt_account_usage(force_refresh=args.refresh_codex)
     frame = None if claude.get("ok") else claude_frame_line()
     if args.json:
         print(json.dumps({"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame}, indent=1))

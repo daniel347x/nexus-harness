@@ -1,7 +1,8 @@
 /* Shared Claude account reader and deliberate switch control. Account names ONLY change the view;
  * the green ring follows the server's selected login, not the view or the requested switch target.
- * Quota caches are account-labelled and independent. Only Switch and Cancel send a POST. Durable
- * operation IDs survive reload/lost replies; a lost Cancel reply reads the same receipt, never switches.
+ * Quota caches are account-labelled; the server gives the active label and its named view one reading.
+ * Only Switch and Cancel send a POST. Durable operation IDs survive reload/lost replies; a lost
+ * Cancel reply reads the same receipt, never switches.
  */
 'use strict';
 
@@ -38,7 +39,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Account names view prewarmed separately labelled Claude quota caches without switching; the active login keeps its green ring. Only explicit Switch or waiting Cancel posts; durable ID/revision recovery survives reloads and lost/late replies, and stopping cannot be cancelled.,
+  //   comment=Account names view the same per-login Claude quota reading without switching; the active login keeps its green ring. Only explicit Switch or waiting Cancel posts; durable ID/revision recovery survives reloads and lost/late replies, and stopping cannot be cancelled. A stale provider reading keeps its last windows with the provider's own age and a quiet backoff countdown; ordinary viewing never forces a provider read.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -142,17 +143,40 @@
       paintQuota();
     }
 
+    function quotaAge(data) {
+      // The server adds the provider's own cross-process age, so this is the endpoint reading's age.
+      return Number.isFinite(data?.ageSeconds) ? data.ageSeconds + Math.max(0, (Date.now() - data.receivedAt) / 1000) : null;
+    }
+    function quotaRetryAt(label) {
+      const data = view.quotas.get(label), reading = data?.claude;
+      const at = Number.isFinite(reading?.retry_at) ? reading.retry_at : Number.isFinite(data?.retryAt) ? data.retryAt : null;
+      return at !== null && at * 1000 > Date.now() ? at * 1000 : null;
+    }
+    function agoText(seconds) {
+      return seconds < 45 ? 'just now' : seconds < 90 ? '1 min ago' : seconds < 3600 ? Math.floor(seconds / 60) + ' min ago' :
+        Math.floor(seconds / 3600) + ' h ago';
+    }
+    function untilText(ms) {
+      const seconds = Math.max(0, Math.ceil(ms / 1000));
+      return seconds < 60 ? seconds + 's' : seconds < 3600 ? Math.ceil(seconds / 60) + ' min' : Math.ceil(seconds / 3600) + ' h';
+    }
+    function clockStamp(seconds) {
+      try { return new Date(seconds * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
+      catch (error) { return ''; }
+    }
     function paintQuota() {
       if (!quotaEl) return;
       const label = view.shown, data = view.quotas.get(label), reading = data?.claude;
-      const age = Number.isFinite(data?.ageSeconds) ? data.ageSeconds + Math.max(0, (Date.now() - data.receivedAt) / 1000) : null;
+      const age = quotaAge(data);
+      const retryAt = quotaRetryAt(label);
       const now = Number.isFinite(data?.now) ? data.now + Math.max(0, (Date.now() - data.receivedAt) / 1000) : Date.now() / 1000;
       const rows = [], add = (text, cls = 'account-quota-note') => { const n = document.createElement('div'); n.className = cls; n.textContent = text; rows.push(n); };
       const known = view.status?.accounts?.find(row => row.label === label);
       if (!label) add('Choose an account to view its quota.');
       else if (view.status?.available && (!known || known.enrolled === false)) add(say(label) + ' is not signed in/enrolled.');
       else if (!reading) add(view.quotaErrors.get(label) ? 'Quota unavailable: ' + view.quotaErrors.get(label) : 'Reading ' + say(label) + ' quota…');
-      else if (!reading.ok && !reading.stale) add('Quota unavailable: ' + (reading.error || data.error || 'no reading'));
+      else if (!reading.ok && !reading.stale) add('Quota unavailable: ' + (reading.note || reading.error || data.error || 'no reading') +
+        (retryAt ? ' · next read in ' + untilText(retryAt - Date.now()) : ''));
       else {
         const windows = Array.isArray(reading.windows) ? reading.windows : [];
         // Keep missing windows visible as unknown, never as zero or another account's data.
@@ -166,16 +190,26 @@
         });
         windows.forEach((w, i) => { if (!used.has(i)) quotaRow(String(w.label || 'Window'), w, now, rows); });
         if (reading.extra_usage_enabled) add('Extra usage is on');
+        const observed = Number.isFinite(reading.observed_at) ? clockStamp(reading.observed_at)
+          : Number.isFinite(data.observedAt) ? clockStamp(data.observedAt) : '';
+        if (reading.stale) add('Stale: the last reading' +
+          (age === null ? '' : ' (' + agoText(age) + (observed ? ', as of ' + observed : '') + ')') +
+          ' · current reading unavailable: ' + (reading.note || reading.error || 'unknown'));
+        if (retryAt) add('Rate limited: next read in ' + untilText(retryAt - Date.now()) +
+          (reading.note ? ' · ' + reading.note : ''));
       }
       const key = rows.map(n => n.outerHTML).join('');
       if (quotaEl.renderKey !== key) { quotaEl.replaceChildren(...rows); quotaEl.renderKey = key; }
       const stale = age !== null && age > 300 || reading?.stale;
       quotaEl.setAttribute('data-stale', stale ? 'true' : 'false');
+      const failed = data?.error || view.quotaErrors.get(label);
       if (quotaStatus) quotaStatus.textContent = label ? say(label) + ' quota · ' +
-        (age === null ? 'not read yet' : 'read ' + (age < 60 ? 'just now' : Math.floor(age / 60) + ' min ago')) +
+        (age === null ? 'not read yet' : 'read ' + agoText(age)) +
         (reading?.plan ? ' · ' + String(reading.plan).replace(/^max_(\d+)x$/i, 'Max $1×') : '') +
         (stale ? ' · stale' : '') + (view.quotaBusy.has(label) || data?.refreshing ? ' · updating…' : '') +
-        (data?.error || view.quotaErrors.get(label) ? ' · last refresh failed: ' + (data?.error || view.quotaErrors.get(label)) : '') : '';
+        (retryAt ? ' · rate limited · next read in ' + untilText(retryAt - Date.now()) : '') +
+        (failed ? ' · last refresh failed: ' + failed : '') : '';
+      if (refreshButton) refreshButton.textContent = retryAt ? 'Waiting · ' + untilText(retryAt - Date.now()) : 'Refresh quota';
     }
 
     async function readQuota(label, force = false) {
@@ -188,7 +222,10 @@
         if (data.claude && data.claude.account?.label !== label) throw new Error('account label mismatch; quota not shown');
         view.quotas.set(label, { ...data, receivedAt: Date.now() }); view.quotaErrors.delete(label);
         clearTimeout(view.quotaTimers.get(label));
+        const retry = quotaRetryAt(label);
         if (data.refreshing) view.quotaTimers.set(label, setTimeout(() => readQuota(label), POLL_MS));
+        // A provider backoff is a schedule, not a failure: read again when its gate ends, never before.
+        else if (retry) view.quotaTimers.set(label, setTimeout(() => readQuota(label), Math.max(1000, retry - Date.now())));
       } catch (error) { view.quotaErrors.set(label, error.message); }
       finally { view.quotaBusy.delete(label); paintQuota(); }
     }
@@ -198,7 +235,7 @@
       view.shown = label;
       if (details) details.open = true;
       paint();
-      void readQuota(label, true);
+      void readQuota(label, false); // viewing is read-only: the cached reading is enough, never a provider read
     }
 
     function announce() {
@@ -374,7 +411,7 @@
       if (view.pendingId) poll();
       idleRefresh();
     });
-    const api = { root, refresh: () => { void readQuota(view.shown, true); return refreshStatus(true); }, paintQuota, select: show, switch: start, cancel, state: view };
+    const api = { root, refresh: (force = true) => { void readQuota(view.shown, force); return refreshStatus(force); }, paintQuota, select: show, switch: start, cancel, state: view };
     instances.set(root, api);
     return api;
   }

@@ -100,7 +100,7 @@
           if(q.account){
             fixture.accountUsageReads.push(q);
             const work=q.account==='work',at=s=>new Date(fixture.now+s*1000).toISOString();
-            data={schemaVersion:1,backend:'usage',ageSeconds:70,refreshing:false,now:fixture.now/1000,
+            data={schemaVersion:1,backend:'usage',ageSeconds:fixture.accountUsage[q.account]?.age_seconds ?? 70,refreshing:false,now:fixture.now/1000,
               claude:fixture.accountUsage[q.account]||{ok:true,account:{label:q.account},windows:[
                 {label:'five-hour',percent:work?72:41,resets_at:at(work?3600:9060)},
                 {label:'weekly',percent:work?81:45,resets_at:at(work?172800:50400)},
@@ -864,7 +864,7 @@
       phoneFixture.contextReads[0].fromSeq==='9007199254740991'&&!phoneFixture.contextReads[0].targetRef&&!phoneFixture.contextReads[0].cursor);
     const claudeText=meters('claude').map(n=>n.querySelector('.m-meter-label').textContent+' '+n.querySelector('.m-meter-percent').textContent).join('|');
     check('Claude shows one shared account-labelled set of five-hour, weekly and Fable quotas, percent used and reset countdowns ['+claudeText+']',
-      claudeText==='5-hour 41% used|Weekly 45% used|Fable weekly 40% used'&&!el('claude-plan')&&phoneFixture.usageReads[0]==='?refresh=1'&&
+      claudeText==='5-hour 41% used|Weekly 45% used|Fable weekly 40% used'&&!el('claude-plan')&&phoneFixture.usageReads[0]===''&&
       el('account').contains(el('claude'))&&el('claude').matches('[data-account-quotas]')&&
       meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 2h 31m · ')&&
       meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 14h 0m · ')&&
@@ -884,7 +884,7 @@
         a('[data-account-viewing]').textContent==='Viewing Work · NOT active; Personal stays active'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&w.getComputedStyle(personal).outlineColor===personalRing&&
         w.getComputedStyle(work).outlineStyle!=='solid'&&phoneFixture.accountPosts.length===0&&phoneFixture.accountCancels.length===0&&
-        switcher.textContent==='Switch to Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='work'&&q.refresh==='1'));
+        switcher.textContent==='Switch to Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='work'&&q.refresh===undefined));
       switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting);
       const posted=phoneFixture.accountPosts[0];
       check('phone: only explicit Switch posts once with label and durable operation ID; waiting explains the quiet restart and offers Cancel',
@@ -945,6 +945,19 @@
     check('a stale reading’s banked resets stay listed, marked as of the last reading; a failed Claude reading leaves its resets unknown ['+bankedNotes()+']',
       bankedNotes()==='Claude (active account): banked resets unknown · usage endpoint: HTTP 500 [error]|ChatGPT · 2 available · as of the last reading [warn]'&&
       meters('banked').length===2&&meters('banked')[0].dataset.flag==='urgent'&&meters('banked')[1].dataset.flag==='stale');
+    phoneFixture.accountUsage.personal={ok:false,stale:true,account:{label:'personal'},rate_limited:true,
+      retry_at:nowSeconds()+600,note:'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
+      observed_at:nowSeconds()-700,age_seconds:700,
+      windows:[{label:'five-hour',percent:88,resets_at:nowSeconds()+3600},{label:'weekly',percent:12,resets_at:nowSeconds()+86400}]};
+    el('account').querySelector('[data-account-refresh]').click();
+    await settle('stale account quota',()=>el('claude').textContent.includes('88% used'));
+    check('phone: a rate-limited Claude quota keeps its stale windows and provider as-of age, says why and waits instead of a red unknown ['+el('claude').textContent+']',
+      meters('claude')[0].querySelector('.m-meter-percent').textContent==='88% used'&&
+      meters('claude')[1].querySelector('.m-meter-percent').textContent==='12% used'&&
+      /Stale: the last reading \(11 min ago, as of \d/.test(el('claude').textContent)&&
+      el('claude').textContent.includes('Rate limited: next read in')&&
+      el('account').querySelector('[data-account-quota-status]').textContent.includes('rate limited · next read in')&&
+      el('account').querySelector('[data-account-refresh]').textContent.startsWith('Waiting · ')&&!el('claude').textContent.includes('Quota unavailable'));
     const claudeOk={ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[]};
     phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:null,reset_credits_error:'refused for this client (ineligible_reason: surface)'},
       chatgpt:{...phoneFixture.usage.chatgpt,ok:true,stale:false,reset_credits:null}};
@@ -961,6 +974,30 @@
     phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:[]}};
     el('usage-refresh').click();await settle('a verified Claude zero',()=>bankedNotes().startsWith('Claude (active account) · none banked'));
     check('a verified Claude zero (no grant) reads none banked, not an error',bankedNotes()==='Claude (active account) · none banked|ChatGPT · none banked'&&meters('banked').length===0);
+    phoneFixture.usage={...phoneFixture.usage,claude:{ok:false,rate_limited:true,retry_at:nowSeconds()+600,
+      note:'Claude quota refresh is waiting for the provider\'s retry time. No reading yet.'}};
+    el('usage-refresh').click();await settle('quiet 429 with no last good',()=>bankedNotes().includes('banked resets not read yet'));
+    check('a 429 with no last-good banked list is a quiet note with the provider retry gate, never a verified zero ['+bankedNotes()+']',
+      bankedNotes()==='Claude (active account): banked resets not read yet — Claude quota refresh is waiting for the provider\'s retry time. No reading yet. · next read in 10m|ChatGPT · none banked'&&
+      !el('banked').querySelector('.m-note[data-flag=error]')&&meters('banked').length===0);
+    phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:null,
+      reset_credits_rate_limited:true,reset_credits_retry_at:nowSeconds()+600,
+      reset_credits_note:'Claude banked reset refresh is waiting for the provider\'s retry time.'}};
+    el('usage-refresh').click();await settle('quiet banked-only 429',()=>bankedNotes().includes('Claude banked reset refresh'));
+    check('a banked-only 429 remains quiet while primary quota is healthy ['+bankedNotes()+']',
+      bankedNotes().includes('banked resets not read yet — Claude banked reset refresh is waiting')&&
+      bankedNotes().includes('next read in 10m')&&!el('banked').querySelector('.m-note[data-flag=error]'));
+    phoneFixture.usage={...phoneFixture.usage,claude:{...phoneFixture.usage.claude,reset_credits:[],
+      reset_credits_stale:true,reset_credits_observed_at:nowSeconds()-1800}};
+    el('usage-refresh').click();await settle('retained banked list',()=>bankedNotes().includes('as of the last reading'));
+    check('retained banked figures carry their own stale age even with fresh quota ['+bankedNotes()+']',
+      bankedNotes().includes('none banked · as of the last reading · banked list read 30 min ago · next read in 10m')&&
+      !el('banked').querySelector('.m-note[data-flag=error]'));
+    phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:[],reset_credits_observed_at:nowSeconds()-1800}};
+    el('usage-refresh').click();await settle('banked list age',()=>bankedNotes().includes('banked list read 30 min ago')&&
+      !bankedNotes().includes('as of the last reading')&&!bankedNotes().includes('next read in'));
+    check('a banked list from the provider’s 1 h cache names its own read age, never the quota reading’s ['+bankedNotes()+']',
+      bankedNotes()==='Claude (active account) · none banked · banked list read 30 min ago|ChatGPT · none banked');
     phoneFixture.readouts[A.executionId]={state:'unavailable',reason:'no matching-generation host call and the generation cutoff is unknown'};
     phoneFixture.now+=11000;await api.readContexts();
     check('a newer unknown read keeps the last measured figure, marked as last known (the desktop gauge’s rule)',

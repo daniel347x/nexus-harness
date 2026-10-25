@@ -82,6 +82,23 @@ function quota(label, percent = label === 'work' ? 12 : 76) {
       {label:'weekly',percent:34,resets_at:Date.now()/1000+172800},{label:'Fable weekly',percent:56,resets_at:Date.now()/1000+172800}] } };
 }
 
+function quotaLimited(label) {
+  const now = Date.now()/1000;
+  return { schemaVersion: 1, backend: 'usage', now, ageSeconds: 700, refreshing: false, retryAt: now + 600,
+    claude: { ok:false, stale:true, rate_limited:true, retry_at: now + 600, observed_at: now - 700,
+      note:'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
+      error:'usage endpoint: HTTP 429', account:{label},
+      windows:[{label:'five-hour',percent:88,resets_at:now+3600},{label:'weekly',percent:12,resets_at:now+86400}] } };
+}
+
+function quotaNoGood(label) {
+  const now = Date.now()/1000;
+  return { schemaVersion: 1, backend: 'usage', now, ageSeconds: null, refreshing: false, retryAt: now + 600,
+    claude: { ok:false, stale:false, rate_limited:true, retry_at: now + 600,
+      note:'Claude quota refresh is waiting for the provider\'s retry time. No reading yet.',
+      error:'usage endpoint: HTTP 429', account:{label} } };
+}
+
 function boot({ routes, storage = new Map(), body = accounts(), quotaRoute } = {}) {
   const ui = panel();
   const requests = [], events = [], timers = [];
@@ -290,6 +307,44 @@ test('late quota for the other account never replaces the viewed account', async
   release();await tick();
   assert.match(page.ui.quotas.outerHTML,/76% used/);
   assert.doesNotMatch(page.ui.quotas.outerHTML,/12% used/);
+});
+
+test('viewing either account never forces a provider read; only the Refresh button asks', async () => {
+  const page = boot();
+  await tick();
+  page.ui.personal.listeners.click(); await tick();
+  page.ui.work.listeners.click(); await tick();
+  const usage = page.requests.filter(r => r.url.startsWith('/api/usage'));
+  assert.ok(usage.length >= 2);
+  assert.ok(usage.every(r => !r.url.includes('refresh=1')), 'opening or toggling only reads the cache');
+  page.ui.refresh.listeners.click(); await tick();
+  assert.ok(page.requests.some(r => r.url === '/api/usage?account=work&refresh=1'), 'the one deliberate Refresh asks');
+});
+
+test('a rate-limited Claude reading keeps its stale windows, says why and waits before asking again', async () => {
+  const page = boot({ quotaRoute: label => ({ status: 200, body: quotaLimited(label) }) });
+  await tick();
+  const text = page.ui.quotas.outerHTML;
+  assert.match(text, /88% used/);
+  assert.match(text, /12% used/);
+  assert.match(text, /Stale: the last reading/);
+  assert.match(text, /Rate limited: next read in/);
+  assert.match(page.ui.quotaStatus.textContent, /rate limited · next read in/);
+  assert.match(page.ui.refresh.textContent, /^Waiting · /);
+  page.ui.refresh.listeners.click(); await tick();
+  assert.match(page.ui.refresh.textContent, /^Waiting · /, 'a manual Refresh during a live backoff says it is waiting');
+  assert.doesNotMatch(page.ui.quotas.outerHTML, /Quota unavailable/);
+});
+
+test('a 429 before any Claude reading is a quiet note with the retry countdown, never unknown windows', async () => {
+  const page = boot({ quotaRoute: label => ({ status: 200, body: quotaNoGood(label) }) });
+  await tick();
+  const text = page.ui.quotas.outerHTML;
+  assert.match(text, /Quota unavailable: Claude quota refresh is waiting for the provider's retry time\. No reading yet\./);
+  assert.match(text, /next read in/);
+  assert.doesNotMatch(text, /0% used/);
+  assert.match(page.ui.quotaStatus.textContent, /rate limited · next read in/);
+  assert.match(page.ui.refresh.textContent, /^Waiting · /);
 });
 
 test('a foreign quota label is never displayed and a passed reset never shows its old percentage', async () => {

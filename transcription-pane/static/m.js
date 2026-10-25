@@ -1889,7 +1889,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadUsage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Context view: reads the pane's cached subscription allotments (GET /api/usage, refresh=1 when the view opens or Refresh is tapped; the server bounds provider reads), sooner while a refresh is under way.,
+  //   comment=Context view: reads the pane's cached subscription allotments (GET /api/usage) without forcing a provider read on opening or on the view's own poll; the one manual Refresh asks refresh=1, which the server still bounds and which waits out a provider backoff, and refreshes sooner only while one is under way.,
   // ]
   async function phoneReadUsage(force=false) {
     if (state.usageBusy || (!force && Date.now() < state.usageNext)) return;
@@ -1966,20 +1966,31 @@ const phoneManager = (() => {
   //   id=opc-pane@bankedResetNodes,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Context view's Banked resets section: per source (Claude's and ChatGPT's reset_credits from /api/usage), how many are available and each one's local expiry to the minute with a countdown, soonest first, plus the limits a Claude grant clears; one within 24 h is flagged urgent; a failed or missing read says so (with its reason), never zero; a stale reading's list is marked as such.,
+  //   comment=Banked resets by source: held grants, expiry/countdown and cleared windows, urgent within 24h; primary or banked-only 429s show a quiet note and the shared endpoint retry countdown, never a false zero. Retained lists show their own observation age and stale flag independently of healthy quota.,
   // ]
   function bankedResetNodes(u, now, waiting) {
     const nodes=[], at=c=>Number.isFinite(c?.expires_at) ? c.expires_at : Infinity, count=c=>Number.isInteger(c.count) && c.count > 0 ? c.count : 1;
+    const retryText=r=>{ const at=Number.isFinite(r?.retry_at) ? r.retry_at : r?.reset_credits_retry_at;
+      const left=Number.isFinite(at) ? at-now : null; return left !== null && left > 0 ? ' · next read in '+span(left) : ''; };
     for (const source of BANKED_SOURCES) {
-      const r=source.reading(u), credits=r?.reset_credits, stale=!!r?.stale;
+      const r=source.reading(u), credits=r?.reset_credits, stale=!!r?.stale || !!r?.reset_credits_stale;
       if (!r) { nodes.push(noteNode(source.name+': '+waiting)); continue; }
       if (!Array.isArray(credits)) {
-        nodes.push(noteNode(source.name+': banked resets '+(r.ok || stale ? 'could not be read' : 'unknown · '+(r.error || 'reading unavailable'))+
-          (r.reset_credits_error ? ' · '+r.reset_credits_error : ''),'error'));
+        if (r.rate_limited || r.reset_credits_rate_limited) {
+          // A backoff is not a failed read to shout about: the provider's quiet note and its gate.
+          const note=r.reset_credits_note || r.note;
+          nodes.push(noteNode(source.name+': banked resets not read yet'+(note ? ' — '+note : '')+retryText(r)));
+        } else {
+          nodes.push(noteNode(source.name+': banked resets '+(r.ok || stale ? 'could not be read' : 'unknown · '+(r.error || 'reading unavailable'))+
+            (r.reset_credits_error ? ' · '+r.reset_credits_error : ''),'error'));
+        }
         continue;
       }
+      const bankedAt=Number.isFinite(r.reset_credits_observed_at) ? r.reset_credits_observed_at : null;
+      const bankedAge=bankedAt !== null ? Math.max(0, now-bankedAt) : Number.isFinite(r.reset_credits_age_seconds) ? r.reset_credits_age_seconds : null;
+      const ageNote=bankedAge !== null && bankedAge >= 60 ? ' · banked list read '+ago(bankedAge) : '';
       const live=credits.filter(c=>c && at(c) > now).sort((a,b)=>at(a)-at(b)), total=live.reduce((n,c)=>n+count(c),0);
-      nodes.push(noteNode(source.name+' · '+(total ? total+' available' : 'none banked')+(stale ? ' · as of the last reading' : ''),stale ? 'warn' : ''));
+      nodes.push(noteNode(source.name+' · '+(total ? total+' available' : 'none banked')+(stale ? ' · as of the last reading' : '')+ageNote+retryText(r),stale ? 'warn' : ''));
       for (const c of live) {
         const known=at(c) !== Infinity, left=known ? at(c)-now : null, urgent=known && left < 86400;
         const clears=Array.isArray(c.clears) && c.clears.length ? 'clears '+c.clears.map(k=>CLEARS[k] || String(k).replace(/_/g,' ')).join(' + ') : '';
@@ -2030,10 +2041,12 @@ const phoneManager = (() => {
     fillMeters($('banked'),bankedResetNodes(u,now,waiting));
     const age=Number.isFinite(u?.ageSeconds) ? u.ageSeconds+(Date.now()-u.receivedAt)/1000 : null;
     const old=age !== null && age > USAGE_STALE_SECONDS, failed=u?.error || (u && state.usageError);
+    const wait=Number.isFinite(u?.retryAt) ? Math.max(0, u.retryAt-now) : null;
     $('usage-status').parentNode.dataset.stale=String(!!(old || failed));
     text($('usage-status'),u?.refreshing && age === null ? 'Reading the providers…' :
       age === null ? (failed ? 'Not read: '+failed : '') :
-      (old ? 'Reading is '+ago(age).replace(/ ago$/,'')+' old' : 'Updated '+ago(age))+(u.refreshing ? ' · updating…' : '')+(failed ? ' · last refresh failed: '+failed : ''));
+      (old ? 'Reading is '+ago(age).replace(/ ago$/,'')+' old' : 'Updated '+ago(age))+(u.refreshing ? ' · updating…' : '')+
+      (wait !== null ? ' · waiting out the Claude rate limit · next read in '+span(wait) : '')+(failed ? ' · last refresh failed: '+failed : ''));
   }
   async function poll() {
     if (state.pollBusy) return;
@@ -2065,7 +2078,7 @@ const phoneManager = (() => {
       // nothing until Dan chooses, and nothing at all while hidden.
       const frame=$('glimpse-frame'); if (!frame.getAttribute('src')) frame.src='/glimpse.html';
     } else if (view === 'context') {
-      state.contextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(true); void window.OCAccounts?.get($('account'))?.refresh(); void poll();
+      state.contextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false); void poll();
     } else { state.nextList=0; void poll(); }
   }
   function updatePhoneViewport() {

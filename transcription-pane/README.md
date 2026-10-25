@@ -926,9 +926,11 @@ current behavior only.
   the share **used** with the time until that window resets in brackets (`(4h 50m)` under a day,
   `(5d 3h)` beyond; nothing once passed or unknown), turning green → orange → red (`--quota-*` thresholds in the `sessions.css`
   theme block); hover gives left/used, reset time, freshness (Fable's weekly share, ChatGPT model
-  availability). No reading, a failed provider, a missing figure or a window that reset after the
-  reading is a grey `?`, never zero; a reading over 5 minutes old or ChatGPT's own stale snapshot
-  stays visible, dimmed. It polls the same cached `GET /api/usage` every 60 s while the page is
+  availability). No reading, a failed provider without a last-good reading, a missing figure or a window that reset after the
+  reading is a grey `?`, never zero; a reading over 5 minutes old stays visible, dimmed, and Claude's or
+  ChatGPT's own stale last-good snapshot stays visible too, marked stale with its provider age; a Claude
+  rate-limit backoff is a quiet countdown in the tooltip and no click reads before its `retry_at`. It
+  polls the same cached `GET /api/usage` every 60 s while the page is
   visible (5 s while the server refreshes, 20 s after a failure); a click asks `refresh=1`, still
   bounded by the server. Narrow lists shorten the brackets to `(4h)`/`(5d)`, then drop them, then the
   provider words, then the window names (container widths 490/405/320/255 px, measured).
@@ -1029,11 +1031,24 @@ loopback behave the same, and no login-folder path or secret ever reaches a brow
 dispatched as a `oc-account-switch` document event for a page that wants to refresh its Claude rows.
 
 `GET /api/usage?account=personal|work[&refresh=1]` reads that label's own native login without selecting
-it or reading/renewing GPT credentials. Each account has an independent bounded background cache;
-the browser preloads both enrolled labels, labels the age and rejects another account's response.
-Missing windows/reset times stay unknown; a passed reset does not show an old percentage as current.
-The default `/api/usage`, GPT block and sidebar remain current-account readings. Phone banked Claude
-resets are explicitly labelled **active account**, independent of the quota view toggle.
+it or reading/renewing GPT credentials. There is **one bounded background cache per Claude login**: the
+default `/api/usage` of the active label and that label's named view share it, so the active account's
+endpoint is read once, while GPT has its own independent cache (a Claude backoff never holds GPT back,
+and a GPT read never reads Claude). A primary quota 429 keeps the last good windows visible with their
+provider age, a quiet note and `retry_at`; no poll — `refresh=1` included — starts a read before that time.
+A banked-only 429 has its own shared retry time: the last banked list stays labelled historical while
+healthy quota can still refresh. The
+browser preloads both enrolled labels without forcing, labels the age and rejects another account's
+response. Missing windows/reset times stay unknown; a passed reset does not show an old percentage as
+current. Phone banked Claude resets are explicitly labelled **active account**, independent of the
+quota view toggle.
+`scripts/oc_usage.py` also shares that endpoint snapshot/backoff with CLI readers under an identity-keyed
+interprocess lock (`$XDG_STATE_HOME/opencode-companion/claude-usage/`, default `~/.local/state/…`). Ordinary
+quota TTL is 120 s, banked resets 1 h (their own age is shown); deliberate Refresh / `oc.sh usage --refresh`
+can refresh both after the existing 30 s minimum. A 429 honours `Retry-After` (seconds or HTTP date), else
+waits 2 min, growing to 30 min on repeats; no reader bypasses the failing endpoint's gate. Quota is read
+first, so banked-reset throttling cannot starve it. `requests.jsonl` there records actual
+endpoint attempts, account label, parent caller and status only (bounded 1 MiB, no credentials or bodies).
 Activation: guarded pane-only restart, then reload desktop and phone pages. No Claude host restart
 is needed to activate these view/cancel controls; an actual deliberate account switch still restarts it.
 
@@ -2146,17 +2161,22 @@ line each, soonest first, with its expiry in the phone's local time to the minut
 when it holds several (`2× …`) and *held · not usable right now* when paused. A failed read says
 so, with its reason (never zero): for Claude, only `no_grant` is a verified *none banked*; a
 `surface` refusal or a missing block is *could not be read*. A stale reading's list is marked *as
-of the last reading*. Sources are `BANKED_SOURCES` in `m.js`. A Manager's figure is the desktop's own `contextReadout` (the last
+of the last reading*, and a list from the provider's 1 h banked-reset cache names its own read age;
+a 429 with no list yet is a quiet *not read yet* note with the provider's retry time, never a
+verified zero. Sources are `BANKED_SOURCES` in `m.js`. A Manager's figure is the desktop's own `contextReadout` (the last
 completed model call, never a guess); the view reads it every 10 s from an exact-execution
 `/api/claude/events` page that starts past the last row, so no rows travel, and the open
 conversation's own pages keep the selected Manager's figure fresh. A newer unknown read keeps the
 last measured figure, marked as such. The allotments come from read-only **`GET /api/usage`**,
-under the same origin policy as `/m`: the server answers from one cached `oc.sh usage --json`
-reading and refreshes it single-flight in the background (an ordinary poll after 2 minutes;
-opening the view or **Refresh** after 30 seconds; never more often than every 30 seconds, failures
-included), so the page never hammers the providers. The account hash is not sent. The footer
+under the same origin policy as `/m`: each Claude login has one cached reading (the active label's
+default view and its named view share it) beside an independent GPT cache, refreshed single-flight
+in the background (an ordinary poll after 2 minutes; an explicit **Refresh** after 30 seconds and only
+outside a provider's retry time; never more often than every 30 seconds, failures included), so the
+page never hammers the providers. Opening Context or toggling an account only reads that cache; it
+never forces a provider read. The account hash is not sent. The footer
 gives the reading's age, turning amber with the failure when it is over 5 minutes old or a refresh
-failed; a provider's own stale snapshot says so.
+failed; a provider's own stale snapshot says so, keeps its last windows and names the provider's
+retry time rather than a red error.
 
 Chat, the text box and Programs each have their own **maximize** icon (four outward corners).
 The text box fills the visible phone screen with just its compact button row
@@ -2477,7 +2497,9 @@ real bake-off folder). The module's pure parts (paths, live kinds, captions, lab
 by side's picks, stepping, nudges and geometry) are `node tests/js/test_glimpse_lightbox.js` in the NEXUS checkout.
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html`, `/api/usage` and
 `/api/opencode/{events,tool-record}` accepted with the configured Serve headers and refused with remote
-OFF or foreign headers, plus the usage cache's single-flight and gap; `test_opencode_conversation_api.py`
+OFF or foreign headers, plus each provider cache's single-flight, gap and provider `retry_at` gate (a
+forced read included), the roster of two independent provider reads, and the provider age riding beside
+the pane age; `test_opencode_conversation_api.py`
 checks the OpenCode tool-record against the desktop inspector's own reading of the same bytes.
 `test_pane_accounts.py` covers the Claude account switch offline: the CLI status normalization (labels,
 epoch and the public identity only — never a login folder path or a token), the one durable operation's
@@ -2486,6 +2508,9 @@ the same-operation-id and busy refusals, the one-live-Manager resume, a pane res
 record, and both routes' same-origin/Serve guards; `account-switch.test.cjs` drives the actual
 `static/account-switch.js` in a VM: account-name taps never POST, separate active/viewed state,
 account-labelled percentages/reset countdowns, foreign/late-response isolation, passed-reset unknown,
+a stale rate-limited reading keeping its windows with the provider age and a waiting Refresh, a 429
+before any reading as a quiet note with its retry countdown, ordinary
+taps never forcing a read (only Refresh does),
 the explicit label-only Switch, waiting → switching → active, waiting Cancel (also a lost reply),
 same-ID reload recovery, and unavailable-selector/refusal text. The actual-markup phone/desktop
 suites also exercise these controls with inert account/status/usage transports.

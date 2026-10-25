@@ -19,7 +19,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/focus-request         the current request and its state (pane, or a CodeNomad page with ?watcherId=)
   POST /api/focus-request/claim   CodeNomad text/plain compare-and-claim {nonce, watcherId, visible}
   POST /api/focus-request/report  CodeNomad text/plain outcome {nonce, watcherId, code done|failed|no-tab, ...}
-  GET  /api/usage[?account=personal|work&refresh=1] cached allotments; named views read only that Claude login;
+  GET  /api/usage[?account=personal|work&refresh=1] cached allotments; one Claude cache per login (the
+                                  default view and the same named active label share it) beside an
+                                  independent GPT cache; named views read only that Claude login;
                                   same origin policy as /m, read-only
   GET  /api/telemetry?program=CORE | ?sid=ID[&sid=ID…]
                                   oc.sh telemetry's numbers for the program views' session rows (pane_telemetry.py);
@@ -158,59 +160,180 @@ _activity = PaneActivity()
 
 
 # @beacon[
-#   id=opc-pane@UsageReadings,
+#   id=opc-pane@ReadingCache,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Cached selected-provider allotments plus isolated Claude label views via usage --account LABEL --json without selecting or reading GPT; login changes during a refresh drop even an existing cached reading, and foreign-account readings/private hashes never publish.,
+#   comment=One bounded provider cache: refresh after provider plus pane age reaches the freshness threshold, or when a failed read's provider retry gate expires; never more often than MIN_GAP or before retry_at, even when forced. Failures retain the last good reading and its real age.,
 # ]
-class UsageReadings:
+class ReadingCache:
     FRESH_SECONDS = 120  # an ordinary poll refreshes a reading older than this
-    FORCE_SECONDS = 30   # opening the Context view (refresh=1) refreshes a reading older than this
+    FORCE_SECONDS = 30   # a view's own read refreshes a reading older than this
     MIN_GAP = 30         # never start provider reads more often than this, failures included
-    TIMEOUT = 90         # two provider reads of up to 20 s each, plus the host-frame fallback
+    TIMEOUT = 90         # one provider read of up to 20 s, plus the CLI's own cross-process wait
     SCRIPT = HERE.parent / "scripts" / "oc_usage.py"
 
-    def __init__(self, run=None, clock=time.time, start=None, account_reader=None, run_account=None,
-                 label_reader=None, _account=None):
-        from claude_headless.accounts import selected_account
-        self.label_reader = label_reader
-        self.run_account, self.view_account, self.named = run_account, _account, {}
-        self.account_reader = account_reader or selected_account
-        self.account_key = None
-        self.run, self.clock, self.lock = run or self._run_script, clock, threading.Lock()
+    def __init__(self, clock=time.time, start=None):
+        self.clock = clock
         self.start = start or (lambda work: threading.Thread(target=work, name="usage-refresh", daemon=True).start())
-        self.reading, self.observed_at, self.error, self.refreshing, self.attempted_at = None, None, None, False, None
-
-    def _run_script(self):
-        # The same command Dan runs; the default may renew Codex OAuth near expiry. An explicit
-        # --account reads Claude alone, never selecting a login or reading/renewing Codex.
-        args = [sys.executable, str(self.SCRIPT), *(['--account', self.view_account] if self.view_account else []), '--json']
-        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                                text=True, encoding="utf-8", errors="replace", timeout=self.TIMEOUT)
-        try:
-            return json.loads(result.stdout)
-        except ValueError:
-            raise RuntimeError(f"usage tool exited {result.returncode} without a JSON reading") from None
+        self.lock = threading.Lock()
+        self.reading, self.observed_at, self.error = None, None, None
+        self.refreshing, self.attempted_at, self.retry_at = False, None, None
 
     def _refresh(self):
+        raise NotImplementedError
+
+    @staticmethod
+    def _provider_age(reading):
+        # The provider's own age (its cross-process cache) rides beside the pane's, so a cached
+        # endpoint reading never looks fresher than it is.
+        age = reading.get('age_seconds') if isinstance(reading, dict) else None
+        return float(age) if isinstance(age, (int, float)) and not isinstance(age, bool) else 0.0
+
+    @classmethod
+    def _sampled_age(cls, pane_age, reading):
+        """The reading's true age; a failure that never observed the provider has no as-of at all."""
+        if pane_age is None:
+            return None
+        if (isinstance(reading, dict) and reading.get('ok') is False
+                and reading.get('observed_at') is None and reading.get('age_seconds') is None):
+            return None
+        return pane_age + cls._provider_age(reading)
+
+    @staticmethod
+    def _retry_time(reading):
+        # A 429's provider-issued gate: no poll, forced or not, starts a read before it.
+        at = reading.get('retry_at') if isinstance(reading, dict) else None
+        return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+
+    def _publish(self, reading):
+        with self.lock:
+            self.reading, self.observed_at, self.error = reading, self.clock(), None
+            self.retry_at = self._retry_time(reading)
+
+    def _body(self, force=False):
+        now = self.clock()
+        with self.lock:
+            age = None if self.observed_at is None else max(0.0, now - self.observed_at)
+            sampled = self._sampled_age(age, self.reading)
+            retry_due = self.retry_at is not None and now >= self.retry_at
+            due = retry_due or sampled is None or sampled >= (self.FORCE_SECONDS if force else self.FRESH_SECONDS)
+            backoff = self.retry_at is not None and now < self.retry_at
+            begin = due and not backoff and not self.refreshing and (
+                self.attempted_at is None or now - self.attempted_at >= self.MIN_GAP)
+            if begin:
+                self.refreshing, self.attempted_at = True, now
+        if begin:
+            # Outside the lock: the refresh takes it to publish its reading. A deliberate read lets the
+            # CLI use its own 30 s minimum, never bypassing a provider backoff.
+            self.start(lambda: self._refresh(force))
+        with self.lock:
+            age = None if self.observed_at is None else max(0.0, now - self.observed_at)
+            sampled = self._sampled_age(age, self.reading)
+            waiting = self.retry_at is not None and now < self.retry_at
+            return {"now": now, "ageSeconds": sampled, "observedAt": self.observed_at,
+                    "error": self.error, "refreshing": self.refreshing,
+                    "retryAt": self.retry_at if waiting else None,
+                    "reading": copy.deepcopy(self.reading)}
+
+
+def _usage_script(*args):
+    """One oc_usage.py invocation's parsed JSON payload; it never selects a login or prints a token."""
+    result = subprocess.run([sys.executable, str(ReadingCache.SCRIPT), *args, '--json'],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=ReadingCache.TIMEOUT)
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError(f"usage tool exited {result.returncode} without a JSON reading") from None
+
+
+# @beacon[
+#   id=opc-pane@ChatGptUsage,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The ChatGPT half of /api/usage: its own oc_usage --provider chatgpt --json cache beside the Claude account caches, so a Claude backoff or failure never holds GPT back and a GPT refresh never reads Claude; the private account key is dropped before anything publishes.,
+# ]
+class ChatGptUsage(ReadingCache):
+    def __init__(self, run=None, clock=time.time, start=None):
+        super().__init__(clock=clock, start=start)
+        self.run = run  # an injected reading (tests); production runs the CLI below
+
+    def _refresh(self, force=False):
+        try:
+            data = self.run() if self.run is not None else _usage_script('--provider', 'chatgpt')
+            if not isinstance(data, dict) or not isinstance(data.get('chatgpt'), dict):
+                raise RuntimeError("usage tool returned an unexpected reading")
+            reading = copy.deepcopy(data['chatgpt'])
+            if not isinstance(reading.get('ok'), bool):
+                raise RuntimeError("usage tool returned an unexpected reading")
+            self._publish({k: v for k, v in reading.items() if k != 'account_key'})
+        except Exception as error:  # noqa: BLE001 — the last good reading stays, with the failure beside it
+            with self.lock:
+                self.error = (str(error) or type(error).__name__)[:300]
+        finally:
+            with self.lock:
+                self.refreshing = False
+
+    def snapshot_body(self, force=False):
+        body = self._body(force)
+        reading = body.pop("reading")
+        return {**body, "chatgpt": reading}
+
+
+# @beacon[
+#   id=opc-pane@AccountUsage,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The one Claude reading for one login: the selected login (usage --provider claude) or a named label (usage --account LABEL) without selecting anything or touching GPT; a login change during a refresh drops even an existing cached reading, a foreign label/identity never publishes, and the label view and the default view of the same active login share this cache.,
+# ]
+class AccountUsage(ReadingCache):
+    def __init__(self, run=None, account_reader=None, view_account=None, clock=time.time, start=None):
+        super().__init__(clock=clock, start=start)
+        self.run, self.account_reader, self.view_account = run, account_reader, view_account
+        self.account_key, self.frame = None, None
+
+    def _key(self, selected):
+        # A named label is bound to its native login; the selected login also follows the switch epoch.
+        return (selected.get('identity'), None if self.view_account else selected.get('epoch'))
+
+    def check_selected(self, selected):
+        """Drop a cached reading whose login no longer matches; never asks native auth."""
+        selected = selected if isinstance(selected, dict) else {}
+        if self.view_account is not None and selected.get('label') != self.view_account:
+            return  # the selector moved elsewhere; this cache's own refresh checks its label's login
+        key = self._key(selected)
+        with self.lock:
+            if self.account_key != key:
+                self.reading, self.observed_at, self.error, self.retry_at = None, None, None, None
+                self.frame = None
+                self.account_key = key
+
+    def _refresh(self, force=False):
         try:
             selected = self.account_reader()
-            key = (selected.get('identity'), None if self.view_account else selected.get('epoch'))
+            key = self._key(selected)
             if self.view_account:
                 with self.lock:
                     if self.account_key != key:
-                        self.reading, self.observed_at = None, None
+                        self.reading, self.observed_at, self.error, self.retry_at, self.frame = None, None, None, None, None
                         self.account_key = key
-            data = self.run()
-            if (not isinstance(data, dict) or not isinstance(data.get("claude"), dict)
-                    or (self.view_account is None and not isinstance(data.get("chatgpt"), dict))):
+            if self.run is not None:
+                data = self.run()
+            else:
+                # The active label reads the selector directly (`--provider claude`), exactly the login
+                # the default view means; an inactive label resolves its own login (`--account LABEL`).
+                args = (['--provider', 'claude'] if self.view_account is None or selected.get('_selected_login')
+                        else ['--account', self.view_account])
+                data = _usage_script(*args, *(['--refresh'] if force else []))
+            if (not isinstance(data, dict) or not isinstance(data.get('claude'), dict)
+                    or not isinstance(data['claude'].get('ok'), bool)):
                 raise RuntimeError("usage tool returned an unexpected reading")
             current = self.account_reader()
-            if key != (current.get('identity'), None if self.view_account else current.get('epoch')):
+            if key != self._key(current):
                 if self.view_account:
                     with self.lock:
-                        self.reading, self.observed_at = None, None
-                        self.account_key = (current.get('identity'), None)
+                        self.reading, self.observed_at, self.error, self.retry_at, self.frame = None, None, None, None, None
+                        self.account_key = self._key(current)
                 return  # a completed reading from the account just left is not current quota
             claude = copy.deepcopy(data['claude'])
             marker = claude.get('account')
@@ -228,13 +351,10 @@ class UsageReadings:
             frame = data.get("claude_frame_line")
             if isinstance(frame, str):
                 frame = re.sub(r'login [a-fA-F0-9]+,?\s*', '', frame)
-            reading = {"claude": claude,
-                       "claudeFrameLine": frame if isinstance(frame, str) else None}
-            if self.view_account is None:
-                reading['chatgpt'] = {k: v for k, v in data['chatgpt'].items() if k != 'account_key'}
             with self.lock:
                 self.account_key = key
-                self.reading, self.observed_at, self.error = reading, self.clock(), None
+                self.frame = frame if isinstance(frame, str) else None
+            self._publish(claude)
         except Exception as error:  # noqa: BLE001 — the last good reading stays, with the failure beside it
             with self.lock:
                 self.error = (str(error) or type(error).__name__)[:300]
@@ -242,48 +362,96 @@ class UsageReadings:
             with self.lock:
                 self.refreshing = False
 
+    def snapshot_body(self, force=False):
+        body = self._body(force)
+        reading = body.pop("reading")
+        with self.lock:
+            frame = self.frame
+        body.update({"status": "ready" if reading else "loading" if body["refreshing"] else "unavailable",
+                     "claudeFrameLine": frame})
+        if reading is not None:
+            body["claude"] = reading
+        return body
+
+
+# @beacon[
+#   id=opc-pane@UsageReadings,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The pane's usage facade: one Claude cache per login — the default view and a named view of the same active label share it — beside an independent ChatGPT cache; the default answer composes the active Claude reading with GPT, a named answer is that label's Claude reading alone, and no route reads either provider without the bounded cache admitting it.,
+# ]
+class UsageReadings:
+    FRESH_SECONDS = ReadingCache.FRESH_SECONDS
+    FORCE_SECONDS = ReadingCache.FORCE_SECONDS
+    MIN_GAP = ReadingCache.MIN_GAP
+    SCRIPT = ReadingCache.SCRIPT
+
+    def __init__(self, run=None, clock=time.time, start=None, account_reader=None, run_account=None,
+                 label_reader=None, run_chatgpt=None):
+        from claude_headless.accounts import selected_account
+        self.clock, self.start = clock, start
+        self.account_reader = account_reader or selected_account
+        self.label_reader = label_reader or self._resolve_label
+        self.run_account = run_account  # an injected named reader (tests); production runs the CLI below
+        self.named, self.lock = {}, threading.Lock()
+        self.selected = AccountUsage(run, self.account_reader, clock=clock, start=start)
+        self.chatgpt = ChatGptUsage(run_chatgpt, clock=clock, start=start)
+
+    @staticmethod
+    def _resolve_label(label):
+        from claude_headless.accounts import resolve_account
+        return resolve_account(label)
+
+    def _account(self, label):
+        with self.lock:
+            cache = self.named.get(label)
+            if cache is None:
+                def reader(label=label):
+                    # The active label IS the selected login: no native-auth subprocess is needed for it,
+                    # and the cache object is shared with the default view of that account.
+                    try:
+                        selected = self.account_reader()
+                    except Exception:
+                        selected = None
+                    if isinstance(selected, dict) and selected.get('label') == label:
+                        return {**selected, '_selected_login': True}
+                    return self.label_reader(label)
+                cache = AccountUsage((lambda label=label: self.run_account(label)) if self.run_account else None,
+                                     reader, view_account=label, clock=self.clock, start=self.start)
+                self.named[label] = cache
+            return cache
+
     def snapshot(self, force=False, account=None):
         if account is not None:
             if account not in claude_accounts.LABELS:
                 raise ReaderError(400, 'schema', 'usage account must be personal or work')
-            with self.lock:
-                if account not in self.named:
-                    from claude_headless.accounts import resolve_account
-                    reader = self.label_reader or resolve_account
-                    self.named[account] = UsageReadings(
-                        run=(lambda: self.run_account(account)) if self.run_account else None,
-                        clock=self.clock, start=self.start, account_reader=lambda: reader(account), _account=account)
-                cache = self.named[account]
-            return cache.snapshot(force=force)
-        now = self.clock()
+            return {"schemaVersion": 1, "backend": "usage", "account": account,
+                    **self._account(account).snapshot_body(force=force)}
         try:
-            # Named-account resolution asks native auth status; keep it in the background refresh,
-            # never on the phone's read path. Cached readings retain their own as-of age on failure.
-            current = self.account_reader() if self.view_account is None else None
-            key = (current.get('identity'), current.get('epoch')) if current is not None else self.account_key
+            selected = self.account_reader()
         except Exception:
-            key = ('unavailable', None)  # no stale claim when selection cannot be read
-        with self.lock:
-            if self.account_key != key:
-                self.reading, self.observed_at, self.error, self.attempted_at = None, None, None, None
-                self.account_key = key
-            age = None if self.observed_at is None else max(0.0, now - self.observed_at)
-            due = age is None or age >= (self.FORCE_SECONDS if force else self.FRESH_SECONDS)
-            begin = due and not self.refreshing and (self.attempted_at is None or now - self.attempted_at >= self.MIN_GAP)
-            if begin:
-                self.refreshing, self.attempted_at = True, now
-        if begin:
-            self.start(self._refresh)  # outside the lock: the refresh takes it to publish its reading
-        with self.lock:
-            age = None if self.observed_at is None else max(0.0, now - self.observed_at)
-            reading = copy.deepcopy(self.reading) or {}
-            chatgpt = reading.get("chatgpt") or {}
-            chatgpt_age = chatgpt.get("age_seconds") if isinstance(chatgpt.get("age_seconds"), (int, float)) else None
-            return {"schemaVersion": 1, "backend": "usage", "now": now,
-                    "status": "ready" if self.reading else "loading" if self.refreshing else "unavailable",
-                    "refreshing": self.refreshing, "observedAt": self.observed_at, "ageSeconds": age, "error": self.error,
-                    "chatgptAgeSeconds": None if age is None or chatgpt_age is None else chatgpt_age + age,
-                    **({'account': self.view_account} if self.view_account else {}), **reading}
+            selected = None
+        label = selected.get('label') if isinstance(selected, dict) else None
+        cache = self._account(label) if label in claude_accounts.LABELS else self.selected
+        cache.check_selected(selected)  # a login change drops its reading before anything is shown
+        claude_body = cache.snapshot_body(force=force)
+        gpt_body = self.chatgpt.snapshot_body(force=force)
+        claude = claude_body.pop('claude', None)
+        gpt = gpt_body.pop('chatgpt', None)
+        status = ('ready' if claude is not None or gpt is not None else
+                  'loading' if claude_body['refreshing'] or gpt_body['refreshing'] else 'unavailable')
+        answer = {"schemaVersion": 1, "backend": "usage", "now": claude_body["now"],
+                  "status": status, "refreshing": claude_body["refreshing"] or gpt_body["refreshing"],
+                  "observedAt": claude_body["observedAt"], "ageSeconds": claude_body["ageSeconds"],
+                  "error": claude_body["error"] or gpt_body["error"],
+                  "chatgptAgeSeconds": gpt_body["ageSeconds"],
+                  "claudeFrameLine": claude_body.get("claudeFrameLine"),
+                  "retryAt": claude_body.get("retryAt")}
+        if claude is not None:
+            answer["claude"] = claude
+        if gpt is not None:
+            answer["chatgpt"] = gpt
+        return answer
 
 
 _usage = UsageReadings()
@@ -1974,7 +2142,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._usage_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read-only cached usage under the /m origin policy: optional personal/work account views read that Claude login without selection or GPT access; default keeps both providers. Strict optional refresh=1 uses the same bounded background cache.,
+    #   comment=Read-only cached usage under the /m origin policy: optional personal/work views read that Claude login without selection or GPT access; the default view shares the active label's one account cache and composes it with the independent GPT cache. Strict optional refresh=1 is a deliberate read the cache still bounds, and it never bypasses a provider backoff.,
     # ]
     def _usage_route(self, query):
         try:
