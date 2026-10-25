@@ -105,6 +105,12 @@ context_status lands at the worker target), fresh=true, seat_role worker | lead.
 (agent body + agents/AGENTS.md, adapted), cwd $HOME, role worker. `wait`, `info`, `socket`, `resume` and (Claude)
 `cancel`/`resolve` work on what it starts; the socket guard counts it.
 
+LIVE MODEL PREFLIGHT. OpenCode's /api/model can return HTTP 200 with an empty or partly populated catalog while a
+cold location's plugins activate. Retry inconclusive reads and model-policy mismatches with backoff; if the catalog
+still cannot establish availability, warn with the reason, never call that "not enabled". Keep the requested model
+and thinking pinned: OpenCode's runner waits for plugin activation and rejects unavailable selections, without a
+default-model fallback. Explicit disabled/unsupported/non-priority model information still refuses after rechecking.
+
 CLAUDE SEATS (overnight build U1b, plan [ap:0OP1FK]). An agent or --model whose provider is `anthropic` runs on CLAUDE
 CODE (Dan's Max subscription) through the local Claude host, not on OpenCode (oc_backend.backend_for; the emergency
 switch OC_CLAUDE_BACKEND=opencode sends anthropic/* back to OpenCode). `quick` and `dispatch` start Claude sessions;
@@ -1380,24 +1386,71 @@ def validate_claude_quick(agent: str, *, dry_run: bool = False,
     return choice
 
 
+def _quick_model_problem(catalog, model_ref: dict) -> tuple[str, bool]:
+    """(reason, definite mismatch); an empty reason means the requested model/level/alias checks passed.
+
+    /api/model has no readiness/completeness marker. A missing row, even in a nonempty snapshot, is not proof of
+    absence while plugins populate it. Only explicit contradictory model information is a preflight refusal.
+    """
+    if not isinstance(catalog, list) or any(not isinstance(m, dict) or not isinstance(m.get("providerID"), str)
+                                           or not isinstance(m.get("id"), str) for m in catalog):
+        return "could not read GET /api/model: malformed model list", False
+    if not catalog:
+        return "could not read a ready GET /api/model catalog: empty list (plugins may still be loading)", False
+    matches = [m for m in catalog if m["providerID"] == model_ref["providerID"] and m["id"] == model_ref["id"]]
+    if not matches:
+        return f"GET /api/model returned {len(catalog)} models without the requested row (catalog may be incomplete)", False
+    if len(matches) != 1:
+        return "could not read GET /api/model: duplicate rows for the requested model", False
+    model = matches[0]
+    if model.get("enabled") is False:
+        return f"model {model_ref_str(model_ref)} is explicitly disabled in the live catalog; nothing started", True
+    if model.get("enabled") is not True:
+        return "could not read GET /api/model: requested model has no boolean enabled value", False
+    level = model_ref.get("variant")
+    if level:
+        variants = model.get("variants")
+        if not isinstance(variants, list) or any(not isinstance(v, dict) or not isinstance(v.get("id"), str)
+                                                 for v in variants):
+            return "could not read GET /api/model: requested model has no usable thinking-level list", False
+        if level not in {v["id"] for v in variants}:
+            return f"{model_ref_str(model_ref)}: thinking level is not supported by the live model; nothing started", True
+    if model_ref["providerID"] == "openai" and model_ref["id"] == "gpt-6.1-sol-fast":
+        api_model = model.get("modelID")
+        tier = model["body"].get("service_tier") if isinstance(model.get("body"), dict) else None
+        if (isinstance(api_model, str) and api_model != "gpt-6.1-sol") or (isinstance(tier, str) and tier != "priority"):
+            return "Sol Fast is not the live priority-tier alias; refusing to fall back to ordinary Sol", True
+        if api_model != "gpt-6.1-sol" or tier != "priority":
+            return "could not read GET /api/model: Sol Fast's alias/priority metadata is incomplete", False
+    return "", False
+
+
 # @beacon[
 #   id=oc-seat@validate_quick_runtime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Quick launch preflight: require an enabled catalog model and supported thinking; Fast must be the priority alias, and missing quick agents refuse writes until restart (dry-run reports pending activation).,
+#   comment=Quick launch preflight: retry cold/partial/failed catalog reads and explicit model mismatches with backoff; unresolved availability warns and keeps the requested model/thinking pinned for OpenCode to validate (never a fallback). Explicit disabled/unsupported/non-priority information still refuses; missing quick agents require restart (dry-run reports pending activation).,
 # ]
 def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run: bool = False) -> None:
-    """Read-only checks, shared by quick-program admission and every fresh worker start."""
-    model = next((m for m in oc_models() if m.get("providerID") == model_ref["providerID"]
-                  and m.get("id") == model_ref["id"]), None)
-    if model is None or model.get("enabled") is not True:
-        raise SystemExit(f"❌ model {model_ref_str(model_ref)} is not enabled in the live catalog; nothing started")
-    level = model_ref.get("variant")
-    if level and level not in {v.get("id") for v in model.get("variants") or []}:
-        raise SystemExit(f"❌ {model_ref_str(model_ref)}: thinking level is not supported by the live model; nothing started")
-    if model_ref["providerID"] == "openai" and model_ref["id"] == "gpt-6.1-sol-fast":
-        if model.get("modelID") != "gpt-6.1-sol" or (model.get("body") or {}).get("service_tier") != "priority":
-            raise SystemExit("❌ Sol Fast is not the live priority-tier alias; refusing to fall back to ordinary Sol")
+    """Read-only admission shared by quick programs and fresh workers; unknown catalog state warns, never denies.
+
+    The runner waits for plugin activation and validates the pinned selection. Recheck transient mismatches here,
+    but do not turn a failed/partial catalog read into a claim that the model is unavailable. No success cache.
+    """
+    for delay in (0, 0.5, 1, 2):
+        if delay:
+            time.sleep(delay)
+        try:
+            reason, definite = _quick_model_problem(oc_models(), model_ref)
+        except Exception as e:  # noqa: BLE001 — a failed read is unknown, not model unavailability
+            reason, definite = f"could not read GET /api/model: {type(e).__name__}: {str(e)[:240]}", False
+        if not reason:
+            break
+    else:
+        if definite:
+            raise SystemExit(f"❌ {reason}")
+        print(f"⚠️  live catalog check for {model_ref_str(model_ref)} remains unknown after 4 reads: {reason}; "
+              "continuing with the requested model/thinking unchanged (OpenCode validates it; no fallback)")
     if agent is not None:
         if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent):
             raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")

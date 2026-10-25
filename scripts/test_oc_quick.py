@@ -356,18 +356,87 @@ class RuntimeAdmission(unittest.TestCase):
         numbering = patch.object(oc_seat, "SocketRunNumber", return_value=None)  # no cosmetic live history reads
         numbering.start()
         self.addCleanup(numbering.stop)
+        sleeping = patch.object(oc_seat.time, "sleep")
+        self.sleep = sleeping.start()
+        self.addCleanup(sleeping.stop)
         self.model = {"providerID": "openai", "id": "gpt-6.1-sol-fast", "modelID": "gpt-6.1-sol", "enabled": True,
                       "body": {"service_tier": "priority"}, "variants": [{"id": v} for v in oc_seat.VARIANTS]}
         self.ref = parse_model_ref("openai/gpt-6.1-sol-fast#high")
 
-    def test_model_variant_and_priority_alias_are_required(self):
-        for over in ({"enabled": False}, {"id": "gpt-other"}, {"variants": []},
-                     {"body": {}}, {"modelID": "gpt-other"}):
-            with self.subTest(over=over), patch.object(oc_seat, "oc_models", return_value=[self.model | over]), \
+    def test_explicit_disabled_variant_and_priority_mismatches_still_refuse(self):
+        for over in ({"enabled": False}, {"variants": []}, {"body": {"service_tier": "default"}},
+                     {"modelID": "gpt-other"}):
+            with self.subTest(over=over), patch.object(oc_seat, "oc_models", return_value=[self.model | over]) as read, \
                  self.assertRaises(SystemExit):
                 oc_seat.validate_quick_runtime(self.ref)
+            self.assertEqual(read.call_count, 4)
         with patch.object(oc_seat, "oc_models", return_value=[self.model]):
             oc_seat.validate_quick_runtime(self.ref)
+
+    def test_healthy_catalog_needs_one_read_and_variant_order_does_not_matter(self):
+        with patch.object(oc_seat, "oc_models", return_value=[self.model | {"variants": self.model["variants"][::-1]}]) as read:
+            oc_seat.validate_quick_runtime(self.ref)
+        read.assert_called_once_with()
+        self.sleep.assert_not_called()
+
+    def test_cold_empty_or_partly_populated_catalog_retries_without_refusing(self):
+        for first in ([], [self.model | {"id": "gpt-other"}], [self.model | {"body": {}}],
+                      [self.model | {"variants": []}], [self.model | {"enabled": False}]):
+            with self.subTest(first=first), patch.object(oc_seat, "oc_models", side_effect=[first, [self.model]]) as read, \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                oc_seat.validate_quick_runtime(self.ref)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_read_errors_retry_with_backoff_then_succeed(self):
+        from oc_client import OpenCodeError
+        with patch.object(oc_seat, "oc_models", side_effect=[TimeoutError("timed out"),
+                          OpenCodeError(503, "ServiceUnavailable", "initializing"), [], [self.model]]) as read:
+            oc_seat.validate_quick_runtime(self.ref)
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual([call.args for call in self.sleep.call_args_list], [(0.5,), (1,), (2,)])
+
+    def test_unreadable_or_incomplete_catalog_warns_with_reason_never_not_enabled(self):
+        cases = [(None, "malformed"), ({"data": []}, "malformed"), ([None], "malformed"),
+                 ([{"id": "incomplete"}], "malformed"), ([], "empty list"),
+                 ([self.model | {"id": "gpt-other"}], "without the requested row"),
+                 ([self.model, self.model | {"enabled": False}], "duplicate rows"),
+                 ([self.model | {"enabled": None}], "boolean enabled"),
+                 ([self.model | {"variants": None}], "thinking-level list"),
+                 ([self.model | {"variants": [None]}], "thinking-level list"),
+                 ([self.model | {"body": {}}], "metadata is incomplete"),
+                 ([self.model | {"modelID": None}], "metadata is incomplete")]
+        for value, reason in cases:
+            with self.subTest(value=value), patch.object(oc_seat, "oc_models", return_value=value) as read, \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                oc_seat.validate_quick_runtime(self.ref)
+            self.assertEqual(read.call_count, 4)
+            self.assertIn(reason, out.getvalue())
+            self.assertIn("remains unknown", out.getvalue())
+            self.assertIn("no fallback", out.getvalue())
+            self.assertNotIn("not enabled", out.getvalue())
+
+    def test_exhausted_read_error_is_not_a_stale_disabled_verdict(self):
+        with patch.object(oc_seat, "oc_models", side_effect=[[self.model | {"enabled": False}],
+                          TimeoutError("server busy"), TimeoutError("server busy"), TimeoutError("server busy")]), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            oc_seat.validate_quick_runtime(self.ref)
+        self.assertIn("could not read GET /api/model: TimeoutError: server busy", out.getvalue())
+        self.assertNotIn("disabled", out.getvalue())
+
+    def test_catalog_unknown_still_launches_exact_requested_model_and_thinking(self):
+        with patch.object(oc_seat, "guard_socket"), patch.object(oc_seat, "oc_models", side_effect=TimeoutError("busy")), \
+             patch.object(oc_seat, "oc_get", return_value=[{"id": "quick-sol61-fast-xhigh"}]), \
+             patch.object(oc_seat, "title_prefix", return_value="test"), \
+             patch.object(oc_seat, "socket_title", return_value="fixture"), \
+             patch.object(oc_seat, "manager_session", return_value="213"), patch.object(oc_seat, "wait_quick_mcp"), \
+             patch.object(oc_seat, "oc_create_session", return_value=(200, {"id": "ses_fixture"})) as create, \
+             patch.object(oc_seat, "send"), contextlib.redirect_stdout(io.StringIO()) as out:
+            sid = oc_seat.start_quick(agent="quick-sol61-fast-xhigh", socket="[ap:S]", lookup_conductor=False)
+        self.assertEqual(sid, "ses_fixture")
+        self.assertEqual(create.call_args.kwargs["agent"], "quick-sol61-fast-xhigh")
+        self.assertEqual(create.call_args.kwargs["model"], parse_model_ref("openai/gpt-6.1-sol-fast#xhigh"))
+        self.assertIn("TimeoutError: busy", out.getvalue())
 
     def test_missing_agent_refuses_but_dry_run_reports_pending_activation(self):
         with patch.object(oc_seat, "oc_models", return_value=[self.model]), \
