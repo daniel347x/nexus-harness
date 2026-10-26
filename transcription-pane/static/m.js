@@ -3459,7 +3459,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell moves nothing under a tap's finger, whenever the browser places its caret (on iOS after the focus event, against the layout as it is then): the box's text keeps its width (m.css: its right padding holds the strip's room until the shell takes it, so nothing rewraps) and, opened by the box's own focus, the box keeps its place on the screen; home (the text box and its buttons at the bottom of the screen) follows once the frame resizes (the keyboard arriving) and is kept as the keyboard, the box or its status change, until a drag or a touch moves away. A finger on one of the text box's buttons holds the shell still until that tap's click (no home keeping, no shell-off on a blur; the click, a cancelled touch or a touch elsewhere lets go), so iOS's click lands on the button touched instead of the keyboard going away; a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back (the scroll event its own write raises, arriving after the lift, is not judged again by the looser rule). A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
+  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell moves nothing under a tap's finger, whenever the browser places its caret (on iOS after the focus event, against the layout as it is then): the box's text keeps its width (m.css: its right padding holds the strip's room until the shell takes it, so nothing rewraps) and, opened by the box's own focus, the box keeps its place on the screen; home (the text box and its buttons at the bottom of the screen) follows once the frame resizes (the keyboard arriving) and is kept as the keyboard, the box or its status change, until a drag or a touch moves away. A finger on one of the text box's buttons holds the shell still until that tap's click (no home keeping, no shell-off on a blur; the click, a cancelled touch or a touch elsewhere lets go), so iOS's click lands on the button touched instead of the keyboard going away (the action row itself acts on the lift, wireTapOnLift, whose click lets go at once); a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back (the scroll event its own write raises, arriving after the lift, is not judged again by the looser rule). A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -3595,6 +3595,33 @@ const phoneManager = (() => {
     }
     if (typeof ResizeObserver === 'function') { const keep=new ResizeObserver(fit); keep.observe(view); keep.observe($('composer')); keep.observe(conv); }
     return {sync:()=>sync(document.activeElement === box),fit,held:()=>!!press};
+  }
+  // @beacon[
+  //   id=opc-pane@phoneTapOnLift,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The text box's action row (Refine, After ---, ⋯, Send) acts when a touch lifts on a button, not on the click iOS sends after it: between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A lift within 12 px of its touch and inside the button as it was then clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). The pointerdown selection guard (wirePasteSelection) is untouched; mouse, keyboard and VoiceOver keep the ordinary click.,
+  // ]
+  function wireTapOnLift() {
+    let tap=null, swallowUntil=0;
+    document.addEventListener('pointerdown',event=>{
+      swallowUntil=0;  // a new touch: the last lift's click is not coming any more
+      const button=event.pointerType !== 'mouse' && event.isPrimary ? event.target.closest?.('#m-actions > button') : null;
+      tap=button ? {button,id:event.pointerId,x:event.clientX,y:event.clientY,rect:button.getBoundingClientRect()} : null;
+    },true);
+    document.addEventListener('pointercancel',()=>{ tap=null; },true);
+    document.addEventListener('pointerup',event=>{
+      const t=tap, x=event.clientX, y=event.clientY; tap=null;
+      if (!t || event.pointerId !== t.id || t.button.disabled || Math.hypot(x-t.x,y-t.y) > 12 ||
+          x < t.rect.left || x > t.rect.right || y < t.rect.top || y > t.rect.bottom) return;
+      t.button.click();  // its own click handler, now, before anything moves; bubbling lets the shell go (letGo)
+      swallowUntil=performance.now()+1000;
+    },true);
+    window.addEventListener('click',event=>{
+      if (!swallowUntil) return;
+      const late=performance.now() < swallowUntil; swallowUntil=0;
+      if (late) { event.preventDefault(); event.stopImmediatePropagation(); }
+    },true);
   }
   // ⋯ → Strip diagnostics (or ?thumbdebug=1): null until switched on for this page load.
   let stripLog=null;
@@ -3740,7 +3767,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Refine, After --- (Refine after the last --- line) and Send plus the ⋯ menu (Paste; no-confirm Interrupt of the selected Manager's current turn; What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (pending settings and Interrupt receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size. It also wires the ＋ New Manager runtime switch and OpenCode catalog, the explicit no-context Refine choice, the OpenCode tune select/variants, and restores a lost launch's same session.,
+  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Refine, After --- (Refine after the last --- line) and Send (the row acting on a touch's lift, wireTapOnLift) plus the ⋯ menu (Paste; no-confirm Interrupt of the selected Manager's current turn; What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (pending settings and Interrupt receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size. It also wires the ＋ New Manager runtime switch and OpenCode catalog, the explicit no-context Refine choice, the OpenCode tune select/variants, and restores a lost launch's same session.,
   // ]
   async function phoneStart() {
     try {
@@ -3769,6 +3796,7 @@ const phoneManager = (() => {
     // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.
     $('draft-margin').addEventListener('click',()=>$('draft').blur());
     thumbStrip=wireThumbStrip();  // the combined view's equivalent: the keyboard shell and its strip while the text box has focus
+    wireTapOnLift();  // Refine, After ---, ⋯ and Send act on a touch's lift, before the shell can come or go under the finger
     // ⋯ → Strip diagnostics, or /m?thumbdebug=1 recording from the start.
     $('strip-log').addEventListener('click',()=>void phoneStripDiagnostics());
     if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();

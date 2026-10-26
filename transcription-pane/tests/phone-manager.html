@@ -722,6 +722,40 @@
     hPtr('pointerdown',el('refine'));el('status').textContent='';await sleep(40);
     const hHeld2=jAtHome();jConv.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerId:42,pointerType:'touch',isPrimary:true}));await sleep(20);
     check('a touch elsewhere lets go of a hold whose click never came, and clearing the status never moved home either ['+[hHeld2,jAtHome()]+']',hHeld2&&jAtHome()&&d.activeElement===box);
+    // Dan's Refine and Send taps that flipped the keyboard shell (the margin came or went) lost their click: the action row
+    // acts on the lift now, and the click iOS sends after the shift, wherever it lands, is swallowed once. ⋯ toggles, so a
+    // second action would show; a menu item under the late click would act too.
+    const lPtr=(type,node,x,y,pointerType='touch')=>node.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:43,pointerType,isPrimary:true,clientX:x,clientY:y}));
+    const lMid=node=>{const r=node.getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2];};
+    const lTap=(node,dx=0,pointerType='touch')=>{const [x,y]=lMid(node);lPtr('pointerdown',node,x,y,pointerType);lPtr('pointerup',node,x+dx,y,pointerType);return [x,y];};
+    const lClickAt=(x,y)=>{const at=d.elementFromPoint(x,y)||d.body;at.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y}));return at;};
+    let [lx,ly]=lTap(el('more'));const lOpen=!el('more-menu').hidden;
+    box.blur();await sleep(20);  // what Send's tap does next: the box loses focus and the shell (the margin) goes
+    const lShellGone=d.body.dataset.thumb!=='on',lLanded=lClickAt(lx,ly);await sleep(20);
+    check('a lift on a row button acts at once; the margin leaving after it costs nothing, and the late click (on '+(lLanded.id||lLanded.tagName)+') does not act again ['+
+      [lOpen,lShellGone,!el('more-menu').hidden]+']',lOpen&&lShellGone&&!el('more-menu').hidden);
+    el('more').click();
+    check('the swallow is one click only: the next ordinary click acts',el('more-menu').hidden);
+    const lCount={refine:0,send:0},lCounter=id=>e=>{lCount[id]++;e.stopImmediatePropagation();};
+    const lRefine=lCounter('refine'),lSend=lCounter('send');el('refine').addEventListener('click',lRefine,true);el('send').addEventListener('click',lSend,true);
+    [lx,ly]=lTap(el('refine'));box.focus();await sleep(20);  // the box taking focus after the lift brings the margin in
+    const lShellCame=d.body.dataset.thumb==='on';lClickAt(lx,ly);await sleep(20);
+    [lx,ly]=lTap(el('send'));box.blur();await sleep(20);lClickAt(lx,ly);await sleep(20);
+    check('Refine with the margin appearing after the lift and Send with it leaving each act exactly once ['+[lShellCame,lCount.refine,lCount.send,el('send').disabled]+']',
+      lShellCame&&lCount.refine===1&&lCount.send===1);
+    w.scrollTo(0,0);box.focus();await sleep(20);box.setSelectionRange(2,7);
+    lTap(el('more'),30);await sleep(20);
+    check('a touch that moved (a drag) does not act on its lift',el('more-menu').hidden);
+    lTap(el('refine'));await sleep(20);
+    check('a lift on Refine keeps the selection guard: the box keeps focus and its range ['+[box.selectionStart,box.selectionEnd]+']',
+      lCount.refine===2&&d.activeElement===box&&box.selectionStart===2&&box.selectionEnd===7);
+    lTap(el('send'),0,'mouse');await sleep(20);
+    check('a mouse keeps the ordinary click (nothing on its lift)',lCount.send===1);
+    el('refine').removeEventListener('click',lRefine,true);el('send').removeEventListener('click',lSend,true);
+    jConv.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerId:44,pointerType:'touch',isPrimary:true}));
+    w.scrollTo(0,0);box.blur();await sleep(20);box.focus();await sleep(20);box.setSelectionRange(ranges[0],ranges[1]);
+    check('back where the strip checks begin: focused, the shell on, at home, the earlier range',d.body.dataset.thumb==='on'&&el('more-menu').hidden&&jAtHome()&&
+      box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]);
     // One continuous scroll through the whole view: a long conversation (tall rows), following at its newest message.
     // From here the conversation's oldest row counts as loaded: these checks are the strip's geometry, not paging. The
     // fixture serves no rows above, so an edge page would only fail and add a 35 px status line under the chat (moving
