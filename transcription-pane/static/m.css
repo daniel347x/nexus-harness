@@ -67,6 +67,13 @@ button:disabled { opacity: .5; cursor: default; }
   -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; transition: transform .2s ease-out; }
 .m-manager[data-holding="true"] { transform: scale(.94); border-color: #91baff; transition-duration: .45s; }
 .m-manager .m-name { overflow: hidden; text-overflow: ellipsis; }
+/* The Manager-Session index ('219', '219-a') right after the gauge (m.js markManager): never elided, so on an iPhone
+   the number survives; the name after it is capped and elides instead. A name without a number shows no index. */
+.m-index { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; color: #e8eef8; }
+.m-index::before { content: attr(data-index); }
+.m-index[data-index=""] { display: none; }
+.m-manager[data-index] { gap: 6px; }
+.m-manager[data-index] .m-name { min-width: 0; max-width: 8.5em; opacity: .82; }
 .m-manager[aria-pressed="true"] { border-color: #91baff; background: #283d5b; font-weight: 600; }
 /* A chip's context gauge, where the live dot was: the Context view's pie (.m-gauge below) at dot size. Open: a green
    ring, the pie's green → orange → red fill showing the share used (a plain green dot while no figure is known).

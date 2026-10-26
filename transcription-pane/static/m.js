@@ -224,7 +224,8 @@ const phoneManager = (() => {
       let button=old.get(key);
       if (!button) {
         button=element('button',undefined,'m-manager'); button.type='button'; button.dataset.executionId=key;
-        button.append(element('span',undefined,'m-dot'),element('span',undefined,'m-halt-flag'),element('span',undefined,'m-name'));
+        const index=element('span',undefined,'m-index'); index.setAttribute('aria-hidden','true');
+        button.append(element('span',undefined,'m-dot'),index,element('span',undefined,'m-halt-flag'),element('span',undefined,'m-name'));
         // A tap selects; a press and hold opens the model/thinking sheet and swallows that tap.
         button.addEventListener('click',()=>{ if (button.holdFired) { button.holdFired=false; return; } selectManager(button.dataset.executionId); });
         phoneHoldManager(button);
@@ -286,7 +287,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMarkManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One chip's context gauge (where the live dot was), quota shading, name, ⛔ halt and hover. Open Claude Manager: the Context view's pie in a green ring ("live · 42% context"; a plain green dot while no share is known). Closed (sleeping, ended, any OpenCode Manager): a gray ring, filled gray with the last known share only when chipContext already has it ("closed · last 42%" / "closed"); nothing is fetched for it. Shading: quotaShade's weekly level tints the top half, five-hour the bottom.,
+  //   comment=One chip's context gauge (where the live dot was), its Manager-Session index right after it (CSS-drawn, never elided; the name after it may elide), quota shading, name, ⛔ halt and hover. Open Claude Manager: the Context view's pie in a green ring ("live · 42% context"; a plain green dot while no share is known). Closed (sleeping, ended, any OpenCode Manager): a gray ring, filled gray with the last known share only when chipContext already has it ("closed · last 42%" / "closed"); nothing is fetched for it. Shading: quotaShade's weekly level tints the top half, five-hour the bottom.,
   // ]
   function markManager(button,row) {
     const opencode=backendOf(row) === 'opencode';
@@ -303,7 +304,12 @@ const phoneManager = (() => {
     if (shade) button.dataset.quota=shade.family; else delete button.dataset.quota;
     for (const [name,value] of [['--quota-week',shade?.weekly],['--quota-five',shade?.fiveHour]])
       if (value) button.style.setProperty(name,value.toFixed(3)); else button.style.removeProperty(name);
-    text(button.lastChild,name); text(button.children[1],halt ? '⛔' : ''); button.children[1].hidden=!halt; button.dataset.halted=String(!!halt);
+    // The Manager-Session index, drawn by CSS beside the gauge and never elided (on an iPhone the name's end, where the
+    // number is, is what elides); the name itself stays the chip's text and accessible name.
+    const index=globalThis.opcManagerOrder?.index?.(...managerNames(row)) || null, flag=button.querySelector('.m-halt-flag');
+    if (index) button.dataset.index=index; else delete button.dataset.index;
+    button.querySelector('.m-index').dataset.index=index || '';
+    text(button.lastChild,name); text(flag,halt ? '⛔' : ''); flag.hidden=!halt; button.dataset.halted=String(!!halt);
     button.title=(halt ? halt+'\n' : '')+name+' · '+words+' · '+(opencode ? 'OpenCode Manager' : life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
   }
   // The viewed session's own chip, first in the strip: its role, its name and ✕ (back to the Manager).
