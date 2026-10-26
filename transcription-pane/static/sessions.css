@@ -479,6 +479,15 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .history-event:hover > .event-label > .event-copy,.event-copy:focus-visible,.event-copy.copied { opacity:1; }
 .event-copy:hover,.code-copy:hover { color:var(--text); background:var(--surface-3); }
 .event-copy.copied,.code-copy.copied { color:var(--side-live); }
+/* 🔊 Read aloud, just before the copy button (read-aloud.js opens its player); shown on hover like the copy. */
+.event-speak { margin-left:auto; flex:none; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
+.event-speak[hidden] { display:none; }
+.event-speak:not([hidden]) + .event-copy { margin-left:0; }
+.history-event:hover > .event-label > .event-speak,.event-speak:focus-visible { opacity:1; }
+.event-speak:hover,.thinking-speak:hover { background:var(--surface-3); }
+.event-thinking .thinking-speak { margin-left:8px; cursor:pointer; user-select:none; font-size:var(--copy-fs); padding:0 3px; border-radius:3px; opacity:0; }
+.event-thinking .thinking-speak[hidden] { display:none; }
+.event-thinking > summary:hover > .thinking-speak,.event-thinking .thinking-speak:focus-visible { opacity:1; }
 .code-wrap { position:relative; }
 .code-copy { position:absolute; top:4px; right:4px; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:2px 4px; border-radius:3px; color:var(--copy-color); background:var(--surface-2); border:1px solid var(--line); opacity:0; }
 .code-wrap:hover > .code-copy,.code-copy:focus-visible,.code-copy.copied { opacity:1; }

@@ -37,6 +37,12 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   queued through the existing guarded restart; the same operationId never starts a second
   GET  /api/claude/account-switch[?operationId=…] the operation's phase: waiting → switching → active (or refused/failed)
   POST /api/claude/account-switch/cancel atomically cancel a waiting operation before old-process stopping begins
+  GET  /api/read-aloud/context    the conversation's prose before one message (Refine's own context readers, cut at
+                                  `before`): backend=claude&targetRef=… or backend=opencode&id=ses_…
+  GET  /api/read-aloud/item       a saved read-aloud result for backend/conversation/message/part, with the voice
+                                  settings (never the ElevenLabs key)
+  POST /api/read-aloud/item       save a rewrite {schemaVersion 1, key, sourceHash, text, meta}; replaces old audio
+  POST /api/read-aloud/audio      one chunk's MP3 {schemaVersion 1, id, chunk}: cached, else synthesized once now
 """
 from __future__ import annotations
 
@@ -85,6 +91,7 @@ from opencode_managers import OpenCodeManagers  # noqa: E402
 from tool_diff import opencode_diff  # noqa: E402
 from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
+from read_aloud import ReadAloudError, ReadAloudStore  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -102,13 +109,15 @@ _opencode_conversation = OpenCodeConversation()  # the same viewer's GET-only Op
 _opencode_managers = OpenCodeManagers()  # lazy durable intents; never opens storage until requested
 _focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane → CodeNomad page request
 _telemetry = PaneTelemetry()  # the program views' per-session oc.sh telemetry numbers, computed in-process
+_read_aloud = ReadAloudStore()  # saved read-aloud results and their ElevenLabs audio; touches disk only when used
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
 # Requests a pane-server restart would cut off mid-way (start.sh restart waits until none runs).
 MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/claude/reconnect",
                   "/api/claude/launch-manager", "/api/claude/account-switch", "/api/claude/resolve-incident",
                   "/api/chatgpt/account-switch",
-                  "/api/opencode/intent", "/api/opencode/send", "/api/opencode/control", "/api/opencode/launch-manager")
+                  "/api/opencode/intent", "/api/opencode/send", "/api/opencode/control", "/api/opencode/launch-manager",
+                  "/api/read-aloud/item", "/api/read-aloud/audio")
 
 
 # @beacon[
@@ -119,7 +128,7 @@ MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/
 # ]
 class PaneActivity:
     LEASE_SECONDS = 180  # a Refine's two-minute deadline plus its +30 s; the page renews while it runs
-    KINDS = ("send", "refine", "control", "launch", "resolve")
+    KINDS = ("send", "refine", "control", "launch", "resolve", "read-aloud")
 
     def __init__(self, clock=time.monotonic):
         self.clock, self.lock = clock, threading.Lock()
@@ -2535,6 +2544,88 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, {"error": str(e)})
 
     # @beacon[
+    #   id=opc-pane@Handler._read_aloud_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Read Aloud behind the /m origin guard: GET context (a conversation's prose before one message, through Refine's own context readers with a `before` cut, any Claude main path or OpenCode session), GET/POST item (a saved rewrite and the voice settings, never the key), POST audio (one chunk's MP3, synthesized once then cached).,
+    # ]
+    def _read_aloud_route(self, path, query):
+        def fail(code, status, error):
+            return self._json(code, {"schemaVersion": 1, "backend": "read-aloud", "status": status, "error": error})
+        try:
+            self._claude_origin()
+            store = getattr(self.server, "read_aloud", _read_aloud)
+            if self.command == "GET" and path in ("/api/read-aloud/context", "/api/read-aloud/item"):
+                try:
+                    q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8)
+                    if any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
+                        raise ValueError()
+                    q = {k: v[0] for k, v in q.items()}
+                except ValueError:
+                    return fail(400, "schema", "one value per read-aloud query field")
+                if path == "/api/read-aloud/item":
+                    if set(q) != {"backend", "conversation", "message", "part"}:
+                        return fail(400, "schema", "item needs backend, conversation, message and part")
+                    return self._json(200, {"schemaVersion": 1, "backend": "read-aloud", **store.get(q)})
+                mode = q.get("historyMode", "whole")
+                budget = q.get("budgetBytes", "51200")
+                if mode not in ("whole", "budgeted") or not re.fullmatch(r"[0-9]{1,7}", budget):
+                    return fail(400, "schema", "historyMode whole|budgeted and an integer budgetBytes")
+                budget = int(budget)
+                if q.get("backend") == "claude" and set(q) <= {"backend", "targetRef", "before", "historyMode", "budgetBytes"} and \
+                        {"targetRef", "before"} <= set(q):
+                    reader = getattr(self.server, "claude_reader", _claude_reader)
+                    ctx = reader.context(q["targetRef"], 0, budget, mode, before=q["before"])
+                    text, boundaries, users = ctx["text"], ctx["historyBoundaries"], ctx["users"]
+                    excluded = len(ctx.get("exclusions") or [])
+                elif q.get("backend") == "opencode" and set(q) <= {"backend", "id", "before", "historyMode", "budgetBytes"} and \
+                        {"id", "before"} <= set(q):
+                    managers = getattr(self.server, "opencode_managers", _opencode_managers)
+                    text, boundaries, users = managers.history(q["id"], mode, budget, before=q["before"])
+                    excluded = 0
+                else:
+                    return fail(400, "schema", "context needs backend=claude&targetRef or backend=opencode&id, and before")
+                body = json.dumps({"schemaVersion": 1, "backend": "read-aloud", "source": q["backend"], "status": "stored",
+                                   "text": text, "historyBoundaries": boundaries, "turns": len(boundaries), "users": users,
+                                   "bytes": len(text.encode("utf-8")), "historyMode": mode, "excluded": excluded,
+                                   "readAt": int(time.time() * 1000)}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if len(body) > TOOL_UPSTREAM_LIMIT:
+                    return fail(413, "response-limit", "this conversation's context exceeds 16 MiB; not cropped")
+                return self._send(200, body)
+            if self.command != "POST" or path not in ("/api/read-aloud/item", "/api/read-aloud/audio"):
+                return fail(405 if path in ("/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/context") else 404,
+                            "method", "read aloud: GET context/item, POST item/audio")
+            if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                return fail(403, "origin", "same-origin JSON read-aloud request only")
+            body = self._bounded_json(2 * 1024 * 1024)
+            if not isinstance(body, dict) or body.get("schemaVersion") != 1 or type(body.get("schemaVersion")) is not int:
+                return fail(400, "schema", "schemaVersion 1 required")
+            if path == "/api/read-aloud/item":
+                if set(body) - {"schemaVersion", "key", "sourceHash", "text", "meta"} or not {"key", "sourceHash", "text"} <= set(body):
+                    return fail(400, "schema", "save needs key, sourceHash, text and optional meta")
+                return self._json(200, {"schemaVersion": 1, "backend": "read-aloud",
+                                        **store.save(body["key"], body["sourceHash"], body["text"], body.get("meta"))})
+            if set(body) != {"schemaVersion", "id", "chunk"}:
+                return fail(400, "schema", "audio needs exactly schemaVersion, id and chunk")
+            data, cached, seconds = store.audio(body["id"], body["chunk"])
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Read-Aloud-Cached", "1" if cached else "0")
+            self.send_header("X-Read-Aloud-Seconds", str(seconds))
+            self.end_headers()
+            self.wfile.write(data)
+        except ReadAloudError as e:
+            return fail(e.code, e.status, str(e))
+        except ReaderError as e:
+            return fail(e.code, e.status, str(e))
+        except ToolError as e:
+            return fail(e.code, "schema", str(e))
+        except (OSError, ValueError, UnicodeError) as e:
+            return fail(502, "read-failure", "read aloud failed: " + type(e).__name__)
+
+    # @beacon[
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -2898,6 +2989,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(405, {"schemaVersion": 1, "status": "request", "error": "glimpse pages are GET only"})
         if parsed.path in ("/api/pane-quiet", "/api/pane-activity"):
             return self._activity_route(parsed.path, parsed.query)
+        if parsed.path.startswith("/api/read-aloud/"):
+            return self._read_aloud_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/claude/"):
             return self._claude_route(parsed.path, parsed.query)
         if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
@@ -2978,6 +3071,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "glimpse grants no cross-origin preflight"})
         if path.startswith(("/files/", "/api/files/")):
             return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "files grant no cross-origin preflight"})
+        if path.startswith("/api/read-aloud/"):
+            return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "read aloud grants no cross-origin preflight"})
         if urlsplit(self.path).path in ("/sessions", "/sessions.html", "/sessions.js", "/sessions.css"):
             return self._json(403, {"error": "history page grants no cross-origin preflight"})
         if urlsplit(self.path).path == "/tool-preview-core.js":

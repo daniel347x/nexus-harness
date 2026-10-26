@@ -2538,13 +2538,13 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Exact-generation Refine history over host replay or durable rows: the historical byte-budgeted tail or every eligible main block uncropped, with one UTF-16 end boundary per block; native targets delegate unchanged.,
+    #   comment=Exact-generation Refine history over host replay or durable rows: the historical byte-budgeted tail or every eligible main block uncropped, with one UTF-16 end boundary per block; Read Aloud's `before` (a row UUID) keeps only the rows before it; native targets delegate unchanged.,
     # ]
     @reader_operation
-    def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted'):
+    def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
         mode = check_history_mode(historyMode)
         if targetRef not in self.handles:
-            return self.history.context(targetRef, targetRevision, budgetBytes, mode)
+            return self.history.context(targetRef, targetRevision, budgetBytes, mode, before=before)
         if ((mode == 'budgeted' and (type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024))
                 or type(targetRevision) is not int or not 0 <= targetRevision <= 2**53 - 1):
             raise ReaderError(400, 'schema', 'invalid context revision/budget')
@@ -2569,7 +2569,11 @@ class ClaudeFacade:
             # excludes the rows its frame touched and is listed, never the whole conversation.
             damaged = {d['cursor']: d['status'] for d in diagnostics if d['status'] != RESULT_RECEIPT_DIAGNOSTIC}
             touched = set()
+            found = before is None
             for row in reversed(rows):
+                if not found:  # Read Aloud: everything up to, not including, the clicked row
+                    found = row['uuid'] == before
+                    continue
                 hit = next((damaged[c] for c in self._row_frames(row) if c in damaged), None) if damaged else None
                 if hit is not None:
                     touched.update(c for c in self._row_frames(row) if c in damaged)
@@ -2591,6 +2595,8 @@ class ClaudeFacade:
                         history.users += row['kind'] == 'user'
                     break
                 history.users += row['kind'] == 'user'
+            if not found:
+                raise ReaderError(409, 'missing', "that message is not on this conversation's main path")
             # Diagnostics no context row carries (an event skipped whole) are listed first.
             exclusions[:0] = [{'uuid': None, 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
                               for cursor, status in damaged.items() if cursor not in touched][:20]

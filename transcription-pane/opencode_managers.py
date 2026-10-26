@@ -22,6 +22,7 @@ import oc_client
 from oc_common import context_profile
 from oc_running import MANAGER_AGENTS, is_manager_session
 from claude_reader import HistoryBlocks, ReaderError, check_history_mode
+from opencode_conversation import row_ref
 
 WORKSPACE = "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions"
 SID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
@@ -74,6 +75,15 @@ def prose(message):
         return "\n".join(p["text"] for p in message.get("content", [])
                          if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str))
     return ""
+
+
+def message_row_refs(message):
+    """Every conversation-viewer row id one OpenCode message maps to (opencode_conversation.message_rows' slots)."""
+    mid = message.get("id") if isinstance(message, dict) else None
+    if not isinstance(mid, str) or not mid:
+        return set()
+    content = message.get("content") if isinstance(message.get("content"), list) else []
+    return {row_ref(mid, slot) for slot in ("m", "state", "r", *("p" + str(i) for i in range(max(1, len(content)))))}
 
 
 # @beacon[
@@ -468,10 +478,26 @@ class OpenCodeManagers:
     # ]
     def context(self, sid, witness, historyMode="whole", budgetBytes=51200):
         _, target = self._manager(sid, {"backend": "opencode", "sessionId": sid, "witness": witness})
+        text, boundaries, users = self.history(sid, historyMode, budgetBytes)
+        return reply(target=target, text=text, historyBoundaries=boundaries, historyMode=historyMode, users=users,
+                     bytes=len(text.encode("utf-8")), contextHash=hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+    # @beacon[
+    #   id=opc-pane@OpenCodeManagers.history,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The one OpenCode prose-history loop (Refine's context and Read Aloud's): genuine user/assistant text paged newest first through HistoryBlocks, whole or budgeted; `before` (a viewer row id) keeps only the messages before that row's message, for any session, Manager or not.,
+    # ]
+    def history(self, sid, historyMode="whole", budgetBytes=51200, before=None):
+        require(isinstance(sid, str) and SID.fullmatch(sid), "full OpenCode session id required")
         check_history_mode(historyMode)
         require(type(budgetBytes) is int and (historyMode == "whole" or 5120 <= budgetBytes <= 409600), "invalid explicit history budget")
         blocks = HistoryBlocks(historyMode, budgetBytes)
+        found = before is None
         for message in self._pages(f"/api/session/{sid}/message", {"order": "desc"}):
+            if not found:  # Read Aloud: everything up to, not including, the clicked row's message
+                found = before in message_row_refs(message)
+                continue
             text = prose(message)
             if not text.strip():
                 continue
@@ -480,6 +506,6 @@ class OpenCodeManagers:
                 blocks.users += 1
             if historyMode == "budgeted" and admitted != "fits":
                 break
+        require(found, "that message is not in this OpenCode conversation", 409, "missing")
         text, boundaries = blocks.finish()
-        return reply(target=target, text=text, historyBoundaries=boundaries, historyMode=historyMode, users=blocks.users,
-                     bytes=len(text.encode("utf-8")), contextHash=hashlib.sha256(text.encode("utf-8")).hexdigest())
+        return text, boundaries, blocks.users

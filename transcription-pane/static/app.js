@@ -47,7 +47,7 @@ const K = {
   toolSplit: 'pane_tool_split_v1',
   detailsOpen: 'pane_claude_details_open_v1',
 };
-const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
+const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
   anthropic: { label: 'Anthropic (Claude)', models: ['claude-opus-4-8', 'claude-sonnet-5', 'claude-opus-4-7', 'claude-haiku-4-5', 'claude-opus-5-5'] },
   openrouter: { label: 'OpenRouter', models: ['anthropic/claude-opus-4.8', 'anthropic/claude-sonnet-5', 'anthropic/claude-haiku-4.5'] },
@@ -65,6 +65,9 @@ const PARTS = [
   { id: 'transcription', label: 'Transcription preamble (before text)', storage: 'refine_transcription_preamble', def: REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE, requires: ['{{transcription}}'] },
   { id: 'finalfence', label: 'Final instruction fence (anti-injection)', storage: 'refine_final_fence', def: REFINE_DEFAULT_FINAL_FENCE, requires: [] },
 ];
+// The 📜 Prompt editor lists Refine's four parts, then Read Aloud's four (refine-defaults.js READ_ALOUD_PARTS), edited,
+// saved and restored the same way; Refine's request reads only its own four (PARTS).
+const PROMPT_PARTS = [...PARTS, ...READ_ALOUD_PARTS];
 
 const $ = (id) => document.getElementById(id);
 const ls = {
@@ -1066,6 +1069,20 @@ function refineCacheKey(frozen) {
   if (frozen.backend === 'claude') { const t = frozen.target; return t ? 'claude:' + (t.executionId || t.uuid) : 'no-context'; }
   return frozen.target?.id ? 'opencode:' + frozen.target.id : 'no-context';
 }
+
+// @beacon[
+//   id=opc-pane@opcRefineSettings,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=This editor's Refine settings for Read Aloud in the conversation frame (sessions.js → read-aloud.js): the same provider, model, key, thinking, output cap and whole/budgeted history choice Refine itself uses here, read fresh at each click.,
+// ]
+globalThis.opcRefineSettings = () => {
+  const p = getProvider(), model = getModel(p);
+  let outputTokens = null;
+  try { outputTokens = getOutputTokens(p, model); } catch (_) { /* an invalid saved cap: the model default, as the core uses */ }
+  return { provider: p, model, apiKey: ls.get(K.key[p]) || '', thinking: getThink(), outputTokens,
+    historyMode: refineHistoryMode(), budgetKb: Number(ls.get(K.ctxKb, '50')) || 50 };
+};
 
 function showRefineRunning(ctrl) {
   const slot = $('refine-slot');
@@ -2432,7 +2449,7 @@ function renderModelSelect() {
   renderOutputSettings();
 }
 function renderPart() {
-  const part = PARTS.find((x) => x.id === $('part-select').value) || PARTS[0];
+  const part = PROMPT_PARTS.find((x) => x.id === $('part-select').value) || PROMPT_PARTS[0];
   $('part-text').value = getPart(part);
   $('part-note').textContent = ls.get(part.storage) === null ? 'default' : 'your override';
 }
@@ -2461,7 +2478,7 @@ function parseDict(v) {
 }
 // DevTools' copy() returns undefined, which reads like a failure; the wrapper returns a confirmation instead
 // (the count and the key NAMES, never the values, so no API key is echoed into the console).
-const EXPORT_SNIPPET = "(()=>{const o=Object.fromEntries(Object.keys(localStorage).filter(k=>/^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/.test(k)).map(k=>[k,localStorage.getItem(k)]));copy(JSON.stringify(o));return 'Copied '+Object.keys(o).length+' Refine settings: '+Object.keys(o).join(', ')+'. Now paste them into the pane: Refine settings > Import.'})()";
+const EXPORT_SNIPPET = "(()=>{const o=Object.fromEntries(Object.keys(localStorage).filter(k=>/^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/.test(k)).map(k=>[k,localStorage.getItem(k)]));copy(JSON.stringify(o));return 'Copied '+Object.keys(o).length+' Refine settings: '+Object.keys(o).join(', ')+'. Now paste them into the pane: Refine settings > Import.'})()";
 
 function wireSettings() {
   $('provider-select').onchange = (e) => { ls.set(K.provider, e.target.value); renderModelSelect(); };
@@ -2500,16 +2517,16 @@ function wireSettings() {
   };
   $('output-reset').onclick = () => { ls.del(K.outputTokens); renderOutputSettings(); status('Refine output budget reset to this model default', 'ok'); };
 
-  for (const part of PARTS) $('part-select').add(new Option(part.label, part.id));
+  for (const part of PROMPT_PARTS) $('part-select').add(new Option(part.label, part.id));
   $('part-select').onchange = renderPart;
   $('part-save').onclick = () => {
-    const part = PARTS.find((x) => x.id === $('part-select').value); const text = $('part-text').value;
+    const part = PROMPT_PARTS.find((x) => x.id === $('part-select').value); const text = $('part-text').value;
     const missing = part.requires.filter((r) => !text.includes(r));
     if (missing.length) return status('the ' + part.id + ' part must keep ' + missing.join(', '), 'err');
     if (text === part.def) ls.del(part.storage); else ls.set(part.storage, text);
     renderPart(); status('prompt part saved', 'ok');
   };
-  $('part-restore').onclick = () => { const part = PARTS.find((x) => x.id === $('part-select').value); ls.del(part.storage); renderPart(); status('default restored', 'ok'); };
+  $('part-restore').onclick = () => { const part = PROMPT_PARTS.find((x) => x.id === $('part-select').value); ls.del(part.storage); renderPart(); status('default restored', 'ok'); };
   renderPart();
 
   $('dict-file').onchange = async (e) => {
