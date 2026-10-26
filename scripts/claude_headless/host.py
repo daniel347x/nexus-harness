@@ -181,25 +181,30 @@ def own_turn_busy(record):
     return None
 
 
-def fork_blockers(record):
+def fork_blockers(record, *, self_call=False):
     """Plain-words reasons a base's conversation cannot be forked now (empty = its own turn is closed).
 
     A fork copies the base's transcript as it stands, so the base must not be starting, working on its own
     turn, holding an input that awaits its result, recovering, or of unknown ownership. A base whose
     process has ended (collected, closed) is forkable; background tasks after its turn closed are not a
-    blocker. An idle live base is forkable too (Part A, T10)."""
+    blocker. An idle live base is forkable too (Part A, T10).
+
+    ``self_call``: the base is a Manager forking itself from inside its own turn (Host.fork_base has proved
+    it). That open turn, and the input it answers, are the conversation being copied, so they are not
+    blockers; starting, a pending recovery and unknown ownership still are."""
     reasons = []
     if record.get('owner') == 'unknown' or record.get('state') == 'ownership_unknown':
         reasons.append("the base's ownership is unknown")
     if record.get('state') in ('launching', 'initializing'):
         reasons.append('the base is still starting')
-    if record.get('pending_message_uuids'):
-        reasons.append('the base has an input awaiting its result')
-    if record.get('primary_turn_open'):
-        reasons.append('the base is working on its own turn')
-    elif (record.get('owner') in ('host', 'draining') and record.get('primary_turn_open') is not False
-          and record.get('native_session_state') in ('running', 'requires_action')):
-        reasons.append('the base is working')
+    if not self_call:
+        if record.get('pending_message_uuids'):
+            reasons.append('the base has an input awaiting its result')
+        if record.get('primary_turn_open'):
+            reasons.append('the base is working on its own turn')
+        elif (record.get('owner') in ('host', 'draining') and record.get('primary_turn_open') is not False
+              and record.get('native_session_state') in ('running', 'requires_action')):
+            reasons.append('the base is working')
     if record.get('pending_recovery'):
         reasons.append('the base has a pending recovery')
     return reasons
@@ -1747,27 +1752,48 @@ class Host:
     #   id=opc@Host.fork_base,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=The base a fork starts from: a host-owned non-Manager session with a completed turn, its own turn closed now (fork_blockers), the fork's role and cwd equal to the base's (Claude Code finds the base's transcript by cwd), its stored snapshot present; else a plain-words refusal.,
+    #   comment=The base a fork starts from: a host-owned session in the fork's role and cwd (Claude Code finds the base's transcript by cwd) with a completed turn, its own turn closed now (fork_blockers), its stored snapshot present. A Manager base only through its own self-fork (oc_seat quick --fork-self): a worker fork, the binding of the Manager's live generation, its open turn admitted. Else a plain-words refusal.,
     # ]
-    def fork_base(self, fork_from, *, sid, cwd, role):
-        """The base record a fork of ``fork_from`` starts from (its live record when its process runs), or a refusal."""
+    def fork_base(self, fork_from, *, sid, cwd, role, self_binding=None):
+        """The base record a fork of ``fork_from`` starts from (its live record when its process runs), or a refusal.
+
+        A Manager is forked only by itself: ``self_binding`` is the context binding of the Manager's running
+        generation (CC_CONTEXT_BINDING, which only its own process tree holds), so the call provably comes from
+        inside that Manager; the fork's role is ``worker``, never a second Manager. Its open turn is the
+        conversation being copied, so it is admitted, and its transcript on disk stands for a completed turn.
+        A self-fork of anything but a Manager is refused: a fork never forks."""
         base_sid = native_id(fork_from)
         if base_sid == sid:
             raise ValueError('a session cannot fork itself')
         stored = self.store.get('sessions', base_sid)
         if not stored:
             raise ValueError(f'fork_from cc-{base_sid}: no such host-owned session')
+        live = base_sid in self.sessions and self.sessions[base_sid].process.returncode is None
         base = self.sessions[base_sid].record if base_sid in self.sessions else stored
-        if base.get('role') == 'Manager':
-            raise ValueError('a Manager conversation is never forked')
-        if role != base.get('role'):
+        manager = base.get('role') == 'Manager'
+        if manager or self_binding is not None:
+            from .context import binding_matches
+            if not manager:
+                raise ValueError(f"a self-fork (oc_seat quick --fork-self) is a Manager's only: cc-{base_sid} is a "
+                                 f"{base.get('role')} session, and a fork never forks")
+            if role != 'worker':
+                raise ValueError(f'a Manager is forked only into a worker (its quick fork worker), never a {role}')
+            if not (live and binding_matches(base, self_binding)):
+                raise ValueError('a Manager conversation is forked only from inside its own running turn '
+                                 "(oc_seat quick --fork-self, proved by the context binding of the Manager's live "
+                                 'generation)')
+        elif role != base.get('role'):
             raise ValueError(f"a fork keeps its base's role ({base.get('role')}), not {role}")
         if cwd != base.get('cwd'):
             raise ValueError(f"a fork runs in its base's cwd ({base.get('cwd')}): Claude Code finds the base's "
                              'transcript by cwd')
-        if not base.get('last_result_cursor'):
+        if manager:
+            transcript = base.get('native_transcript_path_expected')
+            if not transcript or not Path(transcript).is_file():
+                raise ValueError("the Manager's transcript is not on disk yet: there is no conversation to fork")
+        elif not base.get('last_result_cursor'):
             raise ValueError('the base has no completed turn yet: there is no conversation to fork')
-        blockers = fork_blockers(base)
+        blockers = fork_blockers(base, self_call=manager)
         if blockers:
             raise RuntimeError('the base cannot be forked now: ' + '; '.join(blockers) +
                                ' (a fork copies its conversation as it stands; wait for its turn to end)')
@@ -1779,16 +1805,19 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; one immutable selected account feeds auth preflight and launch and stamps every generation, while resumes/forks preserve stored prompt/config/cwd.,
+    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; one immutable selected account feeds auth preflight and launch and stamps every generation, while resumes/forks preserve stored prompt/config/cwd. fork_self_binding admits a Manager base for its own worker fork (fork_base).,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
                      workflowy_url=None, owning_conductor=None, context_target=None, labels=None,
-                     fork_from=None):
+                     fork_from=None, fork_self_binding=None):
         """``fork_from`` (a ``cc-`` id) launches a fork of that base: a new session with the base's whole
         conversation (``--resume BASE --fork-session --session-id NEW``), built from the base's stored
         snapshot so its prompt, settings and MCP bytes are identical (the prompt cache hit). ``system_prompt``
-        may then be omitted (the base's is used); given, it must be the base's."""
+        may then be omitted (the base's is used); given, it must be the base's. ``fork_self_binding`` (the
+        caller's CC_CONTEXT_BINDING) is a Manager forking itself into a worker from inside its own turn
+        (``oc_seat quick --fork-self``; fork_base checks it); the fork carries the Manager's stored agent
+        definitions and request environment (build_launch)."""
         from .launch import build_launch
         from .context import validate_target
         from .accounts import launch_gate, selected_account
@@ -1801,6 +1830,8 @@ class Host:
             raise ValueError('operator CWD must be an existing absolute directory')
         if fork_from is not None and resume:
             raise ValueError('a fork is a new session: fork_from never resumes')
+        if fork_self_binding is not None and fork_from is None:
+            raise ValueError('fork_self_binding belongs to a self-fork (with fork_from)')
         if system_prompt is None and fork_from is None:
             raise ValueError('system_prompt required')
         async with self.launch_lock, launch_gate(self.root):
@@ -1815,7 +1846,7 @@ class Host:
                 raise RuntimeError('old PID/start witness still alive; ownership unknown')
             base = None
             if fork_from is not None:
-                base = self.fork_base(fork_from, sid=sid, cwd=cwd, role=role)
+                base = self.fork_base(fork_from, sid=sid, cwd=cwd, role=role, self_binding=fork_self_binding)
                 base_prompt = (Path(base['run_dir']) / 'prompt.md').read_bytes()
                 if system_prompt is None:
                     system_prompt = base_prompt.decode('utf-8')
@@ -2565,6 +2596,9 @@ class Host:
                     # launch accepts fork_from (a native fork of a seat's conversation; records carry forked_from,
                     # fork_base_call, fork_first_call); oc_seat fork --base cc-… refuses on a host without it.
                     'seat_fork': 1,
+                    # launch accepts fork_self_binding: a Manager forks itself into a worker from inside its own
+                    # turn (oc_seat quick --fork-self refuses on a host without it).
+                    'manager_fork': 1,
                     'silence_observation_seconds': self.supervisor.silence_threshold,
                     'collection_threshold_seconds': self.collection_threshold,
                     'collection_cadence_seconds': self.collection_cadence,

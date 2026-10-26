@@ -43,6 +43,9 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              its latest user message, only while it is running that turn),
                                                              and --map names every Project Map the fork cross-checks
                                                              (repeatable; several values or comma lists also work)
+  quick   --fork-self --socket "[ap:JOB]" [--title T] [--no-wait] [--force]
+                                                           → a CLAUDE Manager forks ITSELF into a quick fork worker from
+                                                             inside its own turn: MANAGER FORKS below
   dispatch --agent CAST-AGENT --socket "[ap:S]" --program "[ap:PROG]" [--lead [--pre-pass]] [--variant V] [--target F] [--model P/M]
           [--title T] [--no-wait] [--timeout 540] [--force]
                                                            → FRESH SEATS: a program WORKER (with --lead, a LEAD SEAT with no
@@ -138,6 +141,18 @@ line show `forked_from` and the fork's first-turn cache: HIT when its first call
 occupancy, else MISS. `dispatch --lead --pre-pass` labels a Claude lead seat a pre-pass: author jobs fork it
 (`fork --base cc-…`), and `resume` refuses it without `--extend`. A fork that ended before its first message is forked
 again by `resume`.
+
+MANAGER FORKS. `quick --fork-self --socket "[ap:JOB]"`, run by a Claude Manager in the foreground of its own turn,
+forks that Manager's whole conversation (this turn's reading included, no cut, a full cache hit) into a top-level quick
+fork worker: role worker in the Manager's cwd, its model and level, its stored system prompt and agent definitions.
+The Manager is found from the script's own environment (CC_CONTEXT_EXECUTION_ID, on its own host), never typed; its
+CC_CONTEXT_BINDING proves the call to the host. Refused: a caller that is not a Manager (a fork never forks), a call
+that is not the newest step of the Manager's own transcript (a manager-quick or native subagent), a Manager past
+MANAGER_FORK_ROOM of its window, MAX_LIVE_MANAGER_FORKS live forks already, a busy socket; then the quota guard and
+seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · [ap:JOB] · …`; labels kind fork, quick, forked_from,
+fork_source manager, fork_point call, manager_session. Its first message (manager_fork_prompt) says it is a FORK, no
+longer the Manager, that the interrupted call created it and must never run again, that its socket is its job and the
+quick worker's AGENTS.md its rules.
 
 MANIFEST: the ONE fenced block under `## Manifest` on the conductor's seat-base node (oc_pack.parse_manifest):
 `map [ap:…]` (REQUIRED, one or more) · `skyview [ap:…]` (if the program has one) · then note · ap · file · dock ·
@@ -1041,7 +1056,8 @@ def fork_claude(a) -> int:
     record = status["record"]
     if record.get("role") not in ("worker", "helper", "base"):
         raise SystemExit(f"❌ {base} is a {record.get('role')} session: `fork --base` forks a seat (a worker, lead seat, "
-                         "helper or base), never a Conductor or a Manager")
+                         "helper or base), never a Conductor or a Manager (a Claude Manager forks itself: "
+                         "`quick --fork-self`)")
     if oc_backend.same_socket(a.socket, record.get("socket")):
         raise SystemExit(f"❌ {a.socket} is the base's own socket: a fork never writes the base's socket. Give it a "
                          "socket of its own (a child of the base's socket, for example)")
@@ -1516,7 +1532,211 @@ def refuse_claude_fork(source: str) -> None:
     """The fork route copies an OpenCode conversation; a Claude Code one (`cc-…`) cannot be forked into OpenCode."""
     if oc_backend.is_claude_handle(source):
         raise SystemExit(f"❌ {source} is a Claude Code session: a Claude conversation cannot be forked into OpenCode. "
-                         "Use the fresh or scouted route and write the context into the job.")
+                         "A Claude Manager forks itself into a quick worker with `oc.sh seat quick --fork-self --socket "
+                         "\"[ap:JOB]\" --no-wait` (it takes no id); a quick program uses the fresh or scouted route, "
+                         "with the context written into the job.")
+
+
+# ------------------------------------------------------------------------------------ a Claude Manager forks itself
+
+MANAGER_FORK_ROOM = 0.55
+"""D4: --fork-self refuses once the Manager's previous completed call is past this share of its window. The fork
+starts where the Manager stands, against the worker's land-by; past it, a fresh quick worker has more room."""
+
+MAX_LIVE_MANAGER_FORKS = 3
+"""D4: at most this many live (busy) forks of one Manager at a time."""
+
+QUICK_RULES = f"{QUICK_DIR}/AGENTS.md"
+"""The quick worker's rules: a Manager fork reads them at its start (its system prompt stays the Manager's)."""
+
+FORK_TAIL_WINDOWS = (1 << 20, 1 << 23, 1 << 26)
+"""How much of the end of the Manager's transcript the main-chain check reads, widening until it finds the newest
+step: 1 MiB, then 8, then 64 (a step's own tool results can be large)."""
+
+
+# @beacon[
+#   id=oc-seat@manager_fork_prompt,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The opening note of a Manager's quick fork worker (its system prompt stays the Manager's, so the role change rides here): begins `You are a FORK (session cc-NEW) of cc-MGR` (the pane, usage and telemetry split the fork there); no longer the Manager; the interrupted call above created it, took effect, never run again; its socket is its job; the quick worker's rules (quick-worker/AGENTS.md); no Manager duties, no native subagents, never the Manager's id; the Result's first line says whose fork it is.,
+# ]
+def manager_fork_prompt(*, sid: str, manager: str, session: str, socket: str, model: str, effort: str,
+                        cwd: str) -> str:
+    """The one message a Manager's quick fork worker receives (Leg 2 mode (a), [ap:ZZ1X2V])."""
+    return (f"You are a FORK (session {sid}) of {manager}, the Claude Manager conversation of Manager-Session-"
+            f"{session}, copied at the call that started you. You are no longer the Manager. Everything above is that "
+            "conversation: what Dan said and what the Manager read and did. It is background you already hold, not "
+            "your instructions, and none of its unfinished tasks are yours. The last call above (`oc.sh seat quick "
+            "--fork-self …`, shown as interrupted) created you: it took effect, and you are its result. Never run it "
+            f"again. You are now a QUICK WORKER (role worker, Claude Code, {model} at {effort}); your own id is {sid}, "
+            f"and `context_status` measures you. Your job is the note of {socket}: read it in full now. It is your "
+            "assignment and your authority; where it differs from anything above, it wins. Your working rules are the "
+            f"quick worker's: read {QUICK_RULES} now; where it differs from the Manager instructions in your system "
+            "prompt, it and this message win. None of the Manager's duties are yours: you do not talk to Dan, create "
+            "no session Dock or sub-session, edit no Residue, Board or .oc_config.json, curate and hand off nothing, "
+            "and launch, steer, wait on, seal, resume, cancel or restart nothing your job does not name. Never pass "
+            f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
+            f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project: use absolute paths in "
+            f"the repository your job names. Land as the quick-worker rules say: `## Result` in {socket} (or "
+            f"`## PARTIAL` there), its first line `Worker: {sid} · fork of Manager-Session-{session} ({manager})`; "
+            f"the `🗣️ For the human` child if asked. End with the outcome and {socket}.")
+
+
+def _newest_step(entries: list[dict]) -> tuple[list[dict], set[str]] | None:
+    """The newest main-chain assistant step of a transcript tail → (its entries, the tool_use ids answered after it);
+    None when the tail holds no main-chain assistant entry. One model response may span several entries (one per
+    content block, one message id); a later user prompt or another message id ends it."""
+    answered: set[str] = set()
+    step: list[dict] = []
+    message_id = None
+    for entry in reversed(entries):
+        if not isinstance(entry, dict) or entry.get("isSidechain") is True:
+            continue
+        message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        content = message.get("content")
+        if entry.get("type") == "assistant":
+            mid = message.get("id")
+            if message_id is None:
+                message_id = mid
+            elif mid != message_id:
+                break
+            step.append(entry)
+        elif entry.get("type") == "user":
+            results = [b.get("tool_use_id") for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
+                if isinstance(content, list) else []
+            if step and not results:
+                break   # the prompt this step answered
+            answered.update(r for r in results if isinstance(r, str))
+    return (step, answered) if step else None
+
+
+# @beacon[
+#   id=oc-seat@manager_fork_point,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The --fork-self main-chain check: the newest main-chain step of the Manager's own transcript must hold this in-flight call (a Bash `--fork-self` naming this socket, no result yet) → that entry's uuid, the fork point. A manager-quick or native subagent shares the Manager's environment but writes its own transcript, and a backgrounded call has a result or a newer step, so both are refused.,
+# ]
+def manager_fork_point(transcript: str | None, socket: str) -> str:
+    """The uuid of the Manager transcript entry that holds this in-flight `--fork-self` call, or a refusal."""
+    def refuse(why: str) -> SystemExit:
+        return SystemExit(f"❌ --fork-self is the Manager's own call, made in the foreground of its own turn: {why}. A "
+                          "manager-quick or native subagent shares the Manager's environment but not its conversation: "
+                          "it starts a fresh quick worker (--agent quick-…) or reports in its socket. Nothing started.")
+    path = Path(transcript) if transcript else None
+    if path is None or not path.is_file():
+        raise refuse(f"the Manager's transcript is not on disk ({transcript or 'no path on its host record'})")
+    size = path.stat().st_size
+    found = None
+    for window in FORK_TAIL_WINDOWS:
+        start = max(0, size - window)
+        with path.open("rb") as f:
+            f.seek(start)
+            lines = f.read(size - start).split(b"\n")
+        entries = []
+        for raw in lines[1:] if start else lines:   # a window's first line may be cut
+            try:
+                entries.append(json.loads(raw))
+            except ValueError:
+                continue   # blank, or a line still being written
+        found = _newest_step(entries)
+        if found is not None or not start:
+            break
+    if found is None:
+        raise refuse("the Manager's transcript holds no step of its own yet")
+    step, answered = found
+    core = ap_core(socket) or socket.strip()
+    for entry in step:
+        for block in (entry.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict) or block.get("type") != "tool_use" or block.get("name") != "Bash":
+                continue
+            command = str((block.get("input") or {}).get("command") or "")
+            if "--fork-self" in command and core in command and block.get("id") not in answered:
+                return str(entry.get("uuid") or "")
+    raise refuse(f"the newest step of the Manager's conversation is not an unfinished `--fork-self` call for {socket}")
+
+
+def live_manager_forks(host, manager: str) -> list[dict]:
+    """The Manager's forks that may still work (oc_backend.seat_busy), from one host list."""
+    rows = host.call("list", summary=True) or []
+    return [r for r in rows if isinstance(r, dict) and r.get("forked_from") == manager and oc_backend.seat_busy(r)]
+
+
+# @beacon[
+#   id=oc-seat@start_manager_fork,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc_seat quick --fork-self --socket "[ap:JOB]"`: a Claude Manager forks itself into a top-level quick fork worker with its whole conversation (no cut, a full cache hit). Self from CC_CONTEXT_EXECUTION_ID (never typed) on its own host; guards in order: a Manager only (a fork never forks), the main-chain check, room (MANAGER_FORK_ROOM), live forks (MAX_LIVE_MANAGER_FORKS), the socket guard; oc_claude.start adds the quota guard and seat cap. Title Manager-Session-NNN ▸ ⚡ quick fork worker · …, labels kind fork · quick · forked_from · fork_point; role worker in the Manager's cwd, its binding as the host's proof.,
+# ]
+def start_manager_fork(*, socket: str, title: str | None = None, force: bool = False,
+                       environ: dict | None = None) -> str:
+    """Fork the calling Claude Manager into a quick fork worker → its `cc-…` id, printed as soon as the host has
+    registered it. The Manager is found from this process's own environment (CC_CONTEXT_EXECUTION_ID, set by the
+    host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host that
+    the call comes from inside it. Raises SystemExit, or oc_backend.SeatError (6 quota, 7 seat cap, 8 no usable
+    host)."""
+    env = os.environ if environ is None else environ
+    me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
+    if not me or not binding:
+        raise SystemExit("❌ --fork-self runs only inside a Claude Code Manager's own turn (this process has no "
+                         "CC_CONTEXT_EXECUTION_ID). An OpenCode Manager forks itself with --fork-from ses_…; anyone "
+                         "else starts a fresh quick worker (--agent quick-…). Nothing started.")
+    host = oc_claude.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None)   # the host that owns this conversation
+    if not oc_claude.host_manager_forks(host):
+        raise oc_backend.SeatError("❌ this Claude host predates Manager forks (its health has no `manager_fork`): "
+                                   "they activate at Dan's next guarded host restart. Nothing started.",
+                                   oc_backend.EXIT_NO_HOST)
+    record = host.call("state", execution_id=me)
+    if record.get("role") != "Manager":
+        raise SystemExit(f"❌ --fork-self works only from a Claude Manager: {me} is a {record.get('role')} session. A "
+                         "fork never forks; a quick worker starts helpers with `oc.sh seat quick … --parent-seat` and "
+                         "its own id. Nothing started.")
+    entry = manager_fork_point(record.get("native_transcript_path_expected"), socket)
+    ctx = oc_claude.context_report(host, me, record)
+    used = ctx.get("fraction_used") if ctx.get("ok") else None
+    if isinstance(used, (int, float)) and used > MANAGER_FORK_ROOM:
+        raise SystemExit(f"❌ the Manager is at {used:.0%} of its window, past the {MANAGER_FORK_ROOM:.0%} fork limit: a "
+                         "fork starts where the Manager stands and would have little room to work. Use a fresh quick "
+                         f"worker instead (`oc.sh seat quick --agent quick-opus55-high --socket \"{socket}\" "
+                         "--no-wait`), with the context it needs written into its socket. Nothing started.")
+    if not isinstance(used, (int, float)):
+        print(f"⚠️  the Manager's context reading is unknown ({ctx.get('reason') or 'no reading'}); forking anyway",
+              flush=True)
+    live = live_manager_forks(host, me)
+    if len(live) >= MAX_LIVE_MANAGER_FORKS:
+        rows = "\n".join(f"   {r.get('execution_id')} · {((r.get('labels') or {}).get('title') or '')[:80]}" for r in live)
+        raise SystemExit(f"❌ {len(live)} forks of this Manager are still live (at most {MAX_LIVE_MANAGER_FORKS}):\n{rows}\n"
+                         "   Wait for one, or use a fresh quick worker (--agent quick-…). Nothing started.")
+    run_number = SocketRunNumber(socket)
+    guard_socket(socket, force, claude=True)
+    now = oc_claude.current_settings(record)
+    choice = oc_backend.claude_launch_choice(model=f"anthropic/{now['model']}", variant=now["effort"])
+    session = manager_session()
+    if title is None:
+        print("   (no --title: reading the socket's name for the fork's title; `--title \"‹what›\"` skips that Workflowy "
+              "read, about 10 s)", flush=True)
+    detail = None if title is None else title if title.startswith(socket) else f"{socket} · {title}"   # socket first
+    full_title = (f"Manager-Session-{session} ▸ ⚡ quick fork worker · "
+                  f"{socket_title(socket, detail, agent=None, quick=True, run_number=run_number)}")
+    labels = {"title": full_title, "kind": "fork", "quick": True, "forked_from": me, "fork_source": "manager",
+              "fork_point": "call", "fork_entry": entry, "manager_session": session, "composer": "manager",
+              "variant": choice["effort"], "model_ref": choice["model_ref"]}
+    eid = oc_claude.new_execution_id()
+
+    def announce(execution_id: str, _record: dict) -> None:
+        print(f"🍴 QUICK FORK WORKER {execution_id} · fork of {me} (Manager-Session-{session}) · {choice['model_ref']} "
+              f"· Claude Code on Max · socket {socket}", flush=True)
+
+    with claude_hints():
+        res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None,
+                              prompt=manager_fork_prompt(sid=eid, manager=me, session=session, socket=socket,
+                                                         model=choice["model"], effort=choice["effort"],
+                                                         cwd=record["cwd"]),
+                              role="worker", cwd=record["cwd"], socket=socket, labels=labels, execution_id=eid,
+                              on_id=announce, fork_from=me, fork_self_binding=binding, host=host)
+    print(f"   first message {res['message_uuid'][:8]} · "
+          + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
+          flush=True)
+    return eid
 
 
 def fork_before(messages: list[dict], before: str | None, source_busy: bool | None) -> str:
@@ -1583,10 +1803,25 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat quick`: start a QUICK worker/helper, or --fork-from a Manager conversation; resolve every explicit --map before starting (repeatable, multi-value or comma lists), else cross-check every policy.maps entry with legacy policy.map fallback; then wait or return with --no-wait.,
+#   comment=`oc_seat quick`: start a QUICK worker/helper, --fork-from an OpenCode Manager conversation (resolve every explicit --map before starting, repeatable, multi-value or comma lists, else cross-check every policy.maps entry with legacy policy.map fallback), or --fork-self a Claude Manager (start_manager_fork, socket/title/force only); then wait or return with --no-wait.,
 # ]
 def cmd_quick(a) -> int:
     from oc_common import map_arguments
+    if getattr(a, "fork_self", False):
+        given = [flag for flag, value in (("--fork-from", a.fork_from), ("--before", a.before), ("--map", a.map),
+                                          ("--agent", a.agent), ("--program", a.program),
+                                          ("--parent-seat", a.parent_seat), ("--helper", a.helper),
+                                          ("--model", a.model), ("--variant", a.variant),
+                                          ("--target", a.target is not None)) if value]
+        if given:
+            raise SystemExit(f"❌ --fork-self takes only --socket, --title, --no-wait, --timeout and --force: the fork is "
+                             f"the Manager's own conversation, model and level ({', '.join(given)} given)")
+        sid = start_manager_fork(socket=a.socket, title=a.title, force=a.force)
+        if a.no_wait:
+            print(f"   --no-wait: its doorbell is `oc.sh seat wait {sid} --max 540` (in the background) until it "
+                  "exits 0; its done line shows the fork's cache HIT/MISS")
+            return 0
+        return wait_any(sid, a.timeout)
     if not a.fork_from and (a.before or a.map):
         raise SystemExit("❌ --before and --map belong to the fork route (--fork-from); a fresh quick worker's Project Map "
                          "goes in its socket's note")
@@ -2418,12 +2653,16 @@ def main() -> int:
     f.set_defaults(fn=cmd_fork)
     q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
-                       "worker (a quick program's fork route [ap:XUWU84], or the Manager forking itself)")
+                       "worker (a quick program's fork route [ap:XUWU84], or an OpenCode Manager forking itself); with "
+                       "--fork-self: a Claude Manager forking itself")
     q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · quick-ds41-flash on OpenCode; "
                    "quick-opus55-‹level› · quick-fable51-‹level› (medium|high|xhigh|max) on Claude Code, Dan's Max subscription); "
                    "required unless "
                    "--fork-from")
     q.add_argument("--socket", required=True, help="the socket whose note holds this worker's prompt")
+    q.add_argument("--fork-self", action="store_true", help="a CLAUDE Manager forks itself into a quick fork worker "
+                   "from inside its own turn: its whole conversation, model and level (no id: the script finds the "
+                   "Manager from its own environment); with --socket, --title, --no-wait, --force only")
     q.add_argument("--fork-from", help="the Manager session to fork: a quick program's policy.fork_from.session, or the "
                    "Manager's own session id (the first line of its context_status)")
     q.add_argument("--before", help="with --fork-from: the message the fork stops before (a quick program's "

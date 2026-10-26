@@ -161,7 +161,7 @@ def test_what_is_not_a_fork_of_that_base_is_refused_before_anything_registers(tm
             session.update(pending_message_uuids=['held'])
             await refused('cannot be forked now: the base has an input awaiting its result')
             session.update(pending_message_uuids=[], role='Manager')
-            await refused('Manager conversation is never forked')
+            await refused('Manager conversation is forked only from inside its own running turn')
             session.update(role='worker')
             assert (await fork(client, host, base, tmp_path))['forked_from'] == base['execution_id']
         finally:
@@ -213,3 +213,97 @@ def test_fork_blockers_name_an_open_turn_and_pass_a_closed_one():
              'is working': {'primary_turn_open': None, 'native_session_state': 'running'}}
     for words, patch in cases.items():
         assert any(words in reason for reason in fork_blockers({**closed, **patch})), words
+
+
+async def manager_mid_turn(client, host, tmp_path, built):
+    """A Manager on the fixture CLI with one completed turn, then held mid-turn as during its own --fork-self call (its
+    turn open, Dan's input pending, its transcript on disk) → (its record, the binding its process tree holds)."""
+    sid = str(uuid.uuid4())
+    row = await client.acall('launch', native_uuid=sid, cwd=str(tmp_path), model='haiku', effort='low',
+                             system_prompt='MANAGER PERSONA', role='Manager')
+    await until(lambda: ready(host, sid))
+    await turn(client, host, row, 'Dan: fork yourself and do X')
+    binding = next(spec['env']['CC_CONTEXT_BINDING'] for spec in built
+                   if spec['env'].get('CC_CONTEXT_EXECUTION_ID') == 'cc-' + sid)
+    transcript = tmp_path / 'manager-transcript.jsonl'
+    transcript.write_text('{}\n', encoding='utf-8')
+    host.sessions[sid].update(primary_turn_open=True, pending_message_uuids=['dan'], native_session_state='running',
+                              native_transcript_path_expected=str(transcript))
+    return host.state(sid), binding
+
+
+def test_health_advertises_manager_forks(tmp_path):
+    async def scenario():
+        host, serving, client = await started(tmp_path)
+        try:
+            assert (await client.acall('health'))['manager_fork'] == 1
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_a_manager_forks_itself_mid_turn_into_a_worker_with_its_agents(tmp_path, real_builder):
+    """The self-fork: the Manager's live binding admits its open turn; the fork is a worker in the Manager's cwd that
+    carries its stored prompt, settings, MCP and agent bytes and its pinned request env, and the Manager is untouched."""
+    async def scenario():
+        host, serving, client = await started(tmp_path)
+        try:
+            manager, binding = await manager_mid_turn(client, host, tmp_path, real_builder)
+            before = {**files(manager['run_dir']), 'agents.json': (Path(manager['run_dir']) / 'agents.json').read_bytes()}
+            row = await fork(client, host, manager, tmp_path, fork_self_binding=binding)
+            assert row['role'] == 'worker' and row['forked_from'] == manager['execution_id']
+            assert row['fork_base_call']['usage'] == USAGE
+            assert {**files(row['run_dir']), 'agents.json': (Path(row['run_dir']) / 'agents.json').read_bytes()} == before
+            argv = row['launch']['argv']
+            assert argv[-5:] == ['--resume', manager['native_uuid'], '--fork-session', '--session-id', row['native_uuid']]
+            assert '--agents' in argv and '--forward-subagent-text' not in argv
+            assert row['launch']['request_env'] == {'CLAUDE_CODE_FORK_SUBAGENT': '0'}
+            assert real_builder[-1]['env']['CLAUDE_CODE_FORK_SUBAGENT'] == '0'
+            assert row['launch']['role_policy']['tools'] == manager['launch']['role_policy']['tools']
+            after = host.state(manager['native_uuid'])
+            assert after['role'] == 'Manager' and after['generation'] == manager['generation']
+            assert after['primary_turn_open'] is True and files(manager['run_dir']) == files(row['run_dir'])
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_a_manager_base_is_refused_unless_it_is_its_own_proven_worker_fork(tmp_path, real_builder):
+    async def scenario():
+        host, serving, client = await started(tmp_path)
+        try:
+            manager, binding = await manager_mid_turn(client, host, tmp_path, real_builder)
+            worker = await launch_base(client, host, tmp_path)
+            await turn(client, host, worker, 'worker reading')
+            sid = str(uuid.uuid4())
+
+            async def refused(match, **kw):
+                params = dict(native_uuid=sid, cwd=str(tmp_path), model='haiku', effort='low', role='worker',
+                              fork_from=manager['execution_id'], fork_self_binding=binding)
+                params.update(kw)
+                with pytest.raises(HostError, match=match):
+                    await client.acall('launch', **params)
+                assert host.store.get('sessions', sid) is None
+
+            await refused('forked only from inside its own running turn', fork_self_binding='not-the-binding')
+            await refused('forked only from inside its own running turn', fork_self_binding=None)
+            await refused('forked only into a worker', role='helper')
+            await refused("is a Manager's only", fork_from=worker['execution_id'])   # a fork never forks
+            await refused('belongs to a self-fork', fork_from=None, system_prompt='X')
+            session = host.sessions[manager['native_uuid']]
+            session.update(pending_recovery='r1')
+            await refused('cannot be forked now: the base has a pending recovery')
+            session.update(pending_recovery=None, native_transcript_path_expected=str(tmp_path / 'missing.jsonl'))
+            await refused('transcript is not on disk yet')
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_fork_blockers_admit_a_managers_own_open_turn_only_for_its_self_call():
+    busy = {'owner': 'host', 'state': 'ready', 'native_session_state': 'running', 'primary_turn_open': True,
+            'pending_message_uuids': ['dan']}
+    assert len(fork_blockers(busy)) == 2 and fork_blockers(busy, self_call=True) == []
+    for patch, words in (({'state': 'initializing'}, 'still starting'), ({'pending_recovery': 'r'}, 'pending recovery'),
+                         ({'owner': 'unknown'}, 'ownership is unknown')):
+        assert any(words in reason for reason in fork_blockers({**busy, **patch}, self_call=True)), words

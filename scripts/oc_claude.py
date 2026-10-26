@@ -424,6 +424,12 @@ def host_forks(host: HostConnection | None) -> bool:
     return bool(host is not None and (host.health or {}).get("seat_fork"))
 
 
+def host_manager_forks(host: HostConnection | None) -> bool:
+    """Whether the host's `launch` takes `fork_self_binding` (health `manager_fork`): a Manager forking itself into a
+    worker from inside its own turn (oc_seat quick --fork-self); an older host activates it at the guarded restart."""
+    return bool(host is not None and (host.health or {}).get("manager_fork"))
+
+
 FORK_HIT = 0.95
 """A fork's first call HITs the cache when it read at least this share of the base's last occupancy."""
 
@@ -662,7 +668,7 @@ def new_execution_id() -> str:
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start one Claude session: validate, quota guard + seat cap under a cross-process lock, host launch with immutable labels (fork_from: a native fork of a base cc-…, on a host with seat_fork), print cc- at once, wait ready (settings read back), send, acknowledged. A real five-hour quota refusal records itself once with the host's durable Manager recovery check before the refusal is raised.,
+#   comment=Start one Claude session: validate, quota guard + seat cap under a cross-process lock, host launch with immutable labels (fork_from: a native fork of a base cc-…, on a host with seat_fork; fork_self_binding: a Manager's own worker fork, on a host with manager_fork), print cc- at once, wait ready (settings read back), send, acknowledged. A real five-hour quota refusal records itself once with the host's durable Manager recovery check before the refusal is raised.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -670,7 +676,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
           execution_id: str | None = None, host: HostConnection | None = None, settings: dict | None = None,
           enforce_quota: bool = True, on_id: Callable[[str, dict], None] | None = None, out: Callable = print,
           ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
-          sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None) -> dict:
+          sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None,
+          fork_self_binding: str | None = None) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
     message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
@@ -678,7 +685,9 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     `fork_from` (a base's cc- id) starts a FORK of that base: a new session holding its whole conversation, in the
     base's cwd and role, from its stored snapshot (system_prompt None = the base's; the host checks the rest). The
     quota guard and the seat cap apply exactly as to any start; a real five-hour quota refusal is recorded with the
-    host's durable Manager recovery check (program/socket carried along) before the unchanged refusal is raised."""
+    host's durable Manager recovery check (program/socket carried along) before the unchanged refusal is raised.
+    `fork_self_binding` (with fork_from = the caller's own Manager id) is its CC_CONTEXT_BINDING: the proof that a
+    Manager forks itself from inside its own turn (oc_seat quick --fork-self); never logged or printed."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
@@ -691,6 +700,9 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
         if not host_forks(host):
             raise SeatError("❌ this Claude host predates native forks (its health has no `seat_fork`): they activate "
                             "at Dan's next guarded host restart. Nothing started.", EXIT_NO_HOST)
+        if fork_self_binding is not None and not host_manager_forks(host):
+            raise SeatError("❌ this Claude host predates Manager forks (its health has no `manager_fork`): they "
+                            "activate at Dan's next guarded host restart. Nothing started.", EXIT_NO_HOST)
         fork_from = resolve_claude_id(fork_from, host)
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
@@ -703,7 +715,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
                                system_prompt=system_prompt, role=role, agent=agent, program=program,
                                socket_handle=socket, parent=parent, owning_conductor=owning_conductor,
                                context_target=context_target, labels=labels,
-                               **({"fork_from": fork_from} if fork_from is not None else {}))
+                               **({"fork_from": fork_from} if fork_from is not None else {}),
+                               **({"fork_self_binding": fork_self_binding} if fork_self_binding is not None else {}))
         except SeatError as e:
             if e.lost:
                 raise SeatError(f"❌ {eid}: the launch's outcome is unknown (IPC reply lost). Check `{HINT} info {eid}`; "

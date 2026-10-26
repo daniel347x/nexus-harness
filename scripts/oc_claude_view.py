@@ -60,6 +60,8 @@ def session_of(record: dict) -> dict:
         "conductor_sid": labels.get("conductor_id") or record.get("owning_conductor"),
         "conductor_n": labels.get("conductor_n"), "manager_session": labels.get("manager_session"),
         "seat_role": labels.get("seat_role"), "variant": record.get("requested_effort"),
+        # A fork's base: a Manager's quick fork worker is grouped under that Manager (oc_running, "fork source").
+        "forked_from": record.get("forked_from"),
     }
     created = _ms(record.get("first_launched_at") or record.get("context_generation_started_at"))
     model = {"providerID": "anthropic", "id": record.get("requested_model") or "?"}

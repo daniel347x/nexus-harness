@@ -26,7 +26,9 @@ prompt. `scripts/claude_headless/manager.py::compose_manager_prompt` produces th
   history page. It keeps the OpenCode `oc.sh` dispatch bridge (conductor/worker dispatch — the
    `fresh` / `scouted` routes from this Manager; OpenCode `fork` still needs an OpenCode source) and states explicitly that a native Claude
   session UUID (`cc-…`) or native transcript id never goes through OpenCode's fuzzy `ses_`
-  resolvers, and that OpenCode never drives, resumes or forks the native conversation.
+  resolvers, and that OpenCode never drives, resumes or forks the native conversation. The one
+  exception takes no id: the Manager's own `oc.sh seat quick --fork-self` (below) finds this
+  conversation from its own environment; `--fork-from` stays OpenCode-only.
 * **Context overlay.** `claude_headless.context.RUNTIME` follows the runtime section, preserving
   the no-argument role-tool duty with the explicit native name, native provenance and unknown/stale rule.
 * **Everything else is the source doctrine, unchanged** — the Manager role, the Workflowy doctrine,
@@ -75,8 +77,9 @@ must be fresh**, not a resume of the old Manager. No manual setup or home-direct
 | `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH="16384"` | `config/claude-headless-settings.json.env`; all eight Workflowy descriptions are sent whole instead of four being cut at 4096. | Remove to restore native default truncation (not recommended). |
 | `ENABLE_TOOL_SEARCH="false"` | Same profile env; eager first-request schemas on Max, so the Manager's opening Workflowy availability check is meaningful. | Remove/set true only with a ToolSearch-aware runtime and a tool-set review; current opening check assumes eager tools. |
 | `attribution:{commit:"",pr:""}`, `includeGitInstructions:false` | Same profile. No generated coauthor/model footer or conversation-start git-status reminder; honors the golden rule, does **not** turn off or configure cryptographic Git signing. | Remove/set native defaults to restore reminders/attribution intentionally. |
-| Body-only doctrine + exact native replacements + WSL runtime + context overlay | `agents/agent/manager.md` read-only source; `scripts/claude_headless/manager.py`, `context.py`. Manager-controlled quick work uses native Agent with `manager-quick`; Conductor-owned work that must outlive the conversation uses `oc.sh quick`. No native-UUID `--fork-from`. Compaction stays off; handoff/baton follow doctrine under Dan's context watch. | Edit native replacements/runtime, never the installed copy; exact anchor drift refuses. Do not restore missing-tool or automatic-summary promises. |
-| Launch-local `manager-quick` definition → `--agents` file | `scripts/claude_headless/quick_agent.py` reads the ONE `quick-worker/AGENTS.md` and prepends native mechanics. `build_launch` regenerates private `agents.json` on every Manager launch/resume; source and generated hashes recorded. `model:inherit`, **tools omitted** to inherit shell/file and Workflowy MCP tools; `disallowedTools:[Agent]` prevents native grandchildren. No project/global agent installation. | Change the one doctrine or native preamble, then launch a fresh process; never edit a per-run snapshot. Remove Agent from role tools to disable new calls. |
+| Body-only doctrine + exact native replacements + WSL runtime + context overlay | `agents/agent/manager.md` read-only source; `scripts/claude_headless/manager.py`, `context.py`. Manager-controlled quick work uses native Agent with `manager-quick`; a job that rests on this conversation forks it with `oc.sh seat quick --fork-self` (below); Conductor-owned work that must outlive the conversation uses `oc.sh quick`. `--fork-from` names an OpenCode source only (no native-UUID `--fork-from`). Compaction stays off; handoff/baton follow doctrine under Dan's context watch. | Edit native replacements/runtime, never the installed copy; exact anchor drift refuses. Do not restore missing-tool or automatic-summary promises. |
+| Launch-local `manager-quick` definition → `--agents` file | `scripts/claude_headless/quick_agent.py` reads the ONE `quick-worker/AGENTS.md` and prepends native mechanics. `build_launch` regenerates private `agents.json` on every Manager launch/resume (a fork of a Manager carries the base's stored `agents.json` byte-identically); source and generated hashes recorded. `model:inherit`, **tools omitted** to inherit shell/file and Workflowy MCP tools; `disallowedTools:[Agent]` prevents native grandchildren. No project/global agent installation. | Change the one doctrine or native preamble, then launch a fresh process; never edit a per-run snapshot. Remove Agent from role tools to disable new calls. |
+| `CLAUDE_CODE_FORK_SUBAGENT="0"` (`MANAGER_REQUEST_ENV`) | `scripts/claude_headless/launch.py`; set on every Manager generation (fresh or resumed) and recorded as `request_env`. Keeps Claude Code's own native fork subagent (Agent's `subagent_type:"fork"`, on by default in 2.1.302) off: the Manager's quick work goes through its own seat fork (`oc.sh seat quick --fork-self`, below) under the quota guard and seat cap. A fork of a Manager and its resumes re-apply the base's recorded value byte-identically, so its first call still reads the base from the prompt cache. | Change `MANAGER_REQUEST_ENV` in `launch.py` and restart the host; the value changes the Agent tool description on every request. |
 | Residual OpenCode watchlist, optional `--strict`; composition preflight before every restart | `manager.py`, Manager launcher, `restart.py`. Exact anchors catch drift (a warning; the drift test fails); residual warnings catch new unsupported mechanics outside them. Restart checks/publishes before any host contact; only `--launch-manager` (or `--strict`) refuses on a composition that fails outright, preserving the exact composer error; a plain restart or `--resume` only warns. | Edit the short watchlist after review; omit strict to warn only. |
 | Fixed readable latest prompt | `manager.publish_manager_prompt`, called by prepare, launch/resume and Host.launch for Managers. Atomic owner-only UTF-8 preview at `~/.local/state/opencode-companion/claude-headless/manager-prompt-latest.md`. Isolated host overrides write under their own state root. | Preview is diagnostic, not configuration: never edit it to change the persona. Source files remain authority. |
 | `--thinking-display summarized` | Fixed `build_launch` argv, fresh/resume; native live summaries, display-only, not Refine/context. | Remove pair in code and restart host; old omitted summaries cannot be recovered. |
@@ -353,6 +356,25 @@ another agent type for real work. Native subagents cannot start subagents. Autho
 (`quick-opus55-‹level›`, a `cc-…` id collected with `oc.sh seat wait`); never supply the native identity
 as `--parent-seat`. Work that must outlive the conversation goes through the scripts (`oc.sh quick`, or
 `oc.sh seat quick --agent quick-opus55-‹level›` as a top-level seat).
+
+**A job that rests on this conversation: fork it.** For work that must carry the Manager's whole
+conversation so far — its reading this turn included — the Manager forks itself, in the foreground of
+its own turn:
+
+```sh
+bash "$C/scripts/oc.sh" seat quick --fork-self --socket "[ap:JOB]" --title "‹what›" --no-wait
+```
+
+The fork is an ordinary top-level `cc-…` quick fork worker holding the whole conversation (no cut, a
+full prompt-cache hit), role worker in the Manager's cwd at the Manager's model and level, with its
+stored system prompt and agent definitions; it reads `quick-worker/AGENTS.md`, does the job in its
+socket and writes `## Result` there, and the Manager rings its doorbell with `oc.sh seat wait cc-…
+--max 540` in the background. The script finds the Manager from its own environment
+(`CC_CONTEXT_EXECUTION_ID`; its `CC_CONTEXT_BINDING` proves the call), so no id is typed. Only a
+Manager may call it — a fork never forks — and only from the newest step of its own main-chain turn in
+the foreground: a `manager-quick` or native subagent is refused, as is a backgrounded call, a Manager
+past 55% of its window (start a fresh quick worker and write the context into its socket), three live
+forks of the same Manager already, and a busy socket. `--fork-from` remains OpenCode-only.
 
 Native task completion is the doorbell; then read the socket's `## Result` and judge actual
 postconditions. Do not launch a foreground waiting Agent or poll in a foreground Bash loop just

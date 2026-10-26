@@ -120,6 +120,19 @@ so a profile that deliberately enables cron or disables the state push keeps its
 :func:`collector_envelope` reports that process ineligible instead of overriding or refusing it.
 """
 
+MANAGER_REQUEST_ENV = {
+    "CLAUDE_CODE_FORK_SUBAGENT": "0",
+}
+"""The Manager's request-shaping environment, set on every Manager generation (fresh or resumed).
+
+``CLAUDE_CODE_FORK_SUBAGENT=0`` keeps Claude Code's native fork subagent (the Agent tool's
+``subagent_type: "fork"``) off, explicitly: Claude Code 2.1.302 turns it on by default. The Manager's
+quick work goes through its own seat fork (``oc_seat quick --fork-self``), a top-level seat under the
+quota guard and seat cap. Change the value here to flip it. The gate changes the Agent tool's
+description, which every request carries, so a fork of a Manager re-applies the values its base's launch
+recorded (``request_env`` in ``launch.json``), and the fork's first call still reads the base from cache.
+"""
+
 
 # ---------------------------------------------------------------------------------------------
 # Environment sanitization
@@ -332,6 +345,8 @@ ENVELOPE_REVIEWED_PROFILE_ENV = frozenset({
     "CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS", "DISABLE_AUTO_COMPACT", "MAX_MCP_OUTPUT_TOKENS",
     "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
     "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+    # The Manager's pinned-off native fork subagent: '0' removes a feature, it starts no hidden work.
+    *MANAGER_REQUEST_ENV,
     *FORCED_LAUNCH_ENV,
     *ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV,
 })
@@ -857,7 +872,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds repository role tools and snapshots independently of cwd/account; injects the deliberately selected native login folder after sanitization and records its identity/epoch; resumes and forks preserve snapshot bytes with URL-only MCP migration.,
+#   comment=Builds repository role tools and snapshots independently of cwd/account; injects the deliberately selected native login folder after sanitization and records its identity/epoch; resumes and forks preserve snapshot bytes with URL-only MCP migration. A Manager gets MANAGER_REQUEST_ENV; a fork of a Manager (and its resumes) carries the base's stored agents.json and recorded request env byte-identically.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -888,8 +903,12 @@ def build_launch(
     the base untouched. It requires ``snapshot_source`` (the base's stored run directory) and
     reuses that snapshot exactly as a resume does: the same ``prompt.md`` and ``settings.json``
     bytes, ``mcp.json`` with only the Workflowy URL migrated, the stored role policy. Identical
-    bytes are what let the fork's first call read the base from the prompt cache. A Manager is
-    never forked, and a fork is never also a resume.
+    bytes are what let the fork's first call read the base from the prompt cache. A fork never
+    runs as a Manager, and a fork is never also a resume. A Manager base is forked only into a
+    worker (``Host.fork_base`` checks its self-fork): from a snapshot whose launch recorded them,
+    a fork and its later resumes carry the base's ``agents.json`` (``--agents``; it shapes the
+    Agent tool) and its ``request_env`` byte-identically, so every request byte matches the base.
+    A Manager's own launch sets :data:`MANAGER_REQUEST_ENV` and records it as ``request_env``.
 
     Returns ``{"argv", "env", "safe", "profile"}``:
 
@@ -941,7 +960,7 @@ def build_launch(
         if fork_from == session_id:
             raise ValueError('a session cannot fork itself')
         if role == 'Manager':
-            raise ValueError('a Manager conversation is never forked')
+            raise ValueError('a fork never runs as a Manager (a Manager is forked only into a worker)')
 
     base_environ = dict(os.environ) if environ is None else dict(environ)
     child_env, removed_env_names = sanitize_environment(base_environ)
@@ -966,6 +985,13 @@ def build_launch(
             # the profile is silent about it. A deliberate profile value (e.g. DISABLE_CRON=0)
             # stays exactly as written; collector_envelope reports that process ineligible.
             child_env[name] = value
+    # The request-shaping environment: a Manager's own, else what the snapshot's launch recorded (a fork of a
+    # Manager, and that fork's resumes), so every request byte stays the base's.
+    saved_launch = json.loads((source / 'launch.json').read_text(encoding='utf-8')) if source else {}
+    request_env = dict(MANAGER_REQUEST_ENV) if role == 'Manager' else dict(saved_launch.get('request_env') or {})
+    if any(name not in MANAGER_REQUEST_ENV or not isinstance(value, str) for name, value in request_env.items()):
+        raise ValueError("the snapshot's recorded request environment names an unreviewed variable")
+    child_env.update(request_env)
 
     if 'CLAUDE_CONFIG_DIR' in profile['env']:
         raise ValueError('CLAUDE_CONFIG_DIR belongs to the account selector, not the settings profile')
@@ -982,7 +1008,6 @@ def build_launch(
     else:
         saved_mcp = (source / 'mcp.json').read_bytes()
         previous_url = _workflowy_url_span(_decode_saved_mcp(saved_mcp))[2]
-        saved_launch = json.loads((source / 'launch.json').read_text(encoding='utf-8'))
         resolution = _resume_endpoint(saved_launch, previous_url, workflowy_url, base_environ)
         mcp_bytes = migrate_mcp_endpoint(saved_mcp, resolution['url'])['bytes']
     endpoint = resolution['url']
@@ -1024,6 +1049,14 @@ def build_launch(
         from .quick_agent import manager_quick_definition
         agents, agents_provenance = manager_quick_definition()
         agents_bytes = (json.dumps(agents, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+        _write_private(run_dir / 'agents.json', agents_bytes)
+    elif saved_launch.get('agents_sha256'):
+        # A fork of a Manager, and its resumes: the base's per-run agent definitions, byte-identical. They shape
+        # the Agent tool's description, which every request carries; regenerated ones would miss the cache.
+        agents_bytes = (source / 'agents.json').read_bytes()
+        if _sha256(agents_bytes) != saved_launch['agents_sha256']:
+            raise ValueError(('fork' if fork_from else 'resume') + ' agents.json differs from snapshot')
+        agents_provenance = saved_launch.get('agents_provenance')
         _write_private(run_dir / 'agents.json', agents_bytes)
 
     argv = [
@@ -1089,6 +1122,8 @@ def build_launch(
     if fork_from is not None:
         safe['forked_from'] = fork_from
         safe['fork_snapshot_source'] = str(source)
+    if request_env:
+        safe['request_env'] = request_env
     if agents_bytes is not None:
         safe['paths']['agents'] = str(run_dir / 'agents.json')
         safe['agents_sha256'] = _sha256(agents_bytes)

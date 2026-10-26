@@ -368,10 +368,12 @@
     }
     // A row's name without the title prefixes the oc_* scripts write ("[ap:CORE]-001 ▸ ⚡ quick worker ·", a
     // programless quick fork's "Manager-Session-NNN ▸ ⚡ quick fork worker ·"): the tree, the breadcrumb or
-    // the row's own line already says all of that.
+    // the row's own line already says all of that. A fork worker keeps one mark, 🍴: it holds the Manager's
+    // conversation, which nothing else on its row says.
     function shortTitle(text) {
-      return String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}\s*(?=▸)/,'').replace(/^\s*▸\s*/,'')
-        .replace(/^(?:⚡\s*)?(?:quick\s+)?(?:fork worker|worker|helper|seat)\s*·\s*/i,'').trim();
+      const tail=String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}\s*(?=▸)/,'').replace(/^\s*▸\s*/,'');
+      const name=tail.replace(/^(?:⚡\s*)?(?:quick\s+)?(?:fork worker|worker|helper|seat)\s*·\s*/i,'').trim();
+      return name && /^(?:⚡\s*)?(?:quick\s+)?fork worker\s*·/i.test(tail) ? '🍴 '+name : name;
     }
     // A name chosen with ✎ rename wins exactly as typed; a host seat's script title loses its prefixes.
     function displayName(row) {

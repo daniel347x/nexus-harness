@@ -84,6 +84,8 @@ def test_runtime_no_missing_subagent_or_fork_route():
     assert 'subagent_type: "manager-quick"' in text
     assert 'Never use another agent type' in text
     assert 'run_in_background: true' in text
-    assert '`--fork-from` route is unavailable' in text
+    assert '`--fork-from` is OpenCode\'s: a Claude conversation cannot be forked into OpenCode' in text
+    assert 'oc.sh seat quick --fork-self --socket "[ap:JOB]" --title "‹what›" --no-wait' in text
+    assert 'The one exception takes no id' in text
     assert 'automatic and idle compaction are disabled' in text
     assert 'appended per-run prompt' not in text

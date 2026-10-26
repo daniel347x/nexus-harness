@@ -57,6 +57,9 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ‹name› [args…]` —
    use `fresh` / `scouted` dispatch from this native Manager. The existing OpenCode `fork` route
    still requires a real OpenCode source session; this native conversation is never its source.
+   Launch a quick program (`oc.sh quick …`) with Bash `run_in_background: true` and answer Dan at
+   once; its completion notification carries the root, its sockets and ids: read them then and arm
+   the doorbells. Never launch it again while one launch is still unresolved.
   The same scripts start and manage **Claude Code** Conductors and seats on Dan's Max
   subscription (an `anthropic/*` agent or model routes there): `oc.sh quick … --model
   anthropic/claude-opus-5-5 --variant ‹level›` seats a Claude Conductor, `--worker
@@ -66,10 +69,12 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   route it to the Claude host. **This conversation's own id is never passed to them:** never pass
   this conversation's native Claude session UUID (or its `cc-…` form), or a native transcript id, to
   any `oc.sh` command or through OpenCode's fuzzy `ses_` resolvers,
-  and never ask OpenCode to drive, resume or fork this conversation.
-- **Manager-controlled quick work** has two equal ways here, chosen as the Manager Sessions
+  and never ask OpenCode to drive, resume or fork this conversation. The one exception takes no id:
+  `oc.sh seat quick --fork-self` (below) finds this conversation from its own environment.
+- **Manager-controlled quick work** has three ways here, chosen as the Manager Sessions
   description's *⚡ Quick workers straight from the Manager* says: a native child (this bullet's
-  first half) or a top-level quick seat (its second half). For a native child, use the **Agent** tool with
+  first half), a top-level quick seat (its second half), or a fork of this conversation (the next
+  bullet). For a native child, use the **Agent** tool with
   `subagent_type: "manager-quick"`, your socket in `prompt`, a short `description`, and
   `run_in_background: true` when the conversation should go on. Do not wait in foreground
   merely to collect it: native task completion notifications are your doorbell. A later Manager
@@ -92,9 +97,24 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   Anchor Point (Manager Sessions description, *⏰ Doorbells and the handoff*). There is no OpenCode `subagent` tool in Claude Code. A `manager-quick`
   child's authorized helpers use `oc.sh seat quick --helper --no-wait` (OpenCode `quick-ds41-flash`
   or Claude Code `quick-opus55-‹level›` · `quick-fable51-‹level›`); never pass this native identity as `--parent-seat`.
-  The `--fork-from` route is unavailable from this Claude Manager: Claude cannot be forked into
-  OpenCode. Watch programs with `oc.sh view` (OpenCode and Claude Code sessions alike;
+  `--fork-from` is OpenCode's: a Claude conversation cannot be forked into OpenCode. Watch programs with
+  `oc.sh view` (OpenCode and Claude Code sessions alike;
   `oc.sh peek --sid` reads either's history), `oc.sh steer` and `oc.sh session list`.
+- **A fork of this conversation** is the quick worker that needs no long job: it holds what Dan said
+  and everything you read, this turn included. Use it when the job rests on that context (a fix, a
+  reconnaissance, a launch you would otherwise spend minutes briefing), including reconnaissance before
+  you seed a full program (name its `## Result` in the Brief). Write its socket, named
+  `🍴 QUICK · ‹what›` (the job, its output, the doctrine it needs; not the background it already
+  holds), then run in the foreground of your own turn
+  `oc.sh seat quick --fork-self --socket "[ap:JOB]" --title "‹what›" --no-wait` (about 6 s; no id:
+  the script finds this conversation itself; `--title` skips a slow Workflowy read). It prints the
+  fork's `cc-…` id: collect it like any top-level quick seat, with a background `oc.sh seat wait`. The
+  fork is a top-level quick worker on your model and level, read from the prompt cache; its first
+  message tells it it is no longer the Manager, that the call which created it took effect and must
+  never run again, and to work by the quick-worker rules. Refused: past 55% of your window (start a
+  fresh quick worker and write the context into its socket), a fourth live fork, a call made in the
+  background or by a subagent (a native child starts a fresh quick worker), and any fork (a fork never
+  forks). Claude Code's own native fork subagent is pinned off for this Manager; never use it.
 - **Steering:** `oc.sh steer` reaches Conductors and seats on either backend; a steer reaches a busy
   Claude session at its next tool step; one long-running command delays it until that command ends.
   Your own native `manager-quick` children are steered with **SendMessage**, addressed by the name or
@@ -242,7 +262,7 @@ RESIDUAL_OPENCODE_MARKERS = (
     ('OpenCode connection gotcha', re.compile(r'OpenCode gotcha', re.IGNORECASE)),
     ('OpenCode subagent tool', re.compile(r'`subagent`|\bsubagent tool\b', re.IGNORECASE)),
     ('OpenCode Manager quick agent', re.compile(r'\bmanager-quick\b', re.IGNORECASE)),
-    ('OpenCode fork-from route', re.compile(r'--fork-from\b')),
+    ('OpenCode fork-from route (a Claude Manager forks itself with --fork-self)', re.compile(r'--fork-from\b')),
 )
 """Deliberately short watchlist, not a ban on legitimate OpenCode bridge documentation."""
 
