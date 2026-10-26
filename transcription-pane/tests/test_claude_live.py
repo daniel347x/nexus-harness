@@ -240,6 +240,31 @@ class LiveTests(unittest.TestCase):
         self.assertIsNone(inventory['listWindowDays'])
         self.assertTrue(any(d.get('source') == 'host' for d in inventory['diagnostics']))
 
+    def test_inventory_row_carries_last_context_from_the_host_record_only(self):
+        generation = self.host.record.get('generation')
+        usage = {'input_tokens': 10, 'cache_read_input_tokens': 400000, 'cache_creation_input_tokens': 19990, 'output_tokens': 5}
+        self.host.record.update(last_completed_model_call={'generation': generation, 'usage': usage, 'model': 'claude-opus-5-5',
+                                                           'measured_at': 1793000000.5},
+                                context_windows={'claude-opus-5-5': 1000000})
+        # The list never reads a transcript or raw stream for it.
+        with patch.object(self.reader, '_host_context_windows', side_effect=AssertionError('stream read')), \
+                patch.object(self.reader.history, 'context_readout_for_uuid', side_effect=AssertionError('transcript read')):
+            code, _, inventory = self.request('/api/claude/sessions?role=Manager')
+        self.assertEqual(code, 200, inventory)
+        self.assertEqual(inventory['sessions'][0]['lastContext'], {'tokens': 420000, 'window': 1000000, 'at': 1793000000.5})
+        self.host.record['context_windows'] = {}
+        code, _, inventory = self.request('/api/claude/sessions?role=Manager')
+        self.assertEqual(inventory['sessions'][0]['lastContext']['window'], 1000000, 'a window learned from an earlier list read')
+        self.reader.history.known_windows.clear()
+        code, _, inventory = self.request('/api/claude/sessions?role=Manager')
+        self.assertIsNone(inventory['sessions'][0]['lastContext']['window'], 'no recorded or learned window: tokens only')
+        self.host.record['last_completed_model_call'] = {**self.host.record['last_completed_model_call'], 'generation': generation - 1}
+        code, _, inventory = self.request('/api/claude/sessions?role=Manager')
+        self.assertNotIn('lastContext', inventory['sessions'][0], 'a previous generation is never borrowed')
+        self.host.record['last_completed_model_call'] = None
+        code, _, inventory = self.request('/api/claude/sessions')
+        self.assertNotIn('lastContext', inventory['sessions'][0])
+
     def test_u10_window_is_read_once_per_fresh_inventory_never_per_member_or_page(self):
         original = self.host.call
         health_calls = []

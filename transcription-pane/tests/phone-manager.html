@@ -12,7 +12,7 @@
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html','seen-latest.js',
       'vendor/highlight.min.js','diff-view.js','diff-view.css','status-toast.css','status-toast.js'].map(read));
-    const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js'].map(read));
+    const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -200,7 +200,7 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,coreProbe,seenLatest,quotaHalt,accountsJS,gptAccountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,coreProbe,seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -1514,6 +1514,33 @@
     check('usage-limit halt: cleared by the next accepted input, the banner and the chip marker go',el('halt').hidden&&el('halt').textContent===''&&chipOf().dataset.halted==='false'&&
       !chipOf().querySelector('.m-halt-flag').checkVisibility()&&!chipOf().title.includes('⛔'));
     phoneFixture.live=liveBefore;await api.observeState();
+    // ---- The strip's one-week cutoff and each chip's context gauge (where the live dot was), from the list alone.
+    const stripNow=phoneFixture.now/1000,stripRow=(n,title,days,lifecycle,extra={})=>{const r=row('33333333-3333-4333-8333-3333333333'+n,title,stripNow-days*86400-60,lifecycle);
+      return {...r,liveState:{last_activity_at:stripNow-days*86400},...extra};};
+    const stripRows=[stripRow('01','Manager-Session-301',20,'ended'),stripRow('02','Manager-Session-301-a',20,'ended'),
+      stripRow('03','Manager-Session-300',3,'ended',{lastContext:{tokens:420000,window:1000000,at:stripNow-3*86400}}),stripRow('04','Manager-Session-299',10,'ended'),
+      stripRow('05','Manager-Session-298',10,'live',{lastContext:{tokens:250000,window:1000000,at:stripNow-60}}),stripRow('06','Manager-Session-297',2,'sleeping'),
+      stripRow('07','Manager-Session-296',1,'live')];
+    const rowsBefore=[...phoneFixture.rows];phoneFixture.rows.push(...stripRows);await api.loadManagers();
+    const strip=id=>el('managers').querySelector('[data-execution-id="cc-33333333-3333-4333-8333-3333333333'+id+'"]'),gaugeOf=id=>strip(id)?.querySelector('.m-dot');
+    const stripOrder=[...el('managers').querySelectorAll('.m-manager[data-execution-id^="cc-33333333"]')].map(b=>b.dataset.executionId.slice(-2)).join(',');
+    check('strip cutoff: older than a week and closed is gone; the newest primary and its sub-session, an open one and a recent closed one stay, in order ['+stripOrder+']',
+      !strip('04')&&['01','02','03','05','06','07'].every(id=>strip(id))&&
+      stripOrder==='01,02,03,05,06,07'&&api.state.managers.some(t=>t.executionId?.endsWith('3304')));
+    check('strip gauge: an open Manager with a known share is the pie in a green ring ("live · 25% context")',gaugeOf('05').dataset.open==='true'&&gaugeOf('05').dataset.known==='true'&&
+      gaugeOf('05').style.getPropertyValue('--gauge-fill')==='25.0'&&gaugeOf('05').title==='live · 25% context'&&strip('05').title.includes('live · 25% context')&&
+      w.getComputedStyle(gaugeOf('05')).backgroundImage.includes('conic-gradient')&&Math.round(gaugeOf('05').getBoundingClientRect().width)===10);
+    check('strip gauge: an open Manager with no figure yet is a plain green dot ("live")',gaugeOf('07').dataset.open==='true'&&gaugeOf('07').dataset.known==='false'&&
+      gaugeOf('07').title==='live'&&w.getComputedStyle(gaugeOf('07')).backgroundColor==='rgb(79, 217, 138)'&&w.getComputedStyle(gaugeOf('07')).backgroundImage==='none');
+    check('strip gauge: a closed Manager whose last share the list carries is a gray ring filled gray ("closed · last 42%")',gaugeOf('03').dataset.open==='false'&&
+      gaugeOf('03').dataset.known==='true'&&gaugeOf('03').style.getPropertyValue('--gauge-fill')==='42.0'&&gaugeOf('03').title==='closed · last 42%'&&
+      w.getComputedStyle(gaugeOf('03')).backgroundImage.includes('conic-gradient'));
+    check('strip gauge: a closed (sleeping or ended) Manager with no figure is an empty gray ring ("closed"), and nothing was fetched for it',
+      ['01','06'].every(id=>gaugeOf(id).dataset.open==='false'&&gaugeOf(id).dataset.known==='false'&&gaugeOf(id).title==='closed'&&
+        w.getComputedStyle(gaugeOf(id)).backgroundImage==='none'&&w.getComputedStyle(gaugeOf(id)).boxShadow.includes('inset'))&&
+      !phoneFixture.requests.some(([url])=>url.includes('3333333333')));
+    phoneFixture.rows.length=0;phoneFixture.rows.push(...rowsBefore);await api.loadManagers();
+    check('strip cutoff: the fixture strip is back to its own Managers',!el('managers').querySelector('[data-execution-id^="cc-33333333"]'));
     // Emergency Interrupt lives in the existing composer menu, and uses the existing native-control journal/poller.
     await api.selectManager(A.executionId);
     const interruptSlot='pane_m_v1:control:'+A.executionId+':interrupt',idle=()=>({native_session_state:'idle',primary_turn_open:false}),running=()=>({native_session_state:'running',primary_turn_open:true});

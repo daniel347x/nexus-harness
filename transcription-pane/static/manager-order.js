@@ -8,7 +8,8 @@
      3. a name with no Manager-Session number at the bottom; ties (no number, or the same name on two backends)
         newest created first.
    The name only orders; it never makes a session a Manager (the pages decide membership by role).
-   The same names also give ↳ New sub-session its next name (nextSub) and a launch's first message (opening). */
+   The same names also give ↳ New sub-session its next name (nextSub) and a launch's first message (opening), and
+   the /m strip its one-week cutoff (recent). */
 (() => {
   'use strict';
   // Real names: Manager-Session-218, Manager-Session-217-d, and the odd ones (xxx-Manager-Session-184,
@@ -60,6 +61,22 @@
     const number = String(index).padStart(3, '0');  // oc_session.py's own NNN
     return {index, letter, id: number + '-' + letter, parent: 'Manager-Session-' + number, name: 'Manager-Session-' + number + '-' + letter};
   }
+  // The /m chip strip's cutoff, in days of last activity (Dan: "no more than a week in the past").
+  const STRIP_DAYS = 7;
+  // rows: {names, lastActive (seconds; missing = unknown, never taken for old), open, keep}; returns the rows the
+  // strip shows, in their given order.
+  // @beacon[
+  //   id=opc-pane@managerStripRecent,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The /m strip's one-week cutoff (STRIP_DAYS of last activity, not creation): an older Manager leaves the strip unless it is open, kept (the selected one), or carries the newest Manager-Session number (the newest primary and its sub-sessions). A closed recent one stays, so selecting it and pressing Send still reopens it. Order is untouched.,
+  // ]
+  function recent(rows, now = Date.now() / 1000, days = STRIP_DAYS) {
+    const list = rows || [], parsed = list.map(row => parse(...(row.names || [])));
+    const newest = Math.max(-1, ...parsed.filter(Boolean).map(p => p.index)), since = now - days * 86400;
+    return list.filter((row, i) => row.open || row.keep || parsed[i]?.index === newest ||
+      !(Number.isFinite(row.lastActive) && row.lastActive > 0) || row.lastActive >= since);
+  }
   // A launch's first message: Dan's saved template (GET /api/claude/first-messages) with {N} (the name's
   // Manager-Session number as written), {letter} (its sub-session letter, '' for a primary) and {name} filled in; a
   // name without a number fills {N} with the whole name.
@@ -68,5 +85,5 @@
     const number = match ? match[1] : text, letter = match?.[2] ? match[2].toLowerCase() : '';
     return String(template ?? '').replace(/\{N\}/g, () => number).replace(/\{letter\}/g, () => letter).replace(/\{name\}/g, () => text);
   }
-  globalThis.opcManagerOrder = Object.freeze({parse, compare, nextSub, opening});
+  globalThis.opcManagerOrder = Object.freeze({parse, compare, nextSub, opening, recent, STRIP_DAYS});
 })();
