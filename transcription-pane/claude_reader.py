@@ -1879,9 +1879,9 @@ class ClaudeReader:
     #   id=opc-pane@context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Frozen Refine history: the same eligible main prose in the historical byte-budgeted tail or the whole uncropped conversation, plus one UTF-16 end boundary per included block for the provider's cached prefix.,
+    #   comment=Frozen Refine history: the same eligible main prose in the historical byte-budgeted tail or the whole uncropped conversation, plus one UTF-16 end boundary per included block for the provider's cached prefix; Read Aloud's `before` (a record UUID) keeps only the history before that record.,
     # ]
-    def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode="budgeted"):
+    def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode="budgeted", before=None):
         mode = check_history_mode(historyMode)
         if mode == "budgeted" and (type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024):
             raise ReaderError(400, "schema", "native context budget must be 5–400 KiB")
@@ -1893,7 +1893,11 @@ class ClaudeReader:
                 raise ReaderError(409, "ambiguous", "context requires main path")
             pinned_uid = leaf_uuid(selected)
             history, diagnostics = HistoryBlocks(mode, budgetBytes), []
+            found = before is None
             for record in reversed(selected):
+                if not found:  # Read Aloud: everything up to, not including, the clicked record
+                    found = record.uuid == before
+                    continue
                 if record.kind not in ("user", "assistant"):
                     diagnostics.append({"uuid": record.uuid, "reason": "control-or-metadata"})
                     continue
@@ -1910,6 +1914,8 @@ class ClaudeReader:
                         history.users += record.kind == "user"
                     break
                 history.users += record.kind == "user"
+            if not found:
+                raise ReaderError(409, "missing", "that message is not on this conversation's main path")
             result, boundaries = history.finish()
             self._stable(index)  # replacement during projection must not publish a usable context witness
             return envelope(targetRef=targetRef, targetRevision=targetRevision,

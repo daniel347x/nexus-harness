@@ -1587,6 +1587,57 @@ These tests prove the offline pane transport, not what a dictation tool typed or
 **Activate this safety update:** reload the pane page after saving any unsaved text externally. Only static assets
 changed; no pane/OpenCode/proxy server restart or extension reload is required for these changes.
 
+## Read Aloud (🔊 on a conversation turn)
+
+The TypingMind widget's Read Aloud, rebuilt for the conversation viewer: a turn is **rewritten for listening**, saved,
+and read by ElevenLabs in a pop-over player.
+
+- **Where:** 🔊 just before the ⧉ copy button on every user and assistant message (shown on hover, like the copy; not on
+  tool rows or a message still streaming), on the desktop viewer for both backends, and on each thinking block's header
+  there; on the phone `/m`, beside the message's Copy (Manager chats and viewed sessions; no thinking button).
+- **The pop-over** opens at once over the conversation: a status line (looking for a saved reading · reading the
+  conversation before this message · rewriting · synthesizing part N of M · playing), the elapsed time, then the spoken
+  text by part (the playing part highlighted; click a part to play from there) and the player: ▶/⏸, ⏮ back to the
+  beginning, one seek bar over the whole text, speed 0.75–2× (default `playback_rate`, 1.35×; a choice is kept in this
+  browser as `pane_read_aloud_rate_v1`). Space, Home, ←/→ (10 s), Esc. **Closing stops playback**; a rewrite still
+  running carries on and is saved, and reopening the same turn attaches to it. ↻ Regenerate (a new rewrite and new
+  audio), Cancel (while rewriting), Read without the conversation (offered when the context read fails), Copy text. On a
+  phone-sized screen the pop-over is a full-screen sheet.
+- **The rewrite is Refine's call** (`refine-core.js`: provider, model, key, thinking, output cap, retry, Anthropic prompt
+  caching under its own cache key `read-aloud:<backend>:<conversation>`), with the desktop editor's own Refine settings
+  (`opcRefineSettings` in `app.js`; the phone uses its own) and the same whole/budgeted history choice. **Context:** the
+  conversation's prose **before** the clicked message (`GET /api/read-aloud/context`: Refine's own context readers with
+  a `before` cut: `ClaudeReader.context`, `ClaudeFacade.context`, `OpenCodeManagers.history`), for any Claude main path
+  (Managers, workers, quick workers, stored history) and any OpenCode session; a subagent's view has none and says so.
+  No dictionary or draft blocks.
+- **The prompt** has Refine's four-part structure and anti-injection order (`<chat-history>` · the `<message>` with its
+  speaker · the final fence) and lives beside Refine's in `static/refine-defaults.js` (`READ_ALOUD_*`,
+  `READ_ALOUD_PARTS`). Edit it in ⚙ Refine settings → 📜 Prompt, the four **Read aloud ·** parts; overrides are saved as
+  `refine_read_aloud_*` (imported/exported with the other `refine_*` settings), and Restore default deletes one. It turns
+  handles, hashes, paths, code, tables, lists and emoji into spoken English while keeping every point, the order and the
+  speaker's voice.
+- **Saved results:** on the pane server, `~/.local/state/opencode-companion/read-aloud/` (`items/<id>.json`: the text,
+  its parts, the voice and how it was made; `audio/<id>/<n>.mp3`), keyed by backend + conversation + message + part
+  (`text` or `thinking:N`). A second click replays at once; a message that changed since is flagged. Bounded: least
+  recently used items lose their audio past `cache_max_mb` (512 MB), and at most 3,000 items are kept; delete the folder
+  to clear it.
+- **ElevenLabs is called by the server only** (`read_aloud.py`), the widget's request and chunking: Multilingual v2,
+  stability 0.5, similarity 0.75, speed 1.2, paragraph parts merged up to `chunk_chars`, a short first part
+  (`first_chunk_chars`) so audio starts sooner, the next part synthesized while one plays, network/429/5xx retried with
+  backoff. Neighbouring text goes along as `previous_text`/`next_text` (not billed: the `character-cost` header counts
+  the part alone). **Settings:** `~/.config/opencode-companion/elevenlabs.json` (mode 600, never in the repository):
+  `api_key`, `voice_id`, `voice_name`, `model_id`, `voice_settings`, `chunk_chars` (1000), `first_chunk_chars` (350),
+  `continuity_chars` (500), `playback_rate` (1.35), `output_format` (`mp3_44100_128`), `cache_max_mb`. It is re-read when
+  it changes. Without it the rewrite is still saved and the player says how to set it up.
+- **Routes** (the `/m` origin guard): `GET /api/read-aloud/context`, `GET`/`POST /api/read-aloud/item`,
+  `POST /api/read-aloud/audio` (one part's MP3). A pane restart waits for the POSTs and for the page's `read-aloud`
+  activity lease while a rewrite runs.
+- **Measured** (2026-10-26, a 2,946-character Manager reply with two Anchor Point handles, 20 KB of context, Opus 5.5
+  at medium): rewrite 9.0 s (~$0.10, cold cache); its 322-character first part synthesized in 4.5 s (a 786-character
+  one took 8.6 s), so the first audio about 13.5 s after the click, the next part ready long before the first ends;
+  2 min 32 s of audio in all; a replay's first part from the cache in 23 ms.
+- **Activation:** the guarded pane restart (`start.sh restart`, new routes), then a page reload, desktop and phone.
+
 ## Running it
 
     bash transcription-pane/start.sh            # start (WSL, 127.0.0.1:9911)

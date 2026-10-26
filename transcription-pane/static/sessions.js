@@ -3186,6 +3186,8 @@
       // never thinking, tool input or output (those live in their own blocks/inspector).
       row.copySource=!result && ['user','assistant'].includes(event.kind) && typeof event.text==='string' && event.text.trim()?event.text:null;
       row.copy.hidden=row.copySource===null;
+      // Read aloud the same message the copy button copies, once it is final.
+      row.speakEvent=event;row.speak.hidden=row.copySource===null || event.partial===true || !speakable(event);
       const thinking=[];
       for(const b of result?[]:listField(event.thinking,'thinking')) {
         let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
@@ -3193,15 +3195,21 @@
           const details=element('details',undefined,'event-thinking'),summary=element('summary'),body=element('pre',undefined,'thinking-text');
           // OpenCode stores the reasoning itself, not a generated summary.
           const note=element('span',undefined,'thinking-note');summary.append(element('span',oc?'Thinking':'Thinking summary','thinking-name'),note);
+          // 🔊 reads this thinking aloud; its press never opens or closes the disclosure.
+          const speak=element('span','🔊','thinking-speak');speak.title='Read this thinking aloud (rewritten for listening)';
+          speak.setAttribute('role','button');speak.setAttribute('tabindex','0');speak.setAttribute('aria-label','Read thinking aloud');summary.append(speak);
           // An empty disclosure has nothing to open: keep it a quiet one-line marker.
           summary.onclick=e=>{if(details.classList.contains('thinking-empty'))e?.preventDefault?.();};
-          details.open=b.streaming===true;details.append(summary,body);block={node:details,summary,note,body,blockIndex:b.blockIndex};
+          details.open=b.streaming===true;details.append(summary,body);block={node:details,summary,note,body,speak,blockIndex:b.blockIndex};
+          const say=e=>{e?.preventDefault?.();e?.stopPropagation?.();readAloud(block.event,'thinking:'+block.blockIndex,block.text);};
+          speak.onclick=say;speak.onkeydown=e=>{if(e.key==='Enter'||e.key===' ')say(e);};
         }
         // Absent or not-yet-arrived thinking is a small dim parenthetical, never an alarm.
         const stored=b.availability==='stored'&&typeof b.text==='string',hasText=stored&&b.text.length>0;
         const notes={omitted:'(omitted)',redacted:'(redacted)','body-limit':'(too large to show · body-limit)'};
         text(block.note,stored?(b.streaming?(hasText?'(streaming)':'(loading)'):(hasText?'':'(empty)')):(notes[b.availability] || '(availability unknown)'));
         text(block.body,hasText?b.text:stored || notes[b.availability]?'':'Summary availability unknown.');
+        block.event=event;block.text=hasText?b.text:'';block.speak.hidden=!hasText || b.streaming===true || !speakable(event);
         block.node.classList.toggle('thinking-empty',!hasText && (stored || !!notes[b.availability]));
         thinking.push(block);
       }
@@ -3282,11 +3290,34 @@
       if(empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
       row.renderedSignature=JSON.stringify(event);row.deferred=null;
     }
+    // A message the 🔊 can read aloud: a stored record id to key its saved reading by (and cut the context at), and the
+    // shared player loaded (read-aloud.js).
+    function speakable(event) {return typeof event?.uuid==='string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid) && !!globalThis.opcReadAloud;}
+    // @beacon[
+    //   id=opc-pane@readAloudTurn,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The 🔊 beside a turn's copy button (and on a thinking block's header) opens read-aloud.js's player for that message: its identity (backend, conversation, record/row id, part), its own text and speaker, and the context read that cuts this conversation's prose at it (a Claude main path's targetRef, any OpenCode session); inside the editor's frame, the editor's own Refine settings.,
+    // ]
+    function readAloud(event,part='text',text=event?.text) {
+      if(!event || !speakable(event) || typeof text!=='string' || !text.trim())return;
+      const session=state.session,oc=isOpenCode(session),thinking=part!=='text';
+      const badge=!oc && session?ROLE_BADGE[realRole(session)]:null;
+      const label=(badge && !/^(History|Unknown host role)$/.test(badge)?badge:null) || (session?.label!=='Session'?session?.label:null) ||
+        (oc?(session?.manager?'OpenCode Manager':session?.agent || 'OpenCode'):'agent');
+      const contextQuery=oc?{backend:'opencode',id:session.id}:ref(state.target)?{backend:'claude',targetRef:state.target}:null;
+      opcReadAloud.open({doc,backend:oc?'opencode':'claude',conversation:(oc?session?.id:session?.uuid) || (oc?'opencode':'claude'),
+        message:event.uuid,part,text,
+        speaker:event.kind==='user'?'the user':thinking?'the assistant ('+label+'), thinking to itself before it answered':'the assistant ('+label+')',
+        title:[session?sessionName(session):'',event.kind==='user'?'You':thinking?label+' · thinking':label,fullTime(event.time)].filter(Boolean).join(' · '),
+        contextQuery,contextNote:contextQuery?'':'no conversation context (this view is not a main conversation path)',
+        settings:()=>{try{return parentEditor?.opcRefineSettings?.() || null;}catch(_){return null;}}});
+    }
     // @beacon[
     //   id=opc-pane@messageCopyButtons,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Hover copy buttons: one beside each chat block's date copying that message's own Markdown source only, and one on each rendered code block copying its text.,
+    //   comment=Hover copy buttons: one beside each chat block's date copying that message's own Markdown source only, and one on each rendered code block copying its text; the 🔊 Read aloud button sits just before the message's copy button.,
     // ]
     function codeCopies(prose) {
       for(const pre of prose.querySelectorAll?.('pre') || []) {
@@ -3302,7 +3333,9 @@
       row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
       row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
       pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
-      row.label.append(row.role,row.model,row.copy,row.meta);
+      row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
+      row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>readAloud(row.speakEvent,'text',row.copySource));
+      row.label.append(row.role,row.model,row.speak,row.copy,row.meta);
       row.node.append(row.label,row.prose);updateRow(row,event,epoch);return row;
     }
     // OpenCode display facts for classify: what an unusual row is (labelled, never hidden), and the quiet

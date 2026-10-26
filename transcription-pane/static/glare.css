@@ -48,7 +48,7 @@
 :root[data-glare="on"] .gpt-help { color: #f4f6fa; font-size: 14px; }
 :root[data-glare="on"] .gpt-help summary { color: #dde9ff; }
 :root[data-glare="on"] .m-prose { font-size: 16.5px; }
-:root[data-glare="on"] :is(.m-head, .m-copy) { font-size: 13.5px; }
+:root[data-glare="on"] :is(.m-head, .m-copy, .m-speak) { font-size: 13.5px; }
 /* A tool bar: its name a little larger, its › marker held beside it; the sizes keep their size (now bright), so even
    mcp__workflowy__node still fits beside them on a 390 px phone. */
 :root[data-glare="on"] .m-tool-line { position: relative; padding-left: 12px; font-size: 14px; }

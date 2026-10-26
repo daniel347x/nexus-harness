@@ -41,7 +41,7 @@ const phoneManager = (() => {
   }
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
   const REFUSED = new Set([400,403,404,405,409,413]);
-  const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
+  const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
   const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(), bootDraft:null,
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
@@ -1057,8 +1057,30 @@ const phoneManager = (() => {
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
       time:element('span',undefined,'m-time'),body:element('div',undefined,'m-prose'),calls:new Map(),thinking:new Map()};
-    row.head.append(row.role,row.time,copyButton('⧉',()=>row.event?.text,'Copy this message'));
+    row.speak=element('button','🔊','m-speak'); row.speak.type='button';
+    row.speak.title='Read this message aloud (rewritten for listening; a second tap replays it)'; row.speak.setAttribute('aria-label','Read this message aloud');
+    row.speak.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReadAloud(chat,row.event); });
+    row.head.append(row.role,row.time,row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
     chat.rows.set(key,row); return row;
+  }
+  function speakable(event) { return !!globalThis.opcReadAloud && prose(event) && !event.partial && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid || ''); }
+  // @beacon[
+  //   id=opc-pane@phoneReadAloud,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The phone's 🔊 beside a message's copy button: read-aloud.js's full-screen player for that message, with this device's Refine settings and the conversation's prose before it (the Manager's or a viewed session's main path; any OpenCode session).,
+  // ]
+  function phoneReadAloud(chat, event) {
+    if (!event || !speakable(event)) return;
+    const oc=chat.reader.backend === 'opencode', who=chat.label || 'Manager', p=provider();
+    const conversation=oc ? chat.sessionRef : ((chat.viewer ? state.viewing?.uuid : state.target?.uuid) || 'claude');
+    opcReadAloud.open({backend:oc ? 'opencode' : 'claude',conversation,message:event.uuid,part:'text',text:event.text,
+      speaker:event.kind === 'user' ? 'the user' : 'the assistant ('+who+')',
+      title:[event.kind === 'user' ? (chat.you || 'You') : who,clockTime(event.time)].filter(Boolean).join(' · '),
+      contextQuery:oc ? {backend:'opencode',id:chat.sessionRef} : chat.targetRef ? {backend:'claude',targetRef:chat.targetRef} : null,
+      contextNote:'no conversation context (this view has no main conversation path)',
+      settings:()=>({provider:p,model:model(p),apiKey:(setting('refine_'+p+'_api_key','') || '').trim(),
+        thinking:setting('refine_think_level','medium'),historyMode:contextMode(),budgetKb:50})});
   }
   // @beacon[
   //   id=opc-pane@phoneClassify,
@@ -1093,7 +1115,7 @@ const phoneManager = (() => {
       const visible=event.kind === 'user' ? prose(event) : event.kind === 'assistant' && (prose(event) || !!event.calls?.length || hasThinking(event));
       if (!visible) { if (row) { row.node.remove(); chat.rows.delete(row.key); } continue; }
       row=row || makeRow(chat,key);
-      row.event=event; row.body.hidden=!prose(event);
+      row.event=event; row.body.hidden=!prose(event); row.speak.hidden=!speakable(event);
       if (row.text !== event.text || row.partial !== !!event.partial) {
         row.body.dataset.partial=String(!!event.partial);
         const source=typeof event.text === 'string' ? event.text : '';
@@ -1343,6 +1365,7 @@ const phoneManager = (() => {
       } else if (chat.reader.backend === 'claude') rememberContext(chat.executionId,data.contextReadout);
       if(chat.reader.backend==='opencode')chat.runningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
+      if (chat.reader.backend !== 'opencode') chat.targetRef=typeof data.targetRef === 'string' && data.targetRef ? data.targetRef : null; // Read Aloud's context path
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
       chat.tailChain=fromTail && !!chat.next;
       const scroll=$('conversation'), top=scroll.scrollTop;
