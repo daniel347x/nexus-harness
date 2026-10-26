@@ -318,6 +318,40 @@ test('a Read Aloud model override switches provider, model and that provider\'s 
   assert.deepEqual(plain(f.api.refineModels('deepinfra')), ['zai-org/GLM-5.2']);
 });
 
+test('a Read Aloud thinking level applies on its own or with its own model; an unknown level is ignored', () => {
+  const f = boot({ refine_provider: 'anthropic', refine_anthropic_api_key: 'k-ant', refine_openrouter_api_key: 'k-or', refine_think_level: 'medium' });
+  const alone = f.api.withChoice(f.api.ownSettings(), { provider: null, model: null, thinking: 'max' });
+  assert.deepEqual([alone.provider, alone.model, alone.apiKey, alone.thinking, alone.readAloudModel, alone.readAloudThinking],
+    ['anthropic', 'claude-opus-5-5', 'k-ant', 'max', undefined, true]);  // Refine's model and key, its own level
+  const both = f.api.withChoice(f.api.ownSettings(), { provider: 'openrouter', model: 'x-ai/grok-5', thinking: 'low' });
+  assert.deepEqual([both.provider, both.model, both.apiKey, both.thinking], ['openrouter', 'x-ai/grok-5', 'k-or', 'low']);
+  const odd = f.api.withChoice(f.api.ownSettings(), { provider: null, model: null, thinking: 'extreme' });
+  assert.equal(odd.thinking, 'medium');
+  // The desktop passes the editor's own Refine settings; the override wins over them the same way.
+  assert.equal(f.api.withChoice({ ...f.api.ownSettings(), thinking: 'xhigh' }, { thinking: 'low' }).thinking, 'low');
+});
+
+test('the rewrite job sends the Read Aloud thinking level to the provider and saves it with the reading', async () => {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : null });
+    const json = data => ({ ok: true, status: 200, json: async () => data });
+    if (String(url) === '/api/read-aloud/settings') return json({ rewrite: { provider: null, model: null, thinking: 'max' } });
+    if (String(url).startsWith('https://openrouter.ai/')) return json({ choices: [{ finish_reason: 'stop', message: { content: 'Spoken words.' } }] });
+    if (String(url) === '/api/read-aloud/item') return json({ found: true });
+    throw new Error('unexpected ' + url);
+  };
+  const context = { btoa, fetch, crypto: globalThis.crypto, TextEncoder, AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout,
+    localStorage: storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or', refine_openrouter_model: 'anthropic/claude-opus-5.5', refine_think_level: 'low' }) };
+  vm.createContext(context);
+  vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  await context.opcReadAloud.rewrite({ backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.', contextNote: 'none' }).promise;
+  const provider = calls.find(c => c.url.startsWith('https://openrouter.ai/'));
+  assert.deepEqual(plain(provider.body.reasoning), { effort: 'max' });          // not Refine's 'low'
+  assert.equal(provider.body.model, 'anthropic/claude-opus-5.5');              // the model stays Refine's
+  assert.equal(calls.find(c => c.url === '/api/read-aloud/item').body.meta.thinking, 'max');
+});
+
 function settingsPage(views) {
   const page = fakePage(), store = storage(), calls = [];
   const fetch = async (url, init = {}) => {
@@ -389,4 +423,28 @@ test('a pasted key is sent once and cleared from the field; the rewrite model sa
   rewrite.value = ''; rewrite.onchange();
   await settle();
   assert.deepEqual(plain(f.calls.at(-1).body), { schemaVersion: 1, rewriteProvider: '' });
+});
+
+test('the rewrite thinking select offers Refine\'s levels, shows the saved one and saves its own field', async () => {
+  let saved = null;
+  const f = settingsPage({ '/api/read-aloud/settings': body => {
+    if (body && 'rewriteThinking' in body) saved = body.rewriteThinking || null;
+    return { ...VIEW, rewrite: { provider: null, model: null, thinking: saved } };
+  } });
+  saved = 'high';
+  const host = f.page.doc.createElement('div');
+  f.api.settingsPanel(host, { doc: f.page.doc, open: true });
+  await settle();
+  const think = host.querySelector('.ra-set-thinking');
+  assert.deepEqual(think.children.map(o => o.value), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(think.value, 'high');
+  think.value = 'max'; think.onchange();
+  await settle();
+  assert.deepEqual(plain(f.calls.at(-1).body), { schemaVersion: 1, rewriteThinking: 'max' });
+  assert.equal(host.querySelector('.ra-set-status').textContent, 'Rewrite thinking max saved');
+  assert.equal(host.querySelector('.ra-set-rewrite').value, '');   // the model stays Same as Refine
+  think.value = ''; think.onchange();
+  await settle();
+  assert.deepEqual(plain(f.calls.at(-1).body), { schemaVersion: 1, rewriteThinking: '' });
+  assert.equal(think.value, '');
 });

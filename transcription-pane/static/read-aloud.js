@@ -68,17 +68,24 @@
     for (const m of [setting('refine_' + p + '_model'), DEFAULT_MODELS[p]]) if (m && m.trim() && !list.includes(m)) list.push(m);
     return list;
   }
-  // The rewrite's own provider/model from the 🔊 Read Aloud settings (server-side, shared by phone and desktop), else
-  // null = Refine's. Its key is Refine's key for that provider in this browser; thinking and history stay Refine's.
+  // The rewrite's own provider/model and thinking level from the 🔊 Read Aloud settings (server-side, shared by phone and
+  // desktop), each independently else Refine's (null = both Refine's). Another provider uses Refine's key for it in this
+  // browser; history stays Refine's.
   async function rewriteChoice() {
-    try { const got = await api('GET', '/api/read-aloud/settings'); return got && got.rewrite && got.rewrite.provider ? got.rewrite : null; }
+    try { const got = await api('GET', '/api/read-aloud/settings'); return got && got.rewrite && (got.rewrite.provider || got.rewrite.thinking) ? got.rewrite : null; }
     catch (_) { return null; }
   }
   function withChoice(s, choice) {
-    if (!choice || !Object.hasOwn(DEFAULT_MODELS, choice.provider)) return s;
-    const p = choice.provider, model = choice.model || refineModels(p)[0];
-    if (p === s.provider && model === s.model) return s;
-    return { ...s, provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), outputTokens: null, readAloudModel: true };
+    if (!choice) return s;
+    let out = s;
+    if (Object.hasOwn(DEFAULT_MODELS, choice.provider || '')) {
+      const p = choice.provider, model = choice.model || refineModels(p)[0];
+      if (p !== s.provider || model !== s.model)
+        out = { ...out, provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), outputTokens: null, readAloudModel: true };
+    }
+    // The level is Refine's own scale; refine-core maps it per provider exactly as it does for Refine.
+    if (opcRefineCore.THINK_LEVELS.includes(choice.thinking)) out = { ...out, thinking: choice.thinking, readAloudThinking: true };
+    return out;
   }
 
   // @beacon[
@@ -119,7 +126,8 @@
   }
   function providerError(e, s) {
     if (e && (e.userCanceled || e.name === 'AbortError')) return 'Cancelled · nothing was saved.';
-    if (e && e.wasAbort) return 'The rewrite ran past its time limit and was stopped; nothing was saved. Try again, or lower Refine\'s thinking level.';
+    if (e && e.wasAbort) return 'The rewrite ran past its time limit and was stopped; nothing was saved. Try again, or lower ' +
+      (s.readAloudThinking ? 'the rewrite thinking in 🔊 Read Aloud settings.' : 'Refine\'s thinking level.');
     if (e && (e.status === 401 || e.status === 403)) return (PROVIDER_LABEL[s.provider] || s.provider) + ' rejected the Refine API key (HTTP ' + e.status + '). Check it in ⚙ Refine settings.';
     if (e && e.status === 429) return (PROVIDER_LABEL[s.provider] || s.provider) + ' is rate-limiting (HTTP 429) even after retries; try again in a minute.';
     return 'The rewrite failed: ' + ((e && e.message) || String(e));
@@ -129,7 +137,7 @@
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One turn's listening rewrite as a job that outlives its player: the conversation before the message (GET /api/read-aloud/context, Refine's history mode), Refine's provider call (or the 🔊 Read Aloud settings' own provider/model, with that provider's Refine key) with the read-aloud request and a thinking-scaled deadline under a pane-activity lease, then POST /api/read-aloud/item with the message's SHA-256; a reopen attaches to the job in flight.,
+  //   comment=One turn's listening rewrite as a job that outlives its player: the conversation before the message (GET /api/read-aloud/context, Refine's history mode), Refine's provider call (or the 🔊 Read Aloud settings' own provider/model, with that provider's Refine key, and their own thinking level) with the read-aloud request and a thinking-scaled deadline under a pane-activity lease, then POST /api/read-aloud/item with the message's SHA-256; a reopen attaches to the job in flight.,
   // ]
   function rewrite(spec, { noContext = false } = {}) {
     const key = keyString(spec);
@@ -317,7 +325,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one 🔊 Read Aloud settings section (phone Refine setup, desktop ⚙ Refine settings, ⚙ in the pop-over), over GET/POST /api/read-aloud/settings: the rewrite model (Same as Refine, or a provider's model from Refine's lists in this browser), the ElevenLabs key (masked; replace and Test), the voice (the account's list, loaded only on ↻ Load voices) and the TTS model. Reads the server only when opened; ElevenLabs only on Test and Load voices.,
+  //   comment=The one 🔊 Read Aloud settings section (phone Refine setup, desktop ⚙ Refine settings, ⚙ in the pop-over), over GET/POST /api/read-aloud/settings: the rewrite model (Same as Refine, or a provider's model from Refine's lists in this browser) and, independently, the rewrite thinking level (Same as Refine, or one of Refine's levels), the ElevenLabs key (masked; replace and Test), the voice (the account's list, loaded only on ↻ Load voices) and the TTS model. Reads the server only when opened; ElevenLabs only on Test and Load voices.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -328,6 +336,7 @@
     const line = (...nodes) => { const d = element(doc, 'div', null, 'ra-set-line'); d.append(...nodes); return d; };
     const label = text => element(doc, 'label', text, 'ra-set-label');
     const rewriteSel = element(doc, 'select', null, 'ra-set-rewrite', { 'aria-label': 'Read Aloud rewrite model' });
+    const thinkSel = element(doc, 'select', null, 'ra-set-thinking', { 'aria-label': 'Read Aloud rewrite thinking level' });
     const keyNow = element(doc, 'span', '…', 'ra-set-keynow');
     const keyIn = element(doc, 'input', null, 'ra-set-key', { type: 'password', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false',
       placeholder: 'Paste a key to set or replace it', 'aria-label': 'ElevenLabs API key' });
@@ -339,7 +348,8 @@
     const status = element(doc, 'div', '', 'ra-set-status', { role: 'status' });
     body.append(
       label('Rewrite model'), line(rewriteSel),
-      element(doc, 'p', 'Same as Refine by default. Another model uses that provider\'s Refine API key in this browser; thinking and history stay Refine\'s.', 'ra-set-hint'),
+      label('Rewrite thinking'), line(thinkSel),
+      element(doc, 'p', 'Both Same as Refine by default, each chosen on its own. Another model uses that provider\'s Refine API key in this browser; the thinking level is Refine\'s scale, applied to whichever model rewrites; history stays Refine\'s.', 'ra-set-hint'),
       label('ElevenLabs API key'), line(keyNow), line(keyIn, keySave, keyTest),
       label('Voice'), line(voiceSel, voiceLoad),
       label('Speech model'), line(modelSel),
@@ -361,6 +371,8 @@
         groups.push(g);
       }
       rewriteSel.replaceChildren(...groups); rewriteSel.value = chosen;
+      thinkSel.replaceChildren(option('', 'Same as Refine'), ...opcRefineCore.THINK_LEVELS.map(level => option(level, level)));
+      thinkSel.value = v.rewrite && opcRefineCore.THINK_LEVELS.includes(v.rewrite.thinking) ? v.rewrite.thinking : '';
       keyNow.textContent = v.key && v.key.set ? 'Saved · ' + v.key.masked : 'Not set yet';
       const voices = (v.voices || []).slice();
       if (!voices.some(x => x.id === v.voiceId)) voices.unshift({ id: v.voiceId, name: v.voiceName || v.voiceId });
@@ -371,7 +383,7 @@
       modelSel.replaceChildren(...models.map(x => option(x.id, x.name + (x.id === v.defaultModelId ? ' (default)' : ''))));
       modelSel.value = v.modelId;
       const keyless = !(v.key && v.key.set);
-      for (const c of [rewriteSel, keyIn, keySave]) c.disabled = busy;
+      for (const c of [rewriteSel, thinkSel, keyIn, keySave]) c.disabled = busy;
       for (const c of [keyTest, voiceLoad, voiceSel, modelSel]) c.disabled = busy || keyless;
     }
     async function call(method, path, payload, done) {
@@ -389,6 +401,7 @@
       if (!model) { model = (win.prompt && win.prompt(PROVIDER_LABEL[p] + ' model id for Read Aloud\'s rewrite') || '').trim(); if (!model) return paint(); }
       void save({ rewriteProvider: p, rewriteModel: model }, 'Rewrite model ' + model);
     };
+    thinkSel.onchange = () => { void save({ rewriteThinking: thinkSel.value }, 'Rewrite thinking ' + (thinkSel.value || '(Same as Refine)')); };
     keySave.onclick = () => {
       const key = keyIn.value.trim(); if (!key) { say('Paste the key first', 'error'); return; }
       void save({ apiKey: key }, 'ElevenLabs key').then(() => { if (status.dataset.kind === 'ok') keyIn.value = ''; });

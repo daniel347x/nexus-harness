@@ -52,6 +52,8 @@ SETTINGS_PATH = CONFIG_PATH.parent / "read-aloud.json"
 API = "https://api.elevenlabs.io"
 REWRITE_PROVIDERS = ("anthropic", "openrouter", "deepinfra")
 REWRITE_MODEL = re.compile(r"[A-Za-z0-9_.:/@-]{1,200}")
+# Refine's own thinking levels (refine-core.js THINK_LEVELS); each provider maps them as it does for Refine.
+REWRITE_THINKING = ("low", "medium", "high", "xhigh", "max")
 VOICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 TTS_MODEL = re.compile(r"[a-z0-9_.-]{1,80}")
 # When the account's model list cannot be read: ElevenLabs' current text-to-speech models.
@@ -323,7 +325,7 @@ class ElevenLabsAccount:
 #   id=opc-pane@ReadAloudSettings,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The 🔊 Read Aloud settings section's server half, shared by the phone and the desktop: the ElevenLabs key (stored only in elevenlabs.json, mode 600; the browser sees its last four characters), voice and TTS model, and the rewrite's provider/model override (read-aloud.json; none = Refine's). ElevenLabs is called only on test and catalog refresh; the voice/model lists are cached on disk per key.,
+#   comment=The 🔊 Read Aloud settings section's server half, shared by the phone and the desktop: the ElevenLabs key (stored only in elevenlabs.json, mode 600; the browser sees its last four characters), voice and TTS model, and the rewrite's provider/model and thinking-level overrides (read-aloud.json, independent of each other; none = Refine's). ElevenLabs is called only on test and catalog refresh; the voice/model lists are cached on disk per key.,
 # ]
 class ReadAloudSettings:
     def __init__(self, config=None, account=None, path=SETTINGS_PATH, catalog_path=STATE_DIR / "elevenlabs-catalog.json"):
@@ -356,7 +358,8 @@ class ReadAloudSettings:
         raw = self._json(self.path, False)
         provider = raw.get("rewrite_provider") if raw.get("rewrite_provider") in REWRITE_PROVIDERS else None
         model = raw.get("rewrite_model") if provider and isinstance(raw.get("rewrite_model"), str) and REWRITE_MODEL.fullmatch(raw["rewrite_model"]) else None
-        return {"provider": provider, "model": model}
+        thinking = raw.get("rewrite_thinking") if raw.get("rewrite_thinking") in REWRITE_THINKING else None
+        return {"provider": provider, "model": model, "thinking": thinking}
 
     def view(self):
         """The section's whole state: never the key, and no ElevenLabs call (the lists come from the last refresh)."""
@@ -402,6 +405,12 @@ class ReadAloudSettings:
             if model is not None and (provider is None or not isinstance(model, str) or not REWRITE_MODEL.fullmatch(model)):
                 raise ReadAloudError(400, "schema", "rewriteModel is a model id, with a rewriteProvider")
             rewrite = {"rewrite_provider": provider, "rewrite_model": model}
+        if "rewriteThinking" in changes:
+            # Independent of the model: None (or empty) follows Refine's thinking level.
+            thinking = changes["rewriteThinking"] or None
+            if thinking is not None and thinking not in REWRITE_THINKING:
+                raise ReadAloudError(400, "schema", "rewriteThinking is low, medium, high, xhigh, max or empty (Refine's)")
+            rewrite = {**(rewrite or {}), "rewrite_thinking": thinking}
         with self.lock:
             if eleven:
                 raw = self._json(self.config.path, True)
