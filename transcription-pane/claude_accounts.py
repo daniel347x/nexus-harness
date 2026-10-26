@@ -221,7 +221,7 @@ def _alive(pid, witness):
 #   id=opc-pane@AccountSwitch,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Durable fixed-label switches and waiting cancellation with replay-safe IDs; share the restart's atomic pre-stop gate so cancellation never races a close/stop or selector change; resume the newest registered Manager and confirm active only from successful restart receipts.,
+#   comment=Durable fixed-label switches with replay-safe IDs and exact blocker disclosure; the shared pre-stop gate protects cancellation, while observer retirement retains one recovery index/current-Manager notice. Active requires successful guarded restart receipts.,
 # ]
 class AccountSwitch:
     """The one durable Claude account switch and its atomic waiting-only cancellation."""
@@ -435,7 +435,7 @@ class AccountSwitch:
     def _spawn(self, record):
         args = [sys.executable, '-X', 'utf8', str(RESTART_WRAPPER), '--_worker',
                 '--timeout', str(self.timeout), '--interval', str(self.interval),
-                '--account', record['account'], '--close-idle']
+                '--account', record['account'], '--close-idle', '--_operation-id', record['id']]
         if record.get('controlPath'):
             args += ['--_control', record['controlPath']]
         if record.get('managerUuid'):
@@ -522,7 +522,7 @@ class AccountSwitch:
         for line in reversed(lines):
             if line.startswith('=== attempt'):
                 break
-            return line[:400]
+            return line  # retain exact owner/task/reason; a task may be after a long session label
         return None
 
     def _public_operation(self, record):
@@ -581,7 +581,9 @@ class AccountSwitch:
                 phase = 'unknown'
                 detail = 'the switch helper ended without a recorded result; read the account status'
             if not detail:
-                detail = {'waiting': f'waiting for running Claude work to finish before switching to {target}',
+                reason = self._last_output(tail) if phase == 'waiting' else None
+                detail = {'waiting': (f'waiting to switch to {target}: {reason}' if reason else
+                                      f'inspecting Claude owners and observation waits before switching to {target}'),
                           'switching': (f'the old Claude host is stopping; restarting on {target} and resuming the Manager'
                                          if record.get('managerUuid') else
                                          f'the old Claude host is stopping; restarting on {target} (no Manager to resume)'),

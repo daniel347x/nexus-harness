@@ -5,12 +5,55 @@ import json
 import threading
 import types
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from claude_headless.observer_recovery import (CAPTURE_LIMITATION, MANAGER_DOCK, ObserverRecovery,
                                              read_page, resolve_current_conductor)
 from claude_headless.store import Store
+
+
+def test_separate_store_writers_do_not_lose_outcome_or_publication_facts(tmp_path):
+    root = tmp_path / 'state'
+    initial = Store(root)
+    ObserverRecovery(initial).stage('switch-1', [], outcome='preparing')
+    initial.db.close()
+    read_locked, release, second_started = threading.Event(), threading.Event(), threading.Event()
+    def first_writer():
+        store = Store(root)
+        coordinator = ObserverRecovery(store)
+        save = coordinator._save
+        def paused(record):
+            read_locked.set()
+            assert release.wait(3)
+            return save(record)
+        coordinator._save = paused
+        try:
+            coordinator.update('switch-1', outcome='complete', verified_host='new-host')
+        finally:
+            store.db.close()
+    def second_writer():
+        second_started.set()
+        store = Store(root)
+        try:
+            ObserverRecovery(store)._patch_page('switch-1', 'master', problem='readback pending')
+        finally:
+            store.db.close()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one = pool.submit(first_writer)
+        assert read_locked.wait(3)
+        two = pool.submit(second_writer)
+        assert second_started.wait(3)
+        release.set()
+        one.result(3)
+        two.result(3)
+    final = Store(root)
+    record = ObserverRecovery(final).read('switch-1')
+    assert record['facts']['outcome'] == 'complete'
+    assert record['facts']['verified_host'] == 'new-host'
+    assert record['pages']['master']['problem'] == 'readback pending'
+    final.db.close()
 
 
 @pytest.fixture

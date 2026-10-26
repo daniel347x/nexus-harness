@@ -80,6 +80,12 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
 | `quota_pause` | Real launch-guard pause only: `rate_limit_type:"five_hour"`, structured numeric `resets_at`, optional `program`, `socket_handle`, `role` → coalesced durable recovery-check episode. Never called by preflight/dry-run/usage reads. |
 | `quota_checks` | `{}` → durable five-hour episodes and their exact notification UUID, recipient, deadline and delivery status; read-only inspection, no Send/replay. |
+| `quota_check_control` | `episode` (exact retained ID), `action:"defer"|"cancel"`, nonempty `authority` → durable operator status, null due time, original deadline, history and actual admitted receipt. `oc.sh claude_notices list`, `defer EPISODE`, `cancel EPISODE` are the supported operator CLI. Other episodes are unchanged. |
+| `observer_inventory`, `observations` | Inventory full executed native Bash inputs into typed timer/session/socket/read-only-poll obligations, with exact owner/backend/generation/task/run/tool-use/raw/process witnesses and immediate ancestry. `observations` reads/reconciles the durable records (optional exact `observation_id`). Display summaries/descriptions never authorize stopping. |
+| `stop_task` | Exact `execution_id`, integer `generation`, inventoried `observation_id`, nonempty `authority`. Revalidates the full task incarnation/input/process witness, commits intent, issues at most one native `stop_task` for that run and returns pending. Native empty success is not cancellation; reconcile terminal, later task-level and original-process receipts. Never stops the watched job. |
+| `observer_switch_inventory`, `prepare_observer_switch` | Whole-host exact blocker disclosure; prepare takes retained `operation_id`, `requested_account`, `authority`, stages the recovery index and fences new Send admissions only when every owner is settled or observer-only. Genuine work, ambiguous inputs/retries/ownership remain holds. |
+| `retire_observer_owner`, `observer_retirement` | Exact switch `operation_id`, `execution_id`, `generation` (retire also requires `authority`). Only an entirely proven observer-only native owner qualifies. Durable intent → freeze its exact native callbacks → drain/revalidate task/process population → exact native shutdown → original observer process exit and durable owner/drain/lock proof. Query retirement after a lost reply; no new stop is issued. |
+| `observer_recoveries`, `finish_observer_switch` | Read the independent master/per-program report queue (optional `operation_id`); finish retains actual outcome/receipts and releases the host admission fence. Reports/publication/notice delivery never hold native settlement or switching. |
 | `state`, `list` | `state`: `execution_id`, any session at any age; it also answers `last_synthetic_result`, the newest background result (a wake-up turn's last word, which may also name an absorbed input; null when none), read from its own row. `list` answers by default the sessions whose most recent turn (last output, input, generation start or first launch) is within the last **two weeks** (`LIST_WINDOW_DAYS`, health `list_window_days`), plus every live or busy one regardless of age (owner not proved gone, an input awaiting its result, a pending recovery); a record with no timestamp is never taken for old. `all: true` answers everything, `window_days: N` another window, `execution_ids` exactly those ids at any age (ask for an older session by id). `summary: true` omits the bulky detail fields `LIST_SUMMARY_OMITS` (launch argv/paths, tool/MCP lists, effective-settings dumps; the row says `summary: true`; records carry no result copies); `socket` (same AP core) narrows. Unknown parameters and malformed values are ignored and callers re-filter (an older host answers every full record). Whole-inventory checks pass `all` (the guarded restart, prefix resolution, registry/seal/launch checks, `socket` listings); the pane sidebar and the quota/busy lines use the default. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
 | `get_context_usage` | Operator read: exact `execution_id` + current integer `generation`; asks that owned native process for context and applies its role/profile/launch target. Python `await client.context(execution_id,generation)` is the same call. No transcript/catalog/cumulative fallback. |
@@ -308,7 +314,7 @@ carries no rejected window and keeps the unbounded native retry of the launch pr
 4. Every few seconds the supervisor closes a halted process's input once it is provably idle (the
    operator-close holds, plus no wake-up due; an unknown task level is read back first exactly as
    the guarded restart does): `close_reason:"quota_halt"`, status `closing` → `closed`. A background
-   task keeps it open until the task ends; a wake-up turn that hits the limit again is halted the same way,
+    task keeps it open until the task ends or an explicit account switch retires its proven observation mechanism (below); a wake-up turn that hits the limit again is halted the same way,
    and so is a Send that reaches it while still open: a rejected window still ahead survives the Send (the
    process keeps the login it started with, and Claude Code repeats an unchanged rejection at most every
    30 s, so that turn may bring only the 429 retry).
@@ -404,6 +410,51 @@ and the null deadline remain, while `delivery_status` separately retains `sendin
 request is not a claim that admitted input was unsent; late acknowledgements remain visible without replay.
 
 ### Manager-requested account-switch outcome
+
+#### Observation-only account switches
+
+An explicit `--account LABEL --close-idle` switch on the current host automatically inventories what holds the
+old login. Pure `sleep N` / `sleep N; date -u`, `oc.sh timer`, the current `oc_seat.sh`/Python and
+`oc.sh seat|claude wait` session/socket doorbells, and finite recognised read-only polling bodies are typed
+observations. The **whole executed input** is inspected from scoped raw tool records, including child Bash;
+the cropped 1024-character command and task description are never evidence. A timeout does not make a
+test/export/edit/Agent disposable. Mixed effects, an unknown command/run, an open turn, accepted input,
+native retry, permission/queue ambiguity or broken ownership identify the exact blocking session/task/reason.
+
+For an owner containing only proven observers, the switch commits every obligation and its master/per-program
+report identities before stopping anything. It freezes **that exact native PID/start witness**, drains and
+revalidates output and descendant ownership, then shuts down that one observer-only native owner. It never
+signals a process group, another owner or the watched worker. This is deliberately not “ignore background
+tasks and EOF”: real no-inference native probes showed that EOF, a late `stop_task`, a notification UUID and
+an interrupt sweep do **not** reliably prevent naturally completed tasks from opening another old-login turn.
+Exact frozen-owner shutdown does. A model request already dispatched before the freeze cannot be recalled;
+its real receipts remain a pre-boundary race. Genuine work discovered during revalidation is left alone.
+
+The normal guarded host/PID/exit/drain/account-selection/replacement-health checks still run. Switch retry,
+timeout, cancellation or failure keeps actual stop outcomes rather than pretending waits remain armed.
+Native `stopped` is not watched-job completion; a shell that exited while frozen may have an unobserved
+completion/failure and is explicitly marked for reconciliation. A host crash retains exact retirement intent;
+restart may finish a still-frozen exact observer-only shutdown after revalidation, never signal a reused PID.
+
+`observer_recoveries` retains one master index and one report per affected **program**, including the
+Conductor's own waits, direct workers and helpers with immediate parents. Manager, standalone and unresolved
+ownership have separate index sections. Reports resolve current extant Conductors on either backend at
+publication/recovery time; a historical Conductor SID is provenance, not the destination. Independent
+background publication never holds the switch. A verified switch stages one exact-UUID index notice to the
+current registered Manager through the existing receipt/reconnect path; it does not wake/resume every leaf.
+The index and notice can remain locally pending while Workflowy or a Manager is unavailable. A partial/failed
+switch retains its index but does not trigger exhausted-account recovery inference. The Manager coordinates
+current Conductors, inspects actual results/errors/sockets and re-arms only obligations still wanted.
+
+Page AP-IDs and create intent are durable before publication. Lost create replies reconcile the same AP-ID;
+the Workflowy capture API supplies no caller idempotency token, so an ambiguous missing cached read is **not**
+permission to create a duplicate. Such a create stays explicitly uncertain with its local report available.
+This is not a promise of automatic exactly-once page creation after a request whose admission cannot be
+determined. No account/credential or OpenCode in-flight Authorization migration is inferred from these records.
+
+The optional legacy `--notify-manager --resume UUID` path below remains for an older host without observer
+support. On the current explicit full-switch path, the one current-Manager recovery-index notice replaces a
+second historical-recipient outcome notice; ordinary non-account restart/resume still sends nothing.
 
 `claude_restart.sh --account LABEL --close-idle --resume UUID --notify-manager` opts into one
 labelled message to the exact resumed Manager. The restart stages a `kind:account_switch` record

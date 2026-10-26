@@ -90,3 +90,13 @@ test('the projection never mutates the live halt or any other row\'s shared read
   assert.equal(plain.resets_at,halt().resets_at);
   assert.equal(line(halt(),{now:NOW}),'⛔ Halted: Max usage limit reached (five-hour), resets 14:50. Nothing resumes by itself; its Conductor (or the Manager) resumes it.');
 });
+
+test('exact operator deferral/cancellation is visible and never promises an armed wake',()=>{
+  for (const status of ['deferred_by_operator','cancelled_by_operator']) {
+    const projected=withCheck(check({status,due_at:null}));
+    assert.match(line(projected,{manager:true,now:NOW}),/Nothing resumes by itself/);
+    assert.match(recoveryLine(projected.recoveryCheck),/by operator — not armed/);
+    assert.doesNotMatch(line(projected,{manager:true,now:NOW}),/The host notifies/);
+    assert.match(recoveryLine(check({status,due_at:null,send_admitted:true,delivery_status:'sent'})),/already admitted \(sent\), never replayed/);
+  }
+});

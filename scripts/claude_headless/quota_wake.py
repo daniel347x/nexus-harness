@@ -71,7 +71,7 @@ def record_account_switch_notice(store, *, notice_id, recipient=None, requested_
 #   id=opc@QuotaWake,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Durable reset+300s and account-switch Manager notices with exact-episode operator defer/cancel: reconnect and Send admission recheck retained controls; admitted receipts remain honest and never replay. Alarms never hold session close or restart or decide to switch.,
+#   comment=Durable reset+300s, switch outcome and observer-recovery-index Manager notices with exact-episode defer/cancel; reconnect/Send admission recheck controls, admitted receipts never replay, and publication/alarms never hold close or switching.,
 # ]
 class QuotaWake:
     def __init__(self, host, clock):
@@ -219,6 +219,9 @@ class QuotaWake:
                 self.tasks[key] = asyncio.create_task(self.advance(key))
 
     def message(self, episode):
+        if episode.get('kind') == 'observer_recovery':
+            from .observer_recovery import ObserverRecovery
+            return ObserverRecovery(self.store).notice_text(episode['operation_id'])
         if episode.get('kind') == 'account_switch':
             return self.account_switch_message(episode)
         affected = '\n'.join(' - ' + ' · '.join(str(r[k]) for k in ('program', 'execution_id', 'socket', 'role') if r.get(k))

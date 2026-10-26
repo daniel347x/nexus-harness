@@ -450,7 +450,7 @@ class IntegrationContractTests(SwitchFixture):
 
     def test_the_spawn_command_is_the_existing_guarded_restart(self):
         switch = self.switch()
-        record = {'account': 'work', 'managerUuid': '11111111-1111-4111-8111-111111111111'}
+        record = {'id': 'switch-fixture', 'account': 'work', 'managerUuid': '11111111-1111-4111-8111-111111111111'}
         with patch.object(claude_accounts.subprocess, 'Popen') as popen:
             popen.return_value.pid = 1234
             switch._spawn(record)
@@ -460,6 +460,7 @@ class IntegrationContractTests(SwitchFixture):
         self.assertEqual(args[4], '--_worker')
         self.assertEqual(args[args.index('--account') + 1], 'work')
         self.assertIn('--close-idle', args)
+        self.assertEqual(args[args.index('--_operation-id') + 1], 'switch-fixture')
         self.assertEqual(args[args.index('--resume') + 1], record['managerUuid'])
         self.assertTrue(popen.call_args.kwargs['start_new_session'])
         self.assertEqual(popen.call_args.kwargs['stdin'], claude_accounts.subprocess.DEVNULL)

@@ -65,7 +65,7 @@ __all__ = [
     'SEAT_SWITCH_AUTHORITY', 'SEAT_SWITCH_ROLES', 'setting_allowed',
 ]
 
-CONTROL_METHODS = ('interrupt', 'set_model', 'apply_flag_settings', 'apply_effort', 'get_settings')
+CONTROL_METHODS = ('interrupt', 'set_model', 'apply_flag_settings', 'apply_effort', 'get_settings', 'stop_task')
 """The method names ``Host.dispatch`` routes here; anything else stays a loud error."""
 
 SETTING_METHODS = ('set_model', 'apply_flag_settings', 'apply_effort')
@@ -1048,7 +1048,7 @@ def _finalize_interrupt(session, request_id, state, *, payload=None, disclosure=
 #   id=opc@dispatch_control,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Correlates native interrupt/model/effort/readback controls with durable receipts, explicit authority and verified effective settings, never an execution deadline.,
+#   comment=Correlates interrupt/model/effort/readback controls and qualified exact-observation task stops with durable receipts and explicit authority; a native stop reply alone never proves cancellation or settlement.,
 # ]
 async def dispatch_control(session, method, params):
     """Dispatch one correlated native control and return its durable receipt.
@@ -1066,6 +1066,13 @@ async def dispatch_control(session, method, params):
     generation = params.pop('generation', None)
     authority = params.pop('authority', None)
     caller_request = params.pop('_caller_request', None)
+    if method == 'stop_task':
+        observation_id = params.pop('observation_id', None)
+        _reject_leftovers(params)
+        row = session.host.observations.get(observation_id)
+        if not row or row['owner']['session'] != session.record['execution_id'] or row['owner']['generation'] != session.generation:
+            raise ValueError('observation is not bound to this exact owner/generation')
+        return await session.host.observations.stop(observation_id, authority=authority)
     if method == 'interrupt':
         return await _interrupt(session, params, generation=generation, authority=authority,
                                 caller_request=caller_request)

@@ -18,7 +18,7 @@ Confirmed process detachment without a native terminal retains the unknown nativ
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 import hashlib
 import inspect
@@ -206,7 +206,7 @@ def _observation_text(row):
 #   id=opc@ObserverRecovery,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Stages stable master/per-program observer recovery identities before stops; asynchronously publishes obligations and current backend-neutral Conductor routes through one Manager with same-AP lost-reply readback and honest uncertain-create/detached native verdicts; never sends or resumes leaves or holds switching.,
+#   comment=Transactionally stages stable master/per-program recovery identities before stops and serializes offline outcome versus host publication writes; background publication resolves current backend-neutral Conductors with same-AP readback and honest uncertain-create/native verdicts, never holding switching or resuming leaves.,
 # ]
 class ObserverRecovery:
     """One durable recovery index per operation, one report per affected program.
@@ -223,6 +223,16 @@ class ObserverRecovery:
 
     def read(self, operation_id):
         return self.store.get(TABLE, '', operation_id)
+
+    @contextmanager
+    def _mutation(self, operation_id):
+        # Acquire SQLite's writer lock BEFORE read/modify/write. The detached restart
+        # finalizer and a replacement host publisher use separate connections/processes;
+        # an in-process asyncio lock cannot protect their operation facts/page receipts.
+        # There is never an await or network request inside this transaction.
+        with self.store.batch():
+            self.store.db.execute('UPDATE observer_recoveries SET body=body WHERE sid=? AND rid=?', ('', operation_id))
+            yield
 
     def _new_page(self, operation_id, key, parent, name):
         # Long AP cores are supported (3+ alphanumerics). Include store identity so independent
@@ -247,6 +257,12 @@ class ObserverRecovery:
 
     def stage(self, operation_id, observations, **facts):
         """Durably allocate ALL page identities before caller effects, without network work."""
+        if not isinstance(operation_id, str) or not operation_id:
+            raise ValueError('operation_id must be retained by the account-switch caller')
+        with self._mutation(operation_id):
+            return self._stage(operation_id, observations, **facts)
+
+    def _stage(self, operation_id, observations, **facts):
         if not isinstance(operation_id, str) or not operation_id:
             raise ValueError('operation_id must be retained by the account-switch caller')
         record = self.read(operation_id)
@@ -290,9 +306,10 @@ class ObserverRecovery:
         return self.stage(operation_id, observations or [], **facts)
 
     def _patch_page(self, operation_id, key, **changes):
-        record = self.read(operation_id)
-        record['pages'][key].update(changes)
-        return self._save(record)
+        with self._mutation(operation_id):
+            record = self.read(operation_id)
+            record['pages'][key].update(changes)
+            return self._save(record)
 
     def _document(self, record, key):
         page = record['pages'][key]
@@ -399,29 +416,33 @@ class ObserverRecovery:
                         route = _route(await value if inspect.isawaitable(value) else value)
                     except Exception as error:
                         route = {'status': 'pending', 'problem': type(error).__name__ + ': ' + str(error)}
-                    record = self.read(operation_id)
-                    record['routes'][key] = route
-                    self._save(record)
+                    with self._mutation(operation_id):
+                        record = self.read(operation_id)
+                        record['routes'][key] = route
+                        self._save(record)
                 async with _client(self.workflowy) as workflowy:
                     # Program confirmations/issues precede the index so its links are honest.
                     for key in keys:
                         if key != 'master':
                             await self._publish_page(workflowy, operation_id, key)
                     await self._publish_page(workflowy, operation_id, 'master')
-                record = self.read(operation_id)
-                record['publication'].pop('problem', None)
-                record['publication']['last_attempt_at'] = self.clock()
-                return self._save(record)
+                with self._mutation(operation_id):
+                    record = self.read(operation_id)
+                    record['publication'].pop('problem', None)
+                    record['publication']['last_attempt_at'] = self.clock()
+                    return self._save(record)
             except asyncio.CancelledError:
-                record = self.read(operation_id)
-                record['publication']['problem'] = 'Publication cancelled; retained identities/intent require readback.'
-                self._save(record)
+                with self._mutation(operation_id):
+                    record = self.read(operation_id)
+                    record['publication']['problem'] = 'Publication cancelled; retained identities/intent require readback.'
+                    self._save(record)
                 raise
             except Exception as error:
-                record = self.read(operation_id)
-                record['publication'].update(problem=type(error).__name__ + ': ' + str(error),
-                                              last_attempt_at=self.clock())
-                return self._save(record)
+                with self._mutation(operation_id):
+                    record = self.read(operation_id)
+                    record['publication'].update(problem=type(error).__name__ + ': ' + str(error),
+                                                  last_attempt_at=self.clock())
+                    return self._save(record)
 
     def notice_text(self, operation_id):
         """Text for the caller's ONE exact Manager notice; this method never delivers it."""

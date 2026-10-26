@@ -42,7 +42,7 @@ def private_file(path, data):
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only native bytes with durable event cursors and exact send receipts; independent quota_checks retain five-hour notification alarms without session holds; batch() commits each native read once after raw fsync.,
+#   comment=Private append-only native bytes with durable event cursors and exact send receipts; independent quota_checks, observations and observer_recoveries retain alarms, exact wait obligations and publication identities without session holds; batch() commits each native read once after raw fsync.,
 # ]
 class Store:
     def __init__(self, root):
@@ -68,6 +68,10 @@ class Store:
         CREATE TABLE IF NOT EXISTS recoveries(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS quota_checks(sid TEXT, rid TEXT, body TEXT NOT NULL,
+          PRIMARY KEY(sid,rid));
+        CREATE TABLE IF NOT EXISTS observations(sid TEXT, rid TEXT, body TEXT NOT NULL,
+          PRIMARY KEY(sid,rid));
+        CREATE TABLE IF NOT EXISTS observer_recoveries(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
           sid TEXT, generation INTEGER, time REAL, kind TEXT, detail TEXT,
@@ -257,7 +261,7 @@ class Store:
         return [json.loads(row[0]) for row in self.db.execute('SELECT body FROM receipts WHERE sid=?', (sid,))]
 
     def records(self, table, sid=None):
-        if table not in ('incidents', 'recoveries', 'controls', 'quota_checks'):
+        if table not in ('incidents', 'recoveries', 'controls', 'quota_checks', 'observations', 'observer_recoveries'):
             raise ValueError('unsupported projection table')
         sql, args = f'SELECT body FROM {table}', ()
         if sid is not None:

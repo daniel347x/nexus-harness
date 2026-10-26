@@ -236,5 +236,7 @@ def test_queued_restart_preserves_notify_flag_and_retries_only_pre_stop_refusals
     monkeypatch.setattr(queue.time, 'sleep', lambda seconds: None)
     monkeypatch.setattr(queue, 'popup', lambda *args: popups.append(args))
     assert queue.worker('/synthetic/claude_restart.sh', ARGS, timeout=3600, interval=15) == 0
-    assert len(commands) == 2 and all(command[2:] == ARGS for command in commands)
+    assert len(commands) == 2 and all(command[2:-2] == ARGS for command in commands)
+    assert commands[0][-2] == '--_operation-id'
+    assert commands[0][-1] == commands[1][-1]  # one durable recovery identity across retry attempts
     assert popups and popups[0][0] == 'Claude host restart: DONE'

@@ -286,7 +286,7 @@ def list_view(records, params, now=None):
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Owns one journaled CLI writer with native state/task projection, account-labelled quota frames and proof-gated EOF; forwarded child records stay separate from primary context models and receipts.,
+#   comment=Owns one journaled CLI writer with native state/task projection, exact observation terminal receipts, account-labelled quota frames and proof-gated EOF; forwarded child records stay separate from primary context models and receipts.,
 # ]
 class NativeSession:
     def __init__(self, host, record, process, lock_fd):
@@ -529,6 +529,24 @@ class NativeSession:
                     self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
                 continue  # no input with false durable acceptance
             try:
+                if kind == 'control':
+                    control = self.store.get('controls', self.sid, detail['request_id']) or {}
+                    if control.get('subtype') == 'stop_task':
+                        binding = control.get('qualified_owner') or {}
+                        task = (self.record.get('background_tasks') or {}).get(binding.get('task_id')) or {}
+                        tool_use_id = task.get('tool_use_id')
+                        if task and not tool_use_id:
+                            from .observations import full_task_input
+                            source, _ = full_task_input(self.host, self, {**task, 'task_id': binding.get('task_id')})
+                            tool_use_id = source.get('tool_use_id') if source else None
+                        if (binding.get('generation') != self.generation or binding.get('session') != self.record['execution_id']
+                                or task.get('run_id') != binding.get('run_id') or tool_use_id != binding.get('tool_use_id')):
+                            control.update(status='withheld', reason='exact task/run/tool-use changed before native stdin write')
+                            self.store.put('controls', self.sid, control, detail['request_id'])
+                            self.update(pending_control_requests=[rid for rid in self.record.get('pending_control_requests', [])
+                                                                 if rid != detail['request_id']])
+                            self.event('observer_stop_withheld', {'request_id': detail['request_id'], 'reason': control['reason']})
+                            continue
                 self.process.stdin.write(data)
                 await self.process.stdin.drain()  # no control/send deadline
                 with self.store.batch():  # the write's evidence is one transaction
@@ -668,6 +686,12 @@ class NativeSession:
             self.event('protocol_attention', {'frame_cursor': cursor, 'error': type(error).__name__})
             self.update(protocol_attention=True)
 
+    # @beacon[
+    #   id=opc@NativeSession.project,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Projects exact primary turn and task/run lifecycles while isolating Agent scopes; retains observation terminal evidence independently of registry removal, and never equates waiter exit with watched-worker completion.,
+    # ]
     def project(self, event, text, cursor):
         typ = event.get('type')
         # Native Agent emits child frames on the PRIMARY stdout too. Retain them in
@@ -951,6 +975,8 @@ class NativeSession:
                                           detail=self.record['last_retry'])
             self.host.supervisor.quota_lockout(self, cursor)
         if typ == 'system' and event.get('subtype') in ('task_started', 'task_updated', 'task_progress', 'task_notification', 'background_tasks_changed'):
+            if getattr(self.host, 'observations', None) is not None:
+                self.host.observations.task_event(self, event, cursor)
             tasks = dict(self.record.get('background_tasks') or {})
             sub = event['subtype']
             task_id = event.get('task_id')
@@ -963,8 +989,14 @@ class NativeSession:
                 if not valid_level:
                     self.update(background_level_known=False, protocol_attention=True)
                     return
+                prior_tasks = tasks
                 tasks = {t['task_id']: {**(tasks[t['task_id']] if t['task_id'] in tasks and
                     tasks[t['task_id']].get('run_id') == t['run_id'] else {}), **t, 'cursor': cursor} for t in level}
+                # Null/omitted level fields never erase a task_started tool-use binding.
+                for tid, item in tasks.items():
+                    prior = prior_tasks.get(tid) or {}
+                    if not item.get('tool_use_id') and prior.get('run_id') == item['run_id'] and prior.get('tool_use_id'):
+                        item['tool_use_id'] = prior['tool_use_id']
                 self.update(background_level_known=True, background_level_cursor=cursor)
                 probe = self.settlement_probe
                 if probe and probe.get('response_frame') and self.frame_number > probe['response_frame']:
@@ -991,6 +1023,8 @@ class NativeSession:
                         tasks.pop(task_id, None)
                     else:
                         tasks[task_id] = {**previous, **event, **patch, 'cursor': cursor}
+                        if not tasks[task_id].get('tool_use_id') and previous.get('tool_use_id'):
+                            tasks[task_id]['tool_use_id'] = previous['tool_use_id']
                 elif sub == 'task_updated' and patch.get('is_backgrounded') is True:
                     if previous is not None:
                         self.update(background_level_known=False)
@@ -1194,7 +1228,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer joins it through native next-step queuing (a native retry included). Any primary result naming a human input settles it regardless of origin; recovery actions keep their old rule and every other gate holds for both. An accepted new input ends a usage-limit halt (clear_quota_halt) but keeps a rejected usage window still ahead (the process keeps its login), so the next 429 retry halts again instead of sleeping to the reset.,
+#   comment=One journaled user line per caller UUID (never resent), gated during exact observer-owner retirement. Ordinary Send needs the own turn closed; steer joins native next-step queuing. Accepted input ends a quota halt but keeps a still-rejected window; native wake and task receipts never imply worker completion.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False):
         mid = native_id(mid)
@@ -1206,6 +1240,8 @@ class NativeSession:
                 if previous['submitted'] != submitted or previous['original'] != original:
                     raise ValueError('message UUID already bound to different original/submission')
                 return previous  # no second semantic write, including uncertain receipts
+            if self.record.get('observation_transition') or getattr(self.host, 'observer_switch', None):
+                raise RuntimeError('account transition is retiring this exact observer-only owner; reconnect after its exit')
             if self.record['state'] != 'ready' or self.process.returncode is not None:
                 raise RuntimeError('native session not initialized and Max-confirmed/ready')
             if self.record.get('stdout_eof'):
@@ -1358,7 +1394,7 @@ class NativeSession:
 #   id=opc@ClaudeHost,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent native owner service with durable replay incidents and single same-UUID recovery; five-hour quota alarms notify only the current Manager through exact receipts, independent of pane and native session lifetime.,
+#   comment=Independent native owner service with durable replay incidents, typed exact-task observation cancellation and single same-UUID recovery; five-hour quota alarms notify only the current Manager through exact receipts, independent of pane and native session lifetime.,
 # ]
 class Host:
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
@@ -1385,6 +1421,12 @@ class Host:
         self.launch_lock = asyncio.Lock()
         self.server = None
         self.supervisor = Supervisor(self, clock, silence_threshold)
+        from .observations import ObservationLedger
+        self.observations = ObservationLedger(self)
+        from .observer_recovery import ObserverRecovery
+        self.observer_recovery = ObserverRecovery(self.store)
+        self.observer_switch = None
+        self.observer_publications = {}
         self.supervisor_task = None
         self.rows_backfill_task = None
         self.rows_unreadable = []
@@ -1399,6 +1441,7 @@ class Host:
                 self.reconstruct(record)
             except Exception as error:
                 self.reconstruction_failed(record, error)
+        self.observations.recover_frozen_retirements()
 
     def append_rows(self, sid, frames=None):
         """Project in the caller's batch; a failure invalidates the cache for sync after rollback."""
@@ -2107,10 +2150,11 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Every collection pass (collection_cadence) checks EVERY live process, each in its own task (one at a time per session), plus the 60 s witness/lock orphan recheck; collection never blocks the Supervisor.,
+    #   comment=Schedules independent durable observer-report publication plus every-live-process collection passes and the 60 s witness/lock orphan recheck; network publication and collection never block the Supervisor or account switching.,
     # ]
     async def lifecycle_tick(self):
         now = self.monotonic()
+        self.publish_observer_reports()
         if now >= self.next_orphan_check:
             self.next_orphan_check = now + 60
             self.recheck_orphans()
@@ -2128,6 +2172,29 @@ class Host:
             task = asyncio.create_task(collect_session(self, session))
             self.collection_tasks[session.sid] = task
             task.add_done_callback(lambda done, session=session: self.collection_finished(session, done))
+
+    def publish_observer_reports(self):
+        """Publication is background bookkeeping, never native work or a switch dependency."""
+        for record in self.store.records('observer_recoveries'):
+            if record.get('publication', {}).get('status') == 'confirmed':
+                continue
+            operation_id = record['operation_id']
+            task = self.observer_publications.get(operation_id)
+            if task is not None and not task.done():
+                continue
+            last = record.get('publication', {}).get('last_attempt_at') or 0
+            # Reuse the notice queue's outage retry cadence, not an execution deadline.
+            if self.supervisor.clock() < last + 30:
+                continue
+            task = asyncio.create_task(self.observer_recovery.publish(operation_id))
+            self.observer_publications[operation_id] = task
+            def finished(work, operation_id=operation_id):
+                self.observer_publications.pop(operation_id, None)
+                try:
+                    work.result()
+                except (Exception, asyncio.CancelledError):
+                    pass  # publisher retains pending/uncertain identity and exact failure
+            task.add_done_callback(finished)
 
     def collection_finished(self, session, task):
         if self.collection_tasks.get(session.sid) is task:
@@ -2473,12 +2540,14 @@ class Host:
             return {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
                      'implemented': ['launch', 'send', 'steer', 'receipt', 'state', 'list', 'replay', 'subscribe',
-                        'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
+                         'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
+                         'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
+                         'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                          'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                         'quota_pause', 'quota_checks'],
+                          'quota_pause', 'quota_checks', 'quota_check_control'],
                     'five_hour_recovery_check': 1,
                     'row_schema': 1, 'rows_backfill': self.rows_health(),
                     # `list` answers the last two weeks plus anything live or busy unless `all`/`window_days`.
@@ -2528,6 +2597,31 @@ class Host:
             return self.supervisor.quota_wake.arm(**params)
         if method == 'quota_checks':
             return self.store.records('quota_checks')
+        if method == 'quota_check_control':
+            return self.supervisor.quota_wake.control_episode(**params)
+        if method == 'observer_inventory':
+            if params:
+                raise ValueError('observer_inventory takes no parameters')
+            return self.observations.inventory()
+        if method == 'retire_observer_owner':
+            return await self.observations.retire(**params)
+        if method == 'observer_switch_inventory':
+            return self.observations.switch_inventory()
+        if method == 'prepare_observer_switch':
+            return self.observations.prepare_switch(**params)
+        if method == 'finish_observer_switch':
+            return self.observations.finish_switch(**params)
+        if method == 'observer_recoveries':
+            return self.observer_recovery.read(params['operation_id']) if params.get('operation_id') else self.store.records('observer_recoveries')
+        if method == 'observer_retirement':
+            return self.observations.retirement(**params)
+        if method == 'observations':
+            if set(params) - {'observation_id'}:
+                raise ValueError('unexpected observations parameters')
+            if params.get('observation_id'):
+                row = self.observations.get(params['observation_id'])
+                return self.observations.reconcile(row) if row else None
+            return self.observations.records()
         if method == 'resume':
             return await self.resume_snapshot(**params)
         if method == 'reconnect':
@@ -2625,7 +2719,7 @@ class Host:
             if type(params.get('allow_stop', False)) is not bool:
                 raise ValueError('allow_stop must be a boolean')
             return await settle_for_restart(self, session, allow_stop=params.get('allow_stop', False))
-        if method in ('interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings'):
+        if method in ('interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings', 'stop_task'):
             from .controls import dispatch_control
             session = self.session(params.pop('execution_id'), params.pop('generation'))
             return await dispatch_control(session, method, params)
@@ -2719,6 +2813,10 @@ class Host:
             for task in alarm_tasks:
                 task.cancel()
             await asyncio.gather(*alarm_tasks, return_exceptions=True)
+            publication_tasks = list(self.observer_publications.values())
+            for task in publication_tasks:
+                task.cancel()
+            await asyncio.gather(*publication_tasks, return_exceptions=True)
             self.rows_backfill_task.cancel()
             await asyncio.gather(self.rows_backfill_task, return_exceptions=True)
             running = [task for task in self.collection_tasks.values() if not task.done()]

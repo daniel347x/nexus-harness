@@ -21,7 +21,7 @@
     return type.replace(/^five_hour/, 'five-hour').replace(/^seven_day/, 'weekly').replace(/_/g, ' ');
   }
   // The host's recovery-check statuses; anything else is not shown rather than guessed.
-  const CHECK_STATUSES = ['scheduled', 'preparing', 'sending', 'sent', 'delivery_problem'];
+   const CHECK_STATUSES = ['scheduled', 'preparing', 'sending', 'sent', 'delivery_problem', 'deferred_by_operator', 'cancelled_by_operator'];
   // This halt's own five-hour notice: the live state's `quota_recovery_check`, only when it names the same
   // episode reset (the host keys one episode by the structured five-hour reset) and a known status. Absent,
   // malformed or another reset's metadata is ignored; a launch-guard pause has no halt to attach to.
@@ -59,6 +59,11 @@
   // delivery problem with the host's reason. It never claims a session resumes by itself.
   function recoveryLine(check, {now = Date.now()} = {}) {
     if (!check || typeof check !== 'object' || !CHECK_STATUSES.includes(check.status)) return '';
+    if (['deferred_by_operator', 'cancelled_by_operator'].includes(check.status)) {
+      const action = check.status === 'deferred_by_operator' ? 'deferred' : 'cancelled';
+      return 'Manager recovery check ' + action + ' by operator — not armed' +
+        (check.send_admitted ? '; a notice was already admitted (' + (check.delivery_status || check.receipt_status || 'pending') + '), never replayed' : '');
+    }
     if (check.status === 'sent') return 'Manager recovery check sent';
     if (check.status === 'delivery_problem') {
       const failure = typeof check.failure === 'string' ? check.failure.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
@@ -72,7 +77,8 @@
   function line(halt, {manager = false, now = Date.now()} = {}) {
     if (!halt) return '';
     const check = recoveryLine(halt.recoveryCheck, {now});
-    const advice = check ? (manager ?
+    const controlled = ['deferred_by_operator', 'cancelled_by_operator'].includes(halt.recoveryCheck?.status);
+    const advice = check && !controlled ? (manager ?
       'The host notifies the current Manager to coordinate recovery. You can also switch accounts and Send to reconnect.' :
       'Its Conductor (or the Manager) resumes it; no interrupted turn is replayed.') :
       (manager ? 'Nothing resumes by itself. Switch accounts or wait for the reset, then Send: it reconnects on the current login.' :

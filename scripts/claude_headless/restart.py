@@ -349,12 +349,12 @@ def _posix_witness(pid):
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Serialize guarded stop/account selection against launches; an optional durable cancellation gate atomically wins or closes before any old-process stop/close, then selection changes only after proved old-host exit and replacement health is confirmed.,
+#   comment=Serialize guarded account selection against launches; inventory and durably retire exact observer-only owners before ordinary settlement, retaining partial receipts and one recovery index; cancellation wins before effects and selection follows proved host exit/replacement health.,
 # ]
 def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
                     interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
-                    notify_manager=None, control=None) -> dict:
+                    notify_manager=None, control=None, operation_id=None) -> dict:
     from .accounts import transition_lock, resolve_account
     try:
         if state_root is not None:
@@ -366,7 +366,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
             return _guarded_restart(client, close_idle=close_idle, timeout=timeout, state_root=state_root,
                 witness_fn=witness_fn, clock=clock, sleep=sleep, interval=interval,
                 kill_fn=kill_fn, starter=starter, account=selected, notify_manager=notify_manager,
-                control=control)
+                control=control, operation_id=operation_id)
     except (ValueError, RuntimeError, OSError) as error:
         if isinstance(error, (RestartRefused, RestartError)):
             raise
@@ -376,7 +376,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
 def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                      witness_fn=None, clock=time.monotonic, sleep=time.sleep,
                      interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
-                     notify_manager=None, control=None) -> dict:
+                      notify_manager=None, control=None, operation_id=None) -> dict:
     """Run the guarded restart; every pre-SIGTERM failure is a refusal, nothing signalled.
 
     ``witness_fn``/``clock``/``sleep``/``kill_fn``/``starter`` are injection seams for the inert
@@ -421,9 +421,48 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                     report["phases"]["stopped_on_process_tree_proof"] = stopped
                 rows = list(client.call("list", all=True) or [])
                 unsettled, historical = partition_unsettled(rows)
+        if account is not None and close_idle:
+            capabilities = client.call('health') or {}
+            if 'prepare_observer_switch' in (capabilities.get('implemented') or []):
+                previous = (client.call('observer_recoveries', operation_id=operation_id)
+                    if operation_id and 'observer_recoveries' in (capabilities.get('implemented') or []) else None)
+                facts = (previous or {}).get('facts') or {}
+                if facts.get('outcome') == 'complete':
+                    # A lost wrapper/IPC response is not another semantic account switch.
+                    return {**report, 'phases': facts.get('phases') or {}, 'account': facts.get('account'),
+                            'observer_recovery': {'operation_id': operation_id, 'state_root': capabilities['state_root']},
+                            'replayed_completed_operation': True}
+                inventory = client.call('observer_switch_inventory')
+                if inventory.get('blockers'):
+                    raise RestartRefused(observer_blocker_text(inventory['blockers']))
+                if control is not None:
+                    control.begin_stopping()
+                operation_id = operation_id or str(uuid.uuid4())
+                report['observer_recovery'] = {'operation_id': operation_id, 'state_root': capabilities['state_root']}
+                prepared = client.call('prepare_observer_switch', operation_id=operation_id,
+                    requested_account=account['label'], authority='explicit account switch ' + operation_id)
+                if prepared.get('outcome') != 'prepared':
+                    raise RestartRefused(observer_blocker_text(prepared.get('blockers') or []))
+                pending = prepared.get('candidates') or []
+                for candidate in pending:
+                    answer = client.call('retire_observer_owner', operation_id=operation_id,
+                        **candidate, authority='explicit account switch ' + operation_id)
+                    if answer.get('outcome') == 'held':
+                        raise RestartRefused(f"{candidate['execution_id']}: {answer.get('reason')}")
+                def observer_owners_ended():
+                    statuses = [client.call('observer_retirement', operation_id=operation_id, **candidate)
+                                for candidate in pending]
+                    report['phases']['observer_retirements'] = statuses
+                    if any(row.get('outcome') == 'uncertain' for row in statuses):
+                        raise RestartRefused('observer stop outcome is uncertain; exact receipts retained in recovery index ' + operation_id)
+                    return all(row.get('outcome') == 'ended' for row in statuses)
+                poll_until(observer_owners_ended, timeout=timeout, clock=clock, sleep=sleep, interval=interval,
+                    error=RestartRefused, message='observer shutdown still pending; real stop receipts retained in recovery index ' + operation_id)
+                rows = list(client.call('list', all=True) or [])
+                unsettled, historical = partition_unsettled(rows)
         if unsettled:
             detail = ("refusing to restart: unsettled work must be reviewed first - " + "; ".join(
-                f"{session_label(record)}: {', '.join(reasons)}" for record, reasons in unsettled))
+                f"{session_name(record)}: {', '.join(reasons)}" + task_detail(record) for record, reasons in unsettled))
             if settled:
                 detail += ". " + settle_note(settled)
             elif not close_idle and any(reasons == [UNKNOWN_LEVEL] for _, reasons in unsettled):
@@ -534,7 +573,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                 "cannot verify the live host's PID/start witness; refusing to signal it")
         if control is not None:
             control.begin_stopping()
-        if notify_manager:
+        if notify_manager and not report.get('observer_recovery'):
             root = initial.get('state_root')
             if not root:
                 raise RestartRefused('the inspected host did not report its state root for the switch notice')
@@ -544,12 +583,18 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
             # Retain the exact message identity BEFORE SIGTERM. It is not deliverable until the
             # outcome is finalized, so the replacement cannot race ahead with a false failure.
             switch_notice(report, outcome='pending')
-    except RestartRefused:
+    except RestartRefused as error:
+        error.report = report
+        finish_observer_recovery(report, outcome='refused', failure=str(error), client=client)
         raise
     except Exception as error:
+        finish_observer_recovery(report, outcome='refused', failure=f'{type(error).__name__}: {error}', client=client)
         raise RestartRefused(
             f"restart refused before any signal: {type(error).__name__}: {error}; nothing was "
             "signalled") from error
+    except BaseException as error:
+        finish_observer_recovery(report, outcome='cancelled', failure=type(error).__name__, client=client)
+        raise
 
     try:
         kill_fn(host_pid)
@@ -602,6 +647,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
             f"a phase after the operator SIGTERM failed: {type(error).__name__}: {error}; inspect "
             "the host's exact state before retrying")
         problem.report = report
+        finish_observer_recovery(report, outcome='failed', failure=str(problem), client=client)
         if report.get('manager_notice'):
             try:
                 report['manager_notice'] = switch_notice(report, outcome='failed', failure=str(problem))
@@ -610,7 +656,61 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
         if problem is error:
             raise
         raise problem from error
+    finish_observer_recovery(report, outcome='complete', client=client)
     return report
+
+
+def task_detail(record):
+    return ''.join(f"; task {task_id} run {task.get('run_id', '?')} ({task.get('task_type', 'unknown type')}): "
+                   + str(task.get('description') or 'full task input needs inspection')
+                   for task_id, task in (record.get('background_tasks') or {}).items())
+
+
+def observer_blocker_text(blockers):
+    return 'account switch held by: ' + '; '.join(
+        f"{row['execution_id']} {row.get('title') or ''}: " + ', '.join(row.get('reasons') or []) +
+        '; ' + str(row.get('observer_reason') or 'state changed during admission') +
+        ''.join(f"; task {task['task_id']} run {task['run_id']} [{task['kind']}]: " +
+                str(task.get('reason') or task.get('purpose') or 'observer') for task in row.get('tasks') or [])
+        for row in blockers)
+
+
+def finish_observer_recovery(report, *, outcome, failure=None, client=None):
+    """Local queue only: publication/Manager absence can never change account-switch success."""
+    recovery = report.get('observer_recovery')
+    if not recovery:
+        return
+    from .store import Store
+    from .observer_recovery import ObserverRecovery
+    try:
+        if client is not None and outcome != 'complete':
+            try:
+                client.call('finish_observer_switch', operation_id=recovery['operation_id'], outcome=outcome, failure=failure)
+            except Exception:
+                pass  # stopped host or lost reply: durable local store below is independent
+        store = Store(recovery['state_root'])
+        try:
+            observations = [row for row in store.records('observations')
+                if row.get('retirement', {}).get('operation_id') == recovery['operation_id']]
+            manager = ObserverRecovery(store)
+            manager.update(recovery['operation_id'], observations=observations,
+                outcome=outcome, failure=failure, account=report.get('account'), phases=report.get('phases'))
+            # One semantic notice per operation, with a stable caller UUID and current-Manager routing.
+            # A failed/partial stop remains in the index too; no report waits for Workflowy.
+            key = 'observer-switch:' + recovery['operation_id']
+            notice = store.get('quota_checks', '', key)
+            if notice is None:
+                notice = {'episode_id': key, 'kind': 'observer_recovery', 'operation_id': recovery['operation_id'],
+                    'detected_at': time.time(), 'message_uuid': str(uuid.uuid5(uuid.NAMESPACE_URL, key)),
+                    'recipient': None, 'status': 'pending_switch', 'due_at': None}
+            if outcome == 'complete' and notice['status'] == 'pending_switch':
+                notice.update(status='scheduled', due_at=time.time())
+            store.put('quota_checks', '', notice, key)
+            recovery['notice_episode'] = key
+        finally:
+            store.db.close()
+    except Exception as error:
+        recovery['finalization_pending'] = type(error).__name__
 
 
 # @beacon[
@@ -707,6 +807,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--notify-manager', action='store_true',
                          help='with --account and --resume: one labelled switch outcome message wakes the Manager')
     parser.add_argument('--_control', type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--_operation-id', default=None, help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help=f"bounded observation seconds per wait (default {DEFAULT_TIMEOUT:g}); the host "
                              "itself gets no execution deadline")
@@ -777,10 +878,15 @@ def main(argv=None) -> int:
         report = guarded_restart(client, close_idle=args.close_idle, timeout=args.timeout,
                                  state_root=args.state_root, **({'account': args.account} if args.account else {}),
                                  **({'notify_manager': args.resume} if args.notify_manager else {}),
-                                 **({'control': RestartControl(args._control)} if args._control else {}))
+                                 **({'control': RestartControl(args._control)} if args._control else {}),
+                                 **({'operation_id': args._operation_id} if args._operation_id else {}))
         report['prompt_preflight'] = prepared
     except RestartRefused as error:
-        print(f"REFUSED - nothing was signalled: {error}", file=sys.stderr)
+        if getattr(error, 'report', {}).get('observer_recovery'):
+            print(json.dumps(error.report, ensure_ascii=False, indent=2))
+            print(f"REFUSED - observer stop receipts retained; the host/account transition did not finish: {error}", file=sys.stderr)
+        else:
+            print(f"REFUSED - nothing was signalled: {error}", file=sys.stderr)
         return REFUSED_EXIT
     except RestartError as error:
         if getattr(error, 'report', None):
@@ -793,7 +899,11 @@ def main(argv=None) -> int:
         print(f"{type(error).__name__}: {error}", file=sys.stderr)
         return ERROR_EXIT
 
-    if args.resume or args.launch_manager:
+    if report.get('observer_recovery') and args.resume:
+        # The one recovery-index notice reconnects the current Manager through the existing
+        # exact-receipt path. Do not race it with an independent historical-UUID resume.
+        report['followup'] = {'status': 'current_Manager_notice_pending', 'sent': False}
+    elif args.resume or args.launch_manager:
         try:
             report["followup"] = run_followup(
                 client, resume=args.resume, launch_manager=args.launch_manager,
@@ -814,7 +924,7 @@ def main(argv=None) -> int:
                 print(f"the host restarted, but the follow-up failed: {report['followup_error']}",
                       file=sys.stderr)
                 return ERROR_EXIT
-    if args.notify_manager:
+    if args.notify_manager and not report.get('observer_recovery'):
         try:
             report['manager_notice'] = switch_notice(report, outcome='complete')
         except Exception as error:

@@ -16,7 +16,7 @@ the turn. Log: /tmp/opencode/oc_claude_restart.log
 """
 from __future__ import annotations
 
-import argparse, os, subprocess, sys, time
+import argparse, os, subprocess, sys, time, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -40,7 +40,7 @@ def refusal_reason(out: str) -> str:
 #   id=opc@queued_claude_restart_worker,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Retry guarded restarts while busy; a pane-owned durable gate cancels waits quietly and is passed to each child for the atomic pre-stop decision. Never signal a waiting child based on log timing.,
+#   comment=Retry guarded restarts with one stable observer-recovery operation ID; a pane-owned durable gate cancels before effects. Partial stop receipts persist across retries/timeouts and are never described as still armed or nothing touched.,
 # ]
 def worker(script: str, args: list[str], timeout: int, interval: int, control=None) -> int:
     """Queue the existing restart; observe cancellation during waits and after in-flight attempts."""
@@ -58,6 +58,8 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
             time.sleep(min(left, 0.2) if control is not None else left)
 
     t0, attempt = time.time(), 0
+    if '--account' in args and '--_operation-id' not in args:
+        args = [*args, '--_operation-id', str(uuid.uuid4())]
     if wait(3):
         return CANCELLED_EXIT
     while True:
@@ -74,7 +76,7 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
             break
         if time.time() - t0 > timeout:
             popup("Claude host restart: NOT DONE (timed out)",
-                  f"Nothing was signalled: the guarded restart still refused after {timeout}s "
+                  f"The guarded restart still refused after {timeout}s; inspect retained stop receipts if stopping began "
                   f"({attempt} attempts).\n\n{refusal_reason(out)}")
             return REFUSED
         if wait(interval):

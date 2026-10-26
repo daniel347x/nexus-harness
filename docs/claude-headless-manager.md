@@ -175,7 +175,10 @@ bash scripts/oc.sh claude_restart --account personal --close-idle --resume EXACT
 ```
 
 Desktop and phone account controls queue the same guarded operation, without a confirmation
-dialog. They show waiting for work to settle, switching, then the selected account active.
+dialog. They show exact blocking owners/tasks/reasons, switching, then the selected account active.
+Observation-only timers and session/socket doorbells are durably listed and ended automatically; their
+deadlines do not pin the old login. Genuine commands/tests/exports/edits/Agent work and uncertain
+input/task/ownership evidence remain named holds, not disposable “timed work”.
 Only fixed labels reach the server, never paths, commands or credentials. The durable operation
 is queryable after a lost reply/page reload; do not create another operation to recover a reply.
 
@@ -192,15 +195,24 @@ Check the other account's room without selecting it: `oc.sh usage --account work
 `personal`). This resolves the actual enrolled login, reads its own five-hour/weekly/model-specific
 quota and labels it; no ChatGPT/Codex read or renewal is made. Unknown room stays unknown.
 
-For the Manager's own watch, stop its background timers and doorbell waiters (they hold the guarded
-restart), keep the affected program/current-Conductor and in-flight/wait list in its ordinary
-session record, then queue this as the **last action of the turn**:
+For the Manager's own watch, keep the affected program/current-Conductor and in-flight/wait list in its
+ordinary session record, then queue this as the **last action of the turn**. The current host's full
+account-switch path lists and retires its proven observation-only timers/doorbells itself:
 
 ```sh
 bash scripts/oc.sh claude_restart --account work --close-idle --resume EXACT-MANAGER-UUID --notify-manager
 ```
 
-`--notify-manager` requires `--account` and an exact registered `--resume` Manager. It retains one
+The current observer-aware host retains a master recovery index and one report per affected program,
+including nested helpers and immediate parents. Workflowy publication and missing Manager/notice delivery
+never hold switching. After verified replacement health, one durable notice reaches the current Manager;
+it resolves current Conductors on either backend, reconciles real results and re-arms wanted waits rather
+than independently resuming leaves. Partial stop/failure/reload/lost reply keeps the same receipts/pages.
+Publication-uncertain capture is retained locally and reconciled by its stable AP-ID, never duplicated.
+The exact host API and native no-wake boundary are in `claude-headless-host.md`.
+
+On an older host without this observer-aware switch path, `--notify-manager` requires `--account` and
+an exact registered `--resume` Manager. It retains one
 message identity before stopping, finalizes only after the replacement and resume request succeed,
 then the host's existing five-hour check reconnect/exact-receipt path wakes that same Manager with
 `AUTOMATED ACCOUNT SWITCH COMPLETE — not a new message from Dan.` The notice gives active account,

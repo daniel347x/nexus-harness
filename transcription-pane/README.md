@@ -1005,11 +1005,14 @@ public identity). The app only offers the two fixed labels and one durable opera
 - **Desktop header:** the same active label/email and read-only account buttons. Tapping an account
   opens **Quota & switching**, with that account's readings and the separate action buttons.
 - Only **Switch to Work** (or Personal) requests a switch. No confirmation dialog. It restarts the
-  host once running Claude work is quiet, then resumes the newest registered Manager by UUID.
+  host once genuine Claude work is quiet. Proven observation-only timers, quota sleeps and
+  session/socket doorbells are listed durably and ended rather than waiting out their deadlines.
+  Unknown/mixed tasks, real commands/tests/exports/edits/Agent work and input/ownership ambiguity
+  remain holds; the waiting detail names the actual owner/task/reason.
 - **Cancel switch** is available throughout the wait, including after a page reload. It ends that
   queued operation as **cancelled**, leaves the login unchanged and immediately re-enables Switch.
   Once old-process stopping/closing begins, cancellation is unavailable and the UI says it is too late.
-  Running Claude sessions retain their original login; that is why the switch needs a quiet restart.
+   Running Claude sessions retain their original login; genuine work therefore still needs a quiet restart.
 
 The explicit Switch posts `{schemaVersion: 1, backend: "claude", account: "personal"|"work", operationId}` to
 `POST /api/claude/account-switch` — a label and this tab's operation id, never a path, credential or
@@ -1019,7 +1022,13 @@ reports the operation's phase: **waiting** for work to settle (the restart retri
 **switching** → **‹Work› active**, or a plain **refused** (nothing was signalled; the previous account is
 still active) / **failed**. A selector change alone never confirms success: the queued restart must finish
 successfully. Viewing the account already selected restarts nothing. The newest host-registered Manager
-is resumed by UUID, including when quota-halted/ended; no registered Manager means restart only.
+receives one exact-receipt recovery-index notice after a verified switch, reconnecting if needed. The index
+has one report per affected program with current-Conductor routing on either backend, plus separate Manager,
+standalone and unresolved sections. Watched workers are untouched; waiter exit0/idle is not accepted completion.
+Missing Manager or Workflowy publication never holds switching: the local queue/notice retains pending versus
+confirmed status and stable page/message identities. No leaf is independently resumed. Partial stop/failure
+receipts survive timeout/reload/retry. An older host without the new capability still resumes the selected
+Manager by UUID; it cannot automatically detach observers until the guarded host activation.
 
 The operation is written to
 `~/.local/state/opencode-companion/transcription-pane/claude-account-switch.json`, so a lost reply, a second
@@ -1056,7 +1065,11 @@ waits 2 min, growing to 30 min on repeats; no reader bypasses the failing endpoi
 first, so banked-reset throttling cannot starve it. `requests.jsonl` there records actual
 endpoint attempts, account label, parent caller and status only (bounded 1 MiB, no credentials or bodies).
 Activation: guarded pane-only restart, then reload desktop and phone pages. No Claude host restart
-is needed to activate these view/cancel controls; an actual deliberate account switch still restarts it.
+is needed for view/cancel controls alone. Observer retirement/recovery notices require a separately authorized
+guarded Claude-host restart to load the new host Python; these repository changes do not activate it themselves.
+The independent five-hour notice can be controlled exactly with `oc.sh claude_notices defer EPISODE` or
+`cancel EPISODE` (inspect with `list --json`); the halt display says **not armed**, retaining any already admitted
+notice receipt honestly. Other episodes keep reset+five-minutes behavior; same-episode halts/restarts do not rearm it.
 
 ## Teams message breaks (Ctrl+M)
 
