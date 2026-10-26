@@ -347,6 +347,16 @@ body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.p
 .session-waits .wait-target { color:var(--running-text); overflow-wrap:anywhere; }
 .session-waits .wait-target[role=button] { cursor:pointer; text-decoration:underline; text-underline-offset:2px; }
 .session-item.live .session-name::after { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-left:6px; border-radius:50%; background:var(--side-live); vertical-align:1px; }
+.session-item.has-gauge .session-name::after { content:none; }
+/* A Claude Manager row's context gauge in the dot's place (managerGauge): the status-bar pie at dot size in a green
+   ring while live (a plain green dot until a share is known); a gray ring, filled gray with the last known share, once closed. */
+.manager-gauge { flex:none; display:inline-block; width:9px; height:9px; margin-left:6px; border-radius:50%; vertical-align:0; box-shadow:0 0 0 1.5px var(--side-live);
+  --gauge-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-orange-at)) / (var(--gauge-red-at) - var(--gauge-orange-at)), 1) * 100%),
+    color-mix(in oklch, var(--gauge-orange) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-green-until)) / (var(--gauge-orange-at) - var(--gauge-green-until)), 1) * 100%), var(--gauge-green)));
+  background:conic-gradient(var(--gauge-color) calc(var(--gauge-fill, 0) * 1%), var(--gauge-rest) 0); }
+.manager-gauge[data-open=true][data-known=false] { background:var(--side-live); }
+.manager-gauge[data-open=false] { box-shadow:inset 0 0 0 1.5px var(--side-meta); background:conic-gradient(var(--side-meta) calc(var(--gauge-fill, 0) * 1%), transparent 0); }
+.manager-gauge[data-open=false][data-known=false] { background:transparent; }
 .session-toggle,.session-copy { position:absolute; top:4px; cursor:pointer; user-select:none; color:var(--thinking-marker); font-size:11px; line-height:18px; width:16px; text-align:center; border-radius:3px; }
 .session-toggle { left:2px; }
 .session-copy { right:4px; color:var(--side-meta); opacity:0; }

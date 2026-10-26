@@ -32,6 +32,7 @@ if _SCRIPTS not in sys.path:
 from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
 from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_status,
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
+from claude_headless.context import input_tokens as context_input_tokens, timestamp_seconds  # noqa: E402
 
 from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            HANDLE_LIMIT, INDEX_FILES,
@@ -725,6 +726,9 @@ class ClaudeFacade:
             summary['cwd'] = 'unknown/label-limit'
         summary.update(self._live_state(record))
         summary['lifecycle'] = self._lifecycle(record)
+        last_context = self._row_context(record)
+        if last_context:
+            summary['lastContext'] = last_context  # the Manager gauges' figure (display only)
         if record.get('role') == 'Manager' and self._ended(record):
             summary['successor'] = successor
             blocked = self._reconnect_blockers(record)
@@ -864,6 +868,8 @@ class ClaudeFacade:
                         row['successor'] = record['successor']
                     if record.get('reconnectBlocked'):
                         row['reconnectBlocked'] = record['reconnectBlocked']
+                    if record.get('lastContext'):
+                        row['lastContext'] = record['lastContext']
                     rows.append(row)
                 more = end < len(records) or (role is None and storeRef != self.store_ref)
                 next_stage = 'host' if end < len(records) else 'native'
@@ -1237,6 +1243,29 @@ class ClaudeFacade:
         if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0:
             return float(stamp)
         return 0.0
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._row_context,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The list row's slim lastContext (the /m strip's and the sidebar's Manager gauges): this generation's host-recorded last completed call (input + cache) over its recorded or already-learned window, from the inventory record in hand; never a transcript or stream read, so a closed Manager's figure is only what the host still holds.,
+    # ]
+    def _row_context(self, record):
+        """{tokens, window, at} from the record's own last completed model call, else None."""
+        call = record.get('last_completed_model_call')
+        if not isinstance(call, dict) or call.get('generation') != record.get('generation'):
+            return None
+        used = context_input_tokens(call.get('usage'))
+        if used is None:
+            return None
+        model = call.get('model')
+        windows = record.get('context_windows') if isinstance(record.get('context_windows'), dict) else {}
+        window = windows.get(model)
+        if not (type(window) is int and window > 0):
+            known = getattr(self.history, 'known_windows', None)
+            window = known.get(model) if isinstance(known, dict) else None
+        return {'tokens': used, 'window': window if type(window) is int and window > 0 else None,
+                'at': timestamp_seconds(call.get('measured_at'))}
 
     def _learn_windows(self, records):
         """Remember each model's CLI-reported context window from host records (display only)."""

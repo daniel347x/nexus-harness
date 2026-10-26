@@ -271,6 +271,20 @@
     api.state.liveState={state:'ready',quota_halt:null,last_quota_halt:halt({generation:3})};api.state.liveStateAt=Date.now()+1000;api.activity();api.inventory();
     check('usage-limit halt: the next accepted input clears it (the newer state read wins): banner hidden, row marker gone',
       banner.hidden&&!banner.checkVisibility()&&banner.textContent===''&&![...d.querySelectorAll('.session-item.halted')].length);
+    // Manager rows: a context gauge in the green dot's place, from the list row's lastContext alone.
+    const gaugeRow=(n,title,lifecycle,extra={})=>({...manager,sessionRef:'gauge-'+n,uuid:'000000'+n+'-0000-4000-8000-000000000000',executionId:'cc-000000'+n+'-0000-4000-8000-000000000000',
+      title,lifecycle,liveState:{state:'ready'},capabilities:{history:true,nativeInput:lifecycle==='live',controls:lifecycle==='live'},...extra});
+    api.state.inventory=[...api.state.inventory,gaugeRow('a1','Manager-Session-209','live',{lastContext:{tokens:300000,window:1000000,at:Date.now()/1000}}),
+      gaugeRow('a2','Manager-Session-207','ended',{lastContext:{tokens:500000,window:1000000,at:Date.now()/1000-3600}}),gaugeRow('a3','Manager-Session-206','sleeping')];api.inventory();
+    const rowOf=name=>[...d.querySelectorAll('.session-item')].find(i=>i.querySelector('.name-text')?.textContent===name),gauge=name=>rowOf(name)?.querySelector('.manager-gauge');
+    check('Manager gauge: a live Manager row shows the context pie ("live · 30% context") and no green ::after dot',
+      rowOf('Manager-Session-209')?.classList.contains('live')&&rowOf('Manager-Session-209').classList.contains('has-gauge')&&gauge('Manager-Session-209').dataset.open==='true'&&
+      gauge('Manager-Session-209').dataset.known==='true'&&gauge('Manager-Session-209').style.getPropertyValue('--gauge-fill')==='30.0'&&gauge('Manager-Session-209').title==='live · 30% context'&&
+      getComputedStyle(rowOf('Manager-Session-209').querySelector('.session-name'),'::after').content==='none'&&getComputedStyle(gauge('Manager-Session-209')).backgroundImage.includes('conic-gradient'));
+    check('Manager gauge: a closed Manager row is a gray ring, filled gray with its last share when the row carries it ("closed · last 50%" / "closed")',
+      gauge('Manager-Session-207')?.dataset.open==='false'&&gauge('Manager-Session-207').dataset.known==='true'&&gauge('Manager-Session-207').title==='closed · last 50%'&&
+      gauge('Manager-Session-206')?.dataset.open==='false'&&gauge('Manager-Session-206').dataset.known==='false'&&gauge('Manager-Session-206').title==='closed'&&
+      getComputedStyle(gauge('Manager-Session-206')).backgroundImage==='none');
     check('usage-limit halt: no page errors',w.fixture.errors.length===0);
     w.fetch=oldFetch;
   }catch(e){results.push({name:e.message,passed:false});}

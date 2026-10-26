@@ -306,10 +306,10 @@ and active-only controls (program headers and the rows inside are unchanged). Th
 session of the group, newest created first (`createdAt`: the transcript's first record, else the generation start), 30 at a
 time behind a **Show N more** at the bottom of that group. **Manager Sessions** alone is ordered by its names
 (`static/manager-order.js`, shared with the phone's chips): by Manager-Session number, highest first,
-Claude Code and OpenCode together, live or not (the green dot marks a live one but never moves it), each primary followed by its sub-sessions, `a` first
+Claude Code and OpenCode together, live or not (liveness never moves a row), each primary followed by its sub-sessions, `a` first
 (`218`, `218-a`, `218-b`, `218-c`). The number is read from the label, else the title, anywhere in the name
 (`Manager Session 157-a Setup` counts); a name without one goes to the bottom, newest first, as do two
-rows with the same name. The name only orders: it never makes a session a Manager. In the every-session view, the selected Manager's row and its expanded native subagents are pinned above the scrolling list; selecting a non-Manager session clears the pin. Line 1 of every row starts with the session's real
+rows with the same name. The name only orders: it never makes a session a Manager. A Claude Manager row carries a small **context gauge** where the green live dot was (`managerGauge`): while live, the status bar's pie in a green ring (a plain green dot until a share is known); once closed, a gray ring, filled gray with its last share when the list row already carries it (`lastContext`: the host record's last completed call of that generation over its window, computed with the list, never a transcript read). In the every-session view, the selected Manager's row and its expanded native subagents are pinned above the scrolling list; selecting a non-Manager session clears the pin. Line 1 of every row starts with the session's real
 **role word** (`displayRole`: Manager · Conductor · Lead seat · Quick worker · Helper · Worker ·
 History), then its name on one line (ellipsis; the whole name, UUID, folder and role source on
 hover); the host registry role, refined by the oc_* seat labels — `labels.quick` → quick worker,
@@ -2291,7 +2291,7 @@ and API* above), and keeps refreshing. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
 *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
 the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
-minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
+minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its limits, the same for every chip of a model family: top half the weekly window (crimson), bottom half the five-hour window (orange-red), fading in from 65% used to full at 95%; Claude Code chips from the Claude reading, OpenCode `openai/*` chips from the ChatGPT plan's, any other model none. It takes the Context view's own cached usage read only, so there is no shading until the Context view has read once this page load; the selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
 conversation filling the middle, and the text box with its four buttons at the bottom. One scroll
 below, **Refine setup** and **Last original** share one row of toggles; each opens its panel below the row.

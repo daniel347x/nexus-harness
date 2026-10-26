@@ -252,6 +252,23 @@
         at+' · last completed model call (input + cache)'+(known.source?' · '+known.source:'')+stale;
       set(window?'true':'tokens',title,percent);
     }
+    // @beacon[
+    //   id=opc-pane@managerRowGauge,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=A Claude Manager row's context gauge where its green live dot was (the /m chips' twin): live (writable) is the status-bar pie in a green ring, a plain green dot while no share is known; closed is a gray ring, filled gray with the last share only when the list row's lastContext already carries it. The on-screen session's own last measured figure wins; nothing is fetched for it.,
+    // ]
+    function managerGauge(row) {
+      const open=writable(row),node=element('span',undefined,'manager-gauge'),session=identityOf(row);
+      const seen=session && state.lastContext?.identity===session ? state.lastContext : null,listed=row.lastContext;
+      const tokens=seen ? seen.occupancy_tokens : listed?.tokens,window=seen ? seen.window_tokens : listed?.window;
+      const known=Number.isSafeInteger(tokens) && tokens>=0,percent=known && Number.isSafeInteger(window) && window>0 ? Math.min(100,100*tokens/window) : null;
+      const words=(open?'live':'closed')+(percent===null?(known?' · '+tokenCount(tokens)+' context':''):(open?' · ':' · last ')+Math.round(percent)+'%'+(open?' context':''));
+      node.dataset.open=String(open);node.dataset.known=String(percent!==null);
+      if(percent!==null)node.style?.setProperty?.('--gauge-fill',percent.toFixed(1));
+      node.title=words;node.setAttribute?.('role','img');node.setAttribute?.('aria-label',words);
+      return node;
+    }
     function sourceText() {
       const progress=state.sourceProgress;
       if(!progress || typeof progress!=='object' || !Number.isSafeInteger(progress.indexedBytes) || progress.indexedBytes<0)return '';
@@ -2102,6 +2119,8 @@
         const waiting=entry.own==='waiting'?'Waiting (waiting, not blocked): its turn is closed; it is woken when one of its '+background+' background task'+(background===1?'':'s')+' completes.'+
           (waitLines.length?'\n'+waitLines.join('\n'):''):null;
         const line=nameLine(realRole(row),name,waiting,waitingText),halted=haltOf(row);
+        // A Claude Manager's context gauge replaces the green live dot (CSS drops the dot for .has-gauge).
+        if(!isOpenCode(row) && row.source==='host' && role(row)==='manager'){line.append(managerGauge(row));item.classList.add('has-gauge');}
         // ⛔ a usage-limit halt (haltOf): the whole line on hover and in its glance.
         if(halted){const flag=element('span','⛔','halt-flag');flag.title=halted.line;flag.setAttribute('aria-label',halted.line);line.append(flag);item.classList.add('halted');}
         const badge=rollupBadge(entry,{treeHidden,agentsHidden:!expanded});if(badge)line.append(badge);open.append(line);

@@ -85,3 +85,23 @@ test('opening fills the number as written, the letter and the name; a name witho
   assert.equal(order.opening('to be {N}.','Scratch $&'),'to be Scratch $&.','replacement patterns in a name stay literal');
   assert.equal(order.opening(null,'Manager-Session-1'),'');
 });
+
+// The /m strip's cutoff: last activity within STRIP_DAYS, else open, kept (selected) or the newest number.
+test('recent: a week of last activity, open and kept always, the newest primary and its sub-sessions always, order kept',()=>{
+  const now=1793000000,day=86400,row=(id,name,days,extra={})=>({id,names:[name],lastActive:days===null?null:now-days*day,...extra});
+  const rows=[
+    row('219-a','Manager-Session-219-a',30),               // newest number: shown however old
+    row('219','Manager-Session-219',20),
+    row('218','Manager-Session-218',6.9),                  // closed but recent: stays (Send reopens it)
+    row('217','Manager-Session-217',8,{open:true}),        // old but open: stays
+    row('216','Manager-Session-216',8),                    // old and closed: gone
+    row('215','Manager-Session-215',9,{keep:true}),        // the selected one: stays
+    row('214','Manager-Session-214',null),                 // no timestamp: never taken for old
+    row('213','Manager-Session-213',7.01),
+    row('uuid','a4dfde44-748a-488c-9f8c-d46bad861f04',10)];
+  assert.equal(order.STRIP_DAYS,7);
+  assert.deepEqual(order.recent(rows,now).map(r=>r.id),['219-a','219','218','217','215','214']);
+  assert.deepEqual(order.recent(rows,now,30).map(r=>r.id),['219-a','219','218','217','216','215','214','213','uuid'],'the window is a parameter');
+  assert.deepEqual(plain(order.recent([],now)),[]);
+  assert.deepEqual(order.recent([row('x','a4dfde44',20)],now).map(r=>r.id),[],'no numbered Manager: nothing is newest');
+});

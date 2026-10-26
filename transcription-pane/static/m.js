@@ -33,12 +33,29 @@ const phoneManager = (() => {
   function managerNames(row) { return backendOf(row) === 'opencode' ? [row.title] : [row.sessionLabel,row.title]; }
   // The chip strip's order, the desktop Manager Sessions' own (manager-order.js): by Manager-Session number, highest
   // first, each primary followed by its sub-sessions (so the newest primary is always the leftmost chip), both
-  // backends together; a live dot never moves a chip. A page without manager-order.js keeps newest created first.
+  // backends together; liveness never moves a chip. A page without manager-order.js keeps newest created first.
   function managerOrder(a,b) {
     const compare=globalThis.opcManagerOrder?.compare;
     if (!compare) return createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b)));
     const key=row=>({names:managerNames(row), created:createdMs(row), id:mid(row)});
     return compare(key(a),key(b));
+  }
+  // A Manager's last activity in seconds, from what the list already carries: a Claude row's host activity stamp,
+  // its transcript's last turn or its creation; an OpenCode row's update, idle or creation time. null = unknown.
+  function lastActive(row) {
+    const stamps=backendOf(row) === 'opencode' ? [row.updatedAt,row.idleAt,row.createdAt] :
+      [row.liveState?.last_activity_at,row.turnFacts?.lastAt,row.createdAt];
+    const known=stamps.filter(n=>typeof n === 'number' && Number.isFinite(n) && n > 0).map(n=>n > 100000000000 ? n/1000 : n);
+    return known.length ? Math.max(...known) : null;
+  }
+  // Open: a Claude Manager neither sleeping nor ended (live, getting ready); an OpenCode Manager while busy.
+  function openManager(row) { return backendOf(row) === 'opencode' ? row.busy === true : !['sleeping','ended'].includes(row.lifecycle); }
+  // The chips shown (manager-order.js recent): active within STRIP_DAYS, open, the newest Manager-Session number
+  // (primary and sub-sessions) and the selected one; state.managers itself stays whole for selection and ↳ names.
+  function stripRows() {
+    const recent=globalThis.opcManagerOrder?.recent; if (!recent) return state.managers;
+    return recent(state.managers.map(row=>({row,names:managerNames(row),lastActive:lastActive(row),open:openManager(row),
+      keep:mid(row) === state.selected})),Date.now()/1000).map(item=>item.row);
   }
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
   const REFUSED = new Set([400,403,404,405,409,413]);
@@ -191,11 +208,18 @@ const phoneManager = (() => {
     };
   }
 
-  // One line of chips in managerOrder (by Manager-Session number, each primary before its sub-sessions): a dot for live/sleeping, the full name on hover. Claude and OpenCode Managers
+  // One line of chips in managerOrder (by Manager-Session number, each primary before its sub-sessions), cut to the
+  // last week (stripRows): a context gauge for open/closed, the full name on hover. Claude and OpenCode Managers
   // share the strip; the selection key is the row's own native identity (executionId, or an OpenCode ses_ id).
+  // @beacon[
+  //   id=opc-pane@phoneRenderList,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Draws the /m chip strip in managerOrder from stripRows (the one-week cutoff: open, newest primary and its sub-sessions, and the selected chip always stay), reusing chips by native id; each chip's gauge, name and halt flag come from markManager.,
+  // ]
   function renderList() {
     const container=$('managers'), old=new Map([...container.children].filter(n=>n.dataset.executionId).map(n=>[n.dataset.executionId,n]));
-    for (const row of state.managers) {
+    for (const row of stripRows()) {
       const key=mid(row); if (!key) continue;
       let button=old.get(key);
       if (!button) {
@@ -216,15 +240,71 @@ const phoneManager = (() => {
     renderViewerChip(container);
     if (state.tune) renderTune();
   }
-  // One Manager chip's dot, name, ⛔ usage-limit halt (quota-halt.js) and hover; the selected Manager's newest
-  // observation (observeState) wins over the list's. An OpenCode row has no Claude lifecycle or halt record, so
-  // its dot is the plain grey one, as on the desktop (no green dot) and matching its place among the closed chips.
+  // A chip's context share, from what the page already holds: the selected Claude Manager's own newest measured
+  // figure (its chat pages and the Context view), else the list row's lastContext (the host's last completed call);
+  // an OpenCode Manager's from its own state read or the Context view. {percent, tokens} or null; never a fetch.
+  function chipContext(row) {
+    let tokens=null, window=null;
+    if (backendOf(row) === 'opencode') {
+      const c=(mid(state.target) === mid(row) ? state.target?.context : null) || state.ocContexts?.get(mid(row))?.context;
+      if (c && Number.isSafeInteger(c.usedTokens)) { tokens=c.usedTokens; window=c.window; }
+    } else {
+      const seen=state.contexts.get(row.executionId)?.last, listed=row.lastContext;
+      if (seen) { tokens=seen.occupancy_tokens; window=seen.window_tokens; }
+      else if (listed && Number.isSafeInteger(listed.tokens)) { tokens=listed.tokens; window=listed.window; }
+    }
+    if (!Number.isSafeInteger(tokens) || tokens < 0) return null;
+    return {tokens,percent:Number.isSafeInteger(window) && window > 0 ? Math.min(100,100*tokens/window) : null};
+  }
+  // Quota shading on the chips: how near the active subscription is to its limits, the same for every chip of a model
+  // family (every Claude Code chip from the Claude reading, every OpenCode openai/* chip from the ChatGPT plan's; any
+  // other model none). Each window is 0 below QUOTA_SHADE_FROM % used, rising smoothly to 1 at QUOTA_SHADE_FULL %.
+  const QUOTA_SHADE_FROM=65, QUOTA_SHADE_FULL=95;
+  // @beacon[
+  //   id=opc-pane@phoneQuotaShade,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A chip's quota shading {weekly, fiveHour} (0–1 each, null = no such window) from state.usage only, the Context view's own cached GET /api/usage read: no new poll or request. Claude Code chips take the Claude reading, OpenCode openai/* chips the ChatGPT plan's (weekly only when it has no five-hour window), anything else null; no reading, an unavailable one, or a window whose reset has passed shades nothing.,
+  // ]
+  function quotaShade(row) {
+    const model=typeof row?.model === 'string' ? row.model : row?.model ? [row.model.providerID,row.model.id].join('/') : '';
+    const family=backendOf(row) === 'opencode' ? (/^openai\//.test(model) ? 'chatgpt' : null) : 'claude';
+    const reading=family ? state.usage?.[family] : null;
+    if (!reading || (!reading.ok && !reading.stale)) return null;
+    const now=Date.now()/1000, windows=Array.isArray(reading.windows) ? reading.windows : [];
+    const level=w => {
+      if (!w || typeof w.percent !== 'number' || !Number.isFinite(w.percent)) return null;
+      const resets=typeof w.resets_at === 'number' ? w.resets_at : typeof w.resets_at === 'string' ? Date.parse(w.resets_at)/1000 : NaN;
+      if (Number.isFinite(resets) && resets <= now) return 0; // reset since the reading: nothing to show
+      return Math.max(0,Math.min(1,(w.percent-QUOTA_SHADE_FROM)/(QUOTA_SHADE_FULL-QUOTA_SHADE_FROM)));
+    };
+    const weekly=level(windows.find(w=>w?.kind === 'weekly_all') || windows.find(w=>/^weekly$/i.test(String(w?.label || ''))));
+    const fiveHour=level(windows.find(w=>w?.kind === 'session') || windows.find(w=>/^(five-hour|5h)$/i.test(String(w?.label || ''))));
+    return weekly === null && fiveHour === null ? null : {family,weekly,fiveHour};
+  }
+  // @beacon[
+  //   id=opc-pane@phoneMarkManager,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One chip's context gauge (where the live dot was), quota shading, name, ⛔ halt and hover. Open Claude Manager: the Context view's pie in a green ring ("live · 42% context"; a plain green dot while no share is known). Closed (sleeping, ended, any OpenCode Manager): a gray ring, filled gray with the last known share only when chipContext already has it ("closed · last 42%" / "closed"); nothing is fetched for it. Shading: quotaShade's weekly level tints the top half, five-hour the bottom.,
+  // ]
   function markManager(button,row) {
     const opencode=backendOf(row) === 'opencode';
     const life=opencode ? 'opencode' : row.lifecycle || row.status || 'observing', name=row.title || mid(row);
     const halt=opencode ? '' : haltLine(row.executionId === state.target?.executionId ? state.target : row,true);
-    button.firstChild.dataset.life=life; text(button.lastChild,name); text(button.children[1],halt ? '⛔' : ''); button.children[1].hidden=!halt; button.dataset.halted=String(!!halt);
-    button.title=(halt ? halt+'\n' : '')+name+' · '+(opencode ? 'OpenCode Manager' : life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
+    const open=!opencode && openManager(row), context=chipContext(row), percent=context?.percent ?? null;
+    const words=(open ? 'live' : 'closed')+(percent === null ? (context ? ' · '+tokenCount(context.tokens)+' context' : '') :
+      (open ? ' · ' : ' · last ')+Math.round(percent)+'%'+(open ? ' context' : ''));
+    const gauge=button.firstChild;
+    gauge.dataset.life=life; gauge.dataset.open=String(open); gauge.dataset.known=String(percent !== null);
+    if (percent === null) gauge.style.removeProperty('--gauge-fill'); else gauge.style.setProperty('--gauge-fill',percent.toFixed(1));
+    gauge.title=words; gauge.setAttribute('role','img'); gauge.setAttribute('aria-label',words);
+    const shade=quotaShade(row);
+    if (shade) button.dataset.quota=shade.family; else delete button.dataset.quota;
+    for (const [name,value] of [['--quota-week',shade?.weekly],['--quota-five',shade?.fiveHour]])
+      if (value) button.style.setProperty(name,value.toFixed(3)); else button.style.removeProperty(name);
+    text(button.lastChild,name); text(button.children[1],halt ? '⛔' : ''); button.children[1].hidden=!halt; button.dataset.halted=String(!!halt);
+    button.title=(halt ? halt+'\n' : '')+name+' · '+words+' · '+(opencode ? 'OpenCode Manager' : life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
   }
   // The viewed session's own chip, first in the strip: its role, its name and ✕ (back to the Manager).
   function renderViewerChip(container) {
@@ -3067,6 +3147,9 @@ const phoneManager = (() => {
     if (!readout || typeof readout !== 'object' || typeof readout.state !== 'string') return;
     const measured=readout.state === 'measured' && Number.isSafeInteger(readout.occupancy_tokens) && readout.occupancy_tokens >= 0;
     state.contexts.set(executionId,{last:measured ? readout : state.contexts.get(executionId)?.last || null,newest:readout});
+    // The chip's gauge follows the same figure.
+    const chip=$('managers')?.querySelector('[data-execution-id="'+executionId+'"]'), listed=chip && state.managers.find(row=>mid(row) === executionId);
+    if (listed) markManager(chip,listed);
   }
   // @beacon[
   //   id=opc-pane@phoneReadContexts,
@@ -3108,7 +3191,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadUsage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Context's default/active usage poll supplies Claude banked resets only; the separate native GPT controller owns viewed-account quota and banked resets so late default polls cannot overwrite it. Ordinary reads never force and deliberate Refresh remains cache/backoff bounded.,
+  //   comment=Context's default/active usage poll supplies Claude banked resets and the chips' quota shading (each landed reading repaints the strip; no read of its own for the strip); the separate native GPT controller owns viewed-account quota and banked resets so late default polls cannot overwrite it. Ordinary reads never force and deliberate Refresh remains cache/backoff bounded.,
   // ]
   async function phoneReadUsage(force=false) {
     if (state.usageBusy || (!force && Date.now() < state.usageNext)) return;
@@ -3124,7 +3207,7 @@ const phoneManager = (() => {
       clearTimeout(timer); state.usageBusy=false;
       state.usageNext=Date.now()+(state.usage?.refreshing ? USAGE_PENDING_MS : USAGE_MS);
     }
-    renderContext();
+    renderContext(); renderList(); // the chips' quota shading follows the same reading
   }
   function percentText(value) { return Number.isFinite(value) ? Math.round(value)+'%' : '—'; }
   function ago(seconds) {
@@ -3726,7 +3809,7 @@ const phoneManager = (() => {
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:paneActivity('refine',phoneRefine),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
-    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,state,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.

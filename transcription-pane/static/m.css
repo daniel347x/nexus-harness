@@ -68,9 +68,16 @@ button:disabled { opacity: .5; cursor: default; }
 .m-manager[data-holding="true"] { transform: scale(.94); border-color: #91baff; transition-duration: .45s; }
 .m-manager .m-name { overflow: hidden; text-overflow: ellipsis; }
 .m-manager[aria-pressed="true"] { border-color: #91baff; background: #283d5b; font-weight: 600; }
-.m-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #5b6372; }
-.m-dot[data-life="live"] { background: var(--live-dot); }
-.m-dot[data-life="sleeping"] { background: transparent; box-shadow: inset 0 0 0 1.5px #8b93a1; }
+/* A chip's context gauge, where the live dot was: the Context view's pie (.m-gauge below) at dot size. Open: a green
+   ring, the pie's green → orange → red fill showing the share used (a plain green dot while no figure is known).
+   Closed (sleeping, ended, OpenCode): a gray ring, filled gray with the last known share when the list carries one. */
+.m-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; box-shadow: 0 0 0 1.5px var(--live-dot);
+  --gauge-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-orange-at)) / (var(--gauge-red-at) - var(--gauge-orange-at)), 1) * 100%),
+    color-mix(in oklch, var(--gauge-orange) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-green-until)) / (var(--gauge-orange-at) - var(--gauge-green-until)), 1) * 100%), var(--gauge-green)));
+  background: conic-gradient(var(--gauge-color) calc(var(--gauge-fill, 0) * 1%), var(--gauge-rest) 0); }
+.m-dot[data-open="true"][data-known="false"] { background: var(--live-dot); }
+.m-dot[data-open="false"] { box-shadow: inset 0 0 0 1.5px #8b93a1; background: conic-gradient(#8b93a1 calc(var(--gauge-fill, 0) * 1%), transparent 0); }
+.m-dot[data-open="false"][data-known="false"] { background: transparent; }
 .m-halt-flag { flex: none; font-size: 13px; line-height: 1; }
 .m-halt-flag[hidden] { display: none; }
 .m-manager[data-halted="true"] { border-color: var(--halt-border); }
@@ -81,6 +88,13 @@ button:disabled { opacity: .5; cursor: default; }
 .m-viewer-role { flex: none; font-size: 12px; font-weight: 650; color: var(--tool-title); }
 .m-viewer-close { flex: none; width: 30px; height: 28px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--dim); font-size: 15px; }
 .m-manager[data-held="true"] { border-style: dashed; border-color: #91baff; }
+/* Quota shading (m.js quotaShade): the top half is the weekly window in crimson, the bottom half the five-hour window in
+   orange-red, each fading in with its 0–1 level and blending across the middle; laid over the chip's own (selected or
+   not) background, so text and gauge stay on top and legible. */
+.m-manager[data-quota] { --quota-week-color: #e0245e; --quota-five-color: #ff6a1f;
+  background-image: linear-gradient(to bottom,
+    color-mix(in srgb, var(--quota-week-color) calc(var(--quota-week, 0) * 60%), transparent) 0 38%,
+    color-mix(in srgb, var(--quota-five-color) calc(var(--quota-five, 0) * 60%), transparent) 62% 100%); }
 /* ＋ New Manager, at the right end of the chip row in the desktop's New Manager green; its form
    drops down over the conversation, so nothing below it moves. */
 #m-chat > .m-bar { position: relative; }
