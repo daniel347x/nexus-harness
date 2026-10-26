@@ -1057,7 +1057,7 @@ const phoneManager = (() => {
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
       time:element('span',undefined,'m-time'),body:element('div',undefined,'m-prose'),calls:new Map(),thinking:new Map()};
-    row.speak=element('button','🔊','m-copy m-speak'); row.speak.type='button';
+    row.speak=element('button','🔊','m-speak'); row.speak.type='button';
     row.speak.title='Read this message aloud (rewritten for listening; a second tap replays it)'; row.speak.setAttribute('aria-label','Read this message aloud');
     row.speak.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReadAloud(chat,row.event); });
     row.head.append(row.role,row.time,row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
