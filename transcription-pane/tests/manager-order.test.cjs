@@ -26,7 +26,7 @@ test('the parser reads every Manager-Session name form in Dan\'s real data, and 
   assert.deepEqual(plain(order.parse(null,'Manager-Session-181')),{index:181,sub:''});
 });
 
-test('open first, then index highest first, each primary before its sub-sessions (a first), backends mixed',()=>{
+test('index highest first, each primary before its sub-sessions (a first), backends mixed, open ignored',()=>{
   const row=(id,name,{open=false,created=0,backend='claude'}={})=>({id,backend,open,names:[name],created});
   const rows=[
     row('c-216','Manager-Session-216',{created:50}),
@@ -37,7 +37,7 @@ test('open first, then index highest first, each primary before its sub-sessions
     row('c-217-a','Manager-Session-217-a',{created:61}),
     row('o-216-b','Manager-Session-216-b',{backend:'opencode',created:52}),
     row('c-217','Manager-Session-217',{open:true,created:60}),
-    row('c-uuid-new','a4dfde44-748a-488c-9f8c-d46bad861f04',{created:90}),
+    row('c-uuid-new','a4dfde44-748a-488c-9f8c-d46bad861f04',{open:true,created:90}),
     row('c-218-a','Manager-Session-218-a',{open:true,created:81}),
     row('c-uuid-old','c9ea532e-6086-4a3d-ae09-c402189e7d30',{created:10}),
     row('c-217-d','Manager-Session-217-d',{open:true,created:66}),
@@ -47,11 +47,10 @@ test('open first, then index highest first, each primary before its sub-sessions
   ];
   const sorted=[...rows].sort(order.compare).map(r=>r.id);
   assert.deepEqual(sorted,[
-    // open block: index, each primary before its sub-sessions
-    'c-218','c-218-a','c-217','c-217-d',
-    // the rest, both backends together; the same name on two backends: newest created first
-    'c-1000','c-218-b','c-217-a','o-217-d','o-217-e','c-216','o-216-a','o-216-b','o-157-a',
-    // no number: bottom of the block, newest first
+    // index highest first, each primary before its sub-sessions, open or not, both backends together;
+    // the same name on two backends: newest created first
+    'c-1000','c-218','c-218-a','c-218-b','c-217','c-217-a','o-217-d','c-217-d','o-217-e','c-216','o-216-a','o-216-b','o-157-a',
+    // no number: bottom, newest first
     'c-uuid-new','c-uuid-old']);
   assert.deepEqual([...rows].reverse().sort(order.compare).map(r=>r.id),sorted,'the order does not depend on the input order');
 });

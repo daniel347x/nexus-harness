@@ -1,12 +1,12 @@
 /* The order of Manager conversations wherever the pane lists them together: the desktop sidebar's Manager Sessions
    (also the phone Programs pane, the same sessions.js) and the phone /m chip strip. Dan finds a Manager by its
-   number, so the number orders the list, whatever the backend (Claude Code or OpenCode) or model:
-     1. open ones first (a live, Send-ready Claude Manager: the row's green dot), then the rest;
-     2. inside each block by Manager-Session number, highest first;
-     3. a primary first, then its sub-sessions right after it, a first: 218, 218-a, 218-b, 218-c (on /m the newest
-        primary is the leftmost chip, its sub-sessions to its right);
-     4. a name with no Manager-Session number at the bottom of its block; ties (no number, or the same name on
-        two backends) newest created first.
+   number, so the number orders the list, whatever the backend (Claude Code or OpenCode), model or liveness (the
+   green dot shows which are live; it never moves a row):
+     1. by Manager-Session number, highest first;
+     2. a primary first, then its sub-sessions right after it, a first: 218, 218-a, 218-b, 218-c (on /m the newest
+        primary is always the leftmost chip, its sub-sessions to its right);
+     3. a name with no Manager-Session number at the bottom; ties (no number, or the same name on two backends)
+        newest created first.
    The name only orders; it never makes a session a Manager (the pages decide membership by role).
    The same names also give ↳ New sub-session its next name (nextSub) and a launch's first message (opening). */
 (() => {
@@ -24,16 +24,14 @@
     }
     return null;
   }
-  // a, b: {open, names: [...], created (any one unit for both), id (a stable last tie-break)}.
+  // a, b: {names: [...], created (any one unit for both), id (a stable last tie-break)}; any open flag is ignored.
   // @beacon[
   //   id=opc-pane@managerOrder,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one Manager-list comparator (desktop Manager Sessions, phone Programs, /m chips): open first, then Manager-Session number highest first, each primary before its sub-sessions (a first), unnumbered names last; ties newest created. Backend and model never count.,
+  //   comment=The one Manager-list comparator (desktop Manager Sessions, phone Programs, /m chips): Manager-Session number highest first, each primary before its sub-sessions (a first), unnumbered names last; ties newest created. Liveness (open/green dot), backend and model never count, so the newest primary is always first.,
   // ]
   function compare(a, b) {
-    const open = Number(!!b.open) - Number(!!a.open);
-    if (open) return open;
     const x = parse(...(a.names || [])), y = parse(...(b.names || []));
     if (x && !y) return -1;
     if (y && !x) return 1;

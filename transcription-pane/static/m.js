@@ -31,15 +31,13 @@ const phoneManager = (() => {
   // The names a Manager row is known by, as the desktop reads them (sessions.js managerKey): an OpenCode Manager's
   // title; a Claude Manager's label, then its title. They order the chips and name ↳ New sub-session.
   function managerNames(row) { return backendOf(row) === 'opencode' ? [row.title] : [row.sessionLabel,row.title]; }
-  // The chip strip's order, the desktop Manager Sessions' own (manager-order.js): live Claude Managers first, then by
-  // Manager-Session number, highest first, each primary followed by its sub-sessions (so the newest primary is the
-  // leftmost chip), both backends together. An OpenCode chip is never in the live block (it has no Claude lifecycle;
-  // the desktop shows it no live dot). A page without manager-order.js keeps newest created first.
+  // The chip strip's order, the desktop Manager Sessions' own (manager-order.js): by Manager-Session number, highest
+  // first, each primary followed by its sub-sessions (so the newest primary is always the leftmost chip), both
+  // backends together; a live dot never moves a chip. A page without manager-order.js keeps newest created first.
   function managerOrder(a,b) {
     const compare=globalThis.opcManagerOrder?.compare;
     if (!compare) return createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b)));
-    const key=row=>({open:backendOf(row) === 'claude' && row.lifecycle === 'live' && writable(row),
-      names:managerNames(row), created:createdMs(row), id:mid(row)});
+    const key=row=>({names:managerNames(row), created:createdMs(row), id:mid(row)});
     return compare(key(a),key(b));
   }
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
@@ -193,7 +191,7 @@ const phoneManager = (() => {
     };
   }
 
-  // One line of chips in managerOrder (live first, then by Manager-Session number): a dot for live/sleeping, the full name on hover. Claude and OpenCode Managers
+  // One line of chips in managerOrder (by Manager-Session number, each primary before its sub-sessions): a dot for live/sleeping, the full name on hover. Claude and OpenCode Managers
   // share the strip; the selection key is the row's own native identity (executionId, or an OpenCode ses_ id).
   function renderList() {
     const container=$('managers'), old=new Map([...container.children].filter(n=>n.dataset.executionId).map(n=>[n.dataset.executionId,n]));
@@ -347,7 +345,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (live Claude first, then Manager-Session number highest first, each primary before its sub-sessions). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
+  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;

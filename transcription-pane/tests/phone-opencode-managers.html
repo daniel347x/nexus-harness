@@ -455,13 +455,14 @@
 
     // The first message and ↳ New sub-session (saved defaults on from here): the chips put the newest primary before its
     // sub-session; ＋ sends the default once, number filled in; ↳ names the next letter and sends the edited box once.
-    // Neither ever touches the draft. (The live Claude Manager without a number stays in the open block, first.)
+    // Neither ever touches the draft. (The live Claude Manager without a number goes last: liveness never reorders.)
     fx.firstMessages={manager:'Hello, Manager-Session-{N}.',subSession:'Sub-session {N}-{letter} of Manager-Session-{N}.\n\nReason for this sub-session: '};
     fx.A.title='Manager-Session-219-a';fx.B.title='Manager-Session-219';fx.hideProgramsA=false;
     await mount();box=el('draft');await until(()=>el('managers').textContent.includes('Manager-Session-219-a'),'numbered chips');
     const chipNames=[...el('managers').children].map(n=>n.textContent.trim());
-    check('chips: the open Claude Manager, then the newest primary, its sub-session right after it ['+chipNames.join(' | ')+']',
-      chipNames.findIndex(n=>n.includes('Manager-Session-219')&&!n.includes('219-a'))===chipNames.findIndex(n=>n.includes('Manager-Session-219-a'))-1);
+    check('chips: the newest primary leftmost, its sub-session right after it, the live unnumbered Claude Manager last ['+chipNames.join(' | ')+']',
+      chipNames[0].includes('Manager-Session-219')&&!chipNames[0].includes('219-a')&&chipNames[1].includes('Manager-Session-219-a')&&
+      chipNames.at(-1).includes('Claude Manager'));
     const sendIntents=()=>fx.intentPosts.filter(i=>i.kind==='send');
     edit('My own draft stays.');
     await api.openNewManager();el('new-runtime').value='opencode';el('new-runtime').dispatchEvent(new w.Event('change'));
