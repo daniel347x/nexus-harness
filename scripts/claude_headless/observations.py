@@ -623,10 +623,17 @@ class ObservationLedger:
         return self.host.observer_recovery.update(operation_id, observations=rows, outcome=outcome, **facts)
 
     def retirement(self, operation_id, execution_id, generation):
+        from .host import native_id, witness
         rows = [self.reconcile(row) for row in self.store.records('observations') if
                 row['owner']['session'] == execution_id and row['owner']['generation'] == generation and
                 row.get('retirement', {}).get('operation_id') == operation_id]
-        ended = bool(rows) and all(row['status'] in ('stopped', 'detached', 'raced_completion') for row in rows)
+        session = self.host.sessions.get(native_id(execution_id))
+        record = session.record if session else self.store.get('sessions', native_id(execution_id)) or {}
+        owner_ended = (record.get('generation') == generation and record.get('state') == 'exited' and
+                       record.get('owner') == 'gone' and record.get('process_witness') and
+                       witness(record.get('pid')) != record['process_witness'])
+        # A timer's natural completion is NOT retirement of its still-live queued wake.
+        ended = owner_ended and bool(rows) and all(row['status'] in ('stopped', 'detached', 'raced_completion') for row in rows)
         return {'operation_id': operation_id, 'execution_id': execution_id, 'generation': generation,
                 'outcome': 'ended' if ended else 'retiring' if (operation_id, execution_id, generation) in self.retirements
                 else 'uncertain', 'observations': rows}

@@ -89,7 +89,7 @@ def fixture(tmp_path, monkeypatch, *, command='sleep 7190; date -u', role='condu
     original = host_module.witness
     state = {'present': True, 'controls': []}
     monkeypatch.setattr(host_module, 'witness', lambda pid: proof if pid == proof['pid'] and state['present']
-                        else None if pid == proof['pid'] else original(pid))
+                        else None if pid == proof['pid'] or (pid == record['pid'] and record.get('owner') == 'gone') else original(pid))
     def control(subtype, request, request_id):
         state['controls'].append((subtype, request, request_id))
         row = ledger.get(obs.identity('claude', record['execution_id'], 1, 'task-one', 'run-one'))
@@ -281,6 +281,11 @@ def test_naturally_ended_observer_keeps_typed_obligation_and_pending_native_wake
     assert not inventory['blockers'] and len(inventory['candidates']) == 1
     assert inventory['observations'][0]['kind'] == 'timer'
     assert inventory['observations'][0]['terminal_evidence'][0]['status'] == 'completed'
+    row = inventory['observations'][0]
+    row['retirement'] = {'operation_id': 'switch-one', 'signal_authorized': True}
+    ledger.save(row, 'fixture_retirement')
+    state['present'] = False
+    assert ledger.retirement('switch-one', session.record['execution_id'], 1)['outcome'] != 'ended'
     # A queued observer wake's init is still attributable before any new assistant/tool work.
     session.record.update(primary_turn_open=True, native_session_state='running')
     assert not ledger.switch_inventory()['blockers']
