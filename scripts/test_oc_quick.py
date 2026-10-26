@@ -514,10 +514,10 @@ class ModelSelection(unittest.TestCase):
             pol, _ = oc_common.quick_policy(note(route=route, worker=worker))
             self.assertEqual(pol["worker"], "quick-sol61-max")
 
-    def test_manager_direct_generator_pins_fast_high_and_keeps_override_syntax(self):
-        self.assertIn("model: openai/gpt-6.1-sol-fast#high\n", manager_quick.HEADER)
+    def test_manager_direct_generator_pins_fast_xhigh_and_keeps_override_syntax(self):
+        self.assertIn("model: openai/gpt-6.1-sol-fast#xhigh\n", manager_quick.HEADER)
         self.assertIn("model openai/gpt-6.1-sol#medium", manager_quick.HEADER)
-        for spec in ("openai/gpt-6.1-sol#medium", "openai/gpt-6.1-sol-fast#xhigh"):
+        for spec in ("openai/gpt-6.1-sol#medium", "openai/gpt-6.1-sol-fast#max"):
             ref = parse_model_ref(spec)
             self.assertEqual(ref["providerID"], "openai")
             self.assertIn(ref["variant"], oc_seat.VARIANTS)
