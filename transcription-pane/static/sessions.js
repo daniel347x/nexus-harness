@@ -476,7 +476,7 @@
     const QUICK_SECTION=Object.freeze({key:'folder:quick-worker',label:'Quick workers and helpers · quick-worker',
       title:'Quick workers a Manager started outside any program, Claude Code and OpenCode, newest first, each helper under its lead (a helper whose lead is not listed sits at section level, with a note); a transcript with no host record is listed here when its working folder is quick-worker.'});
     const MANAGER_SECTION=Object.freeze({key:'managers',label:'Manager Sessions',
-      title:'Manager conversations on Claude Code or OpenCode, newest first. Native registry roles and actual OpenCode root Manager agents decide; names alone never confer authority.'});
+      title:'Manager conversations on Claude Code or OpenCode: open ones (green dot) first, then by Manager-Session number, highest first, each sub-session just above its primary (highest letter first); names without a number last, newest first. Native registry roles and actual OpenCode root Manager agents decide who is listed; a name only orders, never confers authority.'});
     // Structural home groups: true Managers, quick workers and helpers, the manager-sessions
     // workspace, then one catch-all. The role decides; the working folder only where no role is
     // known (label-less history). Arbitrary folder names never create sections or need an allowlist.
@@ -1981,7 +1981,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild the one desktop/phone tree with OpenCode Managers in the shared Manager home and selected-root pin, their subagents kept beneath them; preserve readable anchors across the swap/telemetry fit, touch/scroll holds, viewport detail slots, paging exceptions and read-only Programs actions.,
+    //   comment=Rebuild the one desktop/phone tree with OpenCode Managers in the shared Manager home and selected-root pin, their subagents kept beneath them; Manager Sessions ordered by manager-order.js (open first, then Manager-Session number, sub-sessions above their primary, both backends); preserve readable anchors across the swap/telemetry fit, touch/scroll holds, viewport detail slots, paging exceptions and read-only Programs actions.,
     // ]
     function inventory(now=false) {
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
@@ -2054,10 +2054,16 @@
           else if(place==='running')groupFor(programGroup('running')).entries.push(entry);
         }
       }
-      // Program groups newest first; home sections keep open (writable) sessions first, then newest first,
-      // freestanding trees by their root's creation among the flat rows.
-      const liveEntry=entry=>entry.node?.backend==='opencode' && entry.node.lin.kind==='manager' || !!entry.row && writable(entry.row);
-      for(const group of groups.values())group.entries.sort(group.programs?(a,b)=>b.created-a.created:(a,b)=>Number(liveEntry(b))-Number(liveEntry(a)) || b.created-a.created);
+      // Program groups newest first; home sections keep open (writable: the green dot) sessions first, then newest
+      // first, freestanding trees by their root's creation among the flat rows. Manager Sessions orders by number
+      // instead (manager-order.js: open first, then Manager-Session number highest first, each sub-session just above
+      // its primary, both backends together). An OpenCode Manager has no green dot, so it is never in the open block.
+      // A page without manager-order.js keeps newest first.
+      const liveEntry=entry=>!!entry.row && writable(entry.row),managerOrder=globalThis.opcManagerOrder?.compare;
+      const managerKey=entry=>{const row=entry.row || entry.node.row;
+        return {open:liveEntry(entry),names:entry.node?.backend==='opencode'?[row.title]:[row.sessionLabel,row.title],created:entry.created,id:entry.key};};
+      const homeOrder=group=>group.key===MANAGER_SECTION.key && managerOrder?(a,b)=>managerOrder(managerKey(a),managerKey(b)):(a,b)=>Number(liveEntry(b))-Number(liveEntry(a)) || b.created-a.created;
+      for(const group of groups.values())group.entries.sort(group.programs?(a,b)=>b.created-a.created:homeOrder(group));
       // Active work leads in Running now; home sections have the fixed structural order.
       // Inside each program group, live programs still lead (programBlock order below).
       const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:manager-sessions'?4:5;

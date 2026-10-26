@@ -8,6 +8,7 @@ const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirn
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const reading=fs.readFileSync(path.join(__dirname,'../static/tool-reading.js'),'utf8');
+const order=fs.readFileSync(path.join(__dirname,'../static/manager-order.js'),'utf8');
 const SID='ses_manager000001',WORKER='ses_worker000001';
 const WITNESS='a'.repeat(64);
 const CLAUDE_UUID='11111111-1111-4111-8111-111111111111',CLAUDE_TARGET='T'.repeat(32);
@@ -86,7 +87,7 @@ function fixture({programs=[],managers={},claude=[],embedded=true}={}) {
       if(u.pathname==='/api/tool-selection')return resp(box);
       throw new Error('unexpected offline request '+url);
     }};
-  vm.runInNewContext(shared+'\n'+core+'\n'+reading+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  vm.runInNewContext(shared+'\n'+core+'\n'+reading+'\n'+order+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=4)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   return {api,ctx,el,requests,messages,bcMessages,timers,parent,origin,direct:data=>({data,source:parent,origin}),
@@ -154,6 +155,44 @@ test('OpenCode Managers share the Manager Sessions home, pin when selected, and 
   await f.api.openOpenCode(SID);await f.flush();
   assert.match(f.el('sessions-pinned').textContent,/Manager-Session-216/);
   f.api.setAllPrograms(false);assert.equal(f.api.state.sections.collapsed.has('managers'),true);
+});
+
+// The Manager Sessions order Dan reads (manager-order.js): open (green-dot) Claude Managers first, then every other
+// Manager by its Manager-Session number, highest first, each sub-session directly above its primary, Claude Code and
+// OpenCode together; an OpenCode Manager is never in the open block; a name without a number at the bottom.
+test('Manager Sessions lists open Managers first, then by Manager-Session number with sub-sessions above their primary, both backends mixed',async()=>{
+  const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+  const claudeManager=(n,name,{open=false,createdAt,title=name}={})=>({sessionRef:'ref-'+n,uuid:U(n),executionId:'cc-'+U(n),generation:1,
+    source:'host',role:'manager',displayRole:'manager',sessionLabel:name,title,nameSource:'chosen',cwd:'/fixture/manager-sessions',
+    targetRef:'target-'+n,scopes:[{scopeRef:'main-'+n,label:'main'}],createdAt,lifecycle:open?'live':'sleeping',state:open?'ready':'collected',
+    capabilities:open?{nativeInput:true,controls:true,reconnect:true}:{nativeInput:false,controls:false,reconnect:true},liveState:{}});
+  const ocManager=(tail,title,createdAt)=>managerRow('ses_mgr'+tail.padEnd(12,'0'),{title,createdAt});
+  const claude=[
+    claudeManager(1,'Manager-Session-216',{createdAt:1792900000}),
+    claudeManager(2,'Manager-Session-218',{open:true,createdAt:1793021400}),
+    claudeManager(3,'Manager-Session-217-a',{createdAt:1793011800}),
+    claudeManager(4,'Manager-Session-217',{open:true,createdAt:1792985400}),
+    claudeManager(5,'Manager-Session-218-a',{open:true,createdAt:1793021700}),
+    claudeManager(6,'Manager-Session-217-d',{open:true,createdAt:1793018700}),
+    claudeManager(7,null,{createdAt:1792009516,title:U(7)}),
+  ];
+  const programs=[
+    ocManager('217e','Manager-Session-217-e',1793019043),
+    ocManager('217d','Manager-Session-217-d',1793018978),
+    ocManager('216b','Manager-Session-216-b',1792977368),
+    ocManager('216a','Manager-Session-216-a',1792972587),
+    ocManager('168','Manager-Session-168 Anchor Dock instructions',1791727421),
+  ];
+  const f=fixture({programs,claude});
+  await f.api.list();await f.api.ocList();
+  const managers=find(f.el('sessions-list'),'session-group').find(g=>g.dataset.group==='managers');assert.ok(managers);
+  const names=find(managers,'session-item').map(item=>[find(item,'name-text')[0].textContent,item.classList.contains('oc-item')?'oc':'cc',item.classList.contains('live')]);
+  assert.deepEqual(names,[
+    ['Manager-Session-218-a','cc',true],['Manager-Session-218','cc',true],['Manager-Session-217-d','cc',true],['Manager-Session-217','cc',true],
+    ['Manager-Session-217-e','oc',false],['Manager-Session-217-d','oc',false],['Manager-Session-217-a','cc',false],
+    ['Manager-Session-216-b','oc',false],['Manager-Session-216-a','oc',false],['Manager-Session-216','cc',false],
+    ['Manager-Session-168 Anchor Dock instructions','oc',false],['Session 00000007','cc',false]]);
+  assert.match(managers.children[0].title,/open ones \(green dot\) first, then by Manager-Session number, highest first, each sub-session just above its primary/);
 });
 
 test('a bare full sid reopens and validates without any inventory; an empty Manager is usable and its measured context is its own',async()=>{

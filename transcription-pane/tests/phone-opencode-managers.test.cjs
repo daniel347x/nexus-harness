@@ -10,6 +10,7 @@ const {createHash, webcrypto}=require('node:crypto');
 
 const SHARED=fs.readFileSync(path.join(__dirname,'../static/opencode-manager.js'),'utf8');
 const PHONE=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
+const ORDER=fs.readFileSync(path.join(__dirname,'../static/manager-order.js'),'utf8');
 const SID_A='ses_'+'a'.repeat(12)+'A'.repeat(14);
 const SID_B='ses_'+'b'.repeat(12)+'B'.repeat(14);
 const WITNESS_A='a'.repeat(64), WITNESS_B='b'.repeat(64), WITNESS_C='c'.repeat(64);
@@ -271,6 +272,7 @@ function phoneRules(server){
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis; window.matchMedia=()=>({matches:false,addEventListener(){},addListener(){}});',ctx);
   vm.runInContext(SHARED,ctx);
+  vm.runInContext(ORDER,ctx);
   vm.runInContext(PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
   return {ctx,api:ctx.__phone,storage,requests};
 }
@@ -289,6 +291,26 @@ test('the phone keys a target by backend + native id and never forges Claude exe
   assert.equal(api.rules.createdMs({backend:'opencode',createdAt:1700000000}),1700000000000);
   assert.equal(api.rules.createdMs({backend:'opencode',createdAt:1700000000000}),1700000000000);
   assert.equal(api.rules.createdMs({backend:'claude',createdAt:'2023-11-14T22:13:20Z'}),1700000000000);
+});
+
+// The chip strip sorts with the desktop's Manager Sessions comparator (manager-order.js): live Claude Managers first,
+// then by Manager-Session number, highest first, each sub-session above its primary, Claude and OpenCode together.
+test('the Manager chips: live Claude first, then by Manager-Session number with sub-sessions above their primary, both backends', ()=>{
+  const server=fakePane(), {api}=phoneRules(server);
+  const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+  const claude=(n,name,{live=false,createdAt})=>({backend:'claude',source:'host',role:'Manager',uuid:U(n),executionId:'cc-'+U(n),generation:1,
+    targetRef:'target-'+n,sessionLabel:name,title:name || U(n),createdAt,lifecycle:live?'live':'sleeping',
+    capabilities:live?{nativeInput:true,controls:true,reconnect:true}:{nativeInput:false,controls:false,reconnect:true}});
+  const oc=(tail,title,createdAt)=>({backend:'opencode',id:'ses_mgr'+tail.padEnd(12,'0'),sessionId:'ses_mgr'+tail.padEnd(12,'0'),kind:'manager',manager:true,title,createdAt});
+  const rows=[claude(1,'Manager-Session-216',{createdAt:1792900000}),oc('217e','Manager-Session-217-e',1793019043),
+    claude(2,'Manager-Session-218',{live:true,createdAt:1793021400}),claude(3,'Manager-Session-217-a',{createdAt:1793011800}),
+    oc('216a','Manager-Session-216-a',1792972587),claude(4,'Manager-Session-217',{live:true,createdAt:1792985400}),
+    claude(5,'Manager-Session-218-a',{live:true,createdAt:1793021700}),oc('216b','Manager-Session-216-b',1792977368),
+    claude(6,null,{createdAt:1792009516}),oc('157a','Manager Session 157-a Setup',1791585648)];
+  const sorted=[...rows].sort(api.rules.managerOrder).map(r=>(r.backend==='opencode'?'oc ':'cc ')+(r.sessionLabel || r.title));
+  assert.deepEqual(sorted,['cc Manager-Session-218-a','cc Manager-Session-218','cc Manager-Session-217',
+    'oc Manager-Session-217-e','cc Manager-Session-217-a','oc Manager-Session-216-b','oc Manager-Session-216-a','cc Manager-Session-216',
+    'oc Manager Session 157-a Setup','cc '+U(6)]);
 });
 
 test('an exact OpenCode ACK clears only the unchanged same target and the exact persisted original', ()=>{

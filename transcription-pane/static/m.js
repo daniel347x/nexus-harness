@@ -28,6 +28,17 @@ const phoneManager = (() => {
     const n=Number(row.createdAt);
     return n>0 ? (backendOf(row)==='opencode' && n<100000000000 ? n*1000 : n) : Date.parse(row.createdAt) || 0;
   }
+  // The chip strip's order, the desktop Manager Sessions' own (manager-order.js): live Claude Managers first, then by
+  // Manager-Session number, highest first, each sub-session just above its primary, both backends together. An
+  // OpenCode chip is never in the live block (it has no Claude lifecycle; the desktop shows it no live dot). A page
+  // without manager-order.js keeps newest created first.
+  function managerOrder(a,b) {
+    const compare=globalThis.opcManagerOrder?.compare;
+    if (!compare) return createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b)));
+    const key=row=>({open:backendOf(row) === 'claude' && row.lifecycle === 'live' && writable(row),
+      names:backendOf(row) === 'opencode' ? [row.title] : [row.sessionLabel,row.title], created:createdMs(row), id:mid(row)});
+    return compare(key(a),key(b));
+  }
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
   const REFUSED = new Set([400,403,404,405,409,413]);
   const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
@@ -179,7 +190,7 @@ const phoneManager = (() => {
     };
   }
 
-  // One line of chips, newest first: a dot for live/sleeping, the full name on hover. Claude and OpenCode Managers
+  // One line of chips in managerOrder (live first, then by Manager-Session number): a dot for live/sleeping, the full name on hover. Claude and OpenCode Managers
   // share the strip; the selection key is the row's own native identity (executionId, or an OpenCode ses_ id).
   function renderList() {
     const container=$('managers'), old=new Map([...container.children].filter(n=>n.dataset.executionId).map(n=>[n.dataset.executionId,n]));
@@ -332,7 +343,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain newest first, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip. A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
+  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (live Claude first, then Manager-Session number highest first, sub-sessions above their primary). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -363,8 +374,7 @@ const phoneManager = (() => {
           } else if (data.status === 'unavailable') ocError=data.error || 'OpenCode inventory unavailable';
         } catch (e) { ocError=e.message; }
       }
-      const sort=()=>[...rows.values()].sort((a,b)=>createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b))));
-      state.managers=sort();
+      state.managers=[...rows.values()].sort(managerOrder);
       renderList();
       if (state.selected) {
         const row=rows.get(state.selected);
@@ -380,7 +390,7 @@ const phoneManager = (() => {
           if (adopted && backendOf(state.target) === 'opencode' && state.target.sessionId === adopted.id &&
               state.target.witness && adopted.witness !== state.target.witness) {
             if (!state.viewing) notice('Selected OpenCode Manager creation/directory witness changed; keeping the validated target.',true,'read-status');
-          } else if (adopted) { rows.set(adopted.id,adopted); state.managers=sort(); renderList(); bindOpenCode(adopted,true); }
+          } else if (adopted) { rows.set(adopted.id,adopted); state.managers=[...rows.values()].sort(managerOrder); renderList(); bindOpenCode(adopted,true); }
           else if (!state.viewing) notice('Selected OpenCode Manager is unavailable; retrying the same session id.',true,'read-status');
         } else if (!claudeError) {
           // A failed Claude read is not evidence that its selected Manager disappeared; keep the native target/chat.
@@ -466,7 +476,7 @@ const phoneManager = (() => {
     const row=await revalidateOpenCodeManager(s.sessionRef,{deliberate:true});
     if (!row || state.viewing !== s || state.selectionRevision !== revision) return;
     if (!state.managers.some(t=>mid(t) === row.id)) {
-      state.managers=[...state.managers,row].sort((a,b)=>createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b))));
+      state.managers=[...state.managers,row].sort(managerOrder);
     }
     state.viewing=null;
     await selectManager(row.id);
@@ -2755,7 +2765,7 @@ const phoneManager = (() => {
       try { ocApi.save({...record,handledLaunch:true,note:'Selection changed during identity revalidation; not adopted.'}); } catch (_) {}
       return notice(launch.name+' started ('+sid+'); it was not selected because the Manager choice changed during validation.');
     }
-    if (!state.managers.some(t=>mid(t) === sid)) state.managers=[...state.managers,row].sort((a,b)=>createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b))));
+    if (!state.managers.some(t=>mid(t) === sid)) state.managers=[...state.managers,row].sort(managerOrder);
     newStatus(''); setNewForm(false); renderList();
     await selectManager(sid);
     notice(launch.name+' is selected · no opening turn was sent.');
@@ -3538,7 +3548,7 @@ const phoneManager = (() => {
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,state,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
-    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs}};
+    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder}};
 })();
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame
 // passes its own origin.

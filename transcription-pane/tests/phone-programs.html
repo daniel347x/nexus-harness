@@ -14,9 +14,9 @@
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async u=>(await fetch(new URL(u,base))).text();
     const readShared=async u=>(await fetch(new URL(u,sharedBase))).text();
-    const [html,css,phoneCss,records,previews,toolReading,js,glareCss,glareJs]=await Promise.all([
+    const [html,css,phoneCss,records,previews,toolReading,js,glareCss,glareJs,managerOrder]=await Promise.all([
       read('m-programs.html'),read('sessions.css'),read('m-programs.css'),
-      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),read('sessions.js'),read('glare.css'),read('glare.js')]);
+      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),read('sessions.js'),read('glare.css'),read('glare.js'),read('manager-order.js')]);
     const mock=`
       const fixture=parent.phonePrograms;
       addEventListener('error',e=>fixture.errors.push('error: '+e.message));
@@ -143,7 +143,7 @@
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+phoneCss+'</style><style>'+glareCss+'</style></head>')
       .replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[mock,glareJs,records,previews,spy,toolReading,
+      .replace('</body>',()=>[mock,glareJs,records,previews,spy,toolReading,managerOrder,
         // The page's own history instance, for the one check that runs the open glances' refresh without waiting out its cadence.
         js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();parent.phonePrograms.history=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -184,7 +184,8 @@
     check('the actual phone page is the desktop sidebar in read-only mode: phone body, no conversation markup, assets in production order',
       html.includes('<h1 class="phone-sr">Programs and sessions')&&html.includes('class="phone-programs"')&&html.includes('data-view="programs"')&&
       html.indexOf('/sessions.css')<html.indexOf('/m-programs.css')&&html.indexOf('/tool-record-text.js')<html.indexOf('/tool-preview-core.js')&&
-      html.indexOf('/tool-preview-core.js')<html.indexOf('/sessions.js')&&
+      html.indexOf('/tool-preview-core.js')<html.indexOf('/sessions.js')&&html.indexOf('/manager-order.js')>0&&html.indexOf('/manager-order.js')<html.indexOf('/sessions.js')&&
+      typeof w.opcManagerOrder?.compare==='function'&&
       !d.getElementById('history-events')&&!d.getElementById('history-target')&&!d.getElementById('subagents-list')&&
       typeof w.opcToolPreview?.preview==='function'&&typeof w.opcToolText?.size==='function');
 

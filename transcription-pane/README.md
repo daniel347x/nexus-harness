@@ -303,9 +303,14 @@ without per-folder subsections. The role decides a home section (Manager → Man
 helper → Quick workers and helpers); the working folder only places a session with no such role (label-less
 history in the quick-worker folder, the manager-sessions folder, else Other). Their larger blue-purple section headers keep the same expanders
 and active-only controls (program headers and the rows inside are unchanged). These home sections stay in that order, each listing every
-session of the group, live writable Managers first, then newest created first (`createdAt`: the
-transcript's first record, else the generation start; never the name), 30 at a time behind a
-**Show N more** at the bottom of that group. In the every-session view, the selected Manager's row and its expanded native subagents are pinned above the scrolling list; selecting a non-Manager session clears the pin. Line 1 of every row starts with the session's real
+session of the group, newest created first (`createdAt`: the transcript's first record, else the generation start), 30 at a
+time behind a **Show N more** at the bottom of that group. **Manager Sessions** alone is ordered by its names
+(`static/manager-order.js`, shared with the phone's chips): open Managers first (a live, Send-ready Claude Manager: the
+green dot; an OpenCode Manager has none, so it never counts as open), then by Manager-Session number, highest first,
+Claude Code and OpenCode together, each sub-session directly above its primary, the highest letter first
+(`218-c`, `218-b`, `218-a`, `218`). The number is read from the label, else the title, anywhere in the name
+(`Manager Session 157-a Setup` counts); a name without one goes to the bottom of its block, newest first, as do two
+rows with the same name. The name only orders: it never makes a session a Manager. In the every-session view, the selected Manager's row and its expanded native subagents are pinned above the scrolling list; selecting a non-Manager session clears the pin. Line 1 of every row starts with the session's real
 **role word** (`displayRole`: Manager · Conductor · Lead seat · Quick worker · Helper · Worker ·
 History), then its name on one line (ellipsis; the whole name, UUID, folder and role source on
 hover); the host registry role, refined by the oc_* seat labels — `labels.quick` → quick worker,
@@ -2210,7 +2215,8 @@ you will actually use it: a Home Screen app or another browser may have separate
 need its own import. Do not clear site data to troubleshoot a Send.
 
 The page lists **Claude Code host-registered Managers**, live or sleeping, and genuine root
-**OpenCode Managers**, newest created first, and keeps refreshing. Other sessions (Conductors,
+**OpenCode Managers** in the desktop Manager Sessions' order (live Claude Managers first, then by Manager-Session
+number, highest first, each sub-session above its primary; *History page and API* above), and keeps refreshing. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
 *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
 the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
