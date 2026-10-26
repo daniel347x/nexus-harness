@@ -1,7 +1,7 @@
 /* The order of Manager conversations wherever the pane lists them together: the desktop sidebar's Manager Sessions
    (also the phone Programs pane, the same sessions.js) and the phone /m chip strip. Dan finds a Manager by its
    number, so the number orders the list, whatever the backend (Claude Code or OpenCode), model or liveness (the
-   green dot shows which are live; it never moves a row):
+   context gauge shows which are live; it never moves a row):
      1. by Manager-Session number, highest first;
      2. a primary first, then its sub-sessions right after it, a first: 218, 218-a, 218-b, 218-c (on /m the newest
         primary is always the leftmost chip, its sub-sessions to its right);
@@ -30,7 +30,7 @@
   //   id=opc-pane@managerOrder,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one Manager-list comparator (desktop Manager Sessions, phone Programs, /m chips): Manager-Session number highest first, each primary before its sub-sessions (a first), unnumbered names last; ties newest created. Liveness (open/green dot), backend and model never count, so the newest primary is always first.,
+  //   comment=The one Manager-list comparator (desktop Manager Sessions, phone Programs, /m chips): Manager-Session number highest first, each primary before its sub-sessions (a first), unnumbered names last; ties newest created. Liveness (open/live gauge), backend and model never count, so the newest primary is always first.,
   // ]
   function compare(a, b) {
     const x = parse(...(a.names || [])), y = parse(...(b.names || []));

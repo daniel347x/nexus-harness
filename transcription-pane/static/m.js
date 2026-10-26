@@ -33,7 +33,7 @@ const phoneManager = (() => {
   function managerNames(row) { return backendOf(row) === 'opencode' ? [row.title] : [row.sessionLabel,row.title]; }
   // The chip strip's order, the desktop Manager Sessions' own (manager-order.js): by Manager-Session number, highest
   // first, each primary followed by its sub-sessions (so the newest primary is always the leftmost chip), both
-  // backends together; a live dot never moves a chip. A page without manager-order.js keeps newest created first.
+  // backends together; liveness never moves a chip. A page without manager-order.js keeps newest created first.
   function managerOrder(a,b) {
     const compare=globalThis.opcManagerOrder?.compare;
     if (!compare) return createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b)));
