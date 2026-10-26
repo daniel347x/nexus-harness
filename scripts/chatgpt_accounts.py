@@ -60,8 +60,8 @@ class Account:
 
     @property
     def cache_tag(self) -> str:
-        """Identity of the binding this cache belongs to; a rebind to another home refuses the old cache."""
-        return hashlib.sha256(f"{self.label}\0{os.path.realpath(self.codex_home)}".encode()).hexdigest()[:16]
+        """Identity of the whole binding; changing its home OR native credential rejects old quota."""
+        return hashlib.sha256(f"{self.label}\0{os.path.realpath(self.codex_home)}\0{self.credential_id or ''}".encode()).hexdigest()[:16]
 
 
 def state_dir() -> Path:
@@ -181,7 +181,7 @@ def _public_integrations(path: str, timeout: int = 10) -> Any:
 #   id=chatgpt-accounts@opencode_active,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads OpenCode's live active OpenAI account from the secret-free public GET /api/integration list: the FIRST credential connection is the CLI's own "(active)" account (credential.ts orders asc(active,time,id), integration.ts reverses it); never calls /api/credential, never starts the service, and an unreadable/missing connection is an explicit UNKNOWN rather than a guess.,
+#   comment=Projects the active saved OpenAI connection from the shared public native inventory; index zero is authoritative and unreadable or environment active remains UNKNOWN. No secret credential-list call or service start.,
 # ]
 def opencode_active(get: Get | None = None, timeout: int = 10) -> dict[str, Any]:
     """{known, credential_id, credential_label, detail} for OpenCode's active OpenAI account.
@@ -192,28 +192,78 @@ def opencode_active(get: Get | None = None, timeout: int = 10) -> dict[str, Any]
     view (its `openai` integration comes from the built-in provider plugin); a location failure is UNKNOWN, not a
     guess. Only type/id/label of a credential connection are read — never /api/credential, whose payload has secrets.
     """
+    return native_inventory(get, timeout)["active"]
+
+
+# @beacon[
+#   id=chatgpt-accounts@native_inventory,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Lists only public saved OpenAI IDs labels and methods independently of Codex enrollment; preserves native index-zero active semantics and discards all extra fields before publication. Never reads credential values.,
+# ]
+def native_inventory(get: Get | None = None, timeout: int = 10) -> dict[str, Any]:
+    """Secret-free native selection truth, independent of optional quota configuration."""
+    def failed(detail):
+        return {"available": False, "accounts": [], "active": _unknown(detail), "error": detail}
+
     try:
         integrations = (get or _public_integrations)(INTEGRATION_ROUTE, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - any failure to read the public list is UNKNOWN, never a guess
-        return _unknown(f"OpenCode unavailable ({_error_name(exc)})")
+        return failed(f"OpenCode unavailable ({_error_name(exc)})")
     if not isinstance(integrations, list):
-        return _unknown("OpenCode returned an unexpected integration list")
+        return failed("OpenCode returned an unexpected integration list")
     integration = next((item for item in integrations
                         if isinstance(item, dict) and item.get("id") == OPENAI_INTEGRATION_ID), None)
     if integration is None:
-        return _unknown("OpenCode lists no openai integration")
+        return failed("OpenCode lists no openai integration")
     connections = integration.get("connections")
     if not isinstance(connections, list) or not connections:
-        return _unknown("OpenCode lists no OpenAI connection")
+        return {"available": True, "accounts": [], "active": _unknown("OpenCode lists no OpenAI connection"), "error": None}
+    rows, seen = [], set()
+    for item in connections:
+        if (isinstance(item, dict) and item.get('type') == 'credential'
+                and isinstance(item.get('id'), str) and item['id']
+                and isinstance(item.get('label'), str) and item['label']):
+            if item['id'] in seen:
+                return failed('OpenCode returned duplicate saved OpenAI credential IDs')
+            seen.add(item['id'])
+            rows.append({'id': item['id'], 'label': item['label'],
+                         'method': item.get('method') if item.get('method') in ('oauth', 'api', 'key') else None})
     first = connections[0]  # the CLI's active marker is index 0; never re-sort or search the list
     if not isinstance(first, dict) or first.get("type") != "credential":
-        return _unknown("OpenCode's active OpenAI connection is an environment key, not a saved account")
-    credential_id, label = first.get("id"), first.get("label")
-    if not isinstance(credential_id, str) or not credential_id or not isinstance(label, str) or not label:
-        return _unknown("OpenCode returned an unusable OpenAI connection record")
-    return {"known": True, "credential_id": credential_id, "credential_label": label,
-            "detail": "first credential connection in OpenCode's public integration list — credential.ts sorts "
-                      "asc(active, time, id) and integration.ts reverses it, and the CLI labels index 0 (active)"}
+        active = _unknown("OpenCode's active OpenAI connection is an environment key, not a saved account")
+    elif (not isinstance(first.get('id'), str) or first['id'] not in seen
+          or not isinstance(first.get('label'), str) or not first['label']):
+        active = _unknown("OpenCode returned an unusable OpenAI connection record")
+    else:
+        active = {"known": True, "credential_id": first['id'], "credential_label": first['label'],
+                  "detail": "first credential connection in OpenCode's public integration list — credential.ts sorts "
+                            "asc(active, time, id) and integration.ts reverses it, and the CLI labels index 0 (active)"}
+    return {'available': True, 'accounts': rows, 'active': active, 'error': None}
+
+
+# @beacon[
+#   id=chatgpt-accounts@account_inventory,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Joins saved native OpenAI entries to optional Codex quota bindings by exact ID; missing or broken mappings never remove selectable native entries. Browser projection carries no paths private cache keys or credentials.,
+# ]
+def account_inventory(path=None, get: Get | None = None, timeout: int = 10) -> dict[str, Any]:
+    """Public account rows; native selection does not depend on successful quota enrollment."""
+    result = native_inventory(get, timeout)
+    try:
+        registry = load_registry(path)
+        mapping = 'configured' if registry is not None else 'missing'
+    except RegistryError:
+        registry, mapping = None, 'invalid'
+    by_id = {a.credential_id: a for a in (registry or {}).values() if a.credential_id}
+    for row in result['accounts']:
+        binding = by_id.get(row['id'])
+        row['quota'] = {'state': 'mapped' if binding else mapping if mapping != 'configured' else 'unmapped',
+                        'label': binding.label if binding else None,
+                        'authPresent': binding.auth_path.is_file() if binding else False}
+        row['active'] = row['id'] == result['active']['credential_id'] if result['active']['known'] else None
+    return {**result, 'mapping': mapping}
 
 
 def active_binding(registry: dict[str, Account], active: dict[str, Any]) -> dict[str, Any]:
@@ -273,13 +323,14 @@ def account_stamp(account: Account | None = None, active: dict[str, Any] | None 
 #   id=chatgpt-accounts@list_accounts,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=List configured Codex homes and OpenCode credential bindings beside the actual live active connection; check only auth-file presence, never read quota/tokens or change selection, and report missing active bindings as unknown.,
+#   comment=Lists configured Codex homes and bindings alongside the saved native OpenAI inventory and actual active connection; file-presence checks only no quota tokens or selection. Native inventory is separate from optional quota enrollments.,
 # ]
 def list_accounts(path=None, get: Get | None = None, timeout: int = 10) -> dict[str, Any]:
     """The --list-accounts payload: configured entries, whether each has a login file, and OpenCode's live active one."""
     where = _where(path)
     registry = load_registry(where)  # RegistryError is the caller's to report
-    active = opencode_active(get, timeout=timeout)
+    native = native_inventory(get, timeout=timeout)
+    active = native['active']
     bound = active_binding(registry or {}, active)
     rows = []
     for account in (registry or {}).values():
@@ -291,7 +342,7 @@ def list_accounts(path=None, get: Get | None = None, timeout: int = 10) -> dict[
             "active": (None if not active["known"] or account.credential_id is None
                        else account.credential_id == bound["credential_id"]),
         })
-    return {"registry": str(where), "configured": registry is not None, "accounts": rows,
+    return {"registry": str(where), "configured": registry is not None, "accounts": rows, "native": native,
             "active": {"known": bound["known"], "credential_id": bound["credential_id"],
                        "credential_label": bound["credential_label"], "label": bound["label"],
                        "detail": bound["detail"]}}

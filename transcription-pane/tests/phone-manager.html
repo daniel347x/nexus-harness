@@ -12,7 +12,7 @@
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html','seen-latest.js',
       'vendor/highlight.min.js','diff-view.js','diff-view.css','status-toast.css','status-toast.js'].map(read));
-    const [quotaHalt,accountsJS,accountsCSS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css'].map(read));
+    const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -75,7 +75,14 @@
         }
         const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null;
         let data;
-        if(u.pathname==='/api/claude/accounts'){
+        if(u.pathname==='/api/chatgpt/accounts'){
+          data={schemaVersion:1,backend:'chatgpt-accounts',available:true,active:{known:true,credential_id:'fixture-gpt',credential_label:'Fixture GPT'},
+            accounts:[{id:'fixture-gpt',label:'Fixture GPT',method:'chatgpt-token-sharing',quota:{state:'mapped',label:'fixture-gpt',authPresent:true}}],operation:null};
+        }else if(u.pathname==='/api/chatgpt/usage'){
+          data={schemaVersion:1,backend:'chatgpt-usage',credentialId:q.credentialId,quotaState:'mapped',now:fixture.now/1000,ageSeconds:fixture.gptAge??70,
+            refreshing:false,error:null,chatgpt:{...(fixture.gptReading||{ok:false,error:'Optional fixture GPT quota not enrolled'}),
+              account:{label:'fixture-gpt',opencode_credential_id:q.credentialId,binding:'Operator mapping only; not independent identity verification.'}}};
+        }else if(u.pathname==='/api/claude/accounts'){
           data=env({available:true,selected:{label:'personal',identity:{email:'personal@fixture.invalid',plan:'Max 20×'}},
             accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:fixture.accountOperation});
         }else if(u.pathname==='/api/claude/account-switch'&&options.method==='POST'){
@@ -183,7 +190,7 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,coreProbe,seenLatest,quotaHalt,accountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,coreProbe,seenLatest,quotaHalt,accountsJS,gptAccountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -852,10 +859,12 @@
       chatgpt:{ok:true,plan:'promax',windows:[{label:'weekly',percent:39,resets_at:nowSeconds()+4.5*86400}],models:{'gpt-6-astra':{available:true,available_at:null}},
         limit_reached:false,stale:false,age_seconds:0,observed_at:nowSeconds()-70,notes:[],
         reset_credits:[{expires_at:nowSeconds()+8*86400+3600,granted_at:nowSeconds()-22*86400,title:'Rate limit reset'},
-          {expires_at:nowSeconds()+21*3600+40*60,granted_at:nowSeconds()-28*86400,title:'Rate limit reset'},{expires_at:nowSeconds()-60,granted_at:nowSeconds()-30*86400}]},claudeFrameLine:null};
+           {expires_at:nowSeconds()+21*3600+40*60,granted_at:nowSeconds()-28*86400,title:'Rate limit reset'},{expires_at:nowSeconds()-60,granted_at:nowSeconds()-30*86400}]},claudeFrameLine:null};
+    // GPT is read through its own native-account-bound controller, never the default /api/usage poll.
+    phoneFixture.gptReading={...phoneFixture.usage.chatgpt};
     const ctxBefore=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|');
     el('view-context').click();
-    await settle('context view: reads ['+JSON.stringify({ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads})+']',()=>phoneFixture.contextReads.length>=1&&el('context-managers').querySelector('.m-meter-percent')?.textContent==='41%'&&meters('claude').length===3&&meters('chatgpt').length===2);
+    await settle('context view: reads ['+JSON.stringify({ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads})+']',()=>phoneFixture.contextReads.length>=1&&el('context-managers').querySelector('.m-meter-percent')?.textContent==='41%'&&meters('claude').length===3&&el('chatgpt').querySelector('.account-quota-percent')?.textContent==='39% used');
     const managerLine=meters('context-managers')[0];
     check('Context opens its own view: one line per live or selected Manager with the desktop gauge, percent and current / allowed; no Send, control or reconnect',
       api.state.view==='context'&&!el('context').hidden&&el('chat-view').hidden&&el('programs').hidden&&el('extras').hidden&&
@@ -914,23 +923,25 @@
       w.clearTimeout(accountApi.state.timer);accountApi.state.pendingId=null;accountApi.state.operation=null;phoneFixture.accountOperation=null;
       w.sessionStorage.removeItem('pane_claude_account_switch_v1');personal.click();await accountApi.refresh();
     }
-    check('ChatGPT shows its weekly window and Astra availability; the reading’s age is a quiet footer',
-      meters('chatgpt')[0].querySelector('.m-meter-percent').textContent==='39%'&&meters('chatgpt')[0].querySelector('.m-meter-sub').textContent.endsWith(' · in 4d 12h')&&
-      meters('chatgpt')[1].querySelector('.m-meter-label').textContent==='gpt-6-astra'&&meters('chatgpt')[1].querySelector('.m-meter-sub').textContent==='available now'&&
-      meters('chatgpt')[1].querySelector('.m-dot-state').dataset.on==='true'&&el('chatgpt-plan').textContent==='promax'&&
+    const gptRoot=el('chatgpt-account'),gptApi=w.OCChatGPTAccounts.get(gptRoot),gptBanked=()=>gptRoot.querySelector('[data-gpt-banked]');
+    check('ChatGPT native account owner shows its own weekly window, Astra availability, plan and account-labelled age',
+      gptApi&&el('chatgpt').querySelector('.account-quota-percent').textContent==='39% used'&&
+      el('chatgpt').querySelector('.account-quota-reset').textContent.endsWith(' · in 4d 12h')&&
+      el('chatgpt').textContent.includes('gpt-6-astra · available')&&el('chatgpt-plan').textContent==='promax'&&
+      gptRoot.querySelector('[data-gpt-quota-status]').textContent.startsWith('Fixture GPT · read 2m ago')&&
       el('usage-status').textContent==='Updated 1 min ago'&&el('usage-status').parentNode.dataset.stale==='false');
     const stamp=s=>{const t=new w.Date(s*1000),two=n=>String(n).padStart(2,'0');
       return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][t.getDay()]+' '+two(t.getMonth()+1)+'-'+two(t.getDate())+' '+two(t.getHours())+':'+two(t.getMinutes());};
     const bankedText=()=>meters('banked').map(n=>n.querySelector('.m-meter-label').textContent+' '+n.querySelector('.m-meter-percent').textContent+' '+(n.dataset.flag||'-')).join('|');
     const bankedNotes=()=>[...el('banked').querySelectorAll('.m-note')].map(n=>n.textContent+(n.dataset.flag ? ' ['+n.dataset.flag+']' : '')).join('|');
     const bankedSubs=i=>[...meters('banked')[i].querySelectorAll('.m-meter-sub')].map(n=>n.textContent).join('|');
-    check('Banked resets: how many per source (Claude first, a grant’s count included), each one’s local expiry to the minute with a countdown, soonest first, an expired one dropped, one within 24 h flagged urgent, a Claude grant’s limits named ['+bankedNotes()+' · '+bankedText()+']',
-      bankedNotes()==='Claude (active account) · 2 available|ChatGPT · 2 available'&&
-      bankedText()==='2× '+stamp(nowSeconds()+3*86400+7200)+' in 3d 2h -|'+stamp(nowSeconds()+21*3600+40*60)+' in 21h 40m urgent|'+stamp(nowSeconds()+8*86400+3600)+' in 8d 1h -'&&
-      bankedSubs(0)==='clears 5-hour + weekly'&&
-      /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d-\d\d \d\d:\d\d$/.test(meters('banked')[1].querySelector('.m-meter-label').textContent)&&
-      meters('banked')[1].querySelector('.m-dot-state').dataset.on==='urgent'&&
-      bankedSubs(1)==='⚠ use it within 24 h or lose it'&&!meters('banked')[2].querySelector('.m-meter-sub'));
+    check('Banked resets stay provider/account-owned: default poll keeps Claude grant counts and cleared limits; GPT owner sorts its own grants, drops expired and marks within 24h urgent ['+bankedNotes()+' · '+bankedText()+']',
+      bankedNotes()==='Claude (active account) · 2 available'&&
+      bankedText()==='2× '+stamp(nowSeconds()+3*86400+7200)+' in 3d 2h -'&&bankedSubs(0)==='clears 5-hour + weekly'&&
+      gptBanked().textContent.includes('Banked resets · Fixture GPT')&&gptBanked().textContent.includes('2 available')&&
+      gptBanked().querySelectorAll('[data-urgent="true"]').length===1&&gptBanked().querySelector('[data-urgent="true"]').textContent.endsWith('in 21h 40m · use within 24h or lose it')&&
+      [...gptBanked().querySelectorAll('.account-quota-note')].at(-1).textContent.endsWith('in 8d 1h'));
+    const gptBeforeDefault=[el('chatgpt').textContent,el('chatgpt-plan').textContent,gptBanked().textContent].join('|');
     phoneFixture.usage={...phoneFixture.usage,ageSeconds:900,error:'usage tool exited 1 without a JSON reading',chatgptAgeSeconds:10800,
       claude:{ok:false,error:'usage endpoint: HTTP 500'},claudeFrameLine:'5h 41% · 7d 45%',
       chatgpt:{...phoneFixture.usage.chatgpt,ok:false,stale:true,error:'usage endpoint returned no rate-limit object',age_seconds:10730,
@@ -940,16 +951,17 @@
     phoneFixture.accountUsage.personal={ok:false,account:{label:'personal'},error:'usage endpoint: HTTP 500'};
     el('account').querySelector('[data-account-refresh]').click();
     el('usage-refresh').click();await settle('usage refresh',()=>phoneFixture.usageReads.length===usageReads+1&&el('claude').textContent.includes('HTTP 500'));
-    check('a failed account quota stays explicitly unavailable, never another account or an unlabelled host-frame fallback; GPT keeps its stale snapshot',
+    check('a failed Claude quota stays unavailable, and the stale/default GPT poll cannot overwrite viewed-account quota, plan or banked resets',
       phoneFixture.usageReads.at(-1)==='?refresh=1'&&el('usage-status').parentNode.dataset.stale==='true'&&
       el('usage-status').textContent==='Reading is 15 min old · last refresh failed: usage tool exited 1 without a JSON reading'&&
       el('claude').textContent==='Quota unavailable: usage endpoint: HTTP 500'&&!el('claude').textContent.includes('41%')&&
-      el('chatgpt').querySelector('.m-note[data-flag=warn]')?.textContent==='Stale: last reading 3 h ago · current reading unavailable: usage endpoint returned no rate-limit object'&&
-      meters('chatgpt')[0].dataset.flag==='stale'&&meters('chatgpt')[0].querySelector('.m-meter-sub').textContent.startsWith('recorded reset ')&&
-      meters('chatgpt')[1].querySelector('.m-meter-sub').textContent==='historical availability only');
-    check('a stale reading’s banked resets stay listed, marked as of the last reading; a failed Claude reading leaves its resets unknown ['+bankedNotes()+']',
-      bankedNotes()==='Claude (active account): banked resets unknown · usage endpoint: HTTP 500 [error]|ChatGPT · 2 available · as of the last reading [warn]'&&
-      meters('banked').length===2&&meters('banked')[0].dataset.flag==='urgent'&&meters('banked')[1].dataset.flag==='stale');
+      [el('chatgpt').textContent,el('chatgpt-plan').textContent,gptBanked().textContent].join('|')===gptBeforeDefault);
+    phoneFixture.gptAge=10800;phoneFixture.gptReading={...phoneFixture.gptReading,ok:false,stale:true,error:'account-bound provider read failed'};
+    await gptApi.refresh();await until(()=>!gptApi.snapshot().quotaBusy);
+    check('only an account-bound GPT read marks its retained quotas, availability and banked grants historical; failed Claude resets stay unknown ['+bankedNotes()+']',
+      el('chatgpt').dataset.stale==='true'&&el('chatgpt').textContent.includes('STALE / historical reading')&&
+      el('chatgpt').textContent.includes('historical availability: available')&&gptBanked().textContent.includes('2 available · as of the historical reading')&&
+      bankedNotes()==='Claude (active account): banked resets unknown · usage endpoint: HTTP 500 [error]'&&meters('banked').length===0);
     phoneFixture.accountUsage.personal={ok:false,stale:true,account:{label:'personal'},rate_limited:true,
       retry_at:nowSeconds()+600,note:'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
       observed_at:nowSeconds()-700,age_seconds:700,
@@ -966,24 +978,27 @@
     const claudeOk={ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[]};
     phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:null,reset_credits_error:'refused for this client (ineligible_reason: surface)'},
       chatgpt:{...phoneFixture.usage.chatgpt,ok:true,stale:false,reset_credits:null}};
-    el('usage-refresh').click();await settle('banked resets unreadable',()=>bankedNotes().includes('ChatGPT: banked resets could not be read'));
+    phoneFixture.gptAge=70;phoneFixture.gptReading={...phoneFixture.gptReading,ok:true,stale:false,error:null,reset_credits:null};
+    await gptApi.refresh();await until(()=>!gptApi.snapshot().quotaBusy);
+    el('usage-refresh').click();await settle('banked resets unreadable',()=>bankedNotes().includes('refused for this client'));
     check('a failed banked-reset read says so, with its reason, never zero ['+bankedNotes()+']',
-      bankedNotes()==='Claude (active account): banked resets could not be read · refused for this client (ineligible_reason: surface) [error]|ChatGPT: banked resets could not be read [error]'&&
-      meters('banked').length===0);
+      bankedNotes()==='Claude (active account): banked resets could not be read · refused for this client (ineligible_reason: surface) [error]'&&
+      meters('banked').length===0&&gptBanked().textContent.includes('Banked resets unknown · not a verified zero'));
     phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:[{expires_at:nowSeconds()+5*3600,granted_at:null,title:'Thanks',count:1,
       clears:['seven_day'],usable_now:false,paused:true}]},chatgpt:{...phoneFixture.usage.chatgpt,reset_credits:[]}};
+    phoneFixture.gptReading={...phoneFixture.gptReading,reset_credits:[]};await gptApi.refresh();await until(()=>!gptApi.snapshot().quotaBusy);
     el('usage-refresh').click();await settle('a Claude grant within 24 h',()=>bankedNotes().startsWith('Claude (active account) · 1 available'));
     check('a Claude grant within 24 h turns red with the limits it clears and that it is held but not usable now; an empty list is none banked ['+bankedNotes()+' · '+bankedText()+']',
-      bankedNotes()==='Claude (active account) · 1 available|ChatGPT · none banked'&&bankedText()===stamp(nowSeconds()+5*3600)+' in 5h urgent'&&
+      bankedNotes()==='Claude (active account) · 1 available'&&gptBanked().textContent.includes('none banked')&&bankedText()===stamp(nowSeconds()+5*3600)+' in 5h urgent'&&
       bankedSubs(0)==='⚠ use it within 24 h or lose it|clears weekly|held · not usable right now');
     phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:[]}};
     el('usage-refresh').click();await settle('a verified Claude zero',()=>bankedNotes().startsWith('Claude (active account) · none banked'));
-    check('a verified Claude zero (no grant) reads none banked, not an error',bankedNotes()==='Claude (active account) · none banked|ChatGPT · none banked'&&meters('banked').length===0);
+    check('a verified Claude zero (no grant) reads none banked, not an error',bankedNotes()==='Claude (active account) · none banked'&&meters('banked').length===0);
     phoneFixture.usage={...phoneFixture.usage,claude:{ok:false,rate_limited:true,retry_at:nowSeconds()+600,
       note:'Claude quota refresh is waiting for the provider\'s retry time. No reading yet.'}};
     el('usage-refresh').click();await settle('quiet 429 with no last good',()=>bankedNotes().includes('banked resets not read yet'));
     check('a 429 with no last-good banked list is a quiet note with the provider retry gate, never a verified zero ['+bankedNotes()+']',
-      bankedNotes()==='Claude (active account): banked resets not read yet — Claude quota refresh is waiting for the provider\'s retry time. No reading yet. · next read in 10m|ChatGPT · none banked'&&
+      bankedNotes()==='Claude (active account): banked resets not read yet — Claude quota refresh is waiting for the provider\'s retry time. No reading yet. · next read in 10m'&&
       !el('banked').querySelector('.m-note[data-flag=error]')&&meters('banked').length===0);
     phoneFixture.usage={...phoneFixture.usage,claude:{...claudeOk,reset_credits:null,
       reset_credits_rate_limited:true,reset_credits_retry_at:nowSeconds()+600,
@@ -1002,7 +1017,7 @@
     el('usage-refresh').click();await settle('banked list age',()=>bankedNotes().includes('banked list read 30 min ago')&&
       !bankedNotes().includes('as of the last reading')&&!bankedNotes().includes('next read in'));
     check('a banked list from the provider’s 1 h cache names its own read age, never the quota reading’s ['+bankedNotes()+']',
-      bankedNotes()==='Claude (active account) · none banked · banked list read 30 min ago|ChatGPT · none banked');
+      bankedNotes()==='Claude (active account) · none banked · banked list read 30 min ago');
     phoneFixture.readouts[A.executionId]={state:'unavailable',reason:'no matching-generation host call and the generation cutoff is unknown'};
     phoneFixture.now+=11000;await api.readContexts();
     check('a newer unknown read keeps the last measured figure, marked as last known (the desktop gauge’s rule)',
@@ -1546,7 +1561,7 @@
     phoneFixture.failStorage=(method,key)=>method==='set'&&key===interruptSlot;await api.interrupt();phoneFixture.failStorage=null;
     check('failed journal readback makes no unjournaled Interrupt and says not submitted',interruptCount()===interruptedBefore&&el('status').textContent.startsWith('Interrupt not submitted:')&&box.value===keptDraft);
     phoneFixture.live=idle();await api.observeState();
-    check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/usage')||url==='https://openrouter.ai/api/v1/chat/completions'));
+    check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url==='https://openrouter.ai/api/v1/chat/completions'));
     // ---- iPad Mini (744×1133): the existing growing editor, unchanged — even with a keyboard-height visual viewport under
     // 500 px, because the rule is the LAYOUT viewport's smaller dimension, not the keyboard's height.
     frame.style.width='744px';frame.style.height='1133px';await mount();
@@ -1561,7 +1576,7 @@
       Math.abs(padKeyboard-padGrown)<=1&&d.body.dataset.thumb==='on'&&w.getComputedStyle(el('page')).position==='fixed');
     box.blur();phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));await sleep(20);
     check('the iPad pass kept its inert transports and no uncaught errors',phoneFixture.errors.length===0&&
-      phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/usage')||url==='https://openrouter.ai/api/v1/chat/completions'));
+      phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url==='https://openrouter.ai/api/v1/chat/completions'));
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.every(x=>x.passed));

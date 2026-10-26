@@ -1920,6 +1920,122 @@ title did not already show it.
   the other changed meanwhile (`sync` in `view-history.js`, `resume` in `glimpse.js`) and renders its current entry.
 - A page reload starts on 💬; the history survives it.
 
+### ChatGPT accounts: view quota and switch new OpenCode requests
+
+**Desktop header → Quota & switching · GPT**, and **phone → Context → ChatGPT**, show the saved
+OpenAI connections using their actual native labels, not assumed Personal/Work identities. Tap a
+name to **view only**: quota windows, model availability, reset times, age/provenance and banked
+resets belong to that viewed login. The blue choice is the view; the green ring and **GPT · active**
+come from OpenCode's current public integration list. Unknown or stale quota is labelled, a passed
+reset becomes **?**, and an unmapped native login never borrows the default Codex login's quota.
+**Refresh quota / active** is a deliberate read; it never selects. A missing or broken optional quota
+mapping does **not** disable a valid saved-native Switch.
+
+Only the separate **Switch to ‹saved label›** selects that login. No additional confirmation,
+OpenCode/Claude/proxy restart, quiet-fleet wait, Manager resume or unrelated-work halt is involved.
+New OpenCode requests resolve the new saved login. **An already captured in-flight request,
+including its proxy retries, keeps its old Authorization**; it has not migrated. Recovering a
+confirmed stuck old-login request is a separate exact-session operator action (runbook [ap:D8NOYW]),
+not part of this switch.
+
+The pane strictly resolves the requested ID against fresh **saved OpenAI** entries, calls native
+`Credential.activate` once (`opencode auth switch openai EXACT_SAVED_ID` is the CLI equivalent),
+then verifies the actual active ID through public `GET /api/integration`. A 204 alone is not success.
+Pending, confirmed, failed, conflict/changed and uncertain outcomes stay visible. Lost replies and
+reloads **read the same caller-ID receipt**, never replay selection. A historical confirmed receipt
+does not move the active badge after a later CLI/device switch. If the active login changed since
+the view, no different selection is blindly replayed: review the fresh login and deliberately Switch
+again. Native activation has no compare-and-set/epoch, so an external CLI race cannot be atomically
+excluded; readback mismatch/unknown is reported, not called success. Failures never trigger a
+rollback selection or restart.
+
+#### One-time operator enrollment (not performed by the app)
+
+One saved login is still useful; the UI explains how to add another rather than inventing it.
+In WSL, Dan runs:
+
+```bash
+opencode auth login openai --method chatgpt-token-sharing  # Sign in with ChatGPT; approve the intended subscription
+opencode auth list --format json                        # public labels / opaque saved IDs; first OpenAI connection is active
+```
+
+Keep the first login saved—no logout or credential copying. There is no `--label` login flag; native
+labels may be `OpenAI`, `OpenAI 2`, etc. Enrollment can select the newly created login, so reread the
+actual active ID and choose the intended one. This is the native operator browser flow, not a new app
+login flow. No native secret-list endpoint or token store is read by these controls.
+
+**Optional quota enrollment is separate.** Install Codex CLI/on PATH if needed (official package:
+`npm install -g @openai/codex`). Use a different file-backed `CODEX_HOME` for each intended login;
+set `cli_auth_credentials_store = "file"` in each home's `config.toml`, then approve the matching
+subscription in each Codex browser login:
+
+```bash
+CODEX_HOME="$HOME/.codex-account-a" codex login
+CODEX_HOME="$HOME/.codex-account-b" codex login
+```
+
+Do not infer identity from the existence of `~/.codex/auth.json`; reuse that home only after identifying
+its login. Never copy OpenCode credentials. Do not race a native Codex login/logout against a reader
+renewing that same home's credentials. Create the secret-free mapping
+`~/.config/opencode-companion/chatgpt-accounts.json`, replacing these example labels/paths/IDs:
+
+```json
+{
+  "quota-a": {"codex_home": "/home/daniel347x/.codex-account-a", "opencode_credential_id": "ACTUAL_SAVED_ID_A"},
+  "quota-b": {"codex_home": "/home/daniel347x/.codex-account-b", "opencode_credential_id": "ACTUAL_SAVED_ID_B"}
+}
+```
+
+The binding is operator-supplied, **not an independent cross-client provider-identity check**. Check
+the intended browser approvals once. `bash scripts/oc.sh usage --provider chatgpt --list-accounts --json`
+lists quota enrollments **and** the separate public native inventory; `--account quota-a --json` or
+`--account quota-b --json` reads only that quota binding, without selection. With no mapping, the
+default `/api/usage` retains legacy Codex quota explicitly **UNVERIFIED against OpenCode**; it is not
+shown as a selected native account's quota. Native controls work before any of this optional setup.
+
+#### Reusable GPT route/controller contract
+
+All GPT routes use the unchanged `_claude_origin` loopback / configured HTTPS Tailscale Serve policy,
+with OpenCode service authentication kept server-side. `/oc/*` stays remote-blocked. Inputs are
+fixed IDs, never provider/URL/argv/path overrides:
+
+- `GET /api/chatgpt/accounts` (no query): `{schemaVersion:1, backend:"chatgpt-accounts", available,
+  accounts:[{id,label,method,active,quota:{state,label,authPresent}}], active:{known,credential_id,
+  credential_label,detail}, mapping,error,operation}`. `quota.state` is mapped/missing/invalid/unmapped;
+  mapping failure never removes a saved-native row. Only `active.known` plus its actual ID determines
+  active badges; array order is native order, not alphabetic.
+- `POST /api/chatgpt/account-switch`: exactly `{schemaVersion:1, backend:"chatgpt", credentialId,
+  operationId, expectedActiveCredentialId:ID|null}`. The intent (target + expected prior ID) is immutable
+  for that caller ID. Returns the account envelope with its receipt, 202 while pending/attempting,
+  200 after a terminal outcome. Changed intent under the same ID is 409, not another activation.
+- `GET /api/chatgpt/account-switch[?operationId=…]`: fresh account truth plus that historical receipt
+  (or null), never a mutation. Receipt fields include `id,credentialId,label,phase,detail,attempted,
+  startedAt,updatedAt,finishedAt,activeAtFinish`; phases end in confirmed/failed/changed/conflict/uncertain.
+  Native has no idempotency receipt: the pane's private SQLite journal records attempts/outcomes only,
+  never a second selector. After a pane crash an abandoned pending intent becomes uncertain, not replayed.
+- `GET /api/chatgpt/usage?credentialId=ID[&refresh=1]`: `{schemaVersion:1,backend:"chatgpt-usage",
+  credentialId,quotaState,now,observedAt,ageSeconds,refreshing,retryAt,error,chatgpt}`. The existing
+  `ChatGptUsage`/`UsageReadings` owners share default-active and named caches by full native/mapping/home
+  binding, check remaps before/after asynchronous reads and recheck active selection before default
+  publication. Provider age is retained; private paths, account/cache hashes and token metadata are not
+  browser fields. Named GPT reads never touch Claude or another GPT account. Existing Claude
+  `/api/usage?account=personal|work` meanings and independent caches/backoff are unchanged.
+
+`static/chatgpt-accounts.js` auto-mounts `[data-chatgpt-accounts]`; `window.OCChatGPTAccounts.mount/get(root)`
+returns `refresh(forceQuota=false)`, `viewAccount(id)`, `readQuota(id,force=false)`, `switchAccount()`,
+`paintQuota()` and a diagnostic `snapshot()`. The provider-specific controller shares quota CSS, not
+Claude's wait/restart/Cancel machinery. Its browser intent key is `pane_chatgpt_account_switch_v1`;
+the provider-scoped document event is `oc-chatgpt-account-switch` (`detail.provider:"openai"`), never
+Claude's reconnect event. On the phone this owner alone paints GPT quota, plan and banked captions:
+late default `/api/usage` polls cannot overwrite the viewed account. Generic OpenCode Managers/Send/
+Refine/model controls remain a separate integration, reusable through these fixed account contracts.
+
+**Activation after integration:** one guarded **pane-only** `transcription-pane/start.sh restart`, then
+reload desktop and phone. No OpenCode/proxy/Claude restart is needed to select accounts. Operator
+acceptance still needs the real second login/mapping if desired, desktop and physical phone/Tailscale
+viewing, A → B → A actual active-ID checks and a short new call per login. Offline fixtures do not prove
+real credentials, quota binding, billing or physical-phone behavior.
+
 ### Remote Claude access through Tailscale Serve (optional; OFF by default)
 
 The pane still binds only to `127.0.0.1:9911`. To reach its guarded Claude APIs, `/sessions`
@@ -2195,9 +2311,10 @@ while hidden; meanwhile the phone page polls only Send receipts and controls, as
 (e.g. `412K / 1M`) for every live Manager and the selected one (marked), then Dan's
 subscription allotments: Claude Max's five-hour, weekly and Fable weekly windows (with Fable's
 share of the weekly total) and ChatGPT's windows and model availability (Astra), each with its
-percent and when it resets. **Banked resets** follows: per source (Claude, then ChatGPT/Codex; each
-reading's `reset_credits`: Anthropic's limit resets from `/api/oauth/usage?cedar_ember=1`, sent with
-Claude Code's CLI User-Agent, and `wham/rate-limit-reset-credits`), how many are available and one
+percent and when it resets. ChatGPT's own account-labelled block also owns its viewed login's banked
+resets; the separate **Banked resets** section is Claude's active account. Each
+reading's `reset_credits` (Anthropic's limit resets from `/api/oauth/usage?cedar_ember=1`, sent with
+Claude Code's CLI User-Agent, and GPT's `wham/rate-limit-reset-credits`) shows how many are available and one
 line each, soonest first, with its expiry in the phone's local time to the minute (`Thu 10-22
 15:24`) and a countdown (`in 21h 40m`); one expiring within 24 h turns red with *use it within
 24 h or lose it*. A Claude grant also names what it clears (`clears 5-hour + weekly`), its count
@@ -2206,13 +2323,15 @@ so, with its reason (never zero): for Claude, only `no_grant` is a verified *non
 `surface` refusal or a missing block is *could not be read*. A stale reading's list is marked *as
 of the last reading*, and a list from the provider's 1 h banked-reset cache names its own read age;
 a 429 with no list yet is a quiet *not read yet* note with the provider's retry time, never a
-verified zero. Sources are `BANKED_SOURCES` in `m.js`. A Manager's figure is the desktop's own `contextReadout` (the last
+verified zero. Claude's source is `BANKED_SOURCES` in `m.js`; GPT's viewed-account list is in
+`chatgpt-accounts.js`. A Manager's figure is the desktop's own `contextReadout` (the last
 completed model call, never a guess); the view reads it every 10 s from an exact-execution
 `/api/claude/events` page that starts past the last row, so no rows travel, and the open
 conversation's own pages keep the selected Manager's figure fresh. A newer unknown read keeps the
-last measured figure, marked as such. The allotments come from read-only **`GET /api/usage`**,
+last measured figure, marked as such. Active-Claude allotments come from read-only **`GET /api/usage`**;
+the GPT control reads **`GET /api/chatgpt/usage?credentialId=…`** for the viewed native login,
 under the same origin policy as `/m`: each Claude login has one cached reading (the active label's
-default view and its named view share it) beside an independent GPT cache, refreshed single-flight
+default view and its named view share it) beside independent GPT binding caches, refreshed single-flight
 in the background (an ordinary poll after 2 minutes; an explicit **Refresh** after 30 seconds and only
 outside a provider's retry time; never more often than every 30 seconds, failures included), so the
 page never hammers the providers. Opening Context or toggling an account only reads that cache; it
@@ -2556,6 +2675,14 @@ OFF or foreign headers, plus each provider cache's single-flight, gap and provid
 forced read included), the roster of two independent provider reads, and the provider age riding beside
 the pane age; `test_opencode_conversation_api.py`
 checks the OpenCode tool-record against the desktop inspector's own reading of the same bytes.
+`test_pane_chatgpt_switch.py` covers the native GPT adapter and immutable receipts, including process-lock
+serialization, lost replies/reload, external selection, fixed saved-provider resolution and actual-wire
+loopback/Serve/schema guards. `test_pane_chatgpt_usage.py` covers native/mapping/home-bound caches,
+late/remapped answers, current-active versus viewed provenance, unknown/legacy readings and independent
+single-flight/refresh/backoff. `scripts/test_chatgpt_accounts.py` covers the public native/mapping reader;
+`chatgpt-accounts.test.cjs` covers the real controller. The focused `--suite chatgpt-accounts` browser
+check loads real desktop and phone markup/controller/CSS at 1400/420 and 390/375 px, including view-only,
+unmapped Switch, pending/lost/reload outcomes and default-poll isolation. No fixture activates a real login.
 `test_pane_accounts.py` covers the Claude account switch offline: the CLI status normalization (labels,
 epoch and the public identity only — never a login folder path or a token), the one durable operation's
 phases (waiting → switching → active, a refusal that leaves the account alone, a failure after the signal),

@@ -101,3 +101,15 @@ test('narrow rows give up the bracketed time first (short, then gone), then the 
   assert.deepEqual(order,[...order].sort((a,b)=>b-a));
   assert.equal(new Set(order).size,4);
 });
+
+test('GPT hover identifies the native login and configured quota label without treating legacy Codex as active proof',()=>{
+  const u=reading();u.chatgpt.account={label:'quota-b',opencode_credential_id:'cred_b',active_credential_label:'OpenAI second ☀',
+    binding:'operator-configured Codex → native ID; not an independent provider-identity check'};
+  const current=quotaGauges(u,NOW).find(g=>g.provider==='chatgpt');
+  assert.match(current.title,/Native login: OpenAI second ☀ · quota label: quota-b/);
+  assert.match(current.title,/not an independent provider-identity check/);
+  u.chatgpt.windows[0].resets_at=NOW-1;
+  assert.match(quotaGauges(u,NOW).find(g=>g.provider==='chatgpt').title,/Native login: OpenAI second/);
+  u.chatgpt.account={label:null,opencode_credential_id:null,binding:'default Codex login; UNVERIFIED'};
+  assert.match(quotaGauges(u,NOW).find(g=>g.provider==='chatgpt').title,/Default Codex quota · UNVERIFIED against the active OpenCode subscription/);
+});

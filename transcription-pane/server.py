@@ -53,6 +53,7 @@ import os
 import pathlib
 import re
 import stat
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -74,6 +75,8 @@ from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view o
 from claude_live import ClaudeFacade  # noqa: E402
 from claude_glance import ClaudeGlance  # noqa: E402
 import claude_accounts  # noqa: E402  (the one durable account-switch operation)
+import chatgpt_accounts  # noqa: E402  (public native inventory and optional quota bindings)
+from chatgpt_switch import ChatGptSwitch  # noqa: E402  (receipts around native activation, not a selector)
 import claude_launch  # noqa: E402
 from opencode_programs import OpenCodePrograms  # noqa: E402
 from opencode_conversation import OpenCodeConversation, PROVIDER_FIELDS, safe_ref  # noqa: E402
@@ -100,7 +103,8 @@ FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
 # Requests a pane-server restart would cut off mid-way (start.sh restart waits until none runs).
 MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/claude/reconnect",
-                  "/api/claude/launch-manager", "/api/claude/account-switch", "/api/claude/resolve-incident")
+                  "/api/claude/launch-manager", "/api/claude/account-switch", "/api/claude/resolve-incident",
+                  "/api/chatgpt/account-switch")
 
 
 # @beacon[
@@ -251,30 +255,86 @@ def _usage_script(*args):
 #   id=opc-pane@ChatGptUsage,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The ChatGPT half of /api/usage: its own oc_usage --provider chatgpt --json cache beside the Claude account caches, so a Claude backoff or failure never holds GPT back and a GPT refresh never reads Claude; the private account key is dropped before anything publishes.,
+#   comment=One ChatGPT binding's bounded quota cache using the existing named/default Codex reader; checks mapping before and after async reads and publishes only browser-safe quota/provenance. No foreign late answer paths or private cache keys; GPT reads never touch Claude.,
 # ]
 class ChatGptUsage(ReadingCache):
-    def __init__(self, run=None, clock=time.time, start=None):
+    def __init__(self, run=None, clock=time.time, start=None, account=None, binding_reader=None, binding_key=None):
         super().__init__(clock=clock, start=start)
         self.run = run  # an injected reading (tests); production runs the CLI below
+        self.account, self.binding_reader, self.binding_key = account, binding_reader, binding_key
+
+    @staticmethod
+    def public_reading(reading):
+        """Positive projection: quota fields only, never a Codex path/token/cache identity."""
+        fields = ('ok', 'plan', 'limit_reached', 'source', 'observed_at', 'age_seconds', 'stale',
+                  'error', 'notes', 'note', 'rate_limited', 'retry_at', 'reset_credits_stale',
+                  'reset_credits_observed_at', 'reset_credits_age_seconds', 'reset_credits_retry_at',
+                  'reset_credits_rate_limited', 'reset_credits_note', 'reset_credits_error')
+        def text(value):
+            # CLI errors can name a local auth/registry file. Those paths are operator-only.
+            if isinstance(value, str):
+                return re.sub(r'(?<!\w)(?:/(?:home|mnt|tmp|var|root|Users)/[^\s;,)]+|[A-Za-z]:[\\/][^\s;,)]+)', '[local path]', value)
+            if isinstance(value, list):
+                return [text(v) for v in value if isinstance(v, str)]
+            return value if value is None or isinstance(value, (bool, int, float)) else None
+        result = {k: text(reading[k]) for k in fields if k in reading}
+        result['windows'] = [{k: text(w[k]) for k in ('label', 'percent', 'resets_at') if k in w}
+                             for w in reading.get('windows', []) if isinstance(w, dict)]
+        result['models'] = {name: {k: text(m[k]) for k in ('available', 'available_at') if k in m}
+                            for name, m in (reading.get('models') or {}).items() if isinstance(m, dict)}
+        credits = reading.get('reset_credits')
+        result['reset_credits'] = ([{k: text(c[k]) for k in ('expires_at', 'granted_at', 'title') if k in c}
+                                    for c in credits if isinstance(c, dict)] if isinstance(credits, list) else None)
+        marker = reading.get('account')
+        if isinstance(marker, dict):
+            result['account'] = {k: marker.get(k) for k in ('label', 'opencode_credential_id', 'active',
+                                                          'active_credential_id', 'active_credential_label', 'active_label')}
+            result['account']['binding'] = ('operator-configured Codex → native ID; not an independent provider-identity check'
+                                            if marker.get('opencode_credential_id') else 'default Codex login; UNVERIFIED against OpenCode')
+        return result
+
+    def _binding_valid(self):
+        if self.binding_reader is None:
+            return True
+        try:
+            return self.binding_reader() == self.binding_key
+        except Exception:
+            return False
 
     def _refresh(self, force=False):
         try:
-            data = self.run() if self.run is not None else _usage_script('--provider', 'chatgpt')
+            if not self._binding_valid():
+                return
+            args = ['--provider', 'chatgpt'] + (['--account', self.account.label] if self.account else [])
+            data = self.run() if self.run is not None else _usage_script(*args)
             if not isinstance(data, dict) or not isinstance(data.get('chatgpt'), dict):
                 raise RuntimeError("usage tool returned an unexpected reading")
             reading = copy.deepcopy(data['chatgpt'])
             if not isinstance(reading.get('ok'), bool):
                 raise RuntimeError("usage tool returned an unexpected reading")
-            self._publish({k: v for k, v in reading.items() if k != 'account_key'})
+            if not self._binding_valid():
+                return  # remapped while the provider was reading: not this binding's answer
+            if self.account and (reading.get('ok') or reading.get('stale')):
+                marker = reading.get('account') or {}
+                if (marker.get('label') != self.account.label
+                        or marker.get('opencode_credential_id') != self.account.credential_id
+                        or marker.get('codex_home') != str(self.account.codex_home)
+                        or reading.get('cache_tag', self.account.cache_tag) != self.account.cache_tag):
+                    raise RuntimeError('quota reader returned another binding; reading not published')
+            self._publish(self.public_reading(reading))
         except Exception as error:  # noqa: BLE001 — the last good reading stays, with the failure beside it
             with self.lock:
-                self.error = (str(error) or type(error).__name__)[:300]
+                self.error = self.public_reading({'error': str(error) or type(error).__name__})['error'][:300]
         finally:
             with self.lock:
                 self.refreshing = False
 
     def snapshot_body(self, force=False):
+        if not self._binding_valid():
+            with self.lock:
+                self.reading, self.observed_at, self.error, self.retry_at = None, None, 'Quota binding changed; read accounts again.', None
+            return {'now': self.clock(), 'ageSeconds': None, 'observedAt': None, 'error': self.error,
+                    'refreshing': False, 'retryAt': None, 'chatgpt': None}
         body = self._body(force)
         reading = body.pop("reading")
         return {**body, "chatgpt": reading}
@@ -378,7 +438,7 @@ class AccountUsage(ReadingCache):
 #   id=opc-pane@UsageReadings,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The pane's usage facade: one Claude cache per login — the default view and a named view of the same active label share it — beside an independent ChatGPT cache; the default answer composes the active Claude reading with GPT, a named answer is that label's Claude reading alone, and no route reads either provider without the bounded cache admitting it.,
+#   comment=The usage facade shares active/named caches per Claude login and per native GPT quota binding; GPT named reads never select or read Claude and optional mapping failures stay unknown. Active GPT publication rechecks native selection; the separate legacy Codex reading remains UNVERIFIED.,
 # ]
 class UsageReadings:
     FRESH_SECONDS = ReadingCache.FRESH_SECONDS
@@ -387,7 +447,8 @@ class UsageReadings:
     SCRIPT = ReadingCache.SCRIPT
 
     def __init__(self, run=None, clock=time.time, start=None, account_reader=None, run_account=None,
-                 label_reader=None, run_chatgpt=None):
+                  label_reader=None, run_chatgpt=None, chatgpt_registry_reader=None, chatgpt_native_reader=None,
+                  run_chatgpt_account=None):
         from claude_headless.accounts import selected_account
         self.clock, self.start = clock, start
         self.account_reader = account_reader or selected_account
@@ -396,6 +457,76 @@ class UsageReadings:
         self.named, self.lock = {}, threading.Lock()
         self.selected = AccountUsage(run, self.account_reader, clock=clock, start=start)
         self.chatgpt = ChatGptUsage(run_chatgpt, clock=clock, start=start)
+        self.gpt_registry = chatgpt_registry_reader or chatgpt_accounts.load_registry
+        self.gpt_native = chatgpt_native_reader or chatgpt_accounts.native_inventory
+        self.run_gpt_account, self.run_gpt = run_chatgpt_account, run_chatgpt
+        self.gpt_caches = {}
+        # Existing injected default-cache tests need no native service. Production always
+        # resolves the native/mapping identity before serving the active GPT reading.
+        self.managed_gpt = run_chatgpt is None or chatgpt_native_reader is not None
+
+    def chatgpt_snapshot(self, credential_id=None, force=False):
+        """One saved native account's quota (or the active/default view), never a selection."""
+        if not self.managed_gpt and credential_id is None:
+            return {'schemaVersion': 1, 'backend': 'chatgpt-usage', **self.chatgpt.snapshot_body(force)}
+        native = self.gpt_native()
+        active = native['active']
+        selected_id = active.get('credential_id') if active['known'] else None
+        target = credential_id if credential_id is not None else selected_id
+
+        def unknown(detail, state='unknown'):
+            return {'schemaVersion': 1, 'backend': 'chatgpt-usage', 'credentialId': target,
+                    'now': self.clock(), 'observedAt': None, 'ageSeconds': None, 'refreshing': False,
+                    'retryAt': None, 'error': None, 'quotaState': state,
+                    'chatgpt': {'ok': False, 'error': detail, 'account': {'opencode_credential_id': target,
+                                'label': None, 'binding': 'quota unknown; native selection is independent'}}}
+
+        if credential_id is not None and not any(r['id'] == credential_id for r in native['accounts']):
+            if not native['available']:
+                return unknown(native.get('error') or 'Native account inventory unavailable')
+            raise ReaderError(400, 'account', 'credentialId is not a saved OpenAI connection')
+        try:
+            registry = self.gpt_registry()
+        except chatgpt_accounts.RegistryError:
+            return unknown('Optional ChatGPT quota mapping is invalid; native switching is still available.', 'invalid')
+        account = next((a for a in (registry or {}).values() if a.credential_id == target), None) if target else None
+        if account is None and (credential_id is not None or registry is not None):
+            return unknown('No Codex quota binding for this saved login. Native switching does not require one.', 'unmapped')
+        if account:
+            key = ('mapped', account.cache_tag)
+            def binding_reader():
+                current = (self.gpt_registry() or {}).get(account.label)
+                return ('mapped', current.cache_tag) if current else None
+            run = (lambda: self.run_gpt_account(account.label)) if self.run_gpt_account else None
+        else:
+            # Legacy Codex quota is NOT evidence about the active subscription. Bind even
+            # that cache to native active metadata, so an old answer cannot cross a switch.
+            key = ('legacy', selected_id)
+            def binding_reader():
+                if self.gpt_registry() is not None:
+                    return None
+                current = self.gpt_native()['active']
+                return ('legacy', current.get('credential_id') if current['known'] else None)
+            run = self.run_gpt
+        with self.lock:
+            cache = self.gpt_caches.get(key)
+            if cache is None:
+                cache = ChatGptUsage(run, clock=self.clock, start=self.start, account=account,
+                                     binding_reader=binding_reader, binding_key=key)
+                self.gpt_caches[key] = cache
+        body = cache.snapshot_body(force)
+        current_active = self.gpt_native()['active']
+        if credential_id is None and (active.get('known'), selected_id) != (current_active.get('known'), current_active.get('credential_id')):
+            return unknown('Active OpenAI login changed during this read; reading it again, not showing the old account.')
+        reading = body.get('chatgpt')
+        if isinstance(reading, dict) and account:
+            reading['account'] = {'label': account.label, 'opencode_credential_id': account.credential_id,
+                                 'active': account.credential_id == current_active['credential_id'] if current_active['known'] else None,
+                                 'active_credential_id': current_active.get('credential_id'),
+                                 'active_credential_label': current_active.get('credential_label'),
+                                 'binding': 'operator-configured Codex → native ID; not an independent provider-identity check'}
+        return {'schemaVersion': 1, 'backend': 'chatgpt-usage', 'credentialId': target,
+                'quotaState': 'mapped' if account else 'unverified', **body}
 
     @staticmethod
     def _resolve_label(label):
@@ -435,7 +566,7 @@ class UsageReadings:
         cache = self._account(label) if label in claude_accounts.LABELS else self.selected
         cache.check_selected(selected)  # a login change drops its reading before anything is shown
         claude_body = cache.snapshot_body(force=force)
-        gpt_body = self.chatgpt.snapshot_body(force=force)
+        gpt_body = self.chatgpt_snapshot(force=force)
         claude = claude_body.pop('claude', None)
         gpt = gpt_body.pop('chatgpt', None)
         status = ('ready' if claude is not None or gpt is not None else
@@ -456,6 +587,7 @@ class UsageReadings:
 
 _usage = UsageReadings()
 _accounts_switch = claude_accounts.AccountSwitch()  # the one durable Claude account-switch operation
+_chatgpt_switch = ChatGptSwitch()  # native activation only; no host/restart machinery
 
 
 def configured_claude_reader():
@@ -2054,6 +2186,60 @@ class Handler(BaseHTTPRequestHandler):
         raise ReaderError(405, 'method', 'wrong account route method')
 
     # @beacon[
+    #   id=opc-pane@Handler._chatgpt_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Fixed OpenAI saved-account inventory quota and explicit native switch routes under the unchanged loopback/Serve guard; strict IDs and immutable intent only no arbitrary provider URL CLI or credentials. Lost replies query receipts without replay.,
+    # ]
+    def _chatgpt_route(self, path, query):
+        try:
+            self._claude_origin()
+            switch = getattr(self.server, 'chatgpt_switch', _chatgpt_switch)
+            if path == '/api/chatgpt/accounts':
+                if self.command != 'GET':
+                    raise ReaderError(405, 'method', 'account inventory is GET only')
+                if query:
+                    raise ReaderError(400, 'schema', 'account inventory takes no query')
+                return self._json(200, switch.status())
+            if path == '/api/chatgpt/account-switch' and self.command == 'POST':
+                if (query or len(self.headers.get_all('Content-Type', [])) != 1
+                        or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json'):
+                    raise ReaderError(400, 'schema', 'switch takes same-origin JSON only, without a query')
+                data = self._bounded_json(4096)
+                if (not isinstance(data, dict) or type(data.get('schemaVersion')) is not int or data.get('schemaVersion') != 1
+                        or data.get('backend') != 'chatgpt'
+                        or set(data) != {'schemaVersion', 'backend', 'credentialId', 'operationId', 'expectedActiveCredentialId'}):
+                    raise ReaderError(400, 'schema', 'switch needs exactly schemaVersion 1, backend chatgpt, credentialId, operationId, expectedActiveCredentialId')
+                result, code = switch.switch(data['credentialId'], data['operationId'], data['expectedActiveCredentialId'])
+                return self._json(code, result)
+            if path not in ('/api/chatgpt/account-switch', '/api/chatgpt/usage'):
+                raise ReaderError(404, 'route', 'unknown GPT account route')
+            if self.command != 'GET':
+                raise ReaderError(405, 'method', 'account receipt and quota reads are GET only')
+            try:
+                q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=2)
+                if any(len(v) != 1 or not v[0] for v in q.values()):
+                    raise ValueError()
+                if path.endswith('/account-switch'):
+                    if set(q) - {'operationId'}:
+                        raise ValueError()
+                    return self._json(200, switch.status(q.get('operationId', [None])[0]))
+                if (set(q) - {'credentialId', 'refresh'} or 'credentialId' not in q
+                        or ('refresh' in q and q['refresh'] != ['1'])):
+                    raise ValueError()
+            except ValueError:
+                raise ReaderError(400, 'schema', 'receipt takes optional operationId; quota takes credentialId and optional refresh=1') from None
+            return self._json(200, getattr(self.server, 'usage_readings', _usage).chatgpt_snapshot(
+                credential_id=q['credentialId'][0], force=q.get('refresh') == ['1']))
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'backend': 'chatgpt-accounts', 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'backend': 'chatgpt-accounts', 'status': 'schema', 'error': str(error)})
+        except (OSError, sqlite3.Error) as error:
+            return self._json(503, {'schemaVersion': 1, 'backend': 'chatgpt-accounts', 'status': 'unavailable',
+                                    'error': 'GPT operation storage unavailable (' + type(error).__name__ + ')'})
+
+    # @beacon[
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -2665,6 +2851,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._tool_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/opencode/"):
             return self._opencode_route(parsed.path, parsed.query)
+        if parsed.path.startswith("/api/chatgpt/"):
+            return self._chatgpt_route(parsed.path, parsed.query)
         if parsed.path == "/api/usage":
             return self._usage_route(parsed.query)
         if parsed.path == "/api/telemetry":
@@ -2747,6 +2935,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, envelope(status="origin", error="Claude routes grant no cross-origin preflight"))
         if urlsplit(self.path).path.startswith("/api/opencode/"):
             return self._json(403, {"error": "OpenCode sidebar routes grant no cross-origin preflight"})
+        if path.startswith('/api/chatgpt/'):
+            return self._json(403, {'schemaVersion': 1, 'backend': 'chatgpt-accounts', 'status': 'origin',
+                                    'error': 'GPT account routes grant no cross-origin preflight'})
         if urlsplit(self.path).path == "/api/usage":
             return self._json(403, {"error": "usage route grants no cross-origin preflight"})
         if urlsplit(self.path).path == "/api/telemetry":

@@ -7,6 +7,24 @@ import pytest
 import chatgpt_accounts as ca
 
 
+@pytest.fixture(autouse=True)
+def isolated_accounts(monkeypatch, tmp_path):
+    """Even an accidental uninjected inventory read cannot reach the real service."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv(ca.REGISTRY_ENV, str(tmp_path / "absent-default.json"))
+    unexpected = []
+
+    def forbidden(*args, **kwargs):
+        unexpected.append((args, kwargs))
+        raise AssertionError("offline tests must inject the public integration reader")
+
+    monkeypatch.setattr(ca, "_public_integrations", forbidden)
+    yield
+    assert unexpected == []
+
+
 def _write(tmp_path, data):
     path = tmp_path / "chatgpt-accounts.json"
     path.write_text(json.dumps(data), encoding="utf-8")
@@ -213,3 +231,169 @@ def test_list_accounts_without_a_registry_still_reports_the_live_account(tmp_pat
         {"type": "credential", "id": "cred_live", "label": "live"}]))
     assert data["configured"] is False and data["accounts"] == []
     assert data["active"]["credential_id"] == "cred_live" and data["active"]["label"] is None
+
+
+def test_native_inventory_keeps_only_saved_openai_public_fields_and_native_order():
+    calls = []
+    payload = [
+        {"id": "anthropic", "connections": [
+            {"type": "credential", "id": "cred_claude", "label": "Other provider", "value": "SECRET"}]},
+        {"id": "openai", "connections": [
+            {"type": "credential", "id": "cred_z", "label": "Work · 雪", "method": "oauth",
+             "value": {"accessToken": "SECRET"}, "active": False, "time": 0},
+            {"type": "credential", "id": "cred_a", "label": "Personal", "method": "api", "active": True},
+            {"type": "credential", "id": "cred_key", "label": "Key", "method": "key"},
+            {"type": "credential", "id": "cred_future", "label": "Future", "method": "unknown"},
+            {"type": "env", "name": "OPENAI_API_KEY", "value": "SECRET"},
+            {"type": "credential", "id": "no-label"}, None,
+        ]},
+    ]
+    original = json.dumps(payload)
+
+    def get(path, timeout):
+        calls.append((path, timeout))
+        return payload
+
+    data = ca.native_inventory(get=get, timeout=3)
+    assert calls == [("/api/integration", 3)]
+    assert data["available"] is True and data["error"] is None
+    assert data["accounts"] == [
+        {"id": "cred_z", "label": "Work · 雪", "method": "oauth"},
+        {"id": "cred_a", "label": "Personal", "method": "api"},
+        {"id": "cred_key", "label": "Key", "method": "key"},
+        {"id": "cred_future", "label": "Future", "method": None},
+    ]
+    assert data["active"]["known"] is True and data["active"]["credential_id"] == "cred_z"
+    assert "SECRET" not in json.dumps(data) and "cred_claude" not in json.dumps(data)
+    assert json.dumps(payload) == original, "projection must not mutate the public reader's input"
+
+
+@pytest.mark.parametrize("first", [
+    {"type": "env", "name": "OPENAI_API_KEY", "value": "SECRET"},
+    None,
+    {"type": "credential", "id": "", "label": "Broken"},
+    {"type": "credential", "id": None, "label": "Broken"},
+    {"type": "credential", "id": [], "label": "Broken"},
+    {"type": "credential", "id": {}, "label": "Broken"},
+    {"type": "credential", "id": "cred_b", "label": ""},
+])
+def test_native_inventory_never_promotes_a_later_saved_row_to_active(first):
+    data = ca.native_inventory(get=lambda *a, **k: _public([
+        first, {"type": "credential", "id": "cred_a", "label": "Personal"}]))
+    assert data["available"] is True
+    assert data["accounts"] == [{"id": "cred_a", "label": "Personal", "method": None}]
+    assert data["active"]["known"] is False and data["active"]["credential_id"] is None
+    assert "SECRET" not in json.dumps(data)
+
+
+def test_native_inventory_duplicate_saved_ids_is_explicitly_unavailable():
+    data = ca.native_inventory(get=lambda *a, **k: _public([
+        {"type": "credential", "id": "cred_a", "label": "A", "value": "SECRET"},
+        {"type": "credential", "id": "cred_a", "label": "B"}]))
+    assert data["available"] is False and data["accounts"] == []
+    assert data["active"]["known"] is False
+    assert "duplicate" in data["error"] and "SECRET" not in json.dumps(data)
+
+
+@pytest.mark.parametrize("payload, available", [
+    (None, False), ({"data": []}, False), ([], False),
+    ([{"id": "openai", "connections": []}], True),
+])
+def test_native_inventory_empty_and_unavailable_answers_do_not_invent_saved_accounts(payload, available):
+    data = ca.native_inventory(get=lambda *a, **k: payload)
+    assert data["available"] is available and data["accounts"] == []
+    assert data["active"]["known"] is False
+    assert (data["error"] is None) is available
+
+
+@pytest.mark.parametrize("mapping", ["missing", "invalid", "configured"])
+def test_optional_quota_mapping_never_hides_native_accounts(tmp_path, mapping):
+    path = tmp_path / "accounts.json"
+    if mapping == "invalid":
+        path.write_text('{"wrong":{"codex_home":"relative/SECRET"}}', encoding="utf-8")
+    elif mapping == "configured":
+        path.write_text("{}", encoding="utf-8")
+    data = ca.account_inventory(path, get=lambda *a, **k: _public([
+        {"type": "credential", "id": "cred_b", "label": "Work", "value": "SECRET"},
+        {"type": "credential", "id": "cred_a", "label": "Personal"}]))
+    assert data["available"] is True and data["mapping"] == mapping
+    assert [row["id"] for row in data["accounts"]] == ["cred_b", "cred_a"]
+    assert [row["active"] for row in data["accounts"]] == [True, False]
+    assert all(row["quota"] == {"state": "unmapped" if mapping == "configured" else mapping,
+                                "label": None, "authPresent": False} for row in data["accounts"])
+    assert "SECRET" not in json.dumps(data) and str(tmp_path) not in json.dumps(data)
+
+
+def test_account_inventory_joins_exact_native_id_not_label_and_does_not_read_auth(tmp_path, monkeypatch):
+    path = _registry(tmp_path)
+    auth = tmp_path / ".codex-work/auth.json"
+    auth.parent.mkdir()
+    auth.write_text("not JSON; SECRET; quota enrollment existence only", encoding="utf-8")
+    original_open = Path.open
+
+    def no_auth_open(path, *args, **kwargs):
+        assert path != auth, "account inventory may stat a quota login file, never open it"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_auth_open)
+    calls = []
+
+    def get(route, timeout):
+        calls.append((route, timeout))
+        return _public([
+            {"type": "credential", "id": "cred_a", "label": "work"},
+            {"type": "credential", "id": "cred_b", "label": "renamed native login"},
+            {"type": "credential", "id": "cred_unmapped", "label": "personal"},
+        ])
+
+    data = ca.account_inventory(path, get=get, timeout=4)
+    assert calls == [("/api/integration", 4)]
+    assert data["mapping"] == "configured"
+    assert [row["quota"] for row in data["accounts"]] == [
+        {"state": "mapped", "label": "personal", "authPresent": False},
+        {"state": "mapped", "label": "work", "authPresent": True},
+        {"state": "unmapped", "label": None, "authPresent": False},
+    ]
+    assert [row["active"] for row in data["accounts"]] == [True, False, False]
+    assert str(tmp_path) not in json.dumps(data) and "SECRET" not in json.dumps(data)
+
+
+def test_account_inventory_unknown_native_active_is_tristate_even_with_valid_mapping(tmp_path):
+    data = ca.account_inventory(_registry(tmp_path), get=lambda *a, **k: _public([
+        {"type": "env", "name": "OPENAI_API_KEY"},
+        {"type": "credential", "id": "cred_a", "label": "Personal"},
+        {"type": "credential", "id": "cred_b", "label": "Work"},
+    ]))
+    assert data["mapping"] == "configured" and data["active"]["known"] is False
+    assert all(row["active"] is None for row in data["accounts"])
+    assert all(row["quota"]["state"] == "mapped" for row in data["accounts"])
+
+
+def test_account_cache_tag_binds_label_real_home_and_native_credential(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(home, target_is_directory=True)
+    base = ca.Account("Personal", home, "cred_a")
+    assert base.cache_tag == ca.Account("Personal", alias, "cred_a").cache_tag
+    assert base.cache_tag != ca.Account("Personal", home, "cred_b").cache_tag
+    assert base.cache_tag != ca.Account("Renamed", home, "cred_a").cache_tag
+    assert base.cache_tag != ca.Account("Personal", tmp_path / "other-home", "cred_a").cache_tag
+    assert base.cache_tag != ca.Account("Personal", home, None).cache_tag
+
+
+def test_list_accounts_preserves_legacy_mapping_rows_beside_native_unmapped_logins(tmp_path):
+    data = ca.list_accounts(_registry(tmp_path), get=lambda *a, **k: _public([
+        {"type": "credential", "id": "cred_native", "label": "Native only", "method": "oauth", "value": "SECRET"},
+        {"type": "credential", "id": "cred_b", "label": "Renamed Work", "method": "oauth"},
+    ]))
+    assert data["configured"] is True
+    assert data["accounts"] == [
+        {"label": "personal", "codex_home": str(tmp_path / ".codex"),
+         "opencode_credential_id": "cred_a", "auth_present": False, "active": False},
+        {"label": "work", "codex_home": str(tmp_path / ".codex-work"),
+         "opencode_credential_id": "cred_b", "auth_present": False, "active": False},
+    ]
+    assert [row["id"] for row in data["native"]["accounts"]] == ["cred_native", "cred_b"]
+    assert data["active"]["credential_id"] == "cred_native" and data["active"]["label"] is None
+    assert "SECRET" not in json.dumps(data)

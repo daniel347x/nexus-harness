@@ -33,6 +33,23 @@
       </details>
       <span class="account-status" data-account-status role="status"></span>
     </div>
+    <div id="chatgpt-account" class="account-switch" data-chatgpt-accounts role="group" aria-label="GPT account">
+      <span class="account-label">GPT · active</span><span class="pill" data-gpt-current>—</span>
+      <details class="account-details" data-gpt-details>
+        <summary>Quota &amp; switching · GPT</summary>
+        <div class="account-sheet">
+          <div class="gpt-account-buttons" data-gpt-accounts></div>
+          <strong data-gpt-viewing></strong><span class="m-plan" data-gpt-plan></span>
+          <div data-gpt-quotas></div>
+          <div class="account-quota-foot"><span data-gpt-quota-status></span><button type="button" class="mini" data-gpt-refresh>Refresh quota / active</button></div>
+          <div class="account-actions"><button type="button" data-gpt-switch disabled>Switch</button></div>
+          <div data-gpt-banked></div>
+          <div class="account-hint">Names only view quota. Switch selects the native saved login for new OpenCode requests, without restarting anything or stopping Claude. A captured in-flight request, including retries, keeps its old login.</div>
+          <details class="gpt-help" data-gpt-enrollment><summary>Enroll another saved ChatGPT login</summary><p>In WSL run <code>opencode auth login openai --method chatgpt-token-sharing</code> and approve the intended ChatGPT subscription. Keep the first login saved. Inspect labels/IDs with <code>opencode auth list --format json</code>; enrollment can change the active login. Reload these accounts afterwards.</p><p>Quota enrollment is separate and optional: one file-backed Codex home per login plus <code>chatgpt-accounts.json</code>. See the app README, “ChatGPT accounts”. Missing quota never prevents native Switch.</p></details>
+          <div class="account-status" data-gpt-status role="status"></div>
+        </div>
+      </details>
+    </div>
   </header>
 
   <div id="pane-layout">
@@ -225,6 +242,7 @@
   <script src="status-toast.js"></script>
   <script src="app.js"></script>
   <script src="account-switch.js"></script>
+  <script src="chatgpt-accounts.js"></script>
   <script src="tool-record-text.js"></script>
   <script src="vendor/marked.umd.js"></script>
   <script src="vendor/purify.min.js"></script>

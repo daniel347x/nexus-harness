@@ -52,7 +52,7 @@
   //   id=opc-pane@quotaGauges,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sidebar quota row's rule: one gauge per window an /api/usage snapshot reports (Claude five-hour/weekly/Fable weekly, every ChatGPT window); a provider with no reading, a missing percent, or a window that reset after the reading is a grey "?" (never zero); a known figure carries the time left to its reset (left: major/minor, null when unknown); a stale Claude or ChatGPT last-good reading stays visible but marked stale with its provider age, and a rate-limit backoff is a quiet countdown in the tooltip; tooltips carry used/left, reset time and freshness.,
+  //   comment=Sidebar quota gauges retain provider age stale/reset-passed unknown and backoff semantics; GPT tooltips name the current native/mapped login and distinguish the legacy UNVERIFIED Codex reading from active-subscription proof. Viewing or refresh never selects.,
   // ]
   function quotaGauges(u, now, fetchError = null) {
     const age = u && finite(u.ageSeconds) ? u.ageSeconds : null;
@@ -70,11 +70,11 @@
       const head = PROVIDERS[provider] + (plan ? ' ' + plan : '') + ' · ' + label + ' window';
       const tail = [fresh(readAge) + refreshing + failed, 'Click the row to read the providers now.'];
       const base = {provider, key: label, label: shortLabel(label), left: null};
-      if (!finite(w?.percent)) return {...base, percent: null, state: 'unknown', title: [head, 'unknown: the reading has no figure for this window', ...tail].join('\n')};
+      if (!finite(w?.percent)) return {...base, percent: null, state: 'unknown', title: [head, 'unknown: the reading has no figure for this window', ...extra, ...tail].join('\n')};
       const used = Math.max(0, Math.min(100, w.percent));
       if (Number.isFinite(resets) && resets <= now)
         return {...base, percent: null, state: 'unknown', title: [head, 'unknown: this window reset after the reading (' + percentText(used) +
-          ' used before the reset); a fresh figure is on its way', ...tail].join('\n')};
+          ' used before the reset); a fresh figure is on its way', ...extra, ...tail].join('\n')};
       const old = readAge !== null && readAge > STALE_SECONDS;
       return {...base, percent: used, left: leftText(resets, now), state: stale || old ? 'stale' : 'known', title: [head,
         percentText(100 - used) + ' left · ' + percentText(used) + ' used', resetText(resets, now), ...extra,
@@ -105,7 +105,12 @@
       const models = Object.entries(chatgpt.models || {}).map(([name, m]) => name + ': ' + (chatgpt.stale ? 'availability unknown (stale)' :
         m?.available === true ? 'available now' : m?.available === false ? 'not available' +
           (m.available_at ? ' until ' + resetText(epoch(m.available_at), now).replace(/^resets /, '') : '') : 'availability unknown'));
-      const extra = [...(chatgpt.limit_reached ? ['limit reached'] : []), ...models];
+      const binding = chatgpt.account;
+      const provenance = binding ? binding.opencode_credential_id ? [
+        'Native login: ' + (binding.active_credential_label || binding.opencode_credential_id) +
+        (binding.label ? ' · quota label: ' + binding.label : ''), binding.binding || 'operator-configured quota binding'] :
+        ['Default Codex quota · UNVERIFIED against the active OpenCode subscription'] : [];
+      const extra = [...provenance, ...(chatgpt.limit_reached ? ['limit reached'] : []), ...models];
       for (const w of chatgpt.windows || []) out.push(gauge('chatgpt', w, {plan: chatgpt.plan, readAge: gptAge, stale: !!chatgpt.stale, extra}));
     }
     return out;
