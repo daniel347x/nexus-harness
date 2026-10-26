@@ -1631,9 +1631,11 @@ and read by ElevenLabs in a pop-over player.
   `pane_read_aloud_rate_v1`). **−10s / +10s** (and ←/→) move 10 s of the audio itself, whatever the speed, across
   part boundaries; taps add up (two taps = 20 s, counted from the pending target), paused stays paused, before the
   start is 0 and past the end finishes; forward into a part not synthesized yet waits for it while the current one
-  plays on. ⚙ in its head opens the 🔊 Read Aloud settings below. Space, Home, ←/→, Esc. **Closing stops playback**; a rewrite still
-  running carries on and is saved, and reopening the same turn attaches to it. ↻ Regenerate (a new rewrite and new
-  audio), Cancel (while rewriting), Read without the conversation (offered when the context read fails), Copy text. On a
+  plays on. A long turn's text and audio arrive **pass by pass** (below) and play while the rest is rewritten: the line
+  beneath the status says which pass is being rewritten (or why the rest stopped), the time shows `+` while more is
+  coming, and playback that reaches the end of what is ready waits there and carries on by itself. ⚙ in its head opens the 🔊 Read Aloud settings below. Space, Home, ←/→, Esc. **Closing stops playback**; a rewrite still
+  running carries on and is saved, and reopening the same turn attaches to it (what is already rewritten plays at once). ↻ Regenerate (a new rewrite and new
+  audio), Cancel (while rewriting: the passes left are not sent; what already plays stays), Read without the conversation (offered when the context read fails), Copy text. On a
   phone-sized screen the pop-over is a full-screen sheet.
 - **The rewrite is Refine's call** (`refine-core.js`: provider, model, key, thinking, output cap, retry, Anthropic prompt
   caching under its own cache key `read-aloud:<backend>:<conversation>`), with the desktop editor's own Refine settings
@@ -1642,15 +1644,36 @@ and read by ElevenLabs in a pop-over player.
   a `before` cut: `ClaudeReader.context`, `ClaudeFacade.context`, `OpenCodeManagers.history`), for any Claude main path
   (Managers, workers, quick workers, stored history) and any OpenCode session; a subagent's view has none and says so.
   No dictionary or draft blocks.
+- **A long turn is rewritten in passes** (`read-aloud.js` `splitPasses`, `rewrite`), so the voice starts after the first
+  pass instead of the whole rewrite. Up to 1,200 characters it is one pass, exactly the single rewrite. Longer: about 700
+  characters first, then about 2,000, doubling up to 6,000, cut between Markdown blocks (never inside a fenced code
+  block, a table or a list item; a heading or a line ending in a colon stays with what follows; an over-long unit is cut
+  only between list items or at a sentence end; a short tail joins the pass before it). Each pass is one provider call:
+  the same chat history first (its cache breakpoint, so every later pass reads it from the cache), then **what was
+  already spoken** (`<spoken-before>`: the earlier passes' rewrites), **the part to rewrite** (`<message>`) and **the rest
+  of the message, raw** (`<message-after>`), the way Refine frames a selection with its draft before and after. Each
+  pass is saved the moment it lands and goes straight into the player's queue; the next pass is sent at once (not when
+  the audio ends). A failure names the pass and keeps what was saved and plays.
+- **Prompt caching per provider:** Anthropic direct puts the one-hour breakpoints on the system prompt and the history
+  end (as Refine does), measured: a later pass reads the whole history from the cache (36,595 of 39,000 input tokens on a
+  100 KB conversation) and writes nothing. OpenRouter and DeepInfra get Refine's plain string messages with no cache
+  breakpoints (as Refine does there): no caching for Claude models through OpenRouter; any automatic provider-side
+  caching is the provider's own, and the pane reads no cache counts for them.
 - **The prompt** has Refine's four-part structure and anti-injection order (`<chat-history>` · the `<message>` with its
   speaker · the final fence) and lives beside Refine's in `static/refine-defaults.js` (`READ_ALOUD_*`,
   `READ_ALOUD_PARTS`). Edit it in ⚙ Refine settings → 📜 Prompt, the four **Read aloud ·** parts; overrides are saved as
   `refine_read_aloud_*` (imported/exported with the other `refine_*` settings), and Restore default deletes one. It turns
   handles, hashes, paths, code, tables, lists and emoji into spoken English while keeping every point, the order and the
-  speaker's voice.
+  speaker's voice. A pass's two extra blocks have fixed wrappers (`READ_ALOUD_SPOKEN_BEFORE_PREAMBLE`,
+  `READ_ALOUD_MESSAGE_AFTER_PREAMBLE`; not editable parts, so they stay labelled under older overrides), and the default
+  system prompt explains parts and seams (continue straight on, nothing said twice, no wrap-up before the last pass);
+  restore its default to adopt that if it is overridden.
 - **Saved results:** on the pane server, `~/.local/state/opencode-companion/read-aloud/` (`items/<id>.json`: the text,
   its parts, the voice and how it was made; `audio/<id>/<n>.mp3`), keyed by backend + conversation + message + part
-  (`text` or `thinking:N`). A second click replays at once; a message that changed since is flagged. Bounded: least
+  (`text` or `thinking:N`). A long turn's reading is saved pass by pass (`POST` with `run`, `segment`, `done`: an
+  incomplete item that grows; each pass gets its own parts, the first one short, and parts never move, so a replay reuses
+  every MP3); one whose rewrite stopped part-way (a closed page, a failure, Cancel) is rewritten again on the next click,
+  and a pass from a run that was replaced meanwhile (another tab) is refused. A second click replays at once; a message that changed since is flagged. Bounded: least
   recently used items lose their audio past `cache_max_mb` (512 MB), and at most 3,000 items are kept; delete the folder
   to clear it.
 - **ElevenLabs is called by the server only** (`read_aloud.py`), the widget's request and chunking: Multilingual v2,
@@ -1683,6 +1706,12 @@ and read by ElevenLabs in a pop-over player.
   at medium): rewrite 9.0 s (~$0.10, cold cache); its 322-character first part synthesized in 4.5 s (a 786-character
   one took 8.6 s), so the first audio about 13.5 s after the click, the next part ready long before the first ends;
   2 min 32 s of audio in all; a replay's first part from the cache in 23 ms.
+- **Measured in passes** (2026-10-26, Opus 5.5 at medium, real turns): a 5,356-character Manager reply with 100 KB of
+  context, first audio **21.7 s → 7.8 s** (warm cache; 11.7 s cold), 3 passes all rewritten by 18 s, before the first
+  part had finished playing, every later part ready 3.5 s or more before it was due; a 12,557-character message of Dan's
+  with 54 KB of context, cold, **30.7 s → 9.7 s**, 4 passes done by 31 s. First audio is now the first pass (about 3.3 s
+  warm) plus the first part's synthesis (4.3–6.1 s). Cost: a few cents more per long turn (each pass re-reads the cached
+  history and sees the message once more): $0.090 vs $0.087 warm, $0.32 vs $0.25 cold.
 - **Activation:** the guarded pane restart (`start.sh restart`, new routes), then a page reload, desktop and phone.
 
 ## Running it

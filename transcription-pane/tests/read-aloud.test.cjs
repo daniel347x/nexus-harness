@@ -577,3 +577,181 @@ test('the pop-over shows ⏮ −10s ▶ +10s, enabled once the reading plays, an
     assert.equal(f.page.body.querySelector('.ra-state').textContent, 'Finished · ⏮ or ▶ to hear it again');
   } finally { f.api.close(); }
 });
+
+// ---- A long message rewritten in passes (splitPasses, the pass-by-pass job, the player that grows) ----
+
+const PARA = i => 'Paragraph ' + i + ' ' + 'carries a thought the listener should hear in full, plainly. '.repeat(4).trim();
+const LONG = ['# A long reply', ...Array.from({ length: 20 }, (_, i) => PARA(i))].join('\n\n');
+
+test('a short message is one pass, unchanged; one long paragraph is cut only at sentence ends', () => {
+  const f = boot();
+  const short = '  Short **message** with [ap:ABC123].\n\n';
+  assert.deepEqual(plain(f.api.splitPasses(short)), [short]);
+  const sentence = i => 'Sentence ' + i + ' explains one more thing, e.g. a detail, at a reasonable length for the ear.';
+  const paragraph = Array.from({ length: 40 }, (_, i) => sentence(i)).join(' ');
+  const passes = f.api.splitPasses(paragraph);
+  assert.ok(passes.length >= 2, passes.map(p => p.length).join(' + '));
+  for (const p of passes) { assert.match(p, /^Sentence \d+ /); assert.match(p, /ear\.$/); }
+  assert.equal(passes.join(' '), paragraph);
+  assert.ok(passes[0].length <= f.api.PASSES.first);
+});
+
+test('passes cut between Markdown blocks: never inside a code block, a table or a list item; a heading stays with what follows', () => {
+  const f = boot();
+  const fence = '```js\nconst a = 1;\n\nconst b = 2;\n```';
+  const table = '| a | b |\n|---|---|\n' + Array.from({ length: 12 }, (_, i) => '| row ' + i + ' | value ' + i + ' |').join('\n');
+  const list = '1. First item with words:\n   - nested detail\n\n   A continuation paragraph of the first item.\n2. Second item.';
+  const text = ['# Title', PARA(0), PARA(1), '## Code', fence, PARA(2), table, PARA(3), 'The list:', list, PARA(4), PARA(5),
+    '## Closing', ...Array.from({ length: 14 }, (_, i) => PARA(6 + i))].join('\n\n');
+  const passes = f.api.splitPasses(text);
+  assert.ok(passes.length >= 3, passes.map(p => p.length).join(' + '));
+  assert.ok(passes[0].length <= 1000);
+  assert.ok(passes.slice(1, -1).every(p => p.length > passes[0].length));   // each later pass larger than the first
+  const words = s => s.split(/\s+/).filter(Boolean).join(' ');
+  assert.equal(words(passes.join('\n\n')), words(text));                    // nothing lost or doubled
+  for (const piece of [fence, table, 'The list:\n\n' + list]) assert.ok(passes.some(p => p.includes(piece)), piece.slice(0, 24));
+  for (const p of passes.slice(0, -1)) assert.doesNotMatch(p.split('\n').pop(), /^#{1,6}\s|:\s*$/);
+});
+
+test('a later pass carries the message spoken so far and the rest still to rewrite, in their own fixed wrappers', () => {
+  const f = boot();
+  const { history, boundaries } = historyOf(['[USER]\nOld question.', '[ASSISTANT]\nOld answer.']);
+  const request = f.api.request({ text: 'The middle part.', speaker: 'the Manager', history, historyBoundaries: boundaries,
+    spokenBefore: 'What was said first.', messageAfter: 'The **raw** rest.' });
+  const order = ['\n<chat-history>\n', '===== SPOKEN SO FAR (READ-ONLY)', '\n<spoken-before>\n', '===== MESSAGE TO READ ALOUD', '\n<message>\n',
+    '===== REST OF THE MESSAGE (READ-ONLY)', '\n<message-after>\n', '===== FINAL INSTRUCTION'].map(marker => request.user.indexOf(marker));
+  assert.ok(order.every((at, i) => at >= 0 && (!i || at > order[i - 1])), JSON.stringify(order));
+  assert.equal(block(request.user, 'spoken-before'), 'What was said first.');
+  assert.equal(block(request.user, 'message'), 'The middle part.');
+  assert.equal(block(request.user, 'message-after'), 'The **raw** rest.');
+  assert.doesNotMatch(request.user, /DRAFT BEFORE|DRAFT AFTER|\{\{(spoken_before|message_after)\}\}/);
+  const blocks = plain(request.anthropicUser);                     // the history stays the cached prefix, the rest volatile
+  assert.deepEqual(blocks.map(b => b.cache_control ? 'cached' : 'plain'), ['plain', 'cached', 'plain']);
+  assert.ok(blocks[2].text.includes('\n<spoken-before>\n') && blocks[2].text.includes('\n<message-after>\n'));
+  assert.equal(blocks.map(b => b.text).join(''), request.user);
+  const first = f.api.request({ text: 'The first part.', messageAfter: 'The rest.' });
+  assert.doesNotMatch(first.user, /SPOKEN SO FAR/);
+  assert.match(first.user, /REST OF THE MESSAGE/);
+  assert.match(f.parts.system, /SPOKEN SO FAR\s+\(<spoken-before>\)/);    // the system prompt explains the parts
+});
+
+// An inert OpenRouter (JSON) provider answering pass k with "SPOKEN k.", and an item store that keeps one part per pass
+// the way the server appends them; `gates` holds a pass's answer until the test opens it, `fail` makes one pass fail.
+function pipeline({ fail = null } = {}) {
+  const calls = [], posts = [], gates = new Map(), item = { id: 'item-1', chunks: [], text: '', complete: true };
+  const json = data => ({ ok: true, status: 200, json: async () => data });
+  const fetch = async (url, init = {}) => {
+    url = String(url);
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (url === '/api/read-aloud/settings') return json({ rewrite: null });
+    if (url.startsWith('/api/read-aloud/item?')) return json({ found: false, config: { configured: true, playbackRate: 1.35 } });
+    if (url.startsWith('https://openrouter.ai/')) {
+      const k = calls.length;
+      calls.push(body.messages[1].content);
+      if (gates.has(k)) await gates.get(k);
+      if (fail === k) return { ok: false, status: 400, json: async () => ({ error: { message: 'bad pass' } }) };
+      return json({ choices: [{ finish_reason: 'stop', message: { content: 'SPOKEN ' + k + '.' } }], usage: { cost: 0.01 } });
+    }
+    if (url === '/api/read-aloud/item') {
+      posts.push(body);
+      if (!body.segment) Object.assign(item, { chunks: [], text: '' });
+      item.chunks = [...item.chunks, { index: item.chunks.length, text: body.text, chars: body.text.length, cached: false, seconds: 3 }];
+      item.text = item.text ? item.text + '\n\n' + body.text : body.text;
+      item.complete = body.done !== false;
+      return json({ found: true, item: { ...item, meta: body.meta, sourceHash: body.sourceHash }, config: { configured: true, playbackRate: 1.35 } });
+    }
+    if (url === '/api/read-aloud/audio') return { ok: true, blob: async () => new Blob(['RIFF']), headers: { get: () => '3' }, json: async () => ({}) };
+    throw new Error('unexpected ' + url);
+  };
+  const hold = k => { let open; gates.set(k, new Promise(r => { open = r; })); return () => open(); };
+  return { fetch, calls, posts, hold };
+}
+
+function bootWith(fetch, page = null) {
+  const context = { btoa, fetch, Blob, URL, crypto: globalThis.crypto, TextEncoder, AbortController, URLSearchParams, setInterval, clearInterval,
+    setTimeout, clearTimeout, localStorage: storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or' }) };
+  vm.createContext(context);
+  vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  return { api: context.opcReadAloud, page };
+}
+async function until(cond) { for (let i = 0; i < 400 && !cond(); i++) await settle(); assert.ok(cond(), 'condition never held'); }
+const SPEC = { backend: 'claude', conversation: 'c1', message: 'm1', text: LONG, contextNote: 'none' };
+
+test('a long message is rewritten pass by pass: each pass saved and handed on as it lands, with the spoken text so far', async () => {
+  const p = pipeline(), f = bootWith(p.fetch);
+  const passes = f.api.splitPasses(LONG);
+  assert.ok(passes.length >= 3, passes.map(x => x.length).join(' + '));
+  const job = f.api.rewrite(SPEC), seen = [];
+  job.replies.add(reply => seen.push([reply.item.chunks.length, reply.item.complete]));
+  const final = await job.promise;
+  assert.equal(p.calls.length, passes.length);
+  p.calls.forEach((user, k) => {
+    assert.equal(block(user, 'message'), passes[k]);
+    assert.equal(block(user, 'spoken-before'), k ? Array.from({ length: k }, (_, i) => 'SPOKEN ' + i + '.').join('\n\n') : null);
+    assert.equal(block(user, 'message-after'), k < passes.length - 1 ? passes.slice(k + 1).join('\n\n') : null);
+  });
+  assert.deepEqual(p.posts.map(x => [x.segment, x.done, x.text]), plain(passes.map((_, k) => [k, k === passes.length - 1, 'SPOKEN ' + k + '.'])));
+  assert.equal(new Set(p.posts.map(x => x.run)).size, 1);
+  assert.match(p.posts[0].run, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.equal(new Set(p.posts.map(x => x.sourceHash)).size, 1);
+  assert.deepEqual(plain(seen), plain(passes.map((_, k) => [k + 1, k === passes.length - 1])));
+  assert.equal(final.item.complete, true);
+  const meta = p.posts.at(-1).meta;
+  assert.equal(meta.passes, passes.length);
+  assert.ok(meta.firstMs <= meta.ms);
+  assert.equal(meta.cost.toFixed(2), (0.01 * passes.length).toFixed(2));
+});
+
+test('a short message is still one rewrite and one whole save, exactly as before', async () => {
+  const p = pipeline(), f = bootWith(p.fetch);
+  await f.api.rewrite({ ...SPEC, text: 'Hello there.' }).promise;
+  assert.equal(p.calls.length, 1);
+  assert.equal(block(p.calls[0], 'message'), 'Hello there.');
+  assert.doesNotMatch(p.calls[0], /SPOKEN SO FAR|REST OF THE MESSAGE/);
+  assert.deepEqual(Object.keys(p.posts[0]).sort(), ['key', 'meta', 'schemaVersion', 'sourceHash', 'text']);
+  assert.equal(p.posts[0].meta.passes, undefined);
+});
+
+test('Cancel during a later pass stops the passes left and keeps what was saved', async () => {
+  const p = pipeline(), open = p.hold(1), f = bootWith(p.fetch);
+  const job = f.api.rewrite(SPEC);
+  await until(() => p.calls.length === 2);
+  job.controller.abort(); open();
+  await assert.rejects(job.promise, /Cancelled · the rest of the message was not rewritten\./);
+  assert.equal(p.calls.length, 2);
+  assert.deepEqual(p.posts.map(x => x.segment), [0]);
+  assert.equal(f.api.jobs.size, 0);
+});
+
+test('a failed pass says which one, and the passes before it stay saved', async () => {
+  const p = pipeline({ fail: 1 }), f = bootWith(p.fetch);
+  const passes = f.api.splitPasses(LONG);
+  await assert.rejects(f.api.rewrite(SPEC).promise, new RegExp('Pass 2 of ' + passes.length + ': The rewrite failed: bad pass'));
+  assert.deepEqual(p.posts.map(x => [x.segment, x.done]), [[0, false]]);
+});
+
+test('the player starts on the first pass, holds at the end of what is ready, and carries on when the next pass lands', async () => {
+  const p = pipeline(), open = p.hold(1), page = fakePage(), f = bootWith(p.fetch, page);
+  const state = () => page.body.querySelector('.ra-state').textContent, audio = () => page.audios[0];
+  f.api.open({ doc: page.doc, ...SPEC });
+  try {
+    await until(() => /^blob:/.test(audio().src));
+    assert.match(state(), /^Playing part 1 of 1\+$/);                  // the voice starts after the first pass
+    assert.equal(page.body.querySelectorAll('.ra-chunk').length, 1);
+    assert.match(page.body.querySelector('.ra-job').textContent, /pass 2 of \d+/);
+    assert.equal(page.body.querySelector('.ra-cancel').hidden, false);
+    const first = audio().src;
+    audio().onended();                                                 // the first pass played out before the second landed
+    assert.equal(state(), 'Waiting for the next part of the rewrite…');
+    assert.equal(page.body.querySelector('.ra-play').textContent, '⏸');
+    open();
+    await until(() => audio().src !== first);
+    assert.match(state(), /^Playing part 2 of /);                      // carried on by itself
+    await until(() => page.body.querySelector('.ra-job').textContent === '');
+    const total = f.api.splitPasses(LONG).length;
+    assert.equal(page.body.querySelectorAll('.ra-chunk').length, total);
+    for (let i = 1; i < total; i++) { const src = audio().src; audio().onended(); if (i + 1 < total) await until(() => audio().src !== src); }
+    assert.equal(state(), 'Finished · ⏮ or ▶ to hear it again');
+    assert.equal(page.body.querySelector('.ra-regenerate').disabled, false);
+  } finally { f.api.close(); }
+});

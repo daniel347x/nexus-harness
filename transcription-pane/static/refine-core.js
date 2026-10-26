@@ -77,17 +77,20 @@
   //   id=opc-pane@buildRefineRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Assemble unchanged prompt text plus Anthropic history blocks from UTF16 boundaries; cache before the closing history wrapper and volatile dictionary/draft/transcription; no page state or target cropping.,
+  //   comment=Assemble unchanged prompt text plus Anthropic history blocks from UTF16 boundaries; cache before the closing history wrapper and volatile dictionary/draft/transcription; the fixed read-only wrappers around the target are Refine's draft before/after by default, or the caller's own (Read Aloud: the message spoken so far / the rest still to rewrite); no page state or target cropping.,
   // ]
-  function buildRequest({ transcription, parts, history = '', historyBoundaries, draftBefore = '', draftAfter = '', dictionaryTerms = [] }) {
+  function buildRequest({ transcription, parts, history = '', historyBoundaries, draftBefore = '', draftAfter = '', dictionaryTerms = [], wrappers = null }) {
     history = history.trim() ? history : '';
     draftBefore = draftBefore.trim() ? draftBefore : '';
     draftAfter = draftAfter.trim() ? draftAfter : '';
+    // Each wrapper is [preamble, its placeholder]: what comes before the target, then what follows it.
+    const [beforeWrap, beforeSlot] = wrappers?.before || [REFINE_DRAFT_BEFORE_PREAMBLE, '{{draft_before}}'];
+    const [afterWrap, afterSlot] = wrappers?.after || [REFINE_DRAFT_AFTER_PREAMBLE, '{{draft_after}}'];
     const context = history ? substitute(parts.context, { '{{context}}': history }) + '\n\n' : '';
     const user = context
-      + (draftBefore ? substitute(REFINE_DRAFT_BEFORE_PREAMBLE, { '{{draft_before}}': draftBefore }) + '\n\n' : '')
+      + (draftBefore ? substitute(beforeWrap, { [beforeSlot]: draftBefore }) + '\n\n' : '')
       + protectedBlock(transcription, dictionaryTerms) + substitute(parts.transcription, { '{{transcription}}': transcription }) + '\n\n'
-      + (draftAfter ? substitute(REFINE_DRAFT_AFTER_PREAMBLE, { '{{draft_after}}': draftAfter }) + '\n\n' : '')
+      + (draftAfter ? substitute(afterWrap, { [afterSlot]: draftAfter }) + '\n\n' : '')
       + parts.finalfence;
     const placeholder = parts.context.indexOf('{{context}}');
     const prefix = history ? (placeholder < 0 ? context : parts.context.slice(0, placeholder) + history) : '';
