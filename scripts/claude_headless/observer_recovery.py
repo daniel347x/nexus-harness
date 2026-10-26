@@ -13,6 +13,7 @@ cache miss: that could duplicate a page after a lost reply/cache reset. A reques
 *before* creation can consequently remain uncertain until its transport outcome is known.
 Updates target the same page and are reconciled by exact content readback. No publication
 claim implies delivery, accepted worker completion, or permission to resume watched work.
+Confirmed process detachment without a native terminal retains the unknown native verdict.
 """
 from __future__ import annotations
 
@@ -184,6 +185,8 @@ def _observation_text(row):
         'stop_uncertain': 'Stop outcome is uncertain. Inspect the retained exact receipt, terminal/readback and process witnesses.',
         'stop_failed': 'A stop failed. Retain any partial effects and reconcile the exact live observer before retrying.',
         'stopped': 'Observation ended. Inspect the actual watched result/socket, then re-arm only outstanding obligations.',
+        'detached': 'Observer processes ended under the retained switch-retirement proof. The native task verdict remains '
+                    'unknown without its own terminal receipt. Inspect actual watched results before re-arming outstanding obligations.',
         'raced_completion': 'Observer completion/failure raced switching. This is NOT accepted completion of its watched assignment.',
         'identity_changed': 'The recorded task incarnation changed. Reconcile its terminal evidence/current identity; do not stop a replacement.',
     }.get(status, 'Unknown observer state: reconcile the exact retained evidence before re-arming.')
@@ -203,7 +206,7 @@ def _observation_text(row):
 #   id=opc@ObserverRecovery,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Stages stable local master/per-program observer recovery identities before stops; asynchronously publishes exact obligations and current backend-neutral Conductor routes through one Manager with same-AP readback after lost replies and honest uncertain-create state; never sends or resumes leaves or holds switching.,
+#   comment=Stages stable master/per-program observer recovery identities before stops; asynchronously publishes obligations and current backend-neutral Conductor routes through one Manager with same-AP lost-reply readback and honest uncertain-create/detached native verdicts; never sends or resumes leaves or holds switching.,
 # ]
 class ObserverRecovery:
     """One durable recovery index per operation, one report per affected program.
@@ -266,7 +269,7 @@ class ObserverRecovery:
                          [*(previous.get('terminal_evidence') or []), *(row.get('terminal_evidence') or [])]}
             if terminals:
                 merged['terminal_evidence'] = list(terminals.values())
-            if previous.get('status') in ('stopped', 'raced_completion') and merged.get('status') in (
+            if previous.get('status') in ('stopped', 'detached', 'raced_completion') and merged.get('status') in (
                     'armed', 'stop_intended', 'stop_uncertain'):
                 merged['status'] = previous['status']  # ended identities cannot silently become armed again
             by_id[row['observation_id']] = merged

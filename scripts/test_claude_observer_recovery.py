@@ -397,6 +397,35 @@ def test_notice_is_one_manager_index_with_all_routes_and_no_success_inference(st
     assert text == recovery.notice_text('switch-1')
 
 
+def test_detached_process_proof_retains_unknown_native_verdict_and_never_becomes_armed(store):
+    recovery = service(store)
+    row = observation(status='detached')
+    row['terminal_evidence'] = []
+    row['retirement'] = {'operation_id': 'switch-1', 'phase': 'owner_exited', 'signal_authorized': True}
+    recovery.stage('switch-1', [row])
+    record = recovery.update('switch-1', [{'observation_id': 'one', 'status': 'armed'}])
+    assert record['observations'][0]['status'] == 'detached'
+    text = recovery._document(record, '[ap:PROG1]')
+    assert 'native task verdict remains unknown' in text
+    assert 'owner_exited' in text and 'signal_authorized' in text
+    assert not record['observations'][0]['terminal_evidence']
+
+
+def test_program_inherited_from_opencode_immediate_parent_when_owner_has_no_program(store):
+    recovery = service(store)
+    row = observation()
+    row['program'] = None
+    row['ownership_chain'][0]['program'] = None
+    record = recovery.stage('switch-1', [row])
+    assert record['pages']['[ap:PROG1]']['parent'] == '[ap:PROG1]'
+    assert 'ses_worker' in recovery._document(record, '[ap:PROG1]')
+    # Missing foreign-parent evidence is left explicit, never silently assigned by a historical SID.
+    unresolved = observation('unresolved', program=None, problem='OpenCode parent requires registry reconciliation')
+    record = recovery.update('switch-1', [unresolved])
+    assert len(record['pages']) == 2
+    assert 'OpenCode parent requires registry reconciliation' in recovery._document(record, 'master')
+
+
 def test_default_resolver_runs_existing_backend_inventory_off_main_loop(monkeypatch):
     main_thread = threading.get_ident()
     async def current(program):
