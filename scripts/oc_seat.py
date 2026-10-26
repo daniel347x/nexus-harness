@@ -1807,7 +1807,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 # ]
 def cmd_quick(a) -> int:
     from oc_common import map_arguments
-    if a.fork_self:
+    if getattr(a, "fork_self", False):
         given = [flag for flag, value in (("--fork-from", a.fork_from), ("--before", a.before), ("--map", a.map),
                                           ("--agent", a.agent), ("--program", a.program),
                                           ("--parent-seat", a.parent_seat), ("--helper", a.helper),
