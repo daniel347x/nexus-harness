@@ -6,6 +6,9 @@ import time
 import uuid
 
 
+OPERATOR_STATUSES = ('deferred_by_operator', 'cancelled_by_operator')
+
+
 def reset_epoch(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         return None
@@ -30,12 +33,12 @@ def when(value):
 #   id=opc@record_account_switch_notice,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Persists an explicitly requested account-switch notice in the existing quota-check queue: pending before stop, then complete/failed with one retained message UUID; no quota threshold or automatic switch decision.,
+#   comment=Persists an explicitly requested account-switch notice: pending before stop then immutable complete/failed with one retained message UUID; finalization preserves exact-episode operator controls and never decides to switch.,
 # ]
 def record_account_switch_notice(store, *, notice_id, recipient=None, requested_account=None,
                                  outcome='pending', report=None, account=None, quota=None,
                                  failure=None, clock=time.time):
-    """The restart may write this same host store while the host is stopped; no native input here."""
+    """Finalize without native input, even offline; keep any exact-episode operator stop intact."""
     key = 'account-switch:' + notice_id
     episode = store.get('quota_checks', '', key)
     if episode is None:
@@ -51,12 +54,15 @@ def record_account_switch_notice(store, *, notice_id, recipient=None, requested_
         raise ValueError('invalid account-switch outcome')
     if outcome != 'pending':
         phases = (report or {}).get('phases') or {}
+        controlled_status = episode.get('status') if episode.get('status') in OPERATOR_STATUSES else None
         episode.update(outcome=outcome, status='scheduled', due_at=clock(), finalized_at=clock(), switch_failure=failure,
                        account=account, quota=quota,
                        closed=phases.get('closed_idle') or [],
                        stopped=phases.get('stopped_on_process_tree_proof') or [],
-                       host_exit_observed=bool(phases.get('host_exit_observed')),
-                       host_started=phases.get('host_started'))
+                        host_exit_observed=bool(phases.get('host_exit_observed')),
+                        host_started=phases.get('host_started'))
+        if controlled_status:
+            episode.update(status=controlled_status, due_at=None)
     store.put('quota_checks', '', episode, key)
     return episode
 
@@ -65,16 +71,22 @@ def record_account_switch_notice(store, *, notice_id, recipient=None, requested_
 #   id=opc@QuotaWake,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=One reconnect/exact-Send-receipt delivery path for five-hour reset+300s checks to the current Manager and explicit account-switch outcomes to the resumed Manager; durable notices never hold session close or restart and never decide to switch.,
+#   comment=Durable reset+300s and account-switch Manager notices with exact-episode operator defer/cancel: reconnect and Send admission recheck retained controls; admitted receipts remain honest and never replay. Alarms never hold session close or restart or decide to switch.,
 # ]
 class QuotaWake:
     def __init__(self, host, clock):
         self.host, self.store, self.clock = host, host.store, clock
         self.tasks = {}
+        self.admissions = {}  # only exact notice Send tasks, never a reconnect or watched/native task
 
     def save(self, episode, **changes):
         # A new halt can append affected IDs while reconnect/Send yields. Never overwrite that newer evidence.
         previous = self.store.get('quota_checks', '', episode['episode_id'])
+        if previous and previous.get('status') in OPERATOR_STATUSES:
+            # Delivery can finish after the operator acted. Keep both facts, not a resurrected alarm.
+            if changes.get('status') and changes['status'] not in OPERATOR_STATUSES:
+                changes['delivery_status'] = changes.pop('status')
+            changes['due_at'] = None
         latest = {**(previous if previous is not None else episode), **changes}
         episode.clear()
         episode.update(latest)
@@ -82,6 +94,74 @@ class QuotaWake:
             self.store.put('quota_checks', '', episode, episode['episode_id'])
             self.host.changed.set()
         return episode
+
+    def receipt(self, episode):
+        recipient = episode.get('recipient')
+        return self.store.get('receipts', recipient[3:], episode['message_uuid']) if recipient else None
+
+    def display(self, episode):
+        """One read-only alarm projection for control replies and halted session state."""
+        receipt = self.receipt(episode)
+        return {**{k: episode.get(k) for k in (
+            'episode_id', 'resets_at', 'due_at', 'original_due_at', 'status', 'recipient', 'message_uuid',
+            'failure', 'sent_at', 'delivery_status', 'operator_control', 'operator_defer', 'operator_cancel',
+            'admission_cancel_requested', 'admission_cancel_confirmed')}, 'send_admitted': receipt is not None,
+            'receipt_status': receipt.get('status') if receipt else None}
+
+    # @beacon[
+    #   id=opc@QuotaWake.control_episode,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Synchronously journals an exact alarm's operator defer/cancel and authority with its original deadline; blocks pre-admission notice tasks without cancelling reconnect or an admitted Send and returns the retained record/display/exact receipt.,
+    # ]
+    def control_episode(self, episode: str, action: str, authority: str):
+        """Stop this alarm, not its obligations or an already admitted Manager input.
+
+        Runs on the host event loop, like arm/save. A Send can yield on its command lock before
+        admission: cancel only that private notice task when no exact receipt exists. Reconnects
+        finish normally and recheck the durable control before any Send.
+        """
+        if not isinstance(episode, str) or not episode:
+            raise ValueError('exact episode id required')
+        if action not in ('defer', 'cancel'):
+            raise ValueError('episode action must be defer or cancel')
+        if not isinstance(authority, str) or not authority.strip():
+            raise ValueError('operator authority required')
+        status = 'deferred_by_operator' if action == 'defer' else 'cancelled_by_operator'
+        with self.store.batch():
+            record = self.store.get('quota_checks', '', episode)
+            if record is None:
+                raise ValueError('unknown quota-check episode: ' + episode)
+            self.reconcile_receipt(record)
+            receipt = self.receipt(record)
+            previous = record.get('operator_control') or {}
+            original_due = record.get('original_due_at', record.get('due_at'))
+            if original_due is None:
+                original_due = (record.get('operator_defer') or {}).get('original_due_at')
+            if previous.get('status') != status or previous.get('authority') != authority:
+                control = {'action': action, 'status': status, 'authority': authority, 'at': self.clock(),
+                           'original_due_at': original_due, 'previous_status': record['status'],
+                           'message_uuid': record['message_uuid'], 'recipient': record.get('recipient'),
+                           'send_admitted': receipt is not None}
+                control['event_cursor'] = self.store.event('', 0, 'quota_episode_control', control,
+                                                          arrival_time=control['at'])
+                history = [*(record.get('operator_controls') or []), control]
+                self.save(record, status=status, due_at=None, original_due_at=original_due,
+                          delivery_status=record.get('delivery_status') or record['status'],
+                          operator_control=control, operator_controls=history,
+                          **{'operator_' + action: control})
+        # Intent is committed before stopping any pre-admission Send task. Existing receipts always win.
+        pending = [task for task in self.admissions.get(episode, ()) if not task.done()]
+        if receipt is None and pending:
+            for task in pending:
+                task.cancel()
+            self.save(record, admission_cancel_requested=True)
+        return {'episode_id': episode, 'action': action, 'status': record['status'], 'due_at': record['due_at'],
+                'record': record, 'display': self.display(record), 'receipt': receipt, 'message_replayed': False}
+
+    def enabled(self, episode):
+        return (episode is not None and episode.get('status') not in (*OPERATOR_STATUSES, 'sent')
+                and episode.get('due_at') is not None and self.clock() >= episode['due_at'])
 
     def arm(self, *, rate_limit_type, resets_at, record=None, program=None, socket_handle=None, role=None):
         """Called only for an observed halt or a real refused launch, never a quota/preflight read."""
@@ -94,6 +174,7 @@ class QuotaWake:
         if episode is None:
             episode = {'episode_id': key, 'rate_limit_type': 'five_hour', 'resets_at': reset,
                 'due_at': reset + 300 if reset is not None else None, 'detected_at': self.clock(),
+                'original_due_at': reset + 300 if reset is not None else None,
                 'status': 'scheduled' if reset is not None else 'delivery_problem',
                 'message_uuid': str(uuid.uuid4()), 'recipient': None, 'affected': []}
             if reset is None:
@@ -114,8 +195,7 @@ class QuotaWake:
         episode = self.store.get('quota_checks', '', key)
         if episode is None:
             return None
-        return {**{k: episode.get(k) for k in ('episode_id', 'due_at', 'status', 'recipient',
-                                              'message_uuid', 'failure', 'sent_at')}, 'resets_at': reset}
+        return {**self.display(episode), 'resets_at': reset}
 
     def current_manager(self):
         records = {r['native_uuid']: r for r in self.store.sessions() if r.get('role') == 'Manager'}
@@ -128,6 +208,9 @@ class QuotaWake:
     def tick(self, now):
         for episode in self.store.records('quota_checks'):
             key = episode['episode_id']
+            if episode.get('status') in OPERATOR_STATUSES:
+                self.reconcile_receipt(episode)  # late admitted delivery is still visible; never rearm
+                continue
             if (episode['status'] == 'sent' or episode['due_at'] is None or now < episode['due_at']
                     or now < episode.get('next_attempt_at', 0)):
                 continue
@@ -190,26 +273,29 @@ class QuotaWake:
 
     def reconcile_receipt(self, episode):
         from .host import released_receipt
+        if episode is None:
+            return False
+        episode.update(self.store.get('quota_checks', '', episode['episode_id']) or {})
         recipient = episode.get('recipient')
-        receipt = self.store.get('receipts', recipient[3:], episode['message_uuid']) if recipient else None
+        receipt = self.receipt(episode)
         if receipt is None:
             return False  # no durable Send admission: safe to use this SAME UUID, never a fresh message
         if receipt.get('acknowledged') or receipt.get('started') or receipt.get('completed'):
-            if episode['status'] != 'sent':
+            if (episode.get('delivery_status') if episode['status'] in OPERATOR_STATUSES else episode['status']) != 'sent':
                 self.save(episode, status='sent', sent_at=self.clock(), failure=None)
         elif (released_receipt(receipt) or receipt.get('status') in ('uncertain', 'cancelled', 'withheld')
               or self.host.state(recipient).get('owner') == 'gone'):
             self.save(episode, status='delivery_problem', failure=(
                 'Manager notice receipt is uncertain or undelivered; inspect its exact message UUID; never resent'))
-        elif episode['status'] != 'sending':
+        elif (episode.get('delivery_status') if episode['status'] in OPERATOR_STATUSES else episode['status']) != 'sending':
             self.save(episode, status='sending', failure=None)
         return True  # any existing receipt forbids semantic replay, including accepted-but-not-written
 
     async def advance(self, key):
-        """A nonblocking host task, outside all session settlement/recovery bookkeeping."""
+        """Advance a notice outside session bookkeeping; every yielded preparation rechecks operator control."""
         episode = self.store.get('quota_checks', '', key)
         try:
-            if self.reconcile_receipt(episode):
+            if self.reconcile_receipt(episode) or not self.enabled(episode):
                 return
             intended = episode.get('requested_recipient')
             record = self.host.state(intended) if intended else self.current_manager()
@@ -219,6 +305,9 @@ class QuotaWake:
                 raise RuntimeError('notice recipient is not a registered Manager')
             sid, eid = record['native_uuid'], record['execution_id']
             record = await self.host.reconnect(execution_id=eid, generation=record['generation'])
+            episode = self.store.get('quota_checks', '', key)
+            if self.reconcile_receipt(episode) or not self.enabled(episode):
+                return
             session = self.host.sessions.get(sid)
             if session is None or record.get('state') == 'launch_blocked':
                 raise RuntimeError('Manager transport unavailable; inspect its host state')
@@ -231,8 +320,28 @@ class QuotaWake:
             episode = self.store.get('quota_checks', '', key)
             text = self.message(episode)
             self.save(episode, status='sending', recipient=eid, generation=session.generation, submitted=text, failure=None)
-            # Exact UUID admission precedes stdin; even a lost reply is reconciled above, never sent as another input.
-            await session.send(episode['message_uuid'], text, text, steer=True)
+            async def admit():
+                latest = self.store.get('quota_checks', '', key)
+                if self.reconcile_receipt(latest) or not self.enabled(latest):
+                    return
+                # The native Send's only pre-admission await is its command lock. Operator control
+                # can stop this private task while it waits there; never cancel reconnect/real work.
+                await session.send(episode['message_uuid'], text, text, steer=True)
+            admission = asyncio.create_task(admit())
+            pending = self.admissions.setdefault(key, set())
+            pending.add(admission)
+            try:
+                await admission
+            except asyncio.CancelledError:
+                latest = self.store.get('quota_checks', '', key)
+                if latest is None or latest.get('status') not in OPERATOR_STATUSES:
+                    raise
+                if self.receipt(latest) is None:
+                    self.save(latest, delivery_status='not_admitted', admission_cancel_confirmed=True)
+            finally:
+                pending.discard(admission)
+                if not pending:
+                    self.admissions.pop(key, None)
             self.reconcile_receipt(episode)
         except Exception as error:
             # If Send admitted anything, receipt reconciliation owns the outcome, never a second semantic Send.

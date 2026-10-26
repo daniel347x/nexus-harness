@@ -386,6 +386,22 @@ it). The pane appends the notice's own line to the halt text (banner, row hover 
 recovery check due at …*, *sent*, or *delivery problem …*. Ordinary Send, `oc_seat resume`, interrupt,
 close and the guarded restart are unchanged; the notice adds no gate.
 
+`QuotaWake.control_episode(episode, action, authority)` synchronously defers or cancels **that exact episode**
+(`action: defer|cancel`, nonempty operator authority). It commits `deferred_by_operator` or
+`cancelled_by_operator`, `due_at:null`, the retained `original_due_at`, operator authority/time and a
+`quota_episode_control` event cursor before stopping any pending notice admission. Its structured reply
+includes the exact retained `record`, a `display` projection and the existing exact `receipt` if one was
+already admitted. Repeating the same action/authority is idempotent. Neither action erases affected work,
+changes the message UUID, resumes work, or changes any other episode's default reset + 300 s alarm.
+Same-episode halts may append affected records but never re-arm a controlled alarm, including after restart.
+
+An in-flight reconnect finishes normally and rechecks the durable control before Send. If notice Send is
+still waiting for its command lock and has no receipt, only that private pre-admission task is stopped;
+unrelated inputs and watched work are untouched. An already admitted Send may complete: operator status
+and the null deadline remain, while `delivery_status` separately retains `sending`, `sent` or
+`delivery_problem` and `display.send_admitted`/`receipt_status` show the actual receipt. A cancellation
+request is not a claim that admitted input was unsent; late acknowledgements remain visible without replay.
+
 ### Manager-requested account-switch outcome
 
 `claude_restart.sh --account LABEL --close-idle --resume UUID --notify-manager` opts into one
