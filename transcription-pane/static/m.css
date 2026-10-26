@@ -486,3 +486,16 @@ body.m-tune-open { overflow: hidden; }
 .m-account[data-phase="active"] .m-account-status { color: #b8f3c1; }
 .m-account:is([data-phase="refused"], [data-phase="failed"], [data-phase="unknown"]) .m-account-status { color: #ffbdad; }
 .m-account:is([data-phase="waiting"], [data-phase="switching"]) .m-account-status { color: var(--running-text); }
+
+/* New Manager runtime and the OpenCode Manager model/thinking sheet */
+.m-new-hint { margin: 4px 2px 0; font-size: 12.5px; line-height: 1.35; color: var(--faint); overflow-wrap: anywhere; }
+.m-new-hint:empty { display: none; }
+.m-check { display: flex; align-items: center; gap: 8px; }
+.m-check input { width: auto; }
+#m-tune-oc { display: flex; flex-direction: column; gap: 8px; }
+#m-tune-oc[hidden] { display: none; }
+#m-tune-oc-model { width: 100%; min-height: 44px; font-size: 16px; }
+#m-tune-oc-variants { grid-template-columns: repeat(auto-fit, minmax(64px, 1fr)); }
+#m-tune-oc-variants-empty { margin: 0 2px; }
+#m-tune-oc-variants-empty:empty { display: none; }
+#m-extras label.m-check { display: flex; align-items: center; gap: 8px; }

@@ -777,8 +777,8 @@ records carry neither, and no reconnect is offered while the old owner is unprov
 Select a validated main history target (the backend/target pill is routing
 authority; saved targets are revalidated on reload and never trusted). ✨ Refine
 (Alt+R) uses the reader's genuine human/assistant prose with your existing
-independent provider/API-key/model/prompts — not OpenCode records, not tools or
-thinking text. Backend, full target/main path, FileEpoch, target/draft/page
+independent provider/API-key/model/prompts — never tools or thinking text; native Claude
+targets never borrow OpenCode records. Backend, full target/main path, FileEpoch, target/draft/page
 revisions and selection are frozen before awaits and revalidated before the
 provider call, after inference and after clipboard completion; a file replacement
 or edit/restore/retarget-away-and-back cancels application even when the final
@@ -797,7 +797,86 @@ awaits. Later transcript growth is excluded from that frozen context; changing
 a record inside it refuses application. Native/windows-history retain their
 strict selected-path behavior.
 
-### Guarded Manager Send and controls (U06 prepared; production activation pending)
+### OpenCode Managers on desktop and phone
+
+In the desktop **Managers · Claude / OpenCode** surface, or directly on the phone **`/m`**,
+**＋ New Manager → OpenCode** offers the real workspace catalog (provider/model and that model's
+thinking variants) and the installed `manager` or `manager-gpt` persona. The chosen model is
+explicitly pinned; changing models never secretly changes persona. Native Claude remains the
+default runtime with its existing launch defaults. **Launch & select / Start** creates a named
+conversation in the existing `manager-sessions` workspace, with **no opening turn**. Its MCP
+connection status is information, not a launch gate or proof that a first turn has its tools ready.
+No CodeNomad tab, extension, PC visit or TUI is needed on the phone.
+
+Existing genuine OpenCode Managers share **Manager Sessions** on desktop and the phone's chip
+strip with Claude Managers. Select one to read and target that same Manager. Selection is GET-only:
+it never sends, resumes or wakes a process, and keeps your draft. A sleeping/ended native Claude
+Manager with reconnect authority also replaces the previous editor target when selected; only its
+later Send reconnects it. OpenCode Manager identity is its full `ses_` id plus the server-observed
+creation/folder witness. Actual root position, Manager agent and non-seat ownership decide authority,
+never a title or folder name. Managers are not cut off by the ordinary inventory's 45-day window;
+a saved full id can be revalidated directly after reload. Workers, Conductors and subagents remain
+read-only in the same viewer (including Programs → Read on the phone).
+
+**Send** goes directly through the guarded pane OpenCode routes. While the Manager is busy it is
+a native **steer**, taken at its next step boundary; no confirmation or idle-only refusal is added.
+The browser persists and reads back the complete original, exact boundary-trimmed submitted text,
+backend-qualified target and operation before requesting its one execution. The pane durably binds
+that intent to a server-clock native `msg_` id before its one upstream POST. Browser/phone clock skew
+cannot change native message ordering. A native id is not by itself an ACK: the pane compares the
+actual first-admitted target/type/text (and inbox delivery), since OpenCode's first admission wins
+without body equality.
+
+The receipt keeps **pane accepted**, **durable inbox pending**, **history delivered**, native turn
+**completed/failed**, and **uncertain/conflict** distinct. A pending inbox is not yet history delivery;
+a completed turn is not task acceptance or proof that every background effect stopped. Reply loss,
+page reload or pane restart only queries that same intent/id, never posts it again. A missing receipt
+stays uncertain. **I checked — release it** records your deliberate disposition after looking at the
+conversation; it keeps the original and never resends it. Exact native evidence can clear only the
+unchanged same target/draft and persisted original. Desktop reload keeps its draft; the phone retains
+its existing exact-restored-draft recovery rule. Edits, retargets and away-and-back changes invalidate
+older work monotonically. Another target's receipt cannot clear or hold the current draft.
+
+OpenCode original/journal slots retain full text without the native legacy recovery's rolling bounds.
+Browser storage failure prevents an unjournaled execution, never accepts a crop. Legacy Claude keys,
+originals and unresolved receipts remain; no site-storage clear is a recovery step. PC and phone
+drafts remain independent. OpenCode browser slots are `pane_manager_v1:opencode:*` on desktop and
+`pane_m_v1:manager:opencode:*` on phone; the pane's private durable journal is
+`~/.local/state/opencode-companion/transcription-pane/opencode-managers.sqlite3`.
+
+**Refine** and **What Refine sends** use the selected OpenCode Manager's genuine main user/assistant
+prose through a guarded server read, on both devices. Whole mode pages to exhaustion; Budgeted
+history explicitly takes the tail. Tools, reasoning, synthetic/system text, glance clips and only-loaded
+viewer rows are never substituted. Explicit no-context Refine reads no conversation. Refine's own
+provider, key, model and billing are unchanged; it does not run through Manager inference.
+
+Desktop model/thinking controls and the phone's **hold-chip** sheet use the real per-Manager catalog
+and native session readback. They work while busy and affect **future calls**, not a call already
+running. **■ Interrupt / ⋯ → Interrupt** records one intent and makes one native interrupt; a lost
+reply reads back state and never repeats that interrupt against a later turn. Acceptance is not cleanup
+settlement. Unknown settings/context never block Send. OpenCode context is the **newest measured
+assistant call's input + cache read + cache write + output + reasoning**, labelled with model window,
+basis and as-of time; native Claude's existing input-only figure and global account quota are separate.
+A missing measured call/window stays unknown, not zero and not an assumed million-token window.
+
+The new finite `/api/opencode/{manager,manager-models,launch-defaults,intent,launch-manager,send,
+control,receipt,context}` routes reuse `/m`'s exact origin/Tailscale-login guard. OpenCode's service
+password stays on the server. `/oc/*` stays loopback-only, and the original desktop follow/manual/
+queue/thinking bridge remains `/api/send`, unchanged. New intents and browser leases participate in
+the existing pane restart quiet check.
+
+**Activation checklist (operator work, not performed by this build):**
+1. Integrate the reviewed update with other pending changes and run the combined-tree checks,
+   preserving draft-safe selection of sleeping/reconnectable native Managers.
+2. Save any unsaved dictation externally. Dan or his Manager runs the existing guarded pane-only
+   `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart`
+   (background it from a Manager's own turn). No OpenCode, proxy or Claude-host restart is expected.
+3. Reload desktop and phone `/m` pages. On `/m` alone choose ＋ → OpenCode, choose model/thinking
+   and persona, Start, then supply the usual opening Manager prompt yourself. Try Send/steer, Refine,
+   hold-chip model/thinking, Interrupt and Context. Reopen that same Manager after reload; retain
+   browser recovery keys. Check native Claude and the old desktop follow/manual workflow too.
+
+### Native Claude Manager Send and controls (U06 prepared; production activation pending)
 
 The editor's ordinary Send button/hotkeys dispatch by backend; no native identifier enters
 OpenCode. For a registered Manager, Send first observes state and freezes UUID/generation plus
@@ -914,10 +993,11 @@ current behavior only.
 
 ### New Manager, way-out controls and honest refusals (guard sweep)
 
-* **＋ New Manager** (Claude mode, at the top of the conversation view's session list, always
+* **＋ New Manager** (Manager surface, at the top of the conversation view's session list, always
   visible; the editor drives its form in the same-origin frame): name (default one above the highest
   `Manager-Session-NNN` the pane knows: `scripts/.oc_config.json`, earlier pane names, transcript
-  labels), model (free entry with suggestions: any model the host's own launch rule accepts, so a new
+  labels), **runtime** (Native Claude, the default, or catalog-backed OpenCode as above), model (for
+  Native Claude, free entry with suggestions: any model the host's own launch rule accepts, so a new
   release needs no pane change; paid-context/provider routes stay refused by the host) and thinking
   (default Opus 5.5 / high). **Launch & select** posts
   `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort}`;
@@ -2129,9 +2209,10 @@ Optionally choose Safari **Share → Add to Home Screen**. Enter/import Refine s
 you will actually use it: a Home Screen app or another browser may have separate storage and
 need its own import. Do not clear site data to troubleshoot a Send.
 
-The page immediately lists **Claude Code host-registered Managers**, live or sleeping,
-newest created first, and keeps refreshing. Any other session (a Conductor, seat, worker, helper, native
-subagent or OpenCode session) opens read-only from **Programs** (see *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
+The page lists **Claude Code host-registered Managers**, live or sleeping, and genuine root
+**OpenCode Managers**, newest created first, and keeps refreshing. Other sessions (Conductors,
+seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
+*Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
 the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
 minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
@@ -2221,7 +2302,9 @@ and all phone/Claude origin refusals are unchanged.
 Reading never wakes a Manager and needs no key or setup. There is no login, wizard or session expiry.
 It is not the desktop pane: no full held-tool inspector, push notifications or offline/service-worker mode.
 
-**Model and thinking: press and hold a Manager chip.** Holding a chip still for about half a
+**Model and thinking: press and hold a Manager chip.** OpenCode uses the location-specific catalog
+and that model's variants, with native readback and no busy-only refusal (see *OpenCode Managers*
+above). Native Claude retains the following host behavior. Holding a chip still for about half a
 second (a scroll or an early lift cancels; a right-click or Android long-press does it too) opens a
 bottom sheet for that Manager without selecting it; the tap that ends the hold is swallowed, and
 the chips allow no iOS text selection or callout. The sheet shows the applied readback in the
@@ -2240,7 +2323,9 @@ refusal keeps the choice and says why. A sleeping or still-starting Manager's sh
 offers no Apply. Close, Escape or a touch outside closes it; the draft and Sends are untouched.
 
 **＋ New Manager** (the green ＋ at the right end of the Manager chips, beside maximize) is the
-desktop's New Manager at phone size. Its small form is pre-filled from the same
+desktop's New Manager at phone size, with **Native Claude | OpenCode** runtime choice. OpenCode
+offers catalog model/thinking/persona and no opening turn, entirely from `/m`. Native Claude's form
+is pre-filled from the same
 `GET /api/claude/launch-defaults`: the next `Manager-Session-NNN` name and Opus 5.5 / high, with
 model and thinking folded under *Model and thinking*. **Start** posts the desktop's exact
 `POST /api/claude/launch-manager` with a UUID the phone allocates (see *New Manager, way-out
@@ -2429,8 +2514,9 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
   Completed at xhigh or max, it adds the red thinking reminder under its status line (see *Thinking levels*).
   Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.
-- **Send** needs no Refine key. It reconnects a sleeping Manager on this deliberate press and
-  sends once; a Manager busy with its own turn receives a host steer at its next tool step.
+- **Send** needs no Refine key. A native Claude sleeping Manager reconnects on this deliberate
+  press; a busy Claude Manager receives a host steer. OpenCode Managers use direct native steer,
+  without a reconnect or watcher. Both paths journal once and query exact receipts on reply loss.
   Settings-unverified is a note, not a Send blocker. The phone saves and reads back its exact
   UUID/original/submitted/identity journal before one POST. A lost reply queries that receipt
   only, never resends. Only an exact ACK (or durable queued steer) clears unchanged text for
@@ -2453,7 +2539,9 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
 - **⋯ → Re-check settings** makes one read-only `get_settings` request, even while busy or held on
   settings, to show the applied model/thinking and clear a matching stale host hold. It sets
   nothing. The status says Send is open, still held (the host's reason), or did not verify.
-- **⋯ → Interrupt** stops only the selected Claude Manager's current turn through the host's native
+- **⋯ → Interrupt** requests interruption only of the selected Manager. OpenCode uses one
+  persisted native interrupt intent, with no confirmation or idle-only gate; acceptance is not proof
+  of cleanup, and a lost reply never repeats it. Native Claude stops its current turn through the host's native
   interrupt, with no confirmation. It is enabled while the page says Working and says *Nothing to
   interrupt: the Manager is idle* otherwise; a fresh state read checks again before the request.
   The draft and selection stay intact, so Send can immediately explain what happened. The status
@@ -2461,8 +2549,8 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   control request ID, never repeated (also after reload). Its journal slot is separate from settings
   controls, so an uncertain setter does not hold the emergency action. No session is closed or
   restarted, and background tasks are not stopped. Desktop already has **■ Interrupt** beside Send
-  (no equivalent ⋯ menu); its existing confirmation is unchanged. OpenCode sessions remain read-only
-  on the phone, with no abort proxy added. This menu addition needs only a phone page reload, no server restart.
+  (no equivalent ⋯ menu); its existing confirmation is unchanged. Non-Manager OpenCode sessions
+  remain read-only; the finite Manager control route is not an abort proxy for arbitrary sessions.
 
 A phone Send appears in the PC's existing polled conversation about a second later while that
 view is visible; drafts and keys do not sync between devices. The phone's draft, selection,
@@ -2759,6 +2847,15 @@ Use a fresh, short isolated HOME so test writes to private state stay out of a r
 user's paths and cannot overlap anything live. The legacy inspector scratch
 directory above is its fixture's own root, not product state. The launcher suite
 needs no HOME, no native launch and no inference.
+
+First-class OpenCode Manager coverage is in `test_opencode_managers.py`,
+`test_opencode_manager_inventory.py` and `scripts/test_oc_client_ids.py`; browser-side journal,
+desktop target/race and phone rules are in `opencode-manager-journal.test.cjs`,
+`opencode-manager-target.test.cjs`, `opencode-managers.test.cjs` and
+`phone-opencode-managers.test.cjs`. The actual-markup suites `opencode-managers` and
+`phone-opencode-managers` use the real pages with inert protocol/provider fixtures; native Claude
+and old OpenCode suites remain regression checks. Branch receipts retain exact runner selection,
+commit/tree/dirty state and limitations; only a clean matching tree qualifies a whole commit.
 
 Python tests mock OpenCode or use ephemeral loopback HTTP stub servers; no live prompts, credentials or paid calls
 are involved. Node tests run offline VM/DOM doubles, not a live browser. Provider safety tests cover limit/incomplete/

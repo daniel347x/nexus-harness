@@ -185,23 +185,71 @@ def oc_inbox(sid: str) -> list[dict]:
 
 
 # @beacon[
+#   id=oc_client@prompt_evidence,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Exact-id prompt evidence: inbox first then session-scoped paged history until that id or exhaustion, never a newest-N window or an assumed individual-message endpoint. Returns pending/delivered/missing plus unchanged native body for exact comparison; read failures stay errors.,
+# ]
+def prompt_evidence(sid: str, mid: str) -> tuple[str, dict | None]:
+    """Exact native id in inbox or fully paged session history, with its unchanged body.
+
+    Inbox-before-history cannot miss an atomic promotion. A native history user has no
+    sessionID: its provenance is this server-held session-scoped read, not a fabricated
+    field. The public protocol has a message-list endpoint, not an individual-message GET.
+    Missing means actual exhaustion (or a gone session), never a newest-50 cutoff.
+    """
+    try:
+        inbox = oc_inbox(sid)
+    except OpenCodeError as error:
+        if error.status != 404:
+            raise
+        return "missing", None
+    if not isinstance(inbox, list):
+        raise OpenCodeError(502, "read-failure", "OpenCode session inbox has an unexpected shape")
+    pending = next((i for i in inbox if isinstance(i, dict) and i.get("id") == mid), None)
+    if pending is not None:
+        return "pending", pending
+    query, seen = {"order": "desc", "limit": PAGE}, set()
+    while True:
+        status, parsed = oc_raw("GET", f"/api/session/{sid}/message" + _query(query))
+        if status == 404:
+            return "missing", None
+        if status >= 400:
+            tag = parsed.get("_tag", "") if isinstance(parsed, dict) else ""
+            msg = parsed.get("message", "") if isinstance(parsed, dict) else str(parsed or "")
+            raise OpenCodeError(status, tag, msg[:500])
+        page = parsed.get("data") if isinstance(parsed, dict) else None
+        if not isinstance(page, list) or any(not isinstance(m, dict) or not isinstance(m.get("id"), str) for m in page):
+            raise OpenCodeError(502, "read-failure", "OpenCode history page has an unexpected shape")
+        item = next((m for m in page if m["id"] == mid), None)
+        if item is not None:
+            return "delivered", item
+        cursor = (parsed.get("cursor") or {}).get("next")
+        if not cursor:
+            return "missing", None
+        if cursor in seen:
+            raise OpenCodeError(502, "read-failure", "OpenCode receipt history cursor did not advance")
+        seen.add(cursor)
+        query = {"cursor": cursor, "limit": PAGE}
+
+
+# @beacon[
 #   id=oc_client@confirm_prompt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Where a sent prompt is, by its msg_ id: delivered (in the history) / pending (still in the inbox; a busy session takes it at its next step boundary) / missing. Shared by oc_steer and oc_launch.,
+#   comment=Where a sent prompt is, by its msg_ id: delivered (found by exact id in paged history) / pending (inbox at the next step boundary) / missing (exhausted); shared by oc_steer and oc_launch, with unchanged public states/detail strings.,
 # ]
 def confirm_prompt(sid: str, mid: str, wait_s: float = 4.0) -> tuple[str, str]:
     """Where a sent prompt is, by its msg_ id, waiting up to wait_s for it to be taken in → (state, detail):
-    "delivered" (in the history) · "pending" (still in the inbox: a busy session takes it at its next step boundary)
-    · "missing" (in neither). The inbox is read before the history: delivery moves an item from one to the other in
-    one write, so it cannot slip past both reads."""
+    "delivered" (exact id in paged history) · "pending" (inbox, taken at its next step boundary)
+    · "missing" (exhausted). Inbox-first reads cannot miss a promotion; there is no newest-N cutoff."""
     deadline = time.time() + wait_s
     while True:
-        pending = any(i.get("id") == mid for i in oc_inbox(sid))
-        if not pending and any(m.get("id") == mid for m in oc_recent_messages(sid, 50, type="user")):
+        state, _item = prompt_evidence(sid, mid)
+        if state == "delivered":
             return "delivered", f"{mid} is in the session's history"
         if time.time() >= deadline:
-            if pending:
+            if state == "pending":
                 return "pending", f"{mid} is pending in the session's inbox (taken at its next step boundary)"
             return "missing", f"{mid} is in neither the session's history nor its inbox"
         time.sleep(1.0)
@@ -209,9 +257,10 @@ def confirm_prompt(sid: str, mid: str, wait_s: float = 4.0) -> tuple[str, str]:
 
 def oc_create_session(*, title: str, agent: str | None = None, model: dict | None = None, parent: str | None = None,
                       metadata: dict | None = None, directory: str | None = None,
-                      permissions: list | None = None) -> tuple[int, Any]:
+                      permissions: list | None = None, id: str | None = None) -> tuple[int, Any]:
     """Create a session. Always pass `model`: a session's agent does NOT supply it, and a session without one runs on
-    the server's default (the config's `model`, else the first text model in the catalog)."""
+    the server's default (the config's `model`, else the first text model in the catalog). `id` is a caller-chosen
+    native `ses_…` id for launch idempotency: the server returns an existing session with the same id."""
     body: dict[str, Any] = {"title": title}
     if agent:
         body["agent"] = agent
@@ -225,6 +274,8 @@ def oc_create_session(*, title: str, agent: str | None = None, model: dict | Non
         body["location"] = {"directory": directory}
     if permissions is not None:
         body["permissions"] = permissions
+    if id:
+        body["id"] = id
     return oc_request("POST", "/api/session", body)
 
 
@@ -237,15 +288,20 @@ def oc_update_session(sid: str, *, title: str | None = None, metadata: dict | No
     return oc_request("PATCH", f"/api/session/{sid}", body)
 
 
-def oc_prompt(sid: str, text: str, delivery: str | None = None, resume: bool | None = None) -> tuple[int, Any]:
+def oc_prompt(sid: str, text: str, delivery: str | None = None, resume: bool | None = None,
+              *, id: str | None = None) -> tuple[int, Any]:
     """Queue a prompt (always asynchronous); 200 → the inbox item {id: msg_…, payload, delivery}.
     delivery: "steer" (the default: taken at the session's next step boundary, e.g. when a running tool call returns)
-    | "queue" (taken only after the current turn ends). An idle session is woken unless resume is False."""
+    | "queue" (taken only after the current turn ends). An idle session is woken unless resume is False. `id` is a
+    caller-chosen native `msg_…` id; the first admission wins upstream without comparing the body, so compare the
+    returned item before acknowledging anything."""
     body: dict[str, Any] = {"text": text}
     if delivery:
         body["delivery"] = delivery
     if resume is not None:
         body["resume"] = resume
+    if id:
+        body["id"] = id
     return oc_request("POST", f"/api/session/{sid}/prompt", body)
 
 

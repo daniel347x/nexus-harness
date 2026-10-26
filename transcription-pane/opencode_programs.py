@@ -1,10 +1,11 @@
 """OpenCode sessions for the sidebar's trees, and one session's glance (read-only, bounded).
 
 The pane lists the OpenCode sessions that belong to a program (Conductors, seats, helpers, workers and the subagent
-children under them), so a mixed program reads as one tree beside its Claude Code sessions, and the freestanding quick
+children under them), so a mixed program reads as one tree beside its Claude Code sessions, the freestanding quick
 workers and helpers a Manager starts with no program (stamped `quick`), which sit in the sidebar's quick-worker section
-beside the Claude ones. Warm forks and any other session are not listed. This module supplies glances (status, outcome,
-model, cost and the last few text messages); opencode_conversation supplies the full conversation rows separately.
+beside the Claude ones, and ordinary genuine Managers (a root session on an actual Manager agent, never a title or
+folder). Warm forks and any other session are not listed. This module supplies glances (status, outcome, model, cost and
+the last few text messages); opencode_conversation supplies the full conversation rows separately.
 
 Every read goes through the pane server with OpenCode's Basic auth added here (never sent to the browser), with short
 timeouts and size bounds; the Claude rows never wait on it (the browser asks separately), and a failure is reported
@@ -156,13 +157,16 @@ def _forked(metadata) -> bool:
 #   id=opc-pane@program_rows,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=OpenCode sessions → the sidebar's tree rows: program sessions (metadata first, the scripts' title prefix only as the fallback for old Conductors) and freestanding quick workers/helpers (metadata quick, no program; never a title read), each with its socket; subagent children by parentID; warm forks and every other session dropped. Pure and bounded.,
+#   comment=OpenCode sessions → the sidebar's tree rows: program sessions (metadata first, the scripts' title prefix only as the fallback for old Conductors), freestanding quick workers/helpers (metadata quick, no program; never a title read), and ordinary genuine Managers (root, actual manager/manager-gpt agent, no seat/quick/program ownership stamp) as kind manager / role Manager / backend opencode / manager true, each with its socket where it has one; subagent children by parentID; warm forks and every other session dropped. Managers bypass the 45-day window, whose saved identity is revalidated separately. Pure and bounded.,
 # ]
 def program_rows(sessions: list, busy: set, now: float | None = None) -> list[dict]:
     """OpenCode sessions → the sidebar's tree rows (display only). Metadata decides; the title prefix is only the
     fallback for program sessions launched before the scripts stamped it. A freestanding quick worker or helper (stamped
-    `quick` with no program) is listed without a program, from its metadata alone. Subagent children join through
+    `quick` with no program) is listed without a program, from its metadata alone. An ordinary genuine Manager is a
+    root session on an actual Manager agent with no ownership stamp (`oc_running.is_manager_session`) and is listed as
+    kind manager, never from its title or folder; it bypasses the 45-day window. Subagent children join through
     parentID."""
+    from oc_running import is_manager_session  # the scripts' one Manager authority; title/folder never decides
     now = time.time() if now is None else now
     horizon = now - WINDOW_DAYS * 86400
     by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)
@@ -170,6 +174,10 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
     rows: dict[str, dict] = {}
     for sid, s in by_id.items():
         md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+        if is_manager_session(s):
+            rows[sid] = {"id": sid, "kind": "manager", "role": "Manager",
+                         "backend": "opencode", "manager": True}
+            continue
         parent = s.get("parentID") if isinstance(s.get("parentID"), str) and SESSION_ID.fullmatch(s["parentID"]) else None
         # A Manager's quick worker or helper started with no program: listed by its stamped metadata only.
         freestanding = (md.get("quick") is True and md.get("kind") in ("seat", "worker", "helper")
@@ -242,8 +250,8 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
         s = by_id[sid]
         times = s.get("time") if isinstance(s.get("time"), dict) else {}
         created = _ms(times.get("created"))
-        if created is not None and created < horizon:
-            continue
+        if created is not None and created < horizon and row.get("manager") is not True:
+            continue                    # Managers stay listable: a saved identity is revalidated by its own id
         cost = s.get("cost")
         row.update(title=_text(s.get("title"), 300) or sid, agent=_text(s.get("agent"), 80), model=_model(s.get("model")),
                    cost=round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None,

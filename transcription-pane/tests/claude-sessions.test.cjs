@@ -367,6 +367,16 @@ test('Dan 216: selecting a reconnectable ended Manager replaces the previous Sen
     assert.ok(requests.length>0);assert.ok(requests.every(r=>r.method==='GET'));
   }
 });
+test('Dan 216: native workers and stored history never auto-target the editor; only a Manager row does',async()=>{
+  const worker={...session,source:'host',role:'worker',state:'ready',lifecycle:'live',executionId:'cc-worker',title:'Worker row',capabilities:{nativeInput:true,controls:true,reconnect:true}};
+  const history={...session,title:'Archived history',source:'windows-history',state:'unmanaged-history'};
+  for(const row of [worker,history]) {
+    const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[row],status:'complete',hasMore:false}):page([event(1)],{targetInfo:row}));
+    await f.api.browse(row);
+    assert.equal(f.api.state.targetAction,null,'no target action is created for '+row.role);
+    assert.equal(f.messages.filter(m=>m.type==='target'||m.type==='hello').length,0,'nothing is posted for '+row.role);
+  }
+});
 test('Dan: inventory follows fresh launches on its modest automatic cadence without retargeting existing editor intent',async()=>{
   let launched=false,lists=0;const fresh={...session,sessionRef:'new',title:'Fresh Manager',source:'host',role:'Manager',state:'ready',capabilities:{nativeInput:true,controls:true}};
   const f=fixture(url=>{if(url.startsWith('/api/claude/sessions')){lists++;return env({sessions:launched?[session,fresh]:[session],status:'complete',hasMore:false});}return page([]);});await f.api.list();launched=true;

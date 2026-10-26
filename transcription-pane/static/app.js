@@ -37,6 +37,8 @@ const K = {
   claudeSend: 'pane_claude_send_v1',
   claudeControl: 'pane_claude_control_v1',
   claudeLaunch: 'pane_claude_launch_v1',
+  managerTarget: 'pane_manager_target_v1',
+  managerDraft: 'pane_manager_draft_v1',
   // A bad journal's export-and-clear: the exported copy (when it fits) and the recorded disposition.
   claudeJournalQuarantine: 'pane_claude_journal_quarantine_v1',
   claudeJournalDisposition: 'pane_claude_journal_disposition_v1',
@@ -102,10 +104,15 @@ function short(sid) { return sid ? sid.slice(0, 12) + '…' : ''; }
 //   id=opc-pane@retainOriginal,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Bounded browser-local recovery before Refine/Send/restore; verify persistence or block the destructive operation without cropping the original.,
+//   comment=Browser-local full-original recovery before Refine/Send/restore: native legacy recovery is retained; OpenCode Managers use independent uncapped per-original slots and exact readback, never cropping or evicting their long dictation.,
 // ]
 function retainOriginal(text, action) {
   try {
+    if (state.backend === 'claude' && state.ocManagerTarget) {
+      const raw = JSON.stringify({text,action,at:new Date().toISOString()}), key = 'pane_manager_original_v1:'+crypto.randomUUID();
+      ls.set(key,raw); if (ls.get(key) !== raw) throw new Error('original write readback failed');
+      return true;
+    }
     const old = readOriginals();
     const entry = { text, action, at: new Date().toISOString() };
     const next = [entry, ...old.filter((e) => e.text !== text)].slice(0, RECOVERY_COUNT);
@@ -139,7 +146,10 @@ async function copyText(text) {
 }
 function showRecovery() {
   try {
-    const entries = readOriginals(), sel = $('recovery-select');
+    const extra=[];
+    for (let i=0;i<localStorage.length;i++) { const key=localStorage.key(i); if (key?.startsWith('pane_manager_original_v1:')) extra.push(JSON.parse(ls.get(key))); }
+    if (globalThis.opcOpenCodeManager) for (const op of openCodeManagerApi().entries('send')) extra.push({text:op.intent.original,action:'OpenCode Send '+op.operationId,at:new Date(op.createdAt).toISOString()});
+    const entries = [...extra.reverse(),...readOriginals()], sel = $('recovery-select');
     sel.innerHTML = '';
     entries.forEach((e, i) => sel.add(new Option(e.at + ' · before ' + e.action + ' · ' + kb(utf8len(e.text)), String(i))));
     const preview = () => { $('recovery-text').value = entries[Number(sel.value)]?.text || ''; };
@@ -195,6 +205,7 @@ const state = {
   claudeObserving: false, claudeControlSending: false,
   claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null,
   claudeLaunch: null, claudeReconnectRefusal: null,
+  ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
 };
 
 // @beacon[
@@ -220,13 +231,13 @@ function draftChanged() {
 //   id=opc-pane@freezeRefineTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Freeze backend/full native main identity and target/page/draft revisions before awaits; context outages never imply deliberate no-context.,
+//   comment=Freeze the selected backend-qualified Manager or legacy target with monotonic target/page/draft revisions before awaits; context outages never imply deliberate no-context.,
 // ]
 function freezeRefineTarget() {
   return Object.freeze({backend: state.backend, targetRevision: state.targetRevision,
     draftRevision: state.draftRevision, pageEpoch: state.pageEpoch,
     noContext: state.backend === 'claude' && ls.get(K.nativeNoContext, 'false') === 'true',
-    target: state.backend === 'claude' ? (state.claudeTarget ? Object.freeze({...state.claudeTarget}) : null) :
+    target: state.backend === 'claude' ? (state.ocManagerTarget ? Object.freeze({...state.ocManagerTarget}) : state.claudeTarget ? Object.freeze({...state.claudeTarget}) : null) :
       (state.target ? Object.freeze({...state.target}) : null)});
 }
 
@@ -235,6 +246,8 @@ function sameRefineTarget(frozen, draft = false) {
       state.pageEpoch !== frozen.pageEpoch || (draft && state.draftRevision !== frozen.draftRevision)) return false;
   if (frozen.backend !== 'claude') return (state.target?.id || null) === (frozen.target?.id || null);
   if ((ls.get(K.nativeNoContext, 'false') === 'true') !== frozen.noContext) return false;
+  if (frozen.target?.backend === 'opencode' || state.ocManagerTarget)
+    return globalThis.opcOpenCodeManager?.same(state.ocManagerTarget,frozen.target) === true;
   const current = state.claudeTarget, original = frozen.target;
   if (!original || !current) return original === current;
   return ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>current[k] === original[k]);
@@ -242,7 +255,10 @@ function sameRefineTarget(frozen, draft = false) {
 
 async function revalidateRefineTarget(frozen, signal, context = null) {
   if (!sameRefineTarget(frozen, true)) throw new Error('Refine target/draft changed; original retained');
-  if (frozen.backend === 'claude' && frozen.target && !frozen.noContext) {
+  if (frozen.target?.backend === 'opencode' && !frozen.noContext) {
+    const actual=await openCodeManagerApi().validate(frozen.target.sessionId,signal);
+    if (!openCodeManagerApi().same(actual.target,frozen.target)) throw new Error('OpenCode Manager witness changed; original retained');
+  } else if (frozen.backend === 'claude' && frozen.target && !frozen.noContext) {
     const host = frozen.target.source === 'host', pin = host && context ? context : null;
     const actual = await fetchClaudeTarget(frozen.target.targetRef, signal, pin);
     if (host ? !['source','executionId','generation','uuid','role','scope'].every(k=>actual[k] === frozen.target[k]) || (pin &&
@@ -411,7 +427,7 @@ async function reselectCurrentManager() {
 //   id=opc-pane@acceptClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Validate explicit host session or strict history target then ACK only if action order and local TargetRevision still match; transcript leaves are never Send authority.,
+//   comment=Validate explicit native host/history authority then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing its drafts or journal, and retains native legacy recovery keys.,
 // ]
 async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalidate = false) {
   if (!targetRefValid(ref) || expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
@@ -431,7 +447,8 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
     if (!revalidate) {
       // Write both keys before publishing authority. No saved binding or arm.
       const previous = ls.get(K.claudeTarget), oldBackend = ls.get(K.backend);
-      try { ls.set(K.claudeTarget, JSON.stringify(target)); ls.set(K.backend, 'claude'); }
+      try { ls.set(K.claudeTarget, JSON.stringify(target)); ls.set(K.backend, 'claude');
+        ls.set(K.managerTarget,JSON.stringify({backend:'claude',target,selection:globalThis.crypto?.randomUUID?.() || state.pageEpoch+'-'+Date.now()+'-'+Math.random()})); }
       catch (e) {
         try { previous === null ? ls.del(K.claudeTarget) : ls.set(K.claudeTarget, previous);
           oldBackend === null ? ls.del(K.backend) : ls.set(K.backend, oldBackend); } catch (_) {}
@@ -439,6 +456,7 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
       }
       invalidateTarget(); state.backend = 'claude'; state.target = null;
     }
+    state.ocManagerTarget = null; state.ocManager = null; state.ocManagerCatalog = null;
     state.claudeTarget = target; state.claudeTargetHint = target; state.claudeManager = null;
     state.claudeTargetError = null; state.claudeReselect = null; state.claudeSuccessor = null; state.claudeRecoveryRevision++;
     selectClaudeJournals(target);
@@ -465,20 +483,25 @@ async function handleTargetMessage(event) {
     return reply({schemaVersion:1,type:'presence',clientId:m.clientId,requestId:m.requestId,
       editorId:state.editorId,targetRevision:state.targetRevision});
   }
-  if (!direct || m.type !== 'target' || Object.keys(m).some(k => !['schemaVersion','type','clientId','editorId','actionId','actionRevision','targetRevision','targetRef','automatic'].includes(k)) ||
+  if (!direct || m.type !== 'target' || Object.keys(m).some(k => !['schemaVersion','type','clientId','editorId','actionId','actionRevision','targetRevision','targetRef','automatic','backend','sessionId'].includes(k)) ||
       m.editorId !== state.editorId || typeof m.actionId !== 'string' || !m.actionId || m.actionId.length > 128 ||
       !Number.isSafeInteger(m.actionRevision) || m.actionRevision < 1 || !Number.isSafeInteger(m.targetRevision) ||
       (m.automatic !== undefined && typeof m.automatic !== 'boolean') ||
-      !targetRefValid(m.targetRef)) return;
+       !(m.backend === 'opencode' ? /^ses_[A-Za-z0-9]{8,64}$/.test(m.sessionId || '') : targetRefValid(m.targetRef))) return;
   const ack = (applied, reason, pending=false) => reply({schemaVersion:1,type:'ack',clientId:m.clientId,editorId:state.editorId,
     actionId:m.actionId,actionRevision:m.actionRevision,applied,reason,targetRevision:state.targetRevision,...(pending?{pending:true}:{})});
   const last = state.targetActions.get(m.clientId) || 0;
   if (m.actionRevision <= last) return ack(false, 'old action; not applied');
   if (!state.targetActions.has(m.clientId) && state.targetActions.size >= 32) return ack(false, 'editor client limit; reload history');
   state.targetActions.set(m.clientId, m.actionRevision);
+  draftChanged(); // A deliberate target action invalidates an older ACK even before its validation GET returns.
   state.claudePendingSelection = null;
   const current = () => state.targetActions.get(m.clientId) === m.actionRevision && state.targetRevision === m.targetRevision;
   try {
+    if (m.backend === 'opencode') {
+      await acceptOpenCodeManager(m.sessionId,m.targetRevision,()=>state.targetActions.get(m.clientId) === m.actionRevision);
+      status(state.nativeTargetStatus,'ok'); ack(true,state.nativeTargetStatus); return;
+    }
     await acceptClaudeTarget(m.targetRef, m.targetRevision, () => state.targetActions.get(m.clientId) === m.actionRevision);
     if (state.claudeLaunch && state.claudeTarget?.uuid !== state.claudeLaunch.uuid) {
       // Dan chose another target while a New Manager was starting: his choice wins.
@@ -488,7 +511,7 @@ async function handleTargetMessage(event) {
     status(state.nativeTargetStatus,isClaudeManager() ? 'ok' : 'info');
     ack(true, state.nativeTargetStatus);
   } catch (e) {
-    if (m.automatic && current()) {
+    if (m.automatic && m.backend !== 'opencode' && current()) {
       state.claudePendingSelection = {ref:m.targetRef,revision:m.targetRevision,current,ack};
       state.nativeTargetStatus = 'Connecting · checking the selected Manager again; draft retained';
       status(state.nativeTargetStatus,'info'); ack(false,state.nativeTargetStatus,true);
@@ -504,6 +527,11 @@ async function initializeTargetState() {
   }
   try {
     state.backend = ls.get(K.backend, 'opencode') === 'claude' ? 'claude' : 'opencode';
+    const managerSaved = JSON.parse(ls.get(K.managerTarget,'null'));
+    if (managerSaved?.backend === 'opencode') {
+      await acceptOpenCodeManager(managerSaved.target.sessionId,state.targetRevision,()=>true,true,managerSaved.target);
+      restoreLaunch(); renderTarget(); return;
+    }
     const raw = ls.get(K.claudeTarget);
     if (raw) {
       const stored = JSON.parse(raw);
@@ -563,7 +591,7 @@ async function pollWatcher() {
 //   id=opc-pane@resolveTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Discriminated target owner: preserve OpenCode follow/manual/stale while native read-only target ignores watcher and old asynchronous target resolutions.,
+//   comment=Discriminated target owner: the integrated Manager surface selects validated Claude or OpenCode authority independently of the preserved legacy follow/manual/stale watcher adapter.,
 // ]
 async function resolveTarget() {
   if (state.backend === 'claude') { renderTarget(); return; }
@@ -674,6 +702,22 @@ function renderTarget() {
   renderClaudeLayout(native);
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
+  if (native && state.ocManagerTarget) {
+    const t=state.ocManagerTarget, api=openCodeManagerApi(); let pending=null;
+    try { pending=api.pending(t); } catch (e) { state.ocManagerError=e.message; }
+    $('send-btn').disabled=!!(state.sending || state.refineAbort || state.targetValidationAbort || pending);
+    if (!state.refineAbort) $('refine-btn').disabled=!!state.targetValidationAbort && ls.get(K.nativeNoContext,'false') !== 'true';
+    $('native-context-choice').hidden=false; $('native-no-context').checked=ls.get(K.nativeNoContext,'false') === 'true';
+    $('backend-status').textContent='OpenCode Manager · direct Send (busy → native steer) · no CodeNomad required';
+    $('claude-reselect').hidden=true;
+    const pill=$('target-pill'); pill.className='pill pill-manual';
+    pill.textContent='OpenCode · Manager · '+(state.ocManager?.title || t.sessionId);
+    pill.title=t.sessionId+'\n'+(state.ocManager?.directory || '')+'\nTargetRevision '+state.targetRevision;
+    if (ls.get(K.nativeNoContext,'false') === 'true') $('ctx-info').textContent='Conversation context omitted by explicit choice';
+    else if (state.ctx?.backend !== 'opencode') $('ctx-info').textContent='— · refresh OpenCode main conversation context';
+    $('cache-info').textContent=opcOpenCodeManager.contextLabel(state.ocManager?.context);
+    renderClaudeManager(); renderNewManager(); return;
+  }
   $('send-btn').disabled = !!(!!state.sending || !!state.refineAbort ||
    (native && ((!isClaudeManager() && !reconnectableManager()) || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
       (pendingConversationSend() && !reconnectableManager()))));
@@ -748,10 +792,17 @@ function contextMessageId(m, ordinal) {
 //   id=opc-pane@buildContext,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Freeze genuine Refine prose independently of Send authority: whole history and exhausted OpenCode paging by default, or the explicit legacy byte-budgeted tail; carry UTF16 cache boundaries without changing identity or extraction rules.,
+//   comment=Freeze genuine Refine prose independently of Send authority: either-device OpenCode Managers use the guarded server paged context; native Claude and legacy desktop OpenCode retain whole/budgeted reads and UTF16 boundaries.,
 // ]
 async function buildContext(sid, signal) {
   const mode = refineHistoryMode(), whole = mode === 'whole';
+  if (sid?.target?.backend === 'opencode') {
+    const saved=ls.get(K.ctxKb,'50');
+    if (!whole && (!/^\d+$/.test(saved) || Number(saved)<5 || Number(saved)>400)) throw new Error('Context budget must be 5–400 KiB');
+    const ctx=await openCodeManagerApi().context(sid.target,mode,Number(saved)*1024,signal);
+    if (!sameRefineTarget(sid)) throw new Error('OpenCode context target changed; original retained');
+    return ctx;
+  }
   if (sid && typeof sid === 'object' && sid.backend === 'claude') {
     const frozen = sid, t = frozen.target;
     if (!t || t.scope !== 'main') throw new Error('Claude Refine requires a validated main history target; or explicitly choose no conversation context');
@@ -995,6 +1046,7 @@ async function callWithRetry(p, model, apiKey, system, user, ctrl, anthropicUser
 // survives a generation resume; a deliberate no-context Refine has its own key.
 function refineCacheKey(frozen) {
   if (frozen.noContext) return 'no-context';
+  if (frozen.target?.backend === 'opencode') return 'opencode:'+frozen.target.sessionId;
   if (frozen.backend === 'claude') { const t = frozen.target; return t ? 'claude:' + (t.executionId || t.uuid) : 'no-context'; }
   return frozen.target?.id ? 'opencode:' + frozen.target.id : 'no-context';
 }
@@ -1170,6 +1222,181 @@ function endedManagerText(t) {
   if (t?.lifecycle === 'sleeping') return sleepingManagerText(t);
   return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' Send to it reconnects the conversation.';
 }
+// ---------------------------------------------------------------- OpenCode Manager device adapter (the same editor/viewer)
+let ocManagerJournal = null;
+function openCodeManagerApi() {
+  return ocManagerJournal ||= opcOpenCodeManager.create({prefix:'pane_manager_v1'});
+}
+// @beacon[
+//   id=opc-pane@acceptOpenCodeManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=GET-only root-Manager validation by full OpenCode id and server creation/directory witness, independent of inventory age; retarget revisions and direct-frame action order win, drafts and native legacy keys remain intact.,
+// ]
+async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision, current=()=>true, revalidate=false, saved=null) {
+  if (expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
+  state.targetValidationAbort?.abort();
+  const ctrl=new AbortController(), validation=++state.targetValidation;
+  state.targetValidationAbort=ctrl; renderTarget();
+  try {
+    const data=await openCodeManagerApi().validate(sid,ctrl.signal);
+    if (saved && !openCodeManagerApi().same(saved,data.target)) throw new Error('Saved OpenCode Manager witness changed; select it deliberately');
+    if (ctrl.signal.aborted || validation !== state.targetValidation || expectedRevision !== state.targetRevision || !current()) throw new Error('newer target action won; not applied');
+    if (!revalidate) {
+      ls.set(K.managerTarget,JSON.stringify({backend:'opencode',target:data.target,selection:crypto.randomUUID()}));
+      ls.set(K.backend,'claude'); invalidateTarget(); state.backend='claude'; state.target=null;
+      if (state.claudeLaunch) { state.claudeLaunch=null; saveLaunch(null); } // explicit runtime selection wins over an older native launch
+    }
+    state.ocManagerTarget=data.target; state.ocManager=data; state.ocManagerError=null; state.ocManagerCatalog=null;
+    state.claudePendingSelection=null; state.claudeTargetError=null;
+    state.nativeTargetStatus='Ready: sending directly to OpenCode Manager '+data.title;
+    void loadOpenCodeManagerCatalog(data.target);
+    return data.target;
+  } finally { if (state.targetValidationAbort === ctrl) state.targetValidationAbort=null; renderTarget(); }
+}
+async function loadOpenCodeManagerCatalog(target=state.ocManagerTarget) {
+  if (!target) return;
+  try {
+    const data=await openCodeManagerApi().request('manager-models?'+new URLSearchParams({id:target.sessionId}));
+    if (openCodeManagerApi().same(target,state.ocManagerTarget)) { state.ocManagerCatalog=data.models; renderOpenCodeManager(true); }
+  } catch (e) { if (openCodeManagerApi().same(target,state.ocManagerTarget)) state.ocManagerError='Model catalog: '+e.message; }
+}
+function fillOpenCodeModels(select, variants, catalog, model=null) {
+  if (!select || !variants) return;
+  const key=m=>m.providerID+'/'+m.id;
+  const chosen=model ? key(model) : select.value;
+  if (catalog) {
+    select.replaceChildren(...catalog.map(m=>new Option(key(m)+(m.name && m.name !== m.id ? ' · '+m.name : ''),key(m))));
+    if ([...select.options].some(o=>o.value === chosen)) select.value=chosen;
+  }
+  const hit=(catalog || []).find(m=>key(m) === select.value), previous=variants.value;
+  const levels=Array.isArray(hit?.variants) ? hit.variants : Object.keys(hit?.variants || {});
+  variants.replaceChildren(new Option('Default',''),...levels.map(v=>new Option(v,v)));
+  variants.value=model && key(model) === select.value ? model.variant || '' : levels.includes(previous) ? previous : '';
+}
+function selectedOpenCodeModel(select,variants) {
+  const value=select?.value || '', slash=value.indexOf('/');
+  if (slash<1) throw new Error('Choose a catalog model');
+  return {providerID:value.slice(0,slash),id:value.slice(slash+1),...(variants?.value ? {variant:variants.value} : {})};
+}
+function renderOpenCodeManager(fresh=false) {
+  const t=state.ocManagerTarget, panel=$('opencode-manager-panel'); if (!t || !panel) return;
+  const data=state.ocManager, model=data?.model;
+  $('opencode-effective').textContent=(model ? model.providerID+'/'+model.id+' · thinking '+(model.variant || 'Default')+' · session readback' : 'Model readback unknown')+
+    ' · affects future calls, not a running call';
+  $('opencode-context').textContent=opcOpenCodeManager.contextLabel(data?.context);
+  $('opencode-observation').textContent=(data?.busy === true ? 'Working · Send steers at the next step boundary' : data?.busy === false ? 'Idle · Send goes directly to this Manager' : 'Activity unknown · Send remains available')+
+    (state.ocManagerError ? ' · '+state.ocManagerError : '');
+  const quick=$('claude-interrupt-now'); if (quick) { quick.hidden=false; quick.disabled=false; quick.classList?.toggle('busy',data?.busy === true); quick.title='Interrupt this OpenCode Manager once; your draft stays'; }
+  const choices=t.sessionId+'/'+t.witness;
+  if (state.ocManagerCatalog && (fresh || $('opencode-model').dataset.target !== choices)) {
+    fillOpenCodeModels($('opencode-model'),$('opencode-variant'),state.ocManagerCatalog,model);
+    $('opencode-model').dataset.target=choices;
+  }
+  let entries=[]; try { entries=openCodeManagerApi().entries(); } catch (e) { state.ocManagerError=e.message; }
+  $('opencode-receipts').textContent=entries.filter(r=>r.kind !== 'launch').map(r=>
+    (r.kind === 'send' ? 'Send ' : 'Control ')+r.operationId+' · '+r.intent.target.sessionId+' · '+
+    (r.receipt?.state || r.phase)+(r.releasedAt ? ' · released by Dan, never resent' : '')+
+    (r.receipt?.detail ? ' · '+r.receipt.detail : '')+(r.error ? ' · '+r.error : '')).join('\n') || 'No pane OpenCode receipt';
+  let pending=null; try { pending=openCodeManagerApi().pending(t); } catch (e) { state.ocManagerError=e.message; }
+  $('opencode-send-release').hidden=!pending; $('opencode-send-release').disabled=!!state.sending;
+}
+// @beacon[
+//   id=opc-pane@applyOpenCodeSendReceipt,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Exact native pending/delivered evidence can clear only the unchanged desktop page/target/draft plus exact persisted selection/draft markers; originals and old-target journals stay retained, never a reload clear or a second Send.,
+// ]
+function applyOpenCodeSendReceipt(record) {
+  const api=openCodeManagerApi();
+  if (!api.acknowledged(record) || record.handledAck) return record;
+  const original=record.intent.original, frozen=record.frozen;
+  let note='Exact '+record.receipt.state+' receipt · original retained';
+  const unchanged=frozen && sameRefineTarget(frozen,true) && $('transcript').value === original &&
+    record.savedTarget === ls.get(K.managerTarget) && record.savedDraft === ls.get(K.managerDraft);
+  if (unchanged && !record.draftSaveFailed) {
+    try {
+      ls.set(K.lastSent,record.intent.submitted);
+      if (clearSavedDraft(original)) { $('transcript').value=''; draftChanged(); clearTimeout(draftTimer); note+=' · unchanged draft cleared'; }
+      else note+=' · stored draft changed; kept';
+    } catch (e) { note+=' · draft kept: '+e.message; }
+  } else note+=' · draft/page/target changed; retained draft WAS sent, do not resend';
+  record=api.save({...record,handledAck:true,note});
+  if (api.same(record.intent.target,state.ocManagerTarget) && frozen?.targetRevision === state.targetRevision)
+    status('OpenCode '+note,'ok','opencode:'+record.operationId);
+  return record;
+}
+// @beacon[
+//   id=opc-pane@sendOpenCodeManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Desktop direct OpenCode Manager Send journals complete original/submitted/target/native id before one steer POST; busy and unknown context never refuse it. Exact receipt plus unchanged page/target/draft and persisted markers alone clear; a lost reply only queries.,
+// ]
+async function sendOpenCodeManager() {
+  const api=openCodeManagerApi(), original=$('transcript').value;
+  if (!original.trim()) return status('nothing to send','err');
+  if (state.refineAbort || state.sending || state.targetValidationAbort) return;
+  const frozen=freezeRefineTarget(), target=frozen.target;
+  let prior;
+  try { prior=api.pending(target); }
+  catch (e) { return status('OpenCode recovery: '+e.message+' · draft kept; nothing sent','err'); }
+  if (prior) { prior=await api.poll(prior); applyOpenCodeSendReceipt(prior); if (api.pending(target)) return status('This OpenCode Send is uncertain; query its receipt or use I checked — release it. Nothing resent.','info'); }
+  clearTimeout(draftTimer); const draftSaved=saveDraft();
+  state.sending=true; renderTarget();
+  try {
+    const observed=await api.validate(target.sessionId);
+    if (!api.same(observed.target,target) || !sameRefineTarget(frozen,true) || $('transcript').value !== original) throw new Error('Manager or draft changed; nothing sent');
+    const record=await api.begin('send',{target,original,submitted:original.trim(),delivery:'steer'},
+      {frozen,savedTarget:ls.get(K.managerTarget),savedDraft:ls.get(K.managerDraft),draftSaveFailed:!draftSaved});
+    if (!sameRefineTarget(frozen,true) || $('transcript').value !== original) { api.release(record); throw new Error('Manager or draft changed before POST; prepared intent released, never sent'); }
+    const result=await api.execute(record);
+    if (api.acknowledged(result)) applyOpenCodeSendReceipt(result);
+    else status('OpenCode Send '+(result.receipt?.state || 'uncertain')+' · full original retained; querying this id only','info','opencode:'+result.operationId);
+  } catch (e) { status('OpenCode Send: '+e.message+' · draft retained; any saved intent is query-only','err'); }
+  finally { state.sending=false; renderTarget(); }
+}
+// @beacon[
+//   id=opc-pane@controlOpenCodeManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Desktop OpenCode model/variant and Interrupt intents use persisted caller records and one native POST, including while busy; setters verify session readback, uncertain interrupts never repeat, and controls never change Refine settings or drafts.,
+// ]
+async function controlOpenCodeManager(operation) {
+  const api=openCodeManagerApi(), target=state.ocManagerTarget, revision=state.targetRevision;
+  if (!target) return;
+  const op=operation === 'interrupt' ? 'interrupt' : 'set_model';
+  try {
+    const model=op === 'interrupt' ? null : selectedOpenCodeModel($('opencode-model'),$('opencode-variant'));
+    const record=await api.begin('control',{target,operation:op,model},{targetRevision:revision});
+    if (revision !== state.targetRevision || !api.same(target,state.ocManagerTarget)) { api.release(record); return status('Target changed; control not submitted','info'); }
+    const result=await api.execute(record);
+    status('OpenCode '+op+' · '+(result.receipt?.state || 'uncertain')+' · '+(result.receipt?.detail || 'readback pending; never automatically repeated'),'info');
+    await pollOpenCodeManager();
+    if (op !== 'interrupt') { state.ocManagerCatalog=null; await loadOpenCodeManagerCatalog(target); }
+  } catch (e) { status('OpenCode control: '+e.message+' · intent retained, never automatically repeated','err'); }
+}
+// @beacon[
+//   id=opc-pane@pollOpenCodeManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Desktop OpenCode observation reconciles saved intents query-only across reload/restart and retains target-qualified receipts; late evidence cannot clear another Manager, an edited draft or a new page. Manager context/settings are separate from account quota.,
+// ]
+async function pollOpenCodeManager() {
+  if (state.ocManagerObserving || !state.ocManagerTarget) return;
+  state.ocManagerObserving=true;
+  const api=openCodeManagerApi(), target=state.ocManagerTarget;
+  try {
+    try { const data=await api.validate(target.sessionId); if (api.same(target,state.ocManagerTarget) && api.same(target,data.target)) { state.ocManager=data; state.ocManagerError=null; } }
+    catch (e) { if (api.same(target,state.ocManagerTarget)) state.ocManagerError=e.message; }
+    for (const record of api.entries()) {
+      if (record.releasedAt || ['failed','conflict','completed','created','applied'].includes(record.receipt?.state)) continue;
+      const result=await api.poll(record);
+      if (result.kind === 'send') applyOpenCodeSendReceipt(result);
+    }
+    await adoptOpenCodeLaunch();
+  } catch (e) { state.ocManagerError=e.message;
+  } finally { state.ocManagerObserving=false; renderTarget(); }
+}
 // ---------------------------------------------------------------- New Manager (the escape hatch)
 // ＋ New Manager sits at the top of the conversation view's session list, always visible: its
 // controls are the same-origin sessions frame's DOM, driven from here like the rest of the editor.
@@ -1181,7 +1408,7 @@ function nm(id) {
 //   id=opc-pane@wireNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Wires the New Manager button/form wherever it lives (the sessions frame, rewired on each frame load); the launch and adoption logic stays in the editor.,
+//   comment=Wires the existing New Manager form in the same-origin sessions frame, including native Claude or catalog-backed OpenCode runtime/model/persona choices; launch and target adoption stay in the editor.,
 // ]
 function wireNewManager() {
   const button = nm('claude-new-manager'); if (!button || button.dataset?.wired === '1') return;
@@ -1189,6 +1416,8 @@ function wireNewManager() {
   button.onclick = () => void openNewManager();
   if (nm('claude-new-launch')) nm('claude-new-launch').onclick = () => void launchNewManager();
   if (nm('claude-new-cancel')) nm('claude-new-cancel').onclick = () => { nm('claude-new-manager-form').hidden = true; };
+  if (nm('manager-new-runtime')) nm('manager-new-runtime').onchange = () => void newManagerRuntime();
+  if (nm('opencode-new-model')) nm('opencode-new-model').onchange = () => fillOpenCodeModels(nm('opencode-new-model'),nm('opencode-new-variant'),state.ocLaunchCatalog);
   for (const id of ['claude-new-model','claude-new-effort']) if (nm(id)) nm(id).onchange = nm(id).oninput = e => { if (e.target.dataset) e.target.dataset.chosen = '1'; };
   if (nm('claude-new-name')) nm('claude-new-name').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.ctrlKey) { e.preventDefault(); e.stopPropagation?.(); void launchNewManager(); } });
   renderNewManager();
@@ -1217,8 +1446,8 @@ function notifySessions(message) {
 function renderNewManager() {
   const row = nm('claude-new-manager-row'); if (!row) return;
   row.hidden = state.backend !== 'claude';
-  const launching = state.claudeLaunch?.phase === 'launching';
-  if (nm('claude-new-manager')) nm('claude-new-manager').disabled = launching;
+  const launching = nm('manager-new-runtime')?.value === 'opencode' ? state.ocLaunching : state.claudeLaunch?.phase === 'launching';
+  if (nm('claude-new-manager')) nm('claude-new-manager').disabled = state.claudeLaunch?.phase === 'launching';
   if (nm('claude-new-launch')) nm('claude-new-launch').disabled = launching || !!state.sending || !!state.refineAbort;
 }
 async function openNewManager() {
@@ -1233,15 +1462,86 @@ async function openNewManager() {
     if (typeof d.model === 'string' && !nm('claude-new-model').dataset?.chosen) nm('claude-new-model').value = d.model;
     if (typeof d.effort === 'string' && !nm('claude-new-effort').dataset?.chosen) nm('claude-new-effort').value = d.effort;
   } catch (e) { if (!nm('claude-new-name').value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
+  if (nm('manager-new-runtime')?.value === 'opencode') await newManagerRuntime();
   nm('claude-new-name').focus?.();
+}
+// @beacon[
+//   id=opc-pane@newManagerRuntime,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The existing New Manager form's runtime choice selects native Claude fields or real OpenCode catalog/persona/variant choices; workspace MCP status is informational and changing this form never changes the current Manager.,
+// ]
+async function newManagerRuntime() {
+  const openCode=nm('manager-new-runtime')?.value === 'opencode';
+  renderNewManager();
+  for (const id of ['claude-new-model','claude-new-effort']) { const label=nm(id)?.closest?.('label'); if (label) label.hidden=openCode; }
+  if (nm('opencode-new-settings')) nm('opencode-new-settings').hidden=!openCode;
+  if (!openCode) return;
+  try {
+    const data=await openCodeManagerApi().request('launch-defaults'); state.ocLaunchCatalog=data.models;
+    fillOpenCodeModels(nm('opencode-new-model'),nm('opencode-new-variant'),data.models);
+    nm('opencode-new-agent')?.replaceChildren(...data.agents.map(a=>new Option(a,a)));
+    newManagerStatus('OpenCode · explicit catalog model, no opening turn · MCP '+(data.mcp ? data.mcp.map(m=>(m.name || m.id)+': '+m.status).join(', ') : 'state unknown (not a launch gate)'));
+  } catch (e) { newManagerStatus('OpenCode catalog: '+e.message,true); }
+}
+// @beacon[
+//   id=opc-pane@launchOpenCodeManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Desktop New Manager OpenCode runtime persists the launch intent and server-clock ses id before one create; real catalog model/variant and installed persona are explicit, no opening turn, and lost replies only query the same launch.,
+// ]
+async function launchOpenCodeManager() {
+  if (state.ocLaunching) return;
+  state.ocLaunching=true; renderNewManager();
+  try {
+    const name=String(nm('claude-new-name').value || '').trim();
+    if (!name) throw new Error('Type a name first');
+    const model=selectedOpenCodeModel(nm('opencode-new-model'),nm('opencode-new-variant'));
+    const record=await openCodeManagerApi().begin('launch',{name,agent:nm('opencode-new-agent').value,model},
+      {launchSelection:ls.get(K.managerTarget),launchRevision:state.targetRevision,launchPage:state.pageEpoch});
+    const result=await openCodeManagerApi().execute(record);
+    newManagerStatus('OpenCode '+name+' · '+(result.receipt?.state || 'uncertain')+' · nothing sent');
+    await adoptOpenCodeLaunch(result);
+  } catch (e) { newManagerStatus('OpenCode launch: '+e.message+' · saved intents are query-only; current target and draft kept',true); }
+  finally { state.ocLaunching=false; renderTarget(); }
+}
+// @beacon[
+//   id=opc-pane@adoptOpenCodeLaunch,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Query-only desktop launch recovery adopts the exact created native session if no newer selection token/revision won, including across reloads; never repeats create or starts an opening turn, and selecting another Manager preserves that choice.,
+// ]
+async function adoptOpenCodeLaunch(given=null) {
+  if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
+  state.ocAdopting=true;
+  const api=openCodeManagerApi();
+  try {
+  for (let record of given ? [given] : api.entries('launch')) {
+    if (record.adopted || record.releasedAt || record.receipt?.state === 'conflict' || record.receipt?.state === 'failed') continue;
+    if (!api.acknowledged(record)) record=await api.poll(record);
+    if (!api.acknowledged(record) || record.receipt.state !== 'created') continue;
+    if (record.launchSelection !== ls.get(K.managerTarget) ||
+        record.launchPage === state.pageEpoch && record.launchRevision !== state.targetRevision) {
+      api.save({...record,adopted:true,notSelected:'A newer deliberate target selection won'}); continue;
+    }
+    if (state.sending || state.refineAbort || state.targetValidationAbort) continue;
+    await acceptOpenCodeManager(record.nativeId,state.targetRevision,()=>record.launchSelection === ls.get(K.managerTarget));
+    api.save({...record,adopted:true});
+    if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden=true;
+    notifySessions({type:'browse-opencode',sessionId:record.nativeId});
+    status('OpenCode Manager '+record.intent.name+' created and selected · no opening turn; your draft is kept','ok');
+  }
+  } catch (e) { newManagerStatus('OpenCode launch observation: '+e.message+' · no intent repeated',true); }
+  finally { state.ocAdopting=false; }
 }
 // @beacon[
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=New Manager: one named fresh conversation through the host's own launch path with a browser-allocated UUID (a repeat answers the first launch, never a second); the current Manager is never touched and the new one becomes the Send target once ready.,
+//   comment=The existing New Manager form dispatches its explicit runtime: native Claude keeps its caller-UUID host launch/adoption; OpenCode uses a persisted catalog-backed native creation intent. Current Managers remain untouched and neither path sends an opening turn.,
 // ]
 async function launchNewManager() {
+  if (nm('manager-new-runtime')?.value === 'opencode') return launchOpenCodeManager();
   if (state.claudeLaunch?.phase === 'launching') return;
   // Free entry: any model the host's own launch rule accepts (a new release needs no pane change).
   const name = String(nm('claude-new-name').value || '').trim(), model = String(nm('claude-new-model').value || '').trim() || 'claude-opus-5-5',
@@ -1566,9 +1866,13 @@ function claudeRecoveryNote(s) {
 //   id=opc-pane@renderClaudeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Verified native model/thinking readback updates idle dropdowns but preserves local unapplied choices and in-flight controls; the badge never calls a requested choice applied; unverifiable settings keep Send open and incidents list with Resolve.,
+//   comment=The selected Manager controls dispatch by runtime: OpenCode uses real catalog/model readbacks and native steer/interrupt receipts; Claude keeps its verified-settings, incidents and recovery behavior without sharing identities or control policy.,
 // ]
 function renderClaudeManager() {
+  if ($('opencode-manager-panel')) $('opencode-manager-panel').hidden=!(state.backend === 'claude' && state.ocManagerTarget);
+  if (state.backend === 'claude' && state.ocManagerTarget) {
+    $('claude-manager-panel').hidden=true; renderOpenCodeManager(); return;
+  }
   const panel = $('claude-manager-panel'); if (!panel) return;
   const manager = state.backend === 'claude' && isClaudeManager();
   panel.hidden = state.backend !== 'claude' || (!manager && !state.claudeSend && !state.claudeControl && !state.claudeSends.size && !state.claudeControls.size && !state.claudeJournalError);
@@ -1750,9 +2054,11 @@ function applyClaudeSendReceipt(op, data) {
 //   id=opc-pane@pollClaudeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Reconciles durable caller IDs after lost HTTP replies without semantic retries; observations never drive native settings or change another target's draft.,
+//   comment=Reconciles durable caller IDs and pending launches without semantic retries, dispatching selected OpenCode Managers to their own observation adapter; native settings and exact-generation journals retain their original behavior.,
 // ]
 async function pollClaudeManager() {
+  await adoptOpenCodeLaunch();
+  if (state.backend === 'claude' && state.ocManagerTarget) { await pollOpenCodeManager(); return; }
   if (state.claudeObserving) return;
   state.claudeObserving = true;
   try {
@@ -2005,6 +2311,7 @@ function applyClaudeControlReceipt(op,r) {
 //   comment=Explicit Manager-only native controls with persisted caller IDs and applied readback; lost replies reconcile without repeat controls or Refine/default mutation.,
 // ]
 async function controlClaude(operation,value) {
+  if (state.backend === 'claude' && state.ocManagerTarget) return controlOpenCodeManager(operation,value);
   if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · control not submitted','info');
   if (state.claudeTarget?.source === 'host' && state.claudeTarget.role === 'Manager' && state.claudeTarget.lifecycle !== 'ended' && !isClaudeManager()) return status('Connecting · readiness is checked automatically; control not submitted','info');
   if (state.claudeTargetError) return status('native control blocked: '+state.claudeTargetError,'err');
@@ -2040,10 +2347,11 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Backend-discriminated Send: native Manager uses exact receipts; OpenCode retains its thinking/queue and target/watcher guards, flushes its input debounce at Send and preserves another tab's changed stored draft on automatic clear.,
+//   comment=Target-discriminated Send: integrated OpenCode Managers journal one native steer and exact receipts; native Claude and legacy OpenCode follow/manual/queue keep their existing adapters and draft guards.,
 // ]
 async function send() {
   if (state.sending) return;
+  if (state.backend === 'claude' && state.ocManagerTarget) return sendOpenCodeManager();
   if (state.backend === 'claude') return sendClaude();
   const targetRevision = state.targetRevision;
   const box = $('transcript');
@@ -2216,7 +2524,9 @@ function clearSavedDraft(original) {
   return true;
 }
 function saveDraft() {
-  try { ls.set(K.draft, $('transcript').value); return true; }
+  try { ls.set(K.draft, $('transcript').value);
+    if (K.managerDraft) ls.set(K.managerDraft,JSON.stringify({page:state.pageEpoch,revision:state.draftRevision,token:globalThis.crypto?.randomUUID?.() || Math.random()}));
+    return true; }
   catch (e) { status('draft NOT saved: browser storage unavailable/full; keep the page open and save text externally', 'err'); return false; }
 }
 
@@ -2273,7 +2583,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Dictation, backend/history-target/no-context wiring, recovery and global shortcuts; tool reading/copy/resize focus never sends or refines a draft.,
+//   comment=The existing editor's dictation, backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -2304,6 +2614,14 @@ function wire() {
   if ($('claude-send-release')) $('claude-send-release').onclick = () => releaseClaudeSend();
   if ($('claude-journal-export')) $('claude-journal-export').onclick = () => exportClearClaudeJournal();
   $('claude-wait').onclick = () => { status('Waiting only — draft retained; nothing queued or sent','info'); pollClaudeManager(); };
+  if ($('opencode-model')) $('opencode-model').onchange=()=>fillOpenCodeModels($('opencode-model'),$('opencode-variant'),state.ocManagerCatalog);
+  if ($('opencode-model-apply')) $('opencode-model-apply').onclick=()=>controlOpenCodeManager('set_model');
+  if ($('opencode-refresh')) $('opencode-refresh').onclick=()=>pollOpenCodeManager();
+  if ($('opencode-send-release')) $('opencode-send-release').onclick=()=>{
+    const op=openCodeManagerApi().pending(state.ocManagerTarget);
+    if (op) { openCodeManagerApi().release(op); status('OpenCode Send released after your check · original retained; never resent','info'); renderTarget(); }
+  };
+  globalThis.addEventListener?.('storage',e=>{ if (e.key === K.managerDraft) draftChanged(); });
   $('target-select').onchange = (e) => {
     if (state.backend === 'claude') return;
     ls.set(K.targetMode, e.target.value); invalidateTarget(); state.target = null; resolveTarget();
@@ -2358,6 +2676,7 @@ function paneActivity(kind, work) {
 send = paneActivity('send', send);
 refine = paneActivity('refine', refine);
 controlClaude = paneActivity('control', controlClaude);
+controlOpenCodeManager = paneActivity('control', controlOpenCodeManager);
 recheckClaudeSettings = paneActivity('control', recheckClaudeSettings);
 launchNewManager = paneActivity('launch', launchNewManager);
 resolveClaudeIncident = paneActivity('resolve', resolveClaudeIncident);

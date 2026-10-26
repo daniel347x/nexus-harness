@@ -179,6 +179,16 @@
           data={...identity(body),controlReceipt:receipt};
         }else if(u.pathname==='/api/claude/control-receipt'){
           fixture.controlReceiptReads.push(q.requestId);data={...identity(q),controlReceipt:fixture.controlReceipts.get(q.requestId)||null};
+        }else if(u.pathname==='/api/opencode/programs'){
+          // Inert (this fixture loads no OpenCode Manager adapter): accept the family without changing old scenarios.
+          data={schemaVersion:1,backend:'opencode',status:'complete',sessions:[],observedAt:fixture.now/1000};
+        }else if(u.pathname==='/api/opencode/launch-defaults'){
+          data={schemaVersion:1,backend:'opencode',models:[],agents:['manager','manager-gpt'],agent:'manager',mcp:[],sent:false};
+        }else if(u.pathname==='/api/opencode/manager'){
+          data={schemaVersion:1,backend:'opencode',status:'not-manager',error:'fixture session is not a root Manager'};
+          return new Response(JSON.stringify(data),{status:409,headers:{'Content-Type':'application/json'}});
+        }else if(u.pathname==='/api/opencode/manager-models'){
+          data={schemaVersion:1,backend:'opencode',target:null,models:[]};
         }else throw new Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };

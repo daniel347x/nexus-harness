@@ -143,7 +143,7 @@ const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=hel
 (async()=>{
  let inventory;
  const h=history(async(url,opts)=>{const response=await fetch(base+url,opts);if(url.startsWith('/api/claude/sessions'))inventory=await response.clone().json();return response;});
- await h.api.list();await h.api.browse(inventory.sessions[0]);
+  await h.api.list(true);await h.api.browse(inventory.sessions[0]); // this fixture supplies stored native history, not a host facade
  assert.equal(h.api.state.accepted,null);assert.equal(h.api.state.rows.size,2);
  h.api.state.rows.values().next().value.calls[0].node.onclick();
  for(let i=0;i<100&&h.api.state.posting;i++)await new Promise(r=>setTimeout(r,10));

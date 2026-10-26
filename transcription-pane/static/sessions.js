@@ -13,6 +13,8 @@
   const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 1000, OC_POLL_MS = 15000, CALL_TURNS = 32;
   // Busy/tool evidence must not wait for the full inventory's background scan.
   const OC_ACTIVITY_MS = 2000, OC_EVIDENCE_MS = 15000;
+  // A selected, server-validated OpenCode Manager refreshes its own readback (activity, model, context) on this lane.
+  const OC_MANAGER_MS = 2000;
   // A row's glance (💬, either backend) is read when it opens, then again every GLANCE_POLL_MS while it stays open (at
   // most GLANCE_POLL_MAX open glances, one read at a time); never as part of the list's own reads.
   const GLANCE_POLL_MS = 5000, GLANCE_POLL_MAX = 8, CLAUDE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -42,7 +44,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared desktop sidebar/conversation and phone sidebar-only Programs owner: current work leads and optional facts use two slots; readable-row anchors below sticky headers keep later detail/sibling arrivals from moving the reader. Backend-first conversation routes, on-demand native history, read-only phone actions, desktop View and the fork-aware telemetry key are retained.,
+  //   comment=Shared desktop viewer/sidebar and phone Programs owner: genuine OpenCode and native Claude Managers share their home while workers stay read-only. Full-id Manager validation and direct parent-editor targeting remain separate from conversation paging, Inspect and telemetry; readable anchors and the two-slot detail lane preserve the reader.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -64,6 +66,7 @@
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
       ocActivity:null, ocActivityBusy:false, ocActivityNextPoll:0, ocActivityAgain:false,
+      ocManagerBusy:false, ocManagerNextPoll:0,
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
       detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0,
       focus:null, focusBusy:false, focusNextPoll:0,
@@ -130,9 +133,38 @@
         return data;
       } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
     }
-    // An OpenCode conversation object (openCodeSession): view-only, never a Send/Refine/control
-    // target; every Claude-only path below branches on it before any role or source fallback.
+    // An OpenCode conversation object (openCodeSession): its server-validated Manager facts are the only
+    // thing that can make it a Send/control target; otherwise it is view-only. A name or inventory row
+    // never grants that by itself.
     function isOpenCode(row) { return row?.backend==='opencode'; }
+    // A row or session that claims to be a genuine root Manager: the server's program rows mark one with
+    // manager:true/kind:manager; a bare ses_ id is checked by its full id instead.
+    function openCodeManagerClaim(row) {
+      return !!row && (row.manager===true || !!row.manager || row.kind==='manager' || row.role==='Manager' || row.ocRole==='manager');
+    }
+    // The server witness of the validated Manager this conversation targets (never invented locally).
+    function openCodeManagerTarget(row) {
+      if(!isOpenCode(row) || !row?.manager || row.managerIdentityChanged)return null;
+      const target=row.manager.target;
+      return target && target.backend==='opencode' && target.sessionId===row.id &&
+        typeof target.witness==='string' && /^[a-f0-9]{64}$/.test(target.witness) ? target : null;
+    }
+    function openCodeManagerModel(model) {
+      return model && typeof model==='object' && typeof model.providerID==='string' && typeof model.id==='string' ?
+        model.providerID+'/'+model.id+(model.variant?' · '+model.variant:'') : null;
+    }
+    // OpenCode Manager readback, labelled exactly as the server measured it: measured / unknown-window /
+    // unknown. Never a Claude figure, a session cumulative total or an assumed window.
+    function openCodeContextText(context) {
+      const c=context;
+      if(!c || typeof c!=='object')return 'context unknown';
+      const tokens=Number.isSafeInteger(c.usedTokens) && c.usedTokens>=0 ? c.usedTokens : null;
+      if(tokens===null)return 'context unknown'+(typeof c.basis==='string'&&c.basis?' ('+c.basis+')':'');
+      const window=Number.isSafeInteger(c.window) && c.window>0 ? c.window : null;
+      const at=typeof c.measuredAt==='number' && Number.isFinite(c.measuredAt) && c.measuredAt>0 ? ' · as of '+clock(c.measuredAt/1000) : '';
+      const basis=typeof c.basis==='string'&&c.basis?' · '+c.basis:'';
+      return 'context '+tokenCount(tokens)+(window?' / '+tokenCount(window)+' ('+Math.round(100*tokens/window)+'%)':' · window unknown')+at+basis;
+    }
     // Inventory, subagent and Claude history pages expect Claude; only an OpenCode conversation page expects OpenCode.
     function envelope(data,backend='claude') { if(!data || data.schemaVersion!==1 || data.backend!==backend)throw new Error('wrong history schema/backend'); }
     // The registry role: the only role that carries authority (Send, controls, targeting).
@@ -189,17 +221,28 @@
     //   id=opc-pane@contextGauge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The status bar's context pie: keeps the last measured figure by the viewer's stable conversation identity across reissued handles/generations, never another session or subagent. Unknown newer reads keep their reason and the old as-of time; theme thresholds color the share and hover gives exact figures. An OpenCode conversation has no context figure: unknown, never a Claude figure carried over.,
+    //   comment=The status bar's context pie: keeps the last measured Claude figure by the viewer's stable conversation identity across reissued handles/generations, never another session or subagent. A validated OpenCode Manager shows its own per-Manager server readback (measured or unknown-window, with basis and as-of) and never a Claude figure; an unvalidated OpenCode conversation has no figure: unknown.,
     // ]
     function contextGauge() {
       const node=$('context-gauge');if(!node)return;
       const readout=state.contextReadout,session=identityOf(state.session);
-      if(session && readout?.state==='measured' && Number.isSafeInteger(readout.occupancy_tokens) && readout.occupancy_tokens>=0)
+      if(session && !isOpenCode(state.session) && readout?.state==='measured' && Number.isSafeInteger(readout.occupancy_tokens) && readout.occupancy_tokens>=0)
         state.lastContext={...readout,identity:session};
-      const known=session && state.lastContext?.identity===session ? state.lastContext : null;
+      const known=session && !isOpenCode(state.session) && state.lastContext?.identity===session ? state.lastContext : null;
       const set=(kind,title,fill)=>{if(node.dataset)node.dataset.known=kind;node.title=title;node.setAttribute?.('aria-label',title);
         if(fill==null)node.style?.removeProperty?.('--gauge-fill');else node.style?.setProperty?.('--gauge-fill',fill.toFixed(1));};
-      if(isOpenCode(state.session))return set('false','Context: unknown · OpenCode conversations report no context figure here',null);
+      if(isOpenCode(state.session)) {
+        const manager=state.session?.manager;
+        if(!manager)return set('false','Context: unknown · OpenCode conversations report no context figure here',null);
+        const c=manager.context||{};
+        const tokens=Number.isSafeInteger(c.usedTokens) && c.usedTokens>=0 ? c.usedTokens : null;
+        if(tokens===null)return set('false','Context: unknown · OpenCode Manager reported no measured call yet'+(typeof c.basis==='string'&&c.basis?' ('+c.basis+')':''),null);
+        const window=Number.isSafeInteger(c.window) && c.window>0 ? c.window : null,percent=window?Math.min(100,100*tokens/window):null;
+        const at=typeof c.measuredAt==='number' && Number.isFinite(c.measuredAt) && c.measuredAt>0 ? clock(c.measuredAt/1000) : '';
+        const title='Context '+tokens.toLocaleString('en-US')+' tokens'+(window?' of '+window.toLocaleString('en-US')+' ('+percent.toFixed(1)+'%)':' · window unknown')+
+          (at?' · as of '+at:'')+' · OpenCode Manager, newest measured assistant call'+(typeof c.basis==='string'&&c.basis?' · '+c.basis:'');
+        return set(window?'true':'tokens',title,percent);
+      }
       if(!known)return set('false','Context: no figure known yet'+(session && typeof readout?.reason==='string' && readout.reason?' ('+readout.reason.slice(0,160)+')':''),null);
       const tokens=known.occupancy_tokens,window=Number.isSafeInteger(known.window_tokens) && known.window_tokens>0 ? known.window_tokens : null;
       const at=typeof known.measured_at==='number' && Number.isFinite(known.measured_at) && known.measured_at>0 ? ' · as of '+clock(known.measured_at) : '';
@@ -219,19 +262,23 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Selected-session activity and last-observation age; OpenCode uses its timestamped busy fact only while fresh and readable, otherwise explicit unknown with the last read age. Claude keeps its host-observed activity/context, and no display state drives controls; the ⛔ usage-limit halt banner below it is haltBanner's.,
+    //   comment=Selected-session activity and last-observation age; OpenCode uses its timestamped busy fact only while fresh and readable, otherwise explicit unknown with the last read age. A validated OpenCode Manager adds its own target/context readback; an ordinary OpenCode conversation stays view only. Claude keeps its host-observed activity/context, and no display state drives controls; the ⛔ usage-limit halt banner below it is haltBanner's.,
     // ]
     function activity(now=Date.now()) {
       haltBanner(now);
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
       if(isOpenCode(row)) {
-        const fact=ocEvidence(row),at=fact.at ?? state.ocObservedAt,busy=fact.busy;
+        const fact=ocEvidence(row),at=fact.at ?? state.ocObservedAt,busy=fact.busy,manager=row?.manager;
         const age=Number.isFinite(at)?Math.max(0,Math.floor((now-at)/1000))+' s ago':'not read yet';
-        const label='OpenCode · '+(busy===true?'busy':busy===false?'idle':'activity unknown')+
-          (fact.error?' · last read failed: '+String(fact.error).slice(0,160)+' · last good read '+age:' · read '+age)+' · view only';
+        const label='OpenCode'+(manager?' Manager':'')+' · '+(busy===true?'busy':busy===false?'idle':'activity unknown')+
+          (fact.error?' · last read failed: '+String(fact.error).slice(0,160)+' · last good read '+age:' · read '+age)+
+          (manager?' · '+openCodeContextText(manager.context)+' · target validated':' · view only');
         text(banner,label);banner.dataset.state=busy===true?'busy':busy===false?'idle':'unknown';
-        contextGauge();banner.dataset.context='none';banner.title='OpenCode reports only busy or idle; following reads it every '+(busy===true?'second':'3 seconds')+'.';
+        contextGauge();
+        banner.dataset.context=manager?(Number.isSafeInteger(manager.context?.usedTokens)?'measured':'unknown'):'none';
+        banner.title=manager?'OpenCode Manager readback (server validated by its creation and folder witness): busy/idle is observed separately, and context is the newest measured assistant call of this Manager only — never a Claude figure or a global quota.':
+          'OpenCode reports only busy or idle; following reads it every '+(busy===true?'second':'3 seconds')+'.';
         return;
       }
       let label='Choose a session · activity unknown';
@@ -428,6 +475,8 @@
     // The home section of the freestanding forest (quick workers and helpers outside any program, both backends).
     const QUICK_SECTION=Object.freeze({key:'folder:quick-worker',label:'Quick workers and helpers · quick-worker',
       title:'Quick workers a Manager started outside any program, Claude Code and OpenCode, newest first, each helper under its lead (a helper whose lead is not listed sits at section level, with a note); a transcript with no host record is listed here when its working folder is quick-worker.'});
+    const MANAGER_SECTION=Object.freeze({key:'managers',label:'Manager Sessions',
+      title:'Manager conversations on Claude Code or OpenCode, newest first. Native registry roles and actual OpenCode root Manager agents decide; names alone never confer authority.'});
     // Structural home groups: true Managers, quick workers and helpers, the manager-sessions
     // workspace, then one catch-all. The role decides; the working folder only where no role is
     // known (label-less history). Arbitrary folder names never create sections or need an allowlist.
@@ -435,17 +484,20 @@
     //   id=opc-pane@groupOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The home section of a session outside a program: its role decides (Manager → Manager Sessions; quick worker or helper → Quick workers and helpers), the working folder only without one (quick-worker, manager-sessions, else Other). Freestanding trees are homed in the same Quick workers section.,
+    //   comment=The home section of a session outside a program: actual OpenCode Manager inventory or native role places Managers together; quick workers/helpers keep their existing section, and folders only classify unknown roles. A Manager's own subagent tree stays with it, never in the quick-worker section.,
     // ]
     function groupOf(row) {
-      const real=realRole(row);
-      if(real==='manager')return {key:'managers',label:'Manager Sessions',
-        title:'Every Manager conversation, newest first: the host registry says Manager (or, for an older transcript with no host record, it sits in manager-sessions and opens with a Manager-Session label). A name alone never makes a session a Manager.'};
+      const real=isOpenCode(row) && row.kind==='manager'?'manager':realRole(row);
+      if(real==='manager')return MANAGER_SECTION;
       if(real==='quick-worker' || real==='helper')return QUICK_SECTION;
       const cwd=String(row.cwd || 'unknown'),leaf=cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd;
       if(leaf==='quick-worker')return QUICK_SECTION;
       if(leaf==='manager-sessions')return {key:'folder:manager-sessions',label:'manager-sessions folder · not Managers',title:'Sessions in the manager-sessions working folder that are not identified as Managers.'};
       return {key:'other',label:'Other',title:'Every other session outside a program or the recognised Manager/quick-worker groups; each row keeps its working folder on hover.'};
+    }
+    function forestSection(it) {
+      let root=it;while(root.parent)root=root.parent;
+      return root.backend==='opencode' && root.lin.kind==='manager'?MANAGER_SECTION:QUICK_SECTION;
     }
     // @beacon[
     //   id=opc-pane@liveOf,
@@ -677,9 +729,10 @@
     //   id=opc-pane@placeOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole all-view placement decision: selected root Manager pinned, any active entry running, previously running entries held under the pointer, everything else home.,
+    //   comment=The sole all-view placement decision: selected root Manager of either backend pinned, any active entry running, previously running entries held under the pointer, everything else home; OpenCode Manager trees retain their native ses identity.,
     // ]
     function placeOf(entry) {
+      if(($('sessions-role').value || 'all')==='all' && entry.node?.backend==='opencode' && !entry.node.parent && entry.node.lin.kind==='manager' && ocSelected(entry.node.id))return 'pinned';
       if(($('sessions-role').value || 'all')==='all' && entry.key.startsWith('r:') &&
         realRole(entry.row)==='manager' && role(entry.row)!=='subagent' && isSelected(entry.row))return 'pinned';
       if(activityOf(entry.key).any)return 'running';
@@ -799,7 +852,7 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Every session tree across Claude Code and OpenCode from the launch edges: per program Conductors → seats → helpers, plus one freestanding forest (quick workers and helpers outside any program, each helper under its lead, across backends) homed in the quick-worker section; unlisted parents never hide a row. Builds fresh program facts including first-turn fade over the inventory's host list window and the duration scale; inventory derives live/active from the activity map.,
+    //   comment=Every session tree across Claude Code and OpenCode from launch edges: program Conductors → seats → helpers plus the freestanding forest. Genuine OpenCode Manager roots and their subagents use the shared Manager section; quick workers/helpers keep theirs. Unlisted parents never hide a row; program facts and activity retain their existing source basis.,
     // ]
     function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
       const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null;
@@ -807,7 +860,7 @@
       // The freestanding forest's pseudo-home: no program row of its own; its roots sit in their section.
       const forest={key:'forest',forest:true,groupKey:QUICK_SECTION.key,slots:new Map(),top:[],members:[]};
       // Claude: a program's lineage, or a freestanding one (labels quick, no program). OpenCode: the server
-      // lists program sessions and freestanding quick ones only, so a row with no program is freestanding.
+      // lists program sessions, freestanding quick ones and actual Manager roots; their no-program trees are freestanding.
       for(const row of claudeRows)if(row?.source==='host' && role(row)!=='subagent' && typeof row.executionId==='string' &&
           (coreOf(row.lineage?.program) || (row.lineage && !row.lineage.program && row.lineage.quick===true)))
         items.push({backend:'claude',row,lin:row.lineage,id:row.executionId});
@@ -866,7 +919,7 @@
     function nodeRole(it) {
       if(it.backend==='claude')return realRole(it.row);
       const r=it.row;
-      return r.kind==='conductor'?'conductor':r.kind==='helper'?'helper':r.kind==='subagent'?(it.parent?.lin.kind==='conductor'?'worker':'subagent'):
+      return r.kind==='manager'?'manager':r.kind==='conductor'?'conductor':r.kind==='helper'?'helper':r.kind==='subagent'?(it.parent?.lin.kind==='conductor'?'worker':'subagent'):
         r.quick===true?'quick-worker':r.seatRole==='lead'?'lead-seat':'worker';
     }
     function nodeName(it) {
@@ -877,7 +930,7 @@
     // One line under a filtered (flattened) row: where it sits in its program, or in the freestanding forest.
     function breadcrumb(it) {
       const chain=[];for(let at=it.parent;at;at=at.parent)chain.unshift(at);
-      return [it.home.forest?'Quick workers':'[ap:'+it.home.core+']',...chain.map(a=>a.lin.kind==='conductor'?'-'+String(a.lin.conductorN || '?').padStart(3,'0'):
+      return [it.home.forest?(forestSection(it).key==='managers'?'Manager Sessions':'Quick workers'):'[ap:'+it.home.core+']',...chain.map(a=>a.lin.kind==='conductor'?'-'+String(a.lin.conductorN || '?').padStart(3,'0'):
         (ROLE_BADGE[nodeRole(a)] || 'Session')+' '+nodeName(a).slice(0,40))].join(' ▸ ')+' ▸';
     }
     // A tree row's own handle: a seat's or helper's socket, a Conductor's program core with its number ([ap:CORE]-NNN:
@@ -908,8 +961,8 @@
       return {id:it.id,key:it.key,role:ROLE_BADGE[nodeRole(it)] || 'Session',handle,name:name.slice(0,300),
         status:[it.backend==='claude'?'Claude Code':'OpenCode',own==='busy'?'running now':own==='waiting'?'waiting':null,models].filter(Boolean).join(' · ')};
     }
-    function positionProgram(home) {
-      if(home.forest)return {key:null,forest:true,title:'Quick workers and helpers'};
+    function positionProgram(home,it=null) {
+      if(home.forest)return {key:null,forest:true,title:it?forestSection(it).label:'Quick workers and helpers'};
       return {key:home.key,core:home.core,title:home.title,kind:home.kind,managerSession:home.managerSession,count:home.count,
         conductors:home.members.filter(m=>m.lin.kind==='conductor').length};
     }
@@ -917,7 +970,7 @@
     //   id=opc-pane@programPosition,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Where a handle sits in the sidebar's program tree, for View's root widget: every listed session whose socket is this handle (an Anchor Point by its core, a UUID by its 8 hex), and for a program's root [ap:CORE] its Conductors; one card per session, its branch from the top of its tree (Conductor → seat → helper …) with each line's role word, handle, name and status, the active session (the one tapped) first, then newest Conductor first; at most 12 cards (8 for a program root) with the total. null when no listed session matches. Reads nothing: the tree is the one the list draws.,
+    //   comment=Where a handle sits in the sidebar's own tree for View: socket matches and program Conductors retain their branch and role facts, including a freestanding Manager tree's actual home section rather than a quick-worker label. Active first, then newest Conductor; at most 12 cards (8 for a program root), null without a match; no reads.,
     // ]
     function programPosition(handle,active=null) {
       const key=handleKey(handle),tree=state.tree;if(!key || !tree)return null;
@@ -929,7 +982,7 @@
       members.sort((a,b)=>Number(b.id===active)-Number(a.id===active) || conductorOf(b)-conductorOf(a) || b.created-a.created);
       const chain=it=>{const lines=[];for(let at=it;at;at=at.parent)lines.unshift(positionLine(at));return lines;};
       return {handle:String(handle),kind:sessions.length?'socket':'program',program:program?positionProgram(program):null,total:members.length,
-        cards:members.slice(0,sessions.length?12:8).map(it=>({id:it.id,active:it.id===active,program:positionProgram(it.home),
+        cards:members.slice(0,sessions.length?12:8).map(it=>({id:it.id,active:it.id===active,program:positionProgram(it.home,it),
           manager:it.lin.managerSession || it.row.managerSession || null,chain:chain(it)}))};
     }
     // The same, once the list can answer: at once when it already holds the tapped session (or any match with none
@@ -952,7 +1005,7 @@
       if(!it && !p)return false;
       const home=it?it.home:p,ancestors=it?tree.ancestors.get(it.key) || []:[];
       r.keys=new Set([r.key,...ancestors]);
-      for(const g of [home.forest?QUICK_SECTION.key:'programs:'+home.kind,'programs:running'])state.sections.collapsed.delete(g);
+      for(const g of [home.forest?forestSection(it).key:'programs:'+home.kind,'programs:running'])state.sections.collapsed.delete(g);
       storeSections();
       // A forest tree's own key is its top session's; a program's is the program row.
       const top=it?(home.forest?[...ancestors,it.key][0]:home.key):p.key;
@@ -1176,12 +1229,14 @@
       for(const p of tree.programs){const keys=open?programKeys(p,conductorRuns(p)):[p.key];
         if(activeOverlay(p))setViewOpen(keys,open,p);else stored.push(...keys);}
       // Freestanding trees have no program row: ⊞ opens their nodes, ⊟ closes their section.
-      const forestKeys=tree.forest.members.filter(it=>it.children.length).map(it=>it.key);
-      if(open && forestKeys.length){if(activeOverlay(tree.forest))setViewOpen(forestKeys,true,tree.forest);else stored.push(...forestKeys);}
+      if(open)for(const it of tree.forest.top){
+        const keys=subtree(it).filter(node=>node.children.length).map(node=>node.key),entry={...tree.forest,groupKey:forestSection(it).key};
+        if(keys.length){if(activeOverlay(entry))setViewOpen(keys,true,entry);else stored.push(...keys);}
+      }
       if(stored.length)setLineageOpen(stored,open);
       if(!open){
         for(const p of tree.programs)state.sections.collapsed.add('programs:'+p.kind);
-        if(tree.forest.members.length)state.sections.collapsed.add(QUICK_SECTION.key);
+        for(const it of tree.forest.top)state.sections.collapsed.add(forestSection(it).key);
         for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
         state.sections.collapsed.delete('programs:running');storeSections();
       }
@@ -1191,12 +1246,12 @@
     //   id=opc-pane@foldTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The shared two-state fold behind the phone's Collapse/Show running and the desktop ⊟. collapse: every top-level row closes (programs, freestanding trees, root rows' native lists) with every inner open state kept, and the home sections fold (Running now stays open). Otherwise only what is busy or waiting opens (minimalOpen over every program and freestanding tree) and only the sections that draw that work stay open. mirror (the phone) also writes overlaid keys to the saved store; the desktop routes each row as its header click would.,
+    //   comment=Shared phone/desktop two-state fold: collapse every top-level program or freestanding tree and its actual home section (OpenCode Managers included), retaining inner states and Running now; otherwise open only busy/waiting work. Phone mirrors overlays into saved keys; desktop follows each row's own route.,
     // ]
     function foldTree(collapse,mirror) {
       const tree=state.tree;if(!tree)return;
       // A freestanding node's entry follows its top's placement (Running now or its section), as reveal() does.
-      const forestEntry=it=>mirror?tree.forest:{groupKey:state.placed.get(tree.ancestors.get(it.key)?.[0] || it.key)==='running'?'programs:running':QUICK_SECTION.key};
+      const forestEntry=it=>mirror?{...tree.forest,groupKey:forestSection(it).key}:{groupKey:state.placed.get(tree.ancestors.get(it.key)?.[0] || it.key)==='running'?'programs:running':forestSection(it).key};
       const stored=[],overlaid=[],open=collapse?false:minimalOpen;
       const route=(keys,entry)=>{if(!keys.length)return;const overlay=activeOverlay(entry);if(mirror || !overlay)stored.push(...keys);if(overlay)overlaid.push([keys,entry]);};
       const routeForest=members=>{const by=new Map();for(const it of members){const entry=forestEntry(it);if(!by.has(entry.groupKey))by.set(entry.groupKey,[[],entry]);by.get(entry.groupKey)[0].push(it.key);}for(const [keys,entry] of by.values())route(keys,entry);};
@@ -1206,7 +1261,7 @@
         const inner=new Set([...tree.programs.flatMap(p=>p.members),...tree.forest.members.filter(it=>it.parent)].filter(it=>it.backend==='claude').map(it=>it.row.sessionRef));
         for(const key of [...state.expanded])if(!inner.has(key))state.expanded.delete(key);
         for(const p of tree.programs)state.sections.collapsed.add('programs:'+p.kind);
-        if(tree.forest.members.length)state.sections.collapsed.add(QUICK_SECTION.key);
+        for(const it of tree.forest.top)state.sections.collapsed.add(forestSection(it).key);
         for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
       } else {
         for(const p of tree.programs){
@@ -1238,13 +1293,13 @@
     //   id=opc-pane@treeExpanded,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop ⊟'s state, read from what is actually drawn open (no remembered flag): any program row or freestanding tree open in a section that is itself open, judged where it is placed (Running now or its home section) by the same viewOpen rule the render uses.,
+    //   comment=The desktop ⊟'s state from actually open program/freestanding trees, including Manager homes, judged at their current placement through the renderer's same viewOpen rule; no remembered toggle flag.,
     // ]
     function treeExpanded() {
       const tree=state.tree;if(!tree)return false;
       const shown=(key,home)=>{const groupKey=state.placed.get(key)==='running'?'programs:running':home;return state.sections.collapsed.has(groupKey)?null:groupKey;};
       for(const p of tree.programs){const groupKey=shown(p.key,'programs:'+p.kind);if(groupKey && viewOpen(p.key,p.live || p.active,{...p,groupKey}))return true;}
-      for(const it of tree.forest.top)if(it.children.length){const groupKey=shown(it.key,QUICK_SECTION.key);if(groupKey && viewOpen(it.key,true,{key:it.key,node:it,groupKey}))return true;}
+      for(const it of tree.forest.top)if(it.children.length){const groupKey=shown(it.key,forestSection(it).key);if(groupKey && viewOpen(it.key,true,{key:it.key,node:it,groupKey}))return true;}
       return false;
     }
     // The desktop ⊟ says what its next click does.
@@ -1777,7 +1832,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode row uses timestamped activity/helper links and viewport-only optional details; a late turn-times update explicitly preserves the readable list anchor before changing row height, not just via ResizeObserver. Desktop opens its conversation; phone retains read-only glance/tree links.,
+    //   comment=OpenCode row uses timestamped activity and viewport-only optional facts without moving readable anchors. Desktop Manager selection validates a direct Send target; workers remain view-only. Phone Programs retains glance/tree links and hands Read to the phone's same backend-aware Manager/viewer adapter.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -1792,7 +1847,7 @@
       // A freestanding row has no program row above it to name its Manager Session, so it names it itself.
       const forManager=it.home.forest && typeof r.managerSession==='string'?'for Manager-Session-'+r.managerSession:null;
       const status=fact.busy===null?(state.oc.stale?'OpenCode unavailable (last known) · ':'')+'activity unknown (last observation stale/unavailable)':entry.own==='busy'?'busy':'idle';
-      const statusNode=element('span',' '+[status,fact.toolStatus==='unavailable'?'running tool details unavailable':null,r.outcome,shortModel(r.model),dollars(r.cost),forManager].filter(Boolean).join(' · '),'meta-status');
+      const statusNode=element('span',' '+[status,fact.toolStatus==='unavailable'?'running tool details unavailable':null,r.outcome,shortModel(r.model),dollars(r.cost),forManager,roleName==='manager'?'Manager · select to Send':null].filter(Boolean).join(' · '),'meta-status');
       statusNode.title=[fact.at?'Busy/idle observed '+clock(fact.at/1000):'Busy/idle from the session inventory',fact.error,state.oc.stale?'Session names/metadata are last known; inventory unavailable':null].filter(Boolean).join('\n');
       meta.append(backendChip('opencode'),statusNode);
       // Its own first and latest turn last on the line, once read (the same read as the hover); its telemetry under it.
@@ -1814,6 +1869,7 @@
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
       const how=sidebarOnly?(tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Tap for a glance under this row; its Read conversation › opens the whole conversation in Chat.'):
+        roleName==='manager'?'Click to read its whole conversation here; selecting a validated Manager targets Send/Refine in the editor. 💬 opens a quick glance under this row.':
         'Click to read its whole conversation here (view only); 💬 opens a quick glance under this row.';
       const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,how].filter(Boolean).join('\n');
       button.title=title();
@@ -1925,7 +1981,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild the desktop/phone tree while capturing its readable-row anchor before any layout/child changes; restore it after the swap and telemetry fit. Deferred siblings and saved-open descendants must not move the reader. Keep touch/scroll holds, two-slot viewport details, paging exceptions and read-only phone actions.,
+    //   comment=Rebuild the one desktop/phone tree with OpenCode Managers in the shared Manager home and selected-root pin, their subagents kept beneath them; preserve readable anchors across the swap/telemetry fit, touch/scroll holds, viewport detail slots, paging exceptions and read-only Programs actions.,
     // ]
     function inventory(now=false) {
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
@@ -1975,13 +2031,14 @@
           group.programs.push(p);matching+=p.count;
           if(place==='running')groupFor(programGroup('running')).programs.push(p);}
         for(const it of tree.forest.top){const entry={key:it.key,node:it,created:it.created,size:subtree(it).length},place=placeOf(entry);
-          placements.set(entry.key,place);groupFor(QUICK_SECTION).entries.push(entry);matching+=entry.size;
+          placements.set(entry.key,place);groupFor(forestSection(it)).entries.push(entry);matching+=entry.size;
+          if(place==='pinned')pinned.append(treeNode(it,{...entry,groupKey:forestSection(it).key}));
           if(place==='running')groupFor(programGroup('running')).entries.push(entry);}
       } else {
         // Flattened with a breadcrumb: a program's node in its program group (Running now while the program is
         // active), a freestanding node in its home section (filtered views ignore Running now, like flat roots).
         for(const it of tree.byId.values())if(nodeRole(it)===filter){
-          const group=groupFor(it.home.forest?QUICK_SECTION:programGroup(activityOf(it.home.key).any?'running':it.home.kind));
+          const group=groupFor(it.home.forest?forestSection(it):programGroup(activityOf(it.home.key).any?'running':it.home.kind));
           group.entries.push({key:it.key,node:it,crumb:breadcrumb(it),created:it.created,size:1});matching++;}
       }
       for(const row of rows) {
@@ -1999,7 +2056,7 @@
       }
       // Program groups newest first; home sections keep open (writable) sessions first, then newest first,
       // freestanding trees by their root's creation among the flat rows.
-      const liveEntry=entry=>!!entry.row && writable(entry.row);
+      const liveEntry=entry=>entry.node?.backend==='opencode' && entry.node.lin.kind==='manager' || !!entry.row && writable(entry.row);
       for(const group of groups.values())group.entries.sort(group.programs?(a,b)=>b.created-a.created:(a,b)=>Number(liveEntry(b))-Number(liveEntry(a)) || b.created-a.created);
       // Active work leads in Running now; home sections have the fixed structural order.
       // Inside each program group, live programs still lead (programBlock order below).
@@ -2228,10 +2285,10 @@
           return true;
         };
         // Every section that lists OpenCode rows says so when OpenCode does not answer.
-        if((group.programs || group.key===QUICK_SECTION.key) && state.oc.status==='unavailable')
+        if((group.programs || group.key===QUICK_SECTION.key || group.key===MANAGER_SECTION.key && group.entries.some(e=>e.node?.backend==='opencode')) && state.oc.status==='unavailable')
           box.append(element('div','OpenCode unavailable: '+state.oc.error+(state.oc.stale?' · OpenCode rows show their last known state':' · Claude Code sessions only')+' · retrying','oc-unavailable'));
-        const isManager=entry=>!!entry.row && realRole(entry.row)==='manager';
-        if(running)for(const entry of group.entries)if(isManager(entry))box.append(item(entry.row));
+        const isManager=entry=>entry.node?.lin.kind==='manager' || !!entry.row && realRole(entry.row)==='manager';
+        if(running)for(const entry of group.entries)if(isManager(entry))box.append(entry.node?drawEntry(entry,group.key):item(entry.row));
         if(group.programs && filter==='all') {
           const programs=group.programs.sort((a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest);
           const limit=Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
@@ -2313,24 +2370,26 @@
       const box=$('oc-header');if(!box)return;
       const s=state.session;
       if(!isOpenCode(s)){if(!box.hidden){box.hidden=true;box.replaceChildren();delete box.dataset.signature;}return;}
-      const f=state.focus?.sessionId===s.id?state.focus:null;
-      const signature=JSON.stringify([s.id,s.title,s.ocRole,s.agent,s.model,s.directory,s.parentId,f?focusText(f):null]);
+      const f=state.focus?.sessionId===s.id?state.focus:null,manager=s.manager||null,model=openCodeManagerModel(manager?.model) || s.model;
+      const signature=JSON.stringify([s.id,s.title,s.ocRole,s.agent,model,s.directory,s.parentId,f?focusText(f):null,
+        manager?[manager.target?.witness,manager.busy,manager.context?.status,manager.context?.usedTokens,manager.context?.window,manager.context?.measuredAt,s.managerIdentityChanged,s.managerError,s.managerReadError]:null]);
       box.hidden=false;if(box.dataset.signature===signature)return;box.dataset.signature=signature;
       const top=element('div',undefined,'oc-header-line'),facts=element('div',undefined,'oc-header-facts');
-      const chip=element('span','OpenCode','backend-chip');chip.dataset.backend='opencode';chip.title='An OpenCode conversation: view only here';
+      const chip=element('span','OpenCode','backend-chip');chip.dataset.backend='opencode';
+      chip.title=manager?'A server-validated OpenCode Manager: selecting it targets Send/Refine in the editor':'An OpenCode conversation: view only here';
       const name=element('span',displayName(s),'oc-header-title');name.title=s.title || s.id;
       const copy=element('span','⧉','oc-header-copy');copy.title='Copy '+s.id;copy.setAttribute('aria-label','Copy the OpenCode session id');pressable(copy,()=>copyText(copy,s.id));
       top.append(chip,element('span',roleLabel(s)+':','oc-header-role'),name,element('span',s.id,'oc-header-id'),copy,focusLine(s.id,{directory:s.directory,title:s.title,parentId:s.parentId}));
       if(!s.directory)top.append(element('span','folder not recorded · Open in CodeNomad unavailable','oc-header-missing'));
-      text(facts,['view only',s.agent?'agent '+s.agent:'agent unknown',s.model?'model '+shortModel(s.model):'model unknown',s.directory || 'folder unknown',s.parentId?'started by '+s.parentId:null].filter(Boolean).join(' · '));
-      facts.title=s.model || '';
+      text(facts,[manager?'Manager · select to Send/Refine':'view only',s.agent?'agent '+s.agent:'agent unknown',model?'model '+(manager?model:shortModel(model)):'model unknown',s.directory || 'folder unknown',s.parentId?'started by '+s.parentId:null].filter(Boolean).join(' · '));
+      facts.title=model || '';
       box.replaceChildren(top,facts);
     }
     // An OpenCode page's display facts only: its busy fact and the same-id sessionInfo (which gives an
     // unlisted child its title and folder); there is no host, incident, target or context state to keep.
     function ocDisclosure(data) {
-      const s=state.session;
-      if(Object.hasOwn(data,'busy')){state.ocBusyFact=typeof data.busy==='boolean'?data.busy:null;state.ocObservedAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();s.busy=state.ocBusyFact;}
+      const s=state.session,manager=s.manager||null;
+      if(Object.hasOwn(data,'busy')){state.ocBusyFact=data.busy===true?true:data.busy===false?false:null;state.ocObservedAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();s.busy=state.ocBusyFact;}
       if(Object.hasOwn(data,'runningCalls'))state.ocRunningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
       const current=ocEvidence(s);runningStrip?.update(current.calls,current.busy,current.at,current.error);
       const info=data.sessionInfo;
@@ -2339,14 +2398,24 @@
         if(fact(info.title) && (info.title!==s.id || !s.title))s.title=info.title;
         for(const key of ['agent','model','directory','parentId'])if(fact(info[key]))s[key]=info[key];
       }
-      $('history-title').textContent='OpenCode · '+sessionName(s)+(sessionName(s)!==s.id?' · '+s.id:'');
-      $('history-source').textContent=`OpenCode · ${roleLabel(s)} · ${s.id} · ${s.directory || 'folder unknown'} · agent ${s.agent || 'unknown'} · model ${s.model || 'unknown'}${s.parentId?' · started by '+s.parentId:''}`;
-      $('history-capabilities').textContent='View only · an OpenCode conversation is never a Send, Refine or control target here (OpenCode Send mode in the editor is unchanged). Text and thinking appear as each block is stored; tool states follow live. Browsing never sends, launches or resumes anything.';
+      const model=openCodeManagerModel(manager?.model) || s.model || 'unknown';
+      $('history-title').textContent=(manager?'OpenCode Manager · ':'OpenCode · ')+sessionName(s)+(sessionName(s)!==s.id?' · '+s.id:'');
+      $('history-source').textContent=`${manager?'OpenCode Manager':'OpenCode'} · ${roleLabel(s)} · ${s.id} · ${s.directory || 'folder unknown'} · agent ${s.agent || 'unknown'} · model ${model}${s.parentId?' · started by '+s.parentId:''}`;
+      if(manager) {
+        $('history-capabilities').textContent='OpenCode Manager · this row is a root Manager the server validated by its full session id (creation and folder witness); selecting it targets Send/Refine in the editor and your draft stays. Send goes directly to this Manager — its model and context readback are per-Manager, not the global OpenCode quota. Text and thinking appear as each block is stored; tool states follow live. Browsing never sends, launches or resumes anything.'+
+          (s.managerIdentityChanged?' The Manager identity changed; select it again before sending.':'')+(s.managerError?' Manager validation failed: '+s.managerError:'');
+      } else {
+        $('history-capabilities').textContent='View only · an OpenCode conversation is never a Send, Refine or control target here (OpenCode Send mode in the editor is unchanged). Text and thinking appear as each block is stored; tool states follow live. Browsing never sends, launches or resumes anything.'+
+          (!manager && s.managerClaim==='row' && s.managerError?' This listed Manager did not validate: '+s.managerError:'');
+      }
       const link=$('history-successor');if(link){link.hidden=true;link.textContent='';link.onclick=null;}
-      const live='OpenCode reports only busy or idle: no host evidence, ownership or incidents exist for this backend.';
+      const live=manager?'OpenCode Manager evidence: the server validated this root Manager (creation + folder witness) and reads its busy/idle separately; no Claude host evidence or incidents exist for this backend.':
+        'OpenCode reports only busy or idle: no host evidence, ownership or incidents exist for this backend.';
       if($('history-live').textContent!==live)$('history-live').textContent=live;
-      $('history-observation').textContent='OpenCode · '+(state.ocBusyFact===true?'busy':state.ocBusyFact===false?'idle':'activity unknown')+' · read-only; Inspect selects one call in the shared inspector and never changes the target.';
-      header();ribbon();activity();
+      $('history-observation').textContent=(manager?'OpenCode Manager · ':'OpenCode · ')+(state.ocBusyFact===true?'busy':state.ocBusyFact===false?'idle':'activity unknown')+
+        (manager?' · '+openCodeContextText(manager.context)+' · target '+(openCodeManagerTarget(s)?'validated':'withheld')+(s.managerReadError?' · last read failed: '+s.managerReadError:''):
+          ' · read-only')+'; Inspect selects one call in the shared inspector and never changes the target.';
+      header();ribbon();controls();activity();
     }
     function disclosure(data={}) {
       if(isOpenCode(state.session))return ocDisclosure(data);
@@ -2387,9 +2456,15 @@
       $('history-observation').textContent=host ? `Host transport: ${evidence(live.state ?? row.state)} · owner: ${evidence(live.owner)} · native retry: ${evidence(live.native_retry_active)} · background unsettled: ${evidence(live.background_unsettled)} · silence: ${evidence(live.silence_observation ?? live.silence)} · incidents shown: ${state.incidentsKnown ? state.incidents.length : 'unknown'}${state.incidentsKnown && state.incidents.length ? ' · '+state.incidents.slice(-3).map(i=>i.category || 'unknown').join(', ') : ''} · task acceptance: unjudged` : 'Stored transcript · live activity and ownership unknown; browsing grants no input authority.';
       activity();
     }
+    // The target the selected conversation offers right now: its server witness for a validated OpenCode
+    // Manager, else the Claude page's targetRef. Browsing an ordinary OpenCode row never inherits one.
+    function selectionTarget() {
+      if(isOpenCode(state.session))return openCodeManagerTarget(state.session);
+      return state.target;
+    }
     function controls() {
       if(sidebarOnly)return;
-      $('history-target').disabled=!state.target || state.blocked || isOpenCode(state.session);
+      $('history-target').disabled=!selectionTarget() || state.blocked;
       $('history-reload').disabled=!state.session;
       $('history-more').disabled=!state.next || state.loading || state.blocked || !!state.resync;
       $('history-older').disabled=!state.session || atStart() || state.blocked || !!state.resync;
@@ -2496,7 +2571,7 @@
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
-      state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;runningStrip?.update(null,false,null,null);
+      state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
       state.resync=null;state.resyncWarn=null;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
@@ -2505,7 +2580,7 @@
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens one conversation of either backend in the one viewer: resets the prior generation, target, live, context and child state, selects its scope, renders its header and reads its newest page; a different conversation lands on its newest turn Following, a same-session reload keeps the follow choice. Live or reconnectable main-scope Claude Managers auto-target without waking; an OpenCode conversation drops the watched Claude parent and never targets.,
+    //   comment=Opens one conversation of either backend in the one viewer: resets the prior generation, target, live, context and child state, selects its scope, renders its header and reads its newest page; a different conversation lands on its newest turn Following, a same-session reload keeps the follow choice. Live or reconnectable main-scope Claude Managers auto-target without waking; a claimed OpenCode Manager is validated by its full sid beside that read and auto-targets only after the server proves it. Every other OpenCode conversation drops the watched Claude parent and keeps the editor's target.,
     // ]
     async function browse(session, scope=null, leaf=null) {
       if(isOpenCode(session)) {
@@ -2535,7 +2610,12 @@
       // Inventory carries session-only authority, so validation starts alongside
       // the history read, never after a cold replay drain. No text is sent.
       if(auto && ref(session.targetRef))useTarget(session.targetRef,true);
-      state.leaf=leaf; await page(null,'initial');
+      state.leaf=leaf;
+      // A claimed OpenCode Manager is validated by its full sid in its own GET, beside the history read:
+      // an empty or still-loading conversation is still usable as a target.
+      const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation) : null;
+      await page(null,'initial');
+      if(managerCheck)await managerCheck;
       if(auto && state.session===session && !session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
       // Following: the next poll tick pages on to the newest turn instead of resting on page one.
       if(state.follow && state.session===session && state.next && !state.indexingContinuation)state.nextPoll=0;
@@ -2544,7 +2624,7 @@
     //   id=opc-pane@openCodeSession,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Builds the viewer's OpenCode conversation object from a sidebar row, a bare ses_ id (listed or not) or the conversation on screen: backend and source opencode, one main scope, every capability false and no Claude host identity (no targetRef, execution, generation, uuid, parent uuid or agent id); recorded display facts only (title else the id; agent/model/folder/parent else null; role word from the sidebar tree).,
+    //   comment=Builds the viewer's OpenCode conversation object from a sidebar row, a bare ses_ id (listed or not) or the conversation on screen: backend and source opencode, one main scope, every Claude capability and identity absent (no targetRef, execution, generation, uuid, parent uuid or agent id), recorded display facts only (title else the id; agent/model/folder/parent else null; role word from the sidebar tree). A row that claims a genuine root Manager (manager:true/kind manager) or a bare sid is marked for the server's full-id validation; until it answers, every capability stays false.,
     // ]
     function openCodeSession(rowOrId) {
       const given=rowOrId && typeof rowOrId==='object'?rowOrId:null,id=given?given.id:rowOrId;
@@ -2552,16 +2632,95 @@
       const listed=state.oc.rows.find(r=>r.id===id),node=state.tree?.byId.get(id);
       const fact=key=>[listed?.[key],given?.[key]].find(v=>typeof v==='string' && v) || null;
       const busy=[listed?.busy,given?.busy].find(v=>typeof v==='boolean');
+      const claimed=openCodeManagerClaim(given || listed),claim=claimed?'row':typeof rowOrId==='string'?'id':given?.managerClaim || null;
+      const ocRole=node?.backend==='opencode'?nodeRole(node):typeof given?.ocRole==='string'?given.ocRole:claimed?'manager':null;
       return {backend:'opencode',source:'opencode',id,sessionRef:id,scopes:[{label:'main',scopeRef:'main'}],
         capabilities:{history:false,nativeInput:false,controls:false,subagents:false,reconnect:false},
         title:fact('title') || id,agent:fact('agent'),model:fact('model'),directory:fact('directory'),parentId:fact('parentId'),busy:busy ?? null,
-        ocRole:node?.backend==='opencode'?nodeRole(node):typeof given?.ocRole==='string'?given.ocRole:null};
+        manager:null,target:null,managerClaim:claim,managerError:null,managerIdentityChanged:false,ocRole};
+    }
+    // A root-Manager GET is adoption-ready only when it names this exact full sid and witness with Send authority.
+    function openCodeManagerData(data,sid) {
+      return !!data && data.schemaVersion===1 && data.backend==='opencode' && data.sessionId===sid &&
+        data.target?.backend==='opencode' && data.target.sessionId===sid && /^[a-f0-9]{64}$/.test(data.target.witness || '') &&
+        data.capabilities?.send===true;
+    }
+    // A genuine Manager that no longer validates (a replaced identity, or no longer a root Manager) loses
+    // Send authority at once; its facts stay visible and a deliberate reselection can validate it again.
+    function revokeOpenCodeManager(session,message) {
+      session.managerIdentityChanged=true;session.target=null;
+      session.capabilities={...session.capabilities,send:false,control:false,context:false};
+      session.managerError=String(message || 'OpenCode Manager authority changed').slice(0,200);
+    }
+    // Adopt one server-validated Manager readback: its witness, model readback, per-Manager context and
+    // target capability. A changed witness (a replaced session) never reuses the old target.
+    function applyOpenCodeManager(session,data,{autoTarget=false}={}) {
+      const prior=session.manager,changed=!!session.managerIdentityChanged || (!!prior?.target && prior.target.witness!==data.target.witness);
+      session.managerIdentityChanged=changed;session.target=changed?null:data.target;
+      session.manager={...data,context:data.context && typeof data.context==='object'?data.context:null};
+      session.capabilities={...session.capabilities,
+        send:data.capabilities?.send===true,control:data.capabilities?.control===true,context:data.capabilities?.context===true};
+      session.ocRole='manager';session.managerError=null;session.managerReadError=null;session.managerReadAt=Date.now();
+      if(typeof data.title==='string' && data.title)session.title=data.title;
+      for(const key of ['agent','directory'])if(typeof data[key]==='string' && data[key])session[key]=data[key];
+      if(Number.isFinite(data.createdAt))session.createdAt=data.createdAt;
+      if(typeof data.busy==='boolean' || data.busy===null)session.busy=data.busy ?? null;
+      if(Number.isFinite(data.observedAt)){state.ocObservedAt=data.observedAt*1000;state.ocBusyFact=typeof data.busy==='boolean'?data.busy:null;}
+      disclosure();controls();contextGauge();
+      if(autoTarget && parentEditor && !state.targetAction && openCodeManagerTarget(session))useTarget(session.target,true);
+      return true;
+    }
+    // @beacon[
+    //   id=opc-pane@validateOpenCodeManager,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=GET-only validation of a selected OpenCode Manager by its full sid, beside the history read: a genuine root Manager gets its witness, model and per-Manager context, then the parent editor is auto-targeted; any other answer or a failure leaves the conversation exactly view-only and the editor's target untouched. Never launches, resumes, sends or controls anything.,
+    // ]
+    async function validateOpenCodeManager(session,generation) {
+      try {
+        const data=await json('/api/opencode/manager?'+new URLSearchParams({id:session.id}));
+        if(generation!==state.generation || state.session!==session)return false;
+        if(!openCodeManagerData(data,session.id))throw new Error('OpenCode Manager response schema/identity mismatch');
+        return applyOpenCodeManager(session,data,{autoTarget:true});
+      } catch(e) {
+        if(generation===state.generation && state.session===session) {
+          session.managerError=String(e.message || e).slice(0,200);
+          const authority=e.code===409 && (e.status==='not-manager' || e.status==='identity');
+          if(authority && session.manager)revokeOpenCodeManager(session,e.message);
+          // A row that claimed a Manager but did not validate says so; an ordinary bare sid stays plain view-only.
+          if(session.managerClaim==='row' || session.manager){disclosure();controls();}
+        }
+        return false;
+      }
+    }
+    // @beacon[
+    //   id=opc-pane@pollOpenCodeManager,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The selected validated OpenCode Manager's own two-second GET: refresh busy/idle, model and the newest measured call's occupancy without another target action or any Claude read; failures keep the last facts and say the read failed, and a changed witness drops Send authority rather than reusing it.,
+    // ]
+    async function pollOpenCodeManager() {
+      const session=state.session,generation=state.generation;
+      if(!session || !isOpenCode(session) || !session.manager || state.ocManagerBusy)return;
+      state.ocManagerBusy=true;
+      try {
+        const data=await json('/api/opencode/manager?'+new URLSearchParams({id:session.id}));
+        if(generation!==state.generation || state.session!==session)return;
+        if(!openCodeManagerData(data,session.id))throw new Error('OpenCode Manager response schema/identity mismatch');
+        applyOpenCodeManager(session,data,{autoTarget:false});
+      } catch(e) {
+        if(generation===state.generation && state.session===session){
+          session.managerReadError=String(e.message || e).slice(0,200);
+          if(e.code===409 && (e.status==='not-manager' || e.status==='identity')){revokeOpenCodeManager(session,e.message);disclosure();controls();}
+          activity();
+        }
+      } finally {state.ocManagerBusy=false;state.ocManagerNextPoll=Date.now()+OC_MANAGER_MS;}
     }
     // @beacon[
     //   id=opc-pane@openOpenCode,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop entry point for an OpenCode conversation: a sidebar row click or a subagent call's child link (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following; never a glance, a target, a Send or an Inspect. The phone's sidebar-only page never opens one here: its glance's Read conversation › hands the ses_ id to the phone page's Chat instead.,
+    //   comment=The desktop entry point for an OpenCode conversation: a sidebar row click, a subagent call's child link or the editor's browse-opencode notice (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following. A genuine root Manager is GET-validated by that full sid and auto-targets its parent editor; any other session stays view-only, never a glance, a Send or an Inspect. The phone's sidebar-only page never opens one here.,
     // ]
     async function openOpenCode(rowOrId) {
       if(sidebarOnly)return;
@@ -2913,8 +3072,9 @@
       const tools=$('history-tools'),chip=$('ribbon-tools');if(chip&&tools)chip.setAttribute('aria-pressed',String(!!tools.checked));
       const agents=$('ribbon-subagents');if(agents){agents.setAttribute('aria-pressed',String(!state.activityHidden));
         agents.title=state.activityHidden?'Subagent activity folded: each group shows one header line. Click to show every entry.':'Subagent activity shown (one colored group per subagent between your turns). Click to fold each group to one line.';}
-      if($('ribbon-session')){text($('ribbon-session'),state.session?sessionName(state.session):'');
-        $('ribbon-session').title=!state.session?'':isOpenCode(state.session)?'OpenCode session '+state.session.id+' · view only':'UUID '+(state.session.uuid || 'unknown');}
+      if($('ribbon-session')){text($('ribbon-session'),state.session?(state.session.manager?'OpenCode Manager · ':'')+sessionName(state.session):'');
+        $('ribbon-session').title=!state.session?'':isOpenCode(state.session)?
+          (state.session.manager?'OpenCode Manager '+state.session.id+' · direct Send/Refine target · validated by full id':'OpenCode session '+state.session.id+' · view only'):'UUID '+(state.session.uuid || 'unknown');}
       for(const id of ['nav-start','nav-user-prev','nav-user-next','nav-final-prev','nav-final-next'])if($(id))$(id).disabled=!state.session;
     }
     // Jump to the previous/next turn of one kind relative to the top of the view.
@@ -3836,21 +3996,34 @@
     //   id=opc-pane@useClaudeTarget,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Integrated viewer addresses only its actual parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only. With an OpenCode conversation on screen nothing is posted (an explicit call or a delayed earlier Claude action alike): the editor keeps its target.,
+    //   comment=Integrated viewer addresses only its actual same-origin parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only. A validated OpenCode Manager posts its backend-qualified full-id target form with no targetRef or Claude fields; an ordinary OpenCode conversation posts nothing, and a delayed earlier action for the other backend (or another session) is suppressed before it can replace the editor's target.,
     // ]
-    function useTarget(target=state.target,automatic=false) {
-      if(isOpenCode(state.session)){message('target-status','Not a Send/Refine target: an OpenCode conversation is view-only here; the editor keeps its current target (OpenCode Send mode is unchanged).');return;}
-      if(!target || (state.blocked && !automatic))return;
+    function useTarget(target=selectionTarget(),automatic=false) {
+      const oc=isOpenCode(state.session),manager=oc?openCodeManagerTarget(state.session):null;
+      if(oc && !manager){message('target-status','Not a Send/Refine target: an OpenCode conversation is view-only here; the editor keeps its current target (OpenCode Send mode is unchanged).');return;}
+      const destination=oc?manager:target;
+      if(!destination || (state.blocked && !automatic))return;
       if(!parentEditor){message('target-status','Target not applied: standalone sessions is read-only. Use the sessions panel inside the pane you want to target.',true);return;}
-      clearTimeout(state.targetAction?.timer);const action={id:id(),sequence:++state.targetSequence,ref:target,automatic,editorId:null,editors:new Set(),sent:false};state.targetAction=action;
+      clearTimeout(state.targetAction?.timer);
+      const action={id:id(),sequence:++state.targetSequence,backend:oc?'opencode':'claude',target:destination,identity:identityOf(state.session),automatic,editorId:null,editors:new Set(),sent:false};
+      state.targetAction=action;
+      // A late timer may only address the conversation and witness it was created for; a browse or a
+      // backend switch in between never turns an old Claude action into a target under an OpenCode Manager.
+      const live=()=>state.targetAction===action && (action.backend==='opencode'?
+        isOpenCode(state.session) && openCodeManagerTarget(state.session)?.sessionId===action.target.sessionId &&
+          openCodeManagerTarget(state.session)?.witness===action.target.witness :
+        !isOpenCode(state.session) && identityOf(state.session)===action.identity);
       action.timer=setTimeout(()=>{
-        if(state.targetAction!==action || isOpenCode(state.session))return;
+        if(!live())return;
         if(!action.editorId)return finishTarget('Target not applied: no parent editor answered. Reload this pane, then click again.',true);
         action.sent=true;
         action.timer=setTimeout(()=>finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.',true),13000);
-        parentEditor.postMessage({schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,targetRef:action.ref,...(automatic?{automatic:true}:{})},origin);
+        const payload=action.backend==='opencode'?
+          {schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,backend:'opencode',sessionId:action.target.sessionId,...(automatic?{automatic:true}:{})}:
+          {schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,targetRef:action.target,...(automatic?{automatic:true}:{})};
+        parentEditor.postMessage(payload,origin);
       },1500);
-      message('target-status',automatic?'Connecting to '+(state.session?.title || state.session?.uuid)+' · checking Send target':'Waiting for this parent editor; target not yet applied');
+      message('target-status',automatic?'Connecting to '+(state.session?.title || state.session?.id || state.session?.uuid)+' · checking Send target':'Waiting for this parent editor; target not yet applied');
       const hello={schemaVersion:1,type:'hello',clientId,requestId:action.id};
       parentEditor.postMessage(hello,origin);
       try{state.channel?.postMessage(hello);}catch(_){/* optional duplicate discovery only */}
@@ -3901,7 +4074,7 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Visible-page refreshes keep host summaries, Claude activity, fast OpenCode busy/call facts and glances independent of the two-slot optional-detail lane; refresh the visible freshness caption and admit newly visible details without walking native history. Phone remains sidebar-only; conversation paging is unchanged.,
+    //   comment=Visible-page refreshes keep host summaries, Claude activity, fast OpenCode busy/call facts, the selected validated OpenCode Manager's own two-second readback and glances independent of the two-slot optional-detail lane; refresh the visible freshness caption and admit newly visible details without walking native history. Phone remains sidebar-only; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
@@ -3913,6 +4086,8 @@
         // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
          if(!state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
          if(!state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
+         // The selected Manager's model/context/busy readback: its own GET lane, never a Claude read.
+         if(state.session?.manager && !state.ocManagerBusy && Date.now()>=state.ocManagerNextPoll)void pollOpenCodeManager();
         // Open glances on their own modest cadence, only while open: never part of the reads above.
         if(state.glances.size && !state.glancePolling && Date.now()>=state.glanceNextPoll)void pollGlances();
         detailFlush();
@@ -4091,6 +4266,10 @@
       // The editor launched a New Manager and selected it: show that conversation here too.
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
         event.data?.type==='browse-session' && typeof event.data.uuid==='string'){showPane('conversation');void browseUuid(event.data.uuid);}});
+      // The editor adopted a validated OpenCode Manager: open that exact conversation (its full sid is
+      // validated again here, GET only) so an empty/new Manager is readable without CodeNomad.
+      view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
+        event.data?.type==='browse-opencode' && typeof event.data.sessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(event.data.sessionId)){showPane('conversation');void openOpenCode(event.data.sessionId);}});
       controls();activity();
       // Clock-only; polling remains independently throttled and pauses when hidden. The call timers
       // repaint their own time cell in place once a second, never the row bodies.
