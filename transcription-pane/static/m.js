@@ -216,10 +216,11 @@ const phoneManager = (() => {
     if (state.tune) renderTune();
   }
   // One Manager chip's dot, name, ⛔ usage-limit halt (quota-halt.js) and hover; the selected Manager's newest
-  // observation (observeState) wins over the list's. An OpenCode row has no Claude lifecycle or halt record.
+  // observation (observeState) wins over the list's. An OpenCode row has no Claude lifecycle or halt record, so
+  // its dot is the plain grey one, as on the desktop (no green dot) and matching its place among the closed chips.
   function markManager(button,row) {
     const opencode=backendOf(row) === 'opencode';
-    const life=opencode ? 'live' : row.lifecycle || row.status || 'observing', name=row.title || mid(row);
+    const life=opencode ? 'opencode' : row.lifecycle || row.status || 'observing', name=row.title || mid(row);
     const halt=opencode ? '' : haltLine(row.executionId === state.target?.executionId ? state.target : row,true);
     button.firstChild.dataset.life=life; text(button.lastChild,name); text(button.children[1],halt ? '⛔' : ''); button.children[1].hidden=!halt; button.dataset.halted=String(!!halt);
     button.title=(halt ? halt+'\n' : '')+name+' · '+(opencode ? 'OpenCode Manager' : life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
