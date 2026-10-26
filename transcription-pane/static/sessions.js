@@ -2505,7 +2505,7 @@
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens one conversation of either backend in the one viewer: resets the prior generation, target, live, context and child state, selects its scope, renders its header and reads its newest page; a different conversation lands on its newest turn Following, a same-session reload keeps the follow choice. Only a live main-scope Claude Manager auto-targets; an OpenCode conversation drops the watched Claude parent and never targets.,
+    //   comment=Opens one conversation of either backend in the one viewer: resets the prior generation, target, live, context and child state, selects its scope, renders its header and reads its newest page; a different conversation lands on its newest turn Following, a same-session reload keeps the follow choice. Live or reconnectable main-scope Claude Managers auto-target without waking; an OpenCode conversation drops the watched Claude parent and never targets.,
     // ]
     async function browse(session, scope=null, leaf=null) {
       if(isOpenCode(session)) {
@@ -2531,7 +2531,7 @@
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
       if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
-      const auto=!isOpenCode(session) && parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && !ended(session);
+      const auto=!isOpenCode(session) && parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session));
       // Inventory carries session-only authority, so validation starts alongside
       // the history read, never after a cold replay drain. No text is sent.
       if(auto && ref(session.targetRef))useTarget(session.targetRef,true);

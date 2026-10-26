@@ -336,6 +336,37 @@ test('Dan: ended Manager explicitly identifies and links its live replacement; a
   assert.match(f.el('history-activity').textContent,/This Manager has ended.*live Manager is New live Manager/);assert.match(f.el('history-capabilities').textContent,/Archived.*Refine/);
   assert.equal(f.el('history-successor').hidden,false);assert.match(f.el('history-successor').textContent,/Select live Manager: New live Manager/);assert.equal(f.el('history-target').disabled,false);assert.equal(f.messages.length,0);
 });
+test('Dan 216: selecting a reconnectable ended Manager replaces the previous Send target without waking either conversation',async()=>{
+  for(const lifecycle of ['ended','sleeping']){
+    const {pane}=require('./pane-fixture.cjs'),editor=pane();
+    editor.api.state.editorId='editor';
+    const uuid='11111111-1111-4111-8111-111111111111',previousUuid='22222222-2222-4222-8222-222222222222';
+    const t=env({storeRef:'S'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32),targetRef:'T'.repeat(32),scope:'main',uuid,leafUuid:null,title:'Manager-Session-216',source:'host',executionId:'cc-'+uuid,generation:1,role:'Manager',lifecycle,cwd:'/private/workspace',capabilities:{nativeInput:false,controls:false,reconnect:true}});
+    const row={...t,state:'exited',scopes:[{label:'main',scopeRef:t.scopeRef}],liveState:{state:'exited',owner:'gone',close_reason:'quota_halt'}};
+    editor.api.state.backend='claude';
+    editor.api.state.claudeTarget={...t,uuid:previousUuid,executionId:'cc-'+previousUuid,targetRef:'P'.repeat(32),title:'Manager-Session-215',lifecycle:'live',capabilities:{nativeInput:true,controls:true}};
+    editor.box.value='handoff for 216, never 215';
+    const targetData=env({...t,status:'complete',events:[],branches:[],diagnostics:[],targetInfo:t});
+    const f=fixture(()=>targetData),work=[],requests=[];
+    const child={postMessage:data=>f.api.targetMessage(f.direct(data))};
+    editor.ctx.location={origin:f.origin};editor.el('claude-sessions-frame').contentWindow=child;
+    f.parent.postMessage=data=>work.push(editor.api.handleTargetMessage({data,source:child,origin:f.origin}));
+    editor.ctx.fetch=async(url,options)=>{
+      requests.push({url,method:options?.method||'GET'});
+      assert.notEqual(options?.method,'POST','selecting a conversation never reconnects or sends');
+      return {ok:true,text:async()=>JSON.stringify(targetData)};
+    };
+    await f.api.browse(row);await f.flush();await Promise.all(work);
+    const action=f.api.state.targetAction;
+    assert.ok(action,'the reconnectable Manager selection must target the editor, not leave 215 selected');
+    f.timers.get(action.timer)();await f.flush();await Promise.all(work);
+    assert.equal(editor.api.state.claudeTarget.executionId,row.executionId);
+    assert.equal(editor.api.reconnectableManager(),true);
+    assert.equal(editor.el('send-btn').disabled,false);
+    assert.equal(editor.box.value,'handoff for 216, never 215');
+    assert.ok(requests.length>0);assert.ok(requests.every(r=>r.method==='GET'));
+  }
+});
 test('Dan: inventory follows fresh launches on its modest automatic cadence without retargeting existing editor intent',async()=>{
   let launched=false,lists=0;const fresh={...session,sessionRef:'new',title:'Fresh Manager',source:'host',role:'Manager',state:'ready',capabilities:{nativeInput:true,controls:true}};
   const f=fixture(url=>{if(url.startsWith('/api/claude/sessions')){lists++;return env({sessions:launched?[session,fresh]:[session],status:'complete',hasMore:false});}return page([]);});await f.api.list();launched=true;

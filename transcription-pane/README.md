@@ -205,8 +205,10 @@ unknown rather than rejecting a whole page. Identity/epoch/schema and resource
 boundaries still refuse. Resident events deduplicate by UUID plus scope even if
 a later page changes their opaque record handle; no text-only deduplication.
 Only an explicitly **host-registered Manager** can Send or change native model/thinking/interrupt
-from the editor. Selecting its live row in the integrated viewer targets it automatically;
-**Use as Send / Refine target** remains a fallback. Validation runs alongside the history load;
+from the editor. Selecting its live, sleeping or reconnectable ended row in the integrated viewer
+targets that exact conversation automatically, replacing the previous editor target;
+**Use as Send / Refine target** remains a fallback. Browsing never wakes it: only Send reconnects.
+Validation runs alongside the history load;
 the server checks role, exact UUID and current generation.
 A **collected** (settled, closed on purpose) or proved-ended registered Manager keeps a
 read-only archived authority for Refine and stays selectable as a Send target: the row reads
