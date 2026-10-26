@@ -183,14 +183,17 @@ def recognize(command):
 
 
 def full_task_input(host, session, task):
-    """Resolve scoped raw tool inputs, including child Bash, without the 1024-character cache."""
+    """Read indexed assistant/lifecycle raw inputs, not token-stream frames or cropped caches."""
     tool_id = task.get('tool_use_id')
     if not isinstance(tool_id, str) or not tool_id:
         # A native level can precede task_started or carry a null tool_use_id. Join
         # that same task/run's retained lifecycle, never its description or summary.
         candidates = set()
         lifecycle = host.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
-                                         "AND stream='stdout' ORDER BY seq", (session.sid, session.generation))
+            "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
+            "(json_extract(detail,'$.type')='system' AND json_extract(detail,'$.subtype') IN "
+            "('task_started','task_updated','task_progress','task_notification'))) ORDER BY seq",
+            (session.sid, session.generation))
         for row in lifecycle:
             with host.store.path(session.sid, session.generation, 'stdout').open('rb') as stream:
                 stream.seek(row['offset'])
@@ -203,7 +206,8 @@ def full_task_input(host, session, task):
             return None, 'task has no unique exact task/run to tool-use identity'
         tool_id = next(iter(candidates))
     rows = host.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
-                                "AND stream='stdout' ORDER BY seq", (session.sid, session.generation))
+        "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
+        "json_extract(detail,'$.type')='assistant') ORDER BY seq", (session.sid, session.generation))
     found = {}
     for row in rows:
         with host.store.path(session.sid, session.generation, 'stdout').open('rb') as stream:
