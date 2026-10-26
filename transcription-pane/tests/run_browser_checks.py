@@ -22,7 +22,8 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
           'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-glare', 'opencode-conversations',
           'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
-          'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast')
+          'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
+          'opencode-managers', 'phone-opencode-managers')
 # Suites that need a real-time / trusted-event browser run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 CDP_SUITES = ('phone-caret', 'desktop-toast')
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.

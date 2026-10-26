@@ -213,6 +213,13 @@ body.claude-mode .claude-choices button.mini, body.claude-mode #ctx-row button.m
 #claude-incidents .incident-text { flex:1; color:#f3c27a; }
 body.claude-mode #claude-effective { margin:1px 0 3px; padding:2px 8px; font-size:12.5px; }
 #claude-manager-observation { margin-bottom:6px; font-size:14px; overflow-wrap:anywhere; }
+#opencode-manager-panel { padding: 2px 12px; overflow-wrap: anywhere; min-width: 0; }
+#opencode-manager-panel[hidden] { display: none; }
+#opencode-manager-panel .row { flex-wrap: wrap; }
+#opencode-manager-panel label { min-width: 0; max-width: 100%; }
+#opencode-model { max-width: 100%; min-width: 0; }
+#opencode-context, #opencode-observation { color: var(--dim); margin: 3px 0; }
+#opencode-receipts { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12em; overflow: auto; }
 
 /* Claude account switch (account-switch.js): who is signed in, and the two fixed labels beside the pane status. */
 .account-switch { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 12px; min-width: 0; max-width: 100%; position: relative; }

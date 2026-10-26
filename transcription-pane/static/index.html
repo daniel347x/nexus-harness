@@ -40,7 +40,7 @@
   <div id="editor-main">
   <section id="target-row" class="row">
     <label for="backend-select">backend</label>
-    <select id="backend-select" aria-label="Conversation backend"><option value="opencode">OpenCode / CodeNomad</option><option value="claude">Claude / live and history</option></select>
+    <select id="backend-select" aria-label="Conversation surface"><option value="opencode">OpenCode / CodeNomad (legacy)</option><option value="claude">Managers · Claude / OpenCode</option></select>
     <span class="label">→</span>
     <span id="target-pill" class="pill pill-none">no session</span>
     <select id="target-select" title="Which session Send and Refine use"></select>
@@ -72,6 +72,20 @@
     <div class="dim fold">Next turns only · model changes may invalidate cache · no global defaults changed. Max native inference; Refine keeps its independent API billing. Context is the last completed model call’s input. Inspector, subagent and context notices do not revoke Send.</div>
     <div id="claude-send-receipt" class="fold" role="status">No pane Send receipt</div>
     <div id="claude-control-receipt" class="fold" role="status">No pane control receipt</div>
+  </section>
+
+  <section id="opencode-manager-panel" class="small" aria-label="OpenCode Manager controls" hidden>
+    <div id="opencode-effective" role="status"></div>
+    <div id="opencode-observation" role="status"></div>
+    <div id="opencode-context" role="status"></div>
+    <div class="row">
+      <label>Manager model <select id="opencode-model"></select></label>
+      <label>thinking <select id="opencode-variant"><option value="">Default</option></select></label>
+      <button id="opencode-model-apply" class="mini">Apply model / thinking</button>
+      <button id="opencode-refresh" class="mini">Refresh state / receipts</button>
+    </div>
+    <button id="opencode-send-release" class="mini" hidden>I checked — release it</button>
+    <pre id="opencode-receipts" class="fold" role="status"></pre>
   </section>
 
   <section id="ctx-row" class="row small">
@@ -197,7 +211,7 @@
   </dialog>
   <dialog id="recovery-dialog">
     <div class="row"><strong>Recent originals</strong><span class="spacer"></span><button id="recovery-close" class="mini">close</button></div>
-    <p class="small dim">Browser-local, this origin only. Up to 10 distinct originals / 2 MiB total; oldest evicted on successful save. Not a permanent archive. Clearing browser data removes these. Copy/export important dumps elsewhere.</p>
+    <p class="small dim">Browser-local, this origin only. Native legacy originals: up to 10 / 2 MiB total. OpenCode Manager originals and Send journals retain their complete text in separate slots without cropping. Not a server backup; clearing browser data removes these.</p>
     <select id="recovery-select" aria-label="Saved original"></select>
     <textarea id="recovery-text" readonly rows="16" aria-label="Full saved original"></textarea>
     <button id="recovery-restore" class="btn">Restore to box</button>
@@ -222,6 +236,7 @@
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>
   <script src="refine-view.js"></script>
+  <script src="opencode-manager.js"></script>
   <script src="status-toast.js"></script>
   <script src="app.js"></script>
   <script src="account-switch.js"></script>

@@ -283,7 +283,7 @@ test('a newly projected earlier tool block inserts ahead of existing tools witho
   const final={...initial,calls:[{...tool(2).calls[0],block:0},initial.calls[0]]};f.api.reconcile([final],'delta','epoch');assert.equal(row.node.children[2],row.calls[0].node);assert.equal(row.node.children[3],button);assert.equal(f.doc.activeElement,button);
 });
 test('markup defaults compact tools-only with full messages/3-or-5 lines, roles, evidence and no mutation controls',()=>{
-  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');assert.match(html,/id="history-tools">/);assert.doesNotMatch(html,/id="history-tools" checked/);assert.match(html,/value="3".*value="5"/);assert.match(html,/id="sessions-role"/);assert.match(html,/id="history-live"/);assert.doesNotMatch(html.replace(/id="claude-new-[a-z-]+"/g,''),/id=".*(?:send|interrupt|model|effort).*"|textarea/);
+  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');assert.match(html,/id="history-tools">/);assert.doesNotMatch(html,/id="history-tools" checked/);assert.match(html,/value="3".*value="5"/);assert.match(html,/id="sessions-role"/);assert.match(html,/id="history-live"/);assert.doesNotMatch(html.replace(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/,''),/id=".*(?:send|interrupt|model|effort).*"|textarea/);
   assert.match(html,/id="claude-new-manager-row"[^>]*hidden/); // New Manager: shown only by the integrated editor, never in standalone /sessions
 });
 const thinking=(text,streaming=true,availability='stored',blockIndex=0)=>({blockIndex,text,streaming,availability});

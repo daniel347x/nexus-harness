@@ -6,6 +6,7 @@ const {webcrypto} = require('node:crypto');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
 const core = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
+const ocManager = fs.readFileSync(path.join(__dirname, '../static/opencode-manager.js'), 'utf8');
 const contentText = content => typeof content === 'string' ? content : content.map(block => block.text).join('');
 const sseFrame = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
 function messageEvents(response) {
@@ -50,7 +51,8 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   const pendingTimers = [];
   const el = id => {
     if (!elements.has(id)) elements.set(id, {
-      value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0, style: {}, options: [],
+      value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0, style: {}, options: [], dataset:{},
+      replaceChildren(...children) { this.children=children; this.options=children; this.value=children[0]?.value || ''; },
       focus() {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
       add(o) { this.options.push(o); if (!this.value) this.value = o.value; }, showModal() {}, close() {}, addEventListener(name, fn) { this['on'+name] = fn; },
     });
@@ -81,8 +83,10 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   };
   vm.createContext(ctx);
   vm.runInContext(defaults + '\n' + core, ctx);
+  vm.runInContext(ocManager, ctx);
   if (coreHook) coreHook(ctx);
   vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, saveClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, claudeRecoveryNote, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);
+  vm.runInContext('Object.assign(this.api,{openCodeManagerApi,acceptOpenCodeManager,sendOpenCodeManager,controlOpenCodeManager,pollOpenCodeManager,applyOpenCodeSendReceipt,launchOpenCodeManager,adoptOpenCodeLaunch,newManagerRuntime,selectedOpenCodeModel,fillOpenCodeModels,loadOpenCodeManagerCatalog})',ctx);
   return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage,
     failWrites: () => { failWrite = true; },
     // Manual-timer mode: reconnect readiness sleeps are driven explicitly by the test.
