@@ -324,9 +324,14 @@ class QuotaWake:
                 latest = self.store.get('quota_checks', '', key)
                 if self.reconcile_receipt(latest) or not self.enabled(latest):
                     return
+                current = self.current_manager()
+                if not intended and (current is None or current['native_uuid'] != sid):
+                    return
+                submitted = self.message(latest)
+                self.save(latest, submitted=submitted)
                 # The native Send's only pre-admission await is its command lock. Operator control
                 # can stop this private task while it waits there; never cancel reconnect/real work.
-                await session.send(episode['message_uuid'], text, text, steer=True)
+                await session.send(latest['message_uuid'], submitted, submitted, steer=True)
             admission = asyncio.create_task(admit())
             pending = self.admissions.setdefault(key, set())
             pending.add(admission)

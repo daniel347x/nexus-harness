@@ -380,7 +380,8 @@ the ordinary durable receipt: after a lost reply the host reads that receipt aga
 (acknowledged/started/completed → `sent`; uncertain, cancelled, withheld or a proved-gone owner →
 `delivery_problem`) and never makes a second semantic Send. `state`/`list` expose the read-only
 `quota_recovery_check` of a record's own `five_hour` halt — `episode_id`, `resets_at`, `due_at`, `status`,
-`recipient`, `message_uuid`, `failure?`, `sent_at?` — associated by that halt's reset; `quota_checks` lists
+`recipient`, `message_uuid`, `failure?`, `sent_at?`, plus operator/admitted-delivery facts below — associated
+by that halt's reset; `quota_checks` lists
 episodes and health reports `five_hour_recovery_check: 1` (a guard-only pause has no halted row to carry
 it). The pane appends the notice's own line to the halt text (banner, row hover and glance): *Manager
 recovery check due at …*, *sent*, or *delivery problem …*. Ordinary Send, `oc_seat resume`, interrupt,

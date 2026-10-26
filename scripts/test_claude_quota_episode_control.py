@@ -177,7 +177,12 @@ def test_control_revokes_a_notice_waiting_for_native_send_admission_not_other_in
         try:
             wake = host.supervisor.quota_wake
             episode = wake.arm(rate_limit_type='five_hour', resets_at=clock[0] - 300, program='[ap:ONE]')
-            await manager.command_lock.acquire()
+            reconnect = host.reconnect
+            async def reconnect_then_hold_admission(**kwargs):
+                record = await reconnect(**kwargs)
+                await manager.command_lock.acquire()
+                return record
+            host.reconnect = reconnect_then_hold_admission
             advance = asyncio.create_task(wake.advance(episode['episode_id']))
             await until(lambda: wake.admissions.get(episode['episode_id']) and manager.command_lock._waiters)
             # A genuine independent input queued behind the same lock is not the alarm's task.
@@ -240,6 +245,37 @@ def test_already_admitted_send_is_retained_not_cancelled_and_late_receipt_stays_
             assert final['status'] == 'cancelled_by_operator' and final['delivery_status'] == 'sent'
             assert final['due_at'] is None and host.sends == [episode['message_uuid']]
             assert not wake.tasks and not wake.admissions
+        finally:
+            host.store.db.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('late_change', ['halt', 'manager'])
+def test_scheduled_admission_rechecks_manager_and_latest_affected_evidence(tmp_path, late_change):
+    async def scenario():
+        host = AlarmHost(tmp_path / 'state')
+        try:
+            wake, episode = alarm(host, [1000.0])
+            advance = asyncio.create_task(wake.advance(episode['episode_id']))
+            await asyncio.sleep(0)  # preparation ran; the newly scheduled admission has not run yet
+            assert wake.admissions.get(episode['episode_id']) and host.sends == []
+            if late_change == 'halt':
+                wake.arm(rate_limit_type='five_hour', resets_at=500, program='[ap:LATE]')
+            else:
+                sid = str(uuid.uuid4())
+                host.manager = {**host.manager, 'native_uuid': sid, 'execution_id': 'cc-' + sid, 'last_input_at': 1001}
+                host.sessions[sid] = SimpleNamespace(record=host.manager, generation=1, send=host.send)
+                host.store.put('sessions', sid, host.manager)
+            await asyncio.wait_for(advance, 5)
+            if late_change == 'manager':
+                assert host.sends == []  # never send to the stale Manager just because preparation finished
+                await wake.advance(episode['episode_id'])
+            row = host.store.get('quota_checks', '', episode['episode_id'])
+            assert row['recipient'] == host.manager['execution_id']
+            receipt = host.store.get('receipts', host.manager['native_uuid'], episode['message_uuid'])
+            assert host.sends == [episode['message_uuid']] and row['submitted'] == receipt['submitted']
+            if late_change == 'halt':
+                assert '[ap:ONE]' in receipt['submitted'] and '[ap:LATE]' in receipt['submitted']
         finally:
             host.store.db.close()
     asyncio.run(scenario())
