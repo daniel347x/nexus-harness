@@ -52,6 +52,7 @@ import mimetypes
 import os
 import pathlib
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -77,6 +78,7 @@ import claude_accounts  # noqa: E402  (the one durable account-switch operation)
 import claude_launch  # noqa: E402
 from opencode_programs import OpenCodePrograms  # noqa: E402
 from opencode_conversation import OpenCodeConversation, PROVIDER_FIELDS, safe_ref  # noqa: E402
+from opencode_managers import OpenCodeManagers  # noqa: E402
 from tool_diff import opencode_diff  # noqa: E402
 from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
@@ -94,13 +96,15 @@ TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
 _opencode_programs = OpenCodePrograms()  # the sidebar's read-only OpenCode program rows and glances
 _opencode_conversation = OpenCodeConversation()  # the same viewer's GET-only OpenCode row source
+_opencode_managers = OpenCodeManagers()  # lazy durable intents; never opens storage until requested
 _focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane → CodeNomad page request
 _telemetry = PaneTelemetry()  # the program views' per-session oc.sh telemetry numbers, computed in-process
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
 # Requests a pane-server restart would cut off mid-way (start.sh restart waits until none runs).
 MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/claude/reconnect",
-                  "/api/claude/launch-manager", "/api/claude/account-switch", "/api/claude/resolve-incident")
+                  "/api/claude/launch-manager", "/api/claude/account-switch", "/api/claude/resolve-incident",
+                  "/api/opencode/intent", "/api/opencode/send", "/api/opencode/control", "/api/opencode/launch-manager")
 
 
 # @beacon[
@@ -1581,7 +1585,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding") or duplicate_lengths or not re.fullmatch(r"[0-9]{1,10}", length):
             raise ToolError(400, "a bounded Content-Length JSON body is required")
         n = int(length)
-        if n > limit:
+        if limit is not None and n > limit:
             raise ToolError(413, "request body exceeds size bound")
         raw = self.rfile.read(n)
         if len(raw) != n:
@@ -2057,13 +2061,59 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Same-origin OpenCode reads (the /m policy, _claude_origin) with full events, the fast activity busy map, glance/turns/programs and the phone's one-call tool-record using the reader's lone-surrogate-preserving JSON bytes; POST Inspect alone admits a witnessed tool to the shared mailbox; never Send or control.,
+    #   comment=The existing /m origin funnel for OpenCode conversation/program reads and finite root-Manager intents: durable launch/Send/control with query-only receipts and genuine paged Refine context. Inspect retains its separate reader witnesses; no generic remote proxy or browser credentials.,
     # ]
     def _opencode_route(self, path, query):
-        """Serve whole OpenCode rows with the same bytes used for fitting; Inspect is view-only."""
+        """One guarded OpenCode funnel; Manager operations do not enter the legacy Send bridge."""
         try:
             self._claude_origin()
             reader = getattr(self.server, "opencode_conversation", _opencode_conversation)
+            manager_paths = {"/api/opencode/launch-defaults", "/api/opencode/manager", "/api/opencode/manager-models",
+                             "/api/opencode/intent", "/api/opencode/send", "/api/opencode/launch-manager",
+                             "/api/opencode/control", "/api/opencode/receipt", "/api/opencode/context"}
+            if path in manager_paths:
+                from opencode_conversation import encoded
+                managers = getattr(self.server, "opencode_managers", _opencode_managers)
+                if self.command == "POST":
+                    if path not in {"/api/opencode/intent", "/api/opencode/send", "/api/opencode/launch-manager", "/api/opencode/control"}:
+                        raise ReaderError(405, "method", "read-only Manager route")
+                    if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                        raise ReaderError(403, "origin", "same-origin JSON Manager intent only")
+                    args = self._bounded_json(None)  # full dictation, never a message-length cap or crop
+                    if path == "/api/opencode/intent":
+                        result = managers.prepare(args)
+                    else:
+                        if (not isinstance(args, dict) or set(args) != {"schemaVersion", "backend", "operationId"}
+                                or type(args.get("schemaVersion")) is not int or args["schemaVersion"] != 1 or args["backend"] != "opencode"):
+                            raise ReaderError(400, "schema", "execute needs exactly schemaVersion, backend, operationId")
+                        kind = {"/api/opencode/send": "send", "/api/opencode/launch-manager": "launch", "/api/opencode/control": "control"}[path]
+                        result = managers.execute(args["operationId"], kind)
+                    return self._send(200, encoded(result))
+                if self.command != "GET":
+                    raise ReaderError(405, "method", "Manager route method not supported")
+                try:
+                    q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=8)
+                    if any(len(v) != 1 or not v[0] for v in q.values()):
+                        raise ValueError()
+                    q = {k: v[0] for k, v in q.items()}
+                except ValueError:
+                    raise ReaderError(400, "schema", "invalid Manager read query") from None
+                if path == "/api/opencode/launch-defaults" and not q:
+                    return self._send(200, encoded(managers.defaults()))
+                if path == "/api/opencode/manager" and set(q) == {"id"}:
+                    return self._send(200, encoded(managers.state(q["id"])))
+                if path == "/api/opencode/manager-models" and set(q) == {"id"}:
+                    return self._send(200, encoded(managers.models(q["id"])))
+                if path == "/api/opencode/receipt" and set(q) == {"operationId"}:
+                    return self._send(200, encoded(managers.receipt(q["operationId"])))
+                if path == "/api/opencode/context" and {"id", "witness"} <= set(q) and not set(q) - {"id", "witness", "historyMode", "budgetBytes"}:
+                    if "budgetBytes" in q:
+                        if not re.fullmatch(r"[0-9]+", q["budgetBytes"]):
+                            raise ReaderError(400, "schema", "invalid history budget")
+                        q["budgetBytes"] = int(q["budgetBytes"])
+                    sid = q.pop("id")
+                    return self._send(200, encoded(managers.context(sid, **q)))
+                raise ReaderError(400, "schema", "invalid finite Manager route/query")
             if path == "/api/opencode/inspect":
                 if self.command != "POST":
                     raise ReaderError(405, "method", "OpenCode Inspect requires POST")
@@ -2136,6 +2186,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, {"schemaVersion": 1, "backend": "opencode",
                                      "status": {400: "schema", 403: "origin", 404: "missing", 409: "stale-epoch", 413: "response-limit"}.get(e.code, "read-failure"),
                                      "error": str(e)})
+        except sqlite3.Error:
+            return self._json(507, {"schemaVersion": 1, "backend": "opencode", "status": "storage",
+                                    "error": "OpenCode intent journal unavailable; full draft retained, nothing repeated"})
         except (OSError, ValueError, UnicodeError):
             return self._json(502, {"schemaVersion": 1, "backend": "opencode", "status": "read-failure",
                                     "error": "OpenCode conversation unavailable or unreadable"})

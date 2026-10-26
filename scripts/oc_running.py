@@ -30,6 +30,33 @@ SEAT_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])(?:-\d{3})?\s*▸", re.I)
 MANAGER_RE = re.compile(r"^\s*Manager-Session-(\d+)\b", re.I)
 MANAGER_AGENTS = ("manager", "manager-gpt")  # the primary agents a Manager conversation runs as
 
+# @beacon[
+#   id=oc-running@is_manager_session,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one mutation-authority Manager test: a root session running an actual Manager agent, with no seat/worker/helper/conductor/warm/quick/program/fork ownership stamp in its metadata (metadata may be null); a title or folder never grants it. Display ownership in RunningOwners stays separate.,
+# ]
+def is_manager_session(session) -> bool:
+    """A genuine Manager conversation: a root session whose actual agent is in MANAGER_AGENTS and whose metadata
+    carries no worker/seat/helper/conductor/warm/quick/program/fork ownership stamp.
+
+    Metadata may be null, and `kind: manager` is allowed. The title and the working folder are never evidence: a
+    `Manager-Session-NNN` name or a manager-sessions directory alone is not a Manager. RunningOwners' title-based
+    display inference is deliberately not this test — this one is the classifier for mutation authority."""
+    if not isinstance(session, dict) or session.get("parentID"):
+        return False
+    if session.get("agent") not in MANAGER_AGENTS:
+        return False
+    raw = session.get("metadata")
+    if raw is not None and not isinstance(raw, dict):
+        return False
+    md = raw or {}
+    if md.get("kind") not in (None, "", "manager"):
+        return False
+    return not any(md.get(key) for key in (
+        "quick", "program", "socket", "parent_seat", "seat_base", "warm_sid", "fork", "forked_from",
+        "conductor_sid", "conductor", "conductor_n", "seat_role"))
+
 
 def brief(value, width=90):
     text = " ".join(html.unescape(str(value or "")).split())

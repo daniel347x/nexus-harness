@@ -302,7 +302,7 @@ class ApiTests(unittest.TestCase):
 
     def test_route_methods_origins_strict_queries_and_json_fields(self):
         for path, method, expected in (("/api/opencode/events?id="+SID,"POST",405), ("/api/opencode/inspect","GET",405),
-                                        ("/api/opencode/inspect","OPTIONS",403), ("/api/opencode/control","POST",405)):
+                                        ("/api/opencode/inspect","OPTIONS",403), ("/api/opencode/control","POST",400)):
             with self.subTest(path=path,method=method):
                 self.assertEqual(self.http(path,method=method,data={} if method=="POST" else None)[0],expected)
         for query in ("", "id=", "id="+SID+"&id="+SID, "id="+SID+"&bogus=1", "id="+SID+"&fromSeq=-1",
