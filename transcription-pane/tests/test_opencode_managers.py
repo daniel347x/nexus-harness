@@ -807,6 +807,20 @@ class SendExecutionTests(ManagerTest):
 
 # --------------------------------------------------------------------------- launch execution
 class LaunchExecutionTests(ManagerTest):
+    def test_native_v2_variant_objects_are_normalized_for_choices_and_launch(self):
+        native = catalog_model(variants=[{"id": "high", "settings": {"reasoningEffort": "high"}},
+                                         {"id": "max", "settings": {"reasoningEffort": "max"}}])
+        self.proto.catalog = [native]
+        choices = self.manager.defaults()["models"][0]["variants"]
+        self.assertEqual(choices, {"high": {"reasoningEffort": "high"},
+                                   "max": {"reasoningEffort": "max"}})
+        self.assertIsInstance(native["variants"], list)
+        self.manager.prepare(self.launch_args(operation="op-native-v2", model={
+            "providerID": "openai", "id": "gpt-6.1-sol", "variant": "max"}))
+        result = self.manager.execute("op-native-v2", "launch")
+        self.assertEqual(result["state"], "created")
+        self.assertEqual(self.proto.creates[0]["model"]["variant"], "max")
+
     def test_one_create_is_posted_and_the_exact_session_is_verified(self):
         self.manager.prepare(self.launch_args(operation="op-launch-one", name="Manager-Session-202",
                                               agent="manager-gpt",

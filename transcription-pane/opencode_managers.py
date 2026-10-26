@@ -155,7 +155,18 @@ class OpenCodeManagers:
     def _catalog(self, workspace):
         data = self._get("/api/model?" + urlencode({"location[directory]": workspace}))
         require(isinstance(data, list), "OpenCode model catalog unavailable", 502, "read-failure")
-        return data
+        # Native V2 returns [{id, settings}]; the pane's shared catalog contract is
+        # an id-keyed map, also accepted from older servers. Normalize once for
+        # desktop/phone choices AND launch/control validation, without mutating native data.
+        models = []
+        for model in data:
+            variants = model.get("variants")
+            if isinstance(variants, list):
+                variants = {v["id"]: v.get("settings", {}) for v in variants
+                            if isinstance(v, dict) and isinstance(v.get("id"), str)}
+                model = {**model, "variants": variants}
+            models.append(model)
+        return models
 
     def _model(self, value, workspace):
         value = model_value(value)

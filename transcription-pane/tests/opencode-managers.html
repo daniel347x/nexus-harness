@@ -7,7 +7,7 @@
     until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5)}throw Error('fixture did not settle')};
   try {
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
-    const [html,app,shared,defaults,core,view,sessions]=await Promise.all(['index.html','app.js','opencode-manager.js','refine-defaults.js','refine-core.js','refine-view.js','sessions.html'].map(read));
+    const [html,app,shared,defaults,core,view,sessions,sessionsCss]=await Promise.all(['index.html','app.js','opencode-manager.js','refine-defaults.js','refine-core.js','refine-view.js','sessions.html','sessions.css'].map(read));
     const form=sessions.match(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/)[0];
     const env=d=>({schemaVersion:1,backend:'opencode',...d}),a='ses_desktopAAAA',b='ses_desktopBBBB',worker='ses_desktopWORK';
     const model={providerID:'openai',id:'gpt-fixture',variant:'high'},models=[{providerID:'openai',id:'gpt-fixture',name:'GPT fixture',variants:{low:{},high:{},max:{}}},
@@ -57,7 +57,7 @@
         Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}}});window.confirm=()=>{throw Error('OpenCode must not confirm')};
         window.BroadcastChannel=class{postMessage(){}close(){}};`;
       const exposed=app.replace(/main\(\);\s*$/,'')+`\nfixture.api={state,wire,send,refine,showRefineView,buildContext,freezeRefineTarget,acceptOpenCodeManager,pollOpenCodeManager,controlOpenCodeManager,openCodeManagerApi,saveDraft,draftChanged,newManagerRuntime,launchNewManager};wire();`;
-      frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+      frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}"><style>${sessionsCss}</style>`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
         .replace('<section id="target-row"',form+'<section id="target-row"').replace('</body>',()=>[mock,defaults,core,view,shared,exposed].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(20);w=frame.contentWindow;d=w.document;api=w.fixture.api;box=d.getElementById('transcript');
     }
@@ -85,6 +85,11 @@
     inert.store.set('pane_claude_no_context_v1','true');const contexts=inert.calls.filter(c=>c.path==='/api/opencode/context').length;draft('rough words');await api.refine();
     check('explicit no-context Refine uses unchanged independent provider',box.value==='Refined actual markup 😀'&&inert.calls.filter(c=>c.path==='/api/opencode/context').length===contexts&&inert.providers.length===1);
     d.getElementById('manager-new-runtime').value='opencode';await api.newManagerRuntime();d.getElementById('claude-new-name').value='Catalog Manager';d.getElementById('opencode-new-variant').value='max';draft('launch draft');
+    check('OpenCode form hides native Claude model and thinking with the real grid CSS',
+      ['claude-new-model','claude-new-effort'].every(id=>w.getComputedStyle(d.getElementById(id).closest('label')).display==='none'));
+    d.getElementById('manager-new-runtime').value='claude';await api.newManagerRuntime();
+    check('native Claude form hides the entire OpenCode settings section',w.getComputedStyle(d.getElementById('opencode-new-settings')).display==='none');
+    d.getElementById('manager-new-runtime').value='opencode';await api.newManagerRuntime();d.getElementById('opencode-new-variant').value='max';
     await api.launchNewManager();await sleep(10);const launch=[...inert.records.values()].find(r=>r.kind==='launch');
     check('same New Manager form launches catalog model/variant/persona without a turn',launch.intent.model.variant==='max'&&launch.intent.model.providerID==='openai'&&launch.intent.agent==='manager'&&launch.sent===false&&posts().length===count);
     check('created OpenCode Manager selected with draft preserved',api.state.ocManagerTarget.sessionId===launch.nativeId&&box.value==='launch draft');
