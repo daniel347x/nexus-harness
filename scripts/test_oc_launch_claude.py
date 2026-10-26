@@ -218,7 +218,7 @@ def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(en
 
 def test_quick_program_reservation_is_adopted_and_bound_by_a_claude_conductor(env):
     env.wf.note = oc_quick.root_note_text(
-        root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handle=None, worker="quick-opus55-high",
+        root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handles=[], worker="quick-opus55-high",
         fork_from=None, before=None, continuations=2, authority=AUTH, state="running", worker_sid=eid_of(7),
         record=None, now="2026-10-15 12:00", day="2026-10-15")
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
@@ -315,7 +315,7 @@ def test_a_title_already_on_the_host_is_out_of_sync(env):
 
 def quick_root(env):
     env.wf.note = oc_quick.root_note_text(
-        root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handle=None, worker="quick-opus55-high",
+        root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handles=[], worker="quick-opus55-high",
         fork_from=None, before=None, continuations=2, authority=AUTH, state="running", worker_sid=eid_of(7),
         record=None, now="2026-10-15 12:00", day="2026-10-15")
 

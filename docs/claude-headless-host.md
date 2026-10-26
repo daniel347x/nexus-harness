@@ -772,6 +772,13 @@ quota). `create` and `quick --fork-from` stay OpenCode: a `cc-` fork-from source
 `anthropic/*` agent or model for `create` and for a `fork --base sb-…` (parked and forked in OpenCode it would bill
 the API).
 
+**Quick-program Project Maps.** `oc.sh quick --map "[ap:A]" --map "[ap:B]"` also accepts
+`--map "[ap:A]" "[ap:B]"` or `--map "[ap:A],[ap:B]"` (forms may be mixed). Every handle resolves
+before writes; duplicate nodes collapse in first-seen order. `policy.maps` records the full list;
+`policy.map` keeps the first map, or null. Readers fall back to an old scalar `policy.map` when
+`maps` is absent. The scouted Conductor renders each map; `oc.sh seat quick --fork-from …` cross-checks
+each, using the same `--map` forms or the program policy by default. `--dry-run` prints every map.
+
 **Native Claude forks (`oc_seat fork --base cc-…`).** `fork --base cc-… --socket "[ap:S]" [--variant V]
 [--model anthropic/M] [--target F] [--parent-seat …] [--no-wait]` (`fork_claude`) forks a Claude seat through
 the host's `launch` `fork_from`: an ordinary new record (`wait`, `info`, `steer`, `resume`, the quota guard and

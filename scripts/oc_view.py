@@ -511,9 +511,11 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 #   role=load_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Read one program's registry and state/pointers without a modal push; quick roots show every policy.maps entry with legacy scalar policy.map fallback.,
 # ]
 async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
-    """Registry + ConductorState for one program root (+ in compact mode the pointers). Never pushes the modal."""
+    """Registry + state for one root, including all quick Project Maps (+ compact pointers). Never pushes the modal."""
+    from oc_common import policy_maps
     info: dict[str, Any] = {
         "handle": program,
         "ap_core": (AP_RE.search(program).group(1) if AP_RE.search(program) else None),
@@ -554,7 +556,7 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
             qs = qb.get("quick_state") if isinstance(qb.get("quick_state"), dict) else {}
             info["state_lines"].append(
                 f"QUICK PROGRAM: route={qpol.get('route')} · job={qpol.get('job')} · worker={qpol.get('worker')} · "
-                f"map={qpol.get('map')} · continuations={qpol.get('continuations')}"
+                f"maps={policy_maps(qpol)} · continuations={qpol.get('continuations')}"
                 + (f" · fork_from={qpol.get('fork_from')}" if qpol.get("fork_from") else ""))
             width = 400 if compact else 200
             for k in ("state", "worker_sessions", "result", "question", "record", "updated"):

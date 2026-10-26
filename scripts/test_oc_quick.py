@@ -13,6 +13,7 @@ row and the leading-JSON reader.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import io
 import json
@@ -29,6 +30,7 @@ import oc_common  # noqa: E402
 import oc_launch  # noqa: E402
 import oc_quick  # noqa: E402
 import oc_seat  # noqa: E402
+import oc_view  # noqa: E402
 import build_manager_quick_agent as manager_quick  # noqa: E402
 from oc_client import parse_model_ref  # noqa: E402
 
@@ -37,7 +39,7 @@ AUTH = "Dan, Manager-Session-163, 2026-10-10 — 'go ahead, and don't overbuild 
 
 def note(**over) -> str:
     kw = dict(root="[ap:ROOT01]", job="[ap:JOB001]", parent="a4601724-2b0f-4806-b976-e36e3580b081", route="fresh",
-              map_handle="[ap:K8FSEV]", worker="quick-sol61-high", fork_from=None, before=None, continuations=2,
+              map_handles=["[ap:K8FSEV]"], worker="quick-sol61-high", fork_from=None, before=None, continuations=2,
               authority=AUTH, state="running", worker_sid="ses_abc123", record=None, now="2026-10-10 17:02",
               day="2026-10-10")
     kw.update(over)
@@ -50,6 +52,7 @@ class RootNote(unittest.TestCase):
         self.assertEqual(pol["profile"], "quick")
         self.assertEqual(pol["job"], "[ap:JOB001]")
         self.assertEqual(pol["map"], "[ap:K8FSEV]")
+        self.assertEqual(pol["maps"], ["[ap:K8FSEV]"])
         self.assertEqual(pol["worker"], "quick-sol61-high")
         self.assertIsNone(pol["fork_from"])
         self.assertEqual(pol["authority"], AUTH)
@@ -57,9 +60,10 @@ class RootNote(unittest.TestCase):
         self.assertEqual(state["worker_sessions"], ["ses_abc123"])
 
     def test_no_map_is_yaml_null(self):
-        pol, _ = oc_common.quick_policy(note(map_handle=None))
+        pol, _ = oc_common.quick_policy(note(map_handles=[]))
         self.assertIsNone(pol["map"])
-        self.assertIn("  map: null\n", note(map_handle=None))
+        self.assertEqual(pol["maps"], [])
+        self.assertIn("  map: null\n", note(map_handles=[]))
 
     def test_fork_route_records_its_boundary(self):
         pol, _ = oc_common.quick_policy(note(route="fork", fork_from="ses_mgr", before="msg_123"))
@@ -121,9 +125,11 @@ class RootNote(unittest.TestCase):
         iface, rows = oc_common.registry_from_note(promoted)
         self.assertEqual((iface["seed"]["kind"], len(rows)), ("quick", 1))
         oc_launch._sessions_block(promoted)                           # must not raise
-        self.assertEqual(oc_seat.root_policy_map(promoted), "[ap:K8FSEV]")   # a fork start keeps the map cross-check
-        self.assertIsNone(oc_seat.root_policy_map(promote(note(map_handle=None))))
-        self.assertIsNone(oc_seat.root_policy_map("no yaml at all"))
+        self.assertEqual(oc_seat.root_policy_maps(promoted), ["[ap:K8FSEV]"])   # a fork keeps the map cross-check
+        self.assertEqual(oc_seat.root_policy_maps(promote(note(map_handles=[]))), [])
+        self.assertEqual(oc_seat.root_policy_maps("no yaml at all"), [])
+        maps = ["[ap:K8FSEV]", "[ap:MAP002]"]
+        self.assertEqual(oc_seat.root_policy_maps(promote(note(map_handles=maps))), maps)
 
 
 class Ignition(unittest.TestCase):
@@ -161,7 +167,7 @@ class LaunchOrder(unittest.TestCase):
         events, notes = [], []
 
         async def check(a):
-            return {"parent": {"uuid": "a4601724-2b0f-4806-b976-e36e3580b081"}, "board": None, "map": None}
+            return {"parent": {"uuid": "a4601724-2b0f-4806-b976-e36e3580b081"}, "board": None, "maps": []}
 
         async def create_home(a, job_text):
             events.append("home")
@@ -230,14 +236,20 @@ class Fork(unittest.TestCase):
             oc_seat.fork_boundary([{"type": "assistant", "id": "a0"}])
 
     def test_restamp_with_and_without_a_map(self):
-        with_map = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program="[ap:ROOT01]", map_handle="[ap:K8FSEV]")
+        with_map = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program="[ap:ROOT01]", map_handles=["[ap:K8FSEV]"])
         self.assertTrue(with_map.startswith("You are no longer the Manager. You are a QUICK WORKER (session ses_f)"))
         self.assertIn("Your job is the note of [ap:JOB001]", with_map)
         self.assertIn("render the current Project Map [ap:K8FSEV] in full", with_map)
         self.assertIn("this piece's own `## Result` in the assigned output", with_map)
         self.assertNotIn("↪ Leg", with_map)
-        without = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program="[ap:ROOT01]", map_handle=None)
+        without = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program="[ap:ROOT01]", map_handles=[])
         self.assertNotIn("Project Map", without)
+
+    def test_restamp_cross_checks_every_map(self):
+        maps = ["[ap:K8FSEV]", "[ap:MAP002]"]
+        text = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program="[ap:ROOT01]", map_handles=maps)
+        for handle in maps:
+            self.assertIn(f"render the current Project Map {handle} in full; cross-check its required and", text)
 
 
 class ManagerFork(unittest.TestCase):
@@ -263,7 +275,7 @@ class ManagerFork(unittest.TestCase):
             oc_seat.fork_before(self.MSGS[:4], None, True)
 
     def test_restamp_without_a_program_still_carries_the_map(self):
-        p = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program=None, map_handle="[ap:K8FSEV]")
+        p = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program=None, map_handles=["[ap:K8FSEV]"])
         self.assertIn("You are no longer the Manager. You are a QUICK WORKER (session ses_f), forked", p)
         self.assertNotIn("for program", p)
         self.assertIn("render the current Project Map [ap:K8FSEV] in full", p)
@@ -294,6 +306,160 @@ class Small(unittest.TestCase):
         self.assertEqual(oc_quick.as_ap("[ap:K7M2QF]"), "[ap:K7M2QF]")
         self.assertEqual(oc_quick.as_ap("K7M2QF"), "[ap:K7M2QF]")
         self.assertIsNone(oc_quick.as_ap("no anchor point available"))
+
+
+class ProjectMaps(unittest.TestCase):
+    """Real argument parsers and map resolution, with only external I/O stubbed; no live writes or sessions."""
+    A, B = "[ap:K8FSEV]", "[ap:MAP002]"
+    UUID_A, UUID_B = "aaaaaaaa-1111-1111-1111-111111111111", "bbbbbbbb-2222-2222-2222-222222222222"
+    FORMS = (["--map", A, "--map", B], ["--map", A, B], ["--map", f"{A},{B}"],
+             ["--map", A, f"{B},{A}", "--map", B])
+
+    def setUp(self):
+        self.calls = []
+        self.root_note = ""
+        owner = self
+
+        class FakeWorkflowy:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def call(self, family, verb, params):
+                owner.assertEqual((family, verb), ("node", "resolve"))
+                handle = params["node_handle"]
+                owner.calls.append(handle)
+                rows = {owner.A: (owner.UUID_A, owner.A), "aaaaaaaa": (owner.UUID_A, owner.A),
+                        owner.UUID_A: (owner.UUID_A, owner.A), owner.B: (owner.UUID_B, owner.B),
+                        "uuid-only": ("cccccccc-3333-3333-3333-333333333333", "no anchor point available"),
+                        "[ap:PARENT]": ("parent-uuid", None)}
+                if handle not in rows:
+                    return json.dumps({"success": True, "match_count": 0})
+                uuid, ap_id = rows[handle]
+                return json.dumps({"success": True, "match_count": 1, "uuid": uuid, "ap_id": ap_id})
+
+            async def read_note(self, program):
+                return "root", owner.root_note
+
+        for module in (oc_quick, oc_seat):
+            p = patch.object(module, "Workflowy", FakeWorkflowy)
+            p.start()
+            self.addCleanup(p.stop)
+        self.wf = FakeWorkflowy()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.job = Path(self.tmp.name) / "job.md"
+        self.job.write_text("## Task\nchange it\n", encoding="utf-8")
+
+    def quick(self, flags, *, dry=True, route="scouted"):
+        argv = ["oc_quick.py", "--parent", "[ap:PARENT]", "--title", "maps", "--job", str(self.job),
+                "--route", route, "--authority", AUTH, "--board", ""] + list(flags)
+        if dry:
+            argv.append("--dry-run")
+        if route == "fork":
+            argv += ["--fork-from", "ses_mgr", "--before", "msg_boundary"]
+        out = io.StringIO()
+        with patch.object(sys, "argv", argv), patch.object(oc_quick, "check_runtimes") as runtimes, \
+             patch.object(oc_quick, "load_config", return_value={}), \
+             patch.object(oc_quick, "create_home", return_value=("[ap:ROOT01]", "root-uuid", "[ap:JOB001]")) as home, \
+             patch.object(oc_quick, "write_root_and_board", return_value=True) as write, \
+             patch.object(oc_seat, "start_quick_fork", return_value="ses_fork") as fork, \
+             patch.object(oc_seat, "start_quick") as fresh, \
+             patch.object(oc_seat, "refuse_claude_fork"), patch.object(oc_quick, "resolve_sid", return_value="ses_mgr"), \
+             patch.object(oc_quick, "oc_messages", return_value=[{"id": "msg_boundary"}]), \
+             patch.object(oc_quick.subprocess, "run", return_value=argparse.Namespace(returncode=0,
+                          stdout=f"sid: {LaunchOrder.CONDUCTOR}", stderr="")) as conductor, \
+             contextlib.redirect_stdout(out):
+            if "missing" in flags:
+                with self.assertRaisesRegex(SystemExit, "does not resolve.*nothing written"):
+                    oc_quick.main()
+                for step in (runtimes, home, write, fork, fresh, conductor):
+                    step.assert_not_called()
+            else:
+                self.assertEqual(oc_quick.main(), 0)
+                if dry:
+                    for step in (home, write, fork, fresh, conductor):
+                        step.assert_not_called()
+        return out.getvalue(), write, fork
+
+    def test_one_map_keeps_scalar_record_and_dry_run(self):
+        out, _, _ = self.quick(["--map", self.A])
+        policy, _ = oc_common.quick_policy(out)
+        self.assertEqual((policy["map"], policy["maps"]), (self.A, [self.A]))
+        self.assertIn(f"maps {self.A} · continuations", out)
+        self.assertIn("DRY RUN — nothing written", out)
+
+    def test_all_accepted_forms_resolve_record_and_print_every_map(self):
+        for flags in self.FORMS:
+            with self.subTest(flags=flags):
+                out, _, _ = self.quick(flags)
+                policy, _ = oc_common.quick_policy(out)
+                self.assertEqual(policy["map"], self.A)
+                self.assertEqual(policy["maps"], [self.A, self.B])
+                self.assertIn(f"maps {self.A}, {self.B} · continuations", out)
+
+    def test_alias_duplicates_collapse_by_node_identity(self):
+        out, _, _ = self.quick(["--map", self.A, "aaaaaaaa", self.UUID_A, self.B])
+        self.assertEqual(oc_common.quick_policy(out)[0]["maps"], [self.A, self.B])
+        self.assertEqual(oc_seat.resolve_maps([self.A, "aaaaaaaa", self.UUID_A, self.B]), [self.A, self.B])
+
+    def test_unresolvable_later_map_prevents_every_write_even_quota_recovery(self):
+        self.quick(["--map", self.A, "missing", self.B], dry=False)
+        self.assertEqual(self.calls, ["[ap:PARENT]", self.A, "missing"])
+
+    def test_uuid_without_ap_is_kept(self):
+        out, _, _ = self.quick(["--map", "uuid-only"])
+        uuid = "cccccccc-3333-3333-3333-333333333333"
+        self.assertEqual(oc_common.quick_policy(out)[0]["maps"], [uuid])
+        self.assertEqual(oc_seat.resolve_maps(["uuid-only"]), [uuid])
+
+    def test_initial_fork_gets_all_resolved_maps_and_root_records_them(self):
+        _, write, fork = self.quick(["--map", self.A, self.B, "aaaaaaaa"], dry=False, route="fork")
+        self.assertEqual(fork.call_args.kwargs["map_handles"], [self.A, self.B])
+        self.assertEqual(oc_common.quick_policy(write.call_args.args[1])[0]["maps"], [self.A, self.B])
+
+    def seat(self, flags, *, program=None):
+        argv = ["oc_seat.py", "quick", "--fork-from", "ses_mgr", "--before", "msg_boundary",
+                "--socket", "[ap:JOB001]", "--no-wait"] + list(flags)
+        if program:
+            argv += ["--program", program]
+        with patch.object(sys, "argv", argv), patch.object(oc_seat, "refuse_claude_fork"), \
+             patch.object(oc_seat, "resolve_sid", return_value="ses_mgr"), \
+             patch.object(oc_seat, "oc_status", return_value=(True, {})), \
+             patch.object(oc_seat, "oc_messages", return_value=[{"id": "msg_boundary"}]), \
+             patch.object(oc_seat, "claude_hints", return_value=contextlib.nullcontext()), \
+             patch.object(oc_seat, "start_quick_fork", return_value="ses_fork") as start, \
+             contextlib.redirect_stdout(io.StringIO()):
+            if "missing" in flags:
+                with self.assertRaisesRegex(SystemExit, "does not resolve: nothing started"):
+                    oc_seat.main()
+                start.assert_not_called()
+            else:
+                self.assertEqual(oc_seat.main(), 0)
+        return start
+
+    def test_seat_cli_accepts_each_form_and_resolves_all_before_start(self):
+        for flags in self.FORMS:
+            with self.subTest(flags=flags):
+                start = self.seat(flags)
+                self.assertEqual(start.call_args.kwargs["map_handles"], [self.A, self.B])
+        self.seat(["--map", self.A, "missing"])
+
+    def test_old_scalar_and_new_list_policy_reach_fork_and_boom(self):
+        policies = [(f"  map: {json.dumps(self.A)}\n", [self.A]),
+                    (f"  map: {json.dumps(self.A)}\n  maps: {json.dumps([self.A, self.B, self.A])}\n", [self.A, self.B]),
+                    ("  map: null\n", []), (f"  map: {json.dumps(self.A)}\n  maps: []\n", [])]
+        for body, maps in policies:
+            with self.subTest(body=body):
+                self.root_note = "```yaml\npolicy:\n  profile: quick\n" + body + "```\n"
+                self.assertEqual(oc_seat.root_policy_maps(self.root_note), maps)
+                start = self.seat([], program="[ap:ROOT01]")
+                self.assertEqual(start.call_args.kwargs["map_handles"], maps)
+                info = asyncio.run(oc_view.load_program(self.wf, "[ap:ROOT01]"))
+                self.assertFalse(info["error"])
+                self.assertIn(f"maps={maps}", "\n".join(info["state_lines"]))
 
 
 class ModelSelection(unittest.TestCase):

@@ -78,7 +78,8 @@ __all__ = [
     "parse_model_ref", "model_ref_str",
     "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
     "resolve_session_id", "resolve_sid", "match_session_id",
-    "ap_core", "registry_rows", "registry_from_note", "quick_policy", "QUICK_PAGE", "newest_live_row", "pick_workers",
+    "ap_core", "registry_rows", "registry_from_note", "quick_policy", "policy_maps", "map_arguments", "QUICK_PAGE",
+    "newest_live_row", "pick_workers",
     "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
@@ -320,6 +321,29 @@ def quick_policy(root_note: str) -> tuple[dict, dict] | None:
         return None
     state = (block or {}).get("quick_state")
     return pol, (state if isinstance(state, dict) else {})
+
+
+def map_arguments(values: str | list[str] | None) -> list[str]:
+    """Expand repeatable/multi-value --map arguments, including comma lists, in first-seen order."""
+    if isinstance(values, str):
+        values = [values]
+    return list(dict.fromkeys(part.strip() for value in (values or []) for part in value.split(",") if part.strip()))
+
+
+# @beacon[
+#   id=oc_common@policy_maps,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Every Project Map in policy.maps in order; fall back to legacy scalar policy.map when maps is absent or null. Shared by fork cross-checks and the boom; independent of the policy profile so promotion keeps every map.,
+# ]
+def policy_maps(policy: dict) -> list[str]:
+    """Ordered unique Project Maps: maps is authoritative (including []); old scalar map still reads correctly."""
+    values = policy.get("maps")
+    if values is None:
+        values = policy.get("map")
+    if not isinstance(values, list):
+        values = [values]
+    return list(dict.fromkeys(str(value).strip() for value in values if value not in (None, "", "null")))
 
 
 # @beacon[

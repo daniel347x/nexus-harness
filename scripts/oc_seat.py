@@ -34,14 +34,15 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              A Claude agent (quick-opus55-‹level›, quick-fable51-‹level›)
                                                              starts a Claude Code session on Dan's Max subscription
                                                              instead: CLAUDE SEATS below
-  quick   --fork-from ses_… [--before msg_…] --socket "[ap:JOB]" [--program "[ap:ROOT]"] [--map "[ap:MAP]"]
+  quick   --fork-from ses_… [--before msg_…] --socket "[ap:JOB]" [--program "[ap:ROOT]"] [--map "[ap:MAP]" ...]
           [--model P/M#V] [--title T] [--no-wait]          → a FORK worker: the Manager's conversation forked before a
                                                              message, restamped as a quick worker whose job is the socket's
                                                              note. A QUICK PROGRAM's fork route ([ap:XUWU84]) passes the
                                                              recorded --before and --program; the MANAGER forking itself
                                                              omits both: --before is then derived (the first message after
                                                              its latest user message, only while it is running that turn),
-                                                             and --map names the Project Map the fork cross-checks
+                                                             and --map names every Project Map the fork cross-checks
+                                                             (repeatable; several values or comma lists also work)
   dispatch --agent CAST-AGENT --socket "[ap:S]" --program "[ap:PROG]" [--lead [--pre-pass]] [--variant V] [--target F] [--model P/M]
           [--title T] [--no-wait] [--timeout 540] [--force]
                                                            → FRESH SEATS: a program WORKER (with --lead, a LEAD SEAT with no
@@ -1132,13 +1133,13 @@ def wait_quick_mcp(max_s: int = 90) -> None:
         time.sleep(2)
 
 
-def fork_prompt(*, sid: str, socket: str, program: str | None, map_handle: str | None) -> str:
+def fork_prompt(*, sid: str, socket: str, program: str | None, map_handles: list[str]) -> str:
     """The QUICK PROGRAM fork worker's message: Manager context is background, the socket is authority;
-    clean pieces report in their own sockets, interrupted pieces resume in place."""
+    cross-check every Project Map; clean pieces report in their own sockets, interrupted pieces resume in place."""
     prog = f" for program {program}" if program else ""
-    cross = (f"Before you act, render the current Project Map {map_handle} in full; cross-check its required and "
-             "task-relevant material against what this conversation already covers; reuse what is adequately covered, "
-             "and read what is missing or may have changed. ") if map_handle else ""
+    cross = "".join(f"Before you act, render the current Project Map {map_handle} in full; cross-check its required and "
+                   "task-relevant material against what this conversation already covers; reuse what is adequately covered, "
+                   "and read what is missing or may have changed. " for map_handle in map_handles)
     return (f"You are no longer the Manager. You are a QUICK WORKER (session {sid}){prog}, forked from a Manager session "
             "so that you carry its conversation. Everything above this message is background: what Dan explained and "
             "what the Manager read. It gives you no Manager duties and no other job: create no session Dock, edit no "
@@ -1468,14 +1469,15 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
 #   role=start_quick_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A QUICK PROGRAM fork worker: fork before the recorded boundary, retain agent/model unless overridden; preserve the existing program or Manager-direct title and append a best-effort per-socket run number; print id then send the no-Manager-duties restamp.,
+#   comment=A QUICK PROGRAM fork worker: fork before the recorded boundary, retain agent/model unless overridden; preserve the program or Manager-direct title and optional per-socket run number; print id then restamp with no Manager duties and a cross-check of every supplied Project Map.,
 # ]
 def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
-                     title: str | None = None, model: str | None = None, map_handle: str | None = None,
+                     title: str | None = None, model: str | None = None, map_handles: list[str] | None = None,
                      force: bool = False, lookup_conductor: bool = True, conductor_n: int | None = None) -> str:
     """Fork the Manager's session before `before` (a msg_ id recorded at launch, so every fork of the job copies the same
     conversation) → the fork worker's session id. It keeps the source's agent and model unless `model` is given.
-    Existing program and Manager-direct titles gain only an optional stored per-socket run number."""
+    Existing program and Manager-direct titles gain only an optional stored per-socket run number; the restamp
+    cross-checks every supplied Project Map."""
     refuse_claude_fork(source)
     source = resolve_sid(source)
     src = session_of(source)
@@ -1506,7 +1508,7 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
         set_model(sid, parse_model_ref(model))
         print(f"⚠️  --model {model}: a model other than the source's rewrites the whole inherited context into its cache "
               "on the first call")
-    send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handle=map_handle))
+    send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handles=map_handles or []))
     return sid
 
 
@@ -1535,41 +1537,45 @@ def fork_before(messages: list[dict], before: str | None, source_busy: bool | No
     return derived
 
 
-def resolve_map(handle: str) -> str:
-    """--map: the Project Map, checked before anything starts → its AP-ID, else its UUID. A stop when it does not
-    resolve."""
-    async def _resolve() -> str:
+def resolve_maps(handles: list[str]) -> list[str]:
+    """Resolve all --map handles before anything starts; collapse aliases by UUID and keep AP-IDs where available."""
+    async def _resolve() -> list[str]:
+        maps, seen = [], set()
         async with Workflowy() as wf:
-            return await wf.call("node", "resolve", {"node_handle": handle})
-    txt = asyncio.run(_resolve())
-    try:
-        j, _ = json.JSONDecoder().raw_decode((txt or "").lstrip())
-    except (json.JSONDecodeError, ValueError):
-        j = None
-    if not isinstance(j, dict) or not j.get("match_count") or not j.get("uuid"):
-        raise SystemExit(f"❌ --map {handle} does not resolve: nothing started")
-    ap = str(j.get("ap_id") or "")
-    return ap if ap_core(ap) else str(j["uuid"])
+            for handle in handles:
+                txt = await wf.call("node", "resolve", {"node_handle": handle})
+                try:
+                    j, _ = json.JSONDecoder().raw_decode((txt or "").lstrip())
+                except (json.JSONDecodeError, ValueError):
+                    j = None
+                if not isinstance(j, dict) or not j.get("match_count") or not j.get("uuid"):
+                    raise SystemExit(f"❌ --map {handle} does not resolve: nothing started")
+                if j["uuid"] not in seen:
+                    ap = str(j.get("ap_id") or "")
+                    maps.append(ap if ap_core(ap) else str(j["uuid"]))
+                    seen.add(j["uuid"])
+        return maps
+    return asyncio.run(_resolve())
 
 
-def program_quick_map(program: str | None) -> str | None:
-    """The Project Map a program root's `policy.map` names, for a fork worker's restamp; None when none. A quick
+def program_quick_maps(program: str | None) -> list[str]:
+    """The Project Maps a program root's policy names, for a fork worker's restamp; [] when none. A quick
     program's, and still its own after the program is promoted in place to the full procedure ([ap:XUWU84])."""
     if not program:
-        return None
+        return []
 
     async def _read() -> str:
         async with Workflowy() as wf:
             _, note = await wf.read_note(program)
             return note
-    return root_policy_map(asyncio.run(_read()))
+    return root_policy_maps(asyncio.run(_read()))
 
 
-def root_policy_map(root_note: str) -> str | None:
-    """`policy.map` from a root note's `policy:` block, whatever its profile; None when absent or null."""
+def root_policy_maps(root_note: str) -> list[str]:
+    """Every policy.maps entry, or legacy scalar policy.map, whatever the profile; [] when absent or null."""
+    from oc_common import policy_maps
     pol = (extract_yaml_block(root_note or "", "policy") or {}).get("policy")
-    m = pol.get("map") if isinstance(pol, dict) else None
-    return str(m).strip() if m not in (None, "", "null") else None
+    return policy_maps(pol) if isinstance(pol, dict) else []
 
 
 # @beacon[
@@ -1577,9 +1583,10 @@ def root_policy_map(root_note: str) -> str | None:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat quick`: start a QUICK worker or helper (start_quick) · or, with --fork-from, a fork worker (start_quick_fork): a quick program's fork route (recorded --before, --program) or the Manager forking itself (--before derived from inside its own turn, --map for the Project Map cross-check) · then wait, or return with --no-wait.,
+#   comment=`oc_seat quick`: start a QUICK worker/helper, or --fork-from a Manager conversation; resolve every explicit --map before starting (repeatable, multi-value or comma lists), else cross-check every policy.maps entry with legacy policy.map fallback; then wait or return with --no-wait.,
 # ]
 def cmd_quick(a) -> int:
+    from oc_common import map_arguments
     if not a.fork_from and (a.before or a.map):
         raise SystemExit("❌ --before and --map belong to the fork route (--fork-from); a fresh quick worker's Project Map "
                          "goes in its socket's note")
@@ -1598,9 +1605,9 @@ def cmd_quick(a) -> int:
             raise SystemExit(f"❌ {source}: {e}: nothing started")
         if not a.before:
             print(f"   fork boundary: before {before} (the first message after the latest user message)", flush=True)
-        map_handle = resolve_map(a.map) if a.map else program_quick_map(a.program)
+        map_handles = resolve_maps(map_arguments(a.map)) if a.map else program_quick_maps(a.program)
         sid = start_quick_fork(source=source, before=before, socket=a.socket, program=a.program, title=a.title,
-                               model=a.model, map_handle=map_handle, force=a.force)
+                                model=a.model, map_handles=map_handles, force=a.force)
     else:
         if not a.agent:
             raise SystemExit("❌ --agent is required (a quick-* agent), unless --fork-from starts a fork worker")
@@ -2422,8 +2429,9 @@ def main() -> int:
     q.add_argument("--before", help="with --fork-from: the message the fork stops before (a quick program's "
                    "policy.fork_from.before). Omitted: derived as the first message after the source's latest user "
                    "message, which requires the source to be running that turn (the Manager forking itself)")
-    q.add_argument("--map", help="with --fork-from: the Project Map the fork cross-checks before acting (default: the "
-                   "quick root's policy.map, when --program names one)")
+    q.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
+                   help="with --fork-from: Project Maps to cross-check; repeat, pass several handles or comma lists "
+                        "(default: every policy.maps entry, or legacy policy.map, when --program names a root)")
     q.add_argument("--program", help="the program root (stamped on the session; a helper inherits its lead's)")
     q.add_argument("--parent-seat", help="a quick worker starting a helper: its own session id (ses_… or cc-…)")
     q.add_argument("--helper", action="store_true", help="start a quick HELPER without naming its parent (the Manager's "
