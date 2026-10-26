@@ -25,6 +25,7 @@
     return 'data:audio/wav;base64,' + btoa(String.fromCharCode(...bytes));
   })();
   const DEFAULT_CPS = 15; // spoken characters per second, for the seek bar until a part's real length is known
+  const SKIP_SECONDS = 10; // −10s / +10s and ←/→: seconds of the audio itself, whatever the playback speed
   const jobs = new Map(); // item key → the rewrite in flight; it outlives a closed player, and a reopen attaches to it
   let current = null; // the one open player
 
@@ -202,11 +203,12 @@
   //   id=opc-pane@readAloudPlayer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The pop-over's player over a saved item's chunks: one audio element, each part fetched by POST /api/read-aloud/audio (synthesized once, then cached) and the next prefetched while one plays (the widget's approach); one seek bar over the whole text from real or estimated part lengths; play/pause, back to the start, speed (kept in this browser), click a paragraph to jump.,
+  //   comment=The pop-over's player over a saved item's chunks: one audio element, each part fetched by POST /api/read-aloud/audio (synthesized once, then cached) and the next prefetched while one plays (the widget's approach); one seek bar over the whole text from real or estimated part lengths; play/pause, back to the start, 10 s back/forward across part boundaries (rapid taps add up from the pending target; a target past a part's real end carries into the next, past the last part is the end), speed (kept in this browser), click a paragraph to jump.,
   // ]
   function createPlayer(view, item) {
     const audio = view.audio, n = item.chunks.length;
-    const P = { index: 0, offset: 0, playing: false, ended: false, ticket: 0, destroyed: false, loaded: new Map(), pending: new Map() };
+    // intent: whether the switch in progress (switching) will play; a skip or seek made during it keeps that intent.
+    const P = { index: 0, offset: 0, playing: false, ended: false, switching: false, intent: false, ticket: 0, destroyed: false, loaded: new Map(), pending: new Map() };
     const known = i => (P.loaded.get(i) && P.loaded.get(i).seconds) || item.chunks[i].seconds || null;
     function cps() {
       let chars = 0, seconds = 0;
@@ -235,7 +237,7 @@
     }
     async function playFrom(i, offset = 0, play = true) {
       const ticket = ++P.ticket;
-      P.index = i; P.offset = offset; P.ended = false; P.switching = true;
+      P.index = i; P.offset = offset; P.ended = false; P.switching = true; P.intent = play;
       view.highlight(i); view.paint();
       let entry = P.loaded.get(i);
       if (!entry) {
@@ -243,9 +245,22 @@
         entry = await load(i);
       }
       if (ticket !== P.ticket || P.destroyed) return;
+      // A target past this part's real end (a skip or seek made from estimated lengths) carries into the next part.
+      const past = () => entry.seconds && offset >= entry.seconds;
+      if (past() && i + 1 < n) return playFrom(i + 1, offset - entry.seconds, play);
       if (audio.src !== entry.url) { audio.src = entry.url; await metadata(audio); }
+      else if (audio.readyState < 1 && !audio.error) await metadata(audio); // an earlier, superseded switch set this src
       if (ticket !== P.ticket || P.destroyed) return;
       if (Number.isFinite(audio.duration) && audio.duration > 0) entry.seconds = audio.duration;
+      if (past()) {
+        if (i + 1 < n) return playFrom(i + 1, offset - entry.seconds, play);
+        // Past the very end: the end of playback, as if it had played out.
+        audio.pause();
+        try { audio.currentTime = entry.seconds; } catch (_) {}
+        P.switching = false; P.playing = false; P.ended = true;
+        view.paint(); view.status('Finished · ⏮ or ▶ to hear it again');
+        return;
+      }
       try { audio.currentTime = Math.max(0, Math.min(offset, (entry.seconds || offset) - 0.05)); } catch (_) {}
       audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
       P.switching = false;
@@ -257,8 +272,10 @@
       if (i + 1 < n) load(i + 1).catch(() => {}); // the next part synthesizes while this one plays
     }
     function run(promise) { promise.catch(e => { if (!P.destroyed) { P.playing = false; view.fail(e); } }); }
+    // A switch in progress (a skip waiting for its part's synthesis) owns what plays next, not the old part's end.
+    const wants = () => (P.switching ? P.intent : P.playing || P.ended || !audio.src);
     audio.onended = () => {
-      if (P.destroyed) return;
+      if (P.destroyed || P.switching) return;
       if (P.index + 1 < n) run(playFrom(P.index + 1));
       else { P.playing = false; P.ended = true; view.paint(); view.status('Finished · ⏮ or ▶ to hear it again'); }
     };
@@ -279,7 +296,16 @@
       seek(seconds) {
         let i = 0;
         while (i < n - 1 && seconds >= startOf(i + 1)) i++;
-        run(playFrom(i, Math.max(0, seconds - startOf(i)), P.playing || P.ended || !audio.src));
+        run(playFrom(i, Math.max(0, seconds - startOf(i)), wants()));
+      },
+      // −10s / +10s and ←/→: from where playback is, or the target of the switch still in progress (so taps add up),
+      // across part boundaries by the parts' known lengths. Forward stops at the first part whose length is not known
+      // yet (playFrom carries an overshoot on once it is); back stops at 0 and forward past the end finishes.
+      skip(delta) {
+        let i = P.index, at = (P.switching ? P.offset : audio.currentTime || 0) + delta;
+        while (at < 0 && i > 0) { i--; at += length(i); }
+        while (i + 1 < n && known(i) && at >= known(i)) { at -= known(i); i++; }
+        run(playFrom(i, Math.max(0, at), wants()));
       },
       jump(i) { run(playFrom(Math.max(0, Math.min(n - 1, i)), 0, true)); },
       rate(r) { audio.defaultPlaybackRate = audio.playbackRate = r; },
@@ -437,7 +463,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Open the Read Aloud pop-over for one turn at once, inside the click (its audio element unlocked there for iOS): a saved reading replays (GET /api/read-aloud/item), else the rewrite job runs with live status and elapsed time; then the text by paragraphs and the player. The speed select (0.75–2×, default 1.35×, kept in this browser) is filled and enabled from the start and sets playbackRate at once. Regenerate, Cancel, Read without the conversation, Copy text; closing stops playback while a rewrite keeps going and saves.,
+  //   comment=Open the Read Aloud pop-over for one turn at once, inside the click (its audio element unlocked there for iOS): a saved reading replays (GET /api/read-aloud/item), else the rewrite job runs with live status and elapsed time; then the text by paragraphs and the player (⏮ −10s ▶ +10s, seek bar, time; ←/→ skip 10 s too). The speed select (0.75–2×, default 1.35×, kept in this browser) is filled and enabled from the start and sets playbackRate at once. Regenerate, Cancel, Read without the conversation, Copy text; closing stops playback while a rewrite keeps going and saves.,
   // ]
   function open(spec) {
     close();
@@ -458,10 +484,12 @@
     const controls = element(doc, 'div', null, 'ra-controls');
     const play = element(doc, 'button', '▶', 'ra-play', { type: 'button', title: 'Play / pause (Space)', 'aria-label': 'Play' });
     const restart = element(doc, 'button', '⏮', 'ra-restart', { type: 'button', title: 'Back to the beginning (Home)', 'aria-label': 'Back to the beginning' });
+    const back = element(doc, 'button', '−' + SKIP_SECONDS + 's', 'ra-back', { type: 'button', title: 'Back ' + SKIP_SECONDS + ' seconds (←); each tap goes ' + SKIP_SECONDS + ' more', 'aria-label': 'Back ' + SKIP_SECONDS + ' seconds' });
+    const forward = element(doc, 'button', '+' + SKIP_SECONDS + 's', 'ra-forward', { type: 'button', title: 'Forward ' + SKIP_SECONDS + ' seconds (→); each tap goes ' + SKIP_SECONDS + ' more', 'aria-label': 'Forward ' + SKIP_SECONDS + ' seconds' });
     const seek = element(doc, 'input', null, 'ra-seek', { type: 'range', min: '0', max: '0', step: '0.1', value: '0', 'aria-label': 'Position' });
     const time = element(doc, 'span', '0:00 / 0:00', 'ra-time');
     const rate = element(doc, 'select', null, 'ra-rate', { 'aria-label': 'Speed', title: 'Playback speed (kept in this browser)' });
-    controls.append(play, restart, seek, time, rate);
+    controls.append(restart, back, play, forward, seek, time, rate);
     const textBox = element(doc, 'div', null, 'ra-text', { tabindex: '0' });
     textBox.append(element(doc, 'p', 'The spoken version appears here when it is ready.', 'ra-placeholder'));
     const foot = element(doc, 'div', null, 'ra-foot');
@@ -473,7 +501,7 @@
     foot.append(regen, cancel, bare, copy);
     panel.append(head, settingsHost, statusRow, controls, textBox, foot, info);
     overlay.append(panel);
-    for (const b of [play, restart, seek, regen, copy]) b.disabled = true; // the speed stays live: a choice made early applies when playback starts
+    for (const b of [play, restart, back, forward, seek, regen, copy]) b.disabled = true; // the speed stays live: a choice made early applies when playback starts
     cancel.hidden = true; bare.hidden = true;
 
     const view = { spec, doc, audio, overlay, item: null, config: null, player: null, generation: 0, startedAt: Date.now(), readyAt: null,
@@ -495,7 +523,7 @@
     };
     view.paint = () => {
       const p = view.player;
-      play.disabled = !p; restart.disabled = !p; seek.disabled = !p;
+      play.disabled = !p; restart.disabled = !p; back.disabled = !p; forward.disabled = !p; seek.disabled = !p;
       play.textContent = p && p.playing ? '⏸' : '▶'; play.setAttribute('aria-label', p && p.playing ? 'Pause' : 'Play');
       if (!p) { time.textContent = '0:00 / 0:00'; return; }
       const total = p.total(), at = Math.min(total, p.position());
@@ -579,7 +607,7 @@
       if (event.key === ' ') { event.preventDefault(); view.player.toggle(); }
       else if (event.key === 'Home') { event.preventDefault(); view.player.restart(); }
       else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-        event.preventDefault(); view.player.seek(Math.max(0, view.player.position() + (event.key === 'ArrowLeft' ? -10 : 10)));
+        event.preventDefault(); view.player.skip(event.key === 'ArrowLeft' ? -SKIP_SECONDS : SKIP_SECONDS);
       }
     }
     doc.addEventListener('keydown', onKey, true);
@@ -598,6 +626,8 @@
     overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
     play.onclick = () => view.player && view.player.toggle();
     restart.onclick = () => view.player && view.player.restart();
+    back.onclick = () => view.player && view.player.skip(-SKIP_SECONDS);
+    forward.onclick = () => view.player && view.player.skip(SKIP_SECONDS);
     seek.addEventListener('input', () => { view.dragging = true; view.paint(); });
     seek.addEventListener('change', () => { view.dragging = false; if (view.player) view.player.seek(Number(seek.value)); });
     rate.onchange = () => {

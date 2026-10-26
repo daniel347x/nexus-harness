@@ -1625,10 +1625,13 @@ and read by ElevenLabs in a pop-over player.
   there; on the phone `/m`, beside the message's Copy (Manager chats and viewed sessions; no thinking button).
 - **The pop-over** opens at once over the conversation: a status line (looking for a saved reading · reading the
   conversation before this message · rewriting · synthesizing part N of M · playing), the elapsed time, then the spoken
-  text by part (the playing part highlighted; click a part to play from there) and the player: ▶/⏸, ⏮ back to the
-  beginning, one seek bar over the whole text, speed 0.75–2× (a native select, live from the moment the pop-over opens and
+  text by part (the playing part highlighted; click a part to play from there) and the player: ⏮ back to the
+  beginning, **−10s / +10s**, ▶/⏸, one seek bar over the whole text, speed 0.75–2× (a native select, live from the moment the pop-over opens and
   applied to the playing audio at once; default `playback_rate`, 1.35×; a choice is kept in this browser as
-  `pane_read_aloud_rate_v1`). ⚙ in its head opens the 🔊 Read Aloud settings below. Space, Home, ←/→ (10 s), Esc. **Closing stops playback**; a rewrite still
+  `pane_read_aloud_rate_v1`). **−10s / +10s** (and ←/→) move 10 s of the audio itself, whatever the speed, across
+  part boundaries; taps add up (two taps = 20 s, counted from the pending target), paused stays paused, before the
+  start is 0 and past the end finishes; forward into a part not synthesized yet waits for it while the current one
+  plays on. ⚙ in its head opens the 🔊 Read Aloud settings below. Space, Home, ←/→, Esc. **Closing stops playback**; a rewrite still
   running carries on and is saved, and reopening the same turn attaches to it. ↻ Regenerate (a new rewrite and new
   audio), Cancel (while rewriting), Read without the conversation (offered when the context read fails), Copy text. On a
   phone-sized screen the pop-over is a full-screen sheet.

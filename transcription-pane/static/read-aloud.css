@@ -21,7 +21,9 @@
 .ra-controls .ra-seek { flex:1; min-width:60px; accent-color:var(--ra-accent); }
 .ra-time { font-variant-numeric:tabular-nums; font-size:12.5px; color:var(--ra-dim); white-space:nowrap; }
 .ra-overlay button, .ra-overlay select { font:inherit; font-size:13px; color:var(--ra-text); background:var(--ra-button);
-  border:1px solid var(--ra-line); border-radius:6px; padding:3px 9px; cursor:pointer; }
+  border:1px solid var(--ra-line); border-radius:6px; padding:3px 9px; cursor:pointer; touch-action:manipulation; }
+/* touch-action above: two quick taps on −10s / +10s are two skips, never a double-tap zoom. */
+.ra-back, .ra-forward { font-variant-numeric:tabular-nums; white-space:nowrap; }
 .ra-overlay button:hover:not(:disabled), .ra-overlay select:hover:not(:disabled) { background:var(--ra-button-hi); }
 .ra-overlay button:disabled, .ra-overlay select:disabled, .ra-overlay input:disabled { opacity:.45; cursor:default; }
 .ra-overlay button[hidden] { display:none; }
@@ -59,10 +61,12 @@
   .ra-overlay { align-items:stretch; }
   .ra-panel { width:100vw; max-height:none; height:100%; border-radius:0; border:0;
     padding:calc(10px + env(safe-area-inset-top,0px)) calc(12px + env(safe-area-inset-right,0px)) calc(10px + env(safe-area-inset-bottom,0px)) calc(12px + env(safe-area-inset-left,0px)); }
-  .ra-controls { flex-wrap:wrap; }
-  .ra-controls .ra-seek { order:5; flex-basis:100%; height:28px; }
+  /* Two rows: ⏮ −10s ▶ +10s and the speed, then the seek bar with the time beside it. */
+  .ra-controls { flex-wrap:wrap; gap:8px 6px; }
+  .ra-controls .ra-seek { order:5; flex:1 1 calc(100% - 120px); height:28px; }
+  .ra-controls .ra-time { order:6; }
   .ra-overlay button, .ra-overlay select { padding:7px 12px; font-size:15px; }
   .ra-overlay select { font-size:16px; min-height:40px; } /* 16px: iOS Safari zooms the page into a smaller select when it opens */
-  .ra-play { min-width:56px; }
+  .ra-play, .ra-back, .ra-forward { min-width:56px; }
   .ra-text { font-size:16px; }
 }
