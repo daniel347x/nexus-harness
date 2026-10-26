@@ -200,3 +200,102 @@ test('an item key carries the backend, conversation, message and part, defaultin
   assert.deepEqual(plain(f.api.itemKey({ backend: 'opencode', conversation: 'ses_1', message: 'msg_2',
     part: 'thinking:2' })), { backend: 'opencode', conversation: 'ses_1', message: 'msg_2', part: 'thinking:2' });
 });
+
+// The pop-over's speed control over a minimal fake page: just enough DOM for open(), an Audio stub that records its
+// rates, and a fetch that answers a saved reading, so the select is exercised as the user's tap reaches it.
+function fakePage() {
+  class Node {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase(); this.children = []; this.parent = null; this.attrs = {}; this.dataset = {};
+      this.className = ''; this.textContent = ''; this.disabled = false; this.hidden = false; this.value = ''; this.listeners = {};
+      const self = this;
+      this.classList = { toggle(c, on) { const s = new Set(self.className.split(' ').filter(Boolean)); if (on) s.add(c); else s.delete(c); self.className = [...s].join(' '); } };
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v); }
+    getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
+    append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this); this.parent = null; }
+    addEventListener(type, f) { (this.listeners[type] ||= []).push(f); }
+    focus() {}
+    all() { return this.children.flatMap(n => [n, ...n.all()]); }
+    querySelectorAll(sel) { const cls = sel.match(/^\.([\w-]+)/)[1]; return this.all().filter(n => n.className.split(' ').includes(cls)); }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+  const audios = [];
+  class Audio {
+    constructor() { this.src = ''; this.readyState = 1; this.duration = 3; this.currentTime = 0; this.playbackRate = 1; this.defaultPlaybackRate = 1; audios.push(this); }
+    play() { return Promise.resolve(); }
+    pause() {}
+    removeAttribute() { this.src = ''; }
+    load() {}
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  const win = { Audio, getSelection: () => '' };
+  const body = new Node('body');
+  const doc = { defaultView: win, body, createElement: tag => new Node(tag), addEventListener() {}, removeEventListener() {} };
+  const item = { id: 'item-1', text: 'Hello there.', sourceHash: 'x', chunks: [{ text: 'Hello there.', chars: 12, seconds: 3, cached: true }] };
+  const fetch = async (url) => {
+    if (String(url).startsWith('/api/read-aloud/item')) return { ok: true, json: async () => ({ found: true, item, config: { configured: true, playbackRate: 1.35 } }) };
+    return { ok: true, blob: async () => new Blob(['RIFF']), headers: { get: () => '3' }, json: async () => ({}) };
+  };
+  return { doc, body, audios, fetch };
+}
+
+function bootPage(saved = {}) {
+  const page = fakePage(), store = storage(saved);
+  const context = { btoa, localStorage: store, fetch: page.fetch, Blob, URL, crypto: globalThis.crypto, TextEncoder,
+    AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout, document: page.doc };
+  vm.createContext(context);
+  vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  return { api: context.opcReadAloud, store, page };
+}
+
+async function settle() { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); }
+
+test('the speed select is enabled from the moment the pop-over opens, set to 1.35× by default', async () => {
+  const f = bootPage();
+  f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.' });
+  try {
+    const rate = f.page.body.querySelector('.ra-rate');
+    assert.equal(rate.tagName, 'SELECT');
+    assert.equal(rate.disabled, false);
+    assert.equal(rate.value, '1.35');
+    assert.deepEqual(rate.children.map(o => o.value), ['0.75', '1', '1.1', '1.2', '1.25', '1.35', '1.5', '1.75', '2']);
+    await settle();
+    assert.equal(rate.disabled, false);                   // still live once the saved reading is playing
+    assert.equal(f.page.audios[0].playbackRate, 1.35);
+  } finally { f.api.close(); }
+});
+
+test('choosing a speed changes the playing audio at once and is kept for the next replay', async () => {
+  const f = bootPage();
+  f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.' });
+  try {
+    await settle();
+    const rate = f.page.body.querySelector('.ra-rate'), audio = f.page.audios[0];
+    rate.value = '1.75'; rate.onchange();
+    assert.equal(audio.playbackRate, 1.75);
+    assert.equal(audio.defaultPlaybackRate, 1.75);
+    assert.equal(f.store.getItem('pane_read_aloud_rate_v1'), '1.75');
+  } finally { f.api.close(); }
+  f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.' });
+  try {
+    assert.equal(f.page.body.querySelector('.ra-rate').value, '1.75');
+    await settle();
+    assert.equal(f.page.audios[1].playbackRate, 1.75);  // the replay of the saved reading plays at the kept speed
+  } finally { f.api.close(); }
+});
+
+test('a speed chosen before playback starts (while the reading loads) is the one it plays at', async () => {
+  const f = bootPage();
+  f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.' });
+  try {
+    const rate = f.page.body.querySelector('.ra-rate');
+    rate.value = '0.75'; rate.onchange();
+    await settle();
+    assert.equal(f.page.body.querySelector('.ra-rate').value, '0.75');
+    assert.equal(f.page.audios[0].playbackRate, 0.75);
+  } finally { f.api.close(); }
+});

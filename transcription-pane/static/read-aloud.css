@@ -44,6 +44,7 @@
   .ra-controls { flex-wrap:wrap; }
   .ra-controls .ra-seek { order:5; flex-basis:100%; height:28px; }
   .ra-overlay button, .ra-overlay select { padding:7px 12px; font-size:15px; }
+  .ra-overlay select { font-size:16px; min-height:40px; } /* 16px: iOS Safari zooms the page into a smaller select when it opens */
   .ra-play { min-width:56px; }
   .ra-text { font-size:16px; }
 }

@@ -217,7 +217,7 @@
       if (ticket !== P.ticket || P.destroyed) return;
       if (Number.isFinite(audio.duration) && audio.duration > 0) entry.seconds = audio.duration;
       try { audio.currentTime = Math.max(0, Math.min(offset, (entry.seconds || offset) - 0.05)); } catch (_) {}
-      audio.playbackRate = view.rate;
+      audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
       P.switching = false;
       if (play) {
         try { await audio.play(); P.playing = true; view.ready('Playing part ' + (i + 1) + ' of ' + n); }
@@ -242,7 +242,7 @@
         if (P.playing) { audio.pause(); P.playing = false; view.status('Paused · part ' + (P.index + 1) + ' of ' + n); view.paint(); return; }
         if (P.ended) return run(playFrom(0));
         if (P.switching || !audio.src || audio.src === SILENT_WAV) return run(playFrom(P.index, P.offset));
-        audio.playbackRate = view.rate;
+        audio.defaultPlaybackRate = audio.playbackRate = view.rate;
         audio.play().then(() => { P.playing = true; view.status('Playing part ' + (P.index + 1) + ' of ' + n); view.paint(); }, e => view.fail(e));
       },
       restart() { run(playFrom(0, 0, true)); },
@@ -252,7 +252,7 @@
         run(playFrom(i, Math.max(0, seconds - startOf(i)), P.playing || P.ended || !audio.src));
       },
       jump(i) { run(playFrom(Math.max(0, Math.min(n - 1, i)), 0, true)); },
-      rate(r) { audio.playbackRate = r; },
+      rate(r) { audio.defaultPlaybackRate = audio.playbackRate = r; },
       destroy() {
         P.destroyed = true; P.ticket++;
         audio.onended = audio.onpause = audio.onplay = null;
@@ -295,7 +295,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Open the Read Aloud pop-over for one turn at once, inside the click (its audio element unlocked there for iOS): a saved reading replays (GET /api/read-aloud/item), else the rewrite job runs with live status and elapsed time; then the text by paragraphs and the player. Regenerate, Cancel, Read without the conversation, Copy text; closing stops playback while a rewrite keeps going and saves.,
+  //   comment=Open the Read Aloud pop-over for one turn at once, inside the click (its audio element unlocked there for iOS): a saved reading replays (GET /api/read-aloud/item), else the rewrite job runs with live status and elapsed time; then the text by paragraphs and the player. The speed select (0.75–2×, default 1.35×, kept in this browser) is filled and enabled from the start and sets playbackRate at once. Regenerate, Cancel, Read without the conversation, Copy text; closing stops playback while a rewrite keeps going and saves.,
   // ]
   function open(spec) {
     close();
@@ -328,7 +328,7 @@
     foot.append(regen, cancel, bare, copy);
     panel.append(head, statusRow, controls, textBox, foot, info);
     overlay.append(panel);
-    for (const b of [play, restart, seek, rate, regen, copy]) b.disabled = true;
+    for (const b of [play, restart, seek, regen, copy]) b.disabled = true; // the speed stays live: a choice made early applies when playback starts
     cancel.hidden = true; bare.hidden = true;
 
     const view = { spec, doc, audio, overlay, item: null, config: null, player: null, generation: 0, startedAt: Date.now(), readyAt: null,
@@ -422,6 +422,7 @@
       }
     }
     view.start = start;
+    view.rate = savedRate(null); fillRates();
 
     const tick = setInterval(() => { if (view.readyAt === null) paintElapsed(); view.paint(); }, 250);
     function onKey(event) {
