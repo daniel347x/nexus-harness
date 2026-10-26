@@ -70,10 +70,10 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 
 | Method | Exact params / result |
 |---|---|
-| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities, `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host) and `unattended_roles_enabled` (true under D2). |
+| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host) and `unattended_roles_enabled` (true under D2). |
 | `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
-| `launch` with `fork_from` | A **fork** of the base `fork_from` (`cc-` id): a new session holding the base's whole conversation (`--resume BASE --fork-session --session-id NEW`; the base is untouched), built from the base's stored snapshot (prompt, settings and role policy byte-identical, MCP with only the Workflowy URL migrated), so its first call reads the base from the prompt cache. The base must be host-owned, not a Manager, have a completed turn and its own turn closed now (`fork_blockers`: not starting, no input awaiting its result, no open turn, no pending recovery, ownership known; an idle live base or an ended one is fine). The fork has the base's role and cwd (Claude Code finds the base's transcript by cwd); `system_prompt` may be omitted (the base's is used), given it must equal it; model and effort are the caller's (a level change keeps the cache, a model change writes the base again). Records carry `forked_from`, `fork_base_call` (the base's last completed call when forked) and `fork_first_call` (the fork's own first completed call, the evidence for `oc_seat info`'s HIT/MISS line). A fork has no transcript before its first message: resuming one whose process ended first forks it from its base again (`resume_strategy: re-fork`), never an empty `--session-id` history; after its first turn it resumes its own conversation. Health `seat_fork: 1`. |
+| `launch` with `fork_from` | A **fork** of the base `fork_from` (`cc-` id): a new session holding the base's whole conversation (`--resume BASE --fork-session --session-id NEW`; the base is untouched), built from the base's stored snapshot (prompt, settings and role policy byte-identical, MCP with only the Workflowy URL migrated; a fork of a Manager also carries the base's stored `agents.json` and recorded `request_env` byte-identically), so its first call reads the base from the prompt cache. The base must be host-owned, have a completed turn and its own turn closed now (`fork_blockers`: not starting, no input awaiting its result, no open turn, no pending recovery, ownership known; an idle live base or an ended one is fine) — except a **Manager base**, admitted only by that Manager's own self-fork: `fork_self_binding` is the context binding of the Manager's live generation (which only its own process tree holds), the call must ask for `role: worker` (a fork is never a second Manager), and the Manager's open turn is the conversation being copied, its transcript on disk standing for a completed turn; a self-fork of any other role refuses (`a fork never forks`). The fork has the base's role and cwd (Claude Code finds the base's transcript by cwd); `system_prompt` may be omitted (the base's is used), given it must equal it; model and effort are the caller's (a level change keeps the cache, a model change writes the base again). Records carry `forked_from`, `fork_base_call` (the base's last completed call when forked) and `fork_first_call` (the fork's own first completed call, the evidence for `oc_seat info`'s HIT/MISS line). A fork has no transcript before its first message: resuming one whose process ended first forks it from its base again (`resume_strategy: re-fork`), never an empty `--session-id` history; after its first turn it resumes its own conversation. Health `seat_fork: 1`; a Manager self-fork also needs `manager_fork: 1`. |
 | `reconnect` | Registered Manager only: exact `execution_id`, expected integer `generation`. Per-conversation serialized; reuse a live owner or resume the stored conversation only after the old witness/drains/lock are proved gone. Ten concurrent old-generation requests return one new process/generation. Returns current record, not readiness or a Send; never a message replay. One rule with the pane, `settlement.reconnect_blockers` (plain-words reasons naming the way out): refuses only a live/unknown/unproved owner, an unknown PID identity, a still-alive witness or a recovery already claimed. Once the owner is proved gone, the dead generation's `protocol_attention`, `settings_mismatch`/pending settings and infrastructure markers are released, uncertain inputs are marked `released_by_reconnect` (still uncertain, never replayed, no longer gating Send) and a still-scheduled recovery is cancelled as superseded, all in one `dead_generation_holds_released` incident. Every `state`/`list` record carries `reconnect_policy` so a reader applies exactly this host's rule. |
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
 | `steer` | Same params and idempotency as `send`, accepted **while the session's own turn runs**: the ordinary user line (no `priority`, the native default `"next"`), which Claude Code queues and hands to the model at its next tool step in the same turn (if the turn ends first, it starts the next turn). A steer reaches a busy Claude session at its next tool step; one long-running command delays it until that command ends. Only the open-turn refusal is waived, and with it a native API retry inside that turn (Claude Code holds the queued line through the retry; the turn's `last_retry`/`last_rate_limit_info` evidence is kept): generation, ready, stdout EOF, settings and recovery gates all hold (an open escalation is recorded on the receipt, never a refusal), and an ordinary `send` still waits out a retry; a pending permission request is not a blocker. Receipt `kind:"steer"`, `turn_open_at_send`, and two moments: `queued` (native `command_lifecycle queued`) and `delivered` (its exact replay echo, which arrives only when the model receives it; `acknowledged` too). One result may name it beside the input whose turn it joined (`completed`). An interrupt's `cancel_queued` before delivery makes it `cancelled` and releases it; a process that ends first makes it `uncertain`. Never resent: a lost reply is answered from this receipt. `priority:"now"` is deliberately not used (it ends the turn and cancels a pending permission request). |
@@ -500,6 +500,8 @@ and strict explicit Workflowy + session-bound context MCP. No shell string, arbi
 `claude.ai` / `firstParty` / `max`; initialize must corroborate Claude Max before Send. Version is
 read without upgrading. No credentials, email/account IDs or inherited env values enter launch logs.
 
+Every Manager generation (fresh or resumed) also sets the request-shaping environment `MANAGER_REQUEST_ENV` (`CLAUDE_CODE_FORK_SUBAGENT=0`) and stores it in the record as `request_env`: Claude Code's own native fork subagent (Agent's `subagent_type: "fork"`, on by default in 2.1.302) stays off, and the Manager's quick work goes through its own seat fork (`oc_seat quick --fork-self`, below). The gate changes the Agent tool description every request carries, so a fork of a Manager and its resumes re-apply the base's recorded `request_env` byte-identically, and the fork's first call still reads the base from the prompt cache.
+
 Fresh role persona/tool choices come from `config/claude-headless-roles.json`: Manager replaces the
 coding prompt, explicitly selects eleven built-ins (including Grep/Glob, background Bash/TaskStop, Agent
 and SendMessage for its own native subagents), and disables skills; MCP tools remain strict/eager. Seat roles name their tools too, so settled seats
@@ -770,7 +772,7 @@ both backends (a Claude host that does not answer is said loudly and never block
 before any write, and an `anthropic/*` Conductor `--model` likewise (level, composed prompt, host,
 quota). `create` and `quick --fork-from` stay OpenCode: a `cc-` fork-from source refuses, and so does an
 `anthropic/*` agent or model for `create` and for a `fork --base sb-…` (parked and forked in OpenCode it would bill
-the API).
+the API). A Claude Manager's own fork is `quick --fork-self` (below), which names no id: `--fork-from` stays OpenCode-only.
 
 **Quick-program Project Maps.** `oc.sh quick --map "[ap:A]" --map "[ap:B]"` also accepts
 `--map "[ap:A]" "[ap:B]"` or `--map "[ap:A],[ap:B]"` (forms may be mixed). Every handle resolves
@@ -786,7 +788,8 @@ the seat cap apply unchanged) holding the base's whole conversation, in the base
 prompt and configuration, with the base's model and level unless `--variant` (on the launch line; the cache is
 kept) or `--model` (warned: the cache is per model, so the first call writes the base again). Its one message
 names its own id, its job socket and that the base's socket is not its to write; the base's own socket refuses,
-and so does a Conductor or Manager base. Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --pre-pass`
+and so does a Conductor or Manager base (a Manager's only fork is its own `oc_seat quick --fork-self`,
+below). Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --pre-pass`
 labels a Claude lead seat `pre_pass: true` (an OpenCode agent refuses); `resume` refuses a pre-pass unless
 `--extend`. Author jobs fork the completed pre-pass; resume --extend deliberately extends its reading.
 `info` and `wait`'s done line print `🍴 forked from cc-… · first-turn cache HIT|MISS: read X KT of the
@@ -794,6 +797,24 @@ base's Y KT (Z%), wrote W KT`: HIT when the fork's first completed call read at 
 occupancy (input + cache read + cache write of the base's last completed call when it was forked), else MISS
 (cold after an hour, or another model); `not measured yet` before that call. A host without `seat_fork` refuses
 (exit 8) until Dan's guarded host restart.
+
+**A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self --socket "[ap:JOB]"
+[--title T] [--no-wait] [--force]`, run by a Claude Manager in the foreground of its own turn, forks that
+Manager's whole conversation — this turn's reading included, no cut, a full prompt-cache hit — into a
+top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level, its
+stored system prompt and agent definitions) that reads `quick-worker/AGENTS.md`, does the job in its socket
+and writes `## Result` there; `wait`, `info`, `steer` and `resume` apply unchanged. The Manager is found
+from the script's own environment (`CC_CONTEXT_EXECUTION_ID`, on its own host), never typed, and its
+`CC_CONTEXT_BINDING` proves the call to the host (`fork_self_binding`). Refused: a caller that is not a
+Manager (a fork never forks), a call that is not the newest step of the Manager's own transcript (a
+`manager-quick` or native subagent shares its environment but writes its own transcript) or is
+backgrounded, a Manager past 55% of its window (`MANAGER_FORK_ROOM`: use a fresh quick worker instead),
+three live forks of that Manager already (`MAX_LIVE_MANAGER_FORKS`), and a busy socket; then the quota
+guard and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · [ap:JOB] · …` (`--title` supplies
+the detail and skips the ~10 s socket-name read); labels `kind: fork`, `quick: true`, `forked_from`,
+`fork_source: manager`, `fork_point: call`, `manager_session`. Its first message says it is a FORK, no
+longer the Manager, that the interrupted call created it and must never run again, and that its socket is
+its job and the quick worker's `AGENTS.md` its rules. A host without `manager_fork` refuses (exit 8).
 
 **Fresh seats (`oc_seat dispatch`).** Inside a program every worker is a top-level session started
 by a script, never a subagent (Dan's ruling). `oc_seat dispatch --agent ‹cast agent› --socket
@@ -918,8 +939,8 @@ read (or an OpenCode server that cannot be, while an OpenCode child is possible)
 `seat_busy` counts a scheduled recovery and unknown ownership as busy. The observation budgets in
 `start`/`follow-up` (ready 3600 s, echo 120 s) bound only how long the script watches; nothing is
 killed or resent. **Activation:** the host fields above (`labels`, `last_input_uuid`,
-`seat_interface`, D2 health, `seat_fork` and the fork fields) need Dan's guarded host restart; the role-policy JSON applies to
-the next fresh launch of each seat role.
+`seat_interface`, D2 health, `seat_fork`, `manager_fork`, `MANAGER_REQUEST_ENV` and the fork fields) need Dan's
+guarded host restart; the role-policy JSON applies to the next fresh launch of each seat role.
 
 ## Verification and activation
 
