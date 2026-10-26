@@ -4,9 +4,10 @@
     python scripts/test_oc_quick.py -v
 
 Covers the bytes oc_quick, oc_launch and oc_seat decide without I/O: the root note (its program_interface row adoptable
-by oc_launch and bindable by its regex; its policy read back by quick_policy; map null when no map is given; quick_state
+by oc_launch and bindable by its regex; its policy read back by quick_policy; all Project Maps (and legacy scalar map);
+maps empty and map null when omitted; quick_state
 with no support runs or history summary yet; a root promoted in place is no longer quick but keeps its registry and
-Project Map), the quick ignition (never INIT), main's launch order (fork and fresh start
+Project Maps), the quick ignition (never INIT), main's launch order (fork and fresh start
 the worker before the Conductor, scouted leaves it to the Conductor), the fork boundary (recorded, or derived when the Manager forks itself), the fork worker's restamp, the Board
 row and the leading-JSON reader.
 """
@@ -460,6 +461,21 @@ class ProjectMaps(unittest.TestCase):
                 info = asyncio.run(oc_view.load_program(self.wf, "[ap:ROOT01]"))
                 self.assertFalse(info["error"])
                 self.assertIn(f"maps={maps}", "\n".join(info["state_lines"]))
+
+    def test_policy_yaml_block_and_flow_lists_preserve_unquoted_ap_handles(self):
+        for body in (f"  maps:\n    - {self.A}\n    - {self.B}\n", f"  maps: [{self.A}, {self.B}]\n"):
+            with self.subTest(body=body):
+                self.root_note = "```yaml\npolicy:\n  profile: quick\n" + body + "```\n"
+                self.assertEqual(oc_seat.root_policy_maps(self.root_note), [self.A, self.B])
+                info = asyncio.run(oc_view.load_program(self.wf, "[ap:ROOT01]"))
+                self.assertIn(f"maps={[self.A, self.B]}", "\n".join(info["state_lines"]))
+        self.assertEqual(oc_seat.root_policy_maps(f"```yaml\npolicy:\n  map: {self.A}\n```"), [self.A])
+
+    def test_maps_only_string_and_null_fallback(self):
+        for policy in ({"maps": [self.A, self.B]}, {"maps": self.A}, {"map": self.A, "maps": None}):
+            with self.subTest(policy=policy):
+                self.assertEqual(oc_common.policy_maps(policy), [self.A, self.B] if isinstance(policy["maps"], list)
+                                 else [self.A])
 
 
 class ModelSelection(unittest.TestCase):

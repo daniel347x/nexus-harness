@@ -334,16 +334,26 @@ def map_arguments(values: str | list[str] | None) -> list[str]:
 #   id=oc_common@policy_maps,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Every Project Map in policy.maps in order; fall back to legacy scalar policy.map when maps is absent or null. Shared by fork cross-checks and the boom; independent of the policy profile so promotion keeps every map.,
+#   comment=Every Project Map in policy.maps in order; fall back to legacy scalar policy.map when maps is absent or null, restoring unquoted YAML AP brackets. Shared by fork cross-checks and the boom; profile-independent so promotion keeps every map.,
 # ]
 def policy_maps(policy: dict) -> list[str]:
-    """Ordered unique Project Maps: maps is authoritative (including []); old scalar map still reads correctly."""
+    """Ordered unique Project Maps: maps is authoritative (including []); old scalar map still reads correctly.
+    Restore AP brackets that YAML interprets as flow lists when a hand-written handle is unquoted."""
     values = policy.get("maps")
     if values is None:
         values = policy.get("map")
     if not isinstance(values, list):
         values = [values]
-    return list(dict.fromkeys(str(value).strip() for value in values if value not in (None, "", "null")))
+    maps = []
+    for value in values:
+        if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str):
+            value = value[0]
+        handle = str(value).strip() if value is not None else ""
+        if re.fullmatch(r"ap:[A-Za-z0-9]+", handle):
+            handle = f"[{handle}]"
+        if handle not in ("", "null") and handle not in maps:
+            maps.append(handle)
+    return maps
 
 
 # @beacon[
