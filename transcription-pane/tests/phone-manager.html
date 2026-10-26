@@ -1539,6 +1539,36 @@
       ['01','06'].every(id=>gaugeOf(id).dataset.open==='false'&&gaugeOf(id).dataset.known==='false'&&gaugeOf(id).title==='closed'&&
         w.getComputedStyle(gaugeOf(id)).backgroundImage==='none'&&w.getComputedStyle(gaugeOf(id)).boxShadow.includes('inset'))&&
       !phoneFixture.requests.some(([url])=>url.includes('3333333333')));
+    // ---- Quota shading: from the existing usage reading only; top half weekly, bottom half five-hour, per model family.
+    const usageBefore=phoneFixture.usage,shadeChip=()=>strip('05'),cs=node=>w.getComputedStyle(node);
+    api.state.usage=null;await api.loadManagers();
+    check('quota shading: no reading yet, no shading',!shadeChip().dataset.quota&&cs(shadeChip()).backgroundImage==='none');
+    const shadeUsage=(claude,gpt)=>({...usageBefore,claude:{...usageBefore.claude,ok:true,stale:false,windows:claude},chatgpt:{...usageBefore.chatgpt,ok:true,stale:false,windows:gpt}});
+    const shadeAt=s=>new Date(phoneFixture.now+s*1000).toISOString();
+    phoneFixture.usage=shadeUsage([{label:'five-hour',kind:'session',percent:80,resets_at:shadeAt(3600)},{label:'weekly',kind:'weekly_all',percent:50,resets_at:shadeAt(86400)}],
+      [{label:'weekly',percent:90,resets_at:phoneFixture.now/1000+86400}]);
+    const shadeReads=phoneFixture.requests.filter(([url])=>url.startsWith('/api/usage')).length;await api.readUsage(true);
+    check('quota shading: mid five-hour (80%) shades the bottom half halfway, a 50% weekly leaves the top clear; one usage read, no per-chip request',
+      shadeChip().dataset.quota==='claude'&&shadeChip().style.getPropertyValue('--quota-five')==='0.500'&&shadeChip().style.getPropertyValue('--quota-week')===''&&
+      cs(shadeChip()).backgroundImage.includes('linear-gradient')&&phoneFixture.requests.filter(([url])=>url.startsWith('/api/usage')).length===shadeReads+1);
+    check('quota shading: every Claude chip, open or closed, carries the same shading',['01','03','06','07'].every(id=>strip(id).dataset.quota==='claude'&&strip(id).style.getPropertyValue('--quota-five')==='0.500'));
+    phoneFixture.usage=shadeUsage([{label:'five-hour',kind:'session',percent:96,resets_at:shadeAt(3600)},{label:'weekly',kind:'weekly_all',percent:97,resets_at:shadeAt(86400)}],
+      [{label:'weekly',percent:90,resets_at:phoneFixture.now/1000+86400}]);
+    await api.readUsage(true);const selectedChip=el('managers').querySelector('.m-manager[aria-pressed="true"]');
+    check('quota shading: near both limits both halves are full, and the selected chip keeps its own background, text and gauge',
+      shadeChip().style.getPropertyValue('--quota-five')==='1.000'&&shadeChip().style.getPropertyValue('--quota-week')==='1.000'&&
+      selectedChip?.dataset.quota==='claude'&&cs(selectedChip).backgroundColor==='rgb(40, 61, 91)'&&cs(selectedChip).backgroundImage.includes('linear-gradient')&&
+      cs(selectedChip.querySelector('.m-name')).color===cs(strip('01').querySelector('.m-name')).color&&gaugeOf('05').checkVisibility());
+    const gpt=api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:'openai/gpt-6.1-sol-fast#xhigh'});
+    check('quota shading: a GPT (openai/*) Manager takes the ChatGPT reading, weekly only when it has no five-hour window; any other model none',
+      gpt?.family==='chatgpt'&&Math.abs(gpt.weekly-25/30)<1e-9&&gpt.fiveHour===null&&
+      api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:{providerID:'openai',id:'gpt-6.1'}})?.family==='chatgpt'&&
+      api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:'deepseek/deepseek-v4.1-flash'})===null&&
+      api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26)})===null);
+    phoneFixture.usage=shadeUsage([{label:'five-hour',kind:'session',percent:99,resets_at:shadeAt(-60)},{label:'weekly',kind:'weekly_all',percent:70,resets_at:shadeAt(86400)}],[]);await api.readUsage(true);
+    check('quota shading: a window that reset since the reading shades nothing; 70% weekly is a faint top',
+      shadeChip().style.getPropertyValue('--quota-five')===''&&shadeChip().style.getPropertyValue('--quota-week')==='0.167');
+    phoneFixture.usage=usageBefore;await api.readUsage(true);
     phoneFixture.rows.length=0;phoneFixture.rows.push(...rowsBefore);await api.loadManagers();
     check('strip cutoff: the fixture strip is back to its own Managers',!el('managers').querySelector('[data-execution-id^="cc-33333333"]'));
     // Emergency Interrupt lives in the existing composer menu, and uses the existing native-control journal/poller.

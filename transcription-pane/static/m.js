@@ -256,11 +256,37 @@ const phoneManager = (() => {
     if (!Number.isSafeInteger(tokens) || tokens < 0) return null;
     return {tokens,percent:Number.isSafeInteger(window) && window > 0 ? Math.min(100,100*tokens/window) : null};
   }
+  // Quota shading on the chips: how near the active subscription is to its limits, the same for every chip of a model
+  // family (every Claude Code chip from the Claude reading, every OpenCode openai/* chip from the ChatGPT plan's; any
+  // other model none). Each window is 0 below QUOTA_SHADE_FROM % used, rising smoothly to 1 at QUOTA_SHADE_FULL %.
+  const QUOTA_SHADE_FROM=65, QUOTA_SHADE_FULL=95;
+  // @beacon[
+  //   id=opc-pane@phoneQuotaShade,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A chip's quota shading {weekly, fiveHour} (0–1 each, null = no such window) from state.usage only, the Context view's own cached GET /api/usage read: no new poll or request. Claude Code chips take the Claude reading, OpenCode openai/* chips the ChatGPT plan's (weekly only when it has no five-hour window), anything else null; no reading, an unavailable one, or a window whose reset has passed shades nothing.,
+  // ]
+  function quotaShade(row) {
+    const model=typeof row?.model === 'string' ? row.model : row?.model ? [row.model.providerID,row.model.id].join('/') : '';
+    const family=backendOf(row) === 'opencode' ? (/^openai\//.test(model) ? 'chatgpt' : null) : 'claude';
+    const reading=family ? state.usage?.[family] : null;
+    if (!reading || (!reading.ok && !reading.stale)) return null;
+    const now=Date.now()/1000, windows=Array.isArray(reading.windows) ? reading.windows : [];
+    const level=w => {
+      if (!w || typeof w.percent !== 'number' || !Number.isFinite(w.percent)) return null;
+      const resets=typeof w.resets_at === 'number' ? w.resets_at : typeof w.resets_at === 'string' ? Date.parse(w.resets_at)/1000 : NaN;
+      if (Number.isFinite(resets) && resets <= now) return 0; // reset since the reading: nothing to show
+      return Math.max(0,Math.min(1,(w.percent-QUOTA_SHADE_FROM)/(QUOTA_SHADE_FULL-QUOTA_SHADE_FROM)));
+    };
+    const weekly=level(windows.find(w=>w?.kind === 'weekly_all') || windows.find(w=>/^weekly$/i.test(String(w?.label || ''))));
+    const fiveHour=level(windows.find(w=>w?.kind === 'session') || windows.find(w=>/^(five-hour|5h)$/i.test(String(w?.label || ''))));
+    return weekly === null && fiveHour === null ? null : {family,weekly,fiveHour};
+  }
   // @beacon[
   //   id=opc-pane@phoneMarkManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One chip's context gauge (where the live dot was), name, ⛔ halt and hover. Open Claude Manager: the Context view's pie in a green ring ("live · 42% context"; a plain green dot while no share is known). Closed (sleeping, ended, any OpenCode Manager): a gray ring, filled gray with the last known share only when chipContext already has it ("closed · last 42%" / "closed"); nothing is fetched for it.,
+  //   comment=One chip's context gauge (where the live dot was), quota shading, name, ⛔ halt and hover. Open Claude Manager: the Context view's pie in a green ring ("live · 42% context"; a plain green dot while no share is known). Closed (sleeping, ended, any OpenCode Manager): a gray ring, filled gray with the last known share only when chipContext already has it ("closed · last 42%" / "closed"); nothing is fetched for it. Shading: quotaShade's weekly level tints the top half, five-hour the bottom.,
   // ]
   function markManager(button,row) {
     const opencode=backendOf(row) === 'opencode';
@@ -273,6 +299,10 @@ const phoneManager = (() => {
     gauge.dataset.life=life; gauge.dataset.open=String(open); gauge.dataset.known=String(percent !== null);
     if (percent === null) gauge.style.removeProperty('--gauge-fill'); else gauge.style.setProperty('--gauge-fill',percent.toFixed(1));
     gauge.title=words; gauge.setAttribute('role','img'); gauge.setAttribute('aria-label',words);
+    const shade=quotaShade(row);
+    if (shade) button.dataset.quota=shade.family; else delete button.dataset.quota;
+    for (const [name,value] of [['--quota-week',shade?.weekly],['--quota-five',shade?.fiveHour]])
+      if (value) button.style.setProperty(name,value.toFixed(3)); else button.style.removeProperty(name);
     text(button.lastChild,name); text(button.children[1],halt ? '⛔' : ''); button.children[1].hidden=!halt; button.dataset.halted=String(!!halt);
     button.title=(halt ? halt+'\n' : '')+name+' · '+words+' · '+(opencode ? 'OpenCode Manager' : life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
   }
@@ -3161,7 +3191,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadUsage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Context's default/active usage poll supplies Claude banked resets only; the separate native GPT controller owns viewed-account quota and banked resets so late default polls cannot overwrite it. Ordinary reads never force and deliberate Refresh remains cache/backoff bounded.,
+  //   comment=Context's default/active usage poll supplies Claude banked resets and the chips' quota shading (each landed reading repaints the strip; no read of its own for the strip); the separate native GPT controller owns viewed-account quota and banked resets so late default polls cannot overwrite it. Ordinary reads never force and deliberate Refresh remains cache/backoff bounded.,
   // ]
   async function phoneReadUsage(force=false) {
     if (state.usageBusy || (!force && Date.now() < state.usageNext)) return;
@@ -3177,7 +3207,7 @@ const phoneManager = (() => {
       clearTimeout(timer); state.usageBusy=false;
       state.usageNext=Date.now()+(state.usage?.refreshing ? USAGE_PENDING_MS : USAGE_MS);
     }
-    renderContext();
+    renderContext(); renderList(); // the chips' quota shading follows the same reading
   }
   function percentText(value) { return Number.isFinite(value) ? Math.round(value)+'%' : '—'; }
   function ago(seconds) {
@@ -3779,7 +3809,7 @@ const phoneManager = (() => {
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:paneActivity('refine',phoneRefine),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
-    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,state,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
