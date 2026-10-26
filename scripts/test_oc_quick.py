@@ -481,16 +481,16 @@ class ProjectMaps(unittest.TestCase):
 class ModelSelection(unittest.TestCase):
     def test_defaults_and_independent_dimensions(self):
         self.assertEqual(oc_quick.select_models(),
-                         ("quick-sol61-fast-high", "anthropic/claude-opus-5-5", "high"))
+                         ("quick-sol61-fast-xhigh", "anthropic/claude-opus-5-5", "xhigh"))
         self.assertEqual(oc_quick.select_models(conductor_speed="fast"),
-                         ("quick-sol61-fast-high", "openai/gpt-6.1-sol-fast", "medium"))
-        self.assertEqual(oc_quick.select_models(model="openai/gpt-6.1-sol")[1:], ("openai/gpt-6.1-sol", "medium"))
+                         ("quick-sol61-fast-xhigh", "openai/gpt-6.1-sol-fast", "xhigh"))
+        self.assertEqual(oc_quick.select_models(model="openai/gpt-6.1-sol")[1:], ("openai/gpt-6.1-sol", "xhigh"))
         for speed, model in oc_quick.SOL_MODELS.items():
             for level in oc_seat.VARIANTS:
                 worker, conductor, thinking = oc_quick.select_models(worker_speed=speed, worker_thinking=level)
                 self.assertEqual(oc_seat.agent_model(worker), model)
                 self.assertEqual(oc_seat.agent_variant(worker), level)
-                self.assertEqual((conductor, thinking), (oc_quick.DEFAULT_MODEL, "high"))
+                self.assertEqual((conductor, thinking), (oc_quick.DEFAULT_MODEL, "xhigh"))
                 self.assertEqual(oc_quick.select_models(conductor_speed=speed, variant=level),
                                  (oc_quick.DEFAULT_WORKER, model, level))
 

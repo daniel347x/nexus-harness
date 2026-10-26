@@ -4,8 +4,8 @@ r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap
     oc.sh quick --parent "‹session Dock›" --title "‹what›" --job FILE --route fork|fresh|scouted \
                 --authority "Dan, Manager-Session-NNN, ‹date› — '‹his words›'" \
                 [--map "[ap:MAP]" ...] [--fork-from ses_…] [--before msg_…] \
-                [--worker-speed fast|standard] [--worker-thinking high] [--worker quick-…] \
-                [--conductor-speed fast|standard | --model provider/model] [--variant medium] \
+                [--worker-speed fast|standard] [--worker-thinking xhigh] [--worker quick-…] \
+                [--conductor-speed fast|standard | --model provider/model] [--variant xhigh] \
                 [--continuations 2] [--board "[ap:QHUADA]"] \
                 [--session NNN] [--dry-run]
 
@@ -61,8 +61,8 @@ ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "c
 ROUTES = ("fork", "fresh", "scouted")
 SOL_MODELS = {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"}
 # The Conductor defaults to Claude (it reliably stays awake in a background wait); a Sol Conductor is opt-in.
-DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "anthropic/claude-opus-5-5", "high", "quick-sol61-fast-high"
-SOL_CONDUCTOR_VARIANT = "medium"
+DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "anthropic/claude-opus-5-5", "xhigh", "quick-sol61-fast-xhigh"
+SOL_CONDUCTOR_VARIANT = "xhigh"
 RULE = "=" * 96
 
 
@@ -73,7 +73,7 @@ RULE = "=" * 96
 #   id=oc-quick@select_models,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model (default Claude Opus 5.5 high; --conductor-speed or --model selects a Sol Conductor, default medium); reject competing selectors, never alter fork inheritance.,
+#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model (default Claude Opus 5.5 xhigh; --conductor-speed or --model selects a Sol Conductor, also default xhigh; fresh workers default to Sol Fast xhigh); reject competing selectors, never alter fork inheritance.,
 # ]
 def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model=None,
                   conductor_speed=None, variant=None) -> tuple[str, str, str]:
@@ -89,7 +89,7 @@ def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model
     for level in (worker_thinking, variant):
         if level is not None and level not in oc_seat.VARIANTS:
             raise ValueError(f"unsupported thinking level: {level}")
-    worker = worker or f"quick-sol61{'-fast' if (worker_speed or 'fast') == 'fast' else ''}-{worker_thinking or 'high'}"
+    worker = worker or f"quick-sol61{'-fast' if (worker_speed or 'fast') == 'fast' else ''}-{worker_thinking or 'xhigh'}"
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", worker):
         raise ValueError("--worker must name a quick-* agent, never a dispatched cast agent")
     model = model or (SOL_MODELS[conductor_speed] if conductor_speed else DEFAULT_MODEL)
@@ -372,7 +372,7 @@ def main() -> int:
                     "the fork route, the fallback for a continuation that cannot fork again")
     ap.add_argument("--worker-speed", choices=tuple(SOL_MODELS), help="fresh/scouted/fallback worker speed (default fast); "
                     "forks still inherit the Manager's model and thinking")
-    ap.add_argument("--worker-thinking", choices=oc_seat.VARIANTS, help="fresh/scouted/fallback worker thinking (default high)")
+    ap.add_argument("--worker-thinking", choices=oc_seat.VARIANTS, help="fresh/scouted/fallback worker thinking (default xhigh)")
     conductor = ap.add_mutually_exclusive_group()
     conductor.add_argument("--model", help=f"the Conductor's explicit provider/model (default {DEFAULT_MODEL})")
     conductor.add_argument("--conductor-speed", choices=tuple(SOL_MODELS),

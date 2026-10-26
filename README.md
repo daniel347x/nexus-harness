@@ -272,10 +272,10 @@ Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_te
 
 ## Quick-run model selection
 
-`oc.sh quick` defaults to Sol Fast/high workers and a **Claude Opus 5.5/high Conductor** (Claude Code, Dan's Max
+`oc.sh quick` defaults to Sol Fast/xhigh workers and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
 subscription; it stays awake in a background wait, which Sol Conductors have failed to do). Independently select
 `--worker-speed fast|standard`, `--worker-thinking low|medium|high|xhigh|max`,
-`--conductor-speed fast|standard` (a Sol Conductor instead, default medium), and
+`--conductor-speed fast|standard` (a Sol Conductor instead, default xhigh), and
 `--conductor-thinking low|medium|high|xhigh|max` (`--variant` still works).
 Existing selectors remain; do not combine `--worker` with worker dimension flags, or `--model` with `--conductor-speed`.
 Worker choices persist for scouted starts and fresh continuations; forks still inherit the Manager's model/level.

@@ -1696,7 +1696,7 @@ def start_manager_fork(*, socket: str, title: str | None = None, force: bool = F
     if isinstance(used, (int, float)) and used > MANAGER_FORK_ROOM:
         raise SystemExit(f"❌ the Manager is at {used:.0%} of its window, past the {MANAGER_FORK_ROOM:.0%} fork limit: a "
                          "fork starts where the Manager stands and would have little room to work. Use a fresh quick "
-                         f"worker instead (`oc.sh seat quick --agent quick-opus55-high --socket \"{socket}\" "
+                         f"worker instead (`oc.sh seat quick --agent quick-opus55-xhigh --socket \"{socket}\" "
                          "--no-wait`), with the context it needs written into its socket. Nothing started.")
     if not isinstance(used, (int, float)):
         print(f"⚠️  the Manager's context reading is unknown ({ctx.get('reason') or 'no reading'}); forking anyway",
