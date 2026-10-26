@@ -293,3 +293,42 @@ test('the real editor adopts the validated OpenCode Manager over the same frame 
   assert.equal(editor.api.state.ocManagerTarget.sessionId,SID);
   assert.equal(editor.api.state.targetRevision,revision);
 });
+
+test('selecting another Manager revokes the previous one at once: a failed or timed-out selection leaves no Send target in either runtime',async()=>{
+  const {pane}=require('./pane-fixture.cjs'),editor=pane();
+  const origin='http://127.0.0.1:9911';editor.ctx.location={origin};
+  const requests=[];let ocValid=true;
+  editor.ctx.fetch=async(url,options)=>{
+    requests.push({url,method:options?.method||'GET'});
+    if(url.startsWith('/api/opencode/manager?')){if(!ocValid)throw new Error('offline OpenCode read');return {ok:true,json:async()=>managerState(SID)};}
+    if(url.startsWith('/api/opencode/manager-models'))throw new Error('offline model catalog');
+    if(url.startsWith('/api/claude/events?'))throw new Error('pane host read deadline');
+    throw new Error('unexpected offline editor request '+url);
+  };
+  editor.api.state.editorId='editor';
+  const child={postMessage:()=>{}};editor.el('claude-sessions-frame').contentWindow=child;
+  const action=(n,fields)=>editor.api.handleTargetMessage({data:{schemaVersion:1,type:'target',clientId:'viewer',editorId:'editor',
+    actionId:'a'+n,actionRevision:n,targetRevision:editor.api.state.targetRevision,...fields},source:child,origin});
+  // OpenCode Manager 180 is the Send target; Dan clicks a Claude Manager whose validation fails (slow host).
+  await action(1,{backend:'opencode',sessionId:SID,automatic:true});
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,SID);
+  await action(2,{targetRef:CLAUDE_TARGET,automatic:true});
+  assert.equal(editor.api.state.ocManagerTarget,null,'the previous OpenCode Manager is no longer the Send target');
+  assert.equal(editor.api.state.claudeTarget,null);
+  editor.box.value='must not reach the previous Manager';
+  await editor.api.send();
+  assert.ok(requests.every(r=>r.method==='GET'),'Send went nowhere: no POST to the previous Manager');
+  // The reverse: a Claude Manager is the target and its recovery hint must not survive a failed OpenCode selection.
+  editor.api.state.claudePendingSelection=null;
+  editor.api.state.claudeTarget=editor.api.state.claudeTargetHint={targetRef:CLAUDE_TARGET,source:'host',role:'Manager',executionId:'cc-'+CLAUDE_UUID,uuid:CLAUDE_UUID,generation:1};
+  ocValid=false;
+  await action(3,{backend:'opencode',sessionId:'ses_manager000002'});
+  assert.equal(editor.api.state.claudeTarget,null,'the previous Claude Manager is no longer the Send target');
+  assert.equal(editor.api.state.claudeTargetHint,null,'and no poll can quietly reselect it');
+  assert.equal(editor.api.state.ocManagerTarget,null);
+  // Reselecting the same Manager is not a switch: its authority stays while it revalidates.
+  ocValid=true;await action(4,{backend:'opencode',sessionId:SID});
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,SID);
+  ocValid=false;await action(5,{backend:'opencode',sessionId:SID});
+  assert.equal(editor.api.state.ocManagerTarget?.sessionId,SID,'a failed revalidation of the same Manager is not a switch');
+});

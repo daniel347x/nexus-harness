@@ -470,6 +470,16 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
     renderTarget();
   }
 }
+// The previous Manager (OpenCode or Claude) stops being the Send/Refine target, and its recovery hint goes
+// with it so a poll cannot quietly reselect it. Drafts, journals and receipts are untouched.
+function revokeManagerAuthority() {
+  if (!state.ocManagerTarget && !state.claudeTarget && !state.claudeTargetHint) return;
+  state.ocManagerTarget = null; state.ocManager = null; state.ocManagerCatalog = null; state.ocManagerError = null;
+  state.claudeTarget = null; state.claudeTargetHint = null; state.claudeManager = null;
+  state.claudeReselect = null; state.claudeSuccessor = null; state.claudeTargetError = null; state.claudeRecoveryRevision++;
+  state.nativeTargetStatus = 'Selecting · Send waits until the newly selected Manager is confirmed';
+  renderTarget();
+}
 async function handleTargetMessage(event) {
   const m = event.data;
   if (!m || m.schemaVersion !== 1 || typeof m.clientId !== 'string' || m.clientId.length > 128) return;
@@ -496,6 +506,12 @@ async function handleTargetMessage(event) {
   state.targetActions.set(m.clientId, m.actionRevision);
   draftChanged(); // A deliberate target action invalidates an older ACK even before its validation GET returns.
   state.claudePendingSelection = null;
+  // Selecting a different Manager revokes the previous one's Send authority now, in both runtimes:
+  // a selection that fails or times out leaves no target, never the old one behind the row on screen.
+  // (A request carrying an outdated target revision is refused below and revokes nothing.)
+  if (m.targetRevision === state.targetRevision &&
+      !(m.backend === 'opencode' ? state.ocManagerTarget?.sessionId === m.sessionId :
+        !state.ocManagerTarget && state.claudeTarget?.targetRef === m.targetRef)) revokeManagerAuthority();
   const current = () => state.targetActions.get(m.clientId) === m.actionRevision && state.targetRevision === m.targetRevision;
   try {
     if (m.backend === 'opencode') {
