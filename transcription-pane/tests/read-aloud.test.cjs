@@ -448,3 +448,132 @@ test('the rewrite thinking select offers Refine\'s levels, shows the saved one a
   assert.deepEqual(plain(f.calls.at(-1).body), { schemaVersion: 1, rewriteThinking: '' });
   assert.equal(think.value, '');
 });
+
+// −10s / +10s over a saved item's parts: the real player (createPlayer) over an audio stub whose metadata arrives a
+// turn after its src changes, and a fetch that can hold one part's synthesis back until the test releases it.
+function skipRig({ seconds = [30, 30, 30], header = seconds, chars = null, held = [] } = {}) {
+  class Audio {
+    constructor() { this._src = ''; this.readyState = 0; this.duration = NaN; this.currentTime = 0; this.paused = true; this.error = null;
+      this.playbackRate = 1; this.defaultPlaybackRate = 1; this.listeners = {}; }
+    get src() { return this._src; }
+    set src(v) {
+      this._src = v; this.readyState = 0; this.currentTime = 0;
+      setImmediate(() => { if (this._src === v) { this.readyState = 1; for (const f of this.listeners.loadedmetadata || []) f(); } });
+    }
+    addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
+    removeEventListener(t, f) { this.listeners[t] = (this.listeners[t] || []).filter(g => g !== f); }
+    play() { this.paused = false; return Promise.resolve(); }
+    pause() { this.paused = true; }
+    removeAttribute() { this._src = ''; }
+    load() {}
+  }
+  const release = new Map(), fetched = [];
+  const fetch = async (url, init) => {
+    const { chunk } = JSON.parse(init.body);
+    fetched.push(chunk);
+    if (held.includes(chunk)) await new Promise(r => release.set(chunk, r));
+    return { ok: true, blob: async () => new Blob(['part ' + chunk]), headers: { get: k => (k === 'X-Read-Aloud-Seconds' ? String(header[chunk]) : null) } };
+  };
+  const context = { btoa, localStorage: storage(), fetch, Blob, URL, setTimeout, clearTimeout, setInterval, clearInterval };
+  vm.createContext(context);
+  vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  const statuses = [], failures = [], audio = new Audio();
+  const view = { audio, rate: 1.35, highlight() {}, paint() {}, status: t => statuses.push(t), ready: t => statuses.push(t), fail: e => failures.push(e) };
+  const item = { id: 'item-1', chunks: seconds.map((s, i) => ({ text: 'Part ' + i + '.', chars: chars ? chars[i] : 450,
+    seconds: held.includes(i) || header[i] !== s ? null : s, cached: !held.includes(i) })) };
+  const player = context.opcReadAloud.createPlayer(view, item);
+  return { player, audio, statuses, failures, fetched, release: i => release.get(i)(), item };
+}
+
+test('−10s from 3 s into a part lands 7 s before the end of the part before it', async () => {
+  const r = skipRig();
+  r.player.start(); await settle();
+  r.player.seek(63); await settle();                      // part 3 of 3, 3 s in
+  assert.deepEqual([r.player.index, r.audio.currentTime], [2, 3]);
+  r.player.skip(-10); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.position()], [1, 23, 53]);
+  assert.equal(r.player.playing, true);
+  assert.equal(r.audio.playbackRate, 1.35);                // the speed survives the part switch
+  assert.deepEqual(r.failures, []);
+});
+
+test('two quick taps move 20 s: the second counts from the first one\'s target, not the old audio', async () => {
+  const r = skipRig();
+  r.player.start(); await settle();
+  r.player.seek(33); await settle();                      // part 2, 3 s in
+  r.player.skip(-10); r.player.skip(-10);                 // the second tap lands before the first switch has loaded
+  await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.position()], [0, 13, 13]);
+  r.player.skip(10); r.player.skip(10); r.player.skip(10); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime], [1, 13]);
+});
+
+test('+10s into a part not synthesized yet waits for it, keeps the target, and the old part\'s end does not hijack it', async () => {
+  const r = skipRig({ held: [2] });
+  r.player.start(); await settle();
+  r.player.seek(55); await settle();                      // part 2, 25 s in; part 3 synthesizing
+  r.player.skip(10); await settle();
+  assert.equal(r.statuses.at(-1), 'Synthesizing part 3 of 3 with ElevenLabs…');
+  assert.equal(r.player.position(), 65);
+  r.player.skip(10);                                      // a second tap while it waits adds up
+  assert.equal(r.player.position(), 75);
+  r.audio.onended();                                      // part 2 runs out meanwhile: nothing else starts
+  assert.equal(r.player.index, 2);
+  r.release(2); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing], [2, 15, true]);
+  assert.equal(r.statuses.at(-1), 'Playing part 3 of 3');
+});
+
+test('a target past a part\'s real end (its length was only estimated) carries on into the next part', async () => {
+  const r = skipRig({ seconds: [30, 10, 30], header: [30, 4, 30], chars: [450, 150, 450], held: [1] });
+  assert.equal(r.item.chunks[1].seconds, null);           // part 2's length is an estimate until it is fetched
+  r.player.start(); await settle();
+  r.player.seek(25); await settle();
+  r.player.skip(10); await settle();                      // 5 s into part 2 by its estimate (10 s); it is only 4 s long
+  assert.deepEqual([r.player.index, r.player.position()], [1, 35]);
+  r.release(1); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing], [2, 1, true]);
+});
+
+test('−10s near the start goes to 0; +10s past the very end finishes playback', async () => {
+  const r = skipRig();
+  r.player.start(); await settle();
+  r.player.seek(4); await settle();
+  r.player.skip(-10); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime], [0, 0]);
+  r.player.seek(85); await settle();
+  r.player.skip(10); await settle();
+  assert.deepEqual([r.player.index, r.player.playing, r.player.position()], [2, false, 90]);
+  assert.equal(r.audio.paused, true);
+  assert.equal(r.statuses.at(-1), 'Finished · ⏮ or ▶ to hear it again');
+  r.player.skip(-10); await settle();                     // back from the end plays the last 10 s
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing], [2, 20, true]);
+});
+
+test('a skip while paused moves the position and stays paused', async () => {
+  const r = skipRig();
+  r.player.start(); await settle();
+  r.player.toggle();                                      // pause
+  r.player.skip(10); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing], [0, 10, false]);
+});
+
+test('the pop-over shows ⏮ −10s ▶ +10s, enabled once the reading plays, and each tap skips 10 s', async () => {
+  const f = bootPage();
+  f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.' });
+  try {
+    const controls = f.page.body.querySelector('.ra-controls');
+    assert.deepEqual(controls.children.slice(0, 4).map(b => b.textContent), ['⏮', '−10s', '▶', '+10s']);
+    const back = controls.querySelector('.ra-back'), forward = controls.querySelector('.ra-forward');
+    assert.equal(back.disabled, true);
+    await settle();
+    assert.deepEqual([back.disabled, forward.disabled], [false, false]);
+    const audio = f.page.audios[0];
+    audio.currentTime = 2.5;
+    back.onclick(); await settle();
+    assert.equal(audio.currentTime, 0);
+    forward.onclick(); await settle();                    // the one 3 s part: past its end is the end
+    assert.equal(f.api.current.player.playing, false);
+    assert.equal(f.page.body.querySelector('.ra-state').textContent, 'Finished · ⏮ or ▶ to hear it again');
+  } finally { f.api.close(); }
+});
