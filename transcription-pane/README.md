@@ -2472,12 +2472,14 @@ page container, not a sandbox. It follows ☀ at once, and reads nothing until y
 while hidden; meanwhile the phone page polls only Send receipts and controls, as for Programs. On a
 390 or 375 px phone all four tabs, **View** included, are in view at once.
 
-**Context** shows, one line each, the desktop's context gauge, percent and `current / allowed`
-(e.g. `412K / 1M`) for every live Manager and the selected one (marked), then Dan's
-subscription allotments: Claude Max's five-hour, weekly and Fable weekly windows (with Fable's
-share of the weekly total) and ChatGPT's windows and model availability (Astra), each with its
-percent and when it resets. ChatGPT's own account-labelled block also owns its viewed login's banked
-resets; the separate **Banked resets** section is Claude's active account. Each
+**Context** shows four sections, in this order. **Manager context**: one line each, the desktop's
+context gauge, percent and `current / allowed` (e.g. `412K / 1M`) for every live Claude Manager and
+the selected one (marked). Then Dan's subscription allotments, each window with its percent and when
+it resets: **Claude Max** (five-hour, weekly and Fable weekly windows, with Fable's share of the
+weekly total) and **ChatGPT** (its windows and model availability, Astra). Each provider's block
+carries its own banked resets at its bottom: Claude's are the active account's, followed by the
+allotment reading's age and its **Refresh**; ChatGPT's belong to its viewed login. Last, **OpenCode
+Managers**, each one's own measured context. Each
 reading's `reset_credits` (Anthropic's limit resets from `/api/oauth/usage?cedar_ember=1`, sent with
 Claude Code's CLI User-Agent, and GPT's `wham/rate-limit-reset-credits`) shows how many are available and one
 line each, soonest first, with its expiry in the phone's local time to the minute (`Thu 10-22

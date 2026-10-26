@@ -132,6 +132,8 @@
           <iframe id="m-glimpse-frame" title="View: NEXUS documents (the extension's own renderer)" allow="fullscreen"></iframe>
         </section>
         <section id="m-context" aria-label="Context and allotments" hidden>
+          <h2 class="m-section">Manager context</h2>
+          <div id="m-context-managers" class="m-meters"></div>
           <h2 class="m-section">Claude Max</h2>
           <div id="m-account" class="m-account" data-oc-accounts role="group" aria-label="Claude account">
             <div class="m-account-now"><span class="m-account-label">Active login</span>
@@ -147,11 +149,11 @@
             <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button><button type="button" data-account-cancel hidden>Cancel switch</button></div>
             <div class="account-hint">Account names only view quota. Switch restarts the Claude host when running work is quiet, then resumes the Manager.</div>
             <div class="m-account-status" data-account-status role="status"></div>
+            <strong>Banked resets</strong>
+            <div id="m-banked" class="m-meters"></div>
+            <div class="m-usage-foot"><span id="m-usage-status" role="status"></span>
+              <button id="m-usage-refresh" type="button" class="m-small" title="Read the allotments again now">Refresh</button></div>
           </div>
-          <h2 class="m-section">Manager context</h2>
-          <div id="m-context-managers" class="m-meters"></div>
-          <h2 class="m-section">OpenCode Managers</h2>
-          <div id="m-context-opencode" class="m-meters"></div>
           <h2 class="m-section">ChatGPT</h2>
           <div id="m-chatgpt-account" class="m-account" data-chatgpt-accounts role="group" aria-label="GPT account">
             <div class="m-account-now"><span class="m-account-label">Active OpenCode login</span><strong data-gpt-current>—</strong></div>
@@ -165,10 +167,8 @@
             <details class="gpt-help" data-gpt-enrollment><summary>Enroll another saved ChatGPT login</summary><p>In WSL run <code>opencode auth login openai --method chatgpt-token-sharing</code>, approve the intended subscription, then inspect <code>opencode auth list --format json</code>. Keep the first login saved; enrollment can select the new one. Refresh here afterwards.</p><p>Optional quota setup needs one file-backed Codex home per login and <code>chatgpt-accounts.json</code>; see the app README, “ChatGPT accounts”. Native Switch needs no quota mapping.</p></details>
             <div class="m-account-status" data-gpt-status role="status"></div>
           </div>
-          <h2 class="m-section">Banked resets</h2>
-          <div id="m-banked" class="m-meters"></div>
-          <div class="m-usage-foot"><span id="m-usage-status" role="status"></span>
-            <button id="m-usage-refresh" type="button" class="m-small" title="Read the allotments again now">Refresh</button></div>
+          <h2 class="m-section">OpenCode Managers</h2>
+          <div id="m-context-opencode" class="m-meters"></div>
         </section>
       </div>
       <section id="m-extras" aria-label="Refine setup and recovery">
