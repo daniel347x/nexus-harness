@@ -1987,7 +1987,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadUsage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Context view: reads the pane's cached subscription allotments (GET /api/usage) without forcing a provider read on opening or on the view's own poll; the one manual Refresh asks refresh=1, which the server still bounds and which waits out a provider backoff, and refreshes sooner only while one is under way.,
+  //   comment=Context's default/active usage poll supplies Claude banked resets only; the separate native GPT controller owns viewed-account quota and banked resets so late default polls cannot overwrite it. Ordinary reads never force and deliberate Refresh remains cache/backoff bounded.,
   // ]
   async function phoneReadUsage(force=false) {
     if (state.usageBusy || (!force && Date.now() < state.usageNext)) return;
@@ -2052,7 +2052,8 @@ const phoneManager = (() => {
   }
   // Banked rate-limit resets, one entry per source that reports them, each reading carrying a
   // reset_credits list of the same shape (a Claude grant adds count and clears).
-  const BANKED_SOURCES=[{name:'Claude (active account)',reading:u=>u?.claude},{name:'ChatGPT',reading:u=>u?.chatgpt}];
+  // GPT banked resets belong to the viewed native account in OCChatGPTAccounts, not this default poll.
+  const BANKED_SOURCES=[{name:'Claude (active account)',reading:u=>u?.claude}];
   const WEEKDAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   const CLEARS={five_hour:'5-hour',seven_day:'weekly'};
   // "Thu 10-22 15:24": the phone's local time, to the minute.
@@ -2116,26 +2117,20 @@ const phoneManager = (() => {
       title:'Context '+tokens.toLocaleString('en-US')+' tokens'+(window ? ' of '+window.toLocaleString('en-US')+' ('+share.toFixed(1)+'%)' : ' · window unknown')+at+
         ' · last completed model call (input + cache)'+(stale && newest?.reason ? ' · newest read: '+String(newest.reason).slice(0,120) : '')});
   }
+  // @beacon[
+  //   id=opc-pane@renderPhoneContext,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone Context composes Manager meters active-Claude banked resets and each provider controller's own viewed-account quota; the default usage poll never paints GPT quota plan or banked labels. No selection or native action.,
+  // ]
   function renderContext() {
     if (state.view !== 'context') return;
     fillMeters($('context-managers'),contextRows().map(managerMeter));
     const u=state.usage, now=u ? u.now+(Date.now()-u.receivedAt)/1000 : Date.now()/1000;
-    const chatgpt=u?.chatgpt, waiting=!u ? (state.usageError ? 'Allotments unavailable: '+state.usageError : 'Reading allotments…') : 'Reading allotments…';
-    // Claude's account-labelled reader owns its own view, cache and meters; this read remains the
-    // active-account banked resets and unchanged GPT block, never an inactive account's substitute.
+    const waiting=!u ? (state.usageError ? 'Allotments unavailable: '+state.usageError : 'Reading allotments…') : 'Reading allotments…';
+    // Both subscription controllers own their viewed login; no default/late poll can repaint it.
     window.OCAccounts?.get($('account'))?.paintQuota();
-    text($('chatgpt-plan'),chatgpt?.plan || '');
-    const stale=!!chatgpt?.stale, chatgptAge=Number.isFinite(u?.chatgptAgeSeconds) ? u.chatgptAgeSeconds+(Date.now()-u.receivedAt)/1000 : null;
-    const chatgptNodes=!chatgpt ? [noteNode(waiting)] : chatgpt.ok || stale ? [
-      ...(stale ? [noteNode('Stale: last reading '+(chatgptAge === null ? 'of unknown age' : ago(chatgptAge))+' · current reading unavailable: '+(chatgpt.error || 'unknown'),'warn')] : []),
-      ...(chatgpt.limit_reached ? [noteNode('Limit reached','error')] : []),
-      ...(chatgpt.windows || []).map(w=>meterNode({fill:Number.isFinite(w.percent) ? w.percent : null,label:windowLabel(w.label),percent:percentText(w.percent),
-        sub:resetText(w.resets_at,now,stale),flag:stale ? 'stale' : ''})),
-      ...Object.entries(chatgpt.models || {}).map(([name,m])=>meterNode({dot:m?.available === true,label:name,flag:stale ? 'stale' : '',
-        sub:stale ? 'historical availability only' : m?.available === true ? 'available now' : m?.available === false ?
-          'not available'+(m.available_at ? ' until '+resetText(m.available_at,now).replace(/^resets /,'') : '') : 'availability unknown'})),
-      ...(chatgpt.notes || []).map(note=>noteNode(String(note)))] : [noteNode('Unavailable: '+(chatgpt.error || 'unknown'),'error')];
-    fillMeters($('chatgpt'),chatgptNodes);
+    window.OCChatGPTAccounts?.get($('chatgpt-account'))?.paintQuota();
     fillMeters($('banked'),bankedResetNodes(u,now,waiting));
     const age=Number.isFinite(u?.ageSeconds) ? u.ageSeconds+(Date.now()-u.receivedAt)/1000 : null;
     const old=age !== null && age > USAGE_STALE_SECONDS, failed=u?.error || (u && state.usageError);
@@ -2176,7 +2171,8 @@ const phoneManager = (() => {
       // nothing until Dan chooses, and nothing at all while hidden.
       const frame=$('glimpse-frame'); if (!frame.getAttribute('src')) frame.src='/glimpse.html';
     } else if (view === 'context') {
-      state.contextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false); void poll();
+      state.contextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false);
+      void window.OCChatGPTAccounts?.get($('chatgpt-account'))?.refresh(); void poll();
     } else { state.nextList=0; void poll(); }
   }
   function updatePhoneViewport() {

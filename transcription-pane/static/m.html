@@ -119,8 +119,19 @@
           </div>
           <h2 class="m-section">Manager context</h2>
           <div id="m-context-managers" class="m-meters"></div>
-          <h2 class="m-section">ChatGPT <span id="m-chatgpt-plan" class="m-plan"></span></h2>
-          <div id="m-chatgpt" class="m-meters"></div>
+          <h2 class="m-section">ChatGPT</h2>
+          <div id="m-chatgpt-account" class="m-account" data-chatgpt-accounts role="group" aria-label="GPT account">
+            <div class="m-account-now"><span class="m-account-label">Active OpenCode login</span><strong data-gpt-current>—</strong></div>
+            <div class="gpt-account-buttons" data-gpt-accounts></div>
+            <strong data-gpt-viewing></strong><span id="m-chatgpt-plan" class="m-plan" data-gpt-plan></span>
+            <div id="m-chatgpt" data-gpt-quotas></div>
+            <div class="account-quota-foot"><span data-gpt-quota-status></span><button type="button" class="m-small" data-gpt-refresh>Refresh quota / active</button></div>
+            <div class="account-actions"><button type="button" data-gpt-switch disabled>Switch</button></div>
+            <div data-gpt-banked></div>
+            <div class="account-hint">Names only view quota. Switch selects this saved login for new OpenCode requests. No restart or Claude interruption. An in-flight request and its retries keep the old login.</div>
+            <details class="gpt-help" data-gpt-enrollment><summary>Enroll another saved ChatGPT login</summary><p>In WSL run <code>opencode auth login openai --method chatgpt-token-sharing</code>, approve the intended subscription, then inspect <code>opencode auth list --format json</code>. Keep the first login saved; enrollment can select the new one. Refresh here afterwards.</p><p>Optional quota setup needs one file-backed Codex home per login and <code>chatgpt-accounts.json</code>; see the app README, “ChatGPT accounts”. Native Switch needs no quota mapping.</p></details>
+            <div class="m-account-status" data-gpt-status role="status"></div>
+          </div>
           <h2 class="m-section">Banked resets</h2>
           <div id="m-banked" class="m-meters"></div>
           <div class="m-usage-foot"><span id="m-usage-status" role="status"></span>
@@ -199,6 +210,7 @@
   <script src="/status-toast.js"></script>
   <script src="/m.js"></script>
   <script src="/account-switch.js"></script>
+  <script src="/chatgpt-accounts.js"></script>
   <script src="/teams-break.js"></script>
   <script src="/handle-links.js"></script>
 </body>

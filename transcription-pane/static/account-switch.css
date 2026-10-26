@@ -25,3 +25,24 @@
   .account-switch .account-details { position: static; }
   .account-switch .account-sheet { left: 0; right: auto; top: calc(100% + 5px); width: min(420px, calc(100vw - 32px)); max-height: 60vh; overflow-y: auto; }
 }
+/* Native GPT uses the quota presentation, not Claude's restart controller. */
+[data-chatgpt-accounts] { min-width: 0; overflow-wrap: anywhere; }
+[data-chatgpt-accounts] [hidden] { display: none !important; }
+[data-gpt-viewing] { display: block; font-size: 14px; line-height: 1.5; color: #d8e8ff; }
+.gpt-account-buttons { display: flex; flex-wrap: wrap; gap: 9px; margin: 5px 0 10px; min-width: 0; }
+.gpt-account-buttons button { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.gpt-account-buttons button[aria-pressed="true"] { background: #24354c; color: #e3eeff; }
+.gpt-account-buttons button[data-active="true"] { outline: 2px solid #5fd06f; outline-offset: 2px; border-color: #5fd06f; }
+.m-account .gpt-account-buttons button { flex: 1 1 100px; min-height: 42px; font-size: 15px; }
+[data-gpt-quotas] { display: grid; gap: 6px; margin-top: 8px; }
+[data-gpt-quotas] .account-quota { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px;
+  padding: 9px 10px; border-radius: 7px; background: #1c2431; min-width: 0; }
+[data-gpt-quotas][data-stale="true"] .account-quota-percent { color: #e3bd79; }
+[data-gpt-switch] { background: #284664; border-color: #719ac4; color: #f0f6ff; font-weight: 650; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+[data-gpt-banked] { display: grid; gap: 5px; margin: 10px 0; }
+[data-urgent="true"] { color: #ffaf9f; }
+.gpt-help { font-size: 12px; line-height: 1.5; margin-top: 9px; }
+.gpt-help summary { cursor: pointer; color: #b8d4ff; }
+.gpt-help code { white-space: normal; overflow-wrap: anywhere; }
+[data-gpt-current] { overflow-wrap: anywhere; min-width: 0; }
+[data-chatgpt-accounts] .account-sheet { max-height: 75vh; overflow-y: auto; }
