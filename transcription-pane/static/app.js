@@ -1441,7 +1441,7 @@ function nm(id) {
 //   id=opc-pane@wireNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Wires the existing New Manager form in the same-origin sessions frame, including native Claude or catalog-backed OpenCode runtime/model/persona choices; launch and target adoption stay in the editor.,
+//   comment=Wires the existing New Manager form in the same-origin sessions frame, including native Claude or catalog-backed OpenCode runtime/model/persona choices, ↳ Sub-session and the default first messages; launch and target adoption stay in the editor.,
 // ]
 function wireNewManager() {
   const button = nm('claude-new-manager'); if (!button || button.dataset?.wired === '1') return;
@@ -1449,6 +1449,11 @@ function wireNewManager() {
   button.onclick = () => void openNewManager();
   if (nm('claude-new-launch')) nm('claude-new-launch').onclick = () => void launchNewManager();
   if (nm('claude-new-cancel')) nm('claude-new-cancel').onclick = () => { nm('claude-new-manager-form').hidden = true; };
+  if (nm('claude-new-sub')) nm('claude-new-sub').onclick = () => void openNewSub();
+  if (nm('claude-new-sub-send')) nm('claude-new-sub-send').onclick = () => void launchNewSub();
+  if (nm('claude-new-sub-cancel')) nm('claude-new-sub-cancel').onclick = () => { nm('claude-new-sub-form').hidden = true; };
+  if (nm('claude-first-save')) nm('claude-first-save').onclick = () => void saveFirstMessages(false);
+  if (nm('claude-first-restore')) nm('claude-first-restore').onclick = () => void saveFirstMessages(true);
   if (nm('manager-new-runtime')) nm('manager-new-runtime').onchange = () => void newManagerRuntime();
   if (nm('opencode-new-model')) nm('opencode-new-model').onchange = () => fillOpenCodeModels(nm('opencode-new-model'),nm('opencode-new-variant'),state.ocLaunchCatalog);
   for (const id of ['claude-new-model','claude-new-effort']) if (nm(id)) nm(id).onchange = nm(id).oninput = e => { if (e.target.dataset) e.target.dataset.chosen = '1'; };
@@ -1460,7 +1465,8 @@ function newManagerStatus(text, error = false) {
   node.textContent = text || ''; if (node.dataset) node.dataset.state = error ? 'error' : 'info';
 }
 function saveLaunch(launch) {
-  try { if (launch) ls.set(K.claudeLaunch, JSON.stringify({uuid:launch.uuid,name:launch.name,started:launch.started,phase:launch.phase}));
+  try { if (launch) ls.set(K.claudeLaunch, JSON.stringify({uuid:launch.uuid,name:launch.name,started:launch.started,phase:launch.phase,
+    ...(typeof launch.opening === 'string' ? {opening:launch.opening} : {})}));
     else ls.del(K.claudeLaunch); } catch (_) { /* cosmetic resume only; the inventory still shows the row */ }
 }
 function restoreLaunch() {
@@ -1468,7 +1474,7 @@ function restoreLaunch() {
     const saved = JSON.parse(ls.get(K.claudeLaunch, 'null'));
     if (saved && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(saved.uuid || '') &&
         typeof saved.name === 'string' && saved.phase === 'waiting' && Date.now() - saved.started < 15 * 60 * 1000)
-      state.claudeLaunch = {...saved};
+      state.claudeLaunch = {...saved, ...(typeof saved.opening === 'string' ? {} : {opening:undefined})};
     else if (saved) saveLaunch(null);
   } catch (_) { saveLaunch(null); }
 }
@@ -1482,13 +1488,16 @@ function renderNewManager() {
   const launching = nm('manager-new-runtime')?.value === 'opencode' ? state.ocLaunching : state.claudeLaunch?.phase === 'launching';
   if (nm('claude-new-manager')) nm('claude-new-manager').disabled = state.claudeLaunch?.phase === 'launching';
   if (nm('claude-new-launch')) nm('claude-new-launch').disabled = launching || !!state.sending || !!state.refineAbort;
+  if (nm('claude-new-sub')) nm('claude-new-sub').disabled = state.claudeLaunch?.phase === 'launching';
+  if (nm('claude-new-sub-send')) nm('claude-new-sub-send').disabled = launching || !!state.sending || !!state.refineAbort;
 }
 async function openNewManager() {
   const form = nm('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
   form.hidden = false;
   const busy = isClaudeManager() && state.claudeManager?.liveState ? claudeBusy(state.claudeManager.liveState) : '';
   newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; the new Manager is a separate conversation.' :
-    'A fresh conversation with today’s Manager prompt. The current Manager keeps running untouched; nothing is sent.');
+    'A fresh conversation with today’s Manager prompt; its first message goes out when it is ready. The current Manager keeps running untouched.');
+  void loadFirstMessages(true).catch(e => newManagerStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.', true));
   try {
     const d = await claudeRequest('/api/claude/launch-defaults');
     if (!nm('claude-new-name').value) nm('claude-new-name').value = typeof d.name === 'string' ? d.name : '';
@@ -1521,28 +1530,30 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop New Manager OpenCode runtime persists the launch intent and server-clock ses id before one create; real catalog model/variant and installed persona are explicit, no opening turn, and lost replies only query the same launch.,
+//   comment=Desktop New Manager OpenCode runtime persists the launch intent (and its first message, if any) and server-clock ses id before one create; real catalog model/variant and installed persona are explicit, and lost replies only query the same launch. given = {name, opening} from ↳ Sub-session.,
 // ]
-async function launchOpenCodeManager() {
-  if (state.ocLaunching) return;
+async function launchOpenCodeManager(given={}) {
+  if (state.ocLaunching) return false;
   state.ocLaunching=true; renderNewManager();
   try {
-    const name=String(nm('claude-new-name').value || '').trim();
+    const name=String(given.name ?? nm('claude-new-name').value ?? '').trim();
     if (!name) throw new Error('Type a name first');
     const model=selectedOpenCodeModel(nm('opencode-new-model'),nm('opencode-new-variant'));
+    const opening=given.opening ?? await newManagerOpening(name);
     const record=await openCodeManagerApi().begin('launch',{name,agent:nm('opencode-new-agent').value,model},
-      {launchSelection:ls.get(K.managerTarget),launchRevision:state.targetRevision,launchPage:state.pageEpoch});
+      {launchSelection:ls.get(K.managerTarget),launchRevision:state.targetRevision,launchPage:state.pageEpoch,...(opening ? {opening} : {})});
     const result=await openCodeManagerApi().execute(record);
-    newManagerStatus('OpenCode '+name+' · '+(result.receipt?.state || 'uncertain')+' · nothing sent');
+    newManagerStatus('OpenCode '+name+' · '+(result.receipt?.state || 'uncertain')+(opening ? ' · its first message goes out once it is selected' : ' · nothing sent'));
     await adoptOpenCodeLaunch(result);
-  } catch (e) { newManagerStatus('OpenCode launch: '+e.message+' · saved intents are query-only; current target and draft kept',true); }
+    return true;
+  } catch (e) { newManagerStatus('OpenCode launch: '+e.message+' · saved intents are query-only; current target and draft kept',true); return false; }
   finally { state.ocLaunching=false; renderTarget(); }
 }
 // @beacon[
 //   id=opc-pane@adoptOpenCodeLaunch,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Query-only desktop launch recovery adopts the exact created native session if no newer selection token/revision won, including across reloads; never repeats create or starts an opening turn, and selecting another Manager preserves that choice.,
+//   comment=Query-only desktop launch recovery adopts the exact created native session if no newer selection token/revision won, including across reloads; never repeats create, sends the launch's saved first message once after the adoption is recorded, and selecting another Manager preserves that choice.,
 // ]
 async function adoptOpenCodeLaunch(given=null) {
   if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
@@ -1562,7 +1573,9 @@ async function adoptOpenCodeLaunch(given=null) {
     api.save({...record,adopted:true});
     if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden=true;
     notifySessions({type:'browse-opencode',sessionId:record.nativeId});
-    status('OpenCode Manager '+record.intent.name+' created and selected · no opening turn; your draft is kept','ok');
+    const opening=typeof record.opening === 'string' && record.opening.trim() ? record.opening : null;
+    status('OpenCode Manager '+record.intent.name+' created and selected · '+(opening ? 'sending its first message' : 'no opening turn')+'; your draft is kept','ok');
+    if (opening) void sendOpeningOpenCode(record.nativeId,opening);
   }
   } catch (e) { newManagerStatus('OpenCode launch observation: '+e.message+' · no intent repeated',true); }
   finally { state.ocAdopting=false; }
@@ -1571,18 +1584,21 @@ async function adoptOpenCodeLaunch(given=null) {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing New Manager form dispatches its explicit runtime: native Claude keeps its caller-UUID host launch/adoption; OpenCode uses a persisted catalog-backed native creation intent. Current Managers remain untouched and neither path sends an opening turn.,
+//   comment=The existing New Manager form dispatches its explicit runtime: native Claude keeps its caller-UUID host launch/adoption; OpenCode uses a persisted catalog-backed native creation intent. Each launch carries its first message (the saved default, or ↳ Sub-session's text via given = {name, opening}), sent once it is adopted; current Managers remain untouched.,
 // ]
-async function launchNewManager() {
-  if (nm('manager-new-runtime')?.value === 'opencode') return launchOpenCodeManager();
-  if (state.claudeLaunch?.phase === 'launching') return;
+async function launchNewManager(given={}) {
+  if (nm('manager-new-runtime')?.value === 'opencode') return launchOpenCodeManager(given);
+  if (state.claudeLaunch?.phase === 'launching') return false;
   // Free entry: any model the host's own launch rule accepts (a new release needs no pane change).
-  const name = String(nm('claude-new-name').value || '').trim(), model = String(nm('claude-new-model').value || '').trim() || 'claude-opus-5-5',
+  const name = String(given.name ?? nm('claude-new-name').value ?? '').trim(), model = String(nm('claude-new-model').value || '').trim() || 'claude-opus-5-5',
     effort = nm('claude-new-effort').value || 'high';
-  if (!name) return newManagerStatus('Type a name first, e.g. Manager-Session-183.', true);
-  if (!globalThis.crypto?.randomUUID) return newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true);
+  if (!name) { newManagerStatus('Type a name first, e.g. Manager-Session-183.', true); return false; }
+  if (!globalThis.crypto?.randomUUID) { newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true); return false; }
   const launch = {uuid:crypto.randomUUID(), name, model, effort, phase:'launching', started:Date.now()};
-  state.claudeLaunch = launch; saveLaunch(launch); renderNewManager();
+  state.claudeLaunch = launch; renderNewManager();
+  const opening = given.opening ?? await newManagerOpening(name);
+  if (opening) launch.opening = opening;
+  saveLaunch(launch);
   const previous = isClaudeManager() ? state.claudeTarget.title : null;
   newManagerStatus('Launching '+name+' …'+(previous ? ' '+previous+' keeps running untouched.' : ''));
   try {
@@ -1591,7 +1607,7 @@ async function launchNewManager() {
     if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
     launch.phase = 'waiting';
     newManagerStatus(name+' launched'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+
-      ' · starting up; it becomes the Send target automatically when ready. Your draft is kept; nothing was sent.');
+      ' · starting up; it becomes the Send target automatically when ready'+(opening ? ' and its first message goes out then' : '')+'. Your draft is kept.');
   } catch (e) {
     if (e.status === 502 || e.name === 'AbortError') {
       // The request may be with the host already; the browser UUID makes a repeat harmless.
@@ -1606,6 +1622,124 @@ async function launchNewManager() {
   notifySessions({type:'host-launch'});
   renderTarget();
   if (launch.phase === 'waiting') void adoptLaunchedManager();
+  return launch.phase === 'waiting';
+}
+// The order's helpers (manager-order.js): the sessions frame's copy, which also lists the Managers.
+function managerOrder() {
+  try { return $('claude-sessions-frame')?.contentWindow?.opcManagerOrder || globalThis.opcManagerOrder || null; }
+  catch (_) { return globalThis.opcManagerOrder || null; }
+}
+// Dan's default first messages (GET/POST /api/claude/first-messages): one saved copy for desktop and phone, read
+// fresh for every launch (the last good copy if that read fails); fill puts them in the form's editor.
+async function loadFirstMessages(fill = false) {
+  let data;
+  try { data = await claudeRequest('/api/claude/first-messages'); }
+  catch (e) { if (state.firstMessages && !fill) return state.firstMessages; throw e; }
+  if (typeof data?.manager !== 'string' || typeof data.subSession !== 'string') throw new Error('first-message reply schema invalid');
+  state.firstMessages = data;
+  if (fill && nm('claude-first-manager')) nm('claude-first-manager').value = data.manager;
+  if (fill && nm('claude-first-sub')) nm('claude-first-sub').value = data.subSession;
+  return data;
+}
+async function saveFirstMessages(restore) {
+  try {
+    const body = restore ? {manager:'', subSession:''} : {manager:nm('claude-first-manager').value, subSession:nm('claude-first-sub').value};
+    const data = await claudeRequest('/api/claude/first-messages', {schemaVersion:1, backend:'claude', ...body});
+    if (typeof data?.manager !== 'string' || typeof data.subSession !== 'string') throw new Error('first-message reply schema invalid');
+    state.firstMessages = data; nm('claude-first-manager').value = data.manager; nm('claude-first-sub').value = data.subSession;
+    newManagerStatus(restore ? 'Default first messages restored.' : 'Default first messages saved, for the desktop and the phone.');
+  } catch (e) { newManagerStatus('Default first messages not saved: '+e.message, true); }
+}
+// A ＋ New Manager launch's first message: the saved default with its number filled in, unless the form's
+// checkbox is off. Unavailable: the launch goes ahead without one, and says so.
+async function newManagerOpening(name) {
+  if (nm('claude-new-opening')?.checked === false) return null;
+  try {
+    const order = managerOrder(); if (!order?.opening) throw new Error('manager-order.js is not loaded');
+    const text = order.opening((await loadFirstMessages()).manager, name);
+    return text.trim() ? text : null;
+  } catch (e) { newManagerStatus('First message unavailable ('+e.message+'); '+name+' starts without one.', true); return null; }
+}
+// @beacon[
+//   id=opc-pane@openNewSub,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason; reopening keeps Dan's text for the same name.,
+// ]
+async function openNewSub() {
+  const form = nm('claude-new-sub-form'); if (!form || state.backend !== 'claude') return;
+  let names = [];
+  try { names = $('claude-sessions-frame')?.contentWindow?.opcSidebar?.managerNames?.() || []; } catch (_) { /* no list yet */ }
+  const next = managerOrder()?.nextSub?.(names);
+  form.hidden = false;
+  if (!next) {
+    nm('claude-new-sub-title').textContent = 'New sub-session'; form.dataset.name = '';
+    return newManagerStatus(names.some(n => managerOrder()?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
+      'No numbered Manager-Session in the list yet: nothing to start a sub-session of.', true);
+  }
+  nm('claude-new-sub-title').textContent = 'Sub-session '+next.id+' of '+next.parent;
+  const box = nm('claude-new-sub-text');
+  if (form.dataset.name !== next.name || !box.value.trim()) {
+    try { box.value = managerOrder().opening((await loadFirstMessages()).subSession, next.name); }
+    catch (e) { return newManagerStatus('Sub-session first message unavailable: '+e.message, true); }
+  }
+  form.dataset.name = next.name;
+  newManagerStatus('Add the reason at the end, then Send: it starts '+next.name+' and sends this as its first message.');
+  box.focus?.(); try { box.setSelectionRange(box.value.length, box.value.length); } catch (_) { /* focus is enough */ }
+}
+async function launchNewSub() {
+  const form = nm('claude-new-sub-form'), name = form?.dataset?.name, text = nm('claude-new-sub-text')?.value || '';
+  if (!name) return newManagerStatus('Open ↳ Sub-session again: no sub-session is named yet.', true);
+  if (!text.trim()) return newManagerStatus('The first message is empty; nothing was started.', true);
+  if (await launchNewManager({name, opening:text})) { form.hidden = true; nm('claude-new-sub-text').value = ''; form.dataset.name = ''; }
+}
+// A first message that could not go out: in an empty draft, for a deliberate Send; a draft of Dan's is never touched.
+function openingNotSent(text, why) {
+  const box = $('transcript'), placed = !box.value.trim();
+  if (placed) { box.value = text; draftChanged(); saveDraft(); }
+  status('First message not sent: '+why+(placed ? ' · it is in the text box: press Send' : ' · your draft is kept (the first message is not in it)'),'err');
+}
+// @beacon[
+//   id=opc-pane@sendOpening,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The first message of a ＋ New Manager / ↳ Sub-session launch: one journaled host Send of the given text (never the draft) to the Claude Manager just adopted; its replay ACK clears, copies and records nothing, an uncertain reply is query-only and a refusal hands the text to an empty draft.,
+// ]
+async function sendOpening(t, text) {
+  if (!isClaudeManager(t) || state.sending || state.refineAbort || state.claudeControlSending || state.claudeJournalError || pendingConversationSend(t))
+    return openingNotSent(text, 'the Manager was not free for it');
+  state.sending = true; renderTarget();
+  let op;
+  try {
+    op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:text,submitted:text.trim(),at:Date.now(),
+      frozen:freezeRefineTarget(),acknowledged:false,uncertain:true,opening:true,handledAck:true};
+    saveClaudeJournal(K.claudeSend,op); state.claudeSend = op;
+    const result = await claudeRequest('/api/claude/send',{...claudeIdentity(t),messageUuid:op.messageUuid,original:op.original,submitted:op.submitted});
+    applyClaudeSendReceipt(op,result);
+    status('First message sent to '+t.title+' · '+(op.acknowledged ? 'exact replay acknowledged' : op.receipt?.durable ? 'durably accepted' :
+      'acceptance uncertain; querying same UUID only'),op.receipt?.durable ? 'ok' : 'err',op.acknowledged ? null : 'send:'+op.messageUuid);
+  } catch (e) {
+    if (op) {
+      op.refused = [400,403,404,405,409,413].includes(e.status); op.uncertain = !op.refused; op.error = e.message;
+      op.note = op.refused ? 'server refused the first message' : 'response uncertain; querying same UUID only, never resend';
+      try { saveClaudeJournal(K.claudeSend,op); } catch (_) { /* the visible status says what happened */ }
+    }
+    if (!op || op.refused) openingNotSent(text, e.message);
+    else status('First message uncertain: '+e.message+' · querying its receipt only, never resent','err','send:'+op.messageUuid);
+  } finally { state.sending = false; renderTarget(); }
+}
+// The same for a new OpenCode Manager: one journaled intent, executed once; its ACK clears nothing.
+async function sendOpeningOpenCode(sessionId, text) {
+  const api = openCodeManagerApi(), target = state.ocManagerTarget;
+  if (target?.sessionId !== sessionId || state.sending || state.refineAbort) return openingNotSent(text, 'the new Manager was not the free Send target');
+  state.sending = true; renderTarget();
+  try {
+    const record = await api.begin('send',{target,original:text,submitted:text.trim(),delivery:'steer'},{opening:true,handledAck:true});
+    const result = await api.execute(record);
+    status('First message '+(api.acknowledged(result) ? 'delivered' : (result.receipt?.state || 'uncertain')+' · querying this id only, never resent'),
+      api.acknowledged(result) ? 'ok' : 'info','opencode:'+result.operationId);
+  } catch (e) { openingNotSent(text, e.message); }
+  finally { state.sending = false; renderTarget(); }
 }
 async function launchedManagerRow(uuid) {
   const seen = new Set(); let cursor = null;
@@ -1624,7 +1758,7 @@ async function launchedManagerRow(uuid) {
 //   id=opc-pane@adoptLaunchedManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Selects a pane-launched Manager as the Send target once its row is ready, through the ordinary validated target path; Dan choosing another target first cancels it, and a failed launch shows the host's own reason.,
+//   comment=Selects a pane-launched Manager as the Send target once its row is ready, through the ordinary validated target path, then sends the launch's first message once (sendOpening); Dan choosing another target first cancels both, and a failed launch shows the host's own reason.,
 // ]
 async function adoptLaunchedManager() {
   const launch = state.claudeLaunch;
@@ -1652,12 +1786,14 @@ async function adoptLaunchedManager() {
     if (!isClaudeManager(target) || target.uuid !== launch.uuid) return;
     const previous = isClaudeManager() && state.claudeTarget.uuid !== launch.uuid ? state.claudeTarget.title : null;
     await acceptClaudeTarget(target.targetRef, state.targetRevision, () => state.claudeLaunch === launch);
+    // Forgotten before its first message goes out: a reload from here on never sends it a second time.
     state.claudeLaunch = null; saveLaunch(null);
     status('Ready: sending to '+launch.name+(previous ? ' · '+previous+' keeps running and stays in the list' : ''),'ok');
-    newManagerStatus(launch.name+' is ready and selected for Send.');
+    newManagerStatus(launch.name+' is ready and selected for Send'+(launch.opening ? '; its first message is going out.' : '.'));
     if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
     if (nm('claude-new-name')) nm('claude-new-name').value = '';
     notifySessions({type:'browse-session', uuid:launch.uuid});
+    if (launch.opening && state.claudeTarget?.uuid === launch.uuid) void sendOpening(state.claudeTarget, launch.opening);
   } catch (e) { launch.lastError = e.message; /* the next poll tries again; nothing launched or sent */ }
   finally { launch.adopting = false; renderTarget(); }
 }
@@ -2712,6 +2848,8 @@ controlClaude = paneActivity('control', controlClaude);
 controlOpenCodeManager = paneActivity('control', controlOpenCodeManager);
 recheckClaudeSettings = paneActivity('control', recheckClaudeSettings);
 launchNewManager = paneActivity('launch', launchNewManager);
+sendOpening = paneActivity('send', sendOpening);
+sendOpeningOpenCode = paneActivity('send', sendOpeningOpenCode);
 resolveClaudeIncident = paneActivity('resolve', resolveClaudeIncident);
 
 async function main() {

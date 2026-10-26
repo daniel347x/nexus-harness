@@ -139,6 +139,82 @@ class SessionNames:
             return name
 
 
+FIRST_MESSAGES_PATH = NAMES_PATH.with_name('first-messages.json')
+FIRST_MESSAGE_LIMIT = 16 * 1024
+_OPENER = ("Greetings! Please node.read the description of this Anchor Dock:\n\n"
+           "🛰️ MANAGER SESSIONS — the human side of the Program Conductor Toolkit: managing conductor programs from "
+           "beside them + every conversation where no worker is spun off adee3c89-5cf4-4c77-8887-a7c08b28f5cf\n\n"
+           "... That description is basically a skill, and it gives pretty good instructions of what to do. So could you "
+           "just follow those instructions once you read them? Thanks.\n\n")
+# Dan's own opener. The browser fills {N} (the Manager-Session number), {letter} and {name}
+# (static/manager-order.js opening); Dan appends the reason after the sub-session's last line.
+DEFAULT_FIRST_MESSAGES = {
+    'manager': _OPENER + "And once you're done absorbing all that, then this is going to be Manager-Session-{N}.",
+    'subSession': (_OPENER + "And once you're done absorbing all that, then this is going to be sub-session {N}-{letter} "
+                   "of Manager-Session-{N}. You are a sub-session: read [ap:M8T0EO] first and follow it. Start it with "
+                   "`oc.sh session sub --parent {N} --letter {letter}` (and a `--topic` of a few words from the reason "
+                   "below); if that letter is taken, leave `--letter` off and tell me the one it picked.\n\n"
+                   "Reason for this sub-session: "),
+}
+
+
+# @beacon[
+#   id=opc-pane@FirstMessages,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The editable default first messages (new Manager, new sub-session) that ＋ New Manager and ↳ New sub-session send: Dan's saved text in one owner-only file beside session-names.json, else the built-in defaults; empty restores a default. Desktop and phone share it.,
+# ]
+class FirstMessages:
+    """Dan's saved first-message templates, shared by every pane page (desktop and phone)."""
+
+    KINDS = tuple(DEFAULT_FIRST_MESSAGES)
+
+    def __init__(self, path=FIRST_MESSAGES_PATH):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+
+    def _saved(self):
+        try:
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+        saved = data.get('messages') if isinstance(data, dict) else None
+        return {k: v for k, v in (saved or {}).items() if k in self.KINDS and isinstance(v, str) and v.strip()}
+
+    def get(self):
+        """{manager, subSession, defaults, custom}: the text each launch sends, the built-ins, which are Dan's own."""
+        with self.lock:
+            saved = self._saved()
+        return {**{k: saved.get(k, DEFAULT_FIRST_MESSAGES[k]) for k in self.KINDS},
+                'defaults': dict(DEFAULT_FIRST_MESSAGES), 'custom': {k: k in saved for k in self.KINDS}}
+
+    def set(self, changes):
+        """Save the given kinds; an empty (or default) text restores that kind's built-in default."""
+        if not isinstance(changes, dict) or not changes or set(changes) - set(self.KINDS):
+            raise ValueError('first messages are manager and/or subSession')
+        for text in changes.values():
+            if not isinstance(text, str) or len(text) > FIRST_MESSAGE_LIMIT:
+                raise ValueError(f'a first message is text of at most {FIRST_MESSAGE_LIMIT} characters')
+        with self.lock:
+            saved = self._saved()
+            for kind, text in changes.items():
+                if text.strip() and text != DEFAULT_FIRST_MESSAGES[kind]:
+                    saved[kind] = text
+                else:
+                    saved.pop(kind, None)
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            body = json.dumps({'schemaVersion': 1, 'messages': saved}, ensure_ascii=False, indent=1).encode('utf-8')
+            fd, temp = tempfile.mkstemp(prefix='.first-messages-', dir=str(self.path.parent))
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, body)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temp, self.path)
+        return self.get()
+
+
 def apply_names(rows, names):
     """Show each primary inventory row by its chosen name, when it has one (display only).
 

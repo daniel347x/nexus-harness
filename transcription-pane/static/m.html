@@ -37,7 +37,8 @@
             <div class="m-bar">
               <nav aria-label="Managers"><div id="m-managers"></div></nav>
               <button id="m-first" type="button" aria-pressed="false" aria-label="First message" title="⤒ First: show this conversation's very first message and the ones after it (one page; ↓ Latest returns to the newest)">⤒</button>
-              <button id="m-new" type="button" aria-expanded="false" aria-controls="m-new-form" aria-label="New Manager" title="New Manager: start a fresh, named Manager conversation and select it. The current Manager keeps running; nothing is sent."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>
+              <button id="m-new" type="button" aria-expanded="false" aria-controls="m-new-form" aria-label="New Manager" title="New Manager: start a fresh, named Manager conversation and select it; its default first message goes out as soon as it is ready. The current Manager keeps running."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>
+              <button id="m-new-sub" type="button" aria-expanded="false" aria-controls="m-sub-form" aria-label="New sub-session" title="New sub-session of the newest Manager-Session (the next letter): its first message, with room for the reason, then Send starts it">↳</button>
               <button id="m-chat-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize chat" title="Maximize chat"></button>
               <form id="m-new-form" aria-label="New Manager" hidden>
                 <div class="m-new-head"><strong>New Manager</strong><button id="m-new-close" type="button" class="m-small">Close</button></div>
@@ -64,8 +65,26 @@
                     <div id="m-new-mcp" class="m-new-hint"></div>
                   </div>
                 </details>
+                <label class="m-check"><input id="m-new-opening" type="checkbox" checked> Send its first message when it is ready</label>
+                <details id="m-first-messages">
+                  <summary>Default first messages</summary>
+                  <div class="m-new-fields">
+                    <label for="m-first-manager">New Manager</label>
+                    <textarea id="m-first-manager" rows="5" spellcheck="false"></textarea>
+                    <label for="m-first-sub">New sub-session</label>
+                    <textarea id="m-first-sub" rows="5" spellcheck="false"></textarea>
+                    <div class="m-new-hint">{N} is the Manager-Session number, {letter} the sub-session letter, {name} the whole name. One saved copy for the phone and the desktop; an empty box saves as the built-in default.</div>
+                    <div class="m-first-actions"><button id="m-first-save" type="button">Save</button><button id="m-first-restore" type="button">Restore defaults</button></div>
+                  </div>
+                </details>
                 <button id="m-new-start" type="submit">Start</button>
                 <div id="m-new-status" role="status"></div>
+              </form>
+              <form id="m-sub-form" aria-label="New sub-session" hidden>
+                <div class="m-new-head"><strong id="m-sub-title">New sub-session</strong><button id="m-sub-close" type="button" class="m-small">Close</button></div>
+                <textarea id="m-sub-text" rows="8" spellcheck="true" aria-label="The sub-session's first message: add the reason at the end"></textarea>
+                <button id="m-sub-send" type="submit">Send</button>
+                <div id="m-sub-status" role="status"></div>
               </form>
             </div>
             <div class="m-lines"><span id="m-list-status" role="status">Loading Managers…</span><span id="m-state" role="status"></span><span id="m-read-status" role="status"></span></div>

@@ -1380,9 +1380,12 @@
     const reconnectsBefore=phoneFixture.reconnects.length,defaultsReads=()=>phoneFixture.requests.filter(([u])=>u==='/api/claude/launch-defaults').length;
     // A launch adopted while a list read was already running is picked up by the next read.
     const settleLaunch=async()=>{await until(()=>api.state.launch?.phase!=='launching'&&!api.state.listBusy);if(api.state.launch)await api.loadManagers();};
-    check('＋ sits at the right end of the Manager row beside maximize, the chips keeping the space to its left ['+[rect(nav).width,rect(plus).width,rect(bar).width].join('; ')+']',
-      [...bar.children].map(n=>n.id||n.tagName).join('|')==='NAV|m-first|m-new|m-chat-max|m-new-form'&&rect(plus).width>=34&&rect(nav).right<=rect(el('first')).left&&
-      rect(plus).right<=rect(el('chat-max')).left&&rect(nav).width>rect(bar).width*.6&&form.hidden&&plus.getAttribute('aria-label')==='New Manager');
+    // ↳ New sub-session sits between ＋ and maximize; the chips keep at least half the row (the newest primary is the
+    // leftmost chip, so the one Dan wants is always in view).
+    check('＋ and ↳ sit at the right end of the Manager row beside maximize, the chips keeping the space to their left ['+[rect(nav).width,rect(plus).width,rect(el('new-sub')).width,rect(bar).width].join('; ')+']',
+      [...bar.children].map(n=>n.id||n.tagName).join('|')==='NAV|m-first|m-new|m-new-sub|m-chat-max|m-new-form|m-sub-form'&&rect(plus).width>=34&&rect(el('new-sub')).width>=34&&
+      rect(nav).right<=rect(el('first')).left&&rect(plus).right<=rect(el('new-sub')).left&&rect(el('new-sub')).right<=rect(el('chat-max')).left&&
+      rect(nav).width>rect(bar).width*.5&&form.hidden&&el('sub-form').hidden&&plus.getAttribute('aria-label')==='New Manager'&&el('new-sub').getAttribute('aria-label')==='New sub-session');
     edit('My first message for the new Manager.');box.blur();
     await click('new',()=>el('new-name').value==='Manager-Session-186');
     check('tapping ＋ opens the phone form pre-filled from the desktop’s launch defaults, model and thinking folded away, no keyboard',

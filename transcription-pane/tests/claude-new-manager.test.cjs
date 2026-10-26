@@ -2,7 +2,9 @@
 // Real app.js in the offline VM; inert transport; no process, socket, port or inference.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const {pane} = require('./pane-fixture.cjs');
+const ORDER = fs.readFileSync(path.join(__dirname, '../static/manager-order.js'), 'utf8');
 const ref = c => c.repeat(32);
 const OLD = '11111111-1111-4111-8111-111111111111';
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -14,12 +16,17 @@ function oldTarget() {
     cwd:'/w',executionId:'cc-'+OLD,generation:3,role:'Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
 }
 
-function setup({launchError = null, ready = true} = {}) {
+function setup({launchError = null, ready = true, managerNames = [], order = true} = {}) {
   const f = pane();
+  // The sessions frame's manager-order.js and its Manager list (opcSidebar.managerNames), as on the real page.
+  if (order) vm.runInContext(ORDER, f.ctx);
+  vm.runInContext('Object.assign(this.api,{openNewSub,launchNewSub,saveFirstMessages})', f.ctx);
   f.api.state.backend = 'claude';
   f.api.state.claudeTarget = oldTarget();
-  const server = {calls: [], launched: null, ready, launchError, posted: []};
-  f.el('claude-sessions-frame').contentWindow = {postMessage: message => server.posted.push(message)};
+  const server = {calls: [], launched: null, ready, launchError, posted: [], sends: [],
+    messages: {manager: 'Greetings · this is going to be Manager-Session-{N}.', subSession: 'Greetings · sub-session {N}-{letter} of Manager-Session-{N}.\n\nReason for this sub-session: '}};
+  f.el('claude-sessions-frame').contentWindow = {postMessage: message => server.posted.push(message),
+    opcManagerOrder: order ? f.ctx.opcManagerOrder : undefined, opcSidebar: {managerNames: () => managerNames}};
   const info = () => ({schemaVersion:1,backend:'claude',targetRef:ref('N'),storeRef:ref('s'),sessionRef:ref('a'),scopeRef:ref('b'),
     leafRef:ref('c'),fileEpoch:ref('d'),uuid:server.launched,leafUuid:null,scope:'main',title:server.name,source:'host',
     executionId:'cc-'+server.launched,generation:1,role:'Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
@@ -28,6 +35,17 @@ function setup({launchError = null, ready = true} = {}) {
     server.calls.push({url, body});
     if (url === '/api/claude/launch-defaults')
       return response({schemaVersion:1,backend:'claude',name:'Manager-Session-183',model:'claude-opus-5-5',effort:'high'});
+    if (url === '/api/claude/first-messages') {
+      if (body) for (const k of ['manager','subSession']) if (k in body) server.messages[k] = body[k] || 'default '+k;
+      return response({schemaVersion:1,backend:'claude',...server.messages,defaults:{},custom:{}});
+    }
+    if (url === '/api/claude/send') {
+      server.sends.push(body);
+      const t = info();
+      return response({schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation,uuid:t.uuid,
+        status:'accepted',receipt:{execution_id:t.executionId,generation:t.generation,message_uuid:body.messageUuid,original:body.original,
+          submitted:body.submitted,durable:true,acknowledged:true}});
+    }
     if (url === '/api/claude/launch-manager') {
       if (server.launchError) return response({error: server.launchError}, 409);
       server.launched = body.nativeUuid; server.name = body.name;
@@ -69,10 +87,68 @@ test('New Manager launches one named conversation and selects it once ready; the
   assert.equal(f.api.isClaudeManager(), true);
   assert.equal(f.api.state.claudeLaunch, null);
   assert.equal(f.box.value, 'my unsent dictation');  // the draft is never touched
-  // Nothing went to the old Manager: no Send, control or reconnect at all.
-  assert.ok(!server.calls.some(c => /\/api\/claude\/(send|control|reconnect)/.test(c.url)));
+  // Nothing went to the old Manager (no control or reconnect at all); the new one got its first message, once: the
+  // saved default with its number filled in, never the draft, and its ACK neither clears nor copies anything.
+  assert.ok(!server.calls.some(c => /\/api\/claude\/(control|reconnect)/.test(c.url)));
+  assert.equal(server.sends.length, 1);
+  assert.deepEqual([server.sends[0].executionId, server.sends[0].original, server.sends[0].submitted],
+    ['cc-'+post.nativeUuid, 'Greetings · this is going to be Manager-Session-183.', 'Greetings · this is going to be Manager-Session-183.']);
+  assert.equal(f.api.state.claudeSend.opening, true);
+  assert.equal(f.api.state.claudeSend.acknowledged, true);
+  assert.equal(f.box.value, 'my unsent dictation');
+  assert.deepEqual(f.copies, []);
+  assert.match(f.el('status').textContent, /First message sent to Manager-Session-183/);
   assert.deepEqual(server.posted.map(m => m.type), ['host-launch', 'browse-session']);
   assert.equal(server.posted[1].uuid, post.nativeUuid);
+});
+
+test('with its checkbox off New Manager sends nothing; without manager-order.js it launches anyway and says so', async () => {
+  for (const variant of ['unticked', 'no-order']) {
+    const {f, server} = setup({order: variant !== 'no-order'});
+    f.el('claude-new-name').value = 'Manager-Session-184';
+    if (variant === 'unticked') f.el('claude-new-opening').checked = false;
+    await f.api.launchNewManager();
+    await settle();
+    assert.equal(f.api.state.claudeTarget.title, 'Manager-Session-184', variant);
+    assert.equal(server.sends.length, 0, variant);
+    assert.ok(!server.calls.some(c => c.url === '/api/claude/first-messages'), variant);
+  }
+});
+
+test('↳ Sub-session names the newest primary’s next letter, fills the saved default and sends the edited text as the first message', async () => {
+  const {f, server} = setup({managerNames: [['Manager-Session-219', 'x'], ['Manager-Session-219-a'], ['Manager-Session-219-c'], [null, 'Manager-Session-218-f']]});
+  await f.api.openNewSub();
+  assert.equal(f.el('claude-new-sub-form').hidden, false);
+  assert.equal(f.el('claude-new-sub-title').textContent, 'Sub-session 219-d of Manager-Session-219');
+  assert.equal(f.el('claude-new-sub-text').value, 'Greetings · sub-session 219-d of Manager-Session-219.\n\nReason for this sub-session: ');
+  f.el('claude-new-sub-text').value += 'check the test run';
+  await f.api.openNewSub();  // reopening keeps Dan's text for the same name
+  assert.match(f.el('claude-new-sub-text').value, /check the test run$/);
+  f.box.value = 'my unsent dictation';
+  await f.api.launchNewSub();
+  await settle();
+  const post = server.calls.find(c => c.url === '/api/claude/launch-manager').body;
+  assert.equal(post.name, 'Manager-Session-219-d');
+  assert.equal(f.el('claude-new-sub-form').hidden, true);
+  assert.equal(f.api.state.claudeTarget.title, 'Manager-Session-219-d');
+  assert.equal(server.sends.length, 1);
+  assert.equal(server.sends[0].original, 'Greetings · sub-session 219-d of Manager-Session-219.\n\nReason for this sub-session: check the test run');
+  assert.equal(f.box.value, 'my unsent dictation');
+});
+
+test('↳ Sub-session with no numbered Manager listed starts nothing; Save and Restore defaults write the shared copy', async () => {
+  const {f, server} = setup({managerNames: [[null, 'a4dfde44-748a-488c-9f8c-d46bad861f04']]});
+  await f.api.openNewSub();
+  assert.match(f.el('claude-new-status').textContent, /No numbered Manager-Session in the list yet/);
+  await f.api.launchNewSub();
+  assert.ok(!server.calls.some(c => c.url === '/api/claude/launch-manager'));
+  f.el('claude-first-manager').value = 'Hi {N}'; f.el('claude-first-sub').value = 'Sub {N}-{letter}';
+  await f.api.saveFirstMessages(false);
+  assert.deepEqual(server.calls.at(-1).body, {schemaVersion:1, backend:'claude', manager:'Hi {N}', subSession:'Sub {N}-{letter}'});
+  await f.api.saveFirstMessages(true);
+  assert.deepEqual(server.calls.at(-1).body, {schemaVersion:1, backend:'claude', manager:'', subSession:''});
+  assert.equal(f.el('claude-first-manager').value, 'default manager');
+  assert.match(f.el('claude-new-status').textContent, /restored/);
 });
 
 test('a launch still starting is selected on a later poll, and survives a reload', async () => {
