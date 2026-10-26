@@ -3302,7 +3302,9 @@
     function readAloud(event,part='text',text=event?.text) {
       if(!event || !speakable(event) || typeof text!=='string' || !text.trim())return;
       const session=state.session,oc=isOpenCode(session),thinking=part!=='text';
-      const label=session?.label || (oc?(session?.manager?'OpenCode Manager':session?.agent || 'OpenCode'):'Session');
+      const badge=!oc && session?ROLE_BADGE[realRole(session)]:null;
+      const label=(badge && !/^(History|Unknown host role)$/.test(badge)?badge:null) || (session?.label!=='Session'?session?.label:null) ||
+        (oc?(session?.manager?'OpenCode Manager':session?.agent || 'OpenCode'):'agent');
       const contextQuery=oc?{backend:'opencode',id:session.id}:ref(state.target)?{backend:'claude',targetRef:state.target}:null;
       opcReadAloud.open({doc,backend:oc?'opencode':'claude',conversation:(oc?session?.id:session?.uuid) || (oc?'opencode':'claude'),
         message:event.uuid,part,text,

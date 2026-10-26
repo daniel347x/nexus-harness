@@ -36,6 +36,9 @@ DEFAULTS = {
     # Neighbouring text sent as previous_text/next_text for an even voice across chunk seams; ElevenLabs bills
     # only `text` (its character-cost header counts it alone), so this costs nothing.
     "continuity_chars": 500, "cache_max_mb": 512,
+    # A short opening part: synthesis time grows with length (about 8.6 s for 786 characters, measured), so the first
+    # audio arrives sooner and the rest synthesizes while it plays. 0 keeps the widget's chunks unchanged.
+    "first_chunk_chars": 350,
 }
 MP3_BITRATE = {"mp3_22050_32": 32000, "mp3_24000_48": 48000, "mp3_44100_32": 32000, "mp3_44100_64": 64000,
                "mp3_44100_96": 96000, "mp3_44100_128": 128000, "mp3_44100_192": 192000}
@@ -92,6 +95,19 @@ def split_chunks(text, limit):
     return chunks
 
 
+def quick_start(chunks, first):
+    """Split a long first chunk at its last sentence end (or paragraph break) within `first` characters, so playback
+    can start on a short part; the remainder becomes the second part. Short or unbreakable openings stay as they are."""
+    if not first or not chunks or len(chunks[0]) <= first * 1.5:
+        return chunks
+    head = chunks[0]
+    window = head[:first]
+    cut = max(window.rfind(". "), window.rfind(".\n"), window.rfind("! "), window.rfind("? "), window.rfind("\n\n"))
+    if cut < first * 0.4:
+        return chunks
+    return [head[:cut + 1].strip(), head[cut + 1:].strip()] + chunks[1:]
+
+
 def check_key(key):
     """The item key the browser names a turn by: backend, conversation, message and part (text, or thinking:N)."""
     if (not isinstance(key, dict) or set(key) != {"backend", "conversation", "message", "part"}
@@ -141,6 +157,7 @@ class ReadAloudConfig:
                         raise ValueError("output_format must be an mp3_* format")
                     data["chunk_chars"] = min(9500, max(300, int(data["chunk_chars"])))
                     data["continuity_chars"] = min(2000, max(0, int(data["continuity_chars"])))
+                    data["first_chunk_chars"] = min(data["chunk_chars"], max(0, int(data["first_chunk_chars"])))
                     self._data, self._error = data, None
                 except (OSError, ValueError, TypeError) as e:
                     self._data, self._error = None, f"{self.path} is unreadable or incomplete ({e})"
@@ -305,7 +322,7 @@ class ReadAloudStore:
         except ReadAloudError:
             config = None  # the rewrite is kept anyway; its voice is chosen when ElevenLabs is set up
         ident = item_id(key)
-        chunks = split_chunks(text, (config or DEFAULTS)["chunk_chars"])
+        chunks = quick_start(split_chunks(text, (config or DEFAULTS)["chunk_chars"]), (config or DEFAULTS)["first_chunk_chars"])
         if not chunks:
             raise ReadAloudError(400, "schema", "nothing to read: the rewritten text has no words")
         now = self.clock()
