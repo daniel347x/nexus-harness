@@ -1633,8 +1633,9 @@ and read by ElevenLabs in a pop-over player.
   `POST /api/read-aloud/audio` (one part's MP3). A pane restart waits for the POSTs and for the page's `read-aloud`
   activity lease while a rewrite runs.
 - **Measured** (2026-10-26, a 2,946-character Manager reply with two Anchor Point handles, 20 KB of context, Opus 5.5
-  at medium): rewrite 9.0 s (~$0.10, cold cache); the first part synthesized 8.6 s later (786 characters; first parts
-  are now about 350); four parts, 2 min 32 s of audio; a replay's first part from the cache in 23 ms.
+  at medium): rewrite 9.0 s (~$0.10, cold cache); its 322-character first part synthesized in 4.5 s (a 786-character
+  one took 8.6 s), so the first audio about 13.5 s after the click, the next part ready long before the first ends;
+  2 min 32 s of audio in all; a replay's first part from the cache in 23 ms.
 - **Activation:** the guarded pane restart (`start.sh restart`, new routes), then a page reload, desktop and phone.
 
 ## Running it
