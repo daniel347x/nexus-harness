@@ -104,6 +104,19 @@ button:disabled { opacity: .5; cursor: default; }
 #m-new-status { font-size: 13px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
 #m-new-status:empty { display: none; }
 #m-new-status[data-error="true"] { color: #ffbdad; }
+/* ↳ New sub-session, beside ＋: the same green; its first-message box drops down like New Manager's form. */
+#m-new-sub { flex: 0 0 auto; width: 34px; height: 34px; padding: 0; border-radius: 9px; font-size: 19px; line-height: 1;
+  background: #173326; border-color: #3f9e6a; color: #9fe3bb; }
+#m-new-sub[aria-expanded="true"] { background: #1f4d37; color: #fff; }
+#m-sub-form { position: absolute; z-index: 12; top: calc(100% + 6px); right: 0; width: min(420px, 100%); display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px 12px; border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
+#m-sub-text, #m-first-messages textarea { resize: vertical; font-size: 15px; line-height: 1.35; }
+#m-sub-send { height: 44px; font-weight: 650; border-color: #3f9e6a; background: #1f4d37; }
+#m-sub-status, #m-first-messages .m-new-hint { font-size: 13px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
+#m-sub-status:empty { display: none; }
+#m-sub-status[data-error="true"] { color: #ffbdad; }
+#m-first-messages summary { padding: 3px 0; font-size: 13.5px; color: var(--dim); cursor: pointer; }
+.m-first-actions { display: flex; gap: 6px; }
 .m-lines { display: flex; flex-wrap: wrap; column-gap: 10px; font-size: 13px; line-height: 1.35; color: var(--dim); }
 .m-lines > :empty { display: none; }
 #m-state[data-busy="true"] { color: var(--running-text); }

@@ -307,8 +307,8 @@ session of the group, newest created first (`createdAt`: the transcript's first 
 time behind a **Show N more** at the bottom of that group. **Manager Sessions** alone is ordered by its names
 (`static/manager-order.js`, shared with the phone's chips): open Managers first (a live, Send-ready Claude Manager: the
 green dot; an OpenCode Manager has none, so it never counts as open), then by Manager-Session number, highest first,
-Claude Code and OpenCode together, each sub-session directly above its primary, the highest letter first
-(`218-c`, `218-b`, `218-a`, `218`). The number is read from the label, else the title, anywhere in the name
+Claude Code and OpenCode together, each primary followed by its sub-sessions, `a` first
+(`218`, `218-a`, `218-b`, `218-c`). The number is read from the label, else the title, anywhere in the name
 (`Manager Session 157-a Setup` counts); a name without one goes to the bottom of its block, newest first, as do two
 rows with the same name. The name only orders: it never makes a session a Manager. In the every-session view, the selected Manager's row and its expanded native subagents are pinned above the scrolling list; selecting a non-Manager session clears the pin. Line 1 of every row starts with the session's real
 **role word** (`displayRole`: Manager · Conductor · Lead seat · Quick worker · Helper · Worker ·
@@ -809,7 +809,8 @@ In the desktop **Managers · Claude / OpenCode** surface, or directly on the pho
 thinking variants) and the installed `manager` or `manager-gpt` persona. The chosen model is
 explicitly pinned; changing models never secretly changes persona. Native Claude remains the
 default runtime with its existing launch defaults. **Launch & select / Start** creates a named
-conversation in the existing `manager-sessions` workspace, with **no opening turn**. Its MCP
+conversation in the existing `manager-sessions` workspace; once it is selected, its first message
+goes out (*New Manager, way-out controls and honest refusals*). Its MCP
 connection status is information, not a launch gate or proof that a first turn has its tools ready.
 No CodeNomad tab, extension, PC visit or TUI is needed on the phone.
 
@@ -1013,6 +1014,25 @@ current behavior only.
   is never touched; the new one becomes the Send target when ready (Dan picking another target
   first wins) and the right pane shows it. A reload keeps watching for it. Names live in
   `~/.local/state/opencode-companion/transcription-pane/session-names.json` (display only).
+* **The first message.** Once the new Manager is the Send target, the pane sends it Dan's default
+  first message (his Manager Sessions opener, `Manager-Session-{N}` filled in from the name) as one
+  journaled Send, exactly as Send journals one (OpenCode: one journaled intent), never the draft; its
+  ACK clears, copies and records nothing. Picking another target first cancels it; a refusal puts
+  the text in an empty draft for a deliberate Send. Untick *send its first message* in the form to
+  launch without one. **Default first messages** (folded in the form; the phone's New Manager form
+  has the same) edits the two templates, one saved copy for desktop and phone (`GET`/`POST
+  /api/claude/first-messages`, `first-messages.json` beside `session-names.json`; an empty box or
+  **Restore defaults** returns to the built-in text): `{N}` is the Manager-Session number as written,
+  `{letter}` the sub-session letter, `{name}` the whole name.
+* **↳ Sub-session** (beside ＋ New Manager; on the phone the green ↳ beside ＋) starts the next
+  sub-session of the newest primary in Manager Sessions: its number is the highest listed, its
+  letter the one after the highest letter that number already has (`a` when none; a skipped letter
+  stays skipped; `static/manager-order.js` `nextSub`). It opens a box with the sub-session default
+  filled in (`sub-session 219-b of Manager-Session-219`, the [ap:M8T0EO] instruction and the
+  `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`; Dan adds
+  the reason and presses **Send**, which launches `Manager-Session-219-b` through New Manager's own
+  path (its runtime, model and thinking) and sends that text as its first message. The pane never
+  runs `oc.sh session sub` itself: the new sub-session does, per [ap:M8T0EO].
 * **Quota row** (desktop sidebar only, under ＋ New Manager, above the Show filter; `static/sessions-quota.js`,
   never loaded by `/m` or `/m-programs.html`): one small gauge per allotment window the phone's Context
   view shows (Claude five-hour `5h`, `wk`, `Fable`; every ChatGPT window), each a pie, short label and
@@ -2216,7 +2236,8 @@ need its own import. Do not clear site data to troubleshoot a Send.
 
 The page lists **Claude Code host-registered Managers**, live or sleeping, and genuine root
 **OpenCode Managers** in the desktop Manager Sessions' order (live Claude Managers first, then by Manager-Session
-number, highest first, each sub-session above its primary; *History page and API* above), and keeps refreshing. Other sessions (Conductors,
+number, highest first, each primary followed by its sub-sessions, so the newest primary is the leftmost chip; *History page
+and API* above), and keeps refreshing. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
 *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
 the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
@@ -2330,15 +2351,18 @@ offers no Apply. Close, Escape or a touch outside closes it; the draft and Sends
 
 **＋ New Manager** (the green ＋ at the right end of the Manager chips, beside maximize) is the
 desktop's New Manager at phone size, with **Native Claude | OpenCode** runtime choice. OpenCode
-offers catalog model/thinking/persona and no opening turn, entirely from `/m`. Native Claude's form
+offers catalog model/thinking/persona, entirely from `/m`. Native Claude's form
 is pre-filled from the same
 `GET /api/claude/launch-defaults`: the next `Manager-Session-NNN` name and Opus 5.5 / high, with
 model and thinking folded under *Model and thinking*. **Start** posts the desktop's exact
 `POST /api/claude/launch-manager` with a UUID the phone allocates (see *New Manager, way-out
 controls and honest refusals*). Both routes already sat behind the same origin policy as `/m`
-and its Send, so the server is unchanged. The current Manager keeps running and nothing is sent.
+and its Send. The current Manager keeps running and the draft is untouched.
 The new Manager is selected in the chip row as soon as the host lists it, before it has any
-message; if you chose another Manager meanwhile, your choice wins. Its state line reads *Getting
+message, and its first message (the desktop's, above) goes out as soon as it is ready; if you chose
+another Manager meanwhile, your choice wins and nothing is sent. **↳** beside ＋ is the desktop's
+↳ Sub-session: the next letter of the newest primary chip, its first-message box with room for
+the reason, then **Send**. Its state line reads *Getting
 ready · Send waits for it*. A Send while it is still starting waits until it is ready, as a Send
 to a sleeping Manager waits after its reconnect; editing the text or choosing another Manager
 cancels that Send. A refused launch keeps the form open with the host's reason. A lost reply
@@ -2790,7 +2814,7 @@ taps never forcing a read (only Refresh does),
 the explicit label-only Switch, waiting → switching → active, waiting Cancel (also a lost reply),
 same-ID reload recovery, and unavailable-selector/refusal text. The actual-markup phone/desktop
 suites also exercise these controls with inert account/status/usage transports.
-`test_claude_launch.py` does the same for New Manager's two routes, then reads the new Manager
+`test_claude_launch.py` does the same for New Manager's routes (the saved first messages included), then reads the new Manager
 back from `/api/claude/sessions?role=Manager` before it has any message.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
 --out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, a chess move with its `fen` board, an open tool (an Edit's Diff and

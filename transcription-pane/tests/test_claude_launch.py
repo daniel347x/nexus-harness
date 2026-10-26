@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 import claude_launch
-from claude_launch import SessionNames, launch_manager, next_session_name
+from claude_launch import DEFAULT_FIRST_MESSAGES, FirstMessages, SessionNames, launch_manager, next_session_name
 from claude_reader import ClaudeReader, ReaderError
 from claude_live import ClaudeFacade
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
@@ -94,6 +94,30 @@ class NamesAndDefaults(unittest.TestCase):
         self.assertEqual(next_session_name(['Manager-Session-183'], [], config), 'Manager-Session-184')
         self.assertEqual(next_session_name([], ['Manager-Session-190-a'], config), 'Manager-Session-191')
         self.assertEqual(next_session_name([], [], Path(self.temp.name) / 'missing.json'), 'Manager-Session-1')
+
+    def test_first_messages_default_to_dans_opener_save_privately_and_restore(self):
+        store = FirstMessages(Path(self.temp.name) / 'state' / 'first-messages.json')
+        got = store.get()
+        self.assertEqual((got['manager'], got['subSession']), (DEFAULT_FIRST_MESSAGES['manager'], DEFAULT_FIRST_MESSAGES['subSession']))
+        self.assertEqual(got['custom'], {'manager': False, 'subSession': False})
+        self.assertTrue(got['manager'].startswith('Greetings! Please node.read the description of this Anchor Dock:'))
+        self.assertTrue(got['manager'].endswith("then this is going to be Manager-Session-{N}."))
+        self.assertIn('sub-session {N}-{letter} of Manager-Session-{N}. You are a sub-session: read [ap:M8T0EO] first', got['subSession'])
+        self.assertIn('oc.sh session sub --parent {N} --letter {letter}', got['subSession'])
+        self.assertTrue(got['subSession'].endswith('\n\nReason for this sub-session: '))
+        saved = store.set({'manager': 'Hi {N}'})
+        self.assertEqual((saved['manager'], saved['custom']['manager']), ('Hi {N}', True))
+        self.assertEqual(saved['subSession'], DEFAULT_FIRST_MESSAGES['subSession'])
+        self.assertEqual(FirstMessages(store.path).get()['manager'], 'Hi {N}')  # durable, read by every page
+        self.assertEqual(stat.S_IMODE(os.stat(store.path).st_mode), 0o600)
+        for restore in ('', '   ', DEFAULT_FIRST_MESSAGES['manager']):
+            store.set({'manager': 'Hi {N}'})
+            self.assertEqual(store.set({'manager': restore})['custom']['manager'], False, repr(restore[:10]))
+        for bad in ({}, {'other': 'x'}, {'manager': 5}, {'manager': 'x' * (claude_launch.FIRST_MESSAGE_LIMIT + 1)}):
+            with self.assertRaises(ValueError):
+                store.set(bad)
+        store.path.write_text('{not json')
+        self.assertEqual(store.get()['manager'], DEFAULT_FIRST_MESSAGES['manager'])  # a damaged file reads as the defaults
 
 
 class LaunchFlow(unittest.TestCase):
@@ -188,6 +212,7 @@ class LaunchRoutes(unittest.TestCase):
         self.httpd.claude_host_starter = lambda: None
         self.seen = []
         self.httpd.claude_run_launch = fake_run_launch(self.names, self.seen)
+        self.httpd.first_messages = FirstMessages(Path(self.temp.name) / 'first-messages.json')
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
 
@@ -233,6 +258,22 @@ class LaunchRoutes(unittest.TestCase):
         status, _ = self.request('/api/claude/launch-manager', 'POST', self.body(), {'Origin': 'http://evil.example'})
         self.assertEqual(status, 403)
         self.assertNotIn('launch', [m for m, _ in self.host.calls])
+
+    def test_the_first_messages_route_reads_and_saves_one_shared_copy(self):
+        status, got = self.request('/api/claude/first-messages')
+        self.assertEqual(status, 200, got)
+        self.assertEqual((got['schemaVersion'], got['backend'], got['manager']), (1, 'claude', DEFAULT_FIRST_MESSAGES['manager']))
+        status, got = self.request('/api/claude/first-messages', 'POST', {'schemaVersion': 1, 'backend': 'claude', 'subSession': 'Sub {N}-{letter}'})
+        self.assertEqual((status, got['subSession'], got['custom']['subSession']), (200, 'Sub {N}-{letter}', True), got)
+        self.assertEqual(self.request('/api/claude/first-messages')[1]['subSession'], 'Sub {N}-{letter}')
+        for body in ({'schemaVersion': 1, 'backend': 'claude'}, {'schemaVersion': 1, 'backend': 'claude', 'prompt': 'x'},
+                     {'schemaVersion': 2, 'backend': 'claude', 'manager': 'x'}, {'schemaVersion': 1, 'backend': 'claude', 'manager': 3}):
+            self.assertEqual(self.request('/api/claude/first-messages', 'POST', body)[0], 400, body)
+        self.assertEqual(self.request('/api/claude/first-messages?x=1')[0], 403)
+        self.assertEqual(self.request('/api/claude/first-messages', 'POST', {'schemaVersion': 1, 'backend': 'claude', 'manager': 'x'},
+                                      {'Origin': 'http://evil.example'})[0], 403)
+        self.assertEqual(self.request('/api/claude/first-messages')[1]['manager'], DEFAULT_FIRST_MESSAGES['manager'])
+        self.assertEqual(self.host.calls, [])  # config only: no host call, launch or Send
 
 
 class ListingHost(FakeHost):

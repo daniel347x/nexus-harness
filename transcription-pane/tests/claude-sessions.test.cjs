@@ -42,7 +42,11 @@ function fixture(transport,{embedded=true,opencode}={}) {
 }
 test('real page loads only shared pure helpers and one history owner, no scanner/editor/second inspector',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
-  assert.match(html,/tool-record-text.js.*tool-preview-core.js.*sessions.js/s);assert.doesNotMatch(html,/tool-previews.js|app.js|tool-inspector.js|textarea/);
+  assert.match(html,/tool-record-text.js.*tool-preview-core.js.*sessions.js/s);assert.doesNotMatch(html,/tool-previews.js|app.js|tool-inspector.js/);
+  // The only text boxes are New Manager's own launch fields (↳ Sub-session's first message, the default first
+  // messages), hidden until opened: never a second dictation editor.
+  assert.doesNotMatch(html.replace(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/,''),/textarea/);
+  assert.deepEqual([...html.matchAll(/<textarea id="([^"]+)"/g)].map(m=>m[1]),['claude-first-manager','claude-first-sub','claude-new-sub-text']);
   assert.doesNotMatch(source,/function (preview|cropString)\(/);assert.match(source,/opcToolPreview.preview\(/);
 });
 test('T5.7: the one Reload chip is on the ribbon directly after Subagents, not inside more info',()=>{
@@ -80,7 +84,8 @@ test('U7.1 CSS/markup: the sidebar alone wheel-scrolls; program boxes, ribbons a
   // The one frame is the conversation column's View pane (its document scrolls inside itself), never in the sidebar.
   const viewFrame=/<div id="desktop-view"[^>]*><iframe id="desktop-view-frame"[^>]*><\/iframe><\/div>/;
   assert.ok(html.indexOf('<section id="history"')>=0 && html.search(viewFrame)>html.indexOf('<section id="history"'),'the View frame lives in the conversation column');
-  assert.doesNotMatch(html.replace(viewFrame,''),/<(?:iframe|textarea)|style=["'][^"']*overflow/);
+  // New Manager's launch fields (above the list, hidden until opened) are the one exception for text boxes.
+  assert.doesNotMatch(html.replace(viewFrame,'').replace(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/,''),/<(?:iframe|textarea)|style=["'][^"']*overflow/);
   assert.doesNotMatch(source.slice(source.indexOf('function treeNode('),source.indexOf('const selectedIn=')),/\.style|scrollTop|addEventListener[^\n]*wheel/,'program rendering creates no inline scroller or wheel handler');
 });
 test('U7.3 markup: collapse-all describes home sections and the Running now exception without changing either glyph',()=>{

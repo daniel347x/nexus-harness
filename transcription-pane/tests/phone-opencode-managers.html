@@ -130,6 +130,7 @@
           fx.claudeReceipts.set(body.messageUuid,receipt);
           data=claudeEnv({targetRef:body.targetRef,executionId:body.executionId,generation:body.generation,uuid:fx.C.uuid,receipt});
         }else if(u.pathname==='/api/claude/launch-defaults')data=claudeEnv({name:'Manager-Session-190',model:'claude-opus-5-5',effort:'high'});
+        else if(u.pathname==='/api/claude/first-messages'&&fx.firstMessages)data=claudeEnv({...fx.firstMessages,defaults:{},custom:{}});
         else if(u.pathname==='/api/claude/context'){
           const text='[USER] Claude context\\n[ASSISTANT] buildContext',mode=q.historyMode||'whole';
           data=claudeEnv({status:'stored',source:'host',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),executionId:fx.C.executionId,generation:1,
@@ -451,6 +452,33 @@
     const createsBeforeStale=fx.creates;fx.completeLaunchOnReceipt=true;await mount();await sleep(800);
     check('a launch intent saved under A is not adopted after a moved selection (away/back/two tabs)',api.state.selected===SID_B&&
       fx.creates===createsBeforeStale&&fx.store.get('pane_m_v1:target')===SID_B);
+
+    // The first message and ↳ New sub-session (saved defaults on from here): the chips put the newest primary before its
+    // sub-session; ＋ sends the default once, number filled in; ↳ names the next letter and sends the edited box once.
+    // Neither ever touches the draft. (The live Claude Manager without a number stays in the open block, first.)
+    fx.firstMessages={manager:'Hello, Manager-Session-{N}.',subSession:'Sub-session {N}-{letter} of Manager-Session-{N}.\n\nReason for this sub-session: '};
+    fx.A.title='Manager-Session-219-a';fx.B.title='Manager-Session-219';fx.hideProgramsA=false;
+    await mount();box=el('draft');await until(()=>el('managers').textContent.includes('Manager-Session-219-a'),'numbered chips');
+    const chipNames=[...el('managers').children].map(n=>n.textContent.trim());
+    check('chips: the open Claude Manager, then the newest primary, its sub-session right after it ['+chipNames.join(' | ')+']',
+      chipNames.findIndex(n=>n.includes('Manager-Session-219')&&!n.includes('219-a'))===chipNames.findIndex(n=>n.includes('Manager-Session-219-a'))-1);
+    const sendIntents=()=>fx.intentPosts.filter(i=>i.kind==='send');
+    edit('My own draft stays.');
+    await api.openNewManager();el('new-runtime').value='opencode';el('new-runtime').dispatchEvent(new w.Event('change'));
+    await until(()=>el('new-oc-model').options.length>=2&&el('first-manager').value.startsWith('Hello'),'first-message defaults');
+    el('new-name').value='Manager-Session-220';const sendsBeforeOpening=sendIntents().length;
+    await api.launchManager();await until(()=>sendIntents().length===sendsBeforeOpening+1&&!api.state.sending,'New Manager first message');
+    check('＋ New Manager sends the saved default once, its number filled in, to the new Manager; the draft is untouched',
+      sendIntents().at(-1).original==='Hello, Manager-Session-220.'&&sendIntents().at(-1).target.sessionId===api.state.selected&&box.value==='My own draft stays.');
+    await api.openNewSub();
+    check('↳ names the newest primary’s next letter and fills the saved sub-session default',!el('sub-form').hidden&&el('new-form').hidden&&
+      el('sub-title').textContent==='Sub-session 220-a of Manager-Session-220'&&el('sub-text').value==='Sub-session 220-a of Manager-Session-220.\n\nReason for this sub-session: ');
+    el('sub-text').value+='watch the test run';const sendsBeforeSub=sendIntents().length;
+    await api.launchNewSub();await until(()=>sendIntents().length===sendsBeforeSub+1&&!api.state.sending,'sub-session first message');
+    check('↳ Send launches Manager-Session-220-a and sends the edited box once as its first message; the draft is untouched',
+      fx.intentPosts.filter(i=>i.kind==='launch').at(-1).name==='Manager-Session-220-a'&&el('sub-form').hidden&&
+      sendIntents().at(-1).original==='Sub-session 220-a of Manager-Session-220.\n\nReason for this sub-session: watch the test run'&&
+      sendIntents().at(-1).target.sessionId===api.state.selected&&box.value==='My own draft stays.');
 
     check('no fixture/script error escaped during the run',fx.postErrors.length===0);
     const passed=checks.filter(c=>c.passed).length;

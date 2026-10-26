@@ -28,15 +28,18 @@ const phoneManager = (() => {
     const n=Number(row.createdAt);
     return n>0 ? (backendOf(row)==='opencode' && n<100000000000 ? n*1000 : n) : Date.parse(row.createdAt) || 0;
   }
+  // The names a Manager row is known by, as the desktop reads them (sessions.js managerKey): an OpenCode Manager's
+  // title; a Claude Manager's label, then its title. They order the chips and name ↳ New sub-session.
+  function managerNames(row) { return backendOf(row) === 'opencode' ? [row.title] : [row.sessionLabel,row.title]; }
   // The chip strip's order, the desktop Manager Sessions' own (manager-order.js): live Claude Managers first, then by
-  // Manager-Session number, highest first, each sub-session just above its primary, both backends together. An
-  // OpenCode chip is never in the live block (it has no Claude lifecycle; the desktop shows it no live dot). A page
-  // without manager-order.js keeps newest created first.
+  // Manager-Session number, highest first, each primary followed by its sub-sessions (so the newest primary is the
+  // leftmost chip), both backends together. An OpenCode chip is never in the live block (it has no Claude lifecycle;
+  // the desktop shows it no live dot). A page without manager-order.js keeps newest created first.
   function managerOrder(a,b) {
     const compare=globalThis.opcManagerOrder?.compare;
     if (!compare) return createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b)));
     const key=row=>({open:backendOf(row) === 'claude' && row.lifecycle === 'live' && writable(row),
-      names:backendOf(row) === 'opencode' ? [row.title] : [row.sessionLabel,row.title], created:createdMs(row), id:mid(row)});
+      names:managerNames(row), created:createdMs(row), id:mid(row)});
     return compare(key(a),key(b));
   }
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
@@ -344,7 +347,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (live Claude first, then Manager-Session number highest first, sub-sessions above their primary). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
+  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (live Claude first, then Manager-Session number highest first, each primary before its sub-sessions). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -2642,11 +2645,13 @@ const phoneManager = (() => {
     const ocHeld=state.launch?.runtime === 'opencode' && newRuntime() === 'opencode';
     $('new-start').disabled=launching || ocHeld; text($('new-start'),launching ? 'Starting…' : 'Start');
     $('new').dataset.busy=String(!!state.launch);
+    if ($('sub-send')) { $('sub-send').disabled=state.launch?.phase === 'launching'; text($('sub-send'),state.launch?.phase === 'launching' ? 'Starting…' : 'Send'); }
   }
   async function phoneOpenNewManager() {
-    setMoreMenu(false); setNewForm(true); showRuntimePanels();
+    setMoreMenu(false); setSubForm(false); setNewForm(true); showRuntimePanels();
+    void loadFirstMessages(true).catch(e=>newStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.',true));
     if (state.launch) return; // its own status line is already saying how the launch goes
-    newStatus('A fresh conversation with today’s Manager prompt. '+(state.target ? state.target.title+' keeps running untouched; ' : '')+'nothing is sent.');
+    newStatus('A fresh conversation with today’s Manager prompt; its first message goes out when it is ready.'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     try {
       const d=await request('/api/claude/launch-defaults');
       if (!$('new-name').value) $('new-name').value=typeof d.name === 'string' ? d.name : '';
@@ -2659,17 +2664,19 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ＋ New Manager Start: the desktop's exact POST /api/claude/launch-manager with a browser-allocated UUID (a repeat or lost reply answers the first launch, never a second conversation) and its reply checks; the current Manager and the draft are untouched, and the list then adopts the new Manager.,
+  //   comment=Phone ＋ New Manager Start: the desktop's exact POST /api/claude/launch-manager with a browser-allocated UUID (a repeat or lost reply answers the first launch, never a second conversation) and its reply checks; the current Manager and the draft are untouched, and the list then adopts the new Manager and sends its first message (the saved default, or ↳'s text via given = {name, opening}).,
   // ]
-  async function phoneLaunchManager() {
-    if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return;
-    if (newRuntime() === 'opencode') return phoneLaunchOpenCode();
+  async function phoneLaunchManager(given={}) {
+    if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
+    if (newRuntime() === 'opencode') return phoneLaunchOpenCode(given);
     // Free entry: any model the host's own launch rule accepts (a new release needs no phone change).
-    const name=$('new-name').value.trim(), model=$('new-model').value.trim() || 'claude-opus-5-5', effort=$('new-effort').value || 'high';
-    if (!name) return newStatus('Type a name first, e.g. Manager-Session-183.',true);
+    const name=String(given.name ?? $('new-name').value).trim(), model=$('new-model').value.trim() || 'claude-opus-5-5', effort=$('new-effort').value || 'high';
+    if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
     $('new-name').blur();
     const launch={uuid:crypto.randomUUID(),name,model,effort,phase:'launching',started:Date.now(),selectionRevision:state.selectionRevision};
     state.launch=launch; renderNewManager();
+    const opening=given.opening ?? await newOpening(name);
+    if (opening) launch.opening=opening;
     newStatus('Starting '+name+' …'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     try {
       const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort},{budget:LAUNCH_MS});
@@ -2689,33 +2696,36 @@ const phoneManager = (() => {
     if (launch.phase === 'failed' && state.launch === launch) state.launch=null;
     renderNewManager();
     if (launch.phase === 'waiting') { state.nextList=0; await phoneLoadManagers(); }
+    return launch.phase === 'waiting';
   }
   // @beacon[
   //   id=opc-pane@phoneLaunchOpenCodeManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=＋ New Manager on OpenCode: the chosen real-catalog model + variant and installed persona, with the workspace's MCP state as information only. The caller create id and exact intent are persisted by the shared journal before one execute request; a lost reply or reload polls that same native ses_ id (never a second create), the form closes only on the created receipt, and the new Manager is selected with no opening turn. The current Manager and draft stay untouched.,
+  //   comment=＋ New Manager on OpenCode: the chosen real-catalog model + variant and installed persona, with the workspace's MCP state as information only. The caller create id and exact intent are persisted by the shared journal before one execute request; a lost reply or reload polls that same native ses_ id (never a second create), the form closes only on the created receipt, and the new Manager is selected and sent the launch's first message once (phoneSendOpeningOpenCode). The current Manager and draft stay untouched.,
   // ]
-  async function phoneLaunchOpenCode() {
+  async function phoneLaunchOpenCode(given={}) {
     // A native launch in flight owns the one launch slot; an OpenCode launch owns it only while still launching. A
     // Claude runtime is free to start even if an OpenCode launch is unresolved (it is never held by that).
-    if (state.launch && state.launch.runtime !== 'opencode') return;
-    if (state.launch?.runtime === 'opencode') { if (state.launch.phase !== 'launching') await adoptOcLaunched(); return; }
-    if (!ocApi) return newStatus('OpenCode Manager support is not loaded on this page; reload it. Nothing was started.',true);
-    const name=$('new-name').value.trim(), agent=$('new-agent').value || 'manager', ref=newRef();
-    if (!name) return newStatus('Type a name first, e.g. Manager-Session-183.',true);
-    if (!ref) return newStatus('Choose an available model from the catalog first; nothing is started.',true);
+    if (state.launch && state.launch.runtime !== 'opencode') return false;
+    if (state.launch?.runtime === 'opencode') { if (state.launch.phase !== 'launching') await adoptOcLaunched(); return false; }
+    if (!ocApi) { newStatus('OpenCode Manager support is not loaded on this page; reload it. Nothing was started.',true); return false; }
+    const name=String(given.name ?? $('new-name').value).trim(), agent=$('new-agent').value || 'manager', ref=newRef();
+    if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
+    if (!ref) { newStatus('Choose an available model from the catalog first; nothing is started.',true); return false; }
     $('new-name').blur();
     const launch={runtime:'opencode',name,agent,model:ref,phase:'launching',started:Date.now(),
       selectionRevision:state.selectionRevision,selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,selected:state.selected,page:state.page,
       operationId:null,nativeId:null,record:null,polling:false};
     state.launch=launch; renderNewManager();
-    newStatus('Starting '+name+' · OpenCode · '+agent+' · '+ocName(ref)+'. No opening turn is sent.'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
+    const opening=given.opening ?? await newOpening(name);
+    if (opening) launch.opening=opening;
+    newStatus('Starting '+name+' · OpenCode · '+agent+' · '+ocName(ref)+'.'+(opening ? ' Its first message goes out once it is selected.' : ' No opening turn is sent.')+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     let pendingLaunch=null;
     try {
       const record=await ocApi.begin('launch',{name,agent,model:ref},{
         page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,selected:state.selected,
-        selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,backend:'opencode',sessionId:null});
+        selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,backend:'opencode',sessionId:null,...(opening ? {opening} : {})});
       pendingLaunch={...launch,operationId:record.operationId,nativeId:record.nativeId,record,phase:'waiting'};
       if (state.launch === launch) state.launch=pendingLaunch;
       renderNewManager();
@@ -2724,15 +2734,18 @@ const phoneManager = (() => {
         ocApi.save({...executed,handledLaunch:true,note:'New Manager intent retained; a newer launch owns selection.'}); return;
       }
       state.launch={...state.launch,record:executed}; renderNewManager();
-      if (executed.receipt?.state === 'created') return adoptOpenCodeLaunch(executed);
+      if (executed.receipt?.state === 'created') { await adoptOpenCodeLaunch(executed); return true; }
       if (['failed','conflict'].includes(executed.receipt?.state)) {
         state.launch=null; renderNewManager();
-        return newStatus('New Manager not started: '+(executed.receipt?.detail || executed.receipt?.state)+' · nothing changed; your draft and current Manager are kept.',true);
+        newStatus('New Manager not started: '+(executed.receipt?.detail || executed.receipt?.state)+' · nothing changed; your draft and current Manager are kept.',true);
+        return false;
       }
       newStatus('Launch intent saved; the same operation is checked for its created receipt — never a second conversation.');
+      return true;
     } catch (e) {
       if (state.launch === launch || state.launch === pendingLaunch) state.launch=null; renderNewManager();
       notice('New Manager not started: '+e.message+' · saved intents are query-only; your draft and current Manager are kept.',true);
+      return false;
     }
   }
   async function adoptOpenCodeLaunch(record) {
@@ -2769,7 +2782,9 @@ const phoneManager = (() => {
     if (!state.managers.some(t=>mid(t) === sid)) state.managers=[...state.managers,row].sort(managerOrder);
     newStatus(''); setNewForm(false); renderList();
     await selectManager(sid);
-    notice(launch.name+' is selected · no opening turn was sent.');
+    const opening=typeof record.opening === 'string' && record.opening.trim() ? record.opening : null;
+    notice(launch.name+' is selected · '+(opening ? 'sending its first message…' : 'no opening turn was sent.'));
+    if (opening) void phoneSendOpeningOpenCode(sid,opening);
   }
   async function adoptOcLaunched() {
     const launch=state.launch;
@@ -2816,7 +2831,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneAdoptLaunched,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Selects a ＋ New Manager launch in the chip row the moment the Manager list carries it, before it has any message (Send then waits for it to be ready); choosing another Manager meanwhile wins, and a launch that ended or never appears says so.,
+  //   comment=Selects a ＋ New Manager launch in the chip row the moment the Manager list carries it, before it has any message, and hands its first message to phoneSendOpening (which waits for it to be ready); choosing another Manager meanwhile wins and sends nothing, and a launch that ended or never appears says so.,
   // ]
   function adoptLaunched(rows) {
     const launch=state.launch, row=rows.get('cc-'+launch.uuid);
@@ -2831,10 +2846,149 @@ const phoneManager = (() => {
     if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited'].includes(row.state))
       return newStatus(launch.name+' did not start ('+String(row.state)+'). The host’s incidents for it say why; your draft and Manager are unchanged.',true);
     if (state.selectionRevision !== launch.selectionRevision)
-      return newStatus(launch.name+' is in the Manager list; it was not selected because you chose another Manager.');
+      return newStatus(launch.name+' is in the Manager list; it was not selected because you chose another Manager'+(launch.opening ? ', and its first message was not sent.' : '.'));
     newStatus(''); setNewForm(false);
     void selectManager(row.executionId);
-    notice(launch.name+' is selected'+(writable(row) ? ' and ready for your first message.' : ' · starting up; your first Send waits until it is ready.'));
+    notice(launch.name+' is selected'+(launch.opening ? ' · its first message goes out as soon as it is ready.' :
+      writable(row) ? ' and ready for your first message.' : ' · starting up; your first Send waits until it is ready.'));
+    if (launch.opening) void phoneSendOpening(row.executionId,launch.opening);
+  }
+  // Dan's default first messages (GET/POST /api/claude/first-messages): one saved copy for the phone and the desktop,
+  // read fresh for every launch (the last good copy if that read fails); fill puts them in New Manager's editor.
+  async function loadFirstMessages(fill=false) {
+    let data;
+    try { data=await request('/api/claude/first-messages'); }
+    catch (e) { if (state.firstMessages && !fill) return state.firstMessages; throw e; }
+    if (typeof data.manager !== 'string' || typeof data.subSession !== 'string') throw new Error('first-message reply schema invalid');
+    state.firstMessages=data;
+    if (fill && $('first-manager')) { $('first-manager').value=data.manager; $('first-sub').value=data.subSession; }
+    return data;
+  }
+  async function saveFirstMessages(restore) {
+    try {
+      const body=restore ? {manager:'',subSession:''} : {manager:$('first-manager').value,subSession:$('first-sub').value};
+      const data=await request('/api/claude/first-messages',{schemaVersion:1,backend:'claude',...body});
+      if (typeof data.manager !== 'string' || typeof data.subSession !== 'string') throw new Error('first-message reply schema invalid');
+      state.firstMessages=data; $('first-manager').value=data.manager; $('first-sub').value=data.subSession;
+      newStatus(restore ? 'Default first messages restored.' : 'Default first messages saved, for the phone and the desktop.');
+    } catch (e) { newStatus('Default first messages not saved: '+e.message,true); }
+  }
+  // A ＋ New Manager launch's first message: the saved default with its number filled in, unless unticked.
+  // Unavailable: the launch goes ahead without one, and says so.
+  async function newOpening(name) {
+    if ($('new-opening')?.checked === false) return null;
+    try {
+      const order=globalThis.opcManagerOrder; if (!order?.opening) throw new Error('manager-order.js is not loaded');
+      const text=order.opening((await loadFirstMessages()).manager,name);
+      return text.trim() ? text : null;
+    } catch (e) { notice('First message unavailable ('+e.message+'); '+name+' starts without one.',true); return null; }
+  }
+  function setSubForm(open) { if (!$('sub-form')) return; $('sub-form').hidden=!open; $('new-sub').setAttribute('aria-expanded',String(open)); }
+  function subStatus(value, error=false) { notice(value,error,'sub-status'); }
+  // @beacon[
+  //   id=opc-pane@phoneOpenNewSub,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone ↳ New sub-session: names the next sub-session of the newest primary among the chips (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason; Send starts it through ＋ New Manager's own launch (runtime, model, thinking) with that text as its first message.,
+  // ]
+  async function phoneOpenNewSub() {
+    setMoreMenu(false); setNewForm(false); setSubForm(true);
+    const order=globalThis.opcManagerOrder, names=state.managers.map(managerNames), next=order?.nextSub?.(names), form=$('sub-form');
+    if (!next) {
+      text($('sub-title'),'New sub-session'); form.dataset.name='';
+      return subStatus(names.some(n=>order?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
+        'No numbered Manager-Session in the list yet: nothing to start a sub-session of.',true);
+    }
+    text($('sub-title'),'Sub-session '+next.id+' of '+next.parent);
+    const box=$('sub-text');
+    if (form.dataset.name !== next.name || !box.value.trim()) {
+      try { box.value=order.opening((await loadFirstMessages()).subSession,next.name); }
+      catch (e) { return subStatus('Sub-session first message unavailable: '+e.message,true); }
+    }
+    form.dataset.name=next.name;
+    subStatus('Add the reason at the end, then Send: it starts '+next.name+' and sends this as its first message.');
+    box.focus(); try { box.setSelectionRange(box.value.length,box.value.length); } catch (_) { /* focus is enough */ }
+  }
+  async function phoneLaunchNewSub() {
+    const form=$('sub-form'), name=form.dataset.name, opening=$('sub-text').value;
+    if (!name) return subStatus('Open ↳ again: no sub-session is named yet.',true);
+    if (!opening.trim()) return subStatus('The first message is empty; nothing was started.',true);
+    $('sub-text').blur();
+    if (await phoneLaunchManager({name,opening})) { setSubForm(false); $('sub-text').value=''; form.dataset.name=''; }
+    else subStatus($('new-status').textContent || 'Not started.',true);
+  }
+  // A first message that could not go out: in an empty draft for a deliberate Send; a draft of Dan's is never touched.
+  function openingNotSent(id, text, why) {
+    const box=$('draft'), placed=state.selected === id && !box.value.trim();
+    if (placed) { box.value=text; changedDraft(); }
+    notice('First message not sent: '+why+(placed ? ' · it is in the text box: tap Send' : ' · your draft is kept (the first message is not in it)'),true);
+  }
+  // @beacon[
+  //   id=opc-pane@phoneSendOpening,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The first message of a phone ＋ New Manager / ↳ launch, never the draft: waits for the new Claude Manager's native input (every 2 s, up to the launch watch), then one journaled host Send as phoneSend journals one; its ACK clears nothing. Choosing another Manager first cancels it; a refusal hands the text to an empty draft.,
+  // ]
+  async function phoneSendOpening(executionId, text) {
+    const started=Date.now();
+    for (;;) {
+      if (state.selected !== executionId) return openingNotSent(executionId,text,'you chose another Manager first');
+      let t=state.target;
+      if (registered(t) && t.executionId === executionId && !state.sending) {
+        try {
+          const data=envelope(await request('/api/claude/state?'+query(t)),t);
+          if (state.selected === executionId && !state.sending) {
+            t={...t,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
+            if (writable(t)) { state.target=t; renderState(data); return postOpening(t,text); }
+          }
+        } catch (e) { if (REFUSED.has(e.status)) return openingNotSent(executionId,text,e.message); }
+      }
+      if (Date.now()-started > LAUNCH_WATCH_MS) return openingNotSent(executionId,text,'it was not ready after ten minutes');
+      await delay(2000);
+    }
+  }
+  async function postOpening(t, text) {
+    restoreJournals();
+    if (pending(t)) return openingNotSent(t.executionId,text,'an earlier Send to it is unresolved');
+    state.sending=true; renderState();
+    let op, posted=false;
+    try {
+      const messageUuid=crypto.randomUUID();
+      op={schemaVersion:1,target:{...identity(t),source:'host',role:'Manager',uuid:t.uuid,title:t.title},messageUuid,original:text,submitted:text.trim(),
+        createdAt:Date.now(),state:'pending',witness:frozenIntent(),opening:true,handledAck:true};
+      saveJournal(op); posted=true;
+      phoneApplyReceipt(op,await request('/api/claude/send',{...identity(t),messageUuid,original:op.original,submitted:op.submitted}));
+      notice('First message to '+t.title+': '+(state.journals.get(messageUuid)?.note || 'sent'));
+    } catch (e) {
+      if (op) {
+        op.state=!posted || REFUSED.has(e.status) ? 'refused' : 'uncertain';
+        op.note=(op.state === 'refused' ? 'Host refused the first message: ' : 'Reply uncertain; querying same UUID only, never resending: ')+e.message;
+        try { saveJournal(op); } catch (_) { /* the notice below says what happened */ }
+      }
+      if (!op || op.state === 'refused') openingNotSent(t.executionId,text,e.message);
+      else notice('First message uncertain: '+e.message+' · querying its receipt only, never resent',true);
+    } finally { state.sending=false; renderState(); renderJournals(); }
+  }
+  // The same for a new OpenCode Manager, once it is the validated selected target: one journaled intent, executed once.
+  async function phoneSendOpeningOpenCode(sid, text) {
+    const started=Date.now();
+    while (state.selected === sid && !(ocReady(state.target) && state.target.sessionId === sid && !state.sending)) {
+      if (Date.now()-started > 60000) break;
+      await delay(1000);
+    }
+    const t=state.target;
+    if (state.selected !== sid || !ocReady(t) || t.sessionId !== sid || state.sending)
+      return openingNotSent(sid,text,'the new Manager was not the free Send target');
+    state.sending=true; renderState();
+    try {
+      const record=await ocApi.begin('send',{target:ocTarget(t),original:text,submitted:text.trim(),delivery:'steer'},{page:state.page,
+        selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,selected:sid,selectionEpoch:state.selectionEpoch,
+        selectionMarker:state.selectionMarker,backend:'opencode',sessionId:sid,witness:t.witness,opening:true,handledAck:true});
+      const result=await ocApi.execute(record);
+      phoneApplyOcReceipt(result);
+      notice('First message '+(ocApi.acknowledged(result) ? 'delivered' : (result.receipt?.state || 'uncertain')+' · checking this operation only, never resent'));
+    } catch (e) { openingNotSent(sid,text,e.message); }
+    finally { state.sending=false; renderState(); renderJournals(); }
   }
   function closeRefineView() {
     state.refineViewSeq++; $('refine-sheet').hidden=true; document.body.classList.remove('m-sheet-open');
@@ -3492,6 +3646,11 @@ const phoneManager = (() => {
     $('tune-oc-variants').addEventListener('click',event=>pickOcVariant(event.target.closest?.('button')?.dataset.value));
     $('new').addEventListener('click',()=>$('new-form').hidden ? void phoneOpenNewManager() : setNewForm(false));
     $('new-close').addEventListener('click',()=>setNewForm(false));
+    $('new-sub').addEventListener('click',()=>$('sub-form').hidden ? void phoneOpenNewSub() : setSubForm(false));
+    $('sub-close').addEventListener('click',()=>setSubForm(false));
+    $('sub-form').addEventListener('submit',event=>{event.preventDefault(); void paneActivity('launch',phoneLaunchNewSub)();});
+    $('first-save').addEventListener('click',()=>void saveFirstMessages(false));
+    $('first-restore').addEventListener('click',()=>void saveFirstMessages(true));
     $('new-form').addEventListener('submit',event=>{event.preventDefault(); void paneActivity('launch',phoneLaunchManager)();});
     $('new-runtime').addEventListener('change',()=>{showRuntimePanels();});
     $('new-agent').addEventListener('change',()=>newChoice());
@@ -3504,6 +3663,7 @@ const phoneManager = (() => {
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
       if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      else if (!$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
@@ -3545,11 +3705,11 @@ const phoneManager = (() => {
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:paneActivity('refine',phoneRefine),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
-    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),first:phoneFirst,latest:phoneLatest,
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,state,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
-    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder}};
+    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames}};
 })();
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame
 // passes its own origin.

@@ -101,6 +101,7 @@ _opencode_programs = OpenCodePrograms()  # the sidebar's read-only OpenCode prog
 _opencode_conversation = OpenCodeConversation()  # the same viewer's GET-only OpenCode row source
 _opencode_managers = OpenCodeManagers()  # lazy durable intents; never opens storage until requested
 _focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane → CodeNomad page request
+_first_messages = claude_launch.FirstMessages()  # Dan's default first messages for New Manager / New sub-session
 _telemetry = PaneTelemetry()  # the program views' per-session oc.sh telemetry numbers, computed in-process
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
@@ -1870,7 +1871,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect', '/api/claude/resolve-incident',
                         '/api/claude/state', '/api/claude/receipt', '/api/claude/control-receipt'):
                 return self._claude_manager_route(path, query)
-            if path in ('/api/claude/launch-manager', '/api/claude/launch-defaults', '/api/claude/rename'):
+            if path in ('/api/claude/launch-manager', '/api/claude/launch-defaults', '/api/claude/rename', '/api/claude/first-messages'):
                 return self._claude_launch_route(path, query)
             if path == "/api/claude/inspect":
                 if self.command != "POST":
@@ -2103,9 +2104,24 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_launch_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=New Manager and naming routes: GET defaults (next Manager-Session name, model, thinking), POST one named launch with a browser-allocated UUID through the operator launcher, POST a sidebar rename into the same display-only name store; no paths, prompt or argv from the browser.,
+    #   comment=New Manager and naming routes: GET defaults (next Manager-Session name, model, thinking), POST one named launch with a browser-allocated UUID through the operator launcher, POST a sidebar rename into the same display-only name store, GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
     # ]
     def _claude_launch_route(self, path, query):
+        if path == '/api/claude/first-messages':
+            # Dan's default first messages: config only (no reader, host or process); a page fills and sends them.
+            store = getattr(self.server, 'first_messages', None) or _first_messages
+            if self.command == 'GET' and not query:
+                return self._json(200, envelope(**store.get()))
+            if self.command != 'POST' or query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON first-message request only')
+            args = self._bounded_json(64 * 1024)
+            if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
+                    or args.get('backend') != 'claude' or not set(args) - {'schemaVersion', 'backend'}):
+                raise ReaderError(400, 'schema', 'first messages need schemaVersion, backend and manager and/or subSession')
+            try:
+                return self._json(200, envelope(**store.set({k: v for k, v in args.items() if k not in ('schemaVersion', 'backend')})))
+            except ValueError as error:
+                raise ReaderError(400, 'schema', str(error)) from error
         reader = getattr(self.server, 'claude_reader', _claude_reader)
         names = getattr(reader, 'names', None)
         if not isinstance(reader, ClaudeFacade) or names is None:

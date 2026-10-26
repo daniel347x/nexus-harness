@@ -158,9 +158,9 @@ test('OpenCode Managers share the Manager Sessions home, pin when selected, and 
 });
 
 // The Manager Sessions order Dan reads (manager-order.js): open (green-dot) Claude Managers first, then every other
-// Manager by its Manager-Session number, highest first, each sub-session directly above its primary, Claude Code and
+// Manager by its Manager-Session number, highest first, each primary followed by its sub-sessions, Claude Code and
 // OpenCode together; an OpenCode Manager is never in the open block; a name without a number at the bottom.
-test('Manager Sessions lists open Managers first, then by Manager-Session number with sub-sessions above their primary, both backends mixed',async()=>{
+test('Manager Sessions lists open Managers first, then by Manager-Session number, each primary before its sub-sessions, both backends mixed',async()=>{
   const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
   const claudeManager=(n,name,{open=false,createdAt,title=name}={})=>({sessionRef:'ref-'+n,uuid:U(n),executionId:'cc-'+U(n),generation:1,
     source:'host',role:'manager',displayRole:'manager',sessionLabel:name,title,nameSource:'chosen',cwd:'/fixture/manager-sessions',
@@ -188,11 +188,14 @@ test('Manager Sessions lists open Managers first, then by Manager-Session number
   const managers=find(f.el('sessions-list'),'session-group').find(g=>g.dataset.group==='managers');assert.ok(managers);
   const names=find(managers,'session-item').map(item=>[find(item,'name-text')[0].textContent,item.classList.contains('oc-item')?'oc':'cc',item.classList.contains('live')]);
   assert.deepEqual(names,[
-    ['Manager-Session-218-a','cc',true],['Manager-Session-218','cc',true],['Manager-Session-217-d','cc',true],['Manager-Session-217','cc',true],
-    ['Manager-Session-217-e','oc',false],['Manager-Session-217-d','oc',false],['Manager-Session-217-a','cc',false],
-    ['Manager-Session-216-b','oc',false],['Manager-Session-216-a','oc',false],['Manager-Session-216','cc',false],
+    ['Manager-Session-218','cc',true],['Manager-Session-218-a','cc',true],['Manager-Session-217','cc',true],['Manager-Session-217-d','cc',true],
+    ['Manager-Session-217-a','cc',false],['Manager-Session-217-d','oc',false],['Manager-Session-217-e','oc',false],
+    ['Manager-Session-216','cc',false],['Manager-Session-216-a','oc',false],['Manager-Session-216-b','oc',false],
     ['Manager-Session-168 Anchor Dock instructions','oc',false],['Session 00000007','cc',false]]);
-  assert.match(managers.children[0].title,/open ones \(green dot\) first, then by Manager-Session number, highest first, each sub-session just above its primary/);
+  assert.match(managers.children[0].title,/open ones \(green dot\) first, then by Manager-Session number, highest first, each primary followed by its sub-sessions/);
+  // The same names, in that order, are what the editor's ↳ New sub-session reads (opcSidebar.managerNames).
+  assert.deepEqual(JSON.parse(JSON.stringify(f.api.state.managerNames.map(n=>n.find(x=>typeof x==='string' && /Manager-Session/.test(x)) || null))),
+    names.map(([name])=>/Manager-Session/.test(name)?name:null));
 });
 
 test('a bare full sid reopens and validates without any inventory; an empty Manager is usable and its measured context is its own',async()=>{

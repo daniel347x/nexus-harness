@@ -294,8 +294,9 @@ test('the phone keys a target by backend + native id and never forges Claude exe
 });
 
 // The chip strip sorts with the desktop's Manager Sessions comparator (manager-order.js): live Claude Managers first,
-// then by Manager-Session number, highest first, each sub-session above its primary, Claude and OpenCode together.
-test('the Manager chips: live Claude first, then by Manager-Session number with sub-sessions above their primary, both backends', ()=>{
+// then by Manager-Session number, highest first, each primary followed by its sub-sessions (the newest primary is the
+// leftmost chip), Claude and OpenCode together.
+test('the Manager chips: live Claude first, then by Manager-Session number, each primary before its sub-sessions, both backends', ()=>{
   const server=fakePane(), {api}=phoneRules(server);
   const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
   const claude=(n,name,{live=false,createdAt})=>({backend:'claude',source:'host',role:'Manager',uuid:U(n),executionId:'cc-'+U(n),generation:1,
@@ -308,9 +309,12 @@ test('the Manager chips: live Claude first, then by Manager-Session number with 
     claude(5,'Manager-Session-218-a',{live:true,createdAt:1793021700}),oc('216b','Manager-Session-216-b',1792977368),
     claude(6,null,{createdAt:1792009516}),oc('157a','Manager Session 157-a Setup',1791585648)];
   const sorted=[...rows].sort(api.rules.managerOrder).map(r=>(r.backend==='opencode'?'oc ':'cc ')+(r.sessionLabel || r.title));
-  assert.deepEqual(sorted,['cc Manager-Session-218-a','cc Manager-Session-218','cc Manager-Session-217',
-    'oc Manager-Session-217-e','cc Manager-Session-217-a','oc Manager-Session-216-b','oc Manager-Session-216-a','cc Manager-Session-216',
+  assert.deepEqual(sorted,['cc Manager-Session-218','cc Manager-Session-218-a','cc Manager-Session-217',
+    'cc Manager-Session-217-a','oc Manager-Session-217-e','cc Manager-Session-216','oc Manager-Session-216-a','oc Manager-Session-216-b',
     'oc Manager Session 157-a Setup','cc '+U(6)]);
+  // ↳ New sub-session reads the same names: the newest primary 218 already has 218-a, so 218-b.
+  const ctxOrder=api.rules.managerNames && rows.map(api.rules.managerNames);
+  assert.equal(phoneRules(server).ctx.opcManagerOrder.nextSub(ctxOrder).name,'Manager-Session-218-b');
 });
 
 test('an exact OpenCode ACK clears only the unchanged same target and the exact persisted original', ()=>{
