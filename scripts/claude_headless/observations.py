@@ -314,6 +314,30 @@ def ownership(record, sessions):
     return chain, None
 
 
+def watched_snapshot(host, target):
+    """Use already-owned backend evidence only; a foreign/socket read never holds switching."""
+    answer = {'target': target, 'execution_action': 'none; watched work left untouched',
+              'assignment_completion': 'not inferred from idle, waiter exit or native input completion'}
+    if target.get('backend') != 'claude' or not str(target.get('session') or '').startswith('cc-'):
+        return {**answer, 'availability': 'unknown',
+                'reason': 'resolve current socket/result or foreign backend state during Manager/Conductor reconciliation'}
+    sid = target['session'][3:]
+    session = host.sessions.get(sid)
+    record = session.record if session else host.store.get('sessions', sid)
+    if not record:
+        return {**answer, 'availability': 'unknown', 'reason': 'watched Claude session is not owned by this host'}
+    mid = record.get('last_input_uuid')
+    receipt = host.store.get('receipts', sid, mid) if mid else None
+    return {**answer, 'availability': 'observed', 'generation': record.get('generation'),
+            'state': record.get('state'), 'owner': record.get('owner'),
+            'native_state': record.get('native_session_state'), 'quota_halt': record.get('quota_halt'),
+            'last_result_cursor': record.get('last_result_cursor'), 'last_terminal_reason': record.get('last_terminal_reason'),
+            'native_receipt': {key: receipt.get(key) for key in ('message_uuid', 'generation', 'status', 'completed')}
+                if receipt else None,
+            'native_results': [{k: r.get(k) for k in ('subtype', 'is_error', 'terminal_reason', 'cursor')}
+                               for r in (receipt or {}).get('results') or []]}
+
+
 # @beacon[
 #   id=opc@ObservationLedger,
 #   slice_labels=opc-basic,opc-claude-seats,
@@ -379,6 +403,8 @@ class ObservationLedger:
                     row['deadlines'] = [{**o, 'due_at': (task.get('started_at') + o['seconds'])
                         if isinstance(task.get('started_at'), (int, float)) and 'seconds' in o else None}
                         for o in classification['obligations']]
+                row['watched_target_snapshots'] = [{'before': watched_snapshot(self.host, obligation['target'])}
+                    for obligation in classification['obligations'] if obligation.get('target')]
                 rows.append(self.save(row, 'observation_inventoried'))
             known = {r['observation_id'] for r in rows}
             rows.extend(r for r in self.pending_wake_observations(session) if r['observation_id'] not in known)
@@ -442,6 +468,15 @@ class ObservationLedger:
         row['readback'] = {'generation': record.get('generation'), 'level_known': record.get('background_level_known'),
                            'level_cursor': record.get('background_level_cursor'), 'exact_task_absent': absent,
                            'original_processes_gone': gone, 'owner': record.get('owner')}
+        for watched in row.get('watched_target_snapshots') or []:
+            latest = watched_snapshot(self.host, watched['before']['target'])
+            watched['latest'] = latest
+            before = watched['before']
+            if (latest.get('availability') == 'observed' and
+                    any(latest.get(key) != before.get(key) for key in ('generation', 'last_result_cursor', 'native_receipt', 'quota_halt'))):
+                races = row.setdefault('raced_target_events', [])
+                if latest not in races:
+                    races.append(latest)  # actual native result/quota evidence, never worker acceptance
         retired = (same_generation and record.get('owner') == 'gone' and record.get('state') == 'exited'
                    and row.get('retirement', {}).get('signal_authorized'))
         if gone and (retired or (terminal and absent)):

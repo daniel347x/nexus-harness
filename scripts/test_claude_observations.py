@@ -392,3 +392,27 @@ def test_writer_revalidates_exact_task_run_before_native_stop_bytes(tmp_path, mo
         assert session.record['pending_control_requests'] == []
         host.store.db.close()
     asyncio.run(scenario())
+
+
+def test_watched_target_completion_failure_race_is_evidence_not_worker_acceptance(tmp_path, monkeypatch):
+    target_sid, mid = str(uuid.uuid4()), str(uuid.uuid4())
+    host, session, ledger, task, state = fixture(tmp_path, monkeypatch,
+        command='oc_seat.py wait cc-' + target_sid + ' --max 540')
+    target = {'native_uuid': target_sid, 'execution_id': 'cc-' + target_sid, 'generation': 3,
+              'last_input_uuid': mid, 'state': 'ready', 'owner': 'host', 'native_session_state': 'running'}
+    host.store.put('sessions', target_sid, target)
+    host.store.put('receipts', target_sid, {'message_uuid': mid, 'status': 'started', 'completed': False}, mid)
+    row = ledger.inventory()[0]
+    assert row['watched_target_snapshots'][0]['before']['native_receipt']['completed'] is False
+    target.update(native_session_state='idle', last_result_cursor=host.store.event(target_sid, 3, 'fixture_result'))
+    host.store.put('sessions', target_sid, target)
+    host.store.put('receipts', target_sid, {'message_uuid': mid, 'status': 'completed', 'completed': True,
+        'results': [{'subtype': 'error', 'is_error': True, 'terminal_reason': 'usage_limit', 'cursor': target['last_result_cursor']}]}, mid)
+    row = ledger.reconcile(row)
+    race = row['raced_target_events'][0]
+    assert race['native_receipt']['completed'] and race['native_results'][0]['is_error']
+    assert race['assignment_completion'].startswith('not inferred')
+    assert target['native_session_state'] == 'idle' and state['controls'] == []
+    foreign = obs.watched_snapshot(host, {'backend': 'opencode', 'session': 'ses_worker'})
+    assert foreign['availability'] == 'unknown' and foreign['execution_action'].startswith('none')
+    host.store.db.close()
