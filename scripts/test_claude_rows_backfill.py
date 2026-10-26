@@ -556,3 +556,29 @@ def test_every_append_path_advances_to_newest_for_all_residencies(tmp_path, resi
             await asyncio.gather(stdout, stderr, writer)
             close(host)
     asyncio.run(scenario())
+
+
+def test_host_wide_event_gets_no_row_set_and_a_stale_one_is_never_walked(tmp_path, monkeypatch):
+    """A host-wide event (sid '') has no conversation rows. A row set for '' would replay every
+    session's events (replay treats an empty sid as "all"): the 2026-10-26 restart spent ~50 minutes
+    of host CPU walking 14M events for one quota-check deferral, starving every pane read."""
+    host = host_at(tmp_path)
+    sid = str(uuid.uuid4())
+    try:
+        append(host, sid, assistant('one'))
+        append(host, '', kind='quota_check_deferred_by_operator', detail={'episode_id': '1'}, generation=0)
+        assert host.store.db.execute("SELECT COUNT(*) FROM row_sets WHERE sid=''").fetchone()[0] == 0
+        # A stale '' row set left by an older host is skipped by the backfill and not reported as remaining.
+        queue(host.store, '')
+        walked = []
+        real_page = backfill_rows_page
+        monkeypatch.setattr('claude_headless.host.backfill_rows_page',
+                            lambda store, s, backend=None: walked.append(s) or real_page(store, s, backend))
+        asyncio.run(host.backfill_rows())
+        assert '' not in walked
+        assert host.rows_health()['status'] == 'complete'
+        assert host.rows_health()['remaining_sessions'] == 0
+        assert 'cc-' not in host.rows_health()['built_through']
+        assert len(view(host.store, sid)['rows']) == 1
+    finally:
+        close(host)

@@ -1445,6 +1445,10 @@ class Host:
 
     def append_rows(self, sid, frames=None):
         """Project in the caller's batch; a failure invalidates the cache for sync after rollback."""
+        if not sid:
+            # A host-wide event (sid '', e.g. a quota-check deferral) has no conversation rows. A row set
+            # for '' would replay EVERY session's events, since replay treats an empty sid as "all".
+            return
         session = self.sessions.get(sid)
         backend = getattr(session, 'rows', None) or SqliteRows(self.store, sid)
         backend.sync()
@@ -1470,7 +1474,7 @@ class Host:
             self.rows_unreadable = []
             sessions = [(r[0], r[1]) for r in self.store.db.execute(
                 "SELECT r.sid, COALESCE(MAX(e.seq),0) FROM row_sets r LEFT JOIN events e ON e.sid=r.sid "
-                "WHERE json_extract(r.body,'$.status')!='complete' GROUP BY r.sid")]
+                "WHERE json_extract(r.body,'$.status')!='complete' AND r.sid!='' GROUP BY r.sid")]
             sessions.sort(key=lambda item: (item[0] not in self.sessions, -item[1]))
             for sid, _ in sessions:
                 backend = SqliteRows(self.store, sid)
@@ -1493,7 +1497,7 @@ class Host:
 
     def rows_health(self):
         """Report durable progress plus failed-task status/error; idle and clean walks have no error."""
-        states = [(sid, json.loads(body)) for sid, body in self.store.db.execute('SELECT sid, body FROM row_sets')]
+        states = [(sid, json.loads(body)) for sid, body in self.store.db.execute("SELECT sid, body FROM row_sets WHERE sid!=''")]
         return {'status': self.rows_backfill_status,
                 'error': getattr(self, 'rows_backfill_error', None),
                 'remaining_sessions': sum(body['status'] != 'complete' for _, body in states),
