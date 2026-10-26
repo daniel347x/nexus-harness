@@ -43,6 +43,12 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   settings (never the ElevenLabs key)
   POST /api/read-aloud/item       save a rewrite {schemaVersion 1, key, sourceHash, text, meta}; replaces old audio
   POST /api/read-aloud/audio      one chunk's MP3 {schemaVersion 1, id, chunk}: cached, else synthesized once now
+  GET  /api/read-aloud/settings   the 🔊 Read Aloud settings: masked ElevenLabs key, voice, TTS model, the rewrite's
+                                  provider/model override, the cached voice/model lists (no ElevenLabs call)
+  POST /api/read-aloud/settings   save {schemaVersion 1, apiKey?, voiceId?, voiceName?, modelId?, rewriteProvider?,
+                                  rewriteModel?}; the key goes to elevenlabs.json (mode 600) and never comes back
+  POST /api/read-aloud/settings/test     {schemaVersion 1}: one subscription read, {ok, message}
+  POST /api/read-aloud/settings/catalog  {schemaVersion 1}: read the account's voices and TTS models now, cache them
 """
 from __future__ import annotations
 
@@ -91,7 +97,7 @@ from opencode_managers import OpenCodeManagers  # noqa: E402
 from tool_diff import opencode_diff  # noqa: E402
 from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
-from read_aloud import ReadAloudError, ReadAloudStore  # noqa: E402
+from read_aloud import ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -111,6 +117,7 @@ _focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane �
 _first_messages = claude_launch.FirstMessages()  # Dan's default first messages for New Manager / New sub-session
 _telemetry = PaneTelemetry()  # the program views' per-session oc.sh telemetry numbers, computed in-process
 _read_aloud = ReadAloudStore()  # saved read-aloud results and their ElevenLabs audio; touches disk only when used
+_read_aloud_settings = ReadAloudSettings(config=_read_aloud.config)  # the 🔊 Read Aloud settings section, server side
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
 # Requests a pane-server restart would cut off mid-way (start.sh restart waits until none runs).
@@ -118,7 +125,7 @@ MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/
                   "/api/claude/launch-manager", "/api/claude/account-switch", "/api/claude/resolve-incident",
                   "/api/chatgpt/account-switch",
                   "/api/opencode/intent", "/api/opencode/send", "/api/opencode/control", "/api/opencode/launch-manager",
-                  "/api/read-aloud/item", "/api/read-aloud/audio")
+                  "/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/settings")
 
 
 # @beacon[
@@ -2563,7 +2570,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._read_aloud_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read Aloud behind the /m origin guard: GET context (a conversation's prose before one message, through Refine's own context readers with a `before` cut, any Claude main path or OpenCode session), GET/POST item (a saved rewrite and the voice settings, never the key), POST audio (one chunk's MP3, synthesized once then cached).,
+    #   comment=Read Aloud behind the /m origin guard: GET context (a conversation's prose before one message, through Refine's own context readers with a `before` cut, any Claude main path or OpenCode session), GET/POST item (a saved rewrite and the voice settings, never the key), POST audio (one chunk's MP3, synthesized once then cached), GET/POST settings (+ /test, /catalog: the 🔊 Read Aloud settings section; the key is write-only).,
     # ]
     def _read_aloud_route(self, path, query):
         def fail(code, status, error):
@@ -2571,6 +2578,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._claude_origin()
             store = getattr(self.server, "read_aloud", _read_aloud)
+            settings = getattr(self.server, "read_aloud_settings", _read_aloud_settings)
+            if self.command == "GET" and path == "/api/read-aloud/settings":
+                if query:
+                    return fail(400, "schema", "settings takes no query")
+                return self._json(200, {"schemaVersion": 1, "backend": "read-aloud", **settings.view()})
             if self.command == "GET" and path in ("/api/read-aloud/context", "/api/read-aloud/item"):
                 try:
                     q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8)
@@ -2608,14 +2620,26 @@ class Handler(BaseHTTPRequestHandler):
                 if len(body) > TOOL_UPSTREAM_LIMIT:
                     return fail(413, "response-limit", "this conversation's context exceeds 16 MiB; not cropped")
                 return self._send(200, body)
-            if self.command != "POST" or path not in ("/api/read-aloud/item", "/api/read-aloud/audio"):
-                return fail(405 if path in ("/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/context") else 404,
-                            "method", "read aloud: GET context/item, POST item/audio")
+            posts = ("/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/settings",
+                     "/api/read-aloud/settings/test", "/api/read-aloud/settings/catalog")
+            if self.command != "POST" or path not in posts:
+                return fail(405 if path in posts + ("/api/read-aloud/context",) else 404,
+                            "method", "read aloud: GET context/item/settings, POST item/audio/settings[/test|/catalog]")
             if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
                 return fail(403, "origin", "same-origin JSON read-aloud request only")
             body = self._bounded_json(2 * 1024 * 1024)
             if not isinstance(body, dict) or body.get("schemaVersion") != 1 or type(body.get("schemaVersion")) is not int:
                 return fail(400, "schema", "schemaVersion 1 required")
+            if path == "/api/read-aloud/settings":
+                if not set(body) - {"schemaVersion"} or set(body) - {"schemaVersion", "apiKey", "voiceId", "voiceName", "modelId",
+                                                                    "rewriteProvider", "rewriteModel"}:
+                    return fail(400, "schema", "settings saves apiKey, voiceId (+voiceName), modelId or rewriteProvider (+rewriteModel)")
+                return self._json(200, {"schemaVersion": 1, "backend": "read-aloud", **settings.update(body)})
+            if path in ("/api/read-aloud/settings/test", "/api/read-aloud/settings/catalog"):
+                if set(body) != {"schemaVersion"}:
+                    return fail(400, "schema", "test and catalog take only schemaVersion")
+                result = settings.test() if path.endswith("/test") else settings.refresh()
+                return self._json(200, {"schemaVersion": 1, "backend": "read-aloud", **result})
             if path == "/api/read-aloud/item":
                 if set(body) - {"schemaVersion", "key", "sourceHash", "text", "meta"} or not {"key", "sourceHash", "text"} <= set(body):
                     return fail(400, "schema", "save needs key, sourceHash, text and optional meta")

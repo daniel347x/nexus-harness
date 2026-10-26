@@ -1617,8 +1617,9 @@ and read by ElevenLabs in a pop-over player.
 - **The pop-over** opens at once over the conversation: a status line (looking for a saved reading · reading the
   conversation before this message · rewriting · synthesizing part N of M · playing), the elapsed time, then the spoken
   text by part (the playing part highlighted; click a part to play from there) and the player: ▶/⏸, ⏮ back to the
-  beginning, one seek bar over the whole text, speed 0.75–2× (default `playback_rate`, 1.35×; a choice is kept in this
-  browser as `pane_read_aloud_rate_v1`). Space, Home, ←/→ (10 s), Esc. **Closing stops playback**; a rewrite still
+  beginning, one seek bar over the whole text, speed 0.75–2× (a native select, live from the moment the pop-over opens and
+  applied to the playing audio at once; default `playback_rate`, 1.35×; a choice is kept in this browser as
+  `pane_read_aloud_rate_v1`). ⚙ in its head opens the 🔊 Read Aloud settings below. Space, Home, ←/→ (10 s), Esc. **Closing stops playback**; a rewrite still
   running carries on and is saved, and reopening the same turn attaches to it. ↻ Regenerate (a new rewrite and new
   audio), Cancel (while rewriting), Read without the conversation (offered when the context read fails), Copy text. On a
   phone-sized screen the pop-over is a full-screen sheet.
@@ -1648,8 +1649,21 @@ and read by ElevenLabs in a pop-over player.
   `api_key`, `voice_id`, `voice_name`, `model_id`, `voice_settings`, `chunk_chars` (1000), `first_chunk_chars` (350),
   `continuity_chars` (500), `playback_rate` (1.35), `output_format` (`mp3_44100_128`), `cache_max_mb`. It is re-read when
   it changes. Without it the rewrite is still saved and the player says how to set it up.
+- **🔊 Read Aloud settings** (one section, `read-aloud.js` `settingsPanel`): on the phone in **Refine setup**, on the
+  desktop in **⚙ Refine settings** under 📜 Prompt, and behind **⚙** in the pop-over. Stored on the pane server, so the
+  phone and the desktop show the same values; nothing is read until the section is opened. **Rewrite model:** *Same as
+  Refine* (the default), or a provider's model from Refine's model lists in this browser (or *Other … model id*), saved
+  in `~/.config/opencode-companion/read-aloud.json`; it uses that provider's Refine API key in this browser, while
+  thinking and history stay Refine's. **ElevenLabs API key:** paste to set or replace it; it is written to
+  `elevenlabs.json` (mode 600) and only its last four characters come back; **Test** makes one subscription read (no
+  characters billed) and says OK with the usage, or why not. **Voice:** your account's voices, read only on **↻ Load
+  voices** (with the account's speech models; cached per key in the state folder's `elevenlabs-catalog.json`).
+  **Speech model:** the account's TTS models, else a fixed list; default `eleven_multilingual_v2`. A new voice or model
+  applies to readings made from then on (a saved reading keeps the voice it was made with; ↻ Regenerate re-reads it).
+  ElevenLabs is called only on Test, ↻ Load voices and playback.
 - **Routes** (the `/m` origin guard): `GET /api/read-aloud/context`, `GET`/`POST /api/read-aloud/item`,
-  `POST /api/read-aloud/audio` (one part's MP3). A pane restart waits for the POSTs and for the page's `read-aloud`
+  `POST /api/read-aloud/audio` (one part's MP3), `GET`/`POST /api/read-aloud/settings`, `POST
+  /api/read-aloud/settings/test` and `/settings/catalog`. A pane restart waits for the POSTs and for the page's `read-aloud`
   activity lease while a rewrite runs.
 - **Measured** (2026-10-26, a 2,946-character Manager reply with two Anchor Point handles, 20 KB of context, Opus 5.5
   at medium): rewrite 9.0 s (~$0.10, cold cache); its 322-character first part synthesized in 4.5 s (a 786-character

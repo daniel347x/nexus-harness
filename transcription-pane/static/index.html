@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="status-toast.css">
   <link rel="stylesheet" href="teams-break.css">
   <link rel="stylesheet" href="diff-view.css">
+  <link rel="stylesheet" href="read-aloud.css">
 </head>
 <body>
   <header>
@@ -204,6 +205,8 @@
       <span id="part-note" class="dim"></span>
     </div>
     <textarea id="part-text" class="code" rows="12"></textarea>
+    <!-- 🔊 Read Aloud settings beside its prompt parts (read-aloud.js settingsPanel; read only when opened). -->
+    <div id="read-aloud-settings" data-read-aloud-settings></div>
 
     <h4>📖 Dictionary <span id="dict-count" class="dim"></span></h4>
     <div class="row small">
@@ -252,6 +255,7 @@
 
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>
+  <script src="read-aloud.js"></script>
   <script src="refine-view.js"></script>
   <script src="opencode-manager.js"></script>
   <script src="status-toast.js"></script>
