@@ -66,7 +66,7 @@ const phoneManager = (() => {
     refineAbort:null, follow:true, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
-    contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0,
+    contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0, stripUsageNext:0,
     // A non-Manager session opened read-only from Programs (Read ›): it owns the conversation panel while
     // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
     viewing:null, ocActivityBusy:false, ocActivityNext:0,
@@ -264,7 +264,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneQuotaShade,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A chip's quota shading {weekly, fiveHour} (0–1 each, null = no such window) from state.usage only, the Context view's own cached GET /api/usage read: no new poll or request. Claude Code chips take the Claude reading, OpenCode openai/* chips the ChatGPT plan's (weekly only when it has no five-hour window), anything else null; no reading, an unavailable one, or a window whose reset has passed shades nothing.,
+  //   comment=A chip's quota shading {weekly, fiveHour} (0–1 each, null = no such window) from state.usage only, phoneReadUsage's cached GET /api/usage read (Context, or Chat's slower cadence); never a request per chip. Claude Code chips take the Claude reading, OpenCode openai/* chips the ChatGPT plan's (weekly only when it has no five-hour window), anything else null; no reading, an unavailable one, or a window whose reset has passed shades nothing.,
   // ]
   function quotaShade(row) {
     const model=typeof row?.model === 'string' ? row.model : row?.model ? [row.model.providerID,row.model.id].join('/') : '';
@@ -3128,7 +3128,9 @@ const phoneManager = (() => {
   }
   // Context view: the desktop's context gauge for each live Manager (and the selected one), and
   // Dan's subscription allotments from the pane's cached `oc.sh usage --json` reading.
-  const CONTEXT_MS=10000, USAGE_MS=15000, USAGE_PENDING_MS=3000, USAGE_STALE_SECONDS=300;
+  // STRIP_USAGE_MS: the Chat view's own slower read of the same cached /api/usage, so the chips' quota shading is current
+  // without opening Context (the server's shared cache admits at most one provider read per account per 2 minutes).
+  const CONTEXT_MS=10000, USAGE_MS=15000, USAGE_PENDING_MS=3000, USAGE_STALE_SECONDS=300, STRIP_USAGE_MS=90000;
   // Tokens as the desktop's context line reads them: 294246 -> 294K, 1000000 -> 1M.
   const tokenCount=value => value >= 1000000 ? (Math.round(value/100000)/10)+'M' : value >= 1000 ? Math.round(value/1000)+'K' : String(value);
   function contextRows() {
@@ -3191,7 +3193,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadUsage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Context's default/active usage poll supplies Claude banked resets and the chips' quota shading (each landed reading repaints the strip; no read of its own for the strip); the separate native GPT controller owns viewed-account quota and banked resets so late default polls cannot overwrite it. Ordinary reads never force and deliberate Refresh remains cache/backoff bounded.,
+  //   comment=The default/active usage poll (every 15 s in Context, every 90 s in Chat) supplies Claude banked resets and the chips' quota shading (each landed reading repaints the strip); the separate native GPT controller owns viewed-account quota and banked resets so late default polls cannot overwrite it. Ordinary reads never force and deliberate Refresh remains cache/backoff bounded.,
   // ]
   async function phoneReadUsage(force=false) {
     if (state.usageBusy || (!force && Date.now() < state.usageNext)) return;
@@ -3381,6 +3383,8 @@ const phoneManager = (() => {
       // A slow old receipt must not hold up the current conversation's read cadence.
       pollReceipts(); pollControls(); if (state.tune) void readTune();
       if (state.view === 'context') { void phoneReadContexts(); void phoneReadUsage(); renderContext(); return; }
+      // The chips' quota shading: one cached usage read per STRIP_USAGE_MS (poll runs only while the page is visible).
+      if (Date.now() >= state.stripUsageNext) { state.stripUsageNext=Date.now()+STRIP_USAGE_MS; void phoneReadUsage(); }
       // A viewed session's page carries its own state; the Manager is observed again once it is back.
       await Promise.all([phoneReadChat(),state.viewing ? null : observeState()]);
     } finally { state.pollBusy=false; }
