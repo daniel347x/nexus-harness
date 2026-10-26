@@ -46,7 +46,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/read-aloud/settings   the 🔊 Read Aloud settings: masked ElevenLabs key, voice, TTS model, the rewrite's
                                   provider/model override, the cached voice/model lists (no ElevenLabs call)
   POST /api/read-aloud/settings   save {schemaVersion 1, apiKey?, voiceId?, voiceName?, modelId?, rewriteProvider?,
-                                  rewriteModel?}; the key goes to elevenlabs.json (mode 600) and never comes back
+                                  rewriteModel?, rewriteThinking?}; the key goes to elevenlabs.json (mode 600) and never comes back
   POST /api/read-aloud/settings/test     {schemaVersion 1}: one subscription read, {ok, message}
   POST /api/read-aloud/settings/catalog  {schemaVersion 1}: read the account's voices and TTS models now, cache them
 """
@@ -2632,8 +2632,8 @@ class Handler(BaseHTTPRequestHandler):
                 return fail(400, "schema", "schemaVersion 1 required")
             if path == "/api/read-aloud/settings":
                 if not set(body) - {"schemaVersion"} or set(body) - {"schemaVersion", "apiKey", "voiceId", "voiceName", "modelId",
-                                                                    "rewriteProvider", "rewriteModel"}:
-                    return fail(400, "schema", "settings saves apiKey, voiceId (+voiceName), modelId or rewriteProvider (+rewriteModel)")
+                                                                    "rewriteProvider", "rewriteModel", "rewriteThinking"}:
+                    return fail(400, "schema", "settings saves apiKey, voiceId (+voiceName), modelId, rewriteProvider (+rewriteModel) or rewriteThinking")
                 return self._json(200, {"schemaVersion": 1, "backend": "read-aloud", **settings.update(body)})
             if path in ("/api/read-aloud/settings/test", "/api/read-aloud/settings/catalog"):
                 if set(body) != {"schemaVersion"}:

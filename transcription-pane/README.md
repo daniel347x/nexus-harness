@@ -796,10 +796,19 @@ The native conversation cache row is `—`, not OpenCode tokens; Refine's own pe
 result appears with its cost instead. Refine/provider settings and OpenCode routing are independent. Historical/worker targets
 stay view-only; registered Manager Send is the separately guarded native path below.
 Host sessions freeze Refine's own context path at the context read, separately
-from Send authority; `leafRef`/`fileEpoch` pin that path during provider/clipboard
-awaits. Later transcript growth is excluded from that frozen context; changing
-a record inside it refuses application. Native/windows-history retain their
-strict selected-path behavior.
+from Send authority; `leafRef`/`fileEpoch`/`contextIdentity` pin that path during provider/clipboard
+awaits. **A Manager mid-turn never blocks Refine:** later transcript growth is excluded from that
+frozen context and tolerated without any bound (new rows after it, tool calls and results, intermediate
+and final assistant text, the reply that was still streaming at the read and sent nothing, a message
+that was read gaining further blocks), during the read itself and at the desktop's pinned re-checks
+after inference and clipboard (`ClaudeFacade._frozen_changes`: the read remembers the prose each row
+sent, per frozen leaf). Refine still refuses, with `changed-context`, a message it read being
+**rewritten** rather than appended (its prose no longer begins with what was sent), and as before a
+different conversation (another execution, target or session), a new generation (`stale-generation`:
+the Manager's process was replaced; reselect), a changed epoch (`stale-epoch`) or an incomplete index.
+The desktop's pinned re-check no longer compares `leafUuid`, because the frozen path's last row can
+be the reply still in flight, which takes a record UUID as each block lands. Native/windows-history
+retain their strict selected-path behavior.
 
 ### OpenCode Managers on desktop and phone
 
@@ -1654,7 +1663,9 @@ and read by ElevenLabs in a pop-over player.
   phone and the desktop show the same values; nothing is read until the section is opened. **Rewrite model:** *Same as
   Refine* (the default), or a provider's model from Refine's model lists in this browser (or *Other … model id*), saved
   in `~/.config/opencode-companion/read-aloud.json`; it uses that provider's Refine API key in this browser, while
-  thinking and history stay Refine's. **ElevenLabs API key:** paste to set or replace it; it is written to
+  history stays Refine's. **Rewrite thinking:** *Same as Refine* (the default), or one of Refine's own levels (low,
+  medium, high, xhigh, max), chosen independently of the model and saved in the same file; each provider receives it
+  exactly as Refine sends that level, and the rewrite's time limit scales with it. **ElevenLabs API key:** paste to set or replace it; it is written to
   `elevenlabs.json` (mode 600) and only its last four characters come back; **Test** makes one subscription read (no
   characters billed) and says OK with the usage, or why not. **Voice:** your account's voices, read only on **↻ Load
   voices** (with the account's speech models; cached per key in the state folder's `elevenlabs-catalog.json`).
@@ -2561,7 +2572,13 @@ buttons go to the bottom of the screen and stay there as the keyboard settles or
 finger on one of the text box's buttons (Refine, After ---, ⋯ and its items, Send, maximize) holds the
 frame still until that tap's click: the keyboard resizing or the box losing
 focus waits until the click has landed (or the touch was cancelled, or the next touch lands
-elsewhere), so a tap on Refine with the keyboard up lands on Refine. A drag on
+elsewhere), so a tap on Refine with the keyboard up lands on Refine. The action row itself
+(Refine, After ---, ⋯, Send) acts when the touch **lifts** on a button (within 12 px of where it
+went down, inside the button as it was then), not on the click iOS sends afterwards: between the
+two, focus moves (Send leaves the box) and the frame and its strip can come or go, shifting the row
+before iOS hit-tests the click, which then landed elsewhere or nowhere. That later click, wherever it
+lands, is swallowed once (the next touch, or a second, clears it); a mouse, the keyboard and
+VoiceOver keep the ordinary click, and the touch guard that keeps the box's selection is unchanged. A drag on
 the strip is one continuous scroll through the whole view: toward the top it brings the chat up to
 fill the screen, then scrolls the conversation's history up to its oldest loaded message, then
 shows the rows above; toward the bottom the same in reverse, back to the newest message and the

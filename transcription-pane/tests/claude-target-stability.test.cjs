@@ -48,6 +48,22 @@ test('host Refine reads fresh leaf context then pins that path while transcript 
   changed=true;await assert.rejects(f.api.revalidateRefineTarget(frozen,undefined,ctx),/source\/path\/epoch changed/);
   assert.ok(requests.every(u=>!u.includes('/send')));
 });
+test('a live turn moving on never blocks host Refine: the pinned read decides, the boundary row may take its record UUID',async()=>{
+  const f=pane(),t=target(),context={...t,leafRef:ref('F'),leafUuid:null,contextIdentity:ref('C'),
+    targetRevision:0,text:'[USER]\nquestion',bytes:0,turns:1,users:1,readAt:10,status:'stored'};
+  context.bytes=Buffer.byteLength(context.text);f.api.state.backend='claude';f.api.state.claudeTarget=t;const frozen=f.api.freezeRefineTarget();
+  let pinned={};
+  f.ctx.fetch=async url=>url.startsWith('/api/claude/context?')?response(context):
+    response(envelope({...t,leafRef:context.leafRef,leafUuid:context.leafUuid,contextIdentity:context.contextIdentity,...pinned}));
+  const ctx=await f.api.buildContext(frozen);
+  // The reply in flight at the read finished meanwhile: the frozen path's last row now has a record UUID.
+  pinned={leafUuid:'33333333-3333-4333-8333-333333333333'};
+  await f.api.revalidateRefineTarget(frozen,undefined,ctx);
+  // A different frozen read (or epoch) is still a refusal.
+  for(const change of [{contextIdentity:ref('D')},{leafRef:ref('X')}]){
+    pinned=change;await assert.rejects(f.api.revalidateRefineTarget(frozen,undefined,ctx),/source\/path\/epoch changed/);
+  }
+});
 test('stale generation stays blocked and one click reselects only the same ready execution, preserving draft/receipts',async()=>{
   const f=pane(),old=target(),fresh={...old,targetRef:ref('N'),sessionRef:ref('K'),generation:2,leafRef:ref('F')};
   f.api.state.backend='claude';f.api.state.claudeTargetHint=old;f.box.value='unsaved dictation 😀';

@@ -891,7 +891,7 @@ class SettingsTests(unittest.TestCase):
     def test_defaults_are_todays_choices_and_nothing_calls_elevenlabs(self):
         view = self.settings.view()
         self.assertEqual((view["voiceId"], view["modelId"], view["rewrite"]),
-                         (ra.DEFAULTS["voice_id"], "eleven_multilingual_v2", {"provider": None, "model": None}))
+                         (ra.DEFAULTS["voice_id"], "eleven_multilingual_v2", {"provider": None, "model": None, "thinking": None}))
         self.assertEqual(view["key"], {"set": False, "masked": None})
         self.assertIsNone(view["voices"])
         self.assertEqual(view["models"], ra.FALLBACK_TTS_MODELS)
@@ -920,17 +920,32 @@ class SettingsTests(unittest.TestCase):
 
     def test_bad_values_are_schema_errors(self):
         for changes in ({"apiKey": "short"}, {"apiKey": "has a space in it 1234567"}, {"voiceId": "../x"},
-                        {"modelId": "Eleven V3!"}, {"rewriteProvider": "openai"}, {"rewriteProvider": "", "rewriteModel": "m"}):
+                        {"modelId": "Eleven V3!"}, {"rewriteProvider": "openai"}, {"rewriteProvider": "", "rewriteModel": "m"},
+                        {"rewriteThinking": "huge"}, {"rewriteThinking": 3}):
             with self.subTest(changes=changes), self.assertRaises(ra.ReadAloudError) as error:
                 self.settings.update(changes)
             self.assertEqual(error.exception.status, "schema")
 
     def test_the_rewrite_override_is_saved_and_cleared(self):
         view = self.settings.update({"rewriteProvider": "openrouter", "rewriteModel": "anthropic/claude-opus-5.5"})
-        self.assertEqual(view["rewrite"], {"provider": "openrouter", "model": "anthropic/claude-opus-5.5"})
+        self.assertEqual(view["rewrite"], {"provider": "openrouter", "model": "anthropic/claude-opus-5.5", "thinking": None})
         view = self.settings.update({"rewriteProvider": ""})
-        self.assertEqual(view["rewrite"], {"provider": None, "model": None})
+        self.assertEqual(view["rewrite"], {"provider": None, "model": None, "thinking": None})
         self.assertFalse((self.root / "elevenlabs.json").exists())  # the override never touches the ElevenLabs file
+
+    def test_the_rewrite_thinking_level_is_its_own_setting(self):
+        # Chosen alone (the model stays Refine's), kept across a model change, cleared back to Refine's.
+        view = self.settings.update({"rewriteThinking": "low"})
+        self.assertEqual(view["rewrite"], {"provider": None, "model": None, "thinking": "low"})
+        view = self.settings.update({"rewriteProvider": "anthropic", "rewriteModel": "claude-sonnet-5-5"})
+        self.assertEqual(view["rewrite"], {"provider": "anthropic", "model": "claude-sonnet-5-5", "thinking": "low"})
+        view = self.settings.update({"rewriteProvider": ""})
+        self.assertEqual(view["rewrite"]["thinking"], "low")
+        view = self.settings.update({"rewriteThinking": "max"})
+        self.assertEqual(view["rewrite"]["thinking"], "max")
+        view = self.settings.update({"rewriteThinking": ""})
+        self.assertEqual(view["rewrite"], {"provider": None, "model": None, "thinking": None})
+        self.assertIsNone(json.loads(self.settings.path.read_text())["rewrite_thinking"])
 
     def test_refresh_reads_the_account_once_and_caches_the_lists_for_that_key(self):
         with self.assertRaises(ra.ReadAloudError):
@@ -1176,6 +1191,8 @@ class RouteTests(unittest.TestCase):
         code, _, data = self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "apiKey": SECRET})
         self.assertEqual((code, data["key"]["masked"]), (200, "…WXYZ"))
         self.assertNotIn(SECRET, json.dumps(data))
+        code, _, data = self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "rewriteThinking": "xhigh"})
+        self.assertEqual((code, data["rewrite"]["thinking"]), (200, "xhigh"))
         self.assertEqual(account.calls, [])
         code, _, data = self.request("POST", "/api/read-aloud/settings/catalog", {"schemaVersion": 1})
         self.assertEqual((code, [v["id"] for v in data["voices"]]), (200, ["v-a"]))
