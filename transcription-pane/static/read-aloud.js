@@ -269,7 +269,7 @@
           try {
             result = await opcRefineCore.callWithRetry({ provider: s.provider, model: s.model, apiKey: s.apiKey, thinking: s.thinking,
               ...(Number.isInteger(s.outputTokens) ? { outputTokens: s.outputTokens } : {}),
-              system: req.system, user: req.user, anthropicUser: req.anthropicUser,
+              system: req.system, user: req.user, anthropicUser: req.anthropicUser, routerCache: true,
               cacheKey: 'read-aloud:' + spec.backend + ':' + spec.conversation, signal: job.controller.signal, deadline: () => deadline });
           } catch (e) { throw plain(label + providerError(e, s, !!reply), { cancelled: !!(e && e.userCanceled) }); }
           const text = String(result.text || '').replace(/\s+$/, '');

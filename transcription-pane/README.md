@@ -1654,11 +1654,14 @@ and read by ElevenLabs in a pop-over player.
   of the message, raw** (`<message-after>`), the way Refine frames a selection with its draft before and after. Each
   pass is saved the moment it lands and goes straight into the player's queue; the next pass is sent at once (not when
   the audio ends). A failure names the pass and keeps what was saved and plays.
-- **Prompt caching per provider:** Anthropic direct puts the one-hour breakpoints on the system prompt and the history
-  end (as Refine does), measured: a later pass reads the whole history from the cache (36,595 of 39,000 input tokens on a
-  100 KB conversation) and writes nothing. OpenRouter and DeepInfra get Refine's plain string messages with no cache
-  breakpoints (as Refine does there): no caching for Claude models through OpenRouter; any automatic provider-side
-  caching is the provider's own, and the pane reads no cache counts for them.
+- **Prompt caching per provider** (measured 2026-10-26): **Anthropic direct** puts the one-hour breakpoints on the system
+  prompt and the history end, as Refine does; a later pass reads the whole history from the cache (36,595 of 39,051
+  input tokens on a 100 KB conversation) and writes nothing. **OpenRouter** caches a Claude model only at Anthropic's own
+  breakpoints, which Refine's plain string prompt does not carry (0 cached tokens on a repeat); Read Aloud's calls
+  (`routerCache` in `refine-core.js` `callOnce`) send the same one-hour breakpoints in content parts there, so a
+  repeat read 10,459 of 10,828 tokens from the cache ($0.0038 instead of $0.0435). Refine's own OpenRouter call is
+  unchanged. **DeepInfra** caches a repeated prefix by itself (GLM-5.2: 7,424 of 7,547 tokens on a repeat). Read Aloud
+  records the routers' cache counts with its cost; Refine's cost line shows none for routers, as before.
 - **The prompt** has Refine's four-part structure and anti-injection order (`<chat-history>` · the `<message>` with its
   speaker · the final fence) and lives beside Refine's in `static/refine-defaults.js` (`READ_ALOUD_*`,
   `READ_ALOUD_PARTS`). Edit it in ⚙ Refine settings → 📜 Prompt, the four **Read aloud ·** parts; overrides are saved as

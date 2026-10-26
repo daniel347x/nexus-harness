@@ -646,8 +646,8 @@ function pipeline({ fail = null } = {}) {
     if (url === '/api/read-aloud/settings') return json({ rewrite: null });
     if (url.startsWith('/api/read-aloud/item?')) return json({ found: false, config: { configured: true, playbackRate: 1.35 } });
     if (url.startsWith('https://openrouter.ai/')) {
-      const k = calls.length;
-      calls.push(body.messages[1].content);
+      const k = calls.length, content = body.messages[1].content;
+      calls.push(Array.isArray(content) ? content.map(part => part.text).join('') : content);
       if (gates.has(k)) await gates.get(k);
       if (fail === k) return { ok: false, status: 400, json: async () => ({ error: { message: 'bad pass' } }) };
       return json({ choices: [{ finish_reason: 'stop', message: { content: 'SPOKEN ' + k + '.' } }], usage: { cost: 0.01 } });
@@ -754,4 +754,35 @@ test('the player starts on the first pass, holds at the end of what is ready, an
     assert.equal(state(), 'Finished · ⏮ or ▶ to hear it again');
     assert.equal(page.body.querySelector('.ra-regenerate').disabled, false);
   } finally { f.api.close(); }
+});
+
+test('through OpenRouter a Claude rewrite caches like Anthropic direct (Read Aloud only); router cache counts are read', async () => {
+  const f = boot();
+  const core = f.context.opcRefineCore;
+  const { history, boundaries } = historyOf(['[USER]\nOne.', '[ASSISTANT]\nTwo.']);
+  const req = f.api.request({ text: 'Read this.', history, historyBoundaries: boundaries, messageAfter: 'The rest.' });
+  const run = async (provider, model, routerCache) => {
+    let body = null;
+    const fetch = async (url, init) => { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({
+      choices: [{ finish_reason: 'stop', message: { content: 'Spoken.' } }],
+      usage: { cost: 0.002, prompt_tokens_details: { cached_tokens: 1200, cache_write_tokens: 30 } } }) }; };
+    const out = await core.callOnce({ provider, model, apiKey: 'k', system: req.system, user: req.user, anthropicUser: req.anthropicUser,
+      routerCache, fetch, setInterval, clearInterval, controller: new AbortController() });
+    return { body, out: plain(out) };
+  };
+  const claude = await run('openrouter', 'anthropic/claude-opus-5.5', true);
+  const [system, user] = claude.body.messages;
+  assert.deepEqual(plain(system.content), [{ type: 'text', text: req.system, cache_control: { type: 'ephemeral', ttl: '1h' } }]);
+  assert.deepEqual(user.content.map(part => part.cache_control ? 'cached' : 'plain'), ['plain', 'cached', 'plain']);  // the history end
+  assert.equal(user.content.map(part => part.text).join(''), req.user);          // the same words as the string prompt
+  assert.deepEqual(claude.out.cache, { read: 1200, write: 30 });
+  const refine = await run('openrouter', 'anthropic/claude-opus-5.5', false);    // Refine's own call: unchanged
+  assert.deepEqual(refine.body.messages.map(m => typeof m.content), ['string', 'string']);
+  assert.equal(refine.out.cache, undefined);
+  const other = await run('openrouter', 'x-ai/grok-5', true);                    // not Claude: the string prompt, counts read
+  assert.deepEqual(other.body.messages.map(m => typeof m.content), ['string', 'string']);
+  assert.deepEqual(other.out.cache, { read: 1200, write: 30 });
+  const deepinfra = await run('deepinfra', 'zai-org/GLM-5.2', true);             // DeepInfra caches a prefix by itself
+  assert.equal(deepinfra.body.messages[1].content, req.user);
+  assert.deepEqual(deepinfra.out.cache, { read: 1200, write: 30 });
 });
