@@ -47,6 +47,18 @@ TEXT_LIMIT = 400_000          # one rewritten turn; the widget had no length lim
 KEY_PART = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
 BACKENDS = ("claude", "opencode")
 RETRY_DELAYS = (0.5, 1, 2, 4, 8)  # the widget's elevenFetchChunk backoff, transient failures only
+# The settings section (ReadAloudSettings): the rewrite's own provider/model, beside elevenlabs.json.
+SETTINGS_PATH = CONFIG_PATH.parent / "read-aloud.json"
+API = "https://api.elevenlabs.io"
+REWRITE_PROVIDERS = ("anthropic", "openrouter", "deepinfra")
+REWRITE_MODEL = re.compile(r"[A-Za-z0-9_.:/@-]{1,200}")
+VOICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+TTS_MODEL = re.compile(r"[a-z0-9_.-]{1,80}")
+# When the account's model list cannot be read: ElevenLabs' current text-to-speech models.
+FALLBACK_TTS_MODELS = [{"id": "eleven_multilingual_v2", "name": "Eleven Multilingual v2"},
+                       {"id": "eleven_v3", "name": "Eleven v3"},
+                       {"id": "eleven_turbo_v2_5", "name": "Eleven Turbo v2.5"},
+                       {"id": "eleven_flash_v2_5", "name": "Eleven Flash v2.5"}]
 
 
 class ReadAloudError(Exception):
@@ -142,8 +154,9 @@ class ReadAloudConfig:
                 stamp = (stat.st_mtime_ns, stat.st_size)
             except FileNotFoundError:
                 self._stamp, self._data, self._error = None, None, "not-configured"
-                raise ReadAloudError(503, "not-configured", f"ElevenLabs is not set up: put your key in {self.path} "
-                                     '({"api_key": "…", "voice_id": "…"}), then click again') from None
+                raise ReadAloudError(503, "not-configured", "ElevenLabs is not set up: add your key in 🔊 Read Aloud settings "
+                                     f"(⚙ here, Refine setup on the phone, ⚙ Refine settings on the desktop; it is kept in {self.path}), "
+                                     "then click again") from None
             if stamp != self._stamp:
                 try:
                     raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -228,6 +241,209 @@ class ElevenLabsVoice:
             if attempt < len(RETRY_DELAYS):
                 self.sleep(RETRY_DELAYS[attempt])
         raise ReadAloudError(502, "tts-unavailable", "ElevenLabs did not answer after retries (" + str(last) + ")")
+
+
+def write_private_json(path, data):
+    """Write a settings file atomically, owner-only (mode 600) from its first byte."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def mask_key(key):
+    """What the browser may see of a key: its last four characters."""
+    return "…" + key[-4:] if isinstance(key, str) and len(key) >= 8 else ("set" if key else None)
+
+
+def key_print(key):
+    """A short fingerprint that ties a cached voice list to the key that read it (never the key itself)."""
+    return hashlib.sha256(("read-aloud:" + key).encode()).hexdigest()[:16]
+
+
+class ElevenLabsAccount:
+    """Read-only calls on Dan's ElevenLabs account, made only on an explicit settings action: the voices, the
+    text-to-speech models and the subscription (the key test; it costs no characters)."""
+
+    def __init__(self, opener=urllib.request.urlopen):
+        self.opener = opener
+
+    def _get(self, key, path):
+        request = urllib.request.Request(API + path, method="GET", headers={"xi-api-key": key, "Accept": "application/json"})
+        try:
+            with self.opener(request, timeout=20) as response:
+                return json.loads(response.read() or b"null")
+        except urllib.error.HTTPError as e:
+            status, detail = "", ""
+            try:
+                d = json.loads(e.read() or b"{}").get("detail")
+                status, detail = (d.get("status") or "", d.get("message") or "") if isinstance(d, dict) else ("", str(d or ""))
+            except (ValueError, OSError, AttributeError):
+                pass
+            if e.code == 401 and status == "missing_permissions":
+                raise ReadAloudError(502, "tts-permission", "the key works but lacks a permission ElevenLabs needs for this"
+                                     + (": " + detail if detail else "")) from None
+            if e.code == 401:
+                raise ReadAloudError(502, "tts-key", "ElevenLabs rejected the API key (401)"
+                                     + (": " + detail if detail else "")) from None
+            raise ReadAloudError(502, "tts-refused", f"ElevenLabs answered HTTP {e.code}" + (": " + detail if detail else "")) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise ReadAloudError(502, "tts-unavailable", "ElevenLabs could not be reached (" + str(getattr(e, "reason", e)) + ")") from None
+        except ValueError:
+            raise ReadAloudError(502, "tts-refused", "ElevenLabs answered something that is not JSON") from None
+
+    def voices(self, key):
+        data = self._get(key, "/v1/voices")
+        rows = data.get("voices") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise ReadAloudError(502, "tts-refused", "ElevenLabs answered no voice list")
+        out = [{"id": v["voice_id"], "name": str(v.get("name") or v["voice_id"])[:120], "category": str(v.get("category") or "")[:40]}
+               for v in rows if isinstance(v, dict) and isinstance(v.get("voice_id"), str) and VOICE_ID.fullmatch(v["voice_id"])]
+        return sorted(out, key=lambda v: v["name"].lower())
+
+    def models(self, key):
+        data = self._get(key, "/v1/models")
+        if not isinstance(data, list):
+            raise ReadAloudError(502, "tts-refused", "ElevenLabs answered no model list")
+        return [{"id": m["model_id"], "name": str(m.get("name") or m["model_id"])[:120]} for m in data
+                if isinstance(m, dict) and isinstance(m.get("model_id"), str) and TTS_MODEL.fullmatch(m["model_id"])
+                and m.get("can_do_text_to_speech", True)]
+
+    def subscription(self, key):
+        data = self._get(key, "/v1/user/subscription")
+        return data if isinstance(data, dict) else {}
+
+
+# @beacon[
+#   id=opc-pane@ReadAloudSettings,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The 🔊 Read Aloud settings section's server half, shared by the phone and the desktop: the ElevenLabs key (stored only in elevenlabs.json, mode 600; the browser sees its last four characters), voice and TTS model, and the rewrite's provider/model override (read-aloud.json; none = Refine's). ElevenLabs is called only on test and catalog refresh; the voice/model lists are cached on disk per key.,
+# ]
+class ReadAloudSettings:
+    def __init__(self, config=None, account=None, path=SETTINGS_PATH, catalog_path=STATE_DIR / "elevenlabs-catalog.json"):
+        self.config = config or ReadAloudConfig()
+        self.account = account or ElevenLabsAccount()
+        self.path, self.catalog_path = Path(path), Path(catalog_path)
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _json(path, strict):
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            if strict:
+                raise ReadAloudError(409, "unreadable", f"{path} is not valid JSON; fix or remove it by hand first") from None
+            return {}
+        if not isinstance(raw, dict):
+            if strict:
+                raise ReadAloudError(409, "unreadable", f"{path} is not a JSON object; fix or remove it by hand first")
+            return {}
+        return raw
+
+    def _key(self, raw):
+        key = raw.get("api_key")
+        return key.strip() if isinstance(key, str) and key.strip() else None
+
+    def rewrite(self):
+        raw = self._json(self.path, False)
+        provider = raw.get("rewrite_provider") if raw.get("rewrite_provider") in REWRITE_PROVIDERS else None
+        model = raw.get("rewrite_model") if provider and isinstance(raw.get("rewrite_model"), str) and REWRITE_MODEL.fullmatch(raw["rewrite_model"]) else None
+        return {"provider": provider, "model": model}
+
+    def view(self):
+        """The section's whole state: never the key, and no ElevenLabs call (the lists come from the last refresh)."""
+        raw = self._json(self.config.path, False)
+        key = self._key(raw)
+        catalog = self._json(self.catalog_path, False)
+        if not key or catalog.get("key") != key_print(key):
+            catalog = {}
+        public = self.config.public()
+        return {"configured": public["configured"], "error": public.get("error"),
+                "key": {"set": bool(key), "masked": mask_key(key)},
+                "voiceId": raw.get("voice_id") if isinstance(raw.get("voice_id"), str) else DEFAULTS["voice_id"],
+                "voiceName": raw.get("voice_name") if isinstance(raw.get("voice_name"), str) else None,
+                "modelId": raw.get("model_id") if isinstance(raw.get("model_id"), str) else DEFAULTS["model_id"],
+                "defaultModelId": DEFAULTS["model_id"], "rewrite": self.rewrite(),
+                "voices": catalog.get("voices"), "models": catalog.get("models") or FALLBACK_TTS_MODELS,
+                "modelsFromAccount": bool(catalog.get("models")), "catalogAt": catalog.get("at"),
+                "configPath": str(self.config.path)}
+
+    def update(self, changes):
+        """Save the fields given; an unreadable elevenlabs.json is never overwritten."""
+        eleven, rewrite = {}, None
+        if "apiKey" in changes:
+            key = changes["apiKey"]
+            if not isinstance(key, str) or not re.fullmatch(r"[\x21-\x7e]{16,256}", key.strip()):
+                raise ReadAloudError(400, "schema", "an ElevenLabs API key is 16 to 256 visible characters with no spaces")
+            eleven["api_key"] = key.strip()
+        if "voiceId" in changes:
+            if not isinstance(changes["voiceId"], str) or not VOICE_ID.fullmatch(changes["voiceId"]):
+                raise ReadAloudError(400, "schema", "voiceId is an ElevenLabs voice id")
+            name = changes.get("voiceName")
+            if name is not None and (not isinstance(name, str) or len(name) > 200):
+                raise ReadAloudError(400, "schema", "voiceName is a short text")
+            eleven["voice_id"], eleven["voice_name"] = changes["voiceId"], name or None
+        if "modelId" in changes:
+            if not isinstance(changes["modelId"], str) or not TTS_MODEL.fullmatch(changes["modelId"]):
+                raise ReadAloudError(400, "schema", "modelId is an ElevenLabs model id")
+            eleven["model_id"] = changes["modelId"]
+        if "rewriteProvider" in changes:
+            provider, model = changes["rewriteProvider"] or None, changes.get("rewriteModel") or None
+            if provider is not None and provider not in REWRITE_PROVIDERS:
+                raise ReadAloudError(400, "schema", "rewriteProvider is anthropic, openrouter, deepinfra or empty (Refine's)")
+            if model is not None and (provider is None or not isinstance(model, str) or not REWRITE_MODEL.fullmatch(model)):
+                raise ReadAloudError(400, "schema", "rewriteModel is a model id, with a rewriteProvider")
+            rewrite = {"rewrite_provider": provider, "rewrite_model": model}
+        with self.lock:
+            if eleven:
+                raw = self._json(self.config.path, True)
+                write_private_json(self.config.path, {**raw, **eleven})
+            if rewrite is not None:
+                write_private_json(self.path, {**self._json(self.path, False), **rewrite})
+        return self.view()
+
+    def _need_key(self):
+        key = self._key(self._json(self.config.path, False))
+        if not key:
+            raise ReadAloudError(409, "not-configured", "no ElevenLabs API key yet: paste one and save it first")
+        return key
+
+    def test(self):
+        """One cheap ElevenLabs call (the subscription read, no characters billed): OK with the usage, or why not."""
+        key = self._need_key()
+        try:
+            sub = self.account.subscription(key)
+        except ReadAloudError as e:
+            if e.status == "tts-permission":
+                return {"ok": True, "message": "ElevenLabs accepted the key (it may not read account details: " + str(e) + ")"}
+            return {"ok": False, "message": str(e)}
+        bits = ["ElevenLabs accepted the key"]
+        if sub.get("tier"):
+            bits.append("plan " + str(sub["tier"]))
+        if isinstance(sub.get("character_count"), int) and isinstance(sub.get("character_limit"), int):
+            bits.append(f"{sub['character_count']:,} of {sub['character_limit']:,} characters used")
+        return {"ok": True, "message": " · ".join(bits)}
+
+    def refresh(self):
+        """Read the account's voices (and its TTS models, else the fixed list) once, and cache them for this key."""
+        key = self._need_key()
+        voices = self.account.voices(key)
+        try:
+            models = self.account.models(key) or None
+        except ReadAloudError:
+            models = None
+        with self.lock:
+            write_private_json(self.catalog_path, {"key": key_print(key), "at": int(time.time() * 1000),
+                                                   "voices": voices, "models": models})
+        return self.view()
 
 
 def voice_of(config):

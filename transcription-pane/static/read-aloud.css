@@ -36,6 +36,24 @@
 .ra-chunk p:last-child { margin-bottom:0; }
 .ra-foot { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
 .ra-info { font-size:11.5px; color:var(--ra-faint); overflow-wrap:anywhere; }
+/* ⚙ in the pop-over's head opens the 🔊 Read Aloud settings section between the head and the status line. */
+.ra-gear { margin-left:auto; }
+.ra-gear + .ra-close { margin-left:0; }
+.ra-settings-host { border:1px solid var(--ra-line); border-radius:8px; padding:4px 10px 8px; max-height:50vh; overflow:auto; }
+.ra-settings-host[hidden] { display:none; }
+/* The 🔊 Read Aloud settings section, wherever it is mounted (pop-over, phone Refine setup, desktop ⚙ Refine settings):
+   layout only, so each page's own control styles apply. */
+.ra-settings > summary { cursor:pointer; font-weight:600; padding:4px 0; }
+.ra-settings-body { display:flex; flex-direction:column; gap:4px; padding:2px 0 4px; }
+.ra-set-label { display:block; margin-top:6px; font-size:.9em; opacity:.85; }
+.ra-set-line { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.ra-set-line > select, .ra-set-line > input { flex:1 1 12em; width:auto; min-width:0; }
+.ra-set-line > button { flex:none; width:auto; }
+.ra-set-keynow { font-variant-numeric:tabular-nums; opacity:.85; }
+.ra-set-hint { margin:2px 0; font-size:.85em; opacity:.7; }
+.ra-set-status { min-height:1.3em; font-size:.9em; overflow-wrap:anywhere; }
+.ra-set-status[data-kind="ok"] { color:#7ee2a6; }
+.ra-set-status[data-kind="error"] { color:#ff9c9c; }
 /* The phone (and any narrow frame): a full-screen sheet with thumb-sized controls. */
 @media (max-width: 600px) {
   .ra-overlay { align-items:stretch; }
@@ -44,6 +62,7 @@
   .ra-controls { flex-wrap:wrap; }
   .ra-controls .ra-seek { order:5; flex-basis:100%; height:28px; }
   .ra-overlay button, .ra-overlay select { padding:7px 12px; font-size:15px; }
+  .ra-overlay select { font-size:16px; min-height:40px; } /* 16px: iOS Safari zooms the page into a smaller select when it opens */
   .ra-play { min-width:56px; }
   .ra-text { font-size:16px; }
 }

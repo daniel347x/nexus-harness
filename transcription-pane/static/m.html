@@ -189,6 +189,8 @@
           <p class="m-new-hint">On: Refine sends only the passage and your dictionary; What Refine sends still shows the full prompt, with no history.</p>
           <label for="m-dictionary">Dictionary (JSON array of spellings)</label><textarea id="m-dictionary" rows="3" spellcheck="false"></textarea>
           <label for="m-import">Import settings JSON (contains your API key)</label><textarea id="m-import" rows="3" autocapitalize="none" spellcheck="false" placeholder="Paste the PC export; leaving this field imports it"></textarea>
+          <!-- 🔊 Read Aloud settings (read-aloud.js settingsPanel mounts here; read only when opened). -->
+          <div id="m-read-aloud-settings" data-read-aloud-settings></div>
           <div id="m-setup-status" role="status"></div>
         </div>
         <div id="m-original-panel" class="m-extra-panel" hidden>

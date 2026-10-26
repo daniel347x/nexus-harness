@@ -846,6 +846,155 @@ class FakeManagers:
         return self.reply
 
 
+class FakeAccount:
+    """ElevenLabsAccount stand-in: canned voices/models/subscription, every call counted by name."""
+
+    def __init__(self, voices=None, models=None, subscription=None, error=None, models_error=None):
+        self.voices_, self.models_, self.sub, self.error, self.models_error = voices, models, subscription, error, models_error
+        self.calls = []
+
+    def voices(self, key):
+        self.calls.append(("voices", key))
+        if self.error:
+            raise self.error
+        return self.voices_
+
+    def models(self, key):
+        self.calls.append(("models", key))
+        if self.models_error:
+            raise self.models_error
+        return self.models_
+
+    def subscription(self, key):
+        self.calls.append(("subscription", key))
+        if self.error:
+            raise self.error
+        return self.sub or {}
+
+
+SECRET = "sk_fixture0123456789abcdefWXYZ"
+
+
+class SettingsTests(unittest.TestCase):
+    """ReadAloudSettings over temp files: the write-only key, voice/model choices, the rewrite override, the catalog."""
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix="ra-settings-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.config = ra.ReadAloudConfig(self.root / "elevenlabs.json")
+        self.account = FakeAccount(voices=[{"id": "v-b", "name": "Bella", "category": "premade"},
+                                           {"id": "v-a", "name": "Adam", "category": "cloned"}],
+                                   models=[{"id": "eleven_v3", "name": "Eleven v3"}],
+                                   subscription={"tier": "creator", "character_count": 1200, "character_limit": 100000})
+        self.settings = ra.ReadAloudSettings(self.config, self.account, self.root / "read-aloud.json", self.root / "catalog.json")
+
+    def test_defaults_are_todays_choices_and_nothing_calls_elevenlabs(self):
+        view = self.settings.view()
+        self.assertEqual((view["voiceId"], view["modelId"], view["rewrite"]),
+                         (ra.DEFAULTS["voice_id"], "eleven_multilingual_v2", {"provider": None, "model": None}))
+        self.assertEqual(view["key"], {"set": False, "masked": None})
+        self.assertIsNone(view["voices"])
+        self.assertEqual(view["models"], ra.FALLBACK_TTS_MODELS)
+        self.assertEqual(self.account.calls, [])
+
+    def test_the_key_is_saved_owner_only_and_only_its_last_four_characters_come_back(self):
+        view = self.settings.update({"apiKey": "  " + SECRET + " "})
+        self.assertEqual(view["key"], {"set": True, "masked": "…WXYZ"})
+        self.assertNotIn(SECRET, json.dumps(view))
+        self.assertEqual(json.loads((self.root / "elevenlabs.json").read_text())["api_key"], SECRET)
+        self.assertEqual((self.root / "elevenlabs.json").stat().st_mode & 0o777, 0o600)
+        self.assertIs(view["configured"], True)
+        self.assertEqual(self.config.load()["api_key"], SECRET)
+
+    def test_saving_keeps_the_hand_written_settings_and_refuses_an_unreadable_file(self):
+        (self.root / "elevenlabs.json").write_text(json.dumps({"api_key": SECRET, "chunk_chars": 800, "voice_id": "old"}))
+        self.settings.update({"voiceId": "v-a", "voiceName": "Adam", "modelId": "eleven_v3"})
+        raw = json.loads((self.root / "elevenlabs.json").read_text())
+        self.assertEqual((raw["api_key"], raw["chunk_chars"], raw["voice_id"], raw["voice_name"], raw["model_id"]),
+                         (SECRET, 800, "v-a", "Adam", "eleven_v3"))
+        (self.root / "elevenlabs.json").write_text("{not json")
+        with self.assertRaises(ra.ReadAloudError) as error:
+            self.settings.update({"voiceId": "v-b"})
+        self.assertEqual(error.exception.status, "unreadable")
+        self.assertEqual((self.root / "elevenlabs.json").read_text(), "{not json")
+
+    def test_bad_values_are_schema_errors(self):
+        for changes in ({"apiKey": "short"}, {"apiKey": "has a space in it 1234567"}, {"voiceId": "../x"},
+                        {"modelId": "Eleven V3!"}, {"rewriteProvider": "openai"}, {"rewriteProvider": "", "rewriteModel": "m"}):
+            with self.subTest(changes=changes), self.assertRaises(ra.ReadAloudError) as error:
+                self.settings.update(changes)
+            self.assertEqual(error.exception.status, "schema")
+
+    def test_the_rewrite_override_is_saved_and_cleared(self):
+        view = self.settings.update({"rewriteProvider": "openrouter", "rewriteModel": "anthropic/claude-opus-5.5"})
+        self.assertEqual(view["rewrite"], {"provider": "openrouter", "model": "anthropic/claude-opus-5.5"})
+        view = self.settings.update({"rewriteProvider": ""})
+        self.assertEqual(view["rewrite"], {"provider": None, "model": None})
+        self.assertFalse((self.root / "elevenlabs.json").exists())  # the override never touches the ElevenLabs file
+
+    def test_refresh_reads_the_account_once_and_caches_the_lists_for_that_key(self):
+        with self.assertRaises(ra.ReadAloudError):
+            self.settings.refresh()  # no key yet
+        self.settings.update({"apiKey": SECRET})
+        view = self.settings.refresh()
+        self.assertEqual([v["name"] for v in view["voices"]], ["Bella", "Adam"])  # as the account answered
+        self.assertEqual((view["models"], view["modelsFromAccount"]), ([{"id": "eleven_v3", "name": "Eleven v3"}], True))
+        self.assertEqual([c[0] for c in self.account.calls], ["voices", "models"])
+        self.assertNotIn(SECRET, (self.root / "catalog.json").read_text())
+        self.assertEqual(self.settings.view()["voices"][0]["id"], "v-b")  # cached: no new call
+        self.assertEqual(len(self.account.calls), 2)
+        self.settings.update({"apiKey": SECRET + "2"})
+        self.assertIsNone(self.settings.view()["voices"])  # a replaced key drops the old account's lists
+
+    def test_an_unreadable_model_list_falls_back_to_the_fixed_one(self):
+        self.account.models_error = ra.ReadAloudError(502, "tts-permission", "no models_read")
+        self.settings.update({"apiKey": SECRET})
+        view = self.settings.refresh()
+        self.assertEqual((view["models"], view["modelsFromAccount"]), (ra.FALLBACK_TTS_MODELS, False))
+
+    def test_the_key_test_reports_ok_with_usage_or_the_error(self):
+        self.settings.update({"apiKey": SECRET})
+        result = self.settings.test()
+        self.assertEqual(result, {"ok": True, "message": "ElevenLabs accepted the key · plan creator · 1,200 of 100,000 characters used"})
+        self.account.error = ra.ReadAloudError(502, "tts-key", "ElevenLabs rejected the API key (401)")
+        self.assertEqual(self.settings.test(), {"ok": False, "message": "ElevenLabs rejected the API key (401)"})
+        self.account.error = ra.ReadAloudError(502, "tts-permission", "the key works but lacks user_read")
+        self.assertIs(self.settings.test()["ok"], True)
+
+
+class AccountTests(unittest.TestCase):
+    """ElevenLabsAccount's request shape and answers against a fake opener."""
+
+    def test_voices_are_read_with_the_key_header_and_bad_rows_dropped(self):
+        calls = []
+
+        def opener(request, timeout=None):
+            calls.append(request)
+            return Reply(json.dumps({"voices": [{"voice_id": "v1", "name": "Rachel", "category": "premade"},
+                                                {"voice_id": "../bad", "name": "x"}, {"name": "no id"}]}).encode())
+        voices = ra.ElevenLabsAccount(opener).voices(SECRET)
+        self.assertEqual(voices, [{"id": "v1", "name": "Rachel", "category": "premade"}])
+        self.assertEqual((calls[0].full_url, calls[0].get_method(), calls[0].get_header("Xi-api-key")),
+                         ("https://api.elevenlabs.io/v1/voices", "GET", SECRET))
+
+    def test_models_keep_text_to_speech_only(self):
+        reply = Reply(json.dumps([{"model_id": "eleven_v3", "name": "v3", "can_do_text_to_speech": True},
+                                  {"model_id": "eleven_english_sts_v2", "can_do_text_to_speech": False}]).encode())
+        self.assertEqual(ra.ElevenLabsAccount(lambda r, timeout=None: reply).models(SECRET), [{"id": "eleven_v3", "name": "v3"}])
+
+    def test_a_401_is_a_rejected_key_unless_it_is_a_missing_permission(self):
+        def opener_for(detail):
+            def opener(request, timeout=None):
+                raise http_error(401, detail)
+            return opener
+        with self.assertRaises(ra.ReadAloudError) as error:
+            ra.ElevenLabsAccount(opener_for({"status": "invalid_api_key", "message": "bad"})).subscription(SECRET)
+        self.assertEqual(error.exception.status, "tts-key")
+        with self.assertRaises(ra.ReadAloudError) as error:
+            ra.ElevenLabsAccount(opener_for({"status": "missing_permissions", "message": "user_read"})).subscription(SECRET)
+        self.assertEqual(error.exception.status, "tts-permission")
+
+
 class RouteTests(unittest.TestCase):
     """`/api/read-aloud/*` over a real ephemeral loopback server with injected readers and a temp store."""
 
@@ -1016,6 +1165,27 @@ class RouteTests(unittest.TestCase):
         self.assertEqual((code, data["status"]), (503, "not-configured"))
         self.assertIn("ElevenLabs is not set up", data["error"])
         self.assertNotIn("offline-fixture-not-a-key", json.dumps(data))
+
+    def test_the_settings_routes_never_answer_the_key_and_reach_elevenlabs_only_on_request(self):
+        account = FakeAccount(voices=[{"id": "v-a", "name": "Adam", "category": ""}], models=None, subscription={})
+        root = pathlib.Path(self.temp)
+        self.httpd.read_aloud_settings = ra.ReadAloudSettings(ra.ReadAloudConfig(root / "elevenlabs.json"), account,
+                                                              root / "read-aloud.json", root / "catalog.json")
+        code, _, data = self.request("GET", "/api/read-aloud/settings")
+        self.assertEqual((code, data["key"]["set"], data["voiceId"]), (200, False, ra.DEFAULTS["voice_id"]))
+        code, _, data = self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "apiKey": SECRET})
+        self.assertEqual((code, data["key"]["masked"]), (200, "…WXYZ"))
+        self.assertNotIn(SECRET, json.dumps(data))
+        self.assertEqual(account.calls, [])
+        code, _, data = self.request("POST", "/api/read-aloud/settings/catalog", {"schemaVersion": 1})
+        self.assertEqual((code, [v["id"] for v in data["voices"]]), (200, ["v-a"]))
+        code, _, data = self.request("POST", "/api/read-aloud/settings/test", {"schemaVersion": 1})
+        self.assertEqual((code, data["ok"]), (200, True))
+        self.assertEqual(self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1})[0], 400)
+        self.assertEqual(self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "api_key": "x"})[0], 400)
+        self.assertEqual(self.request("POST", "/api/read-aloud/settings/test", {"schemaVersion": 1, "x": 1})[0], 400)
+        self.assertEqual(self.request("GET", "/api/read-aloud/settings?x=1")[0], 400)
+        self.assertEqual(self.request("DELETE", "/api/read-aloud/settings")[0], 405)
 
     def test_read_aloud_routes_are_same_origin_only(self):
         saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)

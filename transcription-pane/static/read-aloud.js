@@ -60,6 +60,26 @@
     try { s = typeof spec.settings === 'function' ? spec.settings() : null; } catch (_) { s = null; }
     return s && typeof s.provider === 'string' ? { ...ownSettings(), ...s } : ownSettings();
   }
+  // Refine's model list for one provider in this browser (the saved list, the saved model, the built-in default):
+  // what the 🔊 Read Aloud rewrite-model picker offers, and a provider-only override's model.
+  function refineModels(p) {
+    let list = [];
+    try { const a = JSON.parse(setting('refine_' + p + '_models_list', '[]')); if (Array.isArray(a)) list = a.filter(m => typeof m === 'string' && m.trim()); } catch (_) {}
+    for (const m of [setting('refine_' + p + '_model'), DEFAULT_MODELS[p]]) if (m && m.trim() && !list.includes(m)) list.push(m);
+    return list;
+  }
+  // The rewrite's own provider/model from the 🔊 Read Aloud settings (server-side, shared by phone and desktop), else
+  // null = Refine's. Its key is Refine's key for that provider in this browser; thinking and history stay Refine's.
+  async function rewriteChoice() {
+    try { const got = await api('GET', '/api/read-aloud/settings'); return got && got.rewrite && got.rewrite.provider ? got.rewrite : null; }
+    catch (_) { return null; }
+  }
+  function withChoice(s, choice) {
+    if (!choice || !Object.hasOwn(DEFAULT_MODELS, choice.provider)) return s;
+    const p = choice.provider, model = choice.model || refineModels(p)[0];
+    if (p === s.provider && model === s.model) return s;
+    return { ...s, provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), outputTokens: null, readAloudModel: true };
+  }
 
   // @beacon[
   //   id=opc-pane@readAloudRequest,
@@ -109,7 +129,7 @@
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One turn's listening rewrite as a job that outlives its player: the conversation before the message (GET /api/read-aloud/context, Refine's history mode), Refine's provider call with the read-aloud request and a thinking-scaled deadline under a pane-activity lease, then POST /api/read-aloud/item with the message's SHA-256; a reopen attaches to the job in flight.,
+  //   comment=One turn's listening rewrite as a job that outlives its player: the conversation before the message (GET /api/read-aloud/context, Refine's history mode), Refine's provider call (or the 🔊 Read Aloud settings' own provider/model, with that provider's Refine key) with the read-aloud request and a thinking-scaled deadline under a pane-activity lease, then POST /api/read-aloud/item with the message's SHA-256; a reopen attaches to the job in flight.,
   // ]
   function rewrite(spec, { noContext = false } = {}) {
     const key = keyString(spec);
@@ -117,8 +137,10 @@
     const job = { key, phase: 'start', text: 'Starting…', controller: new AbortController(), listeners: new Set() };
     const progress = (phase, text) => { job.phase = phase; job.text = text; for (const f of job.listeners) { try { f(phase, text); } catch (_) {} } };
     job.promise = (async () => {
-      const release = lease(), s = settingsFor(spec), started = Date.now();
+      const release = lease(), started = Date.now();
       try {
+        const s = withChoice(settingsFor(spec), await rewriteChoice());
+        if (!s.apiKey && s.readAloudModel) throw plain('No ' + (PROVIDER_LABEL[s.provider] || s.provider) + ' API key in this browser for Read Aloud\'s rewrite model (' + s.model + '): add that provider\'s key in ⚙ Refine settings (the editor) or Refine setup (the phone), or set 🔊 Read Aloud back to Refine\'s model.');
         if (!s.apiKey) throw plain('No Refine API key in this browser. Read Aloud rewrites with Refine\'s provider: add the key in ⚙ Refine settings (the editor) or Refine setup (the phone), then try again.');
         let ctx = null, contextNote = noContext ? 'without the conversation (your choice)' : spec.contextQuery ? '' : (spec.contextNote || 'no conversation context for this view');
         if (!noContext && spec.contextQuery) {
@@ -217,7 +239,7 @@
       if (ticket !== P.ticket || P.destroyed) return;
       if (Number.isFinite(audio.duration) && audio.duration > 0) entry.seconds = audio.duration;
       try { audio.currentTime = Math.max(0, Math.min(offset, (entry.seconds || offset) - 0.05)); } catch (_) {}
-      audio.playbackRate = view.rate;
+      audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
       P.switching = false;
       if (play) {
         try { await audio.play(); P.playing = true; view.ready('Playing part ' + (i + 1) + ' of ' + n); }
@@ -242,7 +264,7 @@
         if (P.playing) { audio.pause(); P.playing = false; view.status('Paused · part ' + (P.index + 1) + ' of ' + n); view.paint(); return; }
         if (P.ended) return run(playFrom(0));
         if (P.switching || !audio.src || audio.src === SILENT_WAV) return run(playFrom(P.index, P.offset));
-        audio.playbackRate = view.rate;
+        audio.defaultPlaybackRate = audio.playbackRate = view.rate;
         audio.play().then(() => { P.playing = true; view.status('Playing part ' + (P.index + 1) + ' of ' + n); view.paint(); }, e => view.fail(e));
       },
       restart() { run(playFrom(0, 0, true)); },
@@ -252,7 +274,7 @@
         run(playFrom(i, Math.max(0, seconds - startOf(i)), P.playing || P.ended || !audio.src));
       },
       jump(i) { run(playFrom(Math.max(0, Math.min(n - 1, i)), 0, true)); },
-      rate(r) { audio.playbackRate = r; },
+      rate(r) { audio.defaultPlaybackRate = audio.playbackRate = r; },
       destroy() {
         P.destroyed = true; P.ticket++;
         audio.onended = audio.onpause = audio.onplay = null;
@@ -292,10 +314,117 @@
   }
 
   // @beacon[
+  //   id=opc-pane@readAloudSettingsPanel,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The one 🔊 Read Aloud settings section (phone Refine setup, desktop ⚙ Refine settings, ⚙ in the pop-over), over GET/POST /api/read-aloud/settings: the rewrite model (Same as Refine, or a provider's model from Refine's lists in this browser), the ElevenLabs key (masked; replace and Test), the voice (the account's list, loaded only on ↻ Load voices) and the TTS model. Reads the server only when opened; ElevenLabs only on Test and Load voices.,
+  // ]
+  function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
+    const win = doc.defaultView || globalThis;
+    const box = element(doc, 'details', null, 'ra-settings');
+    const body = element(doc, 'div', null, 'ra-settings-body');
+    box.append(element(doc, 'summary', '🔊 Read Aloud'), body);
+    const button = (text, title) => element(doc, 'button', text, 'ra-set-btn', { type: 'button', title });
+    const line = (...nodes) => { const d = element(doc, 'div', null, 'ra-set-line'); d.append(...nodes); return d; };
+    const label = text => element(doc, 'label', text, 'ra-set-label');
+    const rewriteSel = element(doc, 'select', null, 'ra-set-rewrite', { 'aria-label': 'Read Aloud rewrite model' });
+    const keyNow = element(doc, 'span', '…', 'ra-set-keynow');
+    const keyIn = element(doc, 'input', null, 'ra-set-key', { type: 'password', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false',
+      placeholder: 'Paste a key to set or replace it', 'aria-label': 'ElevenLabs API key' });
+    const keySave = button('Save key', 'Save this key on the pane server (elevenlabs.json, owner-only); it never comes back to the browser');
+    const keyTest = button('Test', 'One cheap ElevenLabs call (the subscription read; no characters billed)');
+    const voiceSel = element(doc, 'select', null, 'ra-set-voice', { 'aria-label': 'ElevenLabs voice' });
+    const voiceLoad = button('↻ Load voices', 'Read the voices (and TTS models) of your ElevenLabs account now');
+    const modelSel = element(doc, 'select', null, 'ra-set-model', { 'aria-label': 'ElevenLabs model' });
+    const status = element(doc, 'div', '', 'ra-set-status', { role: 'status' });
+    body.append(
+      label('Rewrite model'), line(rewriteSel),
+      element(doc, 'p', 'Same as Refine by default. Another model uses that provider\'s Refine API key in this browser; thinking and history stay Refine\'s.', 'ra-set-hint'),
+      label('ElevenLabs API key'), line(keyNow), line(keyIn, keySave, keyTest),
+      label('Voice'), line(voiceSel, voiceLoad),
+      label('Speech model'), line(modelSel),
+      element(doc, 'p', 'Voice and speech model apply to readings made from now on; ↻ Regenerate re-reads a saved one. Kept on the pane server, the same on the phone and the desktop.', 'ra-set-hint'),
+      status);
+    let view = null, busy = false;
+    const say = (text, kind = '') => { status.textContent = text; status.dataset.kind = kind; };
+    const option = (value, text) => { const o = element(doc, 'option', text); o.value = value; return o; };
+    function paint() {
+      const v = view; if (!v) return;
+      const groups = [option('', 'Same as Refine')];
+      const chosen = v.rewrite && v.rewrite.provider ? v.rewrite.provider + '|' + (v.rewrite.model || refineModels(v.rewrite.provider)[0] || '') : '';
+      for (const p of Object.keys(DEFAULT_MODELS)) {
+        const g = element(doc, 'optgroup', null, null, { label: PROVIDER_LABEL[p] });
+        const models = refineModels(p);
+        if (v.rewrite && v.rewrite.provider === p && v.rewrite.model && !models.includes(v.rewrite.model)) models.push(v.rewrite.model);
+        for (const m of models) g.append(option(p + '|' + m, m));
+        g.append(option(p + '|', 'Other ' + PROVIDER_LABEL[p] + ' model id…'));
+        groups.push(g);
+      }
+      rewriteSel.replaceChildren(...groups); rewriteSel.value = chosen;
+      keyNow.textContent = v.key && v.key.set ? 'Saved · ' + v.key.masked : 'Not set yet';
+      const voices = (v.voices || []).slice();
+      if (!voices.some(x => x.id === v.voiceId)) voices.unshift({ id: v.voiceId, name: v.voiceName || v.voiceId });
+      voiceSel.replaceChildren(...voices.map(x => option(x.id, x.name + (x.category ? ' · ' + x.category : ''))));
+      voiceSel.value = v.voiceId;
+      const models = (v.models || []).slice();
+      if (!models.some(x => x.id === v.modelId)) models.unshift({ id: v.modelId, name: v.modelId });
+      modelSel.replaceChildren(...models.map(x => option(x.id, x.name + (x.id === v.defaultModelId ? ' (default)' : ''))));
+      modelSel.value = v.modelId;
+      const keyless = !(v.key && v.key.set);
+      for (const c of [rewriteSel, keyIn, keySave]) c.disabled = busy;
+      for (const c of [keyTest, voiceLoad, voiceSel, modelSel]) c.disabled = busy || keyless;
+    }
+    async function call(method, path, payload, done) {
+      busy = true; paint();
+      try { const got = await api(method, path, payload ? { schemaVersion: 1, ...payload } : (method === 'POST' ? { schemaVersion: 1 } : undefined)); return done(got); }
+      catch (e) { say(e.message || String(e), 'error'); return null; }
+      finally { busy = false; paint(); }
+    }
+    const save = (payload, what) => call('POST', '/api/read-aloud/settings', payload, got => { view = got; say(what + ' saved', 'ok'); });
+    function load() { return call('GET', '/api/read-aloud/settings', null, got => { view = got; if (!got.configured && got.error) say(got.error); }); }
+    rewriteSel.onchange = () => {
+      const [p, m] = rewriteSel.value.split('|');
+      if (!p) return void save({ rewriteProvider: '' }, 'Rewrite model (Same as Refine)');
+      let model = m;
+      if (!model) { model = (win.prompt && win.prompt(PROVIDER_LABEL[p] + ' model id for Read Aloud\'s rewrite') || '').trim(); if (!model) return paint(); }
+      void save({ rewriteProvider: p, rewriteModel: model }, 'Rewrite model ' + model);
+    };
+    keySave.onclick = () => {
+      const key = keyIn.value.trim(); if (!key) { say('Paste the key first', 'error'); return; }
+      void save({ apiKey: key }, 'ElevenLabs key').then(() => { if (status.dataset.kind === 'ok') keyIn.value = ''; });
+    };
+    keyTest.onclick = () => { say('Testing the key with ElevenLabs…'); void call('POST', '/api/read-aloud/settings/test', null, got => say(got.message, got.ok ? 'ok' : 'error')); };
+    voiceLoad.onclick = () => {
+      say('Reading your ElevenLabs voices…');
+      void call('POST', '/api/read-aloud/settings/catalog', null, got => { view = got; say((got.voices || []).length + ' voices' + (got.modelsFromAccount ? ' and ' + got.models.length + ' speech models' : '') + ' from your ElevenLabs account', 'ok'); });
+    };
+    voiceSel.onchange = () => {
+      const pick = (view.voices || []).find(x => x.id === voiceSel.value);
+      void save({ voiceId: voiceSel.value, voiceName: pick ? pick.name : null }, 'Voice ' + (pick ? pick.name : voiceSel.value));
+    };
+    modelSel.onchange = () => { void save({ modelId: modelSel.value }, 'Speech model ' + modelSel.value); };
+    let loaded = false;
+    box.addEventListener('toggle', () => { if (box.open && !loaded) { loaded = true; void load(); } });
+    host.append(box);
+    if (startOpen) { box.open = true; if (!loaded) { loaded = true; void load(); } }
+    return { box, load, get view() { return view; } };
+  }
+  // Every page that loads this file gets the section wherever it marks a host (m.html's Refine setup, index.html's
+  // ⚙ Refine settings); nothing is read until the section is opened.
+  function mountSettings(doc = globalThis.document) {
+    if (!doc || typeof doc.querySelectorAll !== 'function') return;
+    for (const host of doc.querySelectorAll('[data-read-aloud-settings]')) if (!host.firstChild) settingsPanel(host, { doc });
+  }
+  if (globalThis.document && typeof globalThis.document.addEventListener === 'function') {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => mountSettings());
+    else mountSettings();
+  }
+
+  // @beacon[
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Open the Read Aloud pop-over for one turn at once, inside the click (its audio element unlocked there for iOS): a saved reading replays (GET /api/read-aloud/item), else the rewrite job runs with live status and elapsed time; then the text by paragraphs and the player. Regenerate, Cancel, Read without the conversation, Copy text; closing stops playback while a rewrite keeps going and saves.,
+  //   comment=Open the Read Aloud pop-over for one turn at once, inside the click (its audio element unlocked there for iOS): a saved reading replays (GET /api/read-aloud/item), else the rewrite job runs with live status and elapsed time; then the text by paragraphs and the player. The speed select (0.75–2×, default 1.35×, kept in this browser) is filled and enabled from the start and sets playbackRate at once. Regenerate, Cancel, Read without the conversation, Copy text; closing stops playback while a rewrite keeps going and saves.,
   // ]
   function open(spec) {
     close();
@@ -306,7 +435,10 @@
     const panel = element(doc, 'div', null, 'ra-panel');
     const head = element(doc, 'div', null, 'ra-head');
     const closeBtn = element(doc, 'button', '✕', 'ra-close', { type: 'button', title: 'Close (Esc) · stops playback', 'aria-label': 'Close' });
-    head.append(element(doc, 'strong', '🔊 Read aloud', 'ra-title'), element(doc, 'span', spec.title || '', 'ra-sub'), closeBtn);
+    const gear = element(doc, 'button', '⚙', 'ra-gear', { type: 'button', title: 'Read Aloud settings: rewrite model, ElevenLabs key, voice and speech model', 'aria-label': 'Read Aloud settings', 'aria-expanded': 'false' });
+    head.append(element(doc, 'strong', '🔊 Read aloud', 'ra-title'), element(doc, 'span', spec.title || '', 'ra-sub'), gear, closeBtn);
+    const settingsHost = element(doc, 'div', null, 'ra-settings-host');
+    settingsHost.hidden = true;
     const statusRow = element(doc, 'div', null, 'ra-status', { role: 'status' });
     const stateText = element(doc, 'span', 'Starting…', 'ra-state'), elapsed = element(doc, 'span', '0:00', 'ra-elapsed');
     statusRow.append(stateText, elapsed);
@@ -326,9 +458,9 @@
     const copy = element(doc, 'button', 'Copy text', 'ra-copy', { type: 'button', title: 'Copy the spoken version' });
     const info = element(doc, 'div', null, 'ra-info');
     foot.append(regen, cancel, bare, copy);
-    panel.append(head, statusRow, controls, textBox, foot, info);
+    panel.append(head, settingsHost, statusRow, controls, textBox, foot, info);
     overlay.append(panel);
-    for (const b of [play, restart, seek, rate, regen, copy]) b.disabled = true;
+    for (const b of [play, restart, seek, regen, copy]) b.disabled = true; // the speed stays live: a choice made early applies when playback starts
     cancel.hidden = true; bare.hidden = true;
 
     const view = { spec, doc, audio, overlay, item: null, config: null, player: null, generation: 0, startedAt: Date.now(), readyAt: null,
@@ -422,12 +554,14 @@
       }
     }
     view.start = start;
+    view.rate = savedRate(null); fillRates();
 
     const tick = setInterval(() => { if (view.readyAt === null) paintElapsed(); view.paint(); }, 250);
     function onKey(event) {
       if (view.closed) return;
       if (event.key === 'Escape') { event.preventDefault(); close(); return; }
-      const t = event.target, typing = t && (t.tagName === 'SELECT' || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'BUTTON');
+      const t = event.target, typing = t && (t.tagName === 'SELECT' || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'BUTTON'
+        || (typeof t.closest === 'function' && t.closest('.ra-settings')));
       if (!view.player || typing && event.key !== 'Home') return;
       if (event.key === ' ') { event.preventDefault(); view.player.toggle(); }
       else if (event.key === 'Home') { event.preventDefault(); view.player.restart(); }
@@ -444,6 +578,10 @@
       overlay.remove();
     };
     closeBtn.onclick = () => close();
+    gear.onclick = () => {
+      if (!settingsHost.firstChild) settingsPanel(settingsHost, { doc, open: true });
+      settingsHost.hidden = !settingsHost.hidden; gear.setAttribute('aria-expanded', String(!settingsHost.hidden));
+    };
     overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
     play.onclick = () => view.player && view.player.toggle();
     restart.onclick = () => view.player && view.player.restart();
@@ -471,5 +609,6 @@
   function close() { const view = current; current = null; if (view) view.dispose(); }
 
   globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, ownSettings, itemKey, sha256, createPlayer,
+    settingsPanel, mountSettings, refineModels, withChoice,
     get current() { return current; }, get jobs() { return jobs; } });
 })();

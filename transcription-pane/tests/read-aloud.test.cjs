@@ -200,3 +200,193 @@ test('an item key carries the backend, conversation, message and part, defaultin
   assert.deepEqual(plain(f.api.itemKey({ backend: 'opencode', conversation: 'ses_1', message: 'msg_2',
     part: 'thinking:2' })), { backend: 'opencode', conversation: 'ses_1', message: 'msg_2', part: 'thinking:2' });
 });
+
+// The pop-over's speed control over a minimal fake page: just enough DOM for open(), an Audio stub that records its
+// rates, and a fetch that answers a saved reading, so the select is exercised as the user's tap reaches it.
+function fakePage() {
+  class Node {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase(); this.children = []; this.parent = null; this.attrs = {}; this.dataset = {};
+      this.className = ''; this.textContent = ''; this.disabled = false; this.hidden = false; this.value = ''; this.listeners = {};
+      const self = this;
+      this.classList = { toggle(c, on) { const s = new Set(self.className.split(' ').filter(Boolean)); if (on) s.add(c); else s.delete(c); self.className = [...s].join(' '); } };
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v); }
+    getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
+    append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this); this.parent = null; }
+    addEventListener(type, f) { (this.listeners[type] ||= []).push(f); }
+    focus() {}
+    all() { return this.children.flatMap(n => [n, ...n.all()]); }
+    querySelectorAll(sel) { const cls = sel.match(/^\.([\w-]+)/)[1]; return this.all().filter(n => n.className.split(' ').includes(cls)); }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+  const audios = [];
+  class Audio {
+    constructor() { this.src = ''; this.readyState = 1; this.duration = 3; this.currentTime = 0; this.playbackRate = 1; this.defaultPlaybackRate = 1; audios.push(this); }
+    play() { return Promise.resolve(); }
+    pause() {}
+    removeAttribute() { this.src = ''; }
+    load() {}
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  const win = { Audio, getSelection: () => '', prompt: () => null };
+  const body = new Node('body');
+  const doc = { defaultView: win, body, createElement: tag => new Node(tag), addEventListener() {}, removeEventListener() {} };
+  const item = { id: 'item-1', text: 'Hello there.', sourceHash: 'x', chunks: [{ text: 'Hello there.', chars: 12, seconds: 3, cached: true }] };
+  const fetch = async (url) => {
+    if (String(url).startsWith('/api/read-aloud/item')) return { ok: true, json: async () => ({ found: true, item, config: { configured: true, playbackRate: 1.35 } }) };
+    return { ok: true, blob: async () => new Blob(['RIFF']), headers: { get: () => '3' }, json: async () => ({}) };
+  };
+  return { doc, body, audios, fetch, win, Node };
+}
+
+function bootPage(saved = {}) {
+  const page = fakePage(), store = storage(saved);
+  const context = { btoa, localStorage: store, fetch: page.fetch, Blob, URL, crypto: globalThis.crypto, TextEncoder,
+    AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout };
+  vm.createContext(context);
+  vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  return { api: context.opcReadAloud, store, page };
+}
+
+async function settle() { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); }
+
+test('the speed select is enabled from the moment the pop-over opens, set to 1.35× by default', async () => {
+  const f = bootPage();
+  f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.' });
+  try {
+    const rate = f.page.body.querySelector('.ra-rate');
+    assert.equal(rate.tagName, 'SELECT');
+    assert.equal(rate.disabled, false);
+    assert.equal(rate.value, '1.35');
+    assert.deepEqual(rate.children.map(o => o.value), ['0.75', '1', '1.1', '1.2', '1.25', '1.35', '1.5', '1.75', '2']);
+    await settle();
+    assert.equal(rate.disabled, false);                   // still live once the saved reading is playing
+    assert.equal(f.page.audios[0].playbackRate, 1.35);
+  } finally { f.api.close(); }
+});
+
+test('choosing a speed changes the playing audio at once and is kept for the next replay', async () => {
+  const f = bootPage();
+  f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.' });
+  try {
+    await settle();
+    const rate = f.page.body.querySelector('.ra-rate'), audio = f.page.audios[0];
+    rate.value = '1.75'; rate.onchange();
+    assert.equal(audio.playbackRate, 1.75);
+    assert.equal(audio.defaultPlaybackRate, 1.75);
+    assert.equal(f.store.getItem('pane_read_aloud_rate_v1'), '1.75');
+  } finally { f.api.close(); }
+  f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.' });
+  try {
+    assert.equal(f.page.body.querySelector('.ra-rate').value, '1.75');
+    await settle();
+    assert.equal(f.page.audios[1].playbackRate, 1.75);  // the replay of the saved reading plays at the kept speed
+  } finally { f.api.close(); }
+});
+
+test('a speed chosen before playback starts (while the reading loads) is the one it plays at', async () => {
+  const f = bootPage();
+  f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.' });
+  try {
+    const rate = f.page.body.querySelector('.ra-rate');
+    rate.value = '0.75'; rate.onchange();
+    await settle();
+    assert.equal(f.page.body.querySelector('.ra-rate').value, '0.75');
+    assert.equal(f.page.audios[0].playbackRate, 0.75);
+  } finally { f.api.close(); }
+});
+
+test('no Read Aloud model chosen: the rewrite keeps Refine\'s provider, model and key exactly', () => {
+  const f = boot({ refine_provider: 'anthropic', refine_anthropic_api_key: 'k-ant', refine_openrouter_api_key: 'k-or' });
+  const refine = f.api.ownSettings();
+  assert.equal(f.api.withChoice(refine, null), refine);
+  assert.equal(f.api.withChoice(refine, { provider: 'anthropic', model: 'claude-opus-5-5' }), refine);
+});
+
+test('a Read Aloud model override switches provider, model and that provider\'s Refine key; thinking stays', () => {
+  const f = boot({ refine_provider: 'anthropic', refine_anthropic_api_key: 'k-ant', refine_openrouter_api_key: ' k-or ',
+    refine_think_level: 'high', refine_openrouter_models_list: '["anthropic/claude-opus-5.5","x-ai/grok-5"]' });
+  const s = f.api.withChoice(f.api.ownSettings(), { provider: 'openrouter', model: 'x-ai/grok-5' });
+  assert.deepEqual([s.provider, s.model, s.apiKey, s.thinking, s.outputTokens, s.readAloudModel],
+    ['openrouter', 'x-ai/grok-5', 'k-or', 'high', null, true]);
+  const first = f.api.withChoice(f.api.ownSettings(), { provider: 'openrouter', model: null });
+  assert.equal(first.model, 'anthropic/claude-opus-5.5');           // provider only: the first model of Refine's list
+  assert.deepEqual(plain(f.api.refineModels('deepinfra')), ['zai-org/GLM-5.2']);
+});
+
+function settingsPage(views) {
+  const page = fakePage(), store = storage(), calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method, body: init.body ? JSON.parse(init.body) : null });
+    const answer = views[String(url)];
+    const data = typeof answer === 'function' ? answer(calls.at(-1).body) : answer;
+    return { ok: !(data && data.error && data.status), status: data && data.status && data.error ? 502 : 200, json: async () => data };
+  };
+  const context = { btoa, localStorage: store, fetch, URLSearchParams, setTimeout, clearTimeout };
+  vm.createContext(context);
+  vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  return { api: context.opcReadAloud, page, calls };
+}
+
+const VIEW = { configured: true, key: { set: true, masked: '…WXYZ' }, voiceId: 'v-old', voiceName: 'Rachel', modelId: 'eleven_multilingual_v2',
+  defaultModelId: 'eleven_multilingual_v2', rewrite: { provider: null, model: null }, voices: null,
+  models: [{ id: 'eleven_multilingual_v2', name: 'Eleven Multilingual v2' }, { id: 'eleven_v3', name: 'Eleven v3' }], modelsFromAccount: false };
+
+test('the settings section reads nothing until opened, then shows the masked key and today\'s choices', async () => {
+  const f = settingsPage({ '/api/read-aloud/settings': VIEW });
+  const host = f.page.doc.createElement('div');
+  const panel = f.api.settingsPanel(host, { doc: f.page.doc });
+  assert.equal(f.calls.length, 0);
+  panel.box.open = true; for (const fn of panel.box.listeners.toggle) fn();
+  await settle();
+  const one = cls => host.querySelector('.' + cls);
+  assert.equal(one('ra-set-keynow').textContent, 'Saved · …WXYZ');
+  assert.equal(one('ra-set-key').value, '');                       // the key itself is never filled back in
+  assert.equal(one('ra-set-rewrite').value, '');                   // Same as Refine
+  assert.equal(one('ra-set-voice').value, 'v-old');
+  assert.deepEqual(one('ra-set-voice').children.map(o => o.textContent), ['Rachel']);
+  assert.equal(one('ra-set-model').value, 'eleven_multilingual_v2');
+  assert.deepEqual(f.calls.map(c => c.method + ' ' + c.url), ['GET /api/read-aloud/settings']);
+});
+
+test('↻ Load voices fills the picker from the account and a pick is saved server-side with its name', async () => {
+  const loaded = { ...VIEW, voices: [{ id: 'v-a', name: 'Adam', category: 'cloned' }, { id: 'v-old', name: 'Rachel', category: 'premade' }] };
+  const f = settingsPage({ '/api/read-aloud/settings': body => (body ? { ...loaded, voiceId: body.voiceId, voiceName: body.voiceName } : VIEW),
+    '/api/read-aloud/settings/catalog': loaded });
+  const host = f.page.doc.createElement('div');
+  f.api.settingsPanel(host, { doc: f.page.doc, open: true });
+  await settle();
+  const button = text => host.all().find(n => n.tagName === 'BUTTON' && n.textContent === text);
+  button('↻ Load voices').onclick();
+  await settle();
+  const voice = host.querySelector('.ra-set-voice');
+  assert.deepEqual(voice.children.map(o => o.value), ['v-a', 'v-old']);
+  voice.value = 'v-a'; voice.onchange();
+  await settle();
+  assert.deepEqual(plain(f.calls.at(-1)), { url: '/api/read-aloud/settings', method: 'POST', body: { schemaVersion: 1, voiceId: 'v-a', voiceName: 'Adam' } });
+  assert.equal(host.querySelector('.ra-set-status').textContent, 'Voice Adam saved');
+});
+
+test('a pasted key is sent once and cleared from the field; the rewrite model saves provider and model', async () => {
+  const f = settingsPage({ '/api/read-aloud/settings': body => ({ ...VIEW, ...(body && body.rewriteProvider ? { rewrite: { provider: body.rewriteProvider, model: body.rewriteModel } } : {}) }) });
+  const host = f.page.doc.createElement('div');
+  f.api.settingsPanel(host, { doc: f.page.doc, open: true });
+  await settle();
+  const key = host.querySelector('.ra-set-key');
+  key.value = ' sk_new0123456789abcdef ';
+  host.all().find(n => n.textContent === 'Save key').onclick();
+  await settle();
+  assert.deepEqual(plain(f.calls.at(-1).body), { schemaVersion: 1, apiKey: 'sk_new0123456789abcdef' });
+  assert.equal(key.value, '');
+  const rewrite = host.querySelector('.ra-set-rewrite');
+  rewrite.value = 'deepinfra|zai-org/GLM-5.2'; rewrite.onchange();
+  await settle();
+  assert.deepEqual(plain(f.calls.at(-1).body), { schemaVersion: 1, rewriteProvider: 'deepinfra', rewriteModel: 'zai-org/GLM-5.2' });
+  rewrite.value = ''; rewrite.onchange();
+  await settle();
+  assert.deepEqual(plain(f.calls.at(-1).body), { schemaVersion: 1, rewriteProvider: '' });
+});
