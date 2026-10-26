@@ -153,7 +153,8 @@ class TargetStabilityTests(unittest.TestCase):
         self.assertIn('later human', newer['text'])
         self.assertNotEqual(newer['leafRef'], ctx['leafRef'])
 
-    def test_frozen_path_refuses_when_the_read_leaf_was_replaced_after_the_read(self):
+    def test_frozen_path_tolerates_the_in_flight_reply_finishing_after_the_read(self):
+        # Dan presses Refine while the Manager is still writing (desktop's pinned re-check after inference).
         self.host.user('human', uuid=uid(10))
         self.start_reply('streaming text')
         page = self.reader.events(**self.address())
@@ -164,10 +165,11 @@ class TargetStabilityTests(unittest.TestCase):
         # The target itself is unaffected ...
         again = self.reader.events(targetRef=target)
         self.assertEqual(again['targetRef'], target)
-        # ... but the frozen read can no longer be proven: its leaf record changed.
-        with self.assertRaises(ReaderError) as caught:
-            self.reader.events(targetRef=target, leafRef=ctx['leafRef'], fileEpoch=ctx['fileEpoch'])
-        self.assertEqual(caught.exception.status, 'changed-context')
+        # ... and so is the frozen read: the record replaced after it sent nothing.
+        pinned = self.reader.events(targetRef=target, leafRef=ctx['leafRef'], fileEpoch=ctx['fileEpoch'])
+        self.assertEqual(pinned['targetInfo']['leafRef'], ctx['leafRef'])
+        self.assertEqual(pinned['targetInfo']['contextIdentity'], ctx['contextIdentity'])
+        self.assertEqual(pinned['targetInfo']['leafUuid'], uid(11))  # why the browser no longer compares it
         # A new read legitimately freezes the replaced final record.
         fresh = self.reader.context(target, 2)
         self.assertEqual(fresh['text'], '[USER]\nhuman\n\n---\n\n[ASSISTANT]\nstreaming text final')
@@ -185,8 +187,9 @@ class TargetStabilityTests(unittest.TestCase):
             self.reader.events(targetRef=target, leafRef=ctx['leafRef'], fileEpoch='wrong-epoch')
         self.assertEqual(caught.exception.status, 'stale-epoch')
 
-    def test_frozen_pin_observes_replacement_beyond_one_replay_page(self):
+    def test_frozen_pin_settles_replacement_beyond_one_replay_page(self):
         self.host.user('human', uuid=uid(10))
+        self.host.frame('assistant', [{'type': 'text', 'text': 'read reply'}], uid(9))
         self.start_reply('streaming text')
         target = self.reader.events(**self.address())['targetRef']
         context = self.reader.context(target, 1)
@@ -194,10 +197,31 @@ class TargetStabilityTests(unittest.TestCase):
         for n in range(250):
             self.host.frame('assistant', [{'type': 'text', 'text': 'later ' + str(n)}], uid(100+n), message_id='other-'+str(n))
         self.finish_reply(uid(11), 'streaming text final')
+        pinned = self.reader.events(targetRef=target, leafRef=context['leafRef'], fileEpoch=context['fileEpoch'])
+        self.assertEqual(pinned['targetInfo']['contextIdentity'], context['contextIdentity'])
+        self.assertEqual(self.reader.indexes[EX].status, 'complete')  # it settled every page first
+        # A message the read sent, rewritten rather than appended, still refuses.
+        idx = self.reader.indexes[EX]
+        read = next(r for r in idx.rows if r['uuid'] == uid(9))
+        donor = next(r for r in idx.rows if r['uuid'] == uid(100))
+        read.update(frame=donor['frame'], frame_hash=donor['frame_hash'], body_changed=idx.revision)
         with self.assertRaises(ReaderError) as caught:
             self.reader.events(targetRef=target, leafRef=context['leafRef'], fileEpoch=context['fileEpoch'])
         self.assertEqual(caught.exception.status, 'changed-context')
+        self.assertIn('rewritten, not appended', str(caught.exception))
         self.assertEqual(self.reader.validate_target(target)['status'], 'valid')
+
+    def test_pin_without_a_context_witness_stays_strict(self):
+        self.host.user('human', uuid=uid(10))
+        self.host.frame('assistant', [{'type': 'text', 'text': 'read reply'}], uid(9))
+        self.start_reply('streaming text')
+        target = self.reader.events(**self.address())['targetRef']
+        context = self.reader.context(target, 1)
+        self.reader.context_witness.clear()  # e.g. evicted: no record of what that read sent
+        self.finish_reply(uid(11), 'streaming text final')
+        with self.assertRaises(ReaderError) as caught:
+            self.reader.events(targetRef=target, leafRef=context['leafRef'], fileEpoch=context['fileEpoch'])
+        self.assertEqual(caught.exception.status, 'changed-context')
 
     def test_generation_change_and_exit_require_reselect(self):
         self.host.user('human', uuid=uid(10))

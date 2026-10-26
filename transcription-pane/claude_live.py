@@ -61,6 +61,10 @@ HOST_INVENTORY_PAGE = 64
 # Replay diagnostic that is a receipt observation, not a damaged row.
 RESULT_RECEIPT_DIAGNOSTIC = 'result-receipt; task acceptance unjudged'
 
+# Refine context reads whose sent prose is remembered (per frozen leaf) so the desktop's pinned
+# re-check after inference can tell a message that grew from one that was rewritten.
+CONTEXT_WITNESS_LIMIT = 64
+
 
 def canonical_uuid(value):
     try:
@@ -305,6 +309,8 @@ class ClaudeFacade:
         self.inventories = OrderedDict()
         # Open incident bodies by (execution, incident id) for the Manager panel; bounded.
         self.incident_cache = OrderedDict()
+        # Refine's sent prose per frozen leaf identity: {row origin: {(chars, sha256 of the prose read)}}.
+        self.context_witness = OrderedDict()
 
     def __getattr__(self, name):
         # Compatibility for callers/tests using the original history inspection seams.
@@ -1572,6 +1578,39 @@ class ClaudeFacade:
             raise ReaderError(413, 'body-limit', 'combined prose exceeds 8 MiB')
         return value if permitted(value) else ''
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._frozen_changes,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Refine's off-by-N tolerance for a live Manager: growth after the freeze never refuses (new rows past the boundary, rows that sent nothing because they were in flight/tools/excluded, a sent message gaining blocks); only a sent message whose prose no longer begins with what Refine read refuses changed-context. With no witness (a pin not minted by a context read) any change inside the boundary refuses as before.,
+    # ]
+    def _frozen_changes(self, changed, stored, boundary, revision, sent, cache):
+        """Check rows changed since a frozen Refine read: refuse only an earlier message rewritten.
+
+        `sent` maps a row origin to the (chars, sha256) of the prose that read took from it;
+        None means no witness, so any body change inside the boundary still refuses."""
+        for row in changed:
+            if row['body_changed'] <= revision or (stored and row['seq'] >= boundary):
+                continue  # unchanged, or appended after the read
+            if sent is None:
+                raise ReaderError(409, 'changed-context', 'frozen host prose changed; reselect')
+            witnesses = sent.get(row['origin'])
+            if not witnesses:
+                continue  # it contributed nothing: in flight at the read, a tool/internal row or outside the budget
+            now = self._prose(row, cache)
+            for chars, expected in witnesses:
+                if len(now) < chars or hashlib.sha256(now[:chars].encode()).hexdigest() != expected:
+                    raise ReaderError(409, 'changed-context',
+                                      'an earlier message Refine read was rewritten, not appended; Refine again')
+
+    def _remember_context(self, key, sent):
+        merged = self.context_witness.pop(key, {})
+        for origin, witnesses in sent.items():
+            merged.setdefault(origin, set()).update(witnesses)
+        self.context_witness[key] = merged
+        while len(self.context_witness) > CONTEXT_WITNESS_LIMIT:
+            self.context_witness.popitem(last=False)
+
     def _thinking(self, row, cache, remaining):
         items = []
         for number, summary in sorted(row['thinking'].items()):
@@ -1943,8 +1982,10 @@ class ClaudeFacade:
             if boundary is not None and mode != 'delta':
                 rows = rows[:boundary]
                 changed = self._rows_changes(idx, scope, revision) if stored else rows
-                if any(r['body_changed'] > revision and (not stored or r['seq'] < boundary) for r in changed):
-                    raise ReaderError(409, 'changed-context', 'frozen host path changed; reselect')
+                # The live turn may have moved on since Refine read this path; only a message
+                # that read sent being rewritten refuses (its witness, kept by the context read).
+                frozen = (execution, epoch, scope, boundary, revision)
+                self._frozen_changes(changed, stored, boundary, revision, self.context_witness.get(frozen), {})
             tail_open = stored and fromSeq is None and not cursor and not leafRef
             if not cursor:
                 start = max(0, len(rows) - PAGE_EVENTS) if tail_open else min(fromSeq or 0, len(rows))
@@ -2567,7 +2608,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Exact-generation Refine history over host replay or durable rows: the historical byte-budgeted tail or every eligible main block uncropped, with one UTF-16 end boundary per block; Read Aloud's `before` (a row UUID) keeps only the rows before it; native targets delegate unchanged.,
+    #   comment=Exact-generation Refine history over host replay or durable rows: the historical byte-budgeted tail or every eligible main block uncropped, with one UTF-16 end boundary per block; a live turn moving on during the read is tolerated (_frozen_changes) and the prose each row sent is remembered for the pinned re-check; Read Aloud's `before` (a row UUID) keeps only the rows before it; native targets delegate unchanged.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
@@ -2587,13 +2628,13 @@ class ClaudeFacade:
                 self._settle(idx)
             if idx.status != 'complete':
                 raise ReaderError(409, 'incomplete-context', 'host context requires a complete replay')
-            # Freeze this read's own main path. The provider must see exactly this
-            # history: growth beyond it stays out, and content changing inside it while
-            # reading refuses rather than publishing text no longer reproducible.
+            # Freeze this read's own main path. The provider sees exactly this history:
+            # growth beyond it stays out, a live turn moving on while it is read is fine
+            # (_frozen_changes), and only a message it read being rewritten refuses.
             rows = StoredScope(self, idx, 'main') if stored else [r for r in idx.rows if r['scope'] == 'main']
             diagnostics = self._rows_diagnostics(idx) if stored else idx.diagnostics
             boundary, revision = len(rows), idx.revision
-            history, exclusions, cache = HistoryBlocks(mode, budgetBytes), [], {}
+            history, exclusions, cache, sent = HistoryBlocks(mode, budgetBytes), [], {}, {}
             # A replay diagnostic (an unknown block, an overlapping stream, a skipped event)
             # excludes the rows its frame touched and is listed, never the whole conversation.
             damaged = {d['cursor']: d['status'] for d in diagnostics if d['status'] != RESULT_RECEIPT_DIAGNOSTIC}
@@ -2619,6 +2660,8 @@ class ClaudeFacade:
                     continue
                 label = '[USER]' if row['kind'] == 'user' else '[ASSISTANT]'
                 status = history.add(row['uuid'] or row['origin'], label, prose)
+                if status in ('fits', 'truncated'):
+                    sent[row['origin']] = {(len(prose), hashlib.sha256(prose.encode()).hexdigest())}
                 if status != 'fits':
                     if status == 'truncated':
                         history.users += row['kind'] == 'user'
@@ -2631,10 +2674,11 @@ class ClaudeFacade:
                               for cursor, status in damaged.items() if cursor not in touched][:20]
             self._authority_state(execution, generation, archived)
             changed = self._rows_changes(idx, 'main', revision) if stored else rows
-            if any(r['body_changed'] > revision and (not stored or r['seq'] < boundary) for r in changed):
-                raise ReaderError(409, 'changed-context', 'frozen host prose changed; reselect')
+            self._frozen_changes(changed, stored, boundary, revision, sent, cache)
             result, boundaries = history.finish()
-            leaf = self._ref('leaf', (execution, idx.epoch, 'main', boundary, revision))
+            frozen = (execution, idx.epoch, 'main', boundary, revision)
+            self._remember_context(frozen, sent)
+            leaf = self._ref('leaf', frozen)
             return envelope(targetRef=targetRef, targetRevision=targetRevision, storeRef=self.store_ref,
                 sessionRef=self._ref('session', (execution, generation)), scopeRef=self._ref('scope', (execution, generation, 'main')),
                 leafRef=leaf, fileEpoch=idx.epoch, leafUuid=canonical_leaf(rows),

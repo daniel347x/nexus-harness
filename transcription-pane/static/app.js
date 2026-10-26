@@ -263,9 +263,12 @@ async function revalidateRefineTarget(frozen, signal, context = null) {
     if (!openCodeManagerApi().same(actual.target,frozen.target)) throw new Error('OpenCode Manager witness changed; original retained');
   } else if (frozen.backend === 'claude' && frozen.target && !frozen.noContext) {
     const host = frozen.target.source === 'host', pin = host && context ? context : null;
+    // A host pin is the server's to judge: its pinned read refuses only a message Refine read being
+    // rewritten, so a live turn moving on is fine. leafUuid is not compared: the frozen path's last
+    // row may be the reply still in flight, which takes a record UUID as each of its blocks lands.
     const actual = await fetchClaudeTarget(frozen.target.targetRef, signal, pin);
     if (host ? !['source','executionId','generation','uuid','role','scope'].every(k=>actual[k] === frozen.target[k]) || (pin &&
-        !['leafRef','fileEpoch','leafUuid','contextIdentity'].every(k=>actual[k] === pin[k])) :
+        !['leafRef','fileEpoch','contextIdentity'].every(k=>actual[k] === pin[k])) :
         !['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>actual[k] === frozen.target[k])) {
       throw new Error('Claude source/path/epoch changed; original retained');
     }

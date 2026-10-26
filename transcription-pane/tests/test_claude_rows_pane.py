@@ -613,15 +613,103 @@ class RowsPaneTests(unittest.TestCase):
         code,_,refused=self.request('/api/claude/events?'+urlencode({**args,'leafRef':context['leafRef'],'fileEpoch':context['fileEpoch']}))
         self.assertEqual((code,refused['status']),(409,'stale-epoch'))
 
-    def test_frozen_stream_pin_refuses_replacement_in_rows_mode(self):
+    def pin(self, page, context):
+        return self.request('/api/claude/events?'+urlencode({'targetRef':page['targetRef'],
+            'leafRef':context['leafRef'],'fileEpoch':context['fileEpoch']}))
+
+    def open_reply(self, text, message_id='open'):
+        self.host.stream({'type':'message_start','message':{'id':message_id,'role':'assistant'}})
+        self.host.stream({'type':'content_block_start','index':0,'content_block':{'type':'text','text':''}})
+        self.host.stream({'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':text}})
+
+    def rewrite(self, origin, text):
+        """A row Refine read now reads differently (its final frame swapped): not an append."""
+        donor_origin=self.host.frame('assistant',[{'type':'text','text':text}],'elsewhere-'+str(len(self.host.events)))
+        self.host.build(); stamp=len(self.host.events)
+        donor=next(r for r in self.host.projection.rows if r['origin']==donor_origin)
+        row=next(r for r in self.host.projection.rows if r['origin']==origin)
+        row.update(frame=donor['frame'],frame_hash=donor['frame_hash'],changed=stamp,body_changed=stamp)
+
+    def test_frozen_stream_pin_tolerates_the_in_flight_reply_finishing_in_rows_mode(self):
+        # Dan presses Refine while the Manager is still writing: the reply in flight sent nothing, so its
+        # final frame landing afterwards (the round's final message) never blocks Refine.
         self.host.user('Dan')
-        self.host.stream({'type':'message_start','message':{'id':'open','role':'assistant'}})
-        self.host.stream({'type':'content_block_start','index':0,'content_block':{'type':'text','text':'draft'}})
+        self.open_reply('draft')
         self.host.build(); page=self.page(self.address()); context=self.context_page(page['targetRef'])
         self.assertEqual(page['rowSource'],'host'); self.assertEqual(context['rowSource'],'host')
-        self.host.frame('assistant',[{'type':'text','text':'finished'}],'final',message_id='open'); self.host.build()
-        code,_,body=self.request('/api/claude/events?'+urlencode({'targetRef':page['targetRef'],
-            'leafRef':context['leafRef'],'fileEpoch':context['fileEpoch']}))
+        self.assertEqual(context['text'],'[USER]\nDan')
+        self.host.frame('assistant',[{'type':'text','text':'finished'}],'final',message_id='open')
+        self.host.user('and more', uuid='input-2'); self.host.build()
+        code,_,body=self.pin(page,context)
+        self.assertEqual(code,200,body)
+        self.assertEqual(body['targetInfo']['leafRef'],context['leafRef'])
+        self.assertEqual(body['targetInfo']['contextIdentity'],context['contextIdentity'])
+
+    def test_context_read_tolerates_the_reply_streaming_while_it_reads(self):
+        self.host.user('Dan')
+        self.host.frame('assistant',[{'type':'text','text':'earlier answer'}],'a1')
+        self.host.user('next question', uuid='input-2')
+        self.open_reply('draft')
+        self.host.build(); page=self.page(self.address())
+        def stream_more(method, params):
+            if method == 'rows':  # after the head page: the open reply moves on mid-read
+                self.host.hook=None
+                self.host.stream({'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':' more'}})
+                self.host.build()
+        self.host.hook=stream_more
+        context=self.context_page(page['targetRef'])
+        self.assertIsNone(self.host.hook)
+        self.assertEqual(context['rowSource'],'host')
+        self.assertEqual(context['text'],'[USER]\nDan\n\n---\n\n[ASSISTANT]\nearlier answer\n\n---\n\n[USER]\nnext question')
+
+    def test_frozen_pin_tolerates_a_read_message_gaining_blocks(self):
+        # Intermediate assistant text: the message Refine read gains a second text block afterwards.
+        self.host.user('Dan')
+        self.open_reply('Hello')
+        self.host.stream({'type':'content_block_stop','index':0})
+        self.host.frame('assistant',[{'type':'text','text':'Hello'}],'b0',message_id='open')
+        self.host.build(); page=self.page(self.address()); context=self.context_page(page['targetRef'])
+        self.assertEqual(context['text'],'[USER]\nDan\n\n---\n\n[ASSISTANT]\nHello')
+        self.host.stream({'type':'content_block_start','index':1,'content_block':{'type':'text','text':''}})
+        self.host.stream({'type':'content_block_delta','index':1,'delta':{'type':'text_delta','text':'World'}})
+        self.host.stream({'type':'content_block_stop','index':1}); self.host.stream({'type':'message_stop'})
+        self.host.frame('assistant',[{'type':'text','text':'World'}],'b1',message_id='open'); self.host.build()
+        code,_,body=self.pin(page,context)
+        self.assertEqual(code,200,body)
+        self.assertIn('Hello\n\nWorld',self.context_page(page['targetRef'])['text'])
+
+    def test_frozen_pin_tolerates_tool_calls_landing_after_the_read(self):
+        self.host.user('Dan')
+        self.host.frame('assistant',[{'type':'text','text':'checking'},
+            {'type':'tool_use','id':'t1','name':'Read','input':{'path':'x'}}],'a1')
+        self.host.build(); page=self.page(self.address()); context=self.context_page(page['targetRef'])
+        self.assertEqual(context['text'],'[USER]\nDan\n\n---\n\n[ASSISTANT]\nchecking')
+        # Its result lands on the read message's call, then the agent carries on with more tools and prose.
+        self.host.frame('user',[{'type':'tool_result','tool_use_id':'t1','content':'file body'}],'r1')
+        self.host.frame('assistant',[{'type':'tool_use','id':'t2','name':'Bash','input':{'command':'ls'}}],'a2')
+        self.host.frame('user',[{'type':'tool_result','tool_use_id':'t2','content':'listing'}],'r2')
+        self.host.frame('assistant',[{'type':'text','text':'done'}],'a3'); self.host.build()
+        code,_,body=self.pin(page,context)
+        self.assertEqual(code,200,body)
+        self.assertEqual(body['targetInfo']['contextIdentity'],context['contextIdentity'])
+
+    def test_frozen_pin_and_read_refuse_a_read_message_rewritten(self):
+        self.host.user('Dan')
+        origin=self.host.frame('assistant',[{'type':'text','text':'earlier answer'}],'a1')
+        self.host.build(); page=self.page(self.address()); context=self.context_page(page['targetRef'])
+        self.assertIn('earlier answer',context['text'])
+        self.rewrite(origin,'REWRITTEN')
+        code,_,body=self.pin(page,context)
+        self.assertEqual((code,body['status']),(409,'changed-context'))
+        self.assertIn('rewritten, not appended',body['error'])
+        # The same rewrite landing while a context read is in progress refuses that read.
+        second=self.host.frame('assistant',[{'type':'text','text':'second'}],'a2'); self.host.build()
+        def rewrite_mid_read(method, params):
+            if method == 'rows':
+                self.host.hook=None
+                self.rewrite(second,'SECOND REWRITTEN')
+        self.host.hook=rewrite_mid_read
+        code,_,body=self.request('/api/claude/context?'+urlencode({'targetRef':page['targetRef'],'targetRevision':1}))
         self.assertEqual((code,body['status']),(409,'changed-context'))
 
     def test_cold_open_activity_and_origin_inspection_never_drain_history(self):
