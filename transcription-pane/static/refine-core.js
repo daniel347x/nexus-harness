@@ -77,17 +77,20 @@
   //   id=opc-pane@buildRefineRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Assemble unchanged prompt text plus Anthropic history blocks from UTF16 boundaries; cache before the closing history wrapper and volatile dictionary/draft/transcription; no page state or target cropping.,
+  //   comment=Assemble unchanged prompt text plus Anthropic history blocks from UTF16 boundaries; cache before the closing history wrapper and volatile dictionary/draft/transcription; the fixed read-only wrappers around the target are Refine's draft before/after by default, or the caller's own (Read Aloud: the message spoken so far / the rest still to rewrite); no page state or target cropping.,
   // ]
-  function buildRequest({ transcription, parts, history = '', historyBoundaries, draftBefore = '', draftAfter = '', dictionaryTerms = [] }) {
+  function buildRequest({ transcription, parts, history = '', historyBoundaries, draftBefore = '', draftAfter = '', dictionaryTerms = [], wrappers = null }) {
     history = history.trim() ? history : '';
     draftBefore = draftBefore.trim() ? draftBefore : '';
     draftAfter = draftAfter.trim() ? draftAfter : '';
+    // Each wrapper is [preamble, its placeholder]: what comes before the target, then what follows it.
+    const [beforeWrap, beforeSlot] = wrappers?.before || [REFINE_DRAFT_BEFORE_PREAMBLE, '{{draft_before}}'];
+    const [afterWrap, afterSlot] = wrappers?.after || [REFINE_DRAFT_AFTER_PREAMBLE, '{{draft_after}}'];
     const context = history ? substitute(parts.context, { '{{context}}': history }) + '\n\n' : '';
     const user = context
-      + (draftBefore ? substitute(REFINE_DRAFT_BEFORE_PREAMBLE, { '{{draft_before}}': draftBefore }) + '\n\n' : '')
+      + (draftBefore ? substitute(beforeWrap, { [beforeSlot]: draftBefore }) + '\n\n' : '')
       + protectedBlock(transcription, dictionaryTerms) + substitute(parts.transcription, { '{{transcription}}': transcription }) + '\n\n'
-      + (draftAfter ? substitute(REFINE_DRAFT_AFTER_PREAMBLE, { '{{draft_after}}': draftAfter }) + '\n\n' : '')
+      + (draftAfter ? substitute(afterWrap, { [afterSlot]: draftAfter }) + '\n\n' : '')
       + parts.finalfence;
     const placeholder = parts.context.indexOf('{{context}}');
     const prefix = history ? (placeholder < 0 ? context : parts.context.slice(0, placeholder) + history) : '';
@@ -346,10 +349,10 @@
   //   id=opc-pane@callOnce,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared provider call with terminal buffering and measured cache counts; Anthropic uses one-hour system/previous/current history breakpoints and model-specific costs while routers retain string prompts; deadlines and thinking remain caller-owned.,
+  //   comment=Shared provider call with terminal buffering and measured cache counts; Anthropic uses one-hour system/previous/current history breakpoints and model-specific costs while routers retain string prompts (routerCache, Read Aloud's passes: a Claude model through OpenRouter gets the system/history breakpoints in content parts, and a router's cached-token counts are read); deadlines and thinking remain caller-owned.,
   // ]
   async function callOnce(options) {
-    const { provider: p, model, apiKey, system, user, anthropicUser, cacheKey, thinking: lvl = 'medium',
+    const { provider: p, model, apiKey, system, user, anthropicUser, cacheKey, thinking: lvl = 'medium', routerCache = false,
       outputTokens = refineOutputPolicy(p, model).defaultTokens,
       controller: ctrl = new AbortController(), signal, deadline, now = () => Date.now(),
       fetch: transport = (...args) => globalThis.fetch(...args),
@@ -367,7 +370,14 @@
     }, 500) : null;
     try {
       if (p === 'openrouter' || p === 'deepinfra') {
-        const b = { model, max_tokens: outputTokens, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], usage: { include: true } };
+        // Through OpenRouter a Claude model caches only at Anthropic's own breakpoints, sent in content parts (DeepInfra
+        // caches a repeated prefix by itself); Read Aloud asks for them, since each pass re-sends the same history.
+        const parts = routerCache && p === 'openrouter' && /^anthropic\//.test(String(model)) && Array.isArray(anthropicUser) && !!system?.trim();
+        const messages = parts
+          ? [{ role: 'system', content: [{ type: 'text', text: system, cache_control: { ...ANTHROPIC_CACHE } }] },
+            { role: 'user', content: anthropicUser.map(block => ({ type: 'text', text: block.text, ...(block.cache_control ? { cache_control: { ...ANTHROPIC_CACHE } } : {}) })) }]
+          : [{ role: 'system', content: system }, { role: 'user', content: user }];
+        const b = { model, max_tokens: outputTokens, messages, usage: { include: true } };
         if (p === 'openrouter') b.reasoning = { effort: thinkClampFor(model, lvl) }; else b.reasoning_effort = thinkClampFor(model, lvl);
         const resp = await transport(ENDPOINT[p], {
           method: 'POST', signal: ctrl.signal,
@@ -379,7 +389,10 @@
         if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         const txt = responseText(p, j);
         const cost = j.usage ? (typeof j.usage.estimated_cost === 'number' ? j.usage.estimated_cost : (typeof j.usage.cost === 'number' ? j.usage.cost : null)) : null;
-        return { text: txt, cost, estimated: false };
+        const details = routerCache && j.usage?.prompt_tokens_details;
+        return { text: txt, cost, estimated: false,
+          ...(details ? { cache: { read: Number.isInteger(details.cached_tokens) ? details.cached_tokens : null,
+            write: Number.isInteger(details.cache_write_tokens) ? details.cache_write_tokens : null } } : {}) };
       }
       const prompt = anthropicPrompt({ system, user, anthropicUser, cacheKey, model, thinking: lvl }, now());
       const b = { model, max_tokens: outputTokens, stream: true, system: prompt.system, messages: prompt.messages };

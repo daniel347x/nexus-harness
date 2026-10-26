@@ -3,7 +3,8 @@
 A conversation turn rewritten for listening (the browser runs the rewrite with Dan's own Refine provider, the way
 Refine runs) is saved here, keyed to its conversation and message, split into the old TypingMind widget's paragraph
 chunks, and synthesized chunk by chunk through ElevenLabs on demand. Each chunk's MP3 is cached beside its item, so
-the next click on the same turn replays at once. The ElevenLabs key lives only in Dan's local config
+the next click on the same turn replays at once. A long turn's rewrite arrives in passes and is saved as each lands
+(an incomplete item that grows), so its first parts play while the rest is rewritten. The ElevenLabs key lives only in Dan's local config
 (~/.config/opencode-companion/elevenlabs.json, mode 600): it never reaches the browser, a response or a log.
 
 Storage: ~/.local/state/opencode-companion/read-aloud/items/<id>.json (the text, its chunks, the voice it was
@@ -45,6 +46,7 @@ MP3_BITRATE = {"mp3_22050_32": 32000, "mp3_24000_48": 48000, "mp3_44100_32": 320
 MAX_ITEMS = 3000
 TEXT_LIMIT = 400_000          # one rewritten turn; the widget had no length limit either
 KEY_PART = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
+RUN_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")  # one multi-pass rewrite (the browser's random id); a pass appends only to its run
 BACKENDS = ("claude", "opencode")
 RETRY_DELAYS = (0.5, 1, 2, 4, 8)  # the widget's elevenFetchChunk backoff, transient failures only
 # The settings section (ReadAloudSettings): the rewrite's own provider/model, beside elevenlabs.json.
@@ -469,7 +471,7 @@ def mp3_seconds(size, output_format):
 #   id=opc-pane@ReadAloudStore,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Saved read-aloud results keyed to conversation + message + part: the rewritten text in widget paragraph chunks (saved even before ElevenLabs is set up) with the voice fixed at save or first synthesis, each chunk's MP3 synthesized once on demand (one in flight per chunk) and cached; LRU audio ceiling and item count bound the folder.,
+#   comment=Saved read-aloud results keyed to conversation + message + part: the rewritten text in widget paragraph chunks (saved even before ElevenLabs is set up) with the voice fixed at save or first synthesis; a long message's rewrite saved pass by pass (one run's segments append to an incomplete item, so its parts never move and play while the rest is rewritten); each chunk's MP3 synthesized once on demand (one in flight per chunk) and cached; LRU audio ceiling and item count bound the folder.,
 # ]
 class ReadAloudStore:
     def __init__(self, root=STATE_DIR, config=None, voice=None, clock=time.time):
@@ -515,6 +517,7 @@ class ReadAloudStore:
                            "bytes": size, "seconds": mp3_seconds(size, fmt) if size else None})
         return {"id": item["id"], "key": item["key"], "sourceHash": item["sourceHash"], "text": item["text"],
                 "chunks": chunks, "meta": item.get("meta") or {}, "createdAt": item["createdAt"],
+                "complete": item.get("complete", True),
                 "voice": {"voiceId": voice["voice_id"], "modelId": voice["model_id"],
                           "voiceName": voice.get("voice_name")} if voice else None,
                 "characterCost": sum(item.get("costs", {}).values()) if item.get("costs") else None}
@@ -530,8 +533,13 @@ class ReadAloudStore:
             self._write(item)
             return {"found": True, "id": ident, "item": self._view(item), "config": self.config.public()}
 
-    def save(self, key, source_hash, text, meta=None):
-        """Replace this turn's saved result (its old audio goes with it) and answer the new item."""
+    def save(self, key, source_hash, text, meta=None, run=None, segment=None, done=True):
+        """Replace this turn's saved result (its old audio goes with it) and answer the new item.
+
+        A long message's rewrite arrives in passes, saved as each lands so its audio can start: segment 0 of a run
+        starts a new, incomplete item; each later segment of the same run appends its text and its own parts (each
+        pass split on its own, its first part short like the first pass's), so the parts already handed to the voice
+        never move and a replay reuses every MP3; `done` on the last completes it."""
         key = check_key(key)
         if not isinstance(source_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", source_hash):
             raise ReadAloudError(400, "schema", "sourceHash must be the message text's SHA-256 (64 hex)")
@@ -542,6 +550,12 @@ class ReadAloudStore:
         meta = meta if isinstance(meta, dict) else {}
         if len(json.dumps(meta)) > 16 * 1024:
             raise ReadAloudError(400, "schema", "meta is too large")
+        if segment is None:
+            if run is not None or done is not True:
+                raise ReadAloudError(400, "schema", "run and done belong to a pass (with its segment)")
+        elif (not isinstance(run, str) or not RUN_ID.fullmatch(run) or type(segment) is not int or not 0 <= segment < 1000
+              or type(done) is not bool):
+            raise ReadAloudError(400, "schema", "a pass needs run (8-64 letters, digits, - or _), segment 0-999 and done true|false")
         try:
             config = self.config.load()
         except ReadAloudError:
@@ -550,10 +564,29 @@ class ReadAloudStore:
         chunks = quick_start(split_chunks(text, (config or DEFAULTS)["chunk_chars"]), (config or DEFAULTS)["first_chunk_chars"])
         if not chunks:
             raise ReadAloudError(400, "schema", "nothing to read: the rewritten text has no words")
+        if segment:
+            with self.lock:
+                item = self._read(ident)
+                if (item is None or item.get("run") != run or item.get("complete", True) or item["sourceHash"] != source_hash
+                        or len(item.get("segments") or []) != segment):
+                    raise ReadAloudError(409, "replaced", "this reading was restarted meanwhile (another tab or device); "
+                                         "what was already rewritten stays in this player")
+                if len(item["text"]) + 2 + len(text) > TEXT_LIMIT:
+                    raise ReadAloudError(413, "too-large", "the rewritten text is too long to save")
+                item["text"] += "\n\n" + text
+                item["chunks"] += chunks
+                item["segments"].append(len(chunks))
+                item["complete"] = done
+                item["meta"] = meta or item.get("meta") or {}
+                item["usedAt"] = self.clock()
+                self._write(item)
+                return {"found": True, "id": ident, "item": self._view(item), "config": self.config.public()}
         now = self.clock()
         item = {"schemaVersion": 1, "id": ident, "key": key, "sourceHash": source_hash, "text": text, "chunks": chunks,
                 "voice": voice_of(config) if config else None,
                 "continuity": (config or DEFAULTS)["continuity_chars"], "meta": meta, "createdAt": now, "usedAt": now, "costs": {}}
+        if segment is not None:
+            item.update(run=run, segments=[len(chunks)], complete=done)
         with self.lock:
             shutil.rmtree(self._audio_dir(ident), ignore_errors=True)
             self._write(item)

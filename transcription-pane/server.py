@@ -41,7 +41,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   `before`): backend=claude&targetRef=… or backend=opencode&id=ses_…
   GET  /api/read-aloud/item       a saved read-aloud result for backend/conversation/message/part, with the voice
                                   settings (never the ElevenLabs key)
-  POST /api/read-aloud/item       save a rewrite {schemaVersion 1, key, sourceHash, text, meta}; replaces old audio
+  POST /api/read-aloud/item       save a rewrite {schemaVersion 1, key, sourceHash, text, meta}; replaces old audio. A
+                                  long one arrives pass by pass (+ run, segment, done): segment 0 starts an incomplete
+                                  item, later segments of that run append their parts, done completes it
   POST /api/read-aloud/audio      one chunk's MP3 {schemaVersion 1, id, chunk}: cached, else synthesized once now
   GET  /api/read-aloud/settings   the 🔊 Read Aloud settings: masked ElevenLabs key, voice, TTS model, the rewrite's
                                   provider/model override, the cached voice/model lists (no ElevenLabs call)
@@ -2570,7 +2572,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._read_aloud_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read Aloud behind the /m origin guard: GET context (a conversation's prose before one message, through Refine's own context readers with a `before` cut, any Claude main path or OpenCode session), GET/POST item (a saved rewrite and the voice settings, never the key), POST audio (one chunk's MP3, synthesized once then cached), GET/POST settings (+ /test, /catalog: the 🔊 Read Aloud settings section; the key is write-only).,
+    #   comment=Read Aloud behind the /m origin guard: GET context (a conversation's prose before one message, through Refine's own context readers with a `before` cut, any Claude main path or OpenCode session), GET/POST item (a saved rewrite and the voice settings, never the key; a long rewrite POSTed pass by pass with run/segment/done), POST audio (one chunk's MP3, synthesized once then cached), GET/POST settings (+ /test, /catalog: the 🔊 Read Aloud settings section; the key is write-only).,
     # ]
     def _read_aloud_route(self, path, query):
         def fail(code, status, error):
@@ -2641,10 +2643,13 @@ class Handler(BaseHTTPRequestHandler):
                 result = settings.test() if path.endswith("/test") else settings.refresh()
                 return self._json(200, {"schemaVersion": 1, "backend": "read-aloud", **result})
             if path == "/api/read-aloud/item":
-                if set(body) - {"schemaVersion", "key", "sourceHash", "text", "meta"} or not {"key", "sourceHash", "text"} <= set(body):
-                    return fail(400, "schema", "save needs key, sourceHash, text and optional meta")
+                if set(body) - {"schemaVersion", "key", "sourceHash", "text", "meta", "run", "segment", "done"} or \
+                        not {"key", "sourceHash", "text"} <= set(body):
+                    return fail(400, "schema", "save needs key, sourceHash, text, optional meta, and run/segment/done for one pass")
                 return self._json(200, {"schemaVersion": 1, "backend": "read-aloud",
-                                        **store.save(body["key"], body["sourceHash"], body["text"], body.get("meta"))})
+                                        **store.save(body["key"], body["sourceHash"], body["text"], body.get("meta"),
+                                                     run=body.get("run"), segment=body.get("segment"),
+                                                     done=body.get("done", True))})
             if set(body) != {"schemaVersion", "id", "chunk"}:
                 return fail(400, "schema", "audio needs exactly schemaVersion, id and chunk")
             data, cached, seconds = store.audio(body["id"], body["chunk"])

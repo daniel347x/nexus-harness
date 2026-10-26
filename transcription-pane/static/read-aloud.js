@@ -26,6 +26,10 @@
   })();
   const DEFAULT_CPS = 15; // spoken characters per second, for the seek bar until a part's real length is known
   const SKIP_SECONDS = 10; // −10s / +10s and ←/→: seconds of the audio itself, whatever the playback speed
+  // A long message is rewritten in passes so the voice starts after the first one: a short first pass (it decides how soon
+  // the voice starts), then larger ones (the rewrite runs many times faster than the voice reads, so each pass's audio
+  // covers the next pass's rewrite). A message up to `single` characters is one pass: the old single rewrite, unchanged.
+  const PASSES = Object.freeze({ single: 1200, first: 700, second: 2000, max: 6000 });
   const jobs = new Map(); // item key → the rewrite in flight; it outlives a closed player, and a reopen attaches to it
   let current = null; // the one open player
 
@@ -93,12 +97,88 @@
   //   id=opc-pane@readAloudRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one Read Aloud request assembly: the read-aloud prompt parts (saved overrides or defaults) through opcRefineCore.buildRequest in Refine's anti-injection order, chat history before the clicked message with its UTF-16 block boundaries (cached like Refine's), the message as the target, no dictionary or draft blocks.,
+  //   comment=The one Read Aloud request assembly: the read-aloud prompt parts (saved overrides or defaults) through opcRefineCore.buildRequest in Refine's anti-injection order, chat history before the clicked message with its UTF-16 block boundaries (cached like Refine's), the message (or one pass's part of it) as the target, no dictionary; a later pass adds the message spoken so far and an earlier one the rest still to rewrite, in their own fixed wrappers around the target (Refine's draft-before/after slots).,
   // ]
-  function request({ text, speaker, history = '', historyBoundaries = [] }, partSet = parts()) {
+  function request({ text, speaker, history = '', historyBoundaries = [], spokenBefore = '', messageAfter = '' }, partSet = parts()) {
     return opcRefineCore.buildRequest({ transcription: text, history, historyBoundaries: history.trim() ? historyBoundaries : [], dictionaryTerms: [],
+      draftBefore: spokenBefore, draftAfter: messageAfter,
+      wrappers: { before: [READ_ALOUD_SPOKEN_BEFORE_PREAMBLE, '{{spoken_before}}'], after: [READ_ALOUD_MESSAGE_AFTER_PREAMBLE, '{{message_after}}'] },
       parts: { system: partSet.read_aloud_system, context: partSet.read_aloud_context, finalfence: partSet.read_aloud_finalfence,
         transcription: substitute(partSet.read_aloud_message, { '{{speaker}}': speaker || 'the speaker', '{{message}}': '{{transcription}}' }) } });
+  }
+
+  // Where an over-long unit may be cut so its first piece fits `room`: before a top-level list item, else (plain prose)
+  // after a sentence end; never inside a table, a fenced code block or a block quote. The last cut that fits, else the
+  // first one past it (a piece that is too long beats none), else -1.
+  function cutAt(unit, room) {
+    if (/^ {0,3}(?:\||`{3,}|~{3,}|>)/m.test(unit)) return -1;
+    const cuts = [], items = [...unit.matchAll(/\n( {0,3})(?:[-*+]|\d{1,9}[.)])\s/g)], first = unit.match(/^( {0,3})(?:[-*+]|\d{1,9}[.)])\s/);
+    // Only before an item of the outermost list: a nested item is still inside its parent item.
+    const top = Math.min(first ? first[1].length : Infinity, ...items.map(m => m[1].length));
+    for (const m of items) if (m[1].length === top) cuts.push(m.index + 1);
+    if (!items.length && !first) {
+      for (const m of unit.matchAll(/[.!?…]['"”’)\]]*\s+/g)) {
+        if (!/(?:^|\s)(?:e\.g|i\.e|vs|etc|cf|Mr|Mrs|Ms|Dr|St|No)\.$/i.test(unit.slice(0, m.index + 1))) cuts.push(m.index + m[0].length);
+      }
+    }
+    // Never right after a heading or a line that introduces what follows (as between units).
+    const leads = c => { const before = unit.slice(0, c).trimEnd(); const line = before.slice(before.lastIndexOf('\n') + 1); return /^ {0,3}#{1,6}\s/.test(line) || /:\s*$/.test(line); };
+    const inside = cuts.filter(c => c > 0 && c < unit.trimEnd().length && !leads(c));
+    const fits = inside.filter(c => c <= room);
+    return fits.length ? fits[fits.length - 1] : inside.length ? inside[0] : -1;
+  }
+
+  // @beacon[
+  //   id=opc-pane@readAloudPasses,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Splits a long message into its rewrite passes between Markdown blocks: a short first pass (about 700 characters) so the voice starts soon, then about 2,000 and doubling up to 6,000; a fenced code block, a table and a list item stay whole (an indented continuation stays with its item), a heading or a line ending in a colon stays with what follows, an over-long unit is cut only between list items or at a sentence end, and a short tail joins the pass before it; a message up to 1,200 characters is one pass, the text unchanged.,
+  // ]
+  function splitPasses(text, plan = PASSES) {
+    const source = String(text || '');
+    if (source.trim().length <= plan.single) return [source];
+    const blocks = [];
+    let lines = [], fence = null;
+    const flush = () => { if (lines.length) blocks.push(lines.join('\n')); lines = []; };
+    for (const line of source.replace(/\r\n?/g, '\n').split('\n')) {
+      if (fence) {
+        lines.push(line);
+        const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+        if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
+        continue;
+      }
+      const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
+      if (open) { fence = open[1]; lines.push(line); continue; } // a fenced block stays whole, blank lines and all
+      if (line.trim()) lines.push(line); else flush();
+    }
+    flush();
+    const units = [];
+    let glue = false;
+    for (const block of blocks) {
+      if (units.length && (glue || /^(?: {2,}|\t)\S/.test(block))) units[units.length - 1] += '\n\n' + block;
+      else units.push(block);
+      const last = block.split('\n').pop();
+      glue = /^ {0,3}#{1,6}\s/.test(last) || /:\s*$/.test(last); // a heading or an introduction never ends a pass
+    }
+    // seams[k]: the source's own whitespace between pass k and pass k+1 (a blank line, or the space of a cut).
+    const passes = [], seams = [], queue = units.slice();
+    let current = '';
+    const target = () => passes.length ? Math.min(plan.max, plan.second * 2 ** (passes.length - 1)) : plan.first;
+    while (queue.length) {
+      const unit = queue.shift(), size = target(), room = size - (current ? current.length + 2 : 0);
+      if (unit.length <= room) { current = current ? current + '\n\n' + unit : unit; continue; }
+      if (current && current.length >= size / 2) { passes.push(current); seams.push('\n\n'); current = ''; queue.unshift(unit); continue; }
+      const cut = cutAt(unit, room), head = cut > 0 ? unit.slice(0, cut).trimEnd() : unit;
+      if (cut > 0) queue.unshift(unit.slice(cut).trimStart());
+      passes.push((current ? current + '\n\n' : '') + head);
+      seams.push(cut > 0 ? unit.slice(head.length, unit.length - queue[0].length) : '\n\n');
+      current = '';
+    }
+    // A tail under a quarter of its pass's size is not worth a call of its own: it joins the pass before it.
+    if (current) passes.push(current); else seams.pop();
+    if (passes.length > 1 && passes[passes.length - 1].length < Math.min(plan.max, plan.second * 2 ** (passes.length - 2)) / 4)
+      passes.push(passes.splice(-2, 2).join(seams.pop()));
+    return passes.length > 1 ? passes : [source];
   }
 
   function itemKey(spec) { return { backend: spec.backend, conversation: spec.conversation, message: spec.message, part: spec.part || 'text' }; }
@@ -125,9 +205,20 @@
     const renew = setInterval(() => post(true), 60000);
     return () => { clearInterval(renew); post(false); };
   }
-  function providerError(e, s) {
-    if (e && (e.userCanceled || e.name === 'AbortError')) return 'Cancelled · nothing was saved.';
-    if (e && e.wasAbort) return 'The rewrite ran past its time limit and was stopped; nothing was saved. Try again, or lower ' +
+  // The passes' measured cost and cache counts, added up for the saved reading (a pass without a price leaves it unpriced).
+  function tally(sums, result) {
+    if (typeof result.cost === 'number') sums.cost += result.cost; else sums.priced = false;
+    sums.estimated = sums.estimated || !!result.estimated;
+    if (result.cache) sums.cached = true;
+    for (const k of ['read', 'write']) if (typeof result.cache?.[k] === 'number') sums[k] = (sums[k] || 0) + result.cache[k];
+  }
+  // One multi-pass rewrite's id: the server appends a pass only to the run that started the reading.
+  function runId() { return globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12); }
+  // kept: earlier passes are already saved (and playing), so "nothing was saved" would be untrue.
+  function providerError(e, s, kept = false) {
+    const lost = kept ? 'the rest of the message was not rewritten' : 'nothing was saved';
+    if (e && (e.userCanceled || e.name === 'AbortError')) return 'Cancelled · ' + lost + '.';
+    if (e && e.wasAbort) return 'The rewrite ran past its time limit and was stopped; ' + lost + '. Try again, or lower ' +
       (s.readAloudThinking ? 'the rewrite thinking in 🔊 Read Aloud settings.' : 'Refine\'s thinking level.');
     if (e && (e.status === 401 || e.status === 403)) return (PROVIDER_LABEL[s.provider] || s.provider) + ' rejected the Refine API key (HTTP ' + e.status + '). Check it in ⚙ Refine settings.';
     if (e && e.status === 429) return (PROVIDER_LABEL[s.provider] || s.provider) + ' is rate-limiting (HTTP 429) even after retries; try again in a minute.';
@@ -138,13 +229,15 @@
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One turn's listening rewrite as a job that outlives its player: the conversation before the message (GET /api/read-aloud/context, Refine's history mode), Refine's provider call (or the 🔊 Read Aloud settings' own provider/model, with that provider's Refine key, and their own thinking level) with the read-aloud request and a thinking-scaled deadline under a pane-activity lease, then POST /api/read-aloud/item with the message's SHA-256; a reopen attaches to the job in flight.,
+  //   comment=One turn's listening rewrite as a job that outlives its player: the conversation before the message (GET /api/read-aloud/context, Refine's history mode), then Refine's provider call (or the 🔊 Read Aloud settings' own provider/model, with that provider's Refine key, and their own thinking level) under a pane-activity lease, once per pass (splitPasses): each pass sees the cached history, the message spoken so far and the rest still to rewrite, is saved the moment it lands (POST /api/read-aloud/item: segment k of one run, done on the last; one pass is the old whole save) and handed to the players (job.replies), so the voice starts after the first pass while the next is rewritten; a thinking-scaled deadline per pass; Cancel or a failure stops the passes left and keeps what was saved; a reopen attaches to the job in flight.,
   // ]
   function rewrite(spec, { noContext = false } = {}) {
     const key = keyString(spec);
     if (jobs.has(key)) return jobs.get(key);
-    const job = { key, phase: 'start', text: 'Starting…', controller: new AbortController(), listeners: new Set() };
+    // reply: the latest saved state (each pass is saved as it lands); replies: the open players to hand it to.
+    const job = { key, phase: 'start', text: 'Starting…', controller: new AbortController(), listeners: new Set(), replies: new Set(), reply: null };
     const progress = (phase, text) => { job.phase = phase; job.text = text; for (const f of job.listeners) { try { f(phase, text); } catch (_) {} } };
+    const publish = reply => { job.reply = reply; for (const f of job.replies) { try { f(reply); } catch (_) {} } };
     job.promise = (async () => {
       const release = lease(), started = Date.now();
       try {
@@ -162,27 +255,41 @@
             throw plain('Could not read the conversation before this message: ' + e.message, { contextFailed: true });
           }
         }
-        const req = request({ text: spec.text, speaker: spec.speaker, history: ctx ? ctx.text : '', historyBoundaries: ctx ? ctx.historyBoundaries : [] });
-        progress('rewrite', 'Rewriting for listening · ' + s.model + ' · thinking ' + s.thinking + ' · ' +
-          (ctx ? kb(ctx.bytes) + ' of conversation before it' : contextNote));
-        const deadline = Date.now() + ({ xhigh: 240000, max: 360000 }[s.thinking] || 120000) + 60000;
-        let result;
-        try {
-          result = await opcRefineCore.callWithRetry({ provider: s.provider, model: s.model, apiKey: s.apiKey, thinking: s.thinking,
-            ...(Number.isInteger(s.outputTokens) ? { outputTokens: s.outputTokens } : {}),
-            system: req.system, user: req.user, anthropicUser: req.anthropicUser,
-            cacheKey: 'read-aloud:' + spec.backend + ':' + spec.conversation, signal: job.controller.signal, deadline: () => deadline });
-        } catch (e) { throw plain(providerError(e, s), { cancelled: !!(e && e.userCanceled) }); }
-        const text = String(result.text || '').replace(/\s+$/, '');
-        if (!text.trim()) throw plain('The rewrite came back empty; nothing was saved.');
-        progress('save', 'Saving the spoken version…');
-        const meta = { provider: s.provider, model: s.model, thinking: s.thinking, ms: Date.now() - started,
-          contextTurns: ctx ? ctx.turns : 0, contextBytes: ctx ? ctx.bytes : 0, contextNote: ctx ? '' : contextNote,
-          cost: typeof result.cost === 'number' ? result.cost : null, estimated: !!result.estimated, cache: result.cache || null,
-          speaker: spec.speaker || null, title: spec.title || null, sourceChars: spec.text.length };
-        return await api('POST', '/api/read-aloud/item', { schemaVersion: 1, key: itemKey(spec), sourceHash: await sha256(spec.text), text, meta });
+        const passes = splitPasses(spec.text), n = passes.length, where = ctx ? kb(ctx.bytes) + ' of conversation before it' : contextNote;
+        const sourceHash = await sha256(spec.text), run = n > 1 ? runId() : null, spoken = [];
+        const sums = { cost: 0, priced: true, estimated: false, cached: false, read: null, write: null };
+        let reply = null, firstMs = null;
+        for (let k = 0; k < n; k++) {
+          const label = n > 1 ? 'Pass ' + (k + 1) + ' of ' + n + ': ' : '';
+          progress('rewrite', 'Rewriting for listening · ' + (n > 1 ? 'pass ' + (k + 1) + ' of ' + n + ' · ' : '') + s.model + ' · thinking ' + s.thinking + ' · ' + where);
+          const req = request({ text: passes[k], speaker: spec.speaker, history: ctx ? ctx.text : '', historyBoundaries: ctx ? ctx.historyBoundaries : [],
+            spokenBefore: spoken.join('\n\n'), messageAfter: passes.slice(k + 1).join('\n\n') });
+          const deadline = Date.now() + ({ xhigh: 240000, max: 360000 }[s.thinking] || 120000) + 60000;
+          let result;
+          try {
+            result = await opcRefineCore.callWithRetry({ provider: s.provider, model: s.model, apiKey: s.apiKey, thinking: s.thinking,
+              ...(Number.isInteger(s.outputTokens) ? { outputTokens: s.outputTokens } : {}),
+              system: req.system, user: req.user, anthropicUser: req.anthropicUser, routerCache: true,
+              cacheKey: 'read-aloud:' + spec.backend + ':' + spec.conversation, signal: job.controller.signal, deadline: () => deadline });
+          } catch (e) { throw plain(label + providerError(e, s, !!reply), { cancelled: !!(e && e.userCanceled) }); }
+          const text = String(result.text || '').replace(/\s+$/, '');
+          if (!text.trim()) throw plain(label + 'The rewrite came back empty; ' + (reply ? 'the rest of the message was not rewritten.' : 'nothing was saved.'));
+          spoken.push(n > 1 ? text.trim() : text);
+          tally(sums, result);
+          if (k === n - 1) progress('save', 'Saving the spoken version…');
+          const meta = { provider: s.provider, model: s.model, thinking: s.thinking, ms: Date.now() - started,
+            ...(n > 1 ? { passes: n, firstMs: firstMs === null ? Date.now() - started : firstMs } : {}),
+            contextTurns: ctx ? ctx.turns : 0, contextBytes: ctx ? ctx.bytes : 0, contextNote: ctx ? '' : contextNote,
+            cost: sums.priced ? sums.cost : null, estimated: sums.estimated, cache: sums.cached ? { read: sums.read, write: sums.write } : null,
+            speaker: spec.speaker || null, title: spec.title || null, sourceChars: spec.text.length };
+          reply = await api('POST', '/api/read-aloud/item', { schemaVersion: 1, key: itemKey(spec), sourceHash, text: spoken[k], meta,
+            ...(n > 1 ? { run, segment: k, done: k === n - 1 } : {}) });
+          if (firstMs === null) firstMs = Date.now() - started;
+          publish(reply);
+        }
+        return reply;
       } catch (e) {
-        if (job.controller.signal.aborted) throw plain('Cancelled · nothing was saved.', { cancelled: true });
+        if (job.controller.signal.aborted) throw plain(job.reply ? 'Cancelled · the rest of the message was not rewritten.' : 'Cancelled · nothing was saved.', { cancelled: true });
         throw e;
       } finally { release(); jobs.delete(key); }
     })();
@@ -203,21 +310,24 @@
   //   id=opc-pane@readAloudPlayer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The pop-over's player over a saved item's chunks: one audio element, each part fetched by POST /api/read-aloud/audio (synthesized once, then cached) and the next prefetched while one plays (the widget's approach); one seek bar over the whole text from real or estimated part lengths; play/pause, back to the start, 10 s back/forward across part boundaries (rapid taps add up from the pending target; a target past a part's real end carries into the next, past the last part is the end), speed (kept in this browser), click a paragraph to jump.,
+  //   comment=The pop-over's player over a saved item's chunks: one audio element, each part fetched by POST /api/read-aloud/audio (synthesized once, then cached) and the next prefetched while one plays (the widget's approach); while a long message is still being rewritten the item grows pass by pass (grow: the new parts appended, the next one prefetched as soon as it exists) and playback holds at the end of what is ready, then carries on by itself (finish: no more coming); one seek bar over the whole text from real or estimated part lengths; play/pause, back to the start, 10 s back/forward across part boundaries (rapid taps add up from the pending target; a target past a part's real end carries into the next, past the last part is the end, or the hold while more is coming), speed (kept in this browser), click a paragraph to jump.,
   // ]
   function createPlayer(view, item) {
-    const audio = view.audio, n = item.chunks.length;
+    const audio = view.audio, count = () => item.chunks.length;
     // intent: whether the switch in progress (switching) will play; a skip or seek made during it keeps that intent.
-    const P = { index: 0, offset: 0, playing: false, ended: false, switching: false, intent: false, ticket: 0, destroyed: false, loaded: new Map(), pending: new Map() };
+    // more: the rewrite is still adding parts; held: playback reached the end of what is ready ({play}: carry on by itself).
+    const P = { index: 0, offset: 0, playing: false, ended: false, switching: false, intent: false, ticket: 0, destroyed: false, loaded: new Map(), pending: new Map(),
+      more: item.complete === false, held: null };
+    const of = i => 'part ' + (i + 1) + ' of ' + count() + (P.more ? '+' : '');
     const known = i => (P.loaded.get(i) && P.loaded.get(i).seconds) || item.chunks[i].seconds || null;
     function cps() {
       let chars = 0, seconds = 0;
-      for (let i = 0; i < n; i++) { const k = known(i); if (k) { chars += item.chunks[i].chars; seconds += k; } }
+      for (let i = 0; i < count(); i++) { const k = known(i); if (k) { chars += item.chunks[i].chars; seconds += k; } }
       return seconds > 0 ? chars / seconds : DEFAULT_CPS;
     }
     const length = i => known(i) || item.chunks[i].chars / cps();
     const startOf = i => { let t = 0; for (let j = 0; j < i; j++) t += length(j); return t; };
-    const total = () => startOf(n);
+    const total = () => startOf(count());
     const position = () => startOf(P.index) + (P.switching ? P.offset : (audio.currentTime || 0));
     async function load(i) {
       if (P.loaded.has(i)) return P.loaded.get(i);
@@ -237,77 +347,104 @@
     }
     async function playFrom(i, offset = 0, play = true) {
       const ticket = ++P.ticket;
-      P.index = i; P.offset = offset; P.ended = false; P.switching = true; P.intent = play;
+      P.index = i; P.offset = offset; P.ended = false; P.switching = true; P.intent = play; P.held = null;
       view.highlight(i); view.paint();
       let entry = P.loaded.get(i);
       if (!entry) {
-        view.status((item.chunks[i].cached ? 'Loading' : 'Synthesizing') + ' part ' + (i + 1) + ' of ' + n + (item.chunks[i].cached ? '…' : ' with ElevenLabs…'));
+        view.status((item.chunks[i].cached ? 'Loading ' : 'Synthesizing ') + of(i) + (item.chunks[i].cached ? '…' : ' with ElevenLabs…'));
         entry = await load(i);
       }
       if (ticket !== P.ticket || P.destroyed) return;
       // A target past this part's real end (a skip or seek made from estimated lengths) carries into the next part.
       const past = () => entry.seconds && offset >= entry.seconds;
-      if (past() && i + 1 < n) return playFrom(i + 1, offset - entry.seconds, play);
+      if (past() && i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
       if (audio.src !== entry.url) { audio.src = entry.url; await metadata(audio); }
       else if (audio.readyState < 1 && !audio.error) await metadata(audio); // an earlier, superseded switch set this src
       if (ticket !== P.ticket || P.destroyed) return;
       if (Number.isFinite(audio.duration) && audio.duration > 0) entry.seconds = audio.duration;
       if (past()) {
-        if (i + 1 < n) return playFrom(i + 1, offset - entry.seconds, play);
-        // Past the very end: the end of playback, as if it had played out.
+        if (i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
+        // Past the very end: the end of playback, as if it had played out (or, while more is coming, the hold).
         audio.pause();
         try { audio.currentTime = entry.seconds; } catch (_) {}
-        P.switching = false; P.playing = false; P.ended = true;
-        view.paint(); view.status('Finished · ⏮ or ▶ to hear it again');
-        return;
+        P.switching = false; P.playing = false;
+        return P.more ? hold(play) : finished();
       }
       try { audio.currentTime = Math.max(0, Math.min(offset, (entry.seconds || offset) - 0.05)); } catch (_) {}
       audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
       P.switching = false;
       if (play) {
-        try { await audio.play(); P.playing = true; view.ready('Playing part ' + (i + 1) + ' of ' + n); }
+        try { await audio.play(); P.playing = true; view.ready('Playing ' + of(i)); }
         catch (_) { P.playing = false; view.ready('Ready · press ▶ to play'); }
-      } else { P.playing = false; view.ready('Paused · part ' + (i + 1) + ' of ' + n); }
+      } else { P.playing = false; view.ready('Paused · ' + of(i)); }
       view.paint();
-      if (i + 1 < n) load(i + 1).catch(() => {}); // the next part synthesizes while this one plays
+      if (i + 1 < count()) load(i + 1).catch(() => {}); // the next part synthesizes while this one plays
+    }
+    function finished() { P.held = null; P.playing = false; P.ended = true; view.paint(); view.status('Finished · ⏮ or ▶ to hear it again'); }
+    // The end of what is rewritten so far while more is coming: wait there, and carry on by itself if it was playing.
+    function hold(play) {
+      P.held = { play }; P.playing = false; P.ended = false;
+      view.paint(); view.status(play ? 'Waiting for the next part of the rewrite…' : 'Paused · the rest is still being rewritten');
     }
     function run(promise) { promise.catch(e => { if (!P.destroyed) { P.playing = false; view.fail(e); } }); }
     // A switch in progress (a skip waiting for its part's synthesis) owns what plays next, not the old part's end.
-    const wants = () => (P.switching ? P.intent : P.playing || P.ended || !audio.src);
+    const wants = () => (P.switching ? P.intent : P.held ? P.held.play : P.playing || P.ended || !audio.src);
     audio.onended = () => {
       if (P.destroyed || P.switching) return;
-      if (P.index + 1 < n) run(playFrom(P.index + 1));
-      else { P.playing = false; P.ended = true; view.paint(); view.status('Finished · ⏮ or ▶ to hear it again'); }
+      if (P.index + 1 < count()) run(playFrom(P.index + 1));
+      else if (P.more) hold(true);
+      else finished();
     };
     audio.onpause = () => { if (!P.switching && !audio.ended) { P.playing = false; view.paint(); } };
     audio.onplay = () => { P.playing = true; view.paint(); };
     const player = {
-      get playing() { return P.playing; }, get index() { return P.index; }, chunks: n,
+      get playing() { return P.playing || !!(P.held && P.held.play); }, get index() { return P.index; }, get chunks() { return count(); },
+      get more() { return P.more; },
       total, position, startOf,
       start() { run(playFrom(0)); },
+      // The rewrite saved another pass: its parts join the end; a hold carries on into them, else the next part is
+      // prefetched at once if it is the one just added.
+      grow(next) {
+        const before = count();
+        for (let i = before; i < next.chunks.length; i++) item.chunks.push(next.chunks[i]);
+        item.text = next.text; P.more = next.complete === false;
+        if (P.destroyed) return;
+        if (P.held) {
+          const play = P.held.play;
+          if (count() > before) run(playFrom(before, 0, play)); else if (!P.more) finished();
+        } else if (count() > before && P.index + 1 === before && !P.switching) load(before).catch(() => {});
+        view.paint();
+      },
+      // No more parts are coming (the rewrite finished, failed or was cancelled): a hold becomes the end.
+      finish() { P.more = false; if (P.held) finished(); view.paint(); },
       toggle() {
-        if (P.playing) { audio.pause(); P.playing = false; view.status('Paused · part ' + (P.index + 1) + ' of ' + n); view.paint(); return; }
+        if (P.held) {
+          P.held.play = !P.held.play;
+          view.status(P.held.play ? 'Waiting for the next part of the rewrite…' : 'Paused · the rest is still being rewritten'); view.paint(); return;
+        }
+        if (P.playing) { audio.pause(); P.playing = false; view.status('Paused · ' + of(P.index)); view.paint(); return; }
         if (P.ended) return run(playFrom(0));
         if (P.switching || !audio.src || audio.src === SILENT_WAV) return run(playFrom(P.index, P.offset));
         audio.defaultPlaybackRate = audio.playbackRate = view.rate;
-        audio.play().then(() => { P.playing = true; view.status('Playing part ' + (P.index + 1) + ' of ' + n); view.paint(); }, e => view.fail(e));
+        audio.play().then(() => { P.playing = true; view.status('Playing ' + of(P.index)); view.paint(); }, e => view.fail(e));
       },
       restart() { run(playFrom(0, 0, true)); },
       seek(seconds) {
         let i = 0;
-        while (i < n - 1 && seconds >= startOf(i + 1)) i++;
+        while (i < count() - 1 && seconds >= startOf(i + 1)) i++;
         run(playFrom(i, Math.max(0, seconds - startOf(i)), wants()));
       },
       // −10s / +10s and ←/→: from where playback is, or the target of the switch still in progress (so taps add up),
       // across part boundaries by the parts' known lengths. Forward stops at the first part whose length is not known
-      // yet (playFrom carries an overshoot on once it is); back stops at 0 and forward past the end finishes.
+      // yet (playFrom carries an overshoot on once it is); back stops at 0 and forward past the end finishes (or holds
+      // while more is coming).
       skip(delta) {
         let i = P.index, at = (P.switching ? P.offset : audio.currentTime || 0) + delta;
         while (at < 0 && i > 0) { i--; at += length(i); }
-        while (i + 1 < n && known(i) && at >= known(i)) { at -= known(i); i++; }
+        while (i + 1 < count() && known(i) && at >= known(i)) { at -= known(i); i++; }
         run(playFrom(i, Math.max(0, at), wants()));
       },
-      jump(i) { run(playFrom(Math.max(0, Math.min(n - 1, i)), 0, true)); },
+      jump(i) { run(playFrom(Math.max(0, Math.min(count() - 1, i)), 0, true)); },
       rate(r) { audio.defaultPlaybackRate = audio.playbackRate = r; },
       destroy() {
         P.destroyed = true; P.ticket++;
@@ -335,7 +472,8 @@
   }
   function describe(item, config) {
     const m = item.meta || {}, bits = [];
-    if (m.model) bits.push('rewritten by ' + m.model + (m.thinking ? ' · ' + m.thinking : ''));
+    if (m.model) bits.push('rewritten by ' + m.model + (m.thinking ? ' · ' + m.thinking : '') + (m.passes > 1 ? ' in ' + m.passes + ' passes' : ''));
+    if (item.complete === false) bits.push('still being rewritten');
     if (m.contextTurns) bits.push(m.contextTurns + ' turns (' + kb(m.contextBytes || 0) + ') of context');
     else if (m.contextNote) bits.push(m.contextNote);
     if (typeof m.cost === 'number') bits.push((m.estimated ? '~$' : '$') + (m.cost < 0.01 ? m.cost.toFixed(4) : m.cost.toFixed(3)));
@@ -463,7 +601,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Open the Read Aloud pop-over for one turn at once, inside the click (its audio element unlocked there for iOS): a saved reading replays (GET /api/read-aloud/item), else the rewrite job runs with live status and elapsed time; then the text by paragraphs and the player (⏮ −10s ▶ +10s, seek bar, time; ←/→ skip 10 s too). The speed select (0.75–2×, default 1.35×, kept in this browser) is filled and enabled from the start and sets playbackRate at once. Regenerate, Cancel, Read without the conversation, Copy text; closing stops playback while a rewrite keeps going and saves.,
+  //   comment=Open the Read Aloud pop-over for one turn at once, inside the click (its audio element unlocked there for iOS): a saved reading replays (GET /api/read-aloud/item; one whose rewrite stopped part-way is rewritten again), else the rewrite job runs with live status and elapsed time, and the text and the player appear with its first pass, playing while the rest is rewritten (each pass's parts appended as it lands, the progress on the line beneath; a failure or Cancel there keeps what already plays); the player: ⏮ −10s ▶ +10s, seek bar, time (+ while more is coming); ←/→ skip 10 s too. The speed select (0.75–2×, default 1.35×, kept in this browser) is filled and enabled from the start and sets playbackRate at once. Regenerate, Cancel, Read without the conversation, Copy text; closing stops playback while a rewrite keeps going and saves.,
   // ]
   function open(spec) {
     close();
@@ -481,6 +619,7 @@
     const statusRow = element(doc, 'div', null, 'ra-status', { role: 'status' });
     const stateText = element(doc, 'span', 'Starting…', 'ra-state'), elapsed = element(doc, 'span', '0:00', 'ra-elapsed');
     statusRow.append(stateText, elapsed);
+    const jobText = element(doc, 'div', '', 'ra-job', { role: 'status' }); // the rest of a long rewrite, while the voice plays
     const controls = element(doc, 'div', null, 'ra-controls');
     const play = element(doc, 'button', '▶', 'ra-play', { type: 'button', title: 'Play / pause (Space)', 'aria-label': 'Play' });
     const restart = element(doc, 'button', '⏮', 'ra-restart', { type: 'button', title: 'Back to the beginning (Home)', 'aria-label': 'Back to the beginning' });
@@ -494,12 +633,12 @@
     textBox.append(element(doc, 'p', 'The spoken version appears here when it is ready.', 'ra-placeholder'));
     const foot = element(doc, 'div', null, 'ra-foot');
     const regen = element(doc, 'button', '↻ Regenerate', 'ra-regenerate', { type: 'button', title: 'Rewrite this turn again and make new audio (replaces the saved reading)' });
-    const cancel = element(doc, 'button', 'Cancel', 'ra-cancel', { type: 'button', title: 'Stop the rewrite; nothing is saved' });
+    const cancel = element(doc, 'button', 'Cancel', 'ra-cancel', { type: 'button', title: 'Stop the rewrite (what is already rewritten stays in this player)' });
     const bare = element(doc, 'button', 'Read without the conversation', 'ra-bare', { type: 'button', title: 'Rewrite this turn without the conversation before it' });
     const copy = element(doc, 'button', 'Copy text', 'ra-copy', { type: 'button', title: 'Copy the spoken version' });
     const info = element(doc, 'div', null, 'ra-info');
     foot.append(regen, cancel, bare, copy);
-    panel.append(head, settingsHost, statusRow, controls, textBox, foot, info);
+    panel.append(head, settingsHost, statusRow, jobText, controls, textBox, foot, info);
     overlay.append(panel);
     for (const b of [play, restart, back, forward, seek, regen, copy]) b.disabled = true; // the speed stays live: a choice made early applies when playback starts
     cancel.hidden = true; bare.hidden = true;
@@ -507,6 +646,7 @@
     const view = { spec, doc, audio, overlay, item: null, config: null, player: null, generation: 0, startedAt: Date.now(), readyAt: null,
       rate: 1.35, dragging: false, job: null, detach: null, closed: false };
     const setState = (text, kind = '') => { stateText.textContent = text; statusRow.dataset.kind = kind; };
+    const jobLine = (text, kind = '') => { jobText.textContent = text; jobText.dataset.kind = kind; };
     view.status = text => { if (!view.closed) setState(text); };
     view.ready = text => { if (view.readyAt === null) view.readyAt = Date.now(); setState(text || 'Ready', 'ok'); paintElapsed(); };
     view.fail = e => {
@@ -529,13 +669,18 @@
       const total = p.total(), at = Math.min(total, p.position());
       seek.max = String(Math.max(0.1, total).toFixed(1));
       if (!view.dragging) seek.value = String(at.toFixed(1));
-      time.textContent = clock(view.dragging ? Number(seek.value) : at) + ' / ' + clock(total);
+      time.textContent = clock(view.dragging ? Number(seek.value) : at) + ' / ' + clock(total) + (p.more ? '+' : '');
     };
     function showText(item) {
       textBox.replaceChildren();
       if (!item) { textBox.append(element(doc, 'p', 'The spoken version appears here when it is ready.', 'ra-placeholder')); return; }
-      item.chunks.forEach((chunk, i) => {
-        const block = element(doc, 'div', null, 'ra-chunk', { 'data-index': String(i), title: 'Play from here' });
+      appendText(item, 0);
+    }
+    // The text by part from part `from` on (0 replaces the placeholder): a later pass only appends its own parts.
+    function appendText(item, from) {
+      if (!from) textBox.replaceChildren();
+      item.chunks.slice(from).forEach((chunk, j) => {
+        const i = from + j, block = element(doc, 'div', null, 'ra-chunk', { 'data-index': String(i), title: 'Play from here' });
         for (const para of chunk.text.split(/\n[ \t]*\n/)) block.append(element(doc, 'p', para));
         block.addEventListener('click', () => { if (view.player && !(win.getSelection && String(win.getSelection()))) view.player.jump(i); });
         textBox.append(block);
@@ -547,50 +692,77 @@
       rate.value = String(r);
     }
 
+    // One saved state of the reading: the first builds the text and the player and starts playing; a later pass's
+    // appends its parts (the player carries on into them); a complete one finishes it. Idempotent for a repeated reply.
+    function show(item, config, generation) {
+      if (generation !== view.generation || view.closed) return;
+      if (config) view.config = config;
+      const from = view.item ? view.item.chunks.length : 0;
+      if (!view.item) { view.rate = savedRate(view.config); fillRates(); }
+      view.item = item;
+      appendText(item, from);
+      copy.disabled = false;
+      info.textContent = describe(item, view.config);
+      const complete = item.complete !== false;
+      if (complete) {
+        regen.disabled = false;
+        sha256(spec.text).then(hash => {
+          if (generation === view.generation && hash !== item.sourceHash)
+            info.textContent = 'This message changed after it was saved; ↻ Regenerate reads the new version. · ' + describe(item, view.config);
+        }, () => {});
+      }
+      if (view.config && view.config.configured === false) {
+        if (!from) view.fail(plain(view.config.error || 'ElevenLabs is not set up on the pane server.'));
+        return;
+      }
+      if (!view.player) { view.player = createPlayer(view, item); view.paint(); view.player.start(); }
+      else { view.player.grow(item); if (complete) view.player.finish(); }
+    }
+
     async function start({ regenerate = false, noContext = false } = {}) {
       const generation = ++view.generation;
       if (view.player) { view.player.destroy(); view.player = null; }
       view.detach?.(); view.detach = null;
       view.startedAt = Date.now(); view.readyAt = null; view.item = null;
-      showText(null); info.textContent = ''; bare.hidden = true; regen.disabled = true; copy.disabled = true;
+      showText(null); info.textContent = ''; jobLine(''); bare.hidden = true; regen.disabled = true; copy.disabled = true;
       view.paint();
       try {
-        let saved = null;
         if (!regenerate && !jobs.has(keyString(spec))) {
           setState('Looking for a saved reading…');
           const got = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(spec)));
           if (generation !== view.generation) return;
           view.config = got.config;
-          if (got.found) saved = got.item;
+          // A reading whose rewrite stopped part-way (its page closed, a failure, Cancel) is rewritten again.
+          if (got.found && got.item.complete !== false) return show(got.item, got.config, generation);
         }
-        if (!saved) {
-          const job = rewrite(spec, { noContext });
-          view.job = job;
-          const listen = (phase, text) => { if (generation === view.generation) { setState(text); cancel.hidden = !['context', 'rewrite'].includes(phase); } };
-          job.listeners.add(listen); view.detach = () => job.listeners.delete(listen);
-          listen(job.phase, job.text);
-          cancel.onclick = () => job.controller.abort();
-          let reply;
-          try { reply = await job.promise; }
-          finally { cancel.hidden = true; view.detach?.(); view.detach = null; }
+        const job = rewrite(spec, { noContext });
+        view.job = job;
+        // Until the first pass lands the rewrite's progress is the status line; once the voice plays, the line beneath.
+        const listen = (phase, text) => {
           if (generation !== view.generation) return;
-          saved = reply.item; view.config = reply.config;
-        }
-        view.item = saved;
-        view.rate = savedRate(view.config); fillRates();
-        showText(saved); copy.disabled = false; regen.disabled = false;
-        info.textContent = describe(saved, view.config);
-        sha256(spec.text).then(hash => {
-          if (generation === view.generation && hash !== saved.sourceHash)
-            info.textContent = 'This message changed after it was saved; ↻ Regenerate reads the new version. · ' + describe(saved, view.config);
-        }, () => {});
-        if (view.config && view.config.configured === false) throw plain(view.config.error || 'ElevenLabs is not set up on the pane server.');
-        view.player = createPlayer(view, saved);
-        view.paint();
-        view.player.start();
+          if (view.item) jobLine(text); else setState(text);
+          cancel.hidden = !['context', 'rewrite'].includes(phase);
+        };
+        const land = reply => show(reply.item, reply.config, generation);
+        job.listeners.add(listen); job.replies.add(land);
+        view.detach = () => { job.listeners.delete(listen); job.replies.delete(land); };
+        if (job.reply) land(job.reply); // reopened mid-rewrite: what is already rewritten plays at once
+        listen(job.phase, job.text);
+        cancel.onclick = () => job.controller.abort();
+        let reply;
+        try { reply = await job.promise; }
+        finally { cancel.hidden = true; view.detach?.(); view.detach = null; }
+        if (generation !== view.generation) return;
+        jobLine('');
+        show(reply.item, reply.config, generation);
       } catch (e) {
         if (generation !== view.generation || view.closed) return;
         if (e && e.contextFailed) bare.hidden = false;
+        if (view.item) { // the passes already rewritten keep playing; the failure (or Cancel) is said beneath them
+          view.player?.finish(); jobLine((e && e.message) || String(e), 'error'); regen.disabled = false;
+          info.textContent = describe({ ...view.item, complete: true }, view.config);
+          return;
+        }
         view.fail(e);
       }
     }
@@ -652,6 +824,6 @@
   function close() { const view = current; current = null; if (view) view.dispose(); }
 
   globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, ownSettings, itemKey, sha256, createPlayer,
-    settingsPanel, mountSettings, refineModels, withChoice,
+    settingsPanel, mountSettings, refineModels, withChoice, splitPasses, PASSES,
     get current() { return current; }, get jobs() { return jobs; } });
 })();

@@ -535,6 +535,65 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.voice.calls[1]["previous"], PARAGRAPHS[0])
         self.assertEqual(self.voice.calls[1]["next"], PARAGRAPHS[2])
 
+    def test_a_long_rewrite_is_saved_pass_by_pass_and_its_parts_never_move(self):
+        store = self.store()
+        first = store.save(dict(KEY), SOURCE_HASH, PARAGRAPHS[0], {"passes": 3}, run="run-0001", segment=0, done=False)
+        self.assertIs(first["item"]["complete"], False)
+        self.assertEqual([chunk["text"] for chunk in first["item"]["chunks"]], [PARAGRAPHS[0]])
+        store.audio(first["id"], 0)  # the voice starts on the first pass
+        second = store.save(dict(KEY), SOURCE_HASH, PARAGRAPHS[1] + "\n\n" + PARAGRAPHS[2], {"passes": 3},
+                            run="run-0001", segment=1, done=False)
+        self.assertEqual([chunk["text"] for chunk in second["item"]["chunks"]], PARAGRAPHS)
+        self.assertIs(second["item"]["chunks"][0]["cached"], True)  # the first pass's audio stays
+        self.assertEqual(second["item"]["createdAt"], first["item"]["createdAt"])
+        self.assertIs(store.get(dict(KEY))["item"]["complete"], False)
+        last = store.save(dict(KEY), SOURCE_HASH, "D" * 150, {"passes": 3, "cost": 0.1}, run="run-0001", segment=2, done=True)
+        self.assertIs(last["item"]["complete"], True)
+        self.assertEqual(last["item"]["text"], TEXT + "\n\n" + "D" * 150)
+        self.assertEqual(last["item"]["meta"], {"passes": 3, "cost": 0.1})
+        self.assertEqual([chunk["text"] for chunk in last["item"]["chunks"]], PARAGRAPHS + ["D" * 150])
+        store.audio(last["id"], 3)  # a later pass's part hears the earlier passes as its neighbours
+        self.assertTrue(self.voice.calls[-1]["previous"].endswith("C" * 150))
+        self.assertEqual(len(self.voice.calls), 2)  # the first part was synthesized once, at the start
+        self.assertIs(store.save(dict(KEY), SOURCE_HASH, TEXT)["item"]["complete"], True)  # one whole save: complete
+
+    def test_each_pass_opens_with_a_short_part_of_its_own(self):
+        store = self.store(config=fixed_config(chunk_chars=1000, first_chunk_chars=350))
+        store.save(dict(KEY), SOURCE_HASH, "Short opening pass.", run="run-0002", segment=0, done=False)
+        later = store.save(dict(KEY), SOURCE_HASH, sentences(9), run="run-0002", segment=1, done=True)
+        chunks = later["item"]["chunks"]
+        self.assertEqual(chunks[0]["text"], "Short opening pass.")
+        self.assertLessEqual(chunks[1]["chars"], 350)
+        self.assertEqual(chunks[1]["text"] + " " + chunks[2]["text"], sentences(9))
+
+    def test_a_pass_of_another_run_out_of_order_or_after_the_end_is_refused_as_replaced(self):
+        store = self.store()
+        store.save(dict(KEY), SOURCE_HASH, PARAGRAPHS[0], run="run-aaaa1", segment=0, done=False)
+        for run, segment, source in (("run-bbbb2", 1, SOURCE_HASH), ("run-aaaa1", 2, SOURCE_HASH), ("run-aaaa1", 1, "0" * 64)):
+            with self.subTest(run=run, segment=segment, source=source[:4]):
+                with self.assertRaises(ra.ReadAloudError) as caught:
+                    store.save(dict(KEY), source, PARAGRAPHS[1], run=run, segment=segment, done=False)
+                self.assertEqual((caught.exception.code, caught.exception.status), (409, "replaced"))
+        # Another tab's (or Regenerate's) new run replaces the reading; the old run's next pass is refused.
+        store.save(dict(KEY), SOURCE_HASH, PARAGRAPHS[2], run="run-cccc3", segment=0, done=True)
+        for run in ("run-aaaa1", "run-cccc3"):  # and a complete reading takes no more passes
+            with self.subTest(run=run):
+                with self.assertRaises(ra.ReadAloudError) as caught:
+                    store.save(dict(KEY), SOURCE_HASH, PARAGRAPHS[1], run=run, segment=1, done=True)
+                self.assertEqual(caught.exception.status, "replaced")
+        self.assertEqual(store.get(dict(KEY))["item"]["text"], PARAGRAPHS[2])
+
+    def test_the_pass_fields_are_checked(self):
+        store = self.store()
+        for fields in ({"run": "run-aaaa1"}, {"done": False}, {"segment": 0}, {"segment": 0, "run": "short", "done": False},
+                       {"segment": -1, "run": "run-aaaa1", "done": False}, {"segment": "0", "run": "run-aaaa1", "done": False},
+                       {"segment": 0, "run": "run-aaaa1", "done": "yes"}, {"segment": 1000, "run": "run-aaaa1", "done": True}):
+            with self.subTest(fields=fields):
+                with self.assertRaises(ra.ReadAloudError) as caught:
+                    store.save(dict(KEY), SOURCE_HASH, TEXT, **fields)
+                self.assertEqual((caught.exception.code, caught.exception.status), (400, "schema"))
+        self.assertFalse((self.root / "items").exists())
+
     def test_the_continuity_ceiling_bounds_the_neighbours(self):
         store = self.store(config=fixed_config(continuity_chars=100))
         saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
@@ -1134,6 +1193,24 @@ class RouteTests(unittest.TestCase):
                 code, _, data = self.request("POST", "/api/read-aloud/item", body)
                 self.assertEqual((code, data["status"]), (400, "schema"), data)
         self.assertFalse((self.root / "items").exists())
+
+    def test_the_item_route_takes_a_long_rewrite_pass_by_pass(self):
+        base = {"schemaVersion": 1, "key": dict(KEY), "sourceHash": SOURCE_HASH}
+        code, _, data = self.request("POST", "/api/read-aloud/item",
+                                     {**base, "text": PARAGRAPHS[0], "run": "run-route1", "segment": 0, "done": False})
+        self.assertEqual(code, 200, data)
+        self.assertIs(data["item"]["complete"], False)
+        self.assertIs(self.request("GET", self.url("/api/read-aloud/item", dict(KEY)))[2]["item"]["complete"], False)
+        code, _, data = self.request("POST", "/api/read-aloud/item", {**base, "text": PARAGRAPHS[1], "run": "run-route1",
+                                                                      "segment": 1, "done": True, "meta": {"passes": 2}})
+        self.assertEqual(code, 200, data)
+        self.assertEqual((data["item"]["complete"], len(data["item"]["chunks"]), data["item"]["meta"]), (True, 2, {"passes": 2}))
+        code, _, data = self.request("POST", "/api/read-aloud/item",
+                                     {**base, "text": PARAGRAPHS[2], "run": "run-other", "segment": 1, "done": True})
+        self.assertEqual((code, data["status"]), (409, "replaced"))
+        code, _, data = self.request("POST", "/api/read-aloud/item",
+                                     {**base, "text": TEXT, "run": "run-route1", "segment": "1", "done": True})
+        self.assertEqual((code, data["status"]), (400, "schema"))
 
     def test_the_item_get_needs_exactly_the_four_key_fields(self):
         for query in ({**KEY, "extra": "x"}, {k: KEY[k] for k in ("backend", "conversation", "message")},
