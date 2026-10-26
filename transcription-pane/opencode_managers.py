@@ -59,6 +59,12 @@ def model_value(value):
     return dict(value)
 
 
+def model_matches(actual, requested):
+    """Native absent/null variant both mean the requested model default; never ignore a named variant."""
+    return (isinstance(actual, dict) and all(actual.get(k) == requested.get(k) for k in ("providerID", "id"))
+            and (actual.get("variant") or None) == (requested.get("variant") or None))
+
+
 def prose(message):
     """Only genuine user text / assistant text parts enter Refine; never glance extraction."""
     if message.get("type") == "user":
@@ -160,6 +166,12 @@ class OpenCodeManagers:
         require("variant" not in value or value["variant"] in variants, "Choose a thinking level from this model's catalog")
         return value
 
+    # @beacon[
+    #   id=opc-pane@OpenCodeManagers.defaults,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=New Manager OpenCode choices from the real workspace catalog and installed primary Manager personas; only MCP names/status are disclosed as information, never readiness gates or credentials.,
+    # ]
     def defaults(self):
         catalog = self._catalog(self.workspace)
         agents = self._get("/api/agent?" + urlencode({"location[directory]": self.workspace}))
@@ -176,11 +188,23 @@ class OpenCodeManagers:
             mcp = None
         return reply(models=models, agents=[a["name"] for a in agents], agent="manager", mcp=mcp, sent=False)
 
+    # @beacon[
+    #   id=opc-pane@OpenCodeManagers.models,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The existing Manager's own location-specific model/variant catalog after root-agent authority validation; no browser path or provider credentials.,
+    # ]
     def models(self, sid):
         session, target = self._manager(sid)
         return reply(target=target, models=[{k: m[k] for k in ("providerID", "id", "name", "variants", "limit", "enabled") if k in m}
                                            for m in self._catalog(directory(session)) if m.get("enabled") is not False])
 
+    # @beacon[
+    #   id=opc-pane@OpenCodeManagers.state,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET-only full-sid Manager authority with a stable creation/directory witness and independent native model/activity/context readback, including empty or old sessions outside list windows; unknown usage never revokes Send.,
+    # ]
     def state(self, sid):
         session, target = self._manager(sid)
         try:
@@ -193,6 +217,12 @@ class OpenCodeManagers:
                      busy=busy, observedAt=self.clock(), capabilities={"send": True, "control": True, "context": True},
                      context=self.occupancy(session))
 
+    # @beacon[
+    #   id=opc-pane@OpenCodeManagers.occupancy,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Newest measured assistant-call occupancy from active native context: input plus cache read/write plus output/reasoning, its actual model/profile/catalog window and as-of time; never session cumulative tokens, an idle turn sum or a guessed window.,
+    # ]
     def occupancy(self, session):
         result = {"status": "unknown", "backend": "opencode", "basis": "input + cache read + cache write + output + reasoning",
                   "usedTokens": None, "window": None, "measuredAt": None}
@@ -381,7 +411,7 @@ class OpenCodeManagers:
                                   "Native receipt missing; never permission to resend")
             elif kind == "launch":
                 session, target = self._manager(record["nativeId"])
-                if (session.get("agent") == intent["agent"] and session.get("model") == intent["model"]
+                if (session.get("agent") == intent["agent"] and model_matches(session.get("model"), intent["model"])
                         and directory(session) == self.workspace and session.get("title") == intent["name"]):
                     record.update(state="created", acknowledged=True, target=target, sent=False)
                 else:
@@ -390,8 +420,8 @@ class OpenCodeManagers:
                 session, _ = self._manager(intent["target"]["sessionId"], intent["target"])
                 record["readback"] = session.get("model")
                 if intent["operation"] == "set_model":
-                    record.update(state="applied" if record["readback"] == intent["model"] else "uncertain",
-                                  acknowledged=record["readback"] == intent["model"],
+                    record.update(state="applied" if model_matches(record["readback"], intent["model"]) else "uncertain",
+                                  acknowledged=model_matches(record["readback"], intent["model"]),
                                   detail="Session settings affect future calls, not a call already running")
                 elif "interrupted" not in record:
                     record.update(state="uncertain", detail="Interrupt reply lost; session read back, acceptance unknown. Never repeating this interrupt")

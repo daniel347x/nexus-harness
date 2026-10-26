@@ -20,7 +20,7 @@
   //   kind=ast,
   //   comment=Shared device-local OpenCode intent journal: unique backend/target/operation slots retain full originals; persist/read back before preparation and the one execute POST; reload/lost replies only query the same native id. UI and draft revisions stay in the existing device adapters.,
   // ]
-  function create({prefix,storage=root.localStorage,fetch:fetcher=root.fetch.bind(root)}={}) {
+  function createOpenCodeManagerJournal({prefix,storage=root.localStorage,fetch:fetcher=root.fetch.bind(root)}={}) {
     const base=prefix+':opencode:', req=(path,body,signal)=>request(path,body,signal,fetcher);
     const executable=new Set(); // Only this page's successful begin may make its one execute POST.
     function key(record) { return base+record.kind+':'+(record.intent.target?.sessionId || 'new')+':'+record.operationId; }
@@ -57,9 +57,13 @@
         throw new Error('OpenCode receipt does not match the exact intent/native id; not acknowledged');
       return data;
     }
+    function compact(data) {
+      const {intent,...receipt}=data;
+      return {...receipt,intentRef:data.operationId}; // Exact body was verified; retain it ONCE in record.intent.
+    }
     function observed(record,data) {
       verify(record,data);
-      return save({...record,nativeId:data.nativeId,receipt:data,phase:'observed'});
+      return save({...record,nativeId:data.nativeId,receipt:compact(data),phase:'observed',error:null});
     }
     async function begin(kind,fields,witness={}) {
       const operationId=root.crypto.randomUUID();
@@ -67,7 +71,7 @@
       let record=save({operationId,kind,intent,...witness,createdAt:Date.now(),phase:'preparing'});
       try {
         const data=verify(record,await req('intent',intent));
-        record=save({...record,nativeId:data.nativeId,receipt:data,phase:'prepared'});
+        record=save({...record,nativeId:data.nativeId,receipt:compact(data),phase:'prepared'});
         executable.add(operationId);
       } catch (e) {
         save({...record,phase:'uncertain',error:e.message}); throw e;
@@ -94,7 +98,7 @@
     function acknowledged(record) {
       const r=record?.receipt;
       return !!r && r.acknowledged === true && !['conflict','uncertain','prepared','accepted'].includes(r.state) &&
-        canonical(r.intent) === canonical(record.intent) && r.nativeId === record.nativeId;
+        (r.intentRef === record.operationId || r.intent && canonical(r.intent) === canonical(record.intent)) && r.nativeId === record.nativeId;
     }
     function pending(target) {
       return entries('send',target).find(r=>!r.releasedAt && !acknowledged(r) && r.receipt?.state !== 'failed') || null;
@@ -123,7 +127,7 @@
       c.usedTokens.toLocaleString()+(c.window ? ' / '+c.window.toLocaleString() : ' · window unknown')+
       ' · '+c.basis+(c.measuredAt ? ' · as of '+new Date(c.measuredAt).toLocaleString() : '');
   }
-  const api={create,request,same,valid,contextLabel};
+  const api={create:createOpenCodeManagerJournal,request,same,valid,contextLabel};
   root.opcOpenCodeManager=api;
   if (typeof module !== 'undefined') module.exports=api;
 })(globalThis);

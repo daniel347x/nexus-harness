@@ -1301,6 +1301,12 @@ function renderOpenCodeManager(fresh=false) {
   let pending=null; try { pending=openCodeManagerApi().pending(t); } catch (e) { state.ocManagerError=e.message; }
   $('opencode-send-release').hidden=!pending; $('opencode-send-release').disabled=!!state.sending;
 }
+// @beacon[
+//   id=opc-pane@applyOpenCodeSendReceipt,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Exact native pending/delivered evidence can clear only the unchanged desktop page/target/draft plus exact persisted selection/draft markers; originals and old-target journals stay retained, never a reload clear or a second Send.,
+// ]
 function applyOpenCodeSendReceipt(record) {
   const api=openCodeManagerApi();
   if (!api.acknowledged(record) || record.handledAck) return record;
@@ -1440,8 +1446,8 @@ function notifySessions(message) {
 function renderNewManager() {
   const row = nm('claude-new-manager-row'); if (!row) return;
   row.hidden = state.backend !== 'claude';
-  const launching = state.claudeLaunch?.phase === 'launching' || state.ocLaunching;
-  if (nm('claude-new-manager')) nm('claude-new-manager').disabled = launching;
+  const launching = nm('manager-new-runtime')?.value === 'opencode' ? state.ocLaunching : state.claudeLaunch?.phase === 'launching';
+  if (nm('claude-new-manager')) nm('claude-new-manager').disabled = state.claudeLaunch?.phase === 'launching';
   if (nm('claude-new-launch')) nm('claude-new-launch').disabled = launching || !!state.sending || !!state.refineAbort;
 }
 async function openNewManager() {
@@ -1459,8 +1465,15 @@ async function openNewManager() {
   if (nm('manager-new-runtime')?.value === 'opencode') await newManagerRuntime();
   nm('claude-new-name').focus?.();
 }
+// @beacon[
+//   id=opc-pane@newManagerRuntime,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The existing New Manager form's runtime choice selects native Claude fields or real OpenCode catalog/persona/variant choices; workspace MCP status is informational and changing this form never changes the current Manager.,
+// ]
 async function newManagerRuntime() {
   const openCode=nm('manager-new-runtime')?.value === 'opencode';
+  renderNewManager();
   for (const id of ['claude-new-model','claude-new-effort']) { const label=nm(id)?.closest?.('label'); if (label) label.hidden=openCode; }
   if (nm('opencode-new-settings')) nm('opencode-new-settings').hidden=!openCode;
   if (!openCode) return;
@@ -1492,6 +1505,12 @@ async function launchOpenCodeManager() {
   } catch (e) { newManagerStatus('OpenCode launch: '+e.message+' · saved intents are query-only; current target and draft kept',true); }
   finally { state.ocLaunching=false; renderTarget(); }
 }
+// @beacon[
+//   id=opc-pane@adoptOpenCodeLaunch,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Query-only desktop launch recovery adopts the exact created native session if no newer selection token/revision won, including across reloads; never repeats create or starts an opening turn, and selecting another Manager preserves that choice.,
+// ]
 async function adoptOpenCodeLaunch(given=null) {
   if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
   state.ocAdopting=true;
@@ -2506,7 +2525,7 @@ function clearSavedDraft(original) {
 }
 function saveDraft() {
   try { ls.set(K.draft, $('transcript').value);
-    if (K.managerDraft) ls.set(K.managerDraft,JSON.stringify({page:state.pageEpoch,revision:state.draftRevision,text:$('transcript').value}));
+    if (K.managerDraft) ls.set(K.managerDraft,JSON.stringify({page:state.pageEpoch,revision:state.draftRevision,token:globalThis.crypto?.randomUUID?.() || Math.random()}));
     return true; }
   catch (e) { status('draft NOT saved: browser storage unavailable/full; keep the page open and save text externally', 'err'); return false; }
 }
@@ -2564,7 +2583,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Dictation, backend/history-target/no-context wiring, recovery and global shortcuts; tool reading/copy/resize focus never sends or refines a draft.,
+//   comment=The existing editor's dictation, backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
 // ]
 function wire() {
   const box = $('transcript');

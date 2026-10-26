@@ -1463,6 +1463,16 @@ class RouteTest(ManagerTest):
 
 
 class NativeProtocolCorrections(ManagerTest):
+    def test_native_null_default_variant_does_not_fabricate_a_model_mismatch(self):
+        model = {"providerID": "openai", "id": "gpt-6.1-sol"}
+        self.proto.create_mutator = lambda session: {**session, "model": {**session["model"], "variant": None}}
+        launch = self.manager.prepare(self.launch_args(model=model))
+        self.assertEqual(self.manager.execute(launch["operationId"], "launch")["state"], "created")
+        self.proto.sessions[SID]["model"] = {**model, "variant": None}
+        self.proto.switch_applies = False
+        control = self.manager.prepare(self.control_args(model=model))
+        self.assertEqual(self.manager.execute(control["operationId"], "control")["state"], "applied")
+
     def test_submitted_text_uses_javascript_boundary_trim_not_python_whitespace(self):
         self.manager.prepare(self.send_args(original="\ufeff hello \ufeff", submitted="hello"))
         self.manager.prepare(self.send_args(operation="op-whitespace-2", original="\u0085literal\u0085", submitted="\u0085literal\u0085"))

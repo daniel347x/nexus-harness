@@ -3,13 +3,36 @@
 const phoneManager = (() => {
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
-  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:'};
+  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  const OC_SID = /^ses_[A-Za-z0-9]{8,64}$/;
+  // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
+  // page) only disables first-class OpenCode Managers; native Claude Managers keep working exactly as before.
+  const ocApi = globalThis.opcOpenCodeManager?.create({prefix:NS+'manager'}) || null;
+
+  // A Manager row's backend and the one identity this page selects it by: a Claude executionId, an OpenCode ses_ id.
+  // Never an OpenCode id in Claude execution fields: every Claude-only adapter stays behind backend==='claude'.
+  function backendOf(row) { return row?.backend === 'opencode' || OC_SID.test(row?.sessionId || '') ? 'opencode' : 'claude'; }
+  function mid(row) { return !row ? null : backendOf(row) === 'opencode' ? (row.sessionId || row.id || null) : row.executionId || null; }
+  function ocTarget(t) { return t && backendOf(t) === 'opencode' ? {backend:'opencode',sessionId:t.sessionId,witness:t.witness} : null; }
+  function ocReady(t) { return !!ocApi && !!t && backendOf(t) === 'opencode' && !!t.witness && ocApi.valid(ocTarget(t)) && t.capabilities?.send === true; }
+  function ocKnown(row) { return backendOf(row) === 'opencode' && row.kind === 'manager' && row.manager === true && OC_SID.test(row.id || row.sessionId || ''); }
+  function ocName(model) {
+    if (!model || typeof model !== 'object') return 'model unknown';
+    const label = typeof model.name === 'string' && model.name ? model.name : [model.providerID, model.id].filter(Boolean).join('/') || 'model unknown';
+    return label + (model.variant ? ' · ' + model.variant : '');
+  }
+  function noContext() { return setting(KEYS.noContext,'false') === 'true'; }
+  function selectionToken(id) { return !id ? null : (OC_SID.test(id) ? 'opencode:' : 'claude:')+id; }
+  function createdMs(row) {
+    const n=Number(row.createdAt);
+    return n>0 ? (backendOf(row)==='opencode' && n<100000000000 ? n*1000 : n) : Date.parse(row.createdAt) || 0;
+  }
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
   const REFUSED = new Set([400,403,404,405,409,413]);
   const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
-  const state = {managers:[], target:null, selected:null, selectionRevision:0, draftRevision:0, page:crypto.randomUUID(),
+  const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(), bootDraft:null,
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
     refineAbort:null, follow:true, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
@@ -19,7 +42,10 @@ const phoneManager = (() => {
     // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
     viewing:null, ocActivityBusy:false, ocActivityNext:0,
     // Press and hold a Manager chip: its model/thinking sheet (tune) and the latest control per execution.
-    tune:null, controls:new Map(), controlBusy:new Set(), interruptSending:false};
+    tune:null, controls:new Map(), controlBusy:new Set(), interruptSending:false,
+    // First-class OpenCode Managers: their measured Context reads, the shared journal's last read error, and the
+    // slower state cadence (the fast activity read carries busy).
+    ocContexts:new Map(), ocContextNext:new Map(), ocContextBusy:new Set(), ocJournalError:null, ocNextState:0, ocControlNext:new Map()};
 
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
   function read(key) { return localStorage.getItem(key); }
@@ -42,7 +68,12 @@ const phoneManager = (() => {
     catch (e) { notice('Setting is only on this page: '+e.message,true,'setup-status'); return false; }
   }
   function saveDraft(text=$('draft').value) {
-    write(KEYS.draft,JSON.stringify({schemaVersion:1,executionId:state.selected,text}));
+    // The saved draft belongs to the selected target: a Claude executionId (never an OpenCode ses_ id here), and the
+    // backend-qualified selection key separately for the OpenCode journal's exact-target checks.
+    write(KEYS.draft,JSON.stringify({schemaVersion:1,target:state.selected,
+      executionId:OC_SID.test(state.selected || '') ? null : (state.selected || null),text,
+      owner:state.selected || null,selectionToken:selectionToken(state.selected),draftRevision:state.draftRevision,selectionEpoch:state.selectionEpoch,
+      writer:state.page,revisionToken:crypto.randomUUID()}));
   }
   function changedDraft() {
     state.draftRevision++;
@@ -128,36 +159,59 @@ const phoneManager = (() => {
   }
   function guard(witness,text) { if (!unchanged(witness,text)) throw new Error('Manager or text changed; message not sent, draft kept'); }
   const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
+  // The desktop's PaneActivity lease (app.js paneActivity), on the phone: a sendBeacon lease so `start.sh restart`
+  // waits for work the server cannot see between journal and receipt (and a Refine's provider call). Fire-and-forget;
+  // it never delays or fails the work, and the tab closing drops the lease.
+  function paneActivity(kind, work) {
+    return async function(...args) {
+      // A lease belongs to the real pane page on its HTTP(S) origin; an about:/srcdoc document (the offline fixtures, or
+      // any non-origin embed) cannot hold a start.sh restart and skips the beacon without changing the work.
+      if (!/^https?:$/.test(globalThis.location?.protocol || '')) return work.apply(this,args);
+      const beacon=globalThis.navigator?.sendBeacon?.bind(globalThis.navigator);
+      if (typeof beacon !== 'function' || typeof Blob !== 'function') return work.apply(this,args);
+      const id=globalThis.crypto?.randomUUID?.() || 'activity-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+      const post=active=>{ try { beacon('/api/pane-activity',new Blob([JSON.stringify({schemaVersion:1,id,kind,active})],{type:'text/plain'})); } catch (_) {} };
+      post(true);
+      // The server's lease lasts 180 s (a Refine's two-minute deadline plus its +30 s), so no renewal timer is needed
+      // for the phone's operations; the finally lands the release even when the work throws.
+      try { return await work.apply(this,args); }
+      finally { post(false); }
+    };
+  }
 
-  // One line of chips, newest first: a dot for live/sleeping, the full name on hover.
+  // One line of chips, newest first: a dot for live/sleeping, the full name on hover. Claude and OpenCode Managers
+  // share the strip; the selection key is the row's own native identity (executionId, or an OpenCode ses_ id).
   function renderList() {
     const container=$('managers'), old=new Map([...container.children].filter(n=>n.dataset.executionId).map(n=>[n.dataset.executionId,n]));
     for (const row of state.managers) {
-      let button=old.get(row.executionId);
+      const key=mid(row); if (!key) continue;
+      let button=old.get(key);
       if (!button) {
-        button=element('button',undefined,'m-manager'); button.type='button'; button.dataset.executionId=row.executionId;
+        button=element('button',undefined,'m-manager'); button.type='button'; button.dataset.executionId=key;
         button.append(element('span',undefined,'m-dot'),element('span',undefined,'m-halt-flag'),element('span',undefined,'m-name'));
         // A tap selects; a press and hold opens the model/thinking sheet and swallows that tap.
         button.addEventListener('click',()=>{ if (button.holdFired) { button.holdFired=false; return; } selectManager(button.dataset.executionId); });
         phoneHoldManager(button);
       }
+      button.dataset.backend=backendOf(row);
       markManager(button,row);
       // While a session is viewed, the Manager underneath is held (outlined), not pressed.
-      button.setAttribute('aria-pressed',String(row.executionId === state.selected && !state.viewing));
-      button.dataset.held=String(row.executionId === state.selected && !!state.viewing);
-      container.append(button); old.delete(row.executionId);
+      button.setAttribute('aria-pressed',String(key === state.selected && !state.viewing));
+      button.dataset.held=String(key === state.selected && !!state.viewing);
+      container.append(button); old.delete(key);
     }
     for (const button of old.values()) button.remove();
     renderViewerChip(container);
     if (state.tune) renderTune();
   }
   // One Manager chip's dot, name, ⛔ usage-limit halt (quota-halt.js) and hover; the selected Manager's newest
-  // observation (observeState) wins over the list's.
+  // observation (observeState) wins over the list's. An OpenCode row has no Claude lifecycle or halt record.
   function markManager(button,row) {
-    const life=row.lifecycle || row.status || 'observing', name=row.title || row.executionId;
-    const halt=haltLine(row.executionId === state.target?.executionId ? state.target : row,true);
+    const opencode=backendOf(row) === 'opencode';
+    const life=opencode ? 'live' : row.lifecycle || row.status || 'observing', name=row.title || mid(row);
+    const halt=opencode ? '' : haltLine(row.executionId === state.target?.executionId ? state.target : row,true);
     button.firstChild.dataset.life=life; text(button.lastChild,name); text(button.children[1],halt ? '⛔' : ''); button.children[1].hidden=!halt; button.dataset.halted=String(!!halt);
-    button.title=(halt ? halt+'\n' : '')+name+' · '+(life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
+    button.title=(halt ? halt+'\n' : '')+name+' · '+(opencode ? 'OpenCode Manager' : life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
   }
   // The viewed session's own chip, first in the strip: its role, its name and ✕ (back to the Manager).
   function renderViewerChip(container) {
@@ -203,25 +257,28 @@ const phoneManager = (() => {
     // A viewed session's composer is one line; the draft and its buttons wait for the Manager.
     $('composer').dataset.readonly=String(!!state.viewing); $('readonly').hidden=!state.viewing;
     if (state.viewing) { renderViewerState(); renderJournals(); return; }
-    const t=state.target;
+    const t=state.target, opencode=backendOf(t) === 'opencode';
     $('title').textContent=t?.title || (state.selected ? 'Manager unavailable' : 'Choose a Manager');
-    const live=data?.liveState || t?.liveState, working=!!t && t.lifecycle !== 'sleeping' && busy(live);
+    const live=data?.liveState || t?.liveState;
+    const working=opencode ? openCodeLive().busy === true : !!t && t.lifecycle !== 'sleeping' && busy(live);
     $('state').dataset.busy=String(working);
-    $('state').textContent=!t ? (state.selected ? '' : 'Tap a Manager to read it') :
+    $('state').textContent=!t ? (state.selected ? '' : 'Tap a Manager to read it') : opencode ?
+      'OpenCode Manager · '+(working ? 'Working' : openCodeLive().busy === false ? 'idle' : 'activity unknown')+
+        (t.model ? ' · '+ocName(t.model) : '') :
       (t.lifecycle === 'sleeping' ? 'Sleeping · Send reconnects this Manager' : working ? 'Working' :
         t.lifecycle === 'live' ? (live ? 'Live · idle' : 'Live') : t.lifecycle === 'pending' ? 'Getting ready · Send waits for it' : t.lifecycle || 'Observing')+
       (live?.settings_unverified && !live?.settings_mismatch ? ' · settings unverified (Send still goes through)' : '')+
       (live?.settings_mismatch ? ' · '+(live.settings_gate?.disclosure || live.settings_disclosure || 'settings differ; Re-check settings reads the applied values') : '');
-    renderHalt(t ? haltLine({...t,liveState:live},true) : '');
-    const chip=t && $('managers').querySelector('[data-execution-id="'+t.executionId+'"]');
-    const listed=chip && state.managers.find(row=>row.executionId === t.executionId); if (listed) markManager(chip,listed);
+    renderHalt(opencode ? '' : t ? haltLine({...t,liveState:live},true) : '');
+    const chip=t && $('managers').querySelector('[data-execution-id="'+mid(t)+'"]');
+    const listed=chip && state.managers.find(row=>mid(row) === mid(t)); if (listed) markManager(chip,listed);
     $('recheck').disabled=state.checking || !writable(t);
     renderJournals();
   }
   function bindManager(row, force=false) {
     const old=state.target;
-    state.target={...row,scope:'main'};
-    if (force || !old || ['targetRef','generation','sessionRef'].some(k=>old[k] !== row[k])) {
+    state.target={...row,backend:'claude',scope:'main'};
+    if (force || !old || backendOf(old) !== 'claude' || ['targetRef','generation','sessionRef'].some(k=>old[k] !== row[k])) {
       state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
         scopeRef:mainScope(row),
         executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
@@ -230,18 +287,44 @@ const phoneManager = (() => {
     }
     renderState();
   }
+  // An OpenCode Manager's conversation is the same READERS.opencode conversation the viewer already renders; a
+  // validated state read supplies its witness, and until then the chat is readable but Send refuses without one.
+  function bindOpenCode(row, force=false, deliberate=false) {
+    const old=state.target, sessionId=mid(row); if (!sessionId) return;
+    const changed=!old || backendOf(old) !== 'opencode' || old.sessionId !== sessionId;
+    if (changed) state.ocNextState=0;
+    const saved=savedOpenCodeTarget(sessionId);
+    state.target={...row,backend:'opencode',sessionId,scope:'main',witness:deliberate ? null : row.witness || saved?.witness || null,
+      capabilities:{send:true,control:true,context:true,...(row.capabilities || {})}};
+    if (force || changed || !state.chat || state.chat.reader !== READERS.opencode) {
+      state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.opencode,viewer:false,label:'Manager',you:'You',
+        sessionRef:sessionId,scopeRef:'main',executionId:null,generation:null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
+      if (!state.viewing) clearConversation();
+    }
+    renderState();
+  }
   function mainScope(row) { return (row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef; }
   function clearConversation() {
     state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); sweepDiffs(); notice('Loading recent messages…',false,'read-status');
   }
+  // @beacon[
+  //   id=opc-pane@phoneSelectManager,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A deliberate chip tap selects its backend-qualified native identity, increments local revisions and writes a unique cross-tab selection marker before awaits; drafts remain intact. OpenCode explicitly revalidates its full id and creation/folder witness, while reload retains the saved witness rather than silently adopting a replacement.,
+  // ]
   async function selectManager(executionId) {
-    const row=state.managers.find(t=>t.executionId === executionId); if (!row) return;
+    const row=state.managers.find(t=>mid(t) === executionId); if (!row) return;
     // A Manager chip always leaves a viewed session; the Manager underneath comes back as it was left.
     if (state.viewing && executionId === state.selected) return leaveViewer();
     state.viewing=null;
     state.selected=executionId; state.selectionRevision++;
-    try { write(KEYS.target,executionId); saveDraft(); } catch (e) { notice('Selection/draft only on this page: '+e.message,true); }
-    bindManager(row,true); renderList();
+    state.selectionEpoch=(state.selectionEpoch || 0)+1;
+    state.selectionMarker=crypto.randomUUID();
+    try { write(KEYS.target,executionId); write(KEYS.selectionEpoch,String(state.selectionEpoch)); write(KEYS.selectionMarker,state.selectionMarker); saveDraft(); } catch (e) { notice('Selection/draft only on this page: '+e.message,true); }
+    if (backendOf(row) === 'opencode') { state.ocNextState=0; bindOpenCode(row,true,true); }
+    else bindManager(row,true);
+    renderList();
     $('managers').querySelector('[aria-pressed="true"]')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
     await Promise.all([phoneReadChat(),observeState()]);
   }
@@ -249,41 +332,103 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain newest first; refresh/reissued handles rebind only the saved same execution and never wake or select a successor; a ＋ New Manager launch is adopted (selected) the moment the list carries it, read every second until then.,
+  //   comment=Cold-loads and completes the host Manager inventory cursor chain newest first, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip. A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
     state.listBusy=true;
     try {
-      const rows=new Map(); let cursor=null;
-      do {
-        const data=await request('/api/claude/sessions?'+new URLSearchParams({role:'Manager',...(cursor ? {cursor} : {})}));
-        if (!Array.isArray(data.sessions)) throw new Error('Manager inventory missing');
-        for (const row of data.sessions) if (registered(row)) rows.set(row.executionId,row);
-        const created=row=>Number(row.createdAt) || Date.parse(row.createdAt) || 0;
-        state.managers=[...rows.values()].sort((a,b)=>created(b)-created(a) || a.executionId.localeCompare(b.executionId));
-        renderList(); notice(data.status === 'discovering' ? 'Discovering Managers…' : '',false,'list-status');
-        if (state.selected && rows.has(state.selected)) bindManager(rows.get(state.selected));
-        cursor=data.hasMore ? data.nextCursor : null;
-        if (data.hasMore && !cursor) throw new Error('Manager inventory continuation missing');
-      } while (cursor);
-      if (state.selected && !rows.has(state.selected)) {
-        state.target=null; state.chat=null; renderState();
-        if (!state.viewing) notice('Selected Manager is unavailable; retrying the same execution.',true,'read-status');
+      const rows=new Map(); let cursor=null, claudeError=null;
+      try {
+        do {
+          const data=await request('/api/claude/sessions?'+new URLSearchParams({role:'Manager',...(cursor ? {cursor} : {})}));
+          if (!Array.isArray(data.sessions)) throw new Error('Manager inventory missing');
+          for (const row of data.sessions) if (registered(row)) rows.set(row.executionId,{...row,backend:'claude'});
+          renderList(); notice(data.status === 'discovering' ? 'Discovering Managers…' : '',false,'list-status');
+          cursor=data.hasMore ? data.nextCursor : null;
+          if (data.hasMore && !cursor) throw new Error('Manager inventory continuation missing');
+        } while (cursor);
+      } catch (e) { claudeError=e; }
+      // A Claude inventory failure must never hide first-class OpenCode Managers or drop the native cached/partial
+      // rows: keep the last native list and continue with the independent OpenCode read.
+      if (claudeError) for (const t of state.managers) if (backendOf(t) === 'claude' && !rows.has(mid(t))) rows.set(mid(t),t);
+      // Genuine OpenCode Managers: the same read-only programs inventory Programs shows, filtered by the server's
+      // actual manager/manager-gpt authority (an unavailable read never removes the Claude Managers already listed).
+      let ocError=null;
+      if (ocApi) {
+        try {
+          const data=await ocApi.request('programs');
+          if (data.status === 'complete' && Array.isArray(data.sessions)) {
+            for (const row of data.sessions) if (ocKnown(row)) rows.set(row.id,{...row,backend:'opencode',sessionId:row.id});
+          } else if (data.status === 'unavailable') ocError=data.error || 'OpenCode inventory unavailable';
+        } catch (e) { ocError=e.message; }
       }
-      if (!rows.size) notice('No host-registered Claude Code Managers found.',false,'list-status');
-      if (state.launch?.phase === 'waiting') adoptLaunched(rows);
-      state.nextList=Date.now()+(state.launch?.phase === 'waiting' ? 1000 : 5000);
+      const sort=()=>[...rows.values()].sort((a,b)=>createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b))));
+      state.managers=sort();
+      renderList();
+      if (state.selected) {
+        const row=rows.get(state.selected);
+        if (row) {
+          if (backendOf(row) === 'opencode') {
+            if (backendOf(state.target) === 'opencode' && mid(state.target) === mid(row))
+              state.target={...state.target,title:row.title || state.target.title};
+            else bindOpenCode(row);
+          } else bindManager(row);
+        } else if (OC_SID.test(state.selected) && ocApi) {
+          // A saved OpenCode Manager must stay revalidatable by its full ses_ id, whatever the list window shows.
+          const adopted=await revalidateOpenCodeManager(state.selected);
+          if (adopted && backendOf(state.target) === 'opencode' && state.target.sessionId === adopted.id &&
+              state.target.witness && adopted.witness !== state.target.witness) {
+            if (!state.viewing) notice('Selected OpenCode Manager creation/directory witness changed; keeping the validated target.',true,'read-status');
+          } else if (adopted) { rows.set(adopted.id,adopted); state.managers=sort(); renderList(); bindOpenCode(adopted,true); }
+          else if (!state.viewing) notice('Selected OpenCode Manager is unavailable; retrying the same session id.',true,'read-status');
+        } else if (!claudeError) {
+          // A failed Claude read is not evidence that its selected Manager disappeared; keep the native target/chat.
+          state.target=null; state.chat=null; renderState();
+          if (!state.viewing) notice('Selected Manager is unavailable; retrying the same execution.',true,'read-status');
+        }
+      }
+      const notes=[];
+      if (claudeError) notes.push('Claude Managers unavailable: '+claudeError.message);
+      if (ocError) notes.push('OpenCode Managers unavailable: '+ocError);
+      if (notes.length) notice(notes.join(' · ')+' · retrying',true,'list-status');
+      else if (!state.managers.length) notice('No Managers found.',false,'list-status');
+      if (state.launch?.runtime === 'opencode') adoptOcLaunched();
+      else if (state.launch?.phase === 'waiting') adoptLaunched(rows);
+      state.nextList=Date.now()+((state.launch?.phase === 'waiting' || state.launch?.runtime === 'opencode') ? 1000 : (claudeError || ocError) ? 2000 : 5000);
     } catch (e) {
       notice('Managers unavailable: '+e.message+' · retrying',true,'list-status');
       state.nextList=RESYNC.has(e.code) ? 0 : Date.now()+2000;
     } finally { state.listBusy=false; }
   }
+  // The exact manager state for one ses_ id, or null when the id is not an owned root Manager: the saved-target leg
+  // that does not depend on any list window or on the programs inventory.
+  function savedOpenCodeTarget(sid) {
+    try { const t=JSON.parse(read(KEYS.ocTarget+sid) || 'null'); return ocApi?.valid(t) && t.sessionId === sid ? t : null; }
+    catch (_) { return null; }
+  }
+  function rememberOpenCodeTarget(target) {
+    try { write(KEYS.ocTarget+target.sessionId,JSON.stringify(target)); }
+    catch (e) { notice('Manager witness only on this page: '+e.message,true); }
+  }
+  async function revalidateOpenCodeManager(sid, {deliberate=false}={}) {
+    if (!ocApi || !OC_SID.test(sid || '')) return null;
+    try {
+      const data=await ocApi.request('manager?'+new URLSearchParams({id:sid}));
+      if (!ocApi.valid(data.target) || data.target.sessionId !== sid || data.capabilities?.send !== true) return null;
+      const saved=savedOpenCodeTarget(sid);
+      if (!deliberate && saved && !ocApi.same(saved,data.target)) return null;
+      return {...data,id:sid,backend:'opencode',sessionId:sid,kind:'manager',manager:true,role:'Manager',witness:data.target.witness};
+    } catch (_) { return null; }
+  }
   async function resync(reason) {
     if (!state.viewing) notice('Reconnecting to the same conversation: '+reason,false,'read-status');
     state.chat=null;
     await phoneLoadManagers();
-    if (state.target && !state.chat) bindManager(state.target,true);
+    if (state.target && !state.chat) {
+      if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true);
+      else bindManager(state.target,true);
+    }
   }
   // The Programs view's open-session message, checked field by field before it addresses anything.
   function viewerSession(d) {
@@ -300,16 +445,31 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneOpenSession,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Programs' Read › (a Claude row or native subagent) or Read conversation › (an OpenCode glance) opens that session read-only in Chat: a listed Manager opens as itself; anything else becomes the viewed session with its own chip and reader (READERS), never through state.selected, so the Manager's draft, Send journals, Refine and Re-check stay untouched; ✕ or any Manager chip leaves it.,
+  //   comment=Programs' Read › (a Claude row or native subagent) or Read conversation › (an OpenCode glance) opens that session read-only in Chat: a listed Manager opens as itself (Claude by executionId, OpenCode by ses_ id); an OpenCode session not in the inventory is validated through GET /api/opencode/manager and becomes the writable Manager only on a genuine manager/manager-gpt answer, else it stays the viewed session with its own chip and reader (READERS), never through state.selected, so the Manager's draft, Send journals, Refine and Re-check stay untouched; ✕ or any Manager chip leaves it.,
   // ]
   function phoneOpenSession(message) {
     const s=viewerSession(message); if (!s) return;
-    const manager=s.executionId && state.managers.find(t=>t.executionId === s.executionId);
+    const manager=s.backend === 'opencode' ? state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === s.sessionRef) :
+      s.executionId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === s.executionId);
     showPhoneView('chat');
-    if (manager) { if (state.viewing || manager.executionId !== state.selected) void selectManager(manager.executionId); return; }
+    if (manager) { if (state.viewing || mid(manager) !== state.selected) void selectManager(mid(manager)); return; }
     state.viewing=s; bindViewer(); renderList(); renderState();
     $('managers').querySelector('.m-viewer')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
     void phoneReadChat();
+    if (s.backend === 'opencode') void promoteOpenCodeViewer(s);
+  }
+  // Read › on an OpenCode session the inventory did not list: one GET-only validation decides. A real Manager replaces
+  // the read-only view with the selected target (the user's own tap is the selection); a worker, Conductor or subagent
+  // stays read-only. A changed selection revision or another chip tap cancels the promotion.
+  async function promoteOpenCodeViewer(s) {
+    const revision=state.selectionRevision;
+    const row=await revalidateOpenCodeManager(s.sessionRef,{deliberate:true});
+    if (!row || state.viewing !== s || state.selectionRevision !== revision) return;
+    if (!state.managers.some(t=>mid(t) === row.id)) {
+      state.managers=[...state.managers,row].sort((a,b)=>createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b))));
+    }
+    state.viewing=null;
+    await selectManager(row.id);
   }
   // @beacon[
   //   id=opc-pane@phoneOpenInView,
@@ -358,10 +518,11 @@ const phoneManager = (() => {
   function turnAt(node) {
     const chat=shown(), article=node?.closest?.('article.m-row'); if (!chat || !article) return null;
     const row=[...chat.rows.values()].find(r=>r.node === article); if (!row || !Number.isSafeInteger(row.event?.seq)) return null;
-    const v=state.viewing, manager=!v && state.managers.find(t=>t.executionId === state.selected);
+    const v=state.viewing, manager=!v && state.managers.find(t=>mid(t) === state.selected);
     const session=v ? {kind:'viewer',title:v.title,label:v.label,descriptor:{backend:v.backend,id:v.backend === 'opencode' ? v.sessionRef : undefined,sessionRef:v.sessionRef,scopeRef:v.scopeRef,
       executionId:v.executionId,uuid:v.uuid,source:v.source,parentUuid:v.parentUuid,agentId:v.agentId,title:v.title,label:v.label}} :
-      manager ? {kind:'manager',executionId:manager.executionId,title:manager.title || manager.executionId,label:'Manager'} : null;
+      manager ? {kind:'manager',executionId:backendOf(manager) === 'claude' ? manager.executionId : null,
+        opencodeSessionId:backendOf(manager) === 'opencode' ? mid(manager) : null,title:manager.title || mid(manager),label:'Manager'} : null;
     if (!session) return null;
     const tool=node.closest('details.m-tool'), call=tool ? [...row.calls.entries()].find(([,c])=>c.node === tool) : null;
     const thinking=[...row.thinking.values()].some(b=>b.node.contains(node));
@@ -380,8 +541,9 @@ const phoneManager = (() => {
     showPhoneView('chat');
     const s=turn.session, find=chat=>[...(chat?.rows.values() || [])].find(r=>turn.uuid ? r.event.uuid === turn.uuid : r.event.seq === turn.seq);
     if (s.kind === 'manager') {
-      if (!state.managers.some(t=>t.executionId === s.executionId)) { notice('That Manager is no longer listed.',true,'read-status'); return false; }
-      if (state.viewing || state.selected !== s.executionId) await selectManager(s.executionId);
+      const id=s.executionId || s.opencodeSessionId;
+      if (!id || !state.managers.some(t=>mid(t) === id)) { notice('That Manager is no longer listed.',true,'read-status'); return false; }
+      if (state.viewing || state.selected !== id) await selectManager(id);
     } else if (!(state.viewing && state.viewing.sessionRef === s.descriptor?.sessionRef)) {
       phoneOpenSession({type:'open-session',schemaVersion:1,session:s.descriptor});
       if (!state.viewing) { notice('That conversation cannot be opened from here.',true,'read-status'); return false; }
@@ -414,7 +576,8 @@ const phoneManager = (() => {
   async function leaveViewer() {
     if (!state.viewing) return;
     state.viewing=null;
-    if (state.target) bindManager(state.target,true); else { clearConversation(); notice('',false,'read-status'); }
+    if (state.target) { if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true); else bindManager(state.target,true); }
+    else { clearConversation(); notice('',false,'read-status'); }
     renderList(); renderState();
     await phoneReadChat();
   }
@@ -461,6 +624,7 @@ const phoneManager = (() => {
   }
   async function observeState() {
     const t=state.target, revision=state.selectionRevision; if (!t) return;
+    if (backendOf(t) === 'opencode') return observeOpenCodeState(t,revision);
     try {
       const data=envelope(await request('/api/claude/state?'+query(t)),t);
       if (revision !== state.selectionRevision || state.target?.targetRef !== t.targetRef) return;
@@ -470,6 +634,36 @@ const phoneManager = (() => {
       if (revision !== state.selectionRevision) return;
       if (RESYNC.has(e.code)) await resync(e.message);
       else notice('Manager state unavailable: '+e.message+' · retrying',true,'state');
+    }
+  }
+  // An OpenCode Manager's exact state: the server revalidates root Manager authority and returns the target witness
+  // (creation time + directory). Its measured context and busy fact are kept apart from Claude's liveState; the fast
+  // activity read keeps busy fresher between these reads, and a context read is never Send authority.
+  async function observeOpenCodeState(t,revision) {
+    if (!ocApi) return notice('OpenCode Manager support is not loaded on this page; reload it.',true,'state');
+    if (Date.now() < (state.ocNextState || 0)) return;
+    try {
+      const data=await ocApi.request('manager?'+new URLSearchParams({id:t.sessionId}));
+      if (revision !== state.selectionRevision || state.target?.sessionId !== t.sessionId) return;
+      if (!ocApi.valid(data.target) || data.target.sessionId !== t.sessionId || data.capabilities?.send !== true)
+        throw new Error('OpenCode Manager identity/authority did not validate');
+      if (t.witness && data.target.witness !== t.witness)
+        throw new Error('OpenCode Manager creation/directory witness changed; keeping the validated target');
+      const target={...t,...data,backend:'opencode',sessionId:t.sessionId,target:undefined,witness:data.target.witness,
+        busy:typeof data.busy === 'boolean' ? data.busy : null,busyAt:Number.isFinite(data.observedAt) ? data.observedAt*1000 : Date.now(),
+        model:data.model || t.model,agent:data.agent || t.agent,capabilities:data.capabilities,context:data.context || null};
+      delete target.target;
+      state.target=target;
+      rememberOpenCodeTarget(data.target);
+      const row=state.managers.find(r=>backendOf(r) === 'opencode' && mid(r) === t.sessionId);
+      if (row) Object.assign(row,{title:data.title || row.title,model:data.model ?? row.model,agent:data.agent ?? row.agent,busy:data.busy,busyAt:target.busyAt});
+      state.ocNextState=Date.now()+10000;
+      renderState(data);
+    } catch (e) {
+      if (revision !== state.selectionRevision) return;
+      state.ocNextState=Date.now()+3000;
+      if (RESYNC.has(e.code)) await resync(e.message);
+      else notice('OpenCode Manager state unavailable: '+e.message+' · retrying',true,'state');
     }
   }
   function prose(event) {
@@ -748,7 +942,18 @@ const phoneManager = (() => {
     if(shown()?.readError)return false;
     const fresh=at=>!Number.isFinite(at) || Date.now()-at <= BUSY_FACT_MS;
     const t=state.target;
+    if(backendOf(t)==='opencode')return openCodeLive().busy===true;
     return !!t && t.lifecycle !== 'sleeping' && busy(t.liveState) && fresh(t.liveStateAt);
+  }
+  // The shown OpenCode conversation's busy/current-call evidence: the viewed session's, or a selected OpenCode
+  // Manager's (the fast activity read first, then the state read's fact). A stale/error/absent fact is unknown.
+  function openCodeLive(now=Date.now()) {
+    if (state.viewing) return viewerActivity(now);
+    const t=state.target;
+    if (backendOf(t) !== 'opencode') return {busy:null};
+    const fast=t.activity,latest=fast && (!Number.isFinite(t.busyAt) || fast.at>t.busyAt)?fast:
+      {busy:t.busy,at:t.busyAt,calls:state.chat?.runningCalls,error:state.chat?.readError};
+    return {...latest,busy:latest.error || !Number.isFinite(latest.at) || now-latest.at>BUSY_FACT_MS?null:latest.busy};
   }
   // One collapsed call's time cell in place: its stored total once finished, or a whole-second elapsed
   // time while it runs ("12s so far"); an unknown start, a clock before it or a missing stored end stays
@@ -766,13 +971,13 @@ const phoneManager = (() => {
   //   id=opc-pane@refreshPhoneToolRunning,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone current-tool strip and yellow elapsed-time rows use fresh busy evidence plus pending/streaming state after the last receipt; idle, unknown, failed reads and terminal calls never claim running. Ticks change only classes/time cells, not bodies, scroll or requests.,
+  //   comment=Phone current-tool strip and yellow elapsed-time rows use fresh busy evidence plus pending/streaming state after the last receipt, for a viewed OpenCode session and the selected OpenCode Manager; idle, unknown, failed reads and terminal calls never claim running. Ticks change only classes/time cells, not bodies, scroll or requests.,
   // ]
   function refreshToolRunning(now=Date.now()) {
     const shownChat=shown();
     if(state.viewing)renderViewerState();
-    const current=state.viewing?viewerActivity(now):null;
-    runningStrip?.update(current?.calls,shownChat?.reader?.backend==='opencode'?current?.busy:false,current?.at,current?.error,now);
+    const current=shownChat?.reader?.backend === 'opencode' ? openCodeLive(now) : null;
+    runningStrip?.update(current?.calls,current ? current.busy : false,current?.at,current?.error,now);
     if (state.view !== 'chat') return;
     const chat=shown(); if (!chat) return;
     const working=chatWorking(), receipt=Number.isInteger(chat.receiptSeq) ? chat.receiptSeq : null;
@@ -794,20 +999,29 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneOpenCodeActivity,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Chat reads the fast OpenCode busy/current-call snapshot independently of history loading; exact selected conversation identity and source timestamps win, stale failures say unknown, and no call body or Send state is touched.,
+  //   comment=Phone Chat reads the fast OpenCode busy/current-call snapshot independently of history loading, for a viewed session or the selected OpenCode Manager; exact conversation identity and source timestamps win, stale failures say unknown, and no call body or Send state is touched.,
   // ]
   async function phoneOpenCodeActivity() {
-    const v=state.viewing;
-    if(state.view!=='chat' || v?.chat?.reader?.backend!=='opencode' || state.ocActivityBusy || Date.now()<state.ocActivityNext)return;
+    const v=state.viewing, chat=shown();
+    const sid=v?.backend === 'opencode' ? v.sessionRef : (!v && backendOf(state.target) === 'opencode' ? state.target.sessionId : null);
+    if(state.view!=='chat' || !sid || chat?.reader?.backend!=='opencode' || state.ocActivityBusy || Date.now()<state.ocActivityNext)return;
     state.ocActivityBusy=true;
     try {
       const d=await request('/api/opencode/activity',undefined,{backend:'opencode'});
-      if(state.viewing!==v)return;
+      if(state.viewing!==v || (v ? v.sessionRef : state.target?.sessionId)!==sid)return;
       if(d.status!=='complete' || !Array.isArray(d.active) || !Array.isArray(d.sessions) || !Number.isFinite(d.observedAt))throw new Error(d.error || 'OpenCode activity unavailable');
-      const row=d.sessions.find(r=>r.id===v.sessionRef);
-      v.activity={busy:d.active.includes(v.sessionRef),at:d.observedAt*1000,calls:row?.toolStatus==='unavailable'?null:row?.runningCalls || [],error:d.stale?(d.error || 'activity refresh failed'):null};
-    } catch(e) {if(state.viewing===v)v.activity={...(v.activity || {at:0,busy:null}),error:e.message};}
-    finally {state.ocActivityBusy=false;state.ocActivityNext=Date.now()+2000;if(state.viewing===v)refreshToolRunning();}
+      const row=d.sessions.find(r=>r.id===sid), activity={busy:d.active.includes(sid),at:d.observedAt*1000,
+        calls:row?.toolStatus==='unavailable'?null:row?.runningCalls || [],error:d.stale?(d.error || 'activity refresh failed'):null};
+      if (v) v.activity=activity;
+      else if (backendOf(state.target) === 'opencode' && state.target.sessionId === sid)
+        state.target={...state.target,activity,busy:activity.busy,busyAt:activity.at};
+    } catch(e) {
+      if(state.viewing===v && v) v.activity={...(v.activity || {at:0,busy:null}),error:e.message};
+      else if(!v && backendOf(state.target) === 'opencode' && state.target.sessionId === sid)
+        state.target={...state.target,activity:{...(state.target.activity || {at:0,busy:null}),error:e.message}};
+    }
+    finally {state.ocActivityBusy=false;state.ocActivityNext=Date.now()+2000;
+      if((v && state.viewing===v) || (!v && backendOf(state.target) === 'opencode' && state.target.sessionId === sid)) { refreshToolRunning(); renderState(); }}
   }
   // Thinking summaries Dan can open; blocks with no stored text stay out of the way.
   function thinkingViews(row, event) {
@@ -924,7 +1138,11 @@ const phoneManager = (() => {
     await phoneReadChat();
   }
   function rebindShown() {
-    if (state.viewing) bindViewer(); else if (state.target) bindManager(state.target,true); else return false;
+    if (state.viewing) bindViewer();
+    else if (state.target) {
+      if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true);
+      else bindManager(state.target,true);
+    } else return false;
     return true;
   }
   function phoneLatest() {
@@ -1106,13 +1324,12 @@ const phoneManager = (() => {
       if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { await resyncChat(chat,'conversation epoch changed'); return; }
       if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
       chat.readError=null;
-      if (!chat.viewer) rememberContext(chat.executionId,data.contextReadout);
-      else {
+      if (chat.viewer) {
         state.viewing.busy=chat.reader.backend === 'opencode' ? (typeof data.busy === 'boolean' ? data.busy : null) : data.liveState ? busy(data.liveState) : null;
         state.viewing.busyAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();
         if (chat.reader.backend !== 'opencode') { state.viewing.liveState=data.liveState || null; if (Number.isSafeInteger(data.generation)) state.viewing.generation=data.generation; }
         renderViewerState();
-      }
+      } else if (chat.reader.backend === 'claude') rememberContext(chat.executionId,data.contextReadout);
       if(chat.reader.backend==='opencode')chat.runningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
@@ -1209,11 +1426,156 @@ const phoneManager = (() => {
     try { saveJournal(updated); notice(updated.note); renderJournals(); }
     catch (e) { notice('Release not saved: '+e.message+' · draft retained',true); }
   }
+
+  // ---- First-class OpenCode Managers: the shared device journal (static/opencode-manager.js) owns the durable
+  // records; this page owns the target, draft and draft-clearing rules. Keys are backend/target/operation qualified.
+  const OC_PREFIX=NS+'manager:opencode:';
+  // The phone's read of the shared journal: one unreadable record is set aside (shown raw by ocBadRecords) and never
+  // hides or holds a valid operation; the shared client's own strict entries() stays the protocol authority.
+  function ocEntries(kind, target=null) {
+    if (!ocApi) return [];
+    const out=[];
+    for (let i=0;i<localStorage.length;i++) {
+      const key=localStorage.key(i); if (!key?.startsWith(OC_PREFIX)) continue;
+      let rec; try { rec=JSON.parse(read(key)); } catch (_) { continue; }
+      if (!rec?.operationId || !rec.intent || !['send','control','launch'].includes(rec.kind)) continue;
+      if (kind && rec.kind !== kind) continue;
+      if (target && !ocApi.same(rec.intent.target,target)) continue;
+      out.push(rec);
+    }
+    return out.sort((a,b)=>(a.createdAt || 0)-(b.createdAt || 0));
+  }
+  function ocPending(t) {
+    const sid=mid(t) || (OC_SID.test(state.selected || '') ? state.selected : null); if (!ocApi || !sid) return null;
+    // Match the backend-qualified target id, not a witness that may not be read yet on reload: an unresolved Send
+    // must hold its own target from the first paint.
+    return ocEntries('send').find(r=>r.intent?.target?.sessionId === sid && !r.releasedAt &&
+      !ocApi.acknowledged(r) && r.receipt?.state !== 'failed') || null;
+  }
+  // Every unreadable shared record in raw copyable form: shown and set aside, never a Send hold.
+  function ocBadRecords() {
+    const out=[];
+    if (!ocApi) return out;
+    for (let i=0;i<localStorage.length;i++) {
+      const key=localStorage.key(i); if (!key?.startsWith(OC_PREFIX)) continue;
+      const raw=read(key);
+      try {
+        const rec=JSON.parse(raw);
+        if (!rec?.operationId || !rec.intent || !['send','control','launch'].includes(rec.kind) ||
+            (rec.kind !== 'launch' && !ocApi.valid(rec.intent.target))) throw new Error('invalid record');
+      } catch (_) { out.push([key,raw]); }
+    }
+    return out;
+  }
+  function ocSendNote(record) {
+    const r=record.receipt, status=r?.state, ack=ocApi.acknowledged(record);
+    if (record.releasedAt) return 'Released after checking; never resent. Original retained.';
+    if (record.error && record.phase === 'uncertain' && !r) return 'This Send could not be prepared or posted: '+record.error+' Original retained.';
+    if (r?.state === 'conflict') return 'OpenCode admitted this operation with different target/body evidence; not acknowledged. Check the conversation; original retained.';
+    if (r?.state === 'failed') return 'OpenCode refused this operation'+(r.detail ? ': '+r.detail : '')+'; original retained.';
+    if (r?.state === 'prepared') return 'The pane holds this intent; no native Send evidence yet. Checking this operation only; never resending.';
+    if (ack) return status === 'pending' ? 'Durably pending in the Manager’s inbox; it is taken at its next step boundary.' : 'Delivered (exact native receipt).';
+    if (r?.state === 'uncertain') return (r.detail || 'Receipt uncertain')+' · checking this operation only, never resending.';
+    return 'Accepted by the pane; waiting for exact native evidence (this operation only).';
+  }
+  // The one rule for clearing an OpenCode Send's draft: exact native evidence, the unchanged same backend target and
+  // witness, the same page's draft revision (or an exact restored draft after a reload), and the persisted draft still
+  // holding that exact original. A delayed ACK for another target can satisfy none of it.
+  // @beacon[
+  //   id=opc-pane@ocDraftClearable,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The one rule for clearing an OpenCode Send's phone draft: exact native evidence (the shared journal's acknowledged receipt), the unchanged same backend target witness, the same page's draft revision or an exact restored draft after reload, and a persisted draft still holding that exact original. A delayed ACK for another target satisfies none of it.,
+  // ]
+  function ocDraftClearable(record, snap={}) {
+    const target=record?.intent?.target;
+    if (!ocApi || !record || !target || record.releasedAt || !ocApi.acknowledged(record)) return false;
+    if (snap.selected !== target.sessionId || mid(snap.currentTarget) !== target.sessionId ||
+        snap.currentTarget?.witness !== target.witness) return false;
+    if (snap.draftValue !== record.intent.original) return false;
+    const saved=snap.saved;
+    if (!saved || (saved.target ?? saved.executionId) !== snap.selected || saved.text !== record.intent.original) return false;
+    if (record.savedDraftToken && (saved.revisionToken !== record.savedDraftToken || saved.writer !== record.page)) return false;
+    if (record.selectionMarker && (snap.selectionMarker !== record.selectionMarker || snap.storedSelectionMarker !== record.selectionMarker)) return false;
+    const restored=record.page !== snap.page;
+    if (restored) {
+      // A reload may clear only the exact boot-restored draft, not edited text, not an away-and-back selection, and not
+      // a different tab's draft. Boot captures the restored text, owner and the revision/epoch it was restored with.
+      const boot=snap.boot;
+      if (!boot || boot.text !== snap.draftValue || boot.owner !== snap.selected ||
+          (boot.ownerToken && boot.ownerToken !== selectionToken(snap.selected)) ||
+          (saved.owner && saved.owner !== snap.selected) ||
+          (saved.selectionEpoch != null && Number.isSafeInteger(saved.selectionEpoch) && saved.selectionEpoch !== snap.selectionEpoch) ||
+          boot.draftRevision !== snap.draftRevision || boot.selectionRevision !== snap.selectionRevision ||
+          (Number.isSafeInteger(boot.selectionEpoch) && boot.selectionEpoch !== snap.selectionEpoch) ||
+          (Number.isSafeInteger(record.selectionEpoch) && record.selectionEpoch !== snap.selectionEpoch) ||
+          (Number.isSafeInteger(saved.draftRevision) && saved.draftRevision !== boot.draftRevision)) return false;
+      return true;
+    }
+    // Same page: the exact Send witness (revision + epoch + unchanged text) is required.
+    if (record.page !== snap.page || record.selectionRevision !== snap.selectionRevision ||
+        record.draftRevision !== snap.draftRevision) return false;
+    if (Number.isSafeInteger(record.selectionEpoch) && record.selectionEpoch !== snap.selectionEpoch) return false;
+    return true;
+  }
+  // @beacon[
+  //   id=opc-pane@phoneApplyOcReceipt,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=An OpenCode Send's exact native evidence (a pending inbox item or delivered history item with the same session/native id/type/text) is the only thing that clears a draft, and only for the unchanged same backend+target witness, the same page revision or an exact restored draft after reload; conflict/uncertain/failed never clear, and a delayed ACK for another target neither clears nor holds this one.,
+  // ]
+  function phoneApplyOcReceipt(record,{quiet=false}={}) {
+    const ack=ocApi.acknowledged(record), target=record.intent?.target;
+    let note=ocSendNote(record);
+    let updated=record;
+    if (ack && !record.releasedAt && !record.handledAck && target) {
+      let saved=null; try { saved=JSON.parse(read(KEYS.draft) || 'null'); } catch (_) {}
+      let text=note;
+      if (ocDraftClearable(record,{currentTarget:state.target,selected:state.selected,page:state.page,
+          selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,draftValue:$('draft').value,
+          selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,storedSelectionMarker:read(KEYS.selectionMarker),boot:state.bootDraft,saved})) {
+        try {
+          saveDraft(''); $('draft').value=''; state.draftRevision++; fitDraft();
+          text+=' Unchanged draft cleared; original retained in the journal.';
+        } catch (e) { text+=' Draft could not be saved as cleared: '+e.message+'; text retained.'; }
+      } else text+=' Draft/Manager changed; text retained.';
+      updated=ocApi.save({...record,handledAck:true,note:text});
+      note=text;
+    } else if (record.note !== note) {
+      updated=ocApi.save({...record,note});
+    }
+    if (!quiet || ack) {
+      const failure=['conflict','failed'].includes(record.receipt?.state);
+      if (target?.sessionId === state.selected) notice(note,failure);
+      else if (ack) notice((record.intent?.target?.sessionId || 'An OpenCode Manager')+': '+note,failure);
+    }
+    renderJournals();
+    return updated;
+  }
+  async function releaseOcSend(operationId) {
+    const rec=ocEntries('send').find(r=>r.operationId === operationId); if (!rec) return;
+    try { ocApi.release(rec); notice('Released after checking; never resent. Original retained.'); renderJournals(); }
+    catch (e) { notice('Release not saved: '+e.message+' · draft retained',true); }
+  }
+  async function pollOpenCodeReceipts() {
+    if (!ocApi) return;
+    for (const rec of ocEntries('send')) {
+      if (rec.releasedAt || rec.handledAck || state.receiptBusy.has('oc:'+rec.operationId)) continue;
+      if (ocApi.acknowledged(rec)) { phoneApplyOcReceipt(rec,{quiet:true}); continue; }
+      if (['failed','conflict'].includes(rec.receipt?.state)) continue;
+      state.receiptBusy.add('oc:'+rec.operationId);
+      try { phoneApplyOcReceipt(await ocApi.poll(rec),{quiet:true}); }
+      catch (e) { rec.note='Receipt observation unavailable: '+e.message+' · same operation only, never resend'; }
+      finally { state.receiptBusy.delete('oc:'+rec.operationId); }
+    }
+  }
   function renderJournals() {
     // Send is locked from the press until that Send's outcome is known (its exact ACK, a refusal, a failure before the
     // POST) or Dan releases it after 30 s with the link below, the way out of a receipt that never resolves; a reload
-    // restores the same lock from the journal.
-    $('send').disabled=state.sending || !!pending(state.target);
+    // restores the same lock from the journal. Each backend/target holds only its own Send.
+    const ocPendingTarget=(backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || '')) ? state.target : null;
+    const ocHeld=ocPendingTarget ? ocPending(ocPendingTarget) : null;
+    $('send').disabled=state.sending || !!pending(state.target) || !!ocHeld;
     const releases=$('release'); releases.replaceChildren();
     for (const op of state.journals.values()) {
       if (op.target.executionId === state.selected && !['settled','refused','released'].includes(op.state) && Date.now()-op.createdAt >= 30000) {
@@ -1222,10 +1584,21 @@ const phoneManager = (() => {
         const p=document.createElement('p'); p.append(document.createTextNode('Send '+op.messageUuid.slice(0,8)+' is unresolved. Check the conversation, then '),link); releases.append(p);
       }
     }
+    if (ocApi && (backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || ''))) for (const rec of ocEntries('send').filter(r=>r.intent?.target?.sessionId === (mid(state.target) || state.selected))) {
+      if (rec.releasedAt || ocApi.acknowledged(rec) || rec.receipt?.state === 'failed' || Date.now()-(rec.createdAt || 0) < 30000) continue;
+      const link=document.createElement('a'); link.href='#'; link.textContent='I checked — release it';
+      link.addEventListener('click',e=>{e.preventDefault();void releaseOcSend(rec.operationId);});
+      const p=document.createElement('p'); p.append(document.createTextNode('OpenCode Send '+String(rec.operationId).slice(0,8)+' is unresolved. Check the conversation, then '),link); releases.append(p);
+    }
     $('unreadable').replaceChildren();
     for (const [key,raw] of state.badJournals) {
       const details=document.createElement('details'), summary=document.createElement('summary'), text=document.createElement('textarea');
       summary.textContent='Unreadable phone Send record set aside (does not hold Send): '+key;
+      text.readOnly=true; text.value=raw ?? ''; text.rows=5; details.append(summary,text); $('unreadable').append(details);
+    }
+    for (const [key,raw] of ocBadRecords()) {
+      const details=document.createElement('details'), summary=document.createElement('summary'), text=document.createElement('textarea');
+      summary.textContent='Unreadable OpenCode Manager record set aside (does not hold Send): '+key;
       text.readOnly=true; text.value=raw ?? ''; text.rows=5; details.append(summary,text); $('unreadable').append(details);
     }
   }
@@ -1278,6 +1651,7 @@ const phoneManager = (() => {
       catch (e) { op.note='Receipt observation unavailable: '+e.message+' · same UUID only, never resend'; }
       finally { state.receiptBusy.delete(op.messageUuid); }
     }
+    await pollOpenCodeReceipts();
     renderJournals();
   }
   function busy(live) {
@@ -1325,13 +1699,14 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. The button stays disabled from the press until that Send's outcome is known or released (renderJournals).,
+  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals).,
   // ]
   async function phoneSend() {
     if (state.viewing) return notice('Read-only · Send goes to Managers; draft kept.',true); // a viewed session never receives Send
     $('draft').classList.remove('m-refined');
     if (state.sending) return;
     let t=state.target;
+    if (backendOf(t) === 'opencode') return openCodeSend();
     if (!registered(t)) return notice('Choose a listed Manager; draft kept.',true);
     const original=$('draft').value, submitted=original.trim(); if (!submitted) return notice('Nothing to send.');
     restoreJournals();
@@ -1371,6 +1746,67 @@ const phoneManager = (() => {
     } finally { state.sending=false; renderState(); }
   }
 
+  // @beacon[
+  //   id=opc-pane@phoneOpenCodeSend,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=An OpenCode Manager Send has no watcher and no busy refusal: the exact target is revalidated (witness, root-Manager authority), the full original/submitted text and backend-qualified target are saved and read back by the shared journal before ONE execute request, and busy Managers take the native steer. A lost reply only polls that operation's receipt; a mismatch is a visible conflict, never success; the button stays held until exact evidence or Dan's deliberate release.,
+  // ]
+  async function openCodeSend() {
+    const original=$('draft').value, submitted=original.trim();
+    if (!submitted) return notice('Nothing to send.');
+    if (!ocApi) return notice('OpenCode Manager support is not loaded on this page; reload it. Draft kept.',true);
+    let t=state.target;
+    if (backendOf(t) !== 'opencode' || !t.sessionId) return notice('Choose a listed Manager; draft kept.',true);
+    restoreJournals();
+    const prior=ocPending(t);
+    if (prior) { notice('Previous OpenCode Send is unresolved; checking that operation only. Draft kept.',true); await pollOpenCodeReceipts(); return; }
+    const revision=state.selectionRevision, page=state.page, draftRevision=state.draftRevision,
+      selectionEpoch=state.selectionEpoch, selected=state.selected, witnessBefore=state.target?.witness;
+    let savedDraftToken=null;
+    try { saveDraft(original); savedDraftToken=JSON.parse(read(KEYS.draft)).revisionToken; } catch (_) { /* journal still retains the full original; no draft clear */ }
+    state.sending=true; renderState();
+    let record=null, posted=false;
+    try {
+      // Revalidate immediately before the durable intent: a changed Manager, selection epoch, draft revision or text
+      // cancels before anything is stored; a changed creation/directory witness is a changed target, never adopted.
+      const data=await ocApi.request('manager?'+new URLSearchParams({id:t.sessionId}));
+      if (revision !== state.selectionRevision || state.selected !== selected || state.selectionEpoch !== selectionEpoch)
+        throw new Error('Manager changed; message not sent, draft kept');
+      if (state.draftRevision !== draftRevision || $('draft').value !== original) throw new Error('Text changed; message not sent, draft kept');
+      if (!ocApi.valid(data.target) || data.target.sessionId !== t.sessionId || data.capabilities?.send !== true)
+        throw new Error('OpenCode Manager authority missing; message not sent, draft kept');
+      if (witnessBefore && data.target.witness !== witnessBefore)
+        throw new Error('OpenCode Manager creation/directory witness changed; this is a different target, not sent');
+      t={...t,...data,backend:'opencode',sessionId:t.sessionId,target:undefined,witness:data.target.witness,
+        busy:typeof data.busy === 'boolean' ? data.busy : null,busyAt:Number.isFinite(data.observedAt) ? data.observedAt*1000 : Date.now(),
+        capabilities:data.capabilities,context:data.context || null};
+      delete t.target;
+      state.target=t; renderState(data);
+      rememberOpenCodeTarget(data.target);
+      const recoveryNote=retainOriginal(original);
+      const local={page:state.page,selectionRevision:revision,draftRevision,selected,
+        selectionEpoch,selectionMarker:state.selectionMarker,savedDraftToken,backend:'opencode',sessionId:t.sessionId,witness:t.witness};
+      record=await ocApi.begin('send',{target:ocTarget(t),original,submitted,delivery:'steer'},local);
+      // No await between the persisted intent's readback and the single execute request.
+      if (revision !== state.selectionRevision || state.selected !== selected || state.selectionEpoch !== selectionEpoch ||
+          state.draftRevision !== draftRevision || $('draft').value !== original ||
+          (witnessBefore && state.target?.witness !== witnessBefore)) {
+        ocApi.release(record); // Never posted: the draft and the original are retained, and this is not a Send.
+        return notice('Manager or text changed; message not sent, draft kept.',true);
+      }
+      posted=true;
+      const result=await ocApi.execute(record); // one upstream POST; a lost reply is polled, never reposted
+      phoneApplyOcReceipt(result);
+      if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
+    } catch (e) {
+      const note=(posted ? 'Reply uncertain; checking this operation only, never resending: ' : 'Not sent: ')+e.message;
+      if (record) { try { ocApi.save({...record,note,error:e.message,phase:'uncertain'}); } catch (_) {} }
+      notice(note+' · draft kept',true);
+      if (!posted && RESYNC.has(e.code)) await resync(e.message);
+    } finally { state.sending=false; renderState(); renderJournals(); }
+  }
+
   function provider() { const p=setting('refine_provider','anthropic'); return Object.hasOwn(DEFAULT_MODELS,p) ? p : 'anthropic'; }
   function model(p) {
     const saved=setting('refine_'+p+'_model'); if (saved?.trim()) return saved;
@@ -1390,6 +1826,7 @@ const phoneManager = (() => {
   function showSetup() {
     const p=provider(); $('provider').value=p; $('model').value=model(p); $('key').value=setting('refine_'+p+'_api_key','');
     $('thinking').value=setting('refine_think_level','medium'); $('dictionary').value=setting('refine_dictionary','[]');
+    $('no-context').checked=noContext();
   }
   function importSettings() {
     try {
@@ -1411,9 +1848,21 @@ const phoneManager = (() => {
     const start=usingSelection ? box.selectionStart : 0, end=usingSelection ? box.selectionEnd : original.length;
     return {original,usingSelection,start,end,transcription:original.slice(start,end)};
   }
-  // The selected Manager's main conversation, read and checked as Refine requires it: the whole conversation by
-  // default (no byte budget) or an explicitly chosen Budgeted history (the established 50 KiB read).
+  // A Manager's main conversation, read and checked as Refine requires it: the whole conversation by default (no byte
+  // budget), an explicitly chosen Budgeted history, or nothing at all by explicit no-context choice. The OpenCode read
+  // is the guarded server route (whole = paged to exhaustion, never glance text or resident rows).
+  function sameManagerTarget(t) {
+    if (backendOf(t) === 'opencode')
+      return state.selected === t.sessionId && state.target?.sessionId === t.sessionId && state.target?.witness === t.witness;
+    return state.selected === t.executionId;
+  }
   async function refineContext(t, revision, signal) {
+    if (backendOf(t) === 'opencode') {
+      if (!ocReady(t)) throw new Error('OpenCode Manager identity is not validated yet; text kept');
+      const mode=contextMode(), ctx=await ocApi.context(ocTarget(t),mode,51200,signal);
+      if (revision !== state.selectionRevision || !sameManagerTarget(t)) throw new Error('Selected Manager changed; text kept');
+      return {text:ctx.text,historyBoundaries:ctx.historyBoundaries,turns:ctx.turns,historyMode:mode,bytes:ctx.bytes,backend:'opencode'};
+    }
     const mode=contextMode(), query={targetRef:t.targetRef,targetRevision:revision,historyMode:mode};
     if (mode === 'budgeted') query.budgetBytes=51200;
     const ctx=await request('/api/claude/context?'+new URLSearchParams(query),undefined,{signal});
@@ -1462,31 +1911,34 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Selection-or-whole-box Refine retains the full original, reads the Manager context in the shared whole/budgeted history mode and builds its request with refineRequest (the View's Full prompt shows the same), completes through opcRefineCore with the request's Anthropic blocks and a stable target cache key, then splices complete unchanged-input output and lights the editor; the provider's own cache read/write counts join the success line and the Last Refine line at the top of Refine setup (with the cost), and a completion at xhigh or max adds the red thinking reminder beneath it.,
+  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request.,
   // ]
   async function phoneRefine() {
     if (state.viewing) return; // Refine reads a Manager's context; a viewed session has no composer
     $('draft').classList.remove('m-refined');
     if (state.refineAbort) { state.refineAbort.abort(); return; }
-    const box=$('draft'), passage=refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision;
+    const box=$('draft'), passage=refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
+      draftRevision=state.draftRevision, omit=noContext();
     if (!original.trim()) return notice('Nothing to Refine.');
     if (!transcription.trim()) return notice('The selection is empty; text kept.');
-    if (!registered(t)) return notice('Choose a Manager for its conversation context; text kept.',true);
+    if (!omit && !registered(t) && !ocReady(t)) return notice('Choose a validated Manager for Refine; text kept.',true);
+    if (backendOf(t) === 'opencode' && !noContext() && !ocReady(t)) return notice('This OpenCode Manager is not validated yet; text kept.',true);
     const p=provider(), apiKey=setting('refine_'+p+'_api_key','').trim();
     if (!apiKey) { setExtra('setup'); $('key').focus(); return notice('Enter or import your Refine key. Reading and Send need no key.'); }
-    const backupNote=retainOriginal(original), controller=new AbortController(); state.refineAbort=controller; $('refine').textContent='Cancel'; $('refine').dataset.busy='true';
-    notice('Reading this Manager’s context…'+(backupNote ? ' '+backupNote : ''));
+    const backupNote=retainOriginal(original), controller=new AbortController();
+    state.refineAbort=controller; $('refine').textContent='Cancel'; $('refine').dataset.busy='true';
+    notice((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''));
     try {
-      const ctx=await refineContext(t,selection,controller.signal);
+      const ctx=omit ? null : await refineContext(t,selection,controller.signal);
       if (controller.signal.aborted) throw new Error('Refine cancelled');
-      if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original) throw new Error('Manager or text changed; Refine not applied');
-      const requestText=refineRequest(passage,ctx.text,historyBoundaries(ctx)), thinking=setting('refine_think_level','medium');
-      notice('Refining with this Manager’s context and your dictionary…'+(backupNote ? ' '+backupNote : ''));
+      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || draftRevision !== state.draftRevision || box.value !== original) throw new Error('Manager or text changed; Refine not applied');
+      const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : []), thinking=setting('refine_think_level','medium');
+      notice((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context and your dictionary')+'…'+(backupNote ? ' '+backupNote : ''));
       const result=await opcRefineCore.callWithRetry({provider:p,model:model(p),apiKey,thinking,
         system:requestText.system,user:requestText.user,anthropicUser:requestText.anthropicUser,
-        cacheKey:'claude:'+(t.executionId||t.uuid),signal:controller.signal});
+        cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-      if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original) {
+      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || draftRevision !== state.draftRevision || box.value !== original) {
         notice('Refine completed, but the Manager or text changed; your text was kept.'); return remindThinking(thinking);
       }
       const cleaned=result.text.replace(/\s+$/,'');
@@ -1552,7 +2004,163 @@ const phoneManager = (() => {
       if (!timer && !button.holdFired) phoneOpenTune(button.dataset.executionId); // a mouse right-click
     });
   }
-  function tuneRow(tune=state.tune) { return tune ? state.managers.find(t=>t.executionId === tune.executionId) || null : null; }
+  function tuneRow(tune=state.tune) { return tune ? state.managers.find(t=>mid(t) === tune.executionId) || null : null; }
+  function ocTuneRow(tune=state.tune) { return tune && tune.backend === 'opencode' ? state.managers.find(t=>mid(t) === tune.executionId) || null : null; }
+  function ocModelKey(model) { return model && typeof model === 'object' ? [model.providerID,model.id].filter(Boolean).join('/') : ''; }
+  function ocModelById(models, applied) {
+    return (models || []).find(m=>m.providerID === applied?.providerID && (m.id === applied?.id)) || null;
+  }
+  function ocTuneApplied(tune=state.tune) {
+    const row=ocTuneRow(tune), data=tune?.data;
+    if (!row) return null;
+    if (data?.target && data.target.sessionId === mid(row)) return data.model || null;
+    return row.model || null;
+  }
+  // The one model reference the sheet would set now, or null when nothing changed. It always rides the real catalog
+  // model object's providerID/id, with the chosen (or applied) variant when that model has one.
+  function ocTuneVariant(tune, applied, variants, modelPicked) {
+    if (tune.picked.variant) return tune.pick.variant;
+    if (modelPicked) return variants.includes(tune.pick.variant) ? tune.pick.variant : variants[0] || null;
+    return applied?.variant && variants.includes(applied.variant) ? applied.variant : null;
+  }
+  function ocTuneChange(tune=state.tune) {
+    const applied=ocTuneApplied(tune); if (!tune) return null;
+    const modelPicked=!!(tune.pick.model && tune.picked.model);
+    const model=modelPicked ? tune.pick.model : ocModelById(tune.models,applied);
+    if (!model || !model.providerID || !model.id) return null;
+    const variants=Object.keys(model.variants || {});
+    const variant=ocTuneVariant(tune,applied,variants,modelPicked);
+    const ref={providerID:model.providerID,id:model.id,...(variant && variants.includes(variant) ? {variant} : {})};
+    const changed=!applied || applied.providerID !== ref.providerID || applied.id !== ref.id ||
+      (applied.variant || null) !== (ref.variant || null);
+    return changed ? ref : null;
+  }
+  // The model/thinking sheet for an OpenCode Manager: the real location-specific catalog (a select; 400+ models is
+  // normal) and that model's own thinking variants. It reads the session's actual model for the applied readback and
+  // never invents a Claude effort. A setter applies while the Manager is busy (native affects future calls).
+  function renderOcTune() {
+    const tune=state.tune; if (!tune) return;
+    const row=ocTuneRow(tune), applied=ocTuneApplied(tune);
+    $('tune-efforts').hidden=true; $('tune-model-box').hidden=true; $('tune-effort-label').hidden=true;
+    $('tune-oc').hidden=false;
+    text($('tune-for'),row?.title || tune.executionId);
+    const line=$('tune-now'), ref=ocTuneChange(tune);
+    const verdict=tune.readError || !tune.data ? 'pending' : 'applied';
+    text(line,tune.readError ? 'Settings unavailable: '+tune.readError : !tune.data ? 'Reading its model…' :
+      (applied ? ocName(applied) : 'Model unknown')+' · '+(verdict === 'applied' ? 'applied' : 'unknown'));
+    line.dataset.state=verdict;
+    // The catalog select keeps the chosen model selected; option values are the ORIGINAL tune.models indexes, so the
+    // display sort never changes which model pickOcModel reads. An applied model the catalog misses still shows.
+    const select=$('tune-oc-model');
+    const models=(tune.models || []).map((m,i)=>({m,i})).sort((a,b)=>String(a.m.name || a.m.id).localeCompare(String(b.m.name || b.m.id)));
+    const signature=models.map(e=>ocModelKey(e.m)).join('|')+'#applied:'+ocModelKey(applied);
+    if (select.dataset.signature !== signature) {
+      select.replaceChildren();
+      for (const {m,i} of models) {
+        const option=element('option',(m.name || m.id || m.providerID)+' · '+m.providerID);
+        option.value=String(i); option.dataset.key=ocModelKey(m); select.append(option);
+      }
+      if (!models.length) select.append(element('option','Reading the catalog…'));
+      select.dataset.signature=signature;
+    }
+    const chosen=tune.pick.model || ocModelById(tune.models,applied);
+    const chosenOption=models.find(e=>chosen && e.m.providerID === chosen.providerID && e.m.id === chosen.id);
+    if (chosenOption) select.value=String(chosenOption.i);
+    const variants=Object.keys(chosen?.variants || {});
+    const vbox=$('tune-oc-variants');
+    const choices=[{value:'',label:'Default'},...variants.map(v=>({value:v,label:v}))];
+    const vkey=(chosen ? ocModelKey(chosen) : '')+'#'+choices.map(c=>c.value).join('|')+'#'+(tune.pick.variant || applied?.variant || '');
+    if (vbox.dataset.signature !== vkey) {
+      vbox.replaceChildren(...choices.map(c=>{ const b=element('button',c.label); b.type='button'; b.setAttribute('role','radio'); b.dataset.value=c.value; return b; }));
+      vbox.dataset.signature=vkey;
+    }
+    const variant=ocTuneVariant(tune,applied,variants,!!(tune.pick.model && tune.picked.model));
+    for (const b of vbox.children) {
+      b.setAttribute('aria-checked',String(b.dataset.value === (variant || '')));
+      b.dataset.current=String(verdict === 'applied' && b.dataset.value === (applied?.variant || ''));
+      b.disabled=tune.busy;
+    }
+    text($('tune-oc-variants-empty'),variants.length ? '' : (chosen ? 'This model has no separate thinking levels; Default is its model setting.' : ''));
+    const apply=$('tune-apply');
+    text(apply,tune.busy ? 'Applying…' : ref ? 'Apply model · '+ocName(ref) : 'Nothing to apply');
+    const block=!row ? 'This Manager is no longer listed.' : '';
+    apply.disabled=tune.busy || !!block || !ref;
+    notice(block,false,'tune-note');
+    notice(tune.status,tune.error,'tune-status');
+  }
+  async function readOcTune(tune) {
+    const row=ocTuneRow(tune); if (!row || !ocApi) return;
+    tune.reading=true;
+    try {
+      const data=await ocApi.request('manager?'+new URLSearchParams({id:mid(row)}));
+      if (state.tune !== tune) return;
+      if (!ocApi.valid(data.target) || data.target.sessionId !== mid(row)) throw new Error('Manager identity changed');
+      tune.data=data; tune.readError=null;
+      if (!tune.models.length) {
+        const list=await ocApi.request('manager-models?'+new URLSearchParams({id:mid(row)}));
+        if (state.tune === tune && Array.isArray(list.models)) tune.models=list.models;
+      }
+    } catch (e) { if (state.tune === tune) { tune.readError=e.message; tune.data=null; } }
+    finally { tune.reading=false; tune.next=Date.now()+TUNE_READ_MS; }
+    if (state.tune === tune) renderTune();
+  }
+  function pickOcModel(index) {
+    const tune=state.tune; if (!tune || tune.busy) return;
+    const model=(tune.models || [])[Number(index)]; if (!model) return;
+    tune.pick.model=model; tune.picked.model=true; tune.picked.variant=false;
+    const variants=Object.keys(model.variants || {});
+    tune.pick.variant=variants.includes(ocTuneApplied(tune)?.variant) ? ocTuneApplied(tune).variant : variants[0] || null;
+    tune.status=''; tune.error=false; renderTune();
+  }
+  function pickOcVariant(value) {
+    const tune=state.tune; if (!tune || tune.busy || value === undefined) return;
+    tune.pick.variant=value || null; tune.picked.variant=true; tune.status=''; tune.error=false; renderTune();
+  }
+  // @beacon[
+  //   id=opc-pane@applyOcTune,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The held chip's OpenCode model/variant setter uses its own validated witness, even without selecting that Manager; selection/sheet changes before execute cancel the prepared intent. One journaled native setter works while busy, readback alone reports applied, and lost replies never repeat it.,
+  // ]
+  async function applyOcTune() {
+    const tune=state.tune; if (!tune || tune.busy) return;
+    const row=ocTuneRow(tune), ref=ocTuneChange(tune); if (!row || !ref) return;
+    const revision=state.selectionRevision, epoch=state.selectionEpoch, selected=state.selected,
+      witnessBefore=tune.data?.target?.witness || row.witness || savedOpenCodeTarget(mid(row))?.witness, sid=mid(row);
+    tune.busy=true; tune.status='Applying '+ocName(ref)+'…'; tune.error=false; renderTune();
+    try {
+      const data=await ocApi.request('manager?'+new URLSearchParams({id:sid}));
+      if (state.tune !== tune || revision !== state.selectionRevision || epoch !== state.selectionEpoch || selected !== state.selected)
+        throw new Error('Manager changed while the model change was being prepared; not submitted');
+      if (!ocApi.valid(data.target) || data.target.sessionId !== sid) throw new Error('Manager identity changed');
+      if (witnessBefore && data.target.witness !== witnessBefore)
+        throw new Error('Manager creation/directory witness changed; not this target');
+      tune.data=data;
+      const target={backend:'opencode',sessionId:sid,witness:data.target.witness};
+      const local={page:state.page,selectionRevision:revision,draftRevision:state.draftRevision,selected,
+        selectionEpoch:state.selectionEpoch,backend:'opencode',sessionId:sid,witness:data.target.witness};
+      const rec=await ocApi.begin('control',{target,operation:'set_model',model:ref},local);
+      if (state.tune !== tune || revision !== state.selectionRevision || epoch !== state.selectionEpoch || state.selected !== selected ||
+          (witnessBefore && tune.data?.target?.witness !== data.target.witness)) {
+        ocApi.release(rec); // never execute a prepare made for another selection
+        return notice('Manager changed before the model setter was sent; not applied. The old intent is retained.',true);
+      }
+      const out=await ocApi.execute(rec);
+      tune.status=ocControlNote(out); tune.error=ocControlError(out);
+      if (out.receipt?.state === 'applied') {
+        tune.picked.model=false; tune.picked.variant=false;
+        if (state.tune === tune) { tune.data={...data,model:out.receipt.readback || ref}; }
+      }
+      if (ocControlSettled(out)) { try { ocApi.save({...out,handledOutcome:true,note:tune.status}); } catch (_) {} }
+      tune.next=0;
+    } catch (e) {
+      if (state.tune === tune) { tune.status='Not submitted: '+e.message+' · nothing changed.'; tune.error=true; }
+      if (RESYNC.has(e.code)) state.nextList=0;
+    } finally {
+      tune.busy=false; tune.next=0;
+      if (state.tune === tune) { renderTune(); void readTune(); }
+    }
+  }
   function modelName(id) {
     const option=id ? [...$('tune-models').children].find(b=>b.dataset.value === id) : null;
     return option ? option.textContent : id || 'Model unknown';
@@ -1635,13 +2243,70 @@ const phoneManager = (() => {
       } catch (e) { op.error='receipt observation failed: '+e.message; }
       finally { state.controlBusy.delete(op.requestId); }
     }
+    await pollOcControls();
     if (state.tune) renderTune();
     renderInterrupt();
   }
+  // OpenCode Manager controls: the shared client's control entries, one set_model or interrupt operation each.
+  // An interrupt has its own record, so an uncertain model change never holds the emergency stop.
+  function ocControlsFor(t) { return t && backendOf(t) === 'opencode' ? ocEntries('control').filter(r=>r.intent?.target?.sessionId === mid(t)) : []; }
+  function ocControlSettled(rec) {
+    if (!rec || rec.releasedAt) return true;
+    const r=rec.receipt;
+    if (!r) return false;
+    if (['failed','conflict','applied'].includes(r.state)) return true;
+    if (rec.intent?.operation === 'interrupt' && typeof r.interrupted === 'boolean') return true;
+    return false;
+  }
+  function ocPendingControl(t, operation=null) {
+    return ocControlsFor(t).find(rec=>!ocControlSettled(rec) && (!operation || rec.intent?.operation === operation)) || null;
+  }
+  function ocControlError(rec) {
+    if (!rec) return false;
+    return ['failed','conflict','uncertain'].includes(rec.receipt?.state);
+  }
+  function ocControlNote(rec) {
+    if (!rec) return '';
+    const r=rec.receipt, operation=rec.intent?.operation;
+    if (operation === 'interrupt') {
+      if (r?.state === 'failed' || r?.state === 'conflict') return 'Interrupt failed: '+(r.detail || 'the pane refused this operation')+'.';
+      if (r?.interrupted === true) return 'Native accepted the interrupt at '+new Date((r.repliedAt || Date.now()/1000)*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',hour12:false})+'; cleanup and tools may still be settling. Send it a note about what happened.';
+      if (r?.interrupted === false) return 'Native reports nothing interrupted.';
+      return 'Interrupt requested; this operation is checked, never repeated. Your draft stays.';
+    }
+    if (r?.state === 'applied') return 'Model applied and verified · '+ocName(r.readback || rec.intent?.model)+'. It affects future calls, not a call already running.';
+    if (r?.state === 'failed' || r?.state === 'conflict') return 'Model not applied: '+(r.detail || 'the pane refused this operation')+'.';
+    if (r?.state === 'uncertain') return 'Model change uncertain; checking this operation only, never repeating it.';
+    return 'Model change requested · waiting for the session readback; this operation is checked, never repeated.';
+  }
+  async function pollOcControls() {
+    if (!ocApi) return;
+    for (const rec of ocEntries('control')) {
+      if (rec.handledOutcome || ocControlSettled(rec) || state.controlBusy.has('oc:'+rec.operationId) ||
+          Date.now() < (state.ocControlNext.get(rec.operationId) || 0)) continue;
+      state.ocControlNext.set(rec.operationId,Date.now()+CONTROL_POLL_MS);
+      state.controlBusy.add('oc:'+rec.operationId);
+      try {
+        const out=await ocApi.poll(rec);
+        if (ocControlSettled(out) && !out.handledOutcome) {
+          const note=ocControlNote(out), failure=ocControlError(out);
+          if (state.tune?.executionId === out.intent?.target?.sessionId) { state.tune.status=note; state.tune.error=failure; state.tune.next=0; }
+          else notice(note,failure);
+          ocApi.save({...out,handledOutcome:true,note});
+          if (out.intent?.operation === 'interrupt') void Promise.all([observeState(),phoneReadChat()]);
+        }
+      } catch (e) { /* A missing receipt stays query-only; the record is retained. */ }
+      finally { state.controlBusy.delete('oc:'+rec.operationId); }
+    }
+  }
   function renderInterrupt() {
-    const t=state.target, waiting=pendingControl(t,'interrupt'), working=busy(t?.liveState);
-    $('interrupt').disabled=!!state.viewing || !writable(t) || !working || state.interruptSending || !!waiting;
+    const t=state.target, opencode=backendOf(t) === 'opencode';
+    const waiting=opencode ? ocPendingControl(t,'interrupt') : pendingControl(t,'interrupt'), working=opencode ? null : busy(t?.liveState);
+    // An OpenCode Manager has no idle-only refusal: the native interrupt is available on a validated target.
+    $('interrupt').disabled=!!state.viewing || state.interruptSending || !!waiting ||
+      (opencode ? !ocReady(t) : !writable(t) || !working);
     text($('interrupt-caption'),state.interruptSending ? 'Requesting Interrupt…' : waiting ? 'Interrupt requested · checking its receipt' :
+      opencode ? (!ocReady(t) ? 'Choose a validated OpenCode Manager first' : "Stop the Manager's current turn now") :
       !registered(t) ? 'Choose a Manager first' : !writable(t) ? 'Nothing to interrupt: the Manager is not running' :
       !working ? 'Nothing to interrupt: the Manager is idle' : "Stop the Manager's current turn now");
   }
@@ -1649,11 +2314,12 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneInterrupt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The composer menu's no-confirm emergency Interrupt: fresh state and exact selected Manager/generation, one saved native control intent, existing receipt polling (replied is acknowledged, not background settlement), timestamped status and normal refresh. Never reconnects/closes a session or changes the draft; Send stays independent.,
+  //   comment=The composer menu's no-confirm emergency Interrupt for a Claude Manager: fresh state and exact selected Manager/generation, one saved native control intent, existing receipt polling (replied is acknowledged, not background settlement), timestamped status and normal refresh. Never reconnects/closes a session or changes the draft; Send stays independent. A selected OpenCode Manager takes phoneInterruptOpenCode instead (one native interrupt, no idle gate).,
   // ]
   async function phoneInterrupt() {
     setMoreMenu(false);
     const t=state.target && {...state.target}, revision=state.selectionRevision;
+    if (backendOf(t) === 'opencode') return phoneInterruptOpenCode(t);
     if (state.viewing || !registered(t)) return notice('Choose a Manager to interrupt.');
     if (state.interruptSending) return;
     const previous=pendingControl(t,'interrupt');
@@ -1688,11 +2354,62 @@ const phoneManager = (() => {
       void Promise.all([observeState(),phoneReadChat()]);
     }
   }
+  // @beacon[
+  //   id=opc-pane@phoneInterruptOpenCode,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The composer menu's no-confirm Interrupt for a validated OpenCode Manager: a fresh GET-only authority/witness read, one saved control intent (operation interrupt, no model), ONE native interrupt request and then only receipt queries of that same operation; there is no idle-only gate, no retry and no reconnect, the draft and Send stay independent, and an uncertain reply is never repeated against a later turn.,
+  // ]
+  async function phoneInterruptOpenCode(t) {
+    if (state.interruptSending) return;
+    const revision=state.selectionRevision, epoch=state.selectionEpoch, selected=state.selected,
+      witnessBefore=state.target?.witness, sid=t.sessionId || mid(t);
+    const previous=ocPendingControl(t,'interrupt');
+    if (previous) { notice(ocControlNote(previous),ocControlError(previous)); void pollOcControls(); return; }
+    state.interruptSending=true; renderInterrupt();
+    try {
+      if (!ocApi) throw new Error('OpenCode Manager support is not loaded');
+      const data=await ocApi.request('manager?'+new URLSearchParams({id:sid}));
+      if (state.viewing || revision !== state.selectionRevision || epoch !== state.selectionEpoch || selected !== state.selected || mid(state.target) !== sid)
+        throw new Error('selected Manager changed; Interrupt not submitted');
+      if (!ocApi.valid(data.target) || data.target.sessionId !== sid) throw new Error('OpenCode Manager authority missing');
+      if (witnessBefore && data.target.witness !== witnessBefore)
+        throw new Error('OpenCode Manager creation/directory witness changed; Interrupt not submitted');
+      state.target={...state.target,...data,backend:'opencode',sessionId:sid,target:undefined,witness:data.target.witness,
+        busy:typeof data.busy === 'boolean' ? data.busy : null,busyAt:Number.isFinite(data.observedAt) ? data.observedAt*1000 : Date.now(),
+        context:data.context || null};
+      delete state.target.target;
+      renderState(data);
+      const local={page:state.page,selectionRevision:revision,draftRevision:state.draftRevision,selected,
+        selectionEpoch:epoch,backend:'opencode',sessionId:sid,witness:data.target.witness};
+      const rec=await ocApi.begin('control',{target:{backend:'opencode',sessionId:sid,witness:data.target.witness},operation:'interrupt',model:null},local);
+      if (revision !== state.selectionRevision || epoch !== state.selectionEpoch || selected !== state.selected ||
+          (witnessBefore && state.target?.witness !== data.target.witness)) {
+        ocApi.release(rec);
+        return notice('Manager changed before the Interrupt was sent; not submitted.',true);
+      }
+      const out=await ocApi.execute(rec);
+      const note=ocControlNote(out);
+      notice(note,ocControlError(out));
+      if (ocControlSettled(out)) { try { ocApi.save({...out,handledOutcome:true,note}); } catch (_) {} }
+      state.ocControlNext.set(out.operationId,Date.now()+CONTROL_POLL_MS);
+    } catch (e) {
+      notice('Interrupt not submitted: '+e.message,true);
+      if (RESYNC.has(e.code)) state.nextList=0;
+    } finally {
+      state.interruptSending=false; renderInterrupt();
+      void Promise.all([observeState(),phoneReadChat()]);
+    }
+  }
   function phoneOpenTune(executionId) {
-    if (!state.managers.some(t=>t.executionId === executionId)) return;
+    const row=state.managers.find(t=>mid(t) === executionId); if (!row) return;
     setMoreMenu(false); setNewForm(false); $('draft').blur();
-    if (state.tune?.executionId !== executionId)
-      state.tune={executionId,data:null,error:false,readError:null,pick:{model:null,effort:null},picked:{model:false,effort:false},next:0,reading:false,busy:false,status:''};
+    const backend=backendOf(row);
+    if (state.tune?.executionId !== executionId || state.tune?.backend !== backend)
+      state.tune={executionId,backend,data:null,error:false,readError:null,
+        pick:backend === 'opencode' ? {model:null,variant:null} : {model:null,effort:null},
+        picked:backend === 'opencode' ? {model:false,variant:false} : {model:false,effort:false},
+        models:[],next:0,reading:false,busy:false,status:''};
     $('tune').hidden=false; document.body.classList.add('m-tune-open');
     renderTune(); void readTune();
   }
@@ -1700,6 +2417,7 @@ const phoneManager = (() => {
   async function readTune() {
     const tune=state.tune, row=tuneRow(tune);
     if (!tune || !row || tune.reading || Date.now() < tune.next) return;
+    if (tune.backend === 'opencode') return readOcTune(tune);
     tune.reading=true;
     try {
       const data=envelope(await request('/api/claude/state?'+query(row)),row);
@@ -1730,6 +2448,9 @@ const phoneManager = (() => {
   }
   function renderTune() {
     const tune=state.tune; if (!tune) return;
+    if (tune.backend === 'opencode') return renderOcTune();
+    const ocBox=$('tune-oc'); if (ocBox) ocBox.hidden=true;
+    $('tune-efforts').hidden=false; $('tune-model-box').hidden=false; $('tune-effort-label').hidden=false;
     // Untouched choices follow the readback first, so the plan below compares the current picks.
     const follow=tunePlan(tune).now;
     for (const key of ['model','effort']) if (!tune.picked[key] && follow[key]) tune.pick[key]=follow[key];
@@ -1791,10 +2512,11 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneApplyTune,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The sheet's Apply: the changed model and/or thinking as the desktop's set_model / apply_effort controls (model first; thinking only once the model is verified applied), each after a fresh not-busy state read with its requestId saved before the POST; the sheet reports applied only from the host's readback, pending ones are polled by receipt.,
+  //   comment=The sheet's Apply for a Claude Manager: the changed model and/or thinking as the desktop's set_model / apply_effort controls (model first; thinking only once the model is verified applied), each after a fresh not-busy state read with its requestId saved before the POST; the sheet reports applied only from the host's readback, pending ones are polled by receipt. An OpenCode sheet takes applyOcTune (one catalog model+variant intent, no busy refusal).,
   // ]
   async function phoneApplyTune() {
     const tune=state.tune; if (!tune || tune.busy) return;
+    if (tune.backend === 'opencode') return applyOcTune();
     const plan=tunePlan(tune); if (plan.block || !plan.changes.length) return;
     tune.busy=true; tune.status='Applying '+plan.changes.map(c=>c.operation === 'set_model' ? 'model '+modelName(c.value) : 'thinking '+c.value).join(', then ')+'…'; tune.error=false;
     renderTune();
@@ -1833,16 +2555,85 @@ const phoneManager = (() => {
   // reply checks, the same lost-reply rule. The new Manager is selected in the chip row as soon as
   // the list carries it, before it has any message; the first Send waits for it to be ready.
   const LAUNCH_MS=150000, LAUNCH_WATCH_MS=10*60*1000;
+  const ocLaunch={models:[],agents:[],agent:'manager',mcp:null,loaded:false,reading:false,error:null};
   function newStatus(value, error=false) { notice(value,error,'new-status'); }
-  function newChoice() { text($('new-choice'),($('new-model').value.trim() || 'claude-opus-5-5')+' · '+($('new-effort').value || 'high')); }
+  function newRuntime() { return $('new-runtime')?.value === 'opencode' ? 'opencode' : 'claude'; }
+  function ocLaunchModel() {
+    const raw=$('new-oc-model')?.value, i=Number(raw);
+    return raw !== '' && raw != null && Number.isInteger(i) ? ocLaunch.models[i] || null : null;
+  }
+  function newRef() {
+    const model=ocLaunchModel(); if (!model) return null;
+    const variant=$('new-oc-variant')?.value || '';
+    return {providerID:model.providerID,id:model.id,...(variant ? {variant} : {})};
+  }
+  function newChoice() {
+    if (newRuntime() === 'opencode') {
+      text($('new-choice'), ($('new-agent')?.value || ocLaunch.agent || 'manager')+' · '+(newRef() ? ocName(newRef()) : 'choose a model'));
+      return;
+    }
+    text($('new-choice'),($('new-model').value.trim() || 'claude-opus-5-5')+' · '+($('new-effort').value || 'high'));
+  }
+  // Runtime choice: the native Claude form fields or the real OpenCode catalog/persona fields, one at a time.
+  function showRuntimePanels() {
+    const open=newRuntime() === 'opencode';
+    $('new-claude-fields').hidden=open; $('new-oc-fields').hidden=!open;
+    if (open && !ocLaunch.loaded && !ocLaunch.reading) void loadOcLaunchDefaults();
+    if (state.launch) renderNewManager();
+    newChoice();
+  }
+  function fillOcLaunchVariants() {
+    const select=$('new-oc-variant'), model=ocLaunchModel(), variants=model ? Object.keys(model.variants || {}) : [], previous=select.value;
+    select.replaceChildren(element('option','model default'));
+    select.firstChild.value='';
+    for (const v of variants) { const option=element('option',v); option.value=v; select.append(option); }
+    select.value=variants.includes(previous) ? previous : variants.includes('medium') ? 'medium' : variants[0] || '';
+    newChoice();
+  }
+  async function loadOcLaunchDefaults() {
+    if (!ocApi || ocLaunch.reading || ocLaunch.loaded) return;
+    ocLaunch.reading=true;
+    try {
+      const data=await ocApi.request('launch-defaults');
+      ocLaunch.models=Array.isArray(data.models) ? data.models.filter(m=>m && m.providerID && m.id) : [];
+      ocLaunch.agents=Array.isArray(data.agents) ? data.agents.filter(a=>typeof a === 'string') : [];
+      ocLaunch.agent=typeof data.agent === 'string' ? data.agent : 'manager';
+      ocLaunch.mcp=Array.isArray(data.mcp) ? data.mcp : data.mcp || null;
+      ocLaunch.loaded=true; ocLaunch.error=null;
+      const agent=$('new-agent'), previousAgent=agent.value;
+      agent.replaceChildren();
+      for (const name of (ocLaunch.agents.length ? ocLaunch.agents : ['manager','manager-gpt'])) { const option=element('option',name); option.value=name; agent.append(option); }
+      agent.value=ocLaunch.agents.includes(previousAgent) ? previousAgent : ocLaunch.agent;
+      const model=$('new-oc-model');
+      model.replaceChildren();
+      for (const [i,m] of ocLaunch.models.entries()) {
+        const option=element('option',(m.name || m.id)+(m.providerID ? ' · '+m.providerID : ''));
+        option.value=String(i); model.append(option);
+      }
+      if (!ocLaunch.models.length) { const option=element('option','No catalog model available'); option.value=''; model.append(option); }
+      fillOcLaunchVariants();
+      const mcp=$('new-mcp');
+      text(mcp,ocLaunch.mcp === null ? 'MCP state was not reported for this workspace; it is information only.' :
+        ocLaunch.mcp.length ? 'MCP: '+ocLaunch.mcp.map(r=>r.name+(r.status ? ' ('+r.status+')' : '')).join(', ')+' · tools connect on its first turn in this folder.' :
+        'No MCP servers are configured for this workspace.');
+    } catch (e) {
+      ocLaunch.error=e.message;
+      newChoice();
+      if (newRuntime() === 'opencode') newStatus('OpenCode launch defaults unavailable: '+e.message+' · type and Start remain yours; nothing is sent.',true);
+    } finally { ocLaunch.reading=false; }
+  }
   function setNewForm(open) { $('new-form').hidden=!open; $('new').setAttribute('aria-expanded',String(open)); }
   function renderNewManager() {
-    const launching=state.launch?.phase === 'launching';
-    $('new-start').disabled=launching; text($('new-start'),launching ? 'Starting…' : 'Start');
+    const launching=state.launch?.phase === 'launching' &&
+      (state.launch.runtime === 'opencode' ? newRuntime() === 'opencode' : newRuntime() === 'claude');
+    // Native Claude keeps its original rule: only an in-flight native launch disables Start. An unresolved OC launch
+    // holds Start only while the OpenCode runtime is the one shown; switching to Claude is never held by it.
+    const ocHeld=state.launch?.runtime === 'opencode' && newRuntime() === 'opencode';
+    $('new-start').disabled=launching || ocHeld; text($('new-start'),launching ? 'Starting…' : 'Start');
     $('new').dataset.busy=String(!!state.launch);
   }
   async function phoneOpenNewManager() {
-    setMoreMenu(false); setNewForm(true);
+    setMoreMenu(false); setNewForm(true); showRuntimePanels();
     if (state.launch) return; // its own status line is already saying how the launch goes
     newStatus('A fresh conversation with today’s Manager prompt. '+(state.target ? state.target.title+' keeps running untouched; ' : '')+'nothing is sent.');
     try {
@@ -1860,7 +2651,8 @@ const phoneManager = (() => {
   //   comment=Phone ＋ New Manager Start: the desktop's exact POST /api/claude/launch-manager with a browser-allocated UUID (a repeat or lost reply answers the first launch, never a second conversation) and its reply checks; the current Manager and the draft are untouched, and the list then adopts the new Manager.,
   // ]
   async function phoneLaunchManager() {
-    if (state.launch?.phase === 'launching') return;
+    if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return;
+    if (newRuntime() === 'opencode') return phoneLaunchOpenCode();
     // Free entry: any model the host's own launch rule accepts (a new release needs no phone change).
     const name=$('new-name').value.trim(), model=$('new-model').value.trim() || 'claude-opus-5-5', effort=$('new-effort').value || 'high';
     if (!name) return newStatus('Type a name first, e.g. Manager-Session-183.',true);
@@ -1887,6 +2679,128 @@ const phoneManager = (() => {
     renderNewManager();
     if (launch.phase === 'waiting') { state.nextList=0; await phoneLoadManagers(); }
   }
+  // @beacon[
+  //   id=opc-pane@phoneLaunchOpenCodeManager,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=＋ New Manager on OpenCode: the chosen real-catalog model + variant and installed persona, with the workspace's MCP state as information only. The caller create id and exact intent are persisted by the shared journal before one execute request; a lost reply or reload polls that same native ses_ id (never a second create), the form closes only on the created receipt, and the new Manager is selected with no opening turn. The current Manager and draft stay untouched.,
+  // ]
+  async function phoneLaunchOpenCode() {
+    // A native launch in flight owns the one launch slot; an OpenCode launch owns it only while still launching. A
+    // Claude runtime is free to start even if an OpenCode launch is unresolved (it is never held by that).
+    if (state.launch && state.launch.runtime !== 'opencode') return;
+    if (state.launch?.runtime === 'opencode') { if (state.launch.phase !== 'launching') await adoptOcLaunched(); return; }
+    if (!ocApi) return newStatus('OpenCode Manager support is not loaded on this page; reload it. Nothing was started.',true);
+    const name=$('new-name').value.trim(), agent=$('new-agent').value || 'manager', ref=newRef();
+    if (!name) return newStatus('Type a name first, e.g. Manager-Session-183.',true);
+    if (!ref) return newStatus('Choose an available model from the catalog first; nothing is started.',true);
+    $('new-name').blur();
+    const launch={runtime:'opencode',name,agent,model:ref,phase:'launching',started:Date.now(),
+      selectionRevision:state.selectionRevision,selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,selected:state.selected,page:state.page,
+      operationId:null,nativeId:null,record:null,polling:false};
+    state.launch=launch; renderNewManager();
+    newStatus('Starting '+name+' · OpenCode · '+agent+' · '+ocName(ref)+'. No opening turn is sent.'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
+    let pendingLaunch=null;
+    try {
+      const record=await ocApi.begin('launch',{name,agent,model:ref},{
+        page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,selected:state.selected,
+        selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,backend:'opencode',sessionId:null});
+      pendingLaunch={...launch,operationId:record.operationId,nativeId:record.nativeId,record,phase:'waiting'};
+      if (state.launch === launch) state.launch=pendingLaunch;
+      renderNewManager();
+      const executed=await ocApi.execute(record);
+      if (state.launch !== pendingLaunch) {
+        ocApi.save({...executed,handledLaunch:true,note:'New Manager intent retained; a newer launch owns selection.'}); return;
+      }
+      state.launch={...state.launch,record:executed}; renderNewManager();
+      if (executed.receipt?.state === 'created') return adoptOpenCodeLaunch(executed);
+      if (['failed','conflict'].includes(executed.receipt?.state)) {
+        state.launch=null; renderNewManager();
+        return newStatus('New Manager not started: '+(executed.receipt?.detail || executed.receipt?.state)+' · nothing changed; your draft and current Manager are kept.',true);
+      }
+      newStatus('Launch intent saved; the same operation is checked for its created receipt — never a second conversation.');
+    } catch (e) {
+      if (state.launch === launch || state.launch === pendingLaunch) state.launch=null; renderNewManager();
+      notice('New Manager not started: '+e.message+' · saved intents are query-only; your draft and current Manager are kept.',true);
+    }
+  }
+  async function adoptOpenCodeLaunch(record) {
+    if (state.launch?.operationId && record?.operationId && state.launch.operationId !== record.operationId) return;
+    const launch=state.launch || {}, sid=record?.nativeId, target=record?.receipt?.target;
+    if (!ocApi.valid(target) || target.sessionId !== sid) return notice('The launch answered a session whose exact identity did not verify; nothing selected. This intent is checked, never created again.',true);
+    // Another tab's persisted selection epoch/target is authority too: never adopt into a selection this tab has not
+    // seen (the same page can have two open phone tabs).
+    const storedEpoch=Math.max(0,parseInt(read(KEYS.selectionEpoch) || '0',10) || 0), storedTarget=read(KEYS.target);
+    if (storedEpoch !== state.selectionEpoch || (storedTarget && storedTarget !== state.selected) ||
+        (launch.selectionMarker && (launch.selectionMarker !== state.selectionMarker || read(KEYS.selectionMarker) !== launch.selectionMarker))) {
+      state.launch=null; renderNewManager();
+      try { ocApi.save({...record,handledLaunch:true,note:'Another tab changed the selection; not adopted.'}); } catch (_) {}
+      return notice(launch.name+' started ('+sid+'); it was not selected because another tab changed the selection.');
+    }
+    const chosen=state.selected, revision=state.selectionRevision, epoch=state.selectionEpoch;
+    const sameTarget=launch.selected === chosen;
+    const sameRevision=launch.selectionRevision == null || launch.selectionRevision === revision;
+    const sameEpoch=!Number.isSafeInteger(launch.selectionEpoch) || launch.selectionEpoch === epoch;
+    state.launch=null; renderNewManager(); $('new-name').value='';
+    if (!sameTarget || !sameRevision || !sameEpoch) {
+      try { ocApi.save({...record,handledLaunch:true,note:'Another Manager/selection was chosen; not adopted.'}); } catch (_) {}
+      return notice(launch.name+' started ('+sid+'); it was not selected because you chose another Manager.');
+    }
+    try { ocApi.save({...record,handledLaunch:true,note:'Selected after an exact created receipt'}); } catch (_) {}
+    let row=await revalidateOpenCodeManager(sid);
+    if (!row) row={id:sid,backend:'opencode',sessionId:sid,kind:'manager',manager:true,role:'Manager',title:launch.name,
+      agent:launch.agent,model:launch.model,witness:target.witness,busy:false};
+    if (state.selectionEpoch !== epoch || state.selectionRevision !== revision || state.selected !== chosen ||
+        (launch.selectionMarker && read(KEYS.selectionMarker) !== launch.selectionMarker)) {
+      try { ocApi.save({...record,handledLaunch:true,note:'Selection changed during identity revalidation; not adopted.'}); } catch (_) {}
+      return notice(launch.name+' started ('+sid+'); it was not selected because the Manager choice changed during validation.');
+    }
+    if (!state.managers.some(t=>mid(t) === sid)) state.managers=[...state.managers,row].sort((a,b)=>createdMs(b)-createdMs(a) || String(mid(a)).localeCompare(String(mid(b))));
+    newStatus(''); setNewForm(false); renderList();
+    await selectManager(sid);
+    notice(launch.name+' is selected · no opening turn was sent.');
+  }
+  async function adoptOcLaunched() {
+    const launch=state.launch;
+    if (!launch || launch.runtime !== 'opencode' || launch.phase === 'launching' || launch.polling) return;
+    launch.polling=true;
+    try {
+      const record=launch.record || ocEntries('launch').find(r=>r.operationId === launch.operationId);
+      if (!record) return;
+      const out=await ocApi.poll(record);
+      launch.record=out;
+      if (out.receipt?.state === 'created') await adoptOpenCodeLaunch(out);
+      else if (['failed','conflict'].includes(out.receipt?.state)) {
+        state.launch=null; renderNewManager();
+        newStatus('New Manager not started: '+(out.receipt?.detail || out.receipt?.state)+' · nothing changed.',true);
+      }
+    } finally { launch.polling=false; }
+  }
+  // @beacon[
+  //   id=opc-pane@restoreOpenCodeLaunch,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A launch persisted before a reload is adopted by polling its same native ses_ id only when the user did not choose another Manager since; an unresolved intent is never re-created, never pointed at a different session and its original record is retained.,
+  // ]
+  // A launch persisted before a reload: poll/adopt the same native ses_ id only when the user did not choose another
+  // Manager since; an unresolved intent is never re-created and never URLs a different session.
+  function restoreOpenCodeLaunch() {
+    if (!ocApi) return;
+    try {
+      const records=ocApi.entries('launch').filter(r=>!r.handledLaunch && !['failed','conflict'].includes(r.receipt?.state));
+      const rec=records.at(-1); if (!rec) return;
+      const sameEpoch=(!Number.isSafeInteger(rec.selectionEpoch) || rec.selectionEpoch === state.selectionEpoch) &&
+        (!rec.selectionMarker || rec.selectionMarker === state.selectionMarker);
+      if (!sameEpoch || (rec.selected ?? null) !== (state.selected ?? null)) {
+        ocApi.save({...rec,handledLaunch:true,note:'Another Manager/selection was chosen; this launch was not adopted after reload.'});
+        return;
+      }
+      state.launch={runtime:'opencode',name:rec.intent?.name,agent:rec.intent?.agent,model:rec.intent?.model,phase:'waiting',
+        started:rec.createdAt,selectionRevision:null,selectionEpoch:rec.selectionEpoch ?? null,selectionMarker:rec.selectionMarker ?? null,selected:rec.selected ?? null,page:rec.page,
+        operationId:rec.operationId,nativeId:rec.nativeId,record:rec,polling:false};
+    } catch (_) { /* renderJournals shows an unreadable record */ }
+  }
+
   // @beacon[
   //   id=opc-pane@phoneAdoptLaunched,
   //   slice_labels=opc-pane,
@@ -1918,7 +2832,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefineView,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone Refine-context View (⋯ → What Refine sends): a full-screen sheet drawn by the shared refine-view.js over this Manager's context read exactly as Refine reads it, with the draft before/after the selection, or the Full prompt from refineRequest; opens at the end, sends nothing.,
+  //   comment=The phone Refine-context View (⋯ → What Refine sends): a full-screen sheet drawn by the shared refine-view.js over this Manager's context read exactly as Refine reads it (whole/budgeted guarded prose for either backend), or the same full prompt with no history under an explicit no-context choice; a failed read shows why and offers no prompt; opens at the end and sends nothing.,
   // ]
   async function phoneRefineView() {
     setMoreMenu(false);
@@ -1927,22 +2841,24 @@ const phoneManager = (() => {
     $('refine-sheet').hidden=false; document.body.classList.add('m-sheet-open'); box.blur(); // reading, not typing
     text($('rv-for'),t?.title || '');
     const label=$('provider').querySelector('option[value="'+p+'"]')?.textContent || p;
-    const paint=(ctx, note)=>{
+    const paint=(ctx, note, omitted=false)=>{
       if (seq !== state.refineViewSeq) return; // closed, or opened again meanwhile
       let built=null, failure='';
       try { built=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : []); } catch (e) { failure='Refine would stop here: '+e.message; }
       opcRefineView.render($('rv-body'),{mode:state.refineViewMode,history:ctx ? ctx.text : null,historyNote:note,
         historyDetail:Number.isSafeInteger(ctx?.turns) ? ctx.turns+' prose turns' : '',usingSelection:passage.usingSelection,
         draftBefore:built ? built.draftBefore : passage.original.slice(0,passage.start),draftAfter:built ? built.draftAfter : passage.original.slice(passage.end),
-        // Refine never runs without this Manager's context, so without it there is no prompt to show.
-        request:ctx ? built : null,promptNote:ctx ? failure : note,
+        // An explicit no-context Refine still has a full prompt to show; a failed read does not run at all.
+        request:(ctx || omitted) ? built : null,promptNote:(ctx || omitted) ? failure : note,
         promptDetail:label+' · '+model(p)+' · thinking '+setting('refine_think_level','medium')+(passage.transcription.trim() ? '' : ' · nothing to refine yet')},
         {onMode:mode=>{state.refineViewMode=mode;}});
     };
-    if (!registered(t)) return paint(null,'Choose a Manager: Refine reads its conversation as context.');
+    if (noContext()) return paint(null,'Conversation context omitted by explicit choice; Close returns to the same draft.',true);
+    if (!registered(t) && !ocReady(t)) return paint(null,'Choose a validated Manager: Refine reads its conversation as context.');
+    if (backendOf(t) === 'opencode' && !ocReady(t)) return paint(null,'This OpenCode Manager is not validated yet; close and open this view to read again.');
     paint(null,'Reading this Manager’s context…');
     try { paint(await refineContext(t,revision)); }
-    catch (e) { paint(null,'Context not read: '+e.message+'. Refine does not run without it; close and open this view to read again.'); }
+    catch (e) { paint(null,'Context not read: '+e.message+'. Refine does not run without it; close and open this view to read again, or choose Refine without conversation context in Refine setup.'); }
   }
   // Context view: the desktop's context gauge for each live Manager (and the selected one), and
   // Dan's subscription allotments from the pane's cached `oc.sh usage --json` reading.
@@ -1950,8 +2866,14 @@ const phoneManager = (() => {
   // Tokens as the desktop's context line reads them: 294246 -> 294K, 1000000 -> 1M.
   const tokenCount=value => value >= 1000000 ? (Math.round(value/100000)/10)+'M' : value >= 1000 ? Math.round(value/1000)+'K' : String(value);
   function contextRows() {
-    return state.managers.filter(t=>t.executionId === state.selected || !['sleeping','ended'].includes(t.lifecycle))
+    return state.managers.filter(t=>backendOf(t) === 'claude' && (t.executionId === state.selected || !['sleeping','ended'].includes(t.lifecycle)))
       .sort((a,b)=>Number(b.executionId === state.selected)-Number(a.executionId === state.selected));
+  }
+  // OpenCode Managers have their own measured native readout (newest assistant call's input + cache + output +
+  // reasoning), kept in its own section and never mixed with Claude's gauge or the account allotments.
+  function ocContextRows() {
+    return state.managers.filter(t=>backendOf(t) === 'opencode' && OC_SID.test(t.sessionId || ''))
+      .sort((a,b)=>Number(b.sessionId === state.selected)-Number(a.sessionId === state.selected));
   }
   // The desktop gauge's rule: keep the last measured figure for the conversation; a newer
   // unknown read keeps its reason beside it, never a guess.
@@ -1964,7 +2886,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadContexts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Context view: reads each live (or selected) Manager's desktop contextReadout every 10 s from an exact-execution events page that starts past the last row (no rows, the same figure the desktop gauge shows); the open chat's own pages feed it too.,
+  //   comment=Context view: reads each live (or selected) Claude Manager's desktop contextReadout every 10 s from an exact-execution events page that starts past the last row (no rows, the same figure the desktop gauge shows), and each OpenCode Manager's own measured native context from GET /api/opencode/manager in a separate section; the open chat's own pages feed Claude's figure too, and an OpenCode unknown stays unknown without ever blocking Send.,
   // ]
   async function phoneReadContexts() {
     const now=Date.now();
@@ -1980,6 +2902,19 @@ const phoneManager = (() => {
         state.contexts.set(t.executionId,{last:state.contexts.get(t.executionId)?.last || null,newest:{state:'unavailable',reason:e.message}});
         if (RESYNC.has(e.code)) state.nextList=0; // reissued handles arrive with the next Manager list
       } finally { state.contextBusy.delete(t.executionId); state.contextNext.set(t.executionId,Date.now()+CONTEXT_MS); }
+    }));
+    await Promise.all(ocContextRows().map(async t=>{
+      const key='oc:'+t.sessionId;
+      if (!ocApi || state.contextBusy.has(key) || now < (state.ocContextNext.get(key) || 0)) return;
+      state.contextBusy.add(key);
+      try {
+        const data=await ocApi.request('manager?'+new URLSearchParams({id:t.sessionId}));
+        if (!ocApi.valid(data.target) || data.target.sessionId !== t.sessionId) throw new Error('context identity mismatch');
+        state.ocContexts.set(t.sessionId,{context:data.context || null,title:data.title,model:data.model,readAt:Date.now()});
+      } catch (e) {
+        const old=state.ocContexts.get(t.sessionId) || {};
+        state.ocContexts.set(t.sessionId,{...old,error:e.message,readAt:Date.now()});
+      } finally { state.contextBusy.delete(key); state.ocContextNext.set(key,Date.now()+CONTEXT_MS); }
     }));
     renderContext();
   }
@@ -2102,6 +3037,31 @@ const phoneManager = (() => {
     }
     return nodes;
   }
+  // @beacon[
+  //   id=opc-pane@ocManagerMeter,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Context view's OpenCode Manager meter: the newest measured assistant call's input + cache read + cache write + output + reasoning against that model's window, with its basis and as-of time; unknown never becomes zero or a blocker, and it is a separate row from Claude's gauge and the account allotments.,
+  // ]
+  function ocManagerMeter(t) {
+    const known=state.ocContexts.get(t.sessionId), c=known?.context, selected=t.sessionId === state.selected;
+    const label=t.title || t.sessionId, err=known?.error;
+    if (!known) return meterNode({known:'false',label,selected,percent:'—',sub:'reading…'});
+    if (!c) return meterNode({known:'false',label,selected,percent:'—',
+      sub:err ? 'context read failed: '+String(err).slice(0,120) : 'no measured assistant call yet'});
+    const used=Number.isFinite(c.usedTokens) && c.usedTokens >= 0 ? c.usedTokens : null;
+    const window=Number.isFinite(c.window) && c.window > 0 ? c.window : null;
+    const share=used !== null && window ? Math.min(100,100*used/window) : null;
+    const at=Number.isFinite(c.measuredAt) && c.measuredAt > 0 ? ' · as of '+clockTime(c.measuredAt) : '';
+    const basis=typeof c.basis === 'string' && c.basis ? c.basis : 'newest assistant call';
+    return meterNode({known:used === null ? 'false' : window ? 'true' : 'tokens',fill:share,label,selected,
+      percent:share === null ? '—' : Math.round(share)+'%',
+      amount:used === null ? '—' : tokenCount(used)+' / '+(window ? tokenCount(window) : '?'),
+      sub:'OpenCode · '+basis, flag:err ? 'stale' : '',
+      title:'OpenCode context '+(used === null ? 'unknown' : used.toLocaleString('en-US')+' tokens')+
+        (window ? ' of '+window.toLocaleString('en-US')+(share !== null ? ' ('+share.toFixed(1)+'%)' : '') : ' · window unknown')+at+
+        (err ? ' · last read failed: '+String(err).slice(0,120) : '')});
+  }
   function managerMeter(t) {
     const known=state.contexts.get(t.executionId), r=known?.last, newest=known?.newest, selected=t.executionId === state.selected;
     const label=t.title || t.executionId, sleeping=t.lifecycle === 'sleeping' ? 'sleeping · ' : '';
@@ -2119,6 +3079,7 @@ const phoneManager = (() => {
   function renderContext() {
     if (state.view !== 'context') return;
     fillMeters($('context-managers'),contextRows().map(managerMeter));
+    const ocSection=$('context-opencode'); if (ocSection) fillMeters(ocSection,ocContextRows().map(ocManagerMeter));
     const u=state.usage, now=u ? u.now+(Date.now()-u.receivedAt)/1000 : Date.now()/1000;
     const chatgpt=u?.chatgpt, waiting=!u ? (state.usageError ? 'Allotments unavailable: '+state.usageError : 'Reading allotments…') : 'Reading allotments…';
     // Claude's account-labelled reader owns its own view, cache and meters; this read remains the
@@ -2176,7 +3137,7 @@ const phoneManager = (() => {
       // nothing until Dan chooses, and nothing at all while hidden.
       const frame=$('glimpse-frame'); if (!frame.getAttribute('src')) frame.src='/glimpse.html';
     } else if (view === 'context') {
-      state.contextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false); void poll();
+      state.contextNext.clear(); state.ocContextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false); void poll();
     } else { state.nextList=0; void poll(); }
   }
   function updatePhoneViewport() {
@@ -2472,15 +3433,24 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (no-confirm Interrupt of the selected Manager's current turn; What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (pending settings and Interrupt receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size.,
+  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (no-confirm Interrupt of the selected Manager's current turn; What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (pending settings and Interrupt receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size. It also wires the ＋ New Manager runtime switch and OpenCode catalog, the explicit no-context Refine choice, the OpenCode tune select/variants, and restores a lost launch's same session.,
   // ]
   async function phoneStart() {
     try {
       state.selected=read(KEYS.target);
-      const saved=JSON.parse(read(KEYS.draft) || 'null'); if (saved && typeof saved.text === 'string') $('draft').value=saved.text;
+      state.selectionEpoch=Math.max(0,parseInt(read(KEYS.selectionEpoch) || '0',10) || 0);
+      state.selectionMarker=read(KEYS.selectionMarker);
+      const saved=JSON.parse(read(KEYS.draft) || 'null');
+      if (saved && typeof saved.text === 'string') {
+        $('draft').value=saved.text;
+        state.draftRevision=Number.isSafeInteger(saved.draftRevision) ? saved.draftRevision : 0;
+        state.bootDraft={text:saved.text,owner:saved.target ?? saved.executionId ?? null,
+          ownerToken:saved.selectionToken ?? selectionToken(saved.target ?? saved.executionId ?? null),
+          draftRevision:state.draftRevision,selectionRevision:state.selectionRevision,selectionEpoch:state.selectionEpoch};
+      }
       $('original').value=read(KEYS.original) || '';
     } catch (e) { notice('Phone draft recovery unavailable: '+e.message,true); }
-    restoreJournals(); restoreControls(); showSetup(); fitDraft(); setMaximized(null);
+    restoreJournals(); restoreControls(); restoreOpenCodeLaunch(); showSetup(); fitDraft(); setMaximized(null);
     compactDraft.addEventListener('change',fitDraft);
     wirePasteSelection();
     $('paste').addEventListener('click',phonePaste);
@@ -2497,9 +3467,9 @@ const phoneManager = (() => {
     if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
-    $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend);
+    $('refine').addEventListener('click',paneActivity('refine',phoneRefine)); $('send').addEventListener('click',paneActivity('send',phoneSend));
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
-    $('interrupt').addEventListener('click',()=>void phoneInterrupt());
+    $('interrupt').addEventListener('click',paneActivity('control',phoneInterrupt));
     $('status-history').addEventListener('click',()=>setMoreMenu(false)); // status-toast.js opens the log without changing the draft
     $('recheck').addEventListener('click',()=>{setMoreMenu(false); void phoneRecheck();});
     $('refine-view').addEventListener('click',()=>void phoneRefineView());
@@ -2508,12 +3478,18 @@ const phoneManager = (() => {
     // The model/thinking sheet: a fresh touch outside it (not the hold's own lift) or Close dismisses it.
     $('tune-close').addEventListener('click',closeTune);
     $('tune-backdrop').addEventListener('pointerdown',event=>{event.preventDefault(); closeTune();});
-    $('tune-apply').addEventListener('click',()=>void phoneApplyTune());
+    $('tune-apply').addEventListener('click',paneActivity('control',phoneApplyTune));
     for (const [group,key] of [['tune-efforts','effort'],['tune-models','model']])
       $(group).addEventListener('click',event=>pickTune(key,event.target.closest?.('button')?.dataset.value));
+    $('tune-oc-model').addEventListener('change',()=>pickOcModel($('tune-oc-model').value));
+    $('tune-oc-variants').addEventListener('click',event=>pickOcVariant(event.target.closest?.('button')?.dataset.value));
     $('new').addEventListener('click',()=>$('new-form').hidden ? void phoneOpenNewManager() : setNewForm(false));
     $('new-close').addEventListener('click',()=>setNewForm(false));
-    $('new-form').addEventListener('submit',event=>{event.preventDefault(); void phoneLaunchManager();});
+    $('new-form').addEventListener('submit',event=>{event.preventDefault(); void paneActivity('launch',phoneLaunchManager)();});
+    $('new-runtime').addEventListener('change',()=>{showRuntimePanels();});
+    $('new-agent').addEventListener('change',()=>newChoice());
+    $('new-oc-model').addEventListener('change',()=>fillOcLaunchVariants());
+    $('new-oc-variant').addEventListener('change',()=>newChoice());
     for (const id of ['new-model','new-effort']) for (const kind of ['input','change'])
       $(id).addEventListener(kind,()=>{$(id).dataset.chosen='1'; newChoice();});
     // The menu closes on any tap outside it; Escape closes the menu, then the View, then New Manager.
@@ -2526,6 +3502,7 @@ const phoneManager = (() => {
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
     $('model').addEventListener('change',()=>saveSetting('refine_'+provider()+'_model',$('model').value.trim()));
     $('thinking').addEventListener('change',()=>saveSetting('refine_think_level',$('thinking').value));
+    $('no-context').addEventListener('change',()=>{saveSetting(KEYS.noContext,$('no-context').checked ? 'true' : 'false');state.refineAbort?.abort();});
     $('dictionary').addEventListener('change',()=>{
       try { const terms=JSON.parse($('dictionary').value); if (!Array.isArray(terms) || terms.some(t=>typeof t !== 'string')) throw new Error('expected an array of spellings');
         saveSetting('refine_dictionary',$('dictionary').value); notice('Dictionary saved.',false,'setup-status'); }
@@ -2560,10 +3537,12 @@ const phoneManager = (() => {
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
-    paste:phonePaste,refine:phoneRefine,send:phoneSend,interrupt:phoneInterrupt,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
-    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,
+    paste:phonePaste,refine:paneActivity('refine',phoneRefine),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
-    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,viewImmersive:phoneViewImmersive,state};
+    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,state,
+    // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
+    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs}};
 })();
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame
 // passes its own origin.

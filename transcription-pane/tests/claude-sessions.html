@@ -77,7 +77,7 @@
     check('standalone gives explicit integrated-panel instructions',el('target-status').textContent.includes('inside the pane you want to target'));
     frame.style.width='420px';await sleep(50);
     check('narrow page no horizontal widening',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
-    check('live Manager targeting is explained and no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('selecting a live Manager targets Send/Refine automatically'));
+    check('both Manager backends and reconnectable native targeting are explained, with no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('selecting a validated OpenCode Manager or live/reconnectable Claude Manager targets Send/Refine automatically'));
     check('all transport mocked no source errors',w.fixture.errors.length===0);
     w.fixture.data={...w.fixture.page([w.fixture.event(1)]),
       contextReadout:{state:'measured',occupancy_tokens:294246,window_tokens:null,measured_at:1792005183.797},

@@ -39,7 +39,7 @@
   <div id="pane-editor">
   <div id="editor-main">
   <section id="target-row" class="row">
-    <label for="backend-select">backend</label>
+    <label for="backend-select">surface</label>
     <select id="backend-select" aria-label="Conversation surface"><option value="opencode">OpenCode / CodeNomad (legacy)</option><option value="claude">Managers · Claude / OpenCode</option></select>
     <span class="label">→</span>
     <span id="target-pill" class="pill pill-none">no session</span>
@@ -222,8 +222,8 @@
   <div id="tool-column" aria-label="Selected tool call column"></div>
   </div>
   <div id="main-divider" class="column-divider" role="separator" tabindex="0" aria-label="Resize transcription control and conversation" aria-orientation="vertical"></div>
-  <aside id="claude-viewer" aria-label="Claude live sessions and history" hidden>
-    <iframe id="claude-sessions-frame" title="Claude sessions and live timeline" allow="fullscreen"></iframe>
+  <aside id="claude-viewer" aria-label="Manager conversations and history" hidden>
+    <iframe id="claude-sessions-frame" title="Manager sessions and live timeline" allow="fullscreen"></iframe>
   </aside>
   </div>
   <!-- OpenCode mode has no conversation column: View opens as a sheet over this pane (loaded on first use), with Close.

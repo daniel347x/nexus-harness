@@ -21,7 +21,7 @@
     <div id="m-scroll">
       <div id="m-app">
         <header id="m-top">
-          <h1 class="m-sr">Managers · Claude Code</h1>
+          <h1 class="m-sr">Managers</h1>
           <div id="m-views" role="group" aria-label="Phone views">
             <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
             <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
@@ -40,16 +40,27 @@
               <button id="m-chat-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize chat" title="Maximize chat"></button>
               <form id="m-new-form" aria-label="New Manager" hidden>
                 <div class="m-new-head"><strong>New Manager</strong><button id="m-new-close" type="button" class="m-small">Close</button></div>
+                <label for="m-new-runtime">Runtime</label>
+                <select id="m-new-runtime" title="Claude: the native Claude Code Manager. OpenCode: a first-class Manager on any real catalog model and its thinking levels."><option value="claude">Claude</option><option value="opencode">OpenCode</option></select>
                 <label for="m-new-name">Name</label>
                 <input id="m-new-name" type="text" maxlength="80" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="Manager-Session-NNN">
                 <details id="m-new-options">
                   <summary>Model and thinking · <span id="m-new-choice">claude-opus-5-5 · high</span></summary>
-                  <div class="m-new-fields">
+                  <div class="m-new-fields" id="m-new-claude-fields">
                     <label for="m-new-model">Model</label>
                     <input id="m-new-model" type="text" list="m-new-models" value="claude-opus-5-5" maxlength="128" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" title="Any Claude model the host accepts: claude-‹family›-N (e.g. claude-opus-5-5, or a newer release) or a family alias (opus, fable). Paid-context/provider routes are refused by the host.">
                     <datalist id="m-new-models"><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-haiku-5-5">Haiku 5.5</option></datalist>
                     <label for="m-new-effort">Thinking</label>
                     <select id="m-new-effort"><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option><option value="medium">medium</option><option value="low">low</option></select>
+                  </div>
+                  <div class="m-new-fields" id="m-new-oc-fields" hidden>
+                    <label for="m-new-agent">Manager persona</label>
+                    <select id="m-new-agent" title="The installed primary Manager persona this conversation runs as"><option value="manager">manager</option><option value="manager-gpt">manager-gpt</option></select>
+                    <label for="m-new-oc-model">Model (this workspace's real catalog)</label>
+                    <select id="m-new-oc-model"><option value="">Reading the catalog…</option></select>
+                    <label for="m-new-oc-variant">Thinking</label>
+                    <select id="m-new-oc-variant"><option value="">model default</option></select>
+                    <div id="m-new-mcp" class="m-new-hint"></div>
                   </div>
                 </details>
                 <button id="m-new-start" type="submit">Start</button>
@@ -119,6 +130,8 @@
           </div>
           <h2 class="m-section">Manager context</h2>
           <div id="m-context-managers" class="m-meters"></div>
+          <h2 class="m-section">OpenCode Managers</h2>
+          <div id="m-context-opencode" class="m-meters"></div>
           <h2 class="m-section">ChatGPT <span id="m-chatgpt-plan" class="m-plan"></span></h2>
           <div id="m-chatgpt" class="m-meters"></div>
           <h2 class="m-section">Banked resets</h2>
@@ -141,6 +154,8 @@
           <label for="m-key">API key</label><input id="m-key" type="password" autocomplete="off">
           <label for="m-model">Refine model</label><input id="m-model" type="text" autocapitalize="none" spellcheck="false">
           <label for="m-thinking">Thinking</label><select id="m-thinking"><option>low</option><option selected>medium</option><option>high</option><option>xhigh</option><option>max</option></select>
+          <label class="m-check" for="m-no-context"><input id="m-no-context" type="checkbox"> Refine without conversation context</label>
+          <p class="m-new-hint">On: Refine sends only the passage and your dictionary; What Refine sends still shows the full prompt, with no history.</p>
           <label for="m-dictionary">Dictionary (JSON array of spellings)</label><textarea id="m-dictionary" rows="3" spellcheck="false"></textarea>
           <label for="m-import">Import settings JSON (contains your API key)</label><textarea id="m-import" rows="3" autocapitalize="none" spellcheck="false" placeholder="Paste the PC export; leaving this field imports it"></textarea>
           <div id="m-setup-status" role="status"></div>
@@ -170,8 +185,15 @@
         <div class="m-tune-head"><div><h2 id="m-tune-title">Model and thinking</h2><span id="m-tune-for"></span></div>
           <button id="m-tune-close" type="button" class="m-small">Close</button></div>
         <div id="m-tune-now" role="status"></div>
-        <div class="m-tune-label">Thinking</div>
+        <div class="m-tune-label" id="m-tune-effort-label">Thinking</div>
         <div id="m-tune-efforts" class="m-tune-choices" role="radiogroup" aria-label="Thinking level"><button type="button" role="radio" data-value="low">low</button><button type="button" role="radio" data-value="medium">medium</button><button type="button" role="radio" data-value="high">high</button><button type="button" role="radio" data-value="xhigh">xhigh</button><button type="button" role="radio" data-value="max">max</button></div>
+        <div id="m-tune-oc" hidden>
+          <label class="m-tune-label" for="m-tune-oc-model">Model · this workspace's real catalog</label>
+          <select id="m-tune-oc-model" aria-label="Model"></select>
+          <div class="m-tune-label">Thinking</div>
+          <div id="m-tune-oc-variants" class="m-tune-choices" role="radiogroup" aria-label="Thinking variant"></div>
+          <p id="m-tune-oc-variants-empty" class="m-tune-hint"></p>
+        </div>
         <details id="m-tune-model-box">
           <summary>Model · <span id="m-tune-model-name"></span></summary>
           <div id="m-tune-models" class="m-tune-choices" role="radiogroup" aria-label="Model"><button type="button" role="radio" data-value="claude-haiku-5-5">Haiku 5.5</button><button type="button" role="radio" data-value="claude-sonnet-5-5">Sonnet 5.5</button><button type="button" role="radio" data-value="claude-opus-5-5">Opus 5.5</button><button type="button" role="radio" data-value="claude-fable-5-1">Fable 5.1</button></div>
@@ -197,6 +219,7 @@
   <script src="/seen-latest.js"></script>
   <script src="/quota-halt.js"></script>
   <script src="/status-toast.js"></script>
+  <script src="/opencode-manager.js"></script>
   <script src="/m.js"></script>
   <script src="/account-switch.js"></script>
   <script src="/teams-break.js"></script>
