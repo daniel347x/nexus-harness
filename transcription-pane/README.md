@@ -2291,7 +2291,7 @@ and API* above), and keeps refreshing. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
 *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
 the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
-minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its limits, the same for every chip of a model family: top half the weekly window (crimson), bottom half the five-hour window (orange-red), fading in from 65% used to full at 95%; Claude Code chips from the Claude reading, OpenCode `openai/*` chips from the ChatGPT plan's, any other model none. It takes the Context view's own cached usage read only, so there is no shading until the Context view has read once this page load; the selected chip is the
+minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its limits, the same for every chip of a model family: top half the weekly window (crimson), bottom half the five-hour window (orange-red), fading in from 65% used to full at 95%; Claude Code chips from the Claude reading, OpenCode `openai/*` chips from the ChatGPT plan's, any other model none. It takes the same cached `GET /api/usage` reading the Context view uses: Chat reads it itself once on load and then every 90 s while the page is visible (`STRIP_USAGE_MS`; Context reads it every 15 s), one request per read and never one per chip, and never `refresh=1`. That costs no provider calls of its own: the pane's one shared cache per login (`ReadingCache`) lets an ordinary read start a provider read only once its reading is 2 minutes old, one at a time, and none inside a 429 backoff, and `oc_usage.py`'s cross-process snapshot, shared with `oc.sh usage`, gates it again. The selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
 conversation filling the middle, and the text box with its four buttons at the bottom. One scroll
 below, **Refine setup** and **Last original** share one row of toggles; each opens its panel below the row.
@@ -2472,12 +2472,14 @@ page container, not a sandbox. It follows ☀ at once, and reads nothing until y
 while hidden; meanwhile the phone page polls only Send receipts and controls, as for Programs. On a
 390 or 375 px phone all four tabs, **View** included, are in view at once.
 
-**Context** shows, one line each, the desktop's context gauge, percent and `current / allowed`
-(e.g. `412K / 1M`) for every live Manager and the selected one (marked), then Dan's
-subscription allotments: Claude Max's five-hour, weekly and Fable weekly windows (with Fable's
-share of the weekly total) and ChatGPT's windows and model availability (Astra), each with its
-percent and when it resets. ChatGPT's own account-labelled block also owns its viewed login's banked
-resets; the separate **Banked resets** section is Claude's active account. Each
+**Context** shows four sections, in this order. **Manager context**: one line each, the desktop's
+context gauge, percent and `current / allowed` (e.g. `412K / 1M`) for every live Claude Manager and
+the selected one (marked). Then Dan's subscription allotments, each window with its percent and when
+it resets: **Claude Max** (five-hour, weekly and Fable weekly windows, with Fable's share of the
+weekly total) and **ChatGPT** (its windows and model availability, Astra). Each provider's block
+carries its own banked resets at its bottom: Claude's are the active account's, followed by the
+allotment reading's age and its **Refresh**; ChatGPT's belong to its viewed login. Last, **OpenCode
+Managers**, each one's own measured context. Each
 reading's `reset_credits` (Anthropic's limit resets from `/api/oauth/usage?cedar_ember=1`, sent with
 Claude Code's CLI User-Agent, and GPT's `wham/rate-limit-reset-credits`) shows how many are available and one
 line each, soonest first, with its expiry in the phone's local time to the minute (`Thu 10-22

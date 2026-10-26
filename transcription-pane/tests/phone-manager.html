@@ -855,9 +855,13 @@
     const tabFacts=[views.map(n=>n.textContent).join('|')==='Chat|Programs|Context|View',w.innerWidth<=440,
       views.every(n=>n.getBoundingClientRect().left>=tabRow.left-1&&n.getBoundingClientRect().right<=tabRow.right+1),views.every(n=>n.scrollWidth<=n.clientWidth+1),
       views.every(n=>n.getBoundingClientRect().height>=26),el('glare').getBoundingClientRect().left>=tabRow.right,el('views').scrollWidth<=el('views').clientWidth+1,
-      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1,w.getComputedStyle(el('views')).overflowX==='auto',el('context').hidden&&phoneFixture.usageReads.length===0];
+      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1,w.getComputedStyle(el('views')).overflowX==='auto',el('context').hidden];
     check('four primary views beside the ☀ glare switch; on a 390 px phone all four in view, none squeezed below its word, no sideways page ['+views.map(n=>Math.round(n.getBoundingClientRect().width)).join(',')+' · '+tabFacts.map(Number).join('')+']',
       tabFacts.every(Boolean));
+    await settle('chat usage read',()=>phoneFixture.usageReads.length>=1);
+    check('Chat reads the same cached /api/usage for the chips\' quota shading without opening Context: never refresh=1, next read gated 90 s ahead ['+JSON.stringify(phoneFixture.usageReads)+']',
+      el('context').hidden&&phoneFixture.usageReads.every(s=>s==='')&&api.state.stripUsageNext>Date.now()&&api.state.stripUsageNext<=Date.now()+90000);
+    api.state.usageNext=0; // Chat's own read may be under 15 s old, and this fixture changes the reading before Context opens
     const iso=s=>new Date(phoneFixture.now+s*1000).toISOString(),nowSeconds=()=>phoneFixture.now/1000;
     phoneFixture.readouts[A.executionId]={state:'measured',occupancy_tokens:412345,window_tokens:1000000,measured_at:nowSeconds()-40};
     phoneFixture.readouts[B.executionId]={state:'measured',occupancy_tokens:5000,window_tokens:1000000,measured_at:nowSeconds()-9000};
@@ -893,6 +897,10 @@
       meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 2h 31m · ')&&
       meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 14h 0m · ')&&
       meters('claude')[2].querySelectorAll('.account-quota-reset')[1]?.textContent==='Up to 50% of weekly · 20% of weekly used');
+    const sectionOrder=[...el('context').querySelectorAll('.m-section')].map(h=>h.textContent).join('|');
+    check('Context sections run Manager context, Claude Max (its banked resets and reading foot inside), ChatGPT, OpenCode Managers ['+sectionOrder+']',
+      sectionOrder==='Manager context|Claude Max|ChatGPT|OpenCode Managers'&&el('account').contains(el('banked'))&&el('account').contains(el('usage-status'))&&
+      el('context').firstElementChild.nextElementSibling===el('context-managers'));
     {
       const root=el('account'),a=sel=>root.querySelector(sel),personal=a('[data-account="personal"]'),work=a('[data-account="work"]');
       const accountApi=w.OCAccounts.get(root),switcher=a('[data-account-switch]'),cancel=a('[data-account-cancel]');
@@ -1541,6 +1549,7 @@
       !phoneFixture.requests.some(([url])=>url.includes('3333333333')));
     // ---- Quota shading: from the existing usage reading only; top half weekly, bottom half five-hour, per model family.
     const usageBefore=phoneFixture.usage,shadeChip=()=>strip('05'),cs=node=>w.getComputedStyle(node);
+    api.state.stripUsageNext=Infinity; // only this block's explicit reads, never Chat's own cadence
     api.state.usage=null;await api.loadManagers();
     check('quota shading: no reading yet, no shading',!shadeChip().dataset.quota&&cs(shadeChip()).backgroundImage==='none');
     const shadeUsage=(claude,gpt)=>({...usageBefore,claude:{...usageBefore.claude,ok:true,stale:false,windows:claude},chatgpt:{...usageBefore.chatgpt,ok:true,stale:false,windows:gpt}});
@@ -1568,7 +1577,7 @@
     phoneFixture.usage=shadeUsage([{label:'five-hour',kind:'session',percent:99,resets_at:shadeAt(-60)},{label:'weekly',kind:'weekly_all',percent:70,resets_at:shadeAt(86400)}],[]);await api.readUsage(true);
     check('quota shading: a window that reset since the reading shades nothing; 70% weekly is a faint top',
       shadeChip().style.getPropertyValue('--quota-five')===''&&shadeChip().style.getPropertyValue('--quota-week')==='0.167');
-    phoneFixture.usage=usageBefore;await api.readUsage(true);
+    phoneFixture.usage=usageBefore;await api.readUsage(true);api.state.stripUsageNext=0;
     phoneFixture.rows.length=0;phoneFixture.rows.push(...rowsBefore);await api.loadManagers();
     check('strip cutoff: the fixture strip is back to its own Managers',!el('managers').querySelector('[data-execution-id^="cc-33333333"]'));
     // Emergency Interrupt lives in the existing composer menu, and uses the existing native-control journal/poller.
