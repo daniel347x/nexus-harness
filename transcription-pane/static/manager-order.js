@@ -77,6 +77,12 @@
     return list.filter((row, i) => row.open || row.keep || parsed[i]?.index === newest ||
       !(Number.isFinite(row.lastActive) && row.lastActive > 0) || row.lastActive >= since);
   }
+  // The short index a chip shows beside its gauge: the first numbered name's Manager-Session number plus any
+  // sub-session letter ('219', '219-a'), else null.
+  function index(...names) {
+    const p = parse(...names);
+    return p ? String(p.index) + (p.sub ? '-' + p.sub : '') : null;
+  }
   // A launch's first message: Dan's saved template (GET /api/claude/first-messages) with {N} (the name's
   // Manager-Session number as written), {letter} (its sub-session letter, '' for a primary) and {name} filled in; a
   // name without a number fills {N} with the whole name.
@@ -85,5 +91,5 @@
     const number = match ? match[1] : text, letter = match?.[2] ? match[2].toLowerCase() : '';
     return String(template ?? '').replace(/\{N\}/g, () => number).replace(/\{letter\}/g, () => letter).replace(/\{name\}/g, () => text);
   }
-  globalThis.opcManagerOrder = Object.freeze({parse, compare, nextSub, opening, recent, STRIP_DAYS});
+  globalThis.opcManagerOrder = Object.freeze({parse, compare, nextSub, opening, recent, index, STRIP_DAYS});
 })();

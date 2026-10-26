@@ -105,3 +105,11 @@ test('recent: a week of last activity, open and kept always, the newest primary 
   assert.deepEqual(plain(order.recent([],now)),[]);
   assert.deepEqual(order.recent([row('x','a4dfde44',20)],now).map(r=>r.id),[],'no numbered Manager: nothing is newest');
 });
+
+test('index: the number and sub-session letter a chip shows beside its gauge, from the first numbered name',()=>{
+  assert.equal(order.index('Manager-Session-219'),'219');
+  assert.equal(order.index('Manager-Session-219-a'),'219-a');
+  assert.equal(order.index(null,'Manager-Session-168 Anchor Dock instructions'),'168');
+  assert.equal(order.index('Claude Manager'),null);
+  assert.equal(order.index(),null);
+});

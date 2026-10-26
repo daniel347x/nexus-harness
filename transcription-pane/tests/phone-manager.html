@@ -1535,6 +1535,19 @@
     check('strip cutoff: older than a week and closed is gone; the newest primary and its sub-session, an open one and a recent closed one stay, in order ['+stripOrder+']',
       !strip('04')&&['01','02','03','05','06','07'].every(id=>strip(id))&&
       stripOrder==='01,02,03,05,06,07'&&api.state.managers.some(t=>t.executionId?.endsWith('3304')));
+    // The Manager-Session index right after the gauge, never elided at iPhone width (the frame is 390 px); the name elides.
+    const idxOf=chip=>chip?.querySelector('.m-index'),idxText=chip=>w.getComputedStyle(idxOf(chip),'::before').content;
+    const inside=chip=>{const c=chip.getBoundingClientRect(),i=idxOf(chip).getBoundingClientRect(),g=chip.querySelector('.m-dot').getBoundingClientRect();
+      return i.width>12&&i.left>=g.right&&i.right<=c.right-8&&i.left>=c.left;};
+    const plainChip=el('managers').querySelector('[data-execution-id="'+A.executionId+'"]');
+    check('strip index: 301 and 301-a show right after the gauge, whole, at iPhone width; the long name elides instead ['+
+      [w.innerWidth,idxText(strip('01')),idxText(strip('02')),Math.round(strip('02').getBoundingClientRect().width)].join(' / ')+']',
+      w.innerWidth<=390&&strip('01').dataset.index==='301'&&idxText(strip('01'))==='"301"'&&strip('02').dataset.index==='301-a'&&idxText(strip('02'))==='"301-a"'&&
+      inside(strip('01'))&&inside(strip('02'))&&idxOf(strip('02')).scrollWidth<=idxOf(strip('02')).clientWidth+1&&
+      strip('02').querySelector('.m-name').scrollWidth>strip('02').querySelector('.m-name').clientWidth&&
+      strip('02').getBoundingClientRect().width<w.innerWidth*.6&&strip('02').textContent==='Manager-Session-301-a'&&strip('02').title.startsWith('Manager-Session-301-a · '));
+    check('strip index: a name with no Manager-Session number keeps its name and shows no index',plainChip&&!plainChip.dataset.index&&
+      w.getComputedStyle(idxOf(plainChip)).display==='none'&&plainChip.querySelector('.m-name').textContent==='Newest Manager');
     check('strip gauge: an open Manager with a known share is the pie in a green ring ("live · 25% context")',gaugeOf('05').dataset.open==='true'&&gaugeOf('05').dataset.known==='true'&&
       gaugeOf('05').style.getPropertyValue('--gauge-fill')==='25.0'&&gaugeOf('05').title==='live · 25% context'&&strip('05').title.includes('live · 25% context')&&
       w.getComputedStyle(gaugeOf('05')).backgroundImage.includes('conic-gradient')&&Math.round(gaugeOf('05').getBoundingClientRect().width)===10);
