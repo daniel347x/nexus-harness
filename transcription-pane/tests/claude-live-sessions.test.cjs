@@ -698,6 +698,11 @@ test('role word first on line 1 and the script prefixes stripped; a name chosen 
   assert.equal(f.api.shortTitle('[ap:UHZREM]-001 ▸ seat · [ap:VRF26N]'),'[ap:VRF26N]');
   assert.equal(f.api.shortTitle('[ap:UF5GX3]-002 · QUICK PROGRAM · TEST'),'QUICK PROGRAM · TEST');
   assert.equal(f.api.shortTitle('▸ ⚡ quick worker · Throwaway'),'Throwaway');
+  // A Manager's fork (Claude --fork-self or the OpenCode fork route) keeps a 🍴 mark; nothing else gains one.
+  assert.equal(f.api.shortTitle('Manager-Session-219 ▸ ⚡ quick fork worker · [ap:JOB123] · fix X'),'🍴 [ap:JOB123] · fix X');
+  assert.equal(f.api.shortTitle('[ap:O220H4]-001 ▸ ⚡ quick fork worker · [ap:4VW7V3] · leg 1'),'🍴 [ap:4VW7V3] · leg 1');
+  assert.equal(f.api.shortTitle('[ap:O220H4]-001 ▸ fork · [ap:4VW7V3]'),'fork · [ap:4VW7V3]');
+  assert.equal(f.api.shortTitle(''),'');
   const s=seat(1,{program:'EEEEEE',kind:'seat',quick:true,conductorN:1,title:'[ap:EEEEEE]-001 ▸ ⚡ quick worker · job'},{sessionLabel:'My chosen name',nameSource:'chosen',lifecycle:'live',state:'ready'});
   const g=fixture(sessionsOf(s));await g.api.list();
   assert.match(find(g.el('sessions-list'),'session-item')[0].textContent,/^Quick worker:My chosen name/);
@@ -2111,9 +2116,9 @@ test('home sections follow the role, the working folder only without one: a quic
   const away=seat(905,{kind:'seat',quick:true,title:'▸ ⚡ quick worker · elsewhere'},{cwd:'/home/dan',createdAt:7100});
   const plain=seat(906,{}, {lineage:undefined,displayRole:'worker',cwd:'/home/dan',title:'plain worker',createdAt:7200});
   let answer=ocEnv([fork]);const f=fixture(sessionsOf(away,plain),{opencode:()=>answer});await f.api.list();await f.api.ocList();
-  assert.equal(f.api.shortTitle(fork.title),'fork job');
+  assert.equal(f.api.shortTitle(fork.title),'🍴 fork job');
   assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),[QUICK_LABEL+' · 2','Other · 1']);
-  assert.deepEqual(find(sidebarGroup(f,QUICK_LABEL),'name-text').map(n=>n.textContent),['elsewhere','fork job']);
+  assert.deepEqual(find(sidebarGroup(f,QUICK_LABEL),'name-text').map(n=>n.textContent),['elsewhere','🍴 fork job']);
   answer={schemaVersion:1,backend:'opencode',status:'unavailable',error:'OpenCode unreachable: refused',sessions:[]};await f.api.ocList();
   const quick=sidebarGroup(f,QUICK_LABEL);
   assert.match(quick.textContent,/OpenCode unavailable: OpenCode unreachable: refused · OpenCode rows show their last known state/);

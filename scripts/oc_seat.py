@@ -1711,6 +1711,9 @@ def start_manager_fork(*, socket: str, title: str | None = None, force: bool = F
     now = oc_claude.current_settings(record)
     choice = oc_backend.claude_launch_choice(model=f"anthropic/{now['model']}", variant=now["effort"])
     session = manager_session()
+    if title is None:
+        print("   (no --title: reading the socket's name for the fork's title; `--title \"‹what›\"` skips that Workflowy "
+              "read, about 10 s)", flush=True)
     detail = None if title is None else title if title.startswith(socket) else f"{socket} · {title}"   # socket first
     full_title = (f"Manager-Session-{session} ▸ ⚡ quick fork worker · "
                   f"{socket_title(socket, detail, agent=None, quick=True, run_number=run_number)}")
