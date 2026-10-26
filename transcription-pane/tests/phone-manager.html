@@ -207,13 +207,13 @@
     const el=id=>d.getElementById('m-'+id),edit=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const click=async(id,done)=>{el(id).click();await until(done);};
     await mount();
-    check('actual production script order; four row buttons: Paste, Refine, ⋯ (What Refine sends, Re-check settings), Send last',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/refine-view')&&html.indexOf('/refine-view')<html.indexOf('/m.js')&&
+    check('actual production script order; four row buttons: Refine, After ---, ⋯ (Paste, What Refine sends, Re-check settings), Send last',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/refine-view')&&html.indexOf('/refine-view')<html.indexOf('/m.js')&&
       html.indexOf('/message-markdown')<html.indexOf('/tool-record-text')&&html.indexOf('/tool-record-text')<html.indexOf('/tool-preview-core')&&html.indexOf('/tool-preview-core')<html.indexOf('/tool-reading')&&html.indexOf('/tool-reading')<html.indexOf('/m.js')&&
       html.indexOf('/vendor/highlight.min.js')>0&&html.indexOf('/vendor/highlight.min.js')<html.indexOf('/diff-view.js')&&html.indexOf('/diff-view.js')<html.indexOf('/m.js')&&
       html.indexOf('/m.css')<html.indexOf('/status-toast.css')&&html.indexOf('/status-toast.css')<html.indexOf('/diff-view.css')&&html.indexOf('/diff-view.css')<html.indexOf('/glare.css')&&
       html.indexOf('/quota-halt.js')<html.indexOf('/status-toast.js')&&html.indexOf('/status-toast.js')<html.indexOf('/m.js')&&
-      [...el('actions').querySelectorAll('button')].map(n=>n.id).join('|')==='m-paste|m-refine|m-more|m-send'&&el('recheck').title.startsWith('Re-check settings')&&
-      el('more-menu').contains(el('recheck'))&&el('more-menu').hidden&&el('more').getBoundingClientRect().width<el('refine').getBoundingClientRect().width);
+      [...el('actions').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine|m-refine-break|m-more|m-send'&&el('recheck').title.startsWith('Re-check settings')&&
+      el('more-menu').contains(el('recheck'))&&el('more-menu').contains(el('paste'))&&el('refine-break').textContent==='After ---'&&el('refine-break').title==='Refine only the text after the last --- line'&&el('more-menu').hidden&&el('more').getBoundingClientRect().width<el('refine').getBoundingClientRect().width);
     check('cold without key completes Manager pagination newest first, no workers/history ['+el('managers').textContent+'; '+el('list-status').textContent+'; '+phoneFixture.errors.join('; ')+']',el('managers').children.length===2&&el('managers').children[0].textContent.includes('Newest Manager')&&
       !el('managers').textContent.includes('Not a Manager')&&!el('managers').textContent.includes('Native history')&&!phoneFixture.store.has('refine_openrouter_api_key'));
     el('managers').children[0].click();await until(()=>el('messages').querySelector('table'));
@@ -1150,9 +1150,9 @@
     phoneFixture.longContext=true;edit('Draft before.\n\nSELECTED passage\n\nDraft after.');box.focus();box.setSelectionRange(15,31);
     const touchDown=id=>{const e=new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'});el(id).dispatchEvent(e);return e.defaultPrevented;};
     const moreKept=touchDown('more');el('more').click();
-    check('⋯ keeps the editor range and opens a small menu just above the row: What Refine sends, Re-check settings, Teams message break, Strip diagnostics, Status messages',moreKept&&d.activeElement===box&&
+    check('⋯ keeps the editor range and opens a small menu just above the row: Paste, What Refine sends, Re-check settings, Teams message break, Strip diagnostics, Status messages',moreKept&&d.activeElement===box&&
       box.selectionStart===15&&box.selectionEnd===31&&!el('more-menu').hidden&&el('more').getAttribute('aria-expanded')==='true'&&
-      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-interrupt|m-refine-view|m-recheck|m-teams|m-strip-log|m-status-history'&&touchDown('strip-log')&&
+      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-interrupt|m-paste|m-refine-view|m-recheck|m-teams|m-strip-log|m-status-history'&&touchDown('strip-log')&&touchDown('paste')&&
       el('more-menu').getBoundingClientRect().bottom<=el('actions').getBoundingClientRect().top&&el('more-menu').getBoundingClientRect().left>=0);
     const viewKept=touchDown('refine-view'),contextsBefore=phoneFixture.contexts.length,sentBeforeView=phoneFixture.providers.length;el('refine-view').click();
     const rv=sel=>d.querySelector('#m-rv-body '+sel);
@@ -1193,8 +1193,8 @@
     await paste('',0,0,'whole pasted draft');
     check('paste into an empty editor selects the entire new draft',box.selectionStart===0&&box.selectionEnd===box.value.length);
     edit('before OLD after');box.focus();box.setSelectionRange(7,10);phoneFixture.clipboardText='button 🦊\r\npassage';
-    const clipboardReads=phoneFixture.clipboardReads;el('paste').click();
-    check('Paste button starts exactly one clipboard read synchronously from its click',phoneFixture.clipboardReads===clipboardReads+1);
+    el('more').click();const clipboardReads=phoneFixture.clipboardReads;el('paste').click();
+    check('⋯ → Paste starts exactly one clipboard read synchronously from its click and closes the menu',phoneFixture.clipboardReads===clipboardReads+1&&el('more-menu').hidden);
     await until(()=>box.value==='before OLD\n\nbutton 🦊\npassage after');
     check('Paste never replaces a selection: the new passage follows it as its own paragraph and only it is selected',box.selectionStart===12&&
       box.value.slice(box.selectionStart,box.selectionEnd)==='button 🦊\npassage'&&JSON.parse(phoneFixture.store.get('pane_m_v1:draft')).text===box.value);
@@ -1214,6 +1214,37 @@
     phoneFixture.clipboardText='';await api.paste();check('empty clipboard leaves an existing selection and draft untouched',box.value===beforeDenied);
     phoneFixture.clipboardDefer=true;const waitingPaste=api.paste();edit('edited while clipboard opened');box.setSelectionRange(6,6);phoneFixture.clipboardRelease('new ');await waitingPaste;phoneFixture.clipboardDefer=false;
     check('a draft edited during the native clipboard prompt gets the paste at its current cursor',box.value==='editednew  while clipboard opened'&&box.value.slice(box.selectionStart,box.selectionEnd)==='new ');
+    // After ---: only the text after the last --- line, everything above as read-only draft-before context.
+    const breakDraft='Old refined.\n\n---\n\nOld two.\n\n```\n---\n```\n\n---\n\nNew dictation one.\n\nNew two.\n',breakAt=breakDraft.lastIndexOf('New dictation');
+    const refinedText='Use [ap:ABC123] and buildContext.',breakIdle=()=>el('refine-break').getAttribute('aria-disabled')==='false';
+    edit(breakDraft);box.focus();box.setSelectionRange(breakDraft.length,breakDraft.length);await until(breakIdle);
+    const breakKept=touchDown('refine-break'),breakSent=phoneFixture.providers.length;
+    await click('refine-break',()=>!api.state.refineAbort&&box.classList.contains('m-refined'));
+    check('After --- refines only the text after the last --- line (a --- inside a code fence ignored): everything above is draft-before, only that block is replaced and then selected ['+JSON.stringify(phoneFixture.builder.transcription)+']',
+      breakKept&&phoneFixture.providers.length===breakSent+1&&phoneFixture.builder.transcription==='New dictation one.\n\nNew two.'&&phoneFixture.builder.draftBefore===breakDraft.slice(0,breakAt)&&
+      !phoneFixture.builder.draftAfter.trim()&&box.value===breakDraft.slice(0,breakAt)+refinedText+'\n'&&box.value.slice(box.selectionStart,box.selectionEnd)===refinedText&&
+      el('status').textContent.startsWith('Refined the part after the last ---.')&&el('original').value===breakDraft&&el('refine-break').textContent==='After ---'&&el('refine').textContent==='Refine');
+    check('the refined block stays selected, so After --- is dimmed (aria-disabled, never disabled)',el('refine-break').getAttribute('aria-disabled')==='true'&&!el('refine-break').disabled);
+    edit(breakDraft);await until(breakIdle);box.setSelectionRange(0,12);await until(()=>!breakIdle());
+    check('a selection made in the box dims After --- through the box/document selection events, and a tap on it still keeps the range',touchDown('refine-break')&&box.selectionStart===0&&box.selectionEnd===12);
+    await click('refine-break',()=>!api.state.refineAbort&&box.classList.contains('m-refined'));
+    check('After --- under a selection defers to it, exactly as Refine: just the selection, the rest as context',phoneFixture.builder.transcription==='Old refined.'&&
+      phoneFixture.builder.draftAfter===breakDraft.slice(12)&&box.value===refinedText+breakDraft.slice(12)&&el('status').textContent.startsWith('Refined selection.'));
+    box.setSelectionRange(3,3);await until(breakIdle);
+    check('collapsing the selection brings After --- back',breakIdle());
+    edit(breakDraft);box.setSelectionRange(5,5);await click('refine',()=>!api.state.refineAbort&&box.classList.contains('m-refined'));
+    check('Refine with no selection still refines the whole box, --- lines and all',phoneFixture.builder.transcription===breakDraft&&!phoneFixture.builder.draftBefore&&box.value===refinedText&&
+      el('status').textContent.startsWith('Refined.'));
+    edit('Just one block.\n\nTwo.');box.setSelectionRange(3,3);await click('refine-break',()=>!api.state.refineAbort&&box.classList.contains('m-refined'));
+    check('After --- with no --- line is Refine on the whole box',phoneFixture.builder.transcription==='Just one block.\n\nTwo.'&&!phoneFixture.builder.draftBefore&&box.value===refinedText&&
+      el('status').textContent.startsWith('Refined.'));
+    edit('Done.\n\n---\n\n');box.setSelectionRange(0,0);const emptySent=phoneFixture.providers.length;await api.refineBreak();
+    check('nothing after the last --- refuses with the text kept and no model call',box.value==='Done.\n\n---\n\n'&&phoneFixture.providers.length===emptySent&&
+      el('status').textContent.includes('Nothing after the last ---'));
+    phoneFixture.providerMode='defer';phoneFixture.providerRelease=null;edit(breakDraft);box.setSelectionRange(0,0);const breakCancel=api.refineBreak();await until(()=>phoneFixture.providerRelease);
+    const busyLabels=[el('refine-break').textContent,el('refine').textContent];await api.refine();await breakCancel;phoneFixture.providerRelease=null;phoneFixture.providerMode='ok';
+    check('After --- turns into Cancel while it runs (Refine keeps its label), either button cancels, and nothing is applied ['+busyLabels+']',busyLabels.join('|')==='Cancel|Refine'&&
+      box.value===breakDraft&&el('refine-break').textContent==='After ---'&&el('refine-break').dataset.busy==='false');
     edit('before whitespace after');box.setSelectionRange(6,7);await api.refine();
     check('tapping Refine again clears its done cue even on an empty selection refusal',!box.classList.contains('m-refined'));
     check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')));

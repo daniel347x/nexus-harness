@@ -2558,7 +2558,7 @@ box's right padding already holds the room the strip takes (the cost: the text w
 width, about 42 px, short of the box's right edge even with the keyboard down), and the box stays
 exactly where it was on the screen. Once the keyboard resizes the frame, the text box and its
 buttons go to the bottom of the screen and stay there as the keyboard settles or the box grows. A
-finger on one of the text box's buttons (Paste, Refine, ⋯ and its items, Send, maximize) holds the
+finger on one of the text box's buttons (Refine, After ---, ⋯ and its items, Send, maximize) holds the
 frame still until that tap's click: the keyboard resizing or the box losing
 focus waits until the click has landed (or the touch was cancelled, or the next touch lands
 elsewhere), so a tap on Refine with the keyboard up lands on Refine. A drag on
@@ -2581,13 +2581,13 @@ frame, with both scrollers, the window and visual-viewport offsets and the frame
 screen positions. The log is also shown under *Strip diagnostics* below the setup. It sends and
 stores nothing.
 
-Dictate/type in the box, then use the button row, **Paste · Refine · ⋯ · Send**, with the text
-box's maximize icon after it. Send is last, and the small ⋯ keeps it away from Refine. ⋯ opens a
-small menu above the row with the rarely used actions, **What Refine sends**, **Re-check
+Dictate/type in the box, then use the button row, **Refine · After --- · ⋯ · Send**, with the text
+box's maximize icon after it. Send is last, and the small ⋯ keeps it away from the Refine buttons. ⋯ opens a
+small menu above the row with the rarely used actions, **Paste**, **What Refine sends**, **Re-check
 settings**, **Teams message break**, **Strip diagnostics** and **Status messages**. It closes on a choice or a tap elsewhere.
 **Interrupt** is first in that menu for emergencies.
 
-- **Paste** reads the clipboard directly from your tap and selects exactly the pasted passage for
+- **Paste** (in ⋯) reads the clipboard directly from your tap and selects exactly the pasted passage for
   Refine, without opening the keyboard. At a cursor it pastes there. When text is selected (the
   passage you just pasted or refined), it never replaces it: the new passage goes right after it
   as its own paragraph, so a paste → Refine → paste the next thought → Refine loop keeps
@@ -2610,6 +2610,14 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
   Completed at xhigh or max, it adds the red thinking reminder under its status line (see *Thinking levels*).
   Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.
+- **After ---** refines only the text after the last line that is just `---` (one you typed to mark
+  where the last Refine ended; a `---` inside a ``` or ~~~ code block does not count), sending
+  everything above it as `<draft-before>` context exactly as a selection would; only that block is
+  replaced and then selected. With no `---` it is Refine on the whole box. Refine itself is
+  unchanged: a selection still refines just the selection, the way to clean a block in the middle.
+  While the box holds a selection After --- is dimmed (a tap would refine the selection, as Refine
+  does); it is never truly disabled, so it can't get stuck. It turns into **Cancel** while its
+  Refine runs, and either button cancels.
 - **Send** needs no Refine key. A native Claude sleeping Manager reconnects on this deliberate
   press; a busy Claude Manager receives a host steer. OpenCode Managers use direct native steer,
   without a reconnect or watcher. Both paths journal once and query exact receipts on reply loss.
@@ -2710,7 +2718,7 @@ colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw inpu
 output and a Markdown body with Rendered/Source, sanitizing, a selection deferring a repaint, and Wrap
 scrolling inside the reader, never the page; the recorded Diff first in the opened bar with its line numbers,
 colors, Wrap, layout, shell/pending/none states, Show all and its reader stopped when the bar goes), thinking, ↓ Latest,
-the compact phone text box and growing tablet text box, all four real buttons (Paste placement and selection included), selection
+the compact phone text box and growing tablet text box, all four real buttons (⋯ → Paste placement and selection, and After --- refining only the text after the last `---` line, included), selection
 Refine → journaled Send → exact clear, the red thinking reminder at max and xhigh (none at high or below), Send locked
 from the press through the POST to the exact ACK (a second tap sending nothing; a refusal, the release and a reload's
 receipt unlocking it), failure/cancel/edit safety, uncertain receipt-only

@@ -1969,6 +1969,33 @@ const phoneManager = (() => {
     const start=usingSelection ? box.selectionStart : 0, end=usingSelection ? box.selectionEnd : original.length;
     return {original,usingSelection,start,end,transcription:original.slice(start,end)};
   }
+  // @beacon[
+  //   id=opc-pane@breakPassage,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The After --- button's passage: the text after the last line that is only --- (outside ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so everything above goes as draft-before context. A non-empty selection wins and no --- means the whole box: exactly refinePassage.,
+  // ]
+  function breakPassage(box) {
+    const passage=refinePassage(box), {original}=passage;
+    if (passage.usingSelection) return passage;
+    let at=-1, offset=0, fence=null;
+    for (const line of original.split('\n')) {
+      const mark=/^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (fence) { if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length)) fence=null; }
+      else if (mark) fence=mark;
+      else if (/^[ \t]*---[ \t]*\r?$/.test(line)) at=Math.min(offset+line.length+1,original.length);
+      offset+=line.length+1;
+    }
+    if (at < 0) return passage;
+    const rest=original.slice(at), start=at+rest.length-rest.trimStart().length, end=Math.max(start,original.trimEnd().length);
+    return {original,usingSelection:true,sinceBreak:true,start,end,transcription:original.slice(start,end)};
+  }
+  // After --- only looks unavailable while the box holds a selection (aria-disabled, never disabled): a missed iOS
+  // selection event can then never lock it, and its tap keeps the pointerdown guard that preserves the range.
+  function markBreakButton() {
+    const box=$('draft'), button=$('refine-break');
+    button.setAttribute('aria-disabled',String(box.selectionEnd > box.selectionStart));
+  }
   // A Manager's main conversation, read and checked as Refine requires it: the whole conversation by default (no byte
   // budget), an explicitly chosen Budgeted history, or nothing at all by explicit no-context choice. The OpenCode read
   // is the guarded server route (whole = paged to exhaustion, never glance text or resident rows).
@@ -2032,22 +2059,23 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request.,
+  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request. mode 'break' (the After --- button) takes breakPassage instead; that button shows Cancel while it runs and either button cancels.,
   // ]
-  async function phoneRefine() {
+  async function phoneRefine(mode) {
     if (state.viewing) return; // Refine reads a Manager's context; a viewed session has no composer
     $('draft').classList.remove('m-refined');
     if (state.refineAbort) { state.refineAbort.abort(); return; }
-    const box=$('draft'), passage=refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
+    const sinceBreak=mode === 'break', button=$(sinceBreak ? 'refine-break' : 'refine'), label=button.textContent;
+    const box=$('draft'), passage=sinceBreak ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
       draftRevision=state.draftRevision, omit=noContext();
     if (!original.trim()) return notice('Nothing to Refine.');
-    if (!transcription.trim()) return notice('The selection is empty; text kept.');
+    if (!transcription.trim()) return notice(passage.sinceBreak ? 'Nothing after the last ---; text kept.' : 'The selection is empty; text kept.');
     if (!omit && !registered(t) && !ocReady(t)) return notice('Choose a validated Manager for Refine; text kept.',true);
     if (backendOf(t) === 'opencode' && !noContext() && !ocReady(t)) return notice('This OpenCode Manager is not validated yet; text kept.',true);
     const p=provider(), apiKey=setting('refine_'+p+'_api_key','').trim();
     if (!apiKey) { setExtra('setup'); $('key').focus(); return notice('Enter or import your Refine key. Reading and Send need no key.'); }
     const backupNote=retainOriginal(original), controller=new AbortController();
-    state.refineAbort=controller; $('refine').textContent='Cancel'; $('refine').dataset.busy='true';
+    state.refineAbort=controller; button.textContent='Cancel'; button.dataset.busy='true';
     notice((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''));
     try {
       const ctx=omit ? null : await refineContext(t,selection,controller.signal);
@@ -2067,10 +2095,10 @@ const phoneManager = (() => {
       box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined');
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
       recordLastRefine(cache,result);
-      notice((usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
+      notice((passage.sinceBreak ? 'Refined the part after the last ---.' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
       remindThinking(thinking);
     } catch (e) { notice((controller.signal.aborted ? 'Refine cancelled; text kept.' : 'Refine failed: '+e.message+' · text kept; tap Refine to retry.'),!controller.signal.aborted); }
-    finally { state.refineAbort=null; $('refine').textContent='Refine'; $('refine').dataset.busy='false'; }
+    finally { state.refineAbort=null; button.textContent=label; button.dataset.busy='false'; markBreakButton(); }
   }
   // @beacon[
   //   id=opc-pane@phoneRecheck,
@@ -3662,7 +3690,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phonePaste,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Paste tap reads the clipboard (Safari's own Paste bubble is the only prompt) and selects exactly the pasted passage for Refine: at a cursor it pastes there; a selection (the passage just pasted or refined) is never replaced, the new passage follows it as its own paragraph; no keyboard is opened.,
+  //   comment=The ⋯ → Paste tap reads the clipboard (Safari's own Paste bubble is the only prompt) and selects exactly the pasted passage for Refine: at a cursor it pastes there; a selection (the passage just pasted or refined) is never replaced, the new passage follows it as its own paragraph; no keyboard is opened.,
   // ]
   async function phonePaste() {
     if (state.viewing) return;
@@ -3679,7 +3707,7 @@ const phoneManager = (() => {
       const before=value.slice(0,at), appending=a !== at || at === value.length;
       const gap=!appending || !before.trim() || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
       box.setRangeText(gap+pasted,at,at,'end'); box.setSelectionRange(at+gap.length,at+gap.length+pasted.length);
-      changedDraft();
+      changedDraft(); markBreakButton();
       if (at === value.length) box.scrollTop=box.scrollHeight;
       notice('Pasted and selected · Refine cleans just this passage.');
     } catch (e) { notice('Clipboard paste unavailable: '+e.message+' · use the iPhone’s Paste menu instead; text kept.',true); }
@@ -3702,13 +3730,17 @@ const phoneManager = (() => {
       setTimeout(()=>{if (box.value === value && state.draftRevision === revision) box.setSelectionRange(before.start,end);},0);
     });
     // A touch on either action must not discard Safari's textarea range before its click.
-    for (const action of ['paste','refine','draft-max','more','interrupt','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
+    for (const action of ['paste','refine','refine-break','draft-max','more','interrupt','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
+    // After --- follows the selection through the events the box and the document already fire; no polling.
+    for (const kind of ['input','select','focus','blur']) box.addEventListener(kind,markBreakButton);
+    document.addEventListener('selectionchange',markBreakButton);
+    markBreakButton();
   }
   // @beacon[
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (no-confirm Interrupt of the selected Manager's current turn; What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (pending settings and Interrupt receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size. It also wires the ＋ New Manager runtime switch and OpenCode catalog, the explicit no-context Refine choice, the OpenCode tune select/variants, and restores a lost launch's same session.,
+  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Refine, After --- (Refine after the last --- line) and Send plus the ⋯ menu (Paste; no-confirm Interrupt of the selected Manager's current turn; What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (pending settings and Interrupt receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size. It also wires the ＋ New Manager runtime switch and OpenCode catalog, the explicit no-context Refine choice, the OpenCode tune select/variants, and restores a lost launch's same session.,
   // ]
   async function phoneStart() {
     try {
@@ -3728,7 +3760,7 @@ const phoneManager = (() => {
     restoreJournals(); restoreControls(); restoreOpenCodeLaunch(); showSetup(); fitDraft(); setMaximized(null);
     compactDraft.addEventListener('change',fitDraft);
     wirePasteSelection();
-    $('paste').addEventListener('click',phonePaste);
+    $('paste').addEventListener('click',()=>{const pasting=phonePaste(); setMoreMenu(false); return pasting;}); // the clipboard read starts first
     for (const key of Object.keys(EXTRAS)) $(key+'-toggle').addEventListener('click',()=>setExtra($(EXTRAS[key]).hidden ? key : null));
     $('original-copy').addEventListener('click',()=>void copyOriginal());
     for (const view of PHONE_VIEWS) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
@@ -3742,7 +3774,8 @@ const phoneManager = (() => {
     if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
-    $('refine').addEventListener('click',paneActivity('refine',phoneRefine)); $('send').addEventListener('click',paneActivity('send',phoneSend));
+    $('refine').addEventListener('click',paneActivity('refine',()=>phoneRefine()));
+    $('refine-break').addEventListener('click',paneActivity('refine',()=>phoneRefine('break'))); $('send').addEventListener('click',paneActivity('send',phoneSend));
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
     $('interrupt').addEventListener('click',paneActivity('control',phoneInterrupt));
     $('status-history').addEventListener('click',()=>setMoreMenu(false)); // status-toast.js opens the log without changing the draft
@@ -3818,7 +3851,7 @@ const phoneManager = (() => {
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
-    paste:phonePaste,refine:paneActivity('refine',phoneRefine),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
+    paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,state,

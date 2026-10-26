@@ -97,6 +97,10 @@
     await until(()=>el('managers')?.children.length>0,()=>'the Manager list ['+el('list-status')?.textContent+'] · '+fixture.errors.join('; ')+' · '+JSON.stringify(fixture.requests.slice(-6)));
     el('managers').children[0].click();
     await until(()=>el('messages').querySelectorAll('article').length>2,'the conversation');
+    const rowButtons=[...actions().querySelectorAll('button')],rowRects=rowButtons.map(rect);
+    check('at 390 px the row is Refine · After --- · ⋯ · Send on one line, every label whole ['+rowButtons.map(b=>b.id+':'+b.clientWidth+'/'+b.scrollWidth).join(' ')+']',
+      rowButtons.map(b=>b.id).join('|')==='m-refine|m-refine-break|m-more|m-send'&&rowRects.every(r=>Math.abs(r.top-rowRects[0].top)<1&&r.width>0)&&
+      rowButtons.every(b=>b.scrollWidth<=b.clientWidth)&&rowRects.at(-1).right<=w.innerWidth);
     const finalRow=()=>[...el('messages').querySelectorAll('article')].at(-1);
     check('the conversation is real, scrollable and following its newest message',conversation().scrollHeight>conversation().clientHeight*2&&api.state.follow&&finalRow().textContent.includes('FINAL_VISIBLE'));
     // ---- the fixed three-line editor on a phone layout

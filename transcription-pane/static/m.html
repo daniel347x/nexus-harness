@@ -102,14 +102,15 @@
               </div>
               <div class="m-compose-footer">
                 <div id="m-actions">
-                  <button id="m-paste" type="button">Paste</button>
                   <button id="m-refine" type="button">Refine</button>
-                  <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, what Refine sends, Re-check settings" title="More: Interrupt · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+                  <button id="m-refine-break" type="button" aria-disabled="false" title="Refine only the text after the last --- line">After ---</button>
+                  <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
                   <button id="m-send" type="button">Send</button>
                 </div>
                 <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
                 <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
                   <button id="m-interrupt" type="button" role="menuitem" disabled>Interrupt<small id="m-interrupt-caption">Stop the Manager's current turn now</small></button>
+                  <button id="m-paste" type="button" role="menuitem" title="Paste: the clipboard, selected so Refine cleans just that passage">Paste<small>The clipboard, selected for Refine</small></button>
                   <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
                   <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
                   <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>

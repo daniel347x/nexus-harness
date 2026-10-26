@@ -297,10 +297,12 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft, #m-composer.m-maximized-panel 
 .m-compose-footer { position: relative; display: flex; gap: 6px; }
 #m-actions { flex: 1; min-width: 0; display: flex; gap: 6px; }
 #m-actions button { flex: 1 1 0; min-width: 0; height: 42px; padding: 0 3px; font-size: 15px; font-weight: 600; border-radius: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#m-refine { border-color: #4a6ea8; background: #23375a; }
-#m-refine[data-busy="true"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
+#m-refine, #m-refine-break { border-color: #4a6ea8; background: #23375a; }
+:is(#m-refine, #m-refine-break)[data-busy="true"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
+/* After --- only looks unavailable under a selection (a tap then refines the selection, as Refine does): never disabled. */
+#m-refine-break[aria-disabled="true"]:not([data-busy="true"]) { opacity: .45; }
 #m-send { border-color: #3f9e6a; background: #1f4d37; }
-/* ⋯ More: the rarely used actions (what Refine sends, Re-check settings) in a small menu that
+/* ⋯ More: the rarely used actions (Paste, what Refine sends, Re-check settings) in a small menu that
    opens above the row; it still keeps Refine and Send apart. */
 #m-actions #m-more { flex: 0 0 46px; padding: 0; display: grid; place-items: center; color: var(--dim); }
 #m-more svg { width: 20px; height: 20px; }
