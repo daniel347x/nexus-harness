@@ -1,6 +1,7 @@
 """Manager-requested account-switch wakes: synthetic stores/CLI only, never a live login or host."""
 import asyncio
 import json
+from pathlib import Path
 import uuid
 
 import pytest
@@ -11,6 +12,8 @@ from claude_headless.store import Store
 from test_claude_headless_restart import CANONICAL, HOST_PID, Harness, install, rec, stored_manager_record
 from test_claude_headless_supervision import cleanup, setup
 from test_claude_quota_halt import input_lines, launch_fixture, notice_sent, quota_tick
+from test_claude_accounts import native
+from claude_headless.restart_state import read_operations
 
 
 ACCOUNT = {'label': 'work', 'identity': 'work-id', 'epoch': 2, 'config_dir': None}
@@ -23,10 +26,14 @@ ARGS = ['--account', 'work', '--close-idle', '--resume', CANONICAL, '--notify-ma
 def isolated(tmp_path, monkeypatch):
     import claude_manager_headless as launcher
     import oc_usage
-    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    monkeypatch.setattr(accounts, 'resolve_account', lambda label: dict(ACCOUNT))
-    monkeypatch.setattr(accounts, 'selected_account', lambda: dict(ACCOUNT))
-    monkeypatch.setattr(accounts, 'commit_selection', lambda account: dict(account))
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    native(home)
+    native(home, home / '.claude-work', 'work@example.test')
+    accounts._write(accounts.registry_path(), {'emails': {'personal': 'personal@example.test', 'work': 'work@example.test'}})
+    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {
+        **accounts._folder_identity(home / '.claude-work', accounts._read(accounts.registry_path())), 'label': label})
     monkeypatch.setattr(oc_usage, 'claude_usage', lambda **kw: QUOTA)
     monkeypatch.setattr(launcher, 'run_prepare', lambda args: {'status': 'prepared'})
 
@@ -64,11 +71,12 @@ def test_restart_stages_before_signal_finalizes_after_resume(isolated, tmp_path,
     report = json.loads(capsys.readouterr().out)
     episode = read_notice(root)
     assert report['followup']['sent'] is False
-    assert episode['outcome'] == 'complete' and episode['status'] == 'scheduled'
-    assert episode['account']['label'] == 'work' and episode['quota'] == QUOTA
-    assert episode['requested_recipient'] == 'cc-' + CANONICAL
-    assert episode['host_started'] and episode['host_exit_observed']
-    assert report['manager_notice']['message_uuid'] == episode['message_uuid']
+    assert episode['status'] == 'scheduled'
+    lifecycle = read_operations(root, report['operation_id'])['transition']
+    assert lifecycle['requested_transition'] == 'succeeded' and lifecycle['service']['account']['label'] == 'work'
+    assert lifecycle['request']['manager']['resume'] == CANONICAL
+    assert lifecycle['old_host_exit_observed'] and lifecycle['service']['state'] == 'ready'
+    assert report['notice']['message_uuid'] == episode['message_uuid'] and episode['recipient'] is None
     assert 'send' not in h.client.methods and 'steer' not in h.client.methods
 
 
@@ -89,9 +97,10 @@ def test_post_stop_failure_is_durable_even_with_no_host(isolated, tmp_path, monk
     report = json.loads(capsys.readouterr().out)
     episode = read_notice(root)
     assert h.kills == [HOST_PID]
-    assert episode['outcome'] == 'failed' and episode['due_at'] is not None
-    assert 'synthetic ' + failure + ' failure' in episode['switch_failure']
-    assert report['manager_notice']['status'] == 'scheduled'
+    assert any('synthetic ' + failure + ' failure' in e['message'] for e in report['errors'])
+    assert (episode['due_at'] is None) == (failure == 'start')
+    assert report['notice']['status'] == ('pending_switch' if failure == 'start' else 'scheduled')
+    assert (report['service']['state'] == 'ready') == (failure != 'start')
 
 
 def test_pre_stop_refusal_queues_nothing(isolated, tmp_path, monkeypatch, capsys):
@@ -100,7 +109,7 @@ def test_pre_stop_refusal_queues_nothing(isolated, tmp_path, monkeypatch, capsys
     install(monkeypatch, h)
     assert restart.main(ARGS) == 3
     assert h.kills == []
-    assert not (root / 'host.sqlite3').exists()
+    assert read_notice(root)['due_at'] is None  # retained before-stop recipe is not a scheduled wake
 
 
 def test_non_manager_notify_target_refuses_without_signal(isolated, tmp_path, monkeypatch, capsys):
@@ -120,14 +129,14 @@ def test_lost_resume_reply_is_reconciled_without_second_launch(isolated, tmp_pat
     calls = []
     def lost(*args, **kwargs):
         calls.append('launch')
-        h.state_record.update(generation=3, owner='host', state='launching')
+        h.dispatch('reconnect', {'execution_id': 'cc-' + CANONICAL, 'generation': 2})
         raise RuntimeError('IPC response lost after accepted launch')
     monkeypatch.setattr(restart, 'run_followup', lost)
     assert restart.main(ARGS) == 0
     report = json.loads(capsys.readouterr().out)
-    assert calls == ['launch'] and report['followup']['status'] == 'resume_observed_after_lost_reply'
-    assert 'IPC response lost' in report['followup_warning']
-    assert read_notice(root)['outcome'] == 'complete'
+    assert calls == ['launch'] and report['followup']['status'] == 'ready'
+    assert any('IPC response lost' in e['message'] for e in report['errors'])
+    assert read_notice(root)['status'] == 'scheduled'
 
 
 @pytest.mark.parametrize('outcome', ['complete', 'failed'])
@@ -229,14 +238,274 @@ def test_queued_restart_preserves_notify_flag_and_retries_only_pre_stop_refusals
     import oc_claude_restart as queue
     commands, popups = [], []
     codes = iter([3, 0])
+    args, operation_id = queue.bind_operation(ARGS)
     def run(command, **kwargs):
         commands.append(command)
-        return subprocess.CompletedProcess(command, next(codes), stdout='synthetic result', stderr='')
+        code = next(codes)
+        receipt = {'schema': 'claude-restart/1', 'operation_id': operation_id,
+            'phase': 'waiting' if code == 3 else 'service_ready', 'effects': [],
+            'retry': {'classification': 'settlement', 'safe_pre_stop_retry': code == 3},
+            'service': {'state': 'unchecked' if code == 3 else 'ready'},
+            'manager': {'state': 'pending'}, 'notice': {'status': 'scheduled'}}
+        return subprocess.CompletedProcess(command, code, stdout=json.dumps(receipt), stderr='')
     monkeypatch.setattr(queue.subprocess, 'run', run)
     monkeypatch.setattr(queue.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(queue.time, 'monotonic', lambda counter=iter(range(0, 100000, 100)): next(counter))
     monkeypatch.setattr(queue, 'popup', lambda *args: popups.append(args))
-    assert queue.worker('/synthetic/claude_restart.sh', ARGS, timeout=3600, interval=15) == 0
+    assert queue.worker('/synthetic/claude_restart.sh', args, timeout=3600, interval=15) == 0
     assert len(commands) == 2 and all(command[2:-2] == ARGS for command in commands)
-    assert commands[0][-2] == '--_operation-id'
+    assert commands[0][-2] == '--operation-id'
     assert commands[0][-1] == commands[1][-1]  # one durable recovery identity across retry attempts
     assert popups and popups[0][0] == 'Claude host restart: DONE'
+
+
+def lifecycle_alarm(host, monkeypatch):
+    """Real canonical admission + ready finalizer; injected account/OS facts only."""
+    from claude_headless import host as host_module
+    from claude_headless.observer_recovery import ObserverRecovery
+    from claude_headless.quota_wake import QuotaWake
+    from claude_headless.restart_state import stage_episode, finalize_service
+    from test_claude_headless_restart import wit
+    root, operation, key = host.store.root, 'recovery-notice-R', 'observer-switch:recovery-notice-R'
+    selected = {'label': 'personal', 'config_dir': None, 'identity': 'old-id', 'epoch': 7}
+    host.manager.update(state='ready', pid=9001, process_witness=wit(9001), setting_control_pending=False)
+    host.store.put('sessions', host.manager['native_uuid'], host.manager)
+    monkeypatch.setattr(host_module, 'witness', lambda pid: wit(pid) if pid in (5151, 9001) else None)
+    request = {'kind': 'account_switch', 'account': 'work', 'close_idle': True,
+        'namespace': {'state_root': str(root), 'socket_path': str(root / 'fixture.sock')},
+        'manager': {'policy': 'exact', 'resume': host.manager['native_uuid']}, 'notify': True}
+    recipe = {'episode_id': key, 'old_host': {'host_pid': 4242, 'process_witness': wit(4242)},
+        'old_selector': {'present': True, 'value': {}, 'account': selected}}
+    owner = ObserverRecovery(host.store)
+    owner.admit_transition(operation, request, recipe)
+    stage_episode(host.store, operation, key)
+    owner.transition_update(operation, fields={'direction': 'restore_old', 'host_stop_intended': True,
+        'old_host_exit_observed': True, 'start_account': selected, 'start_token': 'attempt',
+        'candidate': {'host_pid': 5151, 'process_witness': wit(5151), 'account': selected, 'start_token': 'attempt'}},
+        error={'phase': 'applying_target', 'type': 'OSError', 'message': 'work preparation failed'})
+    health = {'host_pid': 5151, 'process_witness': wit(5151), 'state_root': str(root),
+              'socket_path': str(root / 'fixture.sock')}
+    def finalizer():
+        return finalize_service(host.store, operation, health, {'account': selected}, host_module.witness,
+                                source='injected ordinary endpoint health')
+    finalizer()
+    wake = QuotaWake(host, lambda: 2000000000)
+    return wake, key, finalizer
+
+
+@pytest.mark.parametrize('receipt_state', ['acknowledged', 'uncertain'])
+def test_recovery_notice_lost_send_reply_never_replays_or_retargets(tmp_path, monkeypatch, receipt_state):
+    from types import SimpleNamespace
+    from test_claude_quota_episode_control import AlarmHost
+    from claude_headless.quota_wake import QuotaWake
+    from claude_headless.observer_recovery import ObserverRecovery
+    async def scenario():
+        host = AlarmHost(tmp_path / 'state')
+        wake, key, finalize = lifecycle_alarm(host, monkeypatch)
+        recipient = host.manager['execution_id']
+        async def lost(*a, **kw):
+            receipt = await host.send(*a, **kw)
+            receipt.update(status=receipt_state, acknowledged=receipt_state == 'acknowledged', written=True)
+            host.store.put('receipts', host.manager['native_uuid'], receipt, receipt['message_uuid'])
+            raise ConnectionError('Send admitted before response lost')
+        host.session.send = lost
+        await wake.advance(key)
+        episode = host.store.get('quota_checks', '', key)
+        submitted = episode['submission']
+        assert episode['status'] == ('sent' if receipt_state == 'acknowledged' else 'delivery_problem')
+        assert submitted['recipient'] == recipient and 'SERVICE RESTORED' in submitted['submitted']
+        ObserverRecovery(host.store).transition_update('recovery-notice-R',
+            error={'phase': 'later_status', 'type': 'Observation', 'message': 'later facts must not rewrite admitted text'})
+        finalize()
+        assert wake.message(host.store.get('quota_checks', '', key)) == submitted['submitted']
+        assert len(host.sends) == 1
+        host.store.db.close()
+        # New connection/coordinator and a different current Manager; exact old receipt wins first.
+        restored = AlarmHost(tmp_path / 'state')
+        try:
+            newer = restored.manager['execution_id']
+            assert newer != recipient
+            again = QuotaWake(restored, lambda: 2000000100)
+            await again.advance(key)
+            final = restored.store.get('quota_checks', '', key)
+            assert final['recipient'] == recipient and final['submission'] == submitted
+            assert final['message_uuid'] == episode['message_uuid']
+            assert not restored.reconnects and not restored.sends
+        finally:
+            restored.store.db.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('mode', ['missing', 'changed', 'slow', 'defer_before', 'cancel_before', 'defer_after', 'cancel_after'])
+def test_current_manager_unavailable_and_episode_controls_survive_recovery(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+    from test_claude_quota_episode_control import AlarmHost
+    from claude_headless.observer_recovery import ObserverRecovery
+    async def scenario():
+        host = AlarmHost(tmp_path / 'state')
+        try:
+            wake, key, finalize = lifecycle_alarm(host, monkeypatch)
+            separate = wake.arm(rate_limit_type='five_hour', resets_at=2000000300, program='[ap:SEPARATE]')
+            separate_before = host.store.get('quota_checks', '', separate['episode_id'])
+            if mode == 'missing':
+                host.manager['role'] = 'worker'
+                host.store.put('sessions', host.manager['native_uuid'], host.manager)
+                await wake.advance(key)
+                assert not host.sends and not host.reconnects
+                assert ObserverRecovery(host.store).read('recovery-notice-R')['transition']['manager']['state'] == 'pending'
+            elif mode == 'slow':
+                host.manager['initialized'] = False
+                await wake.advance(key)
+                assert not host.sends and len(host.reconnects) == 1
+                assert ObserverRecovery(host.store).read('recovery-notice-R')['transition']['manager']['state'] == 'starting'
+            elif mode == 'changed':
+                original = host.reconnect
+                async def change(**kw):
+                    old = await original(**kw)
+                    sid = str(uuid.uuid4())
+                    host.manager = {**old, 'native_uuid': sid, 'execution_id': 'cc-' + sid, 'last_input_at': 1001}
+                    host.sessions[sid] = SimpleNamespace(record=host.manager, generation=1, send=host.send)
+                    host.store.put('sessions', sid, host.manager)
+                    return old
+                host.reconnect = change
+                await wake.advance(key)
+                assert host.sends == []  # current Manager changed during reconnect; no historical race
+                host.reconnect = original
+                await wake.advance(key)
+                assert host.store.get('quota_checks', '', key)['recipient'] == host.manager['execution_id']
+                assert len(host.sends) == 1
+            else:
+                action, seam = mode.split('_')
+                if seam == 'before':
+                    reconnect = host.reconnect
+                    async def controlled(**kw):
+                        result = await reconnect(**kw)
+                        wake.control_episode(key, action, 'Dan exact lifecycle control')
+                        return result
+                    host.reconnect = controlled
+                else:
+                    async def admitted(*a, **kw):
+                        receipt = await host.send(*a, **kw)
+                        wake.control_episode(key, action, 'Dan after exact admission')
+                        receipt.update(acknowledged=True, status='acknowledged')
+                        host.store.put('receipts', host.manager['native_uuid'], receipt, receipt['message_uuid'])
+                        return receipt
+                    host.session.send = admitted
+                await wake.advance(key)
+                finalize()
+                episode = host.store.get('quota_checks', '', key)
+                assert episode['status'] == ('deferred_by_operator' if action == 'defer' else 'cancelled_by_operator')
+                assert episode['due_at'] is None and len(host.sends) == (1 if seam == 'after' else 0)
+                if seam == 'after':
+                    assert episode['delivery_status'] == 'sent'
+            assert host.store.get('quota_checks', '', separate['episode_id']) == separate_before
+            assert not host.store.records('recoveries')  # no generic continue or leaf/Conductor resume
+        finally:
+            host.store.db.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('cause,exit_code,retry_count', [
+    ('own_turn', 3, 2), ('settlement', 3, 2), ('transition_lock', 3, 2),
+    ('permanent', 3, 1), ('unknown', 3, 1), ('malformed', 3, 1),
+    ('post_stop', 3, 1), ('lost_post_stop', 1, 1), ('restored_old', 1, 1)])
+def test_wrapper_retries_only_typed_pre_stop_transients(monkeypatch, cause, exit_code, retry_count):
+    import subprocess
+    import oc_claude_restart as queue
+    commands, popups = [], []
+    args, operation = queue.bind_operation(['--close-idle', '--operation-id=retained-R'])
+    def run(command, **kw):
+        commands.append(command)
+        code = exit_code if len(commands) == 1 else 0
+        receipt = {'schema': 'claude-restart/1', 'operation_id': operation,
+            'phase': 'host_stop_intended' if cause == 'post_stop' else 'waiting',
+            'retry': {'classification': 'settlement' if cause == 'post_stop' else cause, 'safe_pre_stop_retry': True}, 'effects': [],
+            'service': {'state': 'ready' if code == 0 or cause == 'restored_old' else 'unchecked',
+                        'account': {'label': 'personal'}}, 'manager': {'state': 'pending'},
+            'notice': {'status': 'scheduled'}, 'direction': 'restore_old' if cause == 'restored_old' else 'normal'}
+        return subprocess.CompletedProcess(command, code, stdout=(
+            'not JSON' if cause == 'malformed' else '' if cause == 'lost_post_stop' else json.dumps(receipt)), stderr='')
+    monkeypatch.setattr(queue.subprocess, 'run', run)
+    monkeypatch.setattr(queue.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(queue.time, 'monotonic', lambda counter=iter(range(0, 100000, 100)): next(counter))
+    monkeypatch.setattr(queue, 'popup', lambda *a: popups.append(a))
+    assert queue.worker('/inert/restart.sh', args, 3600, 15) == (0 if retry_count == 2 else exit_code)
+    assert len(commands) == retry_count
+    assert all(queue.bind_operation(command[2:])[1] == operation for command in commands)
+    if cause == 'restored_old':
+        assert 'Switch failed; personal service restored' in popups[-1][1]
+    assert all('Manager was resumed' not in text for _, text in popups)
+
+
+@pytest.mark.parametrize('args', [[], ['--account=work'], ['--operation-id=explicit-public'],
+                                  ['--_operation-id', 'explicit-hidden']])
+def test_queue_parent_allocates_every_id_before_detach(tmp_path, monkeypatch, capsys, args):
+    import sys
+    from types import SimpleNamespace
+    import oc_claude_restart as queue
+    seen = []
+    monkeypatch.setattr(queue, 'LOG', tmp_path / 'queue.log')
+    monkeypatch.setattr(queue.subprocess, 'Popen', lambda command, **kw: seen.append(command) or SimpleNamespace(pid=123))
+    monkeypatch.setattr(sys, 'argv', ['oc_claude_restart.py', *args])
+    assert queue.main() == 0
+    acknowledgement = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert acknowledgement['status'] == 'QUEUED' and acknowledgement['schema'] == 'claude-restart-queue/1'
+    assert queue.bind_operation(seen[0])[1] == acknowledgement['operation_id']
+
+
+def test_real_inert_worker_envelope_reaches_existing_pane_projection(tmp_path, monkeypatch):
+    import contextlib
+    import importlib.util
+    import io
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+    import oc_claude_restart as queue
+    pane = Path(__file__).resolve().parent.parent / 'transcription-pane'
+    monkeypatch.syspath_prepend(str(pane))
+    spec = importlib.util.spec_from_file_location('crr_pane_account_projection', pane / 'claude_accounts.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    native(home)
+    native(home, home / '.claude-work', 'work@example.test')
+    accounts._write(accounts.registry_path(), {'emails': {'personal': 'personal@example.test', 'work': 'work@example.test'}})
+    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {
+        **accounts._folder_identity(home / '.claude-work', accounts._read(accounts.registry_path())), 'label': label})
+    h = Harness([rec(9001, state='ready', owner='host', pending_message_uuids=['inert-own-turn'])],
+                state_root=str(tmp_path / 'host'))
+    h.witnesses[9001] = h.rows[0]['process_witness']
+    install(monkeypatch, h)
+    monkeypatch.setattr(__import__('claude_manager_headless'), 'run_prepare', lambda args: {'status': 'prepared'})
+    calls = []
+    def engine(command, **kw):
+        calls.append(command)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = restart.main(command[2:])
+        if code == 3:
+            h.rows[0].update(owner='gone', state='exited', pending_message_uuids=[])
+            h.witnesses.pop(9001)
+        return subprocess.CompletedProcess(command, code, stdout=stdout.getvalue(), stderr=stderr.getvalue())
+    monkeypatch.setattr(queue.subprocess, 'run', engine)
+    monkeypatch.setattr(queue.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(queue.time, 'monotonic', lambda counter=iter(range(0, 100000, 100)): next(counter))
+    monkeypatch.setattr(queue, 'popup', lambda *a: None)
+    account_reader = lambda: {'active': accounts.selected_account(), 'accounts': [
+        {'label': 'personal', 'enrolled': True}, {'label': 'work', 'enrolled': True}]}
+    control = module.AccountSwitch(state_path=tmp_path / 'pane.json', log_path=tmp_path / 'pane.log',
+        run_status=account_reader, spawn=lambda record: SimpleNamespace(pid=None),
+        read_operation=lambda operation: None)  # deliberately consume the REAL emitted worker log
+    control.switch('work', 'browser-recovery-R')
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        assert queue.worker('/inert/restart.sh', ['--account=work', '--close-idle',
+            '--operation-id=browser-recovery-R'], 3600, 15) == 0
+    control.log_path.write_text(log.getvalue())
+    projected = control.operation()['operation']
+    assert projected['phase'] == 'active' and projected['service']['state'] == 'ready'
+    assert projected['manager']['state'] == 'not_requested' and len(calls) == 2
+    assert projected['receipt']['operation_id'] == 'browser-recovery-R'
+    assert '/tmp/' not in json.dumps(projected) and h.starts == 1 and h.kills == [HOST_PID]

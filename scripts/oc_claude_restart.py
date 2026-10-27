@@ -2,10 +2,10 @@
 """oc_claude_restart.py — the guarded Claude host restart, queued FROM INSIDE a Claude Code Manager's own turn.
 
 claude_restart.sh refuses (exit 3) while any session is unsettled, and the Manager's own turn IS one. So this script
-detaches a background job and returns at once; the Manager then ends its turn. The job retries claude_restart.sh until
-it stops refusing, and tells Dan with a TOPMOST Windows pop-up (the same one oc_restart.py uses):
-  ✅ restarted (and the requested --resume / --launch-manager done) · ❌ failed after the SIGTERM (exit 1; inspect
-  the state) · ⏱️ still refused at the timeout, nothing signalled (which session was holding it).
+detaches one operation-keyed job and returns QUEUED, not restarted. Only typed same-ID
+pre-stop own-turn/settlement/transition-lock holds retry. Permanent or unknown refusals and
+post-stop outcomes do not blindly rerun argv. A viable replacement is observed by the engine
+beyond the pre-stop queue budget. Popups use its service/Manager/notice facts, not option text.
 
   oc.sh claude_restart --close-idle                                   # restart only; Dan opens a New Manager
   oc.sh claude_restart --close-idle --resume ‹uuid›                    # and resume this same conversation
@@ -16,7 +16,7 @@ the turn. Log: /tmp/opencode/oc_claude_restart.log
 """
 from __future__ import annotations
 
-import argparse, os, subprocess, sys, time, uuid
+import argparse, json, os, subprocess, sys, time, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -36,14 +36,74 @@ def refusal_reason(out: str) -> str:
     return (out.strip().splitlines() or ["(no output)"])[-1][:600]
 
 
+def bind_operation(args):
+    """Parse both ID aliases/equals forms; every request retains its ID before detach."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument('--operation-id', '--_operation-id', dest='operation_id')
+    parser.add_argument('--recover')
+    parser.add_argument('--status')
+    parsed, _ = parser.parse_known_args(args)
+    operation_id = parsed.recover or parsed.status or parsed.operation_id or str(uuid.uuid4())
+    if not (parsed.recover or parsed.status or parsed.operation_id):
+        args = [*args, '--operation-id', operation_id]
+    return args, operation_id
+
+
+def restart_envelope(text, operation_id=None):
+    """Machine envelope only; prose/exit code can never authorize retry or success claims."""
+    found = None
+    decoder = json.JSONDecoder()
+    for offset, char in enumerate(text):
+        if char != '{':
+            continue
+        try:
+            candidate, _ = decoder.raw_decode(text[offset:])
+        except ValueError:
+            continue
+        if (isinstance(candidate, dict) and candidate.get('schema') == 'claude-restart/1'
+                and (operation_id is None or candidate.get('operation_id') == operation_id)):
+            found = candidate
+    return found
+
+
+def retryable(envelope):
+    if not envelope:
+        return False
+    retry = envelope.get('retry') or {}
+    return (retry.get('safe_pre_stop_retry') is True and
+        retry.get('classification') in ('own_turn', 'settlement', 'transition_lock') and
+        envelope.get('phase') in ('waiting', 'settling') and
+        not any(effect.get('kind') in ('host_signal', 'selector_commit', 'start_host')
+                for effect in envelope.get('effects') or []))
+
+
+def outcome_text(envelope, operation_id):
+    if not envelope:
+        return f'Outcome unknown. Operation {operation_id}; query its status, do not repeat the switch.'
+    service, manager, notice = (envelope.get(k) or {} for k in ('service', 'manager', 'notice'))
+    label = (service.get('account') or {}).get('label') or 'unknown account'
+    if service.get('state') == 'ready':
+        prefix = (f'Switch failed; {label} service restored' if envelope.get('direction') == 'restore_old' else
+                  f'{label} host ready')
+    elif service.get('state') == 'starting':
+        prefix = 'Replacement still starting; not ready yet'
+    else:
+        prefix = f"{envelope.get('requested_transition', 'unknown')}: phase {envelope.get('phase', 'unknown')}; service {service.get('state', 'unknown')}"
+    details = f"Manager {manager.get('state', 'unknown')}; notice {notice.get('delivery_status') or notice.get('status') or 'not scheduled'}."
+    errors = envelope.get('errors') or []
+    error = ('\n' + str(errors[-1].get('message', ''))) if errors else ''
+    return prefix + '. ' + details + error + '\nOperation ' + operation_id + '\n' + str((envelope.get('commands') or {}).get('status', ''))
+
+
 # @beacon[
 #   id=opc@queued_claude_restart_worker,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=Retry guarded restarts with one stable observer-recovery operation ID; a pane-owned durable gate cancels before effects. Partial stop receipts persist across retries/timeouts and are never described as still armed or nothing touched.,
+#   comment=Consume one engine envelope under a preallocated ID: retry only typed pre-stop transients, keep viable startup observation beyond the queue budget, preserve cancellation/partial effects and derive service/Manager/notice popup claims from retained facts rather than argv.,
 # ]
 def worker(script: str, args: list[str], timeout: int, interval: int, control=None) -> int:
-    """Queue the existing restart; observe cancellation during waits and after in-flight attempts."""
+    """Queue the one engine; typed pre-stop retry only, never another post-stop transition."""
+    args, operation_id = bind_operation(args)
     def cancelled():
         return control is not None and control.phase() == 'cancelled'
 
@@ -58,8 +118,6 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
             time.sleep(min(left, 0.2) if control is not None else left)
 
     t0, attempt = time.time(), 0
-    if '--account' in args and '--_operation-id' not in args:
-        args = [*args, '--_operation-id', str(uuid.uuid4())]
     if wait(3):
         return CANCELLED_EXIT
     while True:
@@ -72,7 +130,8 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
         print(f"=== attempt {attempt} {time.strftime('%H:%M:%S')} exit {r.returncode}\n{out}", flush=True)
         if cancelled():
             return CANCELLED_EXIT
-        if r.returncode != REFUSED:
+        envelope = restart_envelope(r.stdout, operation_id)
+        if r.returncode != REFUSED or not retryable(envelope):
             break
         if time.time() - t0 > timeout:
             popup("Claude host restart: NOT DONE (timed out)",
@@ -81,19 +140,21 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
             return REFUSED
         if wait(interval):
             return CANCELLED_EXIT
-    tail = "\n".join(out.splitlines()[-6:])
     if r.returncode == 0:
-        follow = ("and the Manager was resumed" if "--resume" in args
-                  else "and a fresh Manager was launched" if "--launch-manager" in args
-                  else "You can open a New Manager in the pane now")
-        popup("Claude host restart: DONE", f"The Claude host restarted and is healthy; {follow}.\n\n{tail}")
+        popup('Claude host restart: DONE' if envelope and envelope.get('service', {}).get('state') == 'ready' else
+              'Claude host restart: OUTCOME UNKNOWN', outcome_text(envelope, operation_id))
     else:
         popup("Claude host restart: FAILED",
-              f"claude_restart.sh exited {r.returncode} after {attempt} attempt(s). Inspect the state before "
-              f"retrying.\n\n{tail}")
+              outcome_text(envelope, operation_id))
     return r.returncode
 
 
+# @beacon[
+#   id=opc@queued_claude_restart_main,
+#   slice_labels=opc-basic,opc-claude-restart,
+#   kind=ast,
+#   comment=Allocates/parses every restart request ID before detach and returns QUEUED with status/recover commands, never a restart result; child attempts retain the same ID and canonical engine envelope.,
+# ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--timeout", type=int, default=3600,
@@ -103,6 +164,7 @@ def main() -> int:
     ap.add_argument("--_script", default=str(HERE / "claude_restart.sh"), help=argparse.SUPPRESS)
     ap.add_argument('--_control', type=Path, default=None, help=argparse.SUPPRESS)
     a, passthrough = ap.parse_known_args()
+    passthrough, operation_id = bind_operation(passthrough)
     if a._worker:
         return worker(a._script, passthrough, a.timeout, a.interval,
                       **({'control': RestartControl(a._control)} if a._control else {}))
@@ -113,9 +175,11 @@ def main() -> int:
                           *(['--_control', str(a._control)] if a._control else []), *passthrough],
                          stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          start_new_session=True, env=os.environ.copy())
-    print(f"🔁 Claude host restart queued (claude_restart.sh {' '.join(passthrough) or '(no options)'}): it retries "
-          f"every {a.interval}s until no session holds it (this turn included), within {a.timeout}s, then a topmost "
-          f"Windows pop-up reports the outcome. END YOUR TURN NOW. Log: {LOG}")
+    from claude_headless.restart_state import commands
+    print(json.dumps({'schema': 'claude-restart-queue/1', 'status': 'QUEUED', 'operation_id': operation_id,
+        'commands': commands(operation_id, {})}))
+    print(f'QUEUED, not restarted. Operation {operation_id}; only typed pre-stop holds retry every {a.interval}s '
+          f'within {a.timeout}s. END YOUR TURN NOW. Log: {LOG}')
     return 0
 
 

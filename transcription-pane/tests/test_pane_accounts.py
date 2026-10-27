@@ -55,6 +55,7 @@ class Machine:
         self.alive = False
         self.spawns = []
         self.reads = 0
+        self.receipts = {}
 
     def status(self):
         """The actual shape of scripts/claude_headless/accounts.py::status()."""
@@ -87,6 +88,21 @@ class Machine:
         self.alive = False
         if self.proc is not None:
             self.proc.code = code
+        if self.spawns and code in (0, 1, 3):
+            record = self.spawns[-1]
+            self.receipts[record['id']] = self.receipt(record, code)
+
+    def receipt(self, record, code=0, **changes):
+        return {'schema': 'claude-restart/1', 'operation_id': record['id'],
+            'request': {'account': record['account']}, 'phase': {0: 'service_ready', 1: 'recovery_required', 3: 'waiting'}[code],
+            'requested_transition': {0: 'succeeded', 1: 'failed', 3: 'refused'}[code],
+            'direction': 'continue_destination', 'effects': [],
+            'service': {'state': {0: 'ready', 1: 'failed', 3: 'unchecked'}[code],
+                        'account': {'label': self.selected, 'epoch': self.epoch}},
+            'manager': {'state': 'pending'}, 'notice': {'status': 'scheduled'},
+            'errors': [] if code == 0 else [{'message': 'no host signal; unsettled work retained' if code == 3 else
+                                            'destination selected but replacement startup failed'}],
+            'commands': {'recover': 'bash scripts/claude_restart.sh --recover ' + record['id']}, **changes}
 
 
 class SwitchFixture(unittest.TestCase):
@@ -103,6 +119,7 @@ class SwitchFixture(unittest.TestCase):
         switch = claude_accounts.AccountSwitch(
             state_path=self.machine_dir() / 'switch.json', log_path=self.machine_dir() / 'switch.log',
             run_status=fields.pop('run_status', machine.status), spawn=fields.pop('spawn', machine.spawn),
+            read_operation=fields.pop('read_operation', lambda operation_id: machine.receipts.get(operation_id)),
             clock=machine.clock, alive=fields.pop('alive', machine.is_alive), **fields)
         return switch
 
@@ -254,7 +271,7 @@ class OperationTests(SwitchFixture):
         switch.switch('work', 'op-00000001')
         self.attempt(switch, 3)
         self.attempt(switch, 0, line=2)
-        self.assertEqual(switch.operation()['operation']['phase'], 'switching')
+        self.assertEqual(switch.operation()['operation']['phase'], 'waiting')  # log/exit alone is not service evidence
         self.machine.selected, self.machine.epoch = 'work', 5
         self.machine.finish(0)
         self.machine.clock.now += 5
@@ -273,7 +290,7 @@ class OperationTests(SwitchFixture):
         self.machine.clock.now += 5
         operation = switch.operation()['operation']
         self.assertEqual(operation['phase'], 'refused')
-        self.assertIn('personal is still active', operation['detail'])
+        self.assertIn('no host signal', operation['detail'])
         self.assertFalse(switch.status(force=True)['selected']['label'] == 'work')
 
     def test_a_failure_after_the_signal_is_reported_with_its_exit(self):
@@ -283,8 +300,8 @@ class OperationTests(SwitchFixture):
         self.machine.finish(1)
         self.machine.clock.now += 5
         operation = switch.operation()['operation']
-        self.assertEqual(operation['phase'], 'failed')
-        self.assertIn('exited 1', operation['detail'])
+        self.assertEqual(operation['phase'], 'recovery_required')
+        self.assertIn('replacement startup failed', operation['detail'])
 
     def test_a_rejected_restart_command_is_a_refusal_not_a_switch(self):
         switch = self.switch()
@@ -318,6 +335,8 @@ class OperationTests(SwitchFixture):
         self.assertEqual(code, 200)
         self.assertTrue(body['operation']['alreadyActive'])
         self.assertEqual(body['operation']['phase'], 'active')
+        self.assertEqual(body['operation']['service']['state'], 'unchecked')
+        self.assertIn('already selected', body['operation']['detail'])
         self.assertEqual(self.machine.spawns, [])
 
     def test_an_unenrolled_label_is_refused_before_any_process(self):
@@ -369,7 +388,7 @@ class OperationTests(SwitchFixture):
         self.machine.selected, self.machine.epoch = 'work', 5
         self.machine.finish(1)
         self.machine.clock.now += 5
-        self.assertEqual(switch.operation()['operation']['phase'], 'failed')
+        self.assertEqual(switch.operation()['operation']['phase'], 'recovery_required')
 
     def test_selector_changed_without_success_receipt_is_not_active(self):
         switch = self.switch()
@@ -431,6 +450,37 @@ class OperationTests(SwitchFixture):
             switch.operation('op-00000009')
         self.assertEqual(caught.exception.code, 404)
 
+    def test_recovery_receipt_survives_reload_and_never_claims_old_restore_as_target_active(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        record = switch._read_record()
+        record.update(pid=None, procStart=None)  # pane died after spawn, before saving its PID
+        switch._save(record)
+        self.assertEqual(self.switch().operation()['operation']['phase'], 'unknown')
+        self.machine.receipts[record['id']] = self.machine.receipt(record, 1, phase='starting', direction='restore_old',
+            service={'state': 'starting', 'account': {'label': 'personal', 'epoch': 4}})
+        self.assertEqual(self.switch().operation()['operation']['phase'], 'starting')
+        self.machine.receipts[record['id']]['service']['state'] = 'ready'
+        restored = self.switch().operation()['operation']
+        self.assertEqual(restored['phase'], 'restored')
+        self.assertIn('Switch failed; personal service restored', restored['detail'])
+        self.assertIn('Manager pending', restored['detail'])
+        self.assertEqual(self.switch().status(force=True)['selected']['label'], 'personal')
+        second = self.switch()
+        second.switch('work', 'op-00000002')
+        newer = second._read_record()
+        self.machine.selected, self.machine.epoch = 'work', 5
+        self.machine.receipts[newer['id']] = self.machine.receipt(newer, 0, phase='starting', requested_transition='pending',
+            service={'state': 'starting', 'account': {'label': 'work', 'epoch': 5}})
+        self.assertEqual(self.switch().operation()['operation']['phase'], 'starting')
+        self.machine.receipts[newer['id']] = self.machine.receipt(newer)
+        self.assertEqual(self.switch().operation()['operation']['phase'], 'active')
+        self.assertEqual(self.switch().operation(record['id'])['operation']['phase'], 'restored')
+        today = self.switch().status(force=True)
+        self.assertEqual(today['selected']['label'], 'work')
+        self.assertEqual(today['operation']['id'], newer['id'])
+        self.assertEqual(len(self.machine.spawns), 2)  # GET/reload never advances, recovers or spawns
+
 
 class IntegrationContractTests(SwitchFixture):
     """The exact commands this pane hands the lead's scripts, pinned offline."""
@@ -460,7 +510,7 @@ class IntegrationContractTests(SwitchFixture):
         self.assertEqual(args[4], '--_worker')
         self.assertEqual(args[args.index('--account') + 1], 'work')
         self.assertIn('--close-idle', args)
-        self.assertEqual(args[args.index('--_operation-id') + 1], 'switch-fixture')
+        self.assertEqual(args[args.index('--operation-id') + 1], 'switch-fixture')
         self.assertEqual(args[args.index('--resume') + 1], record['managerUuid'])
         self.assertTrue(popen.call_args.kwargs['start_new_session'])
         self.assertEqual(popen.call_args.kwargs['stdin'], claude_accounts.subprocess.DEVNULL)
@@ -479,8 +529,9 @@ class IntegrationContractTests(SwitchFixture):
         with patch.object(oc_claude_restart, 'worker', fake_worker), patch.object(sys, 'argv', argv):
             code = oc_claude_restart.main()
         self.assertEqual(code, 0)
-        self.assertEqual(seen['args'], ['--account', 'work', '--close-idle',
+        self.assertEqual(seen['args'][:-2], ['--account', 'work', '--close-idle',
                                         '--resume', '11111111-1111-4111-8111-111111111111'])
+        self.assertEqual(seen['args'][-2], '--operation-id')
         self.assertEqual((seen['timeout'], seen['interval']), (3600, 15))
         self.assertTrue(seen['script'].endswith('claude_restart.sh'))
 

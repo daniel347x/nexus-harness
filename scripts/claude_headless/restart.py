@@ -61,7 +61,7 @@ CANCELLED_EXIT = 4
 
 # @beacon[
 #   id=opc@claude_restart_control,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-claude-restart,
 #   kind=ast,
 #   comment=Per-operation durable cancellation gate shared by pane and queued restart: flock serializes waiting-to-cancelled against waiting-to-stopping before any old-process close/stop; a cancelled gate can never start stopping.,
 # ]
@@ -173,7 +173,7 @@ def owner_proved_dead(record: dict) -> bool:
     """Proved-dead proof: the record's native owner cannot exist any more.
 
     ``exited`` is the host's own proved-exit state; ``launch_failed`` is written only when a launch
-    failed without creating a subprocess (owner gone, generation 0). Neither can be closed, killed
+    failed with no subprocess and a free UUID lock (including a retained launch intent). Neither can be closed, killed
     or resumed by a host restart, so that record's retained markers are reported, never blocking.
     """
     return record.get("owner") == "gone" and record.get("state") in ("exited", "launch_failed")
@@ -360,7 +360,7 @@ def _posix_witness(pid):
 
 # @beacon[
 #   id=opc@claude_restart_guarded,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
 #   comment=One durable lifecycle entry for ordinary restarts and switches: binds request/recipe before effects under the existing transition lock, replays or recovers the same ID, preserves preflight/settlement and restores old service only from verified persisted old selection.,
 # ]
@@ -370,14 +370,13 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                     notify_manager=None, control=None, operation_id=None, manager_policy=None,
                     recover=False) -> dict:
     from .accounts import transition_lock
-    from .restart_state import journal, read_operations
+    from .restart_state import journal, read_operations, physical_pending
     operation_id = operation_id or str(uuid.uuid4())
     root = Path(state_root) if state_root is not None else None
     inspection = None
     try:
         candidate_root = root or Path.home() / '.local/state/opencode-companion/claude-headless'
-        unfinished = any((record.get('transition') or {}).get('physical_active')
-                         for record in read_operations(candidate_root))
+        unfinished = any(physical_pending(record) for record in read_operations(candidate_root))
         if unfinished and root is None:
             root = candidate_root
         if not recover and not unfinished and not (root and read_operations(root, operation_id)):
@@ -402,7 +401,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
             existing = read_operations(root, operation_id)
             for pending in read_operations(root):
                 transition = pending.get('transition') or {}
-                if pending['operation_id'] != operation_id and transition.get('physical_active'):
+                if pending['operation_id'] != operation_id and physical_pending(pending):
                     problem = RestartRefused('unfinished physical transition ' + pending['operation_id'] +
                         '; inspect/recover that operation, not a new restart', classification='evidence_reconciliation')
                     problem.operation = pending
@@ -454,13 +453,18 @@ class RestartLifecycle:
                        'operation_id': operation_id}
         self.storage_errors = []
         self.inspection = inspection
+        self.observed_service = None
+        self.volatile_errors = []
 
     @property
     def transition(self):
         return self.record['transition']
 
     def refresh(self):
-        self.record = self.owner.read(self.operation_id) or self.record
+        try:
+            self.record = self.owner.read(self.operation_id) or self.record
+        except Exception as error:
+            self.storage_errors.append(type(error).__name__ + ': ' + str(error))
         return self.record
 
     def patch(self, *, fields=None, action=None, error=None, essential=True):
@@ -489,6 +493,8 @@ class RestartLifecycle:
             if essential:
                 raise
             self.storage_errors.append(type(failure).__name__ + ': ' + str(failure))
+            if error:
+                self.volatile_errors.append({**error, 'durable': False})
             # The already-durable recipe/start identities still authorize selector-aware
             # service restoration. Uncommitted observations stay explicitly local/pending.
             if fields:
@@ -503,7 +509,7 @@ class RestartLifecycle:
 
     def fail(self, error, *, essential=False):
         self.patch(error={'phase': self.transition['phase'], 'type': type(error).__name__,
-                          'message': str(error)}, essential=essential)
+                          'message': str(error), 'post_stop': bool(self.transition.get('host_stop_intended'))}, essential=essential)
 
     def effect(self, kind, target, call, *, attempt=1, essential=True):
         key = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
@@ -566,6 +572,7 @@ class RestartLifecycle:
             current = self.owner.read(self.operation_id)
             episode = self.owner.store.get('quota_checks', '', recipe['episode_id'])
             if not current or not current.get('transition') or not episode:
+                self.record = None  # an unacknowledged/rolled-back admission never authorizes effects
                 raise
             if current['transition']['request'] != self.request():
                 raise
@@ -619,6 +626,8 @@ class RestartLifecycle:
             initial = self.inspection or self.client.call('health')
             if str(initial.get('state_root')) != str(self.root):
                 raise RestartRefused('--state-root differs from the inspected host state-root')
+            if initial.get('socket_path') and str(initial['socket_path']) != socket_path_of(self.client):
+                raise RestartRefused('inspected host socket namespace differs from this operation endpoint')
             if self.record and (initial.get('host_pid') != self.transition['recipe']['old_host']['host_pid']
                     or initial.get('process_witness') != self.transition['recipe']['old_host']['process_witness']):
                 raise RestartRefused('the recorded old host changed; recover needs exact ownership reconciliation')
@@ -679,13 +688,15 @@ class RestartLifecycle:
 
     def native_absence(self):
         """All recorded/current native owners: exact witness absent, settled drain and free UUID lock."""
-        from .restart_state import lock_free
-        from .store import Store
         proofs = self.transition.get('native_exit_proofs')
         if proofs is None:
             raise RestartError('old host exit lacks retained final native settlement/drain proofs')
-        current = self.owner.store.sessions()
-        for row in [*proofs, *current]:
+        self.prove_native_absence([*proofs, *self.owner.store.sessions()])
+
+    def prove_native_absence(self, rows):
+        """The same fresh OS/UUID absence proof before host signal and on offline recovery."""
+        from .restart_state import lock_free
+        for row in rows:
             if not owner_proved_dead(row):
                 raise RestartError('native owner/drain not proved settled: ' + session_label(row))
             recorded = row.get('process_witness')
@@ -717,6 +728,14 @@ class RestartLifecycle:
             direction = 'continue_destination'
             self.patch(fields={'direction': direction}, essential=False)
         if truth == 'old' and recipe['destination'] is not None and direction != 'restore_old':
+            if not lock_free(self.root / 'host.lock'):
+                raise RestartError('replacement ownership already present before selection; recover this operation to observe/restore it')
+            try:
+                endpoint = self.client.call('health')
+            except (OSError, RuntimeError):
+                endpoint = None
+            if endpoint:
+                raise RestartError('an endpoint already answers before selection; preserve it and reconcile the same operation')
             destination = recipe['destination']
             self.patch(fields={'phase': 'applying_target'})
             if destination.get('config_dir'):
@@ -761,6 +780,7 @@ class RestartLifecycle:
         token = self.transition.get('start_token') or recipe['start_tokens'][direction]
         candidate = self.transition.get('candidate') or {}
         launched = False
+        observing_since, next_diagnostic = self.clock(), self.clock()
         while True:
             receipt = None
             try:
@@ -775,12 +795,17 @@ class RestartLifecycle:
                 if live:
                     candidate = {k: receipt.get(k) for k in ('host_pid', 'process_witness', 'start_token', 'operation_id', 'account')}
                     self.patch(fields={'candidate': candidate}, essential=False)
+                    if receipt.get('phase') == 'initialization_failed':
+                        self.patch(fields={'service': {'state': 'failed', 'error': receipt.get('error'),
+                            'host_pid': receipt['host_pid'], 'process_witness': receipt['process_witness']}}, essential=False)
+                        raise RestartError('replacement reports terminal initialization failure; live ownership retained, recover this ID')
             try:
                 health = self.client.call('health')
             except (OSError, RuntimeError):
                 health = None
             if health:
-                self.refresh()
+                if not self.storage_errors:
+                    self.refresh()
                 evidence = service_evidence(self.transition, health, selector_snapshot(), self.witness,
                                             source='external_coordinator')
                 if evidence:
@@ -789,6 +814,7 @@ class RestartLifecycle:
                     except Exception as error:
                         self.patch(fields={'service': {'state': 'unconfirmed', 'error': type(error).__name__}}, essential=False)
                         raise RestartError('replacement is alive but required list/store service is unavailable') from error
+                    self.observed_service = evidence
                     self.report['phases']['host_started'] = {'pid': health['host_pid'],
                         'process_witness': health['process_witness'], 'state_root': str(self.root)}
                     self.patch(fields={'phases': self.report['phases']}, essential=False)
@@ -800,12 +826,17 @@ class RestartLifecycle:
                         self.patch(fields={'service': evidence, 'physical_active': False,
                             'phase': 'service_ready', 'requested_transition': 'failed' if direction == 'restore_old' else 'succeeded'}, essential=False)
                     return
+                self.patch(fields={'service': {'state': 'unconfirmed', 'host_pid': health.get('host_pid'),
+                    'process_witness': health.get('process_witness'),
+                    'error': 'endpoint namespace/witness/selection/start binding is unconfirmed'}}, essential=False)
                 raise RestartError('alive endpoint has unconfirmed/wrong namespace, witness or selection; not replaced')
             free = lock_free(self.root / 'host.lock')
             witness = candidate.get('process_witness')
             alive = bool(witness and self.witness(candidate.get('host_pid')) == witness)
             if not alive and free:
                 if launched:
+                    self.patch(fields={'service': {'state': 'failed', 'host_pid': candidate.get('host_pid'),
+                        'process_witness': witness, 'evidence': {'candidate_absent': True, 'host_lock_free': True}}}, essential=False)
                     raise RestartError('replacement candidate is proved absent and host.lock is free; recover this ID after fixing startup')
                 # A previous failed start is tried only on an explicit recover pass, after
                 # the same absence proofs. No normal-command blind permanent-failure loop.
@@ -826,18 +857,25 @@ class RestartLifecycle:
                         'start_token': token, 'operation_id': self.operation_id,
                         'account': answer.get('account')}
                     self.patch(fields={'candidate': candidate}, essential=False)
-                except Exception:
+                except Exception as error:
                     # Popen or the starter reply may already have succeeded. Reobserve lock,
                     # child receipt and ordinary endpoint BEFORE calling this a dead start.
                     if lock_free(self.root / 'host.lock'):
+                        self.patch(fields={'service': {'state': 'failed', 'error': str(error),
+                            'evidence': {'starter_failed': True, 'host_lock_free': True}}}, essential=False)
                         raise
                 continue
             self.patch(fields={'phase': 'starting', 'service': {'state': 'starting',
                 'reason': 'candidate initializing/unbound' if alive else 'host.lock held; ownership unconfirmed'}}, essential=False)
+            if self.clock() >= next_diagnostic:
+                print(f'Operation {self.operation_id}: replacement starting, not ready yet '
+                      f'({self.clock() - observing_since:g}s observed); no competing start.', file=sys.stderr, flush=True)
+                next_diagnostic = self.clock() + 30  # diagnostics only, never an ownership/startup deadline
             self.sleep(self.interval)  # diagnostic polling only; no elapsed startup/TTL verdict
 
     def result(self):
         from .restart_state import envelope
+        observed_direction = self.transition['direction']
         self.refresh()
         episode = self.owner.store.get('quota_checks', '', self.transition['recipe']['episode_id'])
         result = envelope(self.record, episode=episode)
@@ -846,6 +884,13 @@ class RestartLifecycle:
         result['account'] = self.transition.get('service', {}).get('account') or self.report.get('account')
         if self.storage_errors:
             result['finalization_pending'] = self.storage_errors
+            result['errors'] += self.volatile_errors
+            if self.observed_service and result['service'].get('state') != 'ready':
+                result['service'] = {**self.observed_service, 'durable': False}
+                result['direction'] = observed_direction
+                if observed_direction == 'restore_old':
+                    result['requested_transition'] = 'failed'
+                    result['outcome_durable'] = False
         return result
 
 
@@ -1032,6 +1077,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                 "ownership changed while restarting; nothing was signalled - " + "; ".join(
                     f"{session_label(record)}: {owner_hold(record)}"
                     for record in (remaining or still_alive)))
+        lifecycle.prove_native_absence(final_rows)  # unreadable witness is not observed absence
         final = client.call("health")
         if final.get("supervision_error"):
             report["phases"]["supervision_error_reported"] = {
@@ -1047,6 +1093,9 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
             raise RestartRefused(
                 "cannot verify the live host's PID/start witness; refusing to signal it")
         lifecycle.before_effects()
+        observations = [row for row in lifecycle.owner.store.records('observations')
+            if row.get('retirement', {}).get('operation_id') == operation_id]
+        lifecycle.record = lifecycle.owner.update(operation_id, observations=observations)
         lifecycle.patch(fields={'phase': 'host_stop_intended', 'host_stop_intended': True,
             'native_exit_proofs': [{**native_identity(row), 'owner': row.get('owner'), 'state': row.get('state')}
                                    for row in final_rows], 'phases': report['phases']})
@@ -1060,12 +1109,16 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
     except Exception as error:
         if lifecycle.record:
             lifecycle.patch(fields={'phases': report['phases']}, essential=False)
+            finish_observer_recovery({**report, 'observer_recovery': {'operation_id': operation_id, 'state_root': str(state_root)}},
+                outcome='refused', failure=f'{type(error).__name__}: {error}', client=client)
         raise RestartRefused(
             f"restart refused before any signal: {type(error).__name__}: {error}; nothing was "
             "signalled") from error
     except BaseException as error:
         if lifecycle.record:
             lifecycle.patch(fields={'phases': report['phases']}, essential=False)
+            finish_observer_recovery({**report, 'observer_recovery': {'operation_id': operation_id, 'state_root': str(state_root)}},
+                outcome='interrupted', failure=type(error).__name__, client=client)
         raise
 
     try:
@@ -1192,7 +1245,7 @@ def switch_notice(report, *, outcome, failure=None):
 
 
 def run_followup(client, *, resume=None, launch_manager=False, model=None, effort=None,
-                 fresh_uuid=None) -> dict:
+                 fresh_uuid=None, strict=False) -> dict:
     """Ask the (fresh) host for one Manager resume or launch through the manager launcher.
 
     Exact resume uses Host.reconnect's serialized same-UUID snapshot path, not repeated raw
@@ -1212,8 +1265,18 @@ def run_followup(client, *, resume=None, launch_manager=False, model=None, effor
         if not model or not effort:
             raise ValueError("--launch-manager requires explicit --model and --effort")
         import claude_manager_headless as launcher
+        if fresh_uuid:
+            try:
+                registered = client.call('state', execution_id='cc-' + fresh_uuid)
+            except ValueError:
+                registered = None
+            if registered is not None:
+                launcher.stored_prompt(registered)
+                return {'status': 'launch_observed_or_reconnected', 'sent': False,
+                    'record': client.call('reconnect', execution_id=registered['execution_id'],
+                                          generation=registered['generation'])}
         return launcher.run_launch(client, argparse.Namespace(
-            socket_path=None, uuid=fresh_uuid, cwd=None, model=model, effort=effort, agent=None,
+            socket_path=None, uuid=fresh_uuid, cwd=None, model=model, effort=effort, strict=strict, agent=None,
             program=None, socket_handle=None, parent=None, workflowy_url=None))
     raise ValueError("the follow-up requires --resume <uuid> or --launch-manager")
 
@@ -1266,10 +1329,12 @@ def complete_followup(client, root, operation_id, *, sleep=time.sleep, witness_f
                 try:
                     run_followup(client, resume=request.get('resume') if policy == 'exact' else None,
                         launch_manager=policy == 'fresh', model=request.get('model'), effort=request.get('effort'),
-                        fresh_uuid=transition['recipe']['fresh_manager_uuid'])
-                except Exception:
+                        fresh_uuid=transition['recipe']['fresh_manager_uuid'], strict=request.get('strict', False))
+                except Exception as lost_reply:
                     # Reconnect/launch can succeed before reply. Only observe that exact UUID;
                     # never allocate a second fresh persona or treat an initializing g3 as ready.
+                    owner.transition_update(operation_id, error={'phase': 'followup_pending',
+                        'type': type(lost_reply).__name__, 'message': str(lost_reply)})
                     state = client.call('state', execution_id=eid)
                     if (state.get('owner') != 'host' or state.get('state') in ('exited', 'launch_failed')):
                         raise
@@ -1284,8 +1349,15 @@ def complete_followup(client, root, operation_id, *, sleep=time.sleep, witness_f
                     break
                 sleep(DEFAULT_POLL_SECONDS)
         except Exception as error:
-            owner.transition_update(operation_id, fields={'manager': {'state': 'failed', 'execution_id': eid,
-                'error': str(error)}, 'phase': 'followup_pending'},
+            observed = None
+            try:
+                observed = manager_evidence(client.call('state', execution_id=eid), witness_fn)
+            except Exception:
+                pass
+            ready = observed and observed['state'] == 'ready'
+            owner.transition_update(operation_id, fields={'manager': observed if ready else {
+                'state': 'failed', 'execution_id': eid, 'error': str(error)},
+                'phase': 'settled' if ready else 'followup_pending'},
                 error={'phase': 'followup_pending', 'type': type(error).__name__, 'message': str(error)})
             # One narrow labelled post-stop failure episode, independent of direct follow-up.
             try:
@@ -1348,7 +1420,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 # @beacon[
 #   id=opc@claude_restart_main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
 #   comment=One command family for guarded restart/switch and same-ID recovery/status while absent or starting; emits typed claude-restart/1 facts on every outcome and restores recorded Manager policy only after releasing the physical transition lock.,
 # ]
@@ -1367,25 +1439,46 @@ def main(argv=None) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be finite and positive")
 
-    from .restart_state import read_operations, envelope, lock_free
+    from .restart_state import read_operations, read_receipt, envelope, lock_free, service_evidence
     from .host import STATE_ROOT
     root = args.state_root or STATE_ROOT
     if args.status or args.operations:
         try:
             if args.status:
-                result = envelope(read_operations(root, args.status))
+                record = read_operations(root, args.status)
+                result = read_receipt(root, args.status)
+                if result is None:
+                    raise ValueError('unknown restart operation')
                 from .accounts import selector_snapshot
                 try:
-                    observation = {'selector': selector_snapshot(),
+                    selector = selector_snapshot()
+                    observation = {'selector': selector,
                         'host_lock_free': lock_free(Path(root) / 'host.lock', read_only=True)}
+                    if record.get('transition'):
+                        namespace = record['transition']['request']['namespace']
+                        if args.socket_path and str(args.socket_path) != namespace['socket_path']:
+                            raise ValueError('status socket override differs from recorded namespace')
+                        args.socket_path = Path(namespace['socket_path'])
+                        candidate = record['transition'].get('candidate') or {}
+                        observation['candidate_witness'] = _posix_witness(candidate['host_pid']) if candidate.get('host_pid') else None
+                        try:
+                            reader = open_client(args)
+                            health = reader.call('health')
+                            reader.call('list', all=True, summary=True)
+                            observation['service'] = service_evidence(record['transition'], health, selector,
+                                _posix_witness, source='read_only_status')
+                        except (OSError, RuntimeError):
+                            observation['service'] = {'state': 'unbound_or_unavailable'}
                 except Exception as error:
                     observation = {'error': type(error).__name__ + ': ' + str(error)}
                 result['current_observation'] = observation
             else:
-                result = {'schema': 'claude-restart/1', 'operations': [envelope(record) for record in read_operations(root)
-                    if not record.get('transition') or record['transition'].get('physical_active') or
-                    record['transition'].get('service', {}).get('state') != 'ready' or
-                    record['transition'].get('manager', {}).get('state') not in ('ready', 'not_requested')]}
+                receipts = [read_receipt(root, record['operation_id']) for record in read_operations(root)]
+                result = {'schema': 'claude-restart/1', 'operations': [receipt for receipt in receipts
+                    if receipt.get('service', {}).get('state') != 'ready' or
+                    receipt.get('manager', {}).get('state') not in ('ready', 'not_requested') or
+                    receipt.get('notice', {}).get('status') not in (None, 'not_requested', 'sent', 'deferred_by_operator', 'cancelled_by_operator') or
+                    (receipt.get('publication', {}).get('enabled') and receipt['publication'].get('status') != 'confirmed')]}
             print(json.dumps(result, ensure_ascii=False))
             return 0  # query success is not operation success
         except Exception as error:
@@ -1472,13 +1565,18 @@ def main(argv=None) -> int:
     if report.get('service', {}).get('state') == 'ready':
         try:
             actual_root = report['request']['namespace']['state_root']
-            report.update(complete_followup(client, actual_root, operation_id))
+            finalized = complete_followup(client, actual_root, operation_id)
+            if report['service'].get('durable') is False and finalized.get('service', {}).get('state') != 'ready':
+                finalized.pop('service', None)  # don't erase a truthful, explicitly non-durable endpoint observation
+            report.update(finalized)
             report['followup'] = {'status': report['manager']['state'], 'sent': False}
             if report['manager']['state'] == 'failed':
                 report['followup_error'] = report['manager'].get('error')
                 print('the host is ready, but the follow-up failed: ' + str(report['followup_error']), file=sys.stderr)
                 exit_code = ERROR_EXIT
             if report['requested_transition'] == 'failed':
+                exit_code = ERROR_EXIT
+            if report.get('finalization_pending'):
                 exit_code = ERROR_EXIT
         except Exception as error:
             report['finalization_pending'] = str(error)

@@ -197,6 +197,12 @@ def resolve_account(label):
     raise ValueError(f'no enrolled native Max login currently holds {label}; check claude_accounts status')
 
 
+# @beacon[
+#   id=opc@commit_claude_selection,
+#   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
+#   kind=ast,
+#   comment=Sole durable selector commit after proved old-host exit: compare exact previous/native truth, fsync file/replace/parent/readback, and reconcile a persisted same-operation target without replacement or another epoch.,
+# ]
 def commit_selection(account, *, expected_previous=None, operation_id=None, target_epoch=None):
     """Sole selector writer: compare old truth; same-operation target is sync/readback, not replace.
 

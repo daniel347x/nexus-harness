@@ -14,7 +14,7 @@ from claude_headless import accounts, restart
 from claude_headless.observer_recovery import ObserverRecovery
 from claude_headless.restart_state import read_operations, journal
 from test_claude_accounts import native
-from test_claude_headless_restart import Harness, rec, wit, HOST_PID, NEW_PID, CANONICAL
+from test_claude_headless_restart import Harness, rec, wit, HOST_PID, NEW_PID, CANONICAL, stored_manager_record
 
 
 class CoordinatorGone(BaseException):
@@ -93,7 +93,7 @@ def test_intent_failure_precedes_every_stopping_effect(recovery, monkeypatch, se
     assert result['operation_id'] == h.operation_id and h.starts == 1 and len(h.kills) == 1
 
 
-@pytest.mark.parametrize('winner', ['cancel', 'stop_then_crash'])
+@pytest.mark.parametrize('winner', ['cancel', 'stop_then_crash', 'gate_write_phase_gap'])
 def test_cancel_and_stopping_gate_race_preserves_effect_truth(recovery, monkeypatch, winner):
     h = recovery
     h.rows = [rec(9001, state='ready', owner='host')]
@@ -112,12 +112,25 @@ def test_cancel_and_stopping_gate_race_preserves_effect_truth(recovery, monkeypa
             original(self)
             raise CoordinatorGone('gate stopping committed, no close issued')
         with monkeypatch.context() as m:
-            m.setattr(restart.RestartLifecycle, 'before_effects', crash)
+            if winner == 'gate_write_phase_gap':
+                update = ObserverRecovery.transition_update
+                def lost_phase(self, *a, **kw):
+                    if kw.get('fields', {}).get('phase') == 'settling':
+                        raise CoordinatorGone('gate stopping won before lifecycle phase commit')
+                    return update(self, *a, **kw)
+                m.setattr(ObserverRecovery, 'transition_update', lost_phase)
+            else:
+                m.setattr(restart.RestartLifecycle, 'before_effects', crash)
             with pytest.raises(CoordinatorGone):
                 invoke(h, control=control)
         assert control.phase() == 'stopping' and not control.cancel()
-        assert row(h)['transition']['phase'] == 'settling'
+        assert row(h)['transition']['phase'] == ('waiting' if winner == 'gate_write_phase_gap' else 'settling')
         assert not h.kills and 'close_input' not in h.client.methods
+        original_id = h.operation_id
+        h.operation_id = 'not-another-operation'
+        with pytest.raises(restart.RestartRefused, match='unfinished physical transition'):
+            invoke(h)
+        h.operation_id = original_id
         result = invoke(h, recover=True)
         assert result['requested_transition'] == 'succeeded'
         assert h.starts == 1 and len(h.client.params_for('close_input')) == 1
@@ -199,7 +212,8 @@ def test_plain_restart_recovers_absent_host_under_same_id(recovery, monkeypatch,
         invoke(h, account=None)
     h.kill = original
     before = accounts.selector_path().read_bytes()
-    monkeypatch.setattr(restart, 'open_client', lambda args: pytest.fail('status must not contact or start a host'))
+    monkeypatch.setattr(restart, 'open_client', lambda args: h.client)  # read-only failed health is allowed; no effects
+    monkeypatch.setattr(restart, '_posix_witness', h.witness)
     assert restart.main(['--state-root', h.state_root, '--status', h.operation_id]) == 0
     assert json.loads(capsys.readouterr().out)['operation_id'] == h.operation_id
     assert restart.main(['--state-root', h.state_root, '--operations']) == 0
@@ -241,7 +255,8 @@ def test_apply_failure_restores_old_service_without_reapplying_target(recovery, 
     assert (h.destination / 'settings.json.bak').read_text() == '.claude-work'
 
 
-def test_selector_exception_before_replace_restores_old(recovery, monkeypatch):
+@pytest.mark.parametrize('seam', ['writer_before', 'file_fsync', 'replace_before'])
+def test_selector_exception_before_replace_restores_old(recovery, monkeypatch, seam):
     h = recovery
     old = accounts.selector_path().read_bytes()
     original = accounts._write
@@ -249,7 +264,23 @@ def test_selector_exception_before_replace_restores_old(recovery, monkeypatch):
         if Path(path) == accounts.selector_path():
             raise OSError('before selector replacement')
         return original(path, value)
-    monkeypatch.setattr(accounts, '_write', write)
+    if seam == 'writer_before':
+        monkeypatch.setattr(accounts, '_write', write)
+    elif seam == 'file_fsync':
+        fsync = accounts.os.fsync
+        def failed_sync(fd):
+            target = Path(os.readlink('/proc/self/fd/' + str(fd)))
+            if target.name.startswith('.claude-account.json.'):
+                raise OSError('selector file fsync before replacement')
+            return fsync(fd)
+        monkeypatch.setattr(accounts.os, 'fsync', failed_sync)
+    else:
+        replace = accounts.os.replace
+        def failed_replace(source, target):
+            if Path(target) == accounts.selector_path():
+                raise OSError('selector replace failed before effect')
+            return replace(source, target)
+        monkeypatch.setattr(accounts.os, 'replace', failed_replace)
     with pytest.raises(restart.RestartError) as error:
         invoke(h)
     assert error.value.report['direction'] == 'restore_old'
@@ -259,7 +290,7 @@ def test_selector_exception_before_replace_restores_old(recovery, monkeypatch):
                for e in row(h)['transition']['effects'].values())
 
 
-@pytest.mark.parametrize('seam', ['reply', 'parent_sync'])
+@pytest.mark.parametrize('seam', ['reply', 'parent_sync', 'writer_reply'])
 def test_selector_exception_after_replace_continues_destination_once(recovery, monkeypatch, seam):
     h = recovery
     replacements = []
@@ -272,6 +303,14 @@ def test_selector_exception_after_replace_continues_destination_once(recovery, m
                 raise OSError('selector replaced; syscall reply lost')
         return result
     monkeypatch.setattr(accounts.os, 'replace', replace)
+    if seam == 'writer_reply':
+        writer = accounts._write
+        def write_then_lost(path, value):
+            result = writer(path, value)
+            if Path(path) == accounts.selector_path():
+                raise OSError('write fsync replace parent-sync and readback succeeded before reply lost')
+            return result
+        monkeypatch.setattr(accounts, '_write', write_then_lost)
     sync = accounts._sync_parent
     fail = [True]
     def parent_sync(path):
@@ -322,3 +361,158 @@ def test_request_identity_conflict_and_other_unfinished_operation_are_not_new_st
     with pytest.raises(restart.RestartRefused, match='unfinished physical transition'):
         invoke(h)
     assert h.kills == [HOST_PID] and h.starts == 0
+
+
+@pytest.mark.parametrize('seam', ['reconnect_reply', 'ready_write_reply'])
+def test_same_uuid_reconnect_lost_reply_observes_generation_without_relaunch(recovery, monkeypatch, seam):
+    h = recovery
+    h.state_record = stored_manager_record(Path(h.state_root).parent)
+    snapshots = Path(h.state_record['run_dir'])
+    for name in ('settings.json', 'mcp.json', 'agents.json'):
+        (snapshots / name).write_bytes(('stored-' + name).encode())
+    before = {p.name: p.read_bytes() for p in snapshots.iterdir()}
+    policy = {'policy': 'exact', 'resume': CANONICAL}
+    result = invoke(h, account=None, manager_policy=policy)
+    dispatch, reads, sleeps = h.client.handler, [], []
+    def lost(method, params):
+        answer = dispatch(method, params)
+        if method == 'reconnect' and seam == 'reconnect_reply':
+            h.state_record.update(state='initializing', initialized=False)
+            raise ConnectionError('reconnect admitted g3 before reply lost')
+        if method == 'state' and h.state_record.get('generation') == 3:
+            reads.append(3)
+            if len(reads) >= 3:
+                h.state_record.update(state='ready', initialized=True)
+        return answer
+    h.client.handler = lost
+    def observe(seconds):
+        sleeps.append(row(h)['transition']['manager']['state'])
+        assert len(h.client.params_for('reconnect')) == 1
+    if seam == 'ready_write_reply':
+        original, failed = ObserverRecovery.transition_update, []
+        def write(self, operation_id, **kw):
+            answer = original(self, operation_id, **kw)
+            if kw.get('fields', {}).get('manager', {}).get('state') == 'ready' and not failed:
+                failed.append(True)
+                raise ConnectionError('ready phase committed before reply lost')
+            return answer
+        monkeypatch.setattr(ObserverRecovery, 'transition_update', write)
+    result = restart.complete_followup(h.client, h.state_root, h.operation_id, sleep=observe, witness_fn=h.witness)
+    assert result['manager']['state'] == 'ready' and result['manager']['generation'] == 3
+    assert len(h.client.params_for('reconnect')) == 1 and not h.client.params_for('launch')
+    assert not {'send', 'steer'} & set(h.client.methods)
+    assert before == {p.name: p.read_bytes() for p in snapshots.iterdir()}
+    if seam == 'reconnect_reply':
+        assert 'starting' in sleeps
+    again = restart.complete_followup(h.client, h.state_root, h.operation_id, witness_fn=h.witness)
+    assert again['manager']['state'] == 'ready' and len(h.client.params_for('reconnect')) == 1
+
+
+@pytest.mark.parametrize('problem', ['snapshot_missing', 'readiness_failed', 'fresh_reply_lost'])
+def test_manager_failure_is_separate_from_switched_ready_host(recovery, problem):
+    h = recovery
+    policy = {'policy': 'fresh', 'model': 'claude-sonnet-5-5', 'effort': 'low'} if problem == 'fresh_reply_lost' else {
+        'policy': 'exact', 'resume': CANONICAL}
+    h.state_record = None if problem == 'fresh_reply_lost' else stored_manager_record(Path(h.state_root).parent)
+    if problem == 'snapshot_missing':
+        (Path(h.state_record['run_dir']) / 'prompt.md').unlink()
+    result = invoke(h, manager_policy=policy)
+    selected = accounts.selector_path().read_bytes()
+    dispatch = h.client.handler
+    def fault(method, params):
+        value = dispatch(method, params)
+        if method == 'reconnect' and problem == 'readiness_failed':
+            h.state_record.update(state='launch_blocked', initialized=False)
+        if method == 'launch' and problem == 'fresh_reply_lost':
+            raise ConnectionError('fresh UUID admitted before reply lost')
+        return value
+    h.client.handler = fault
+    result = restart.complete_followup(h.client, h.state_root, h.operation_id, witness_fn=h.witness)
+    assert result['service']['state'] == 'ready' and result['service']['account']['label'] == 'work'
+    assert accounts.selector_path().read_bytes() == selected and h.starts == 1 and h.kills == [HOST_PID]
+    if problem == 'fresh_reply_lost':
+        assert result['manager']['state'] == 'ready'
+        identity = row(h)['transition']['recipe']['fresh_manager_uuid']
+        assert [p['native_uuid'] for p in h.client.params_for('launch')] == [identity]
+        restart.complete_followup(h.client, h.state_root, h.operation_id, witness_fn=h.witness)
+        assert len(h.client.params_for('launch')) == 1
+    else:
+        assert result['manager']['state'] == 'failed' and result['requested_transition'] == 'succeeded'
+        assert result['errors']
+
+
+def test_later_journal_failure_does_not_disable_authorized_old_service_restoration(recovery, monkeypatch):
+    h = recovery
+    failed = [False]
+    update = ObserverRecovery.transition_update
+    def storage(self, *a, **kw):
+        if failed[0]:
+            raise OSError('journal unavailable after shutdown')
+        return update(self, *a, **kw)
+    monkeypatch.setattr(ObserverRecovery, 'transition_update', storage)
+    kill, starter = h.kill, h.starter
+    def stopped(pid):
+        kill(pid)
+        failed[0] = True
+    h.kill = stopped
+    def child():
+        answer = starter()
+        record = row(h)['transition']
+        accounts._write(Path(h.state_root) / 'host-start-receipt.json', {
+            'state_root': h.state_root, 'socket_path': h.client.socket_path, 'host_pid': answer['host_pid'],
+            'process_witness': answer['process_witness'], 'account': answer['account'],
+            'operation_id': h.operation_id, 'start_token': record['recipe']['start_tokens']['restore_old'],
+            'phase': 'bound'})
+        return answer
+    h.starter = child
+    with pytest.raises(restart.RestartError) as error:
+        invoke(h)
+    result = error.value.report
+    assert h.starts == 1 and accounts.selected_account()['label'] == 'personal'
+    assert result['service']['state'] == 'ready' and result['service']['durable'] is False
+    assert result['finalization_pending'] and any(e.get('durable') is False for e in result['errors'])
+    failed[0] = False
+    result = invoke(h, recover=True)
+    assert result['service']['state'] == 'ready' and result['requested_transition'] == 'failed'
+    assert h.starts == 1 and h.kills == [HOST_PID]
+
+
+def test_retirement_lost_reply_retains_exact_obligation_before_later_real_work(recovery):
+    from test_claude_observer_switch import SwitchHarness, invoke as observer_invoke
+    h = SwitchHarness(Path(recovery.state_root))
+    dispatch = h.client.handler
+    def lost(method, params):
+        answer = dispatch(method, params)
+        if method == 'retire_observer_owner':
+            raise ConnectionError('exact observer owner ended before reply lost')
+        return answer
+    h.client.handler = lost
+    with pytest.raises(restart.RestartRefused):
+        observer_invoke(h)
+    original = read_operations(h.state_root, 'switch-one')
+    assert original['observations'][0]['status'] == 'stopped'
+    h.client.handler = dispatch
+    h.rows.append(rec(9002, execution_id='cc-real-work', owner='host', state='ready', pending_message_uuids=['genuine']))
+    h.witnesses[9002] = wit(9002)
+    with pytest.raises(restart.RestartRefused):
+        observer_invoke(h, recover=True)
+    retained = read_operations(h.state_root, 'switch-one')
+    assert retained['pages']['master']['ap_id'] == original['pages']['master']['ap_id']
+    assert retained['observations'][0]['status'] == 'stopped'
+    assert len([event for event in h.events if event[0] == 'retire']) == 1
+    assert h.kills == [] and h.starts == 0
+
+
+def test_plain_success_after_pre_stop_hold_does_not_invent_a_failure_notice(recovery):
+    h = recovery
+    h.rows = [rec(9001, state='ready', owner='host', pending_message_uuids=['own-turn'])]
+    h.witnesses[9001] = wit(9001)
+    with pytest.raises(restart.RestartRefused):
+        invoke(h, account=None)
+    h.rows[0]['pending_message_uuids'] = []
+    result = invoke(h, account=None)
+    assert result['service']['state'] == 'ready' and result['notice']['status'] == 'not_requested'
+    with journal(h.state_root) as owner:
+        [episode] = owner.store.records('quota_checks')
+        assert episode['due_at'] is None and episode['status'] == 'pending_switch'
+    assert not {'send', 'steer'} & set(h.client.methods)

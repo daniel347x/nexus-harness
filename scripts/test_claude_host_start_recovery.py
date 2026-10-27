@@ -199,3 +199,123 @@ def test_health_reply_loss_and_advisory_errors_preserve_usable_service(recovery,
         assert result['service']['state'] == 'ready'
         assert invoke(h, recover=True)['replayed_completed_operation']
     assert h.starts == 1 and h.kills == [HOST_PID]
+
+
+def test_bound_host_finalizes_through_ordinary_endpoint_after_coordinator_death(recovery, monkeypatch):
+    import asyncio
+    from claude_headless import host as host_module, host_start
+    h = recovery
+    starter = h.starter
+    def launched():
+        answer = starter()
+        raise CoordinatorGone('launcher succeeded; coordinator disappears during reconstruction')
+    h.starter = launched
+    with pytest.raises(CoordinatorGone):
+        invoke(h)
+    transition = row(h)['transition']
+    token = transition['start_token']
+    receipt_phases, probes = [], []
+    def retained(root, socket, **kw):
+        receipt_phases.append(kw['phase'])
+        return {'state_root': str(root), 'socket_path': str(socket), 'host_pid': NEW_PID,
+            'process_witness': wit(NEW_PID), 'account': accounts.selector_snapshot()['account'],
+            'operation_id': h.operation_id, 'start_token': token, 'phase': kw['phase']}
+    monkeypatch.setattr(host_start, 'write_start_receipt', retained)
+    monkeypatch.setattr(host_module, 'witness', h.witness)
+    async def probe(method, **kw):
+        probes.append(method)
+        return h.client.call(method, **kw)
+    host = host_module.Host(h.state_root, h.client.socket_path, operation_id=h.operation_id,
+                            start_token=token, ready_probe=probe)
+    try:
+        assert receipt_phases == ['initializing'] and host.server is None and probes == []
+        asyncio.run(host.finalize_start_ready())
+        reopened = row(h)
+        assert probes == ['health', 'list']  # not Host.dispatch inference or an early socket
+        assert reopened['transition']['service']['state'] == 'ready'
+        assert reopened['transition']['service']['evidence']['source'] == 'host_local_endpoint_probe'
+        assert receipt_phases[-1] == 'ready' and h.starts == 1
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
+
+
+def test_fresh_manager_failed_registered_launch_reconnects_same_intent_after_reopen(recovery, monkeypatch):
+    import asyncio
+    import uuid
+    from claude_headless.host import Host
+    from test_claude_headless_host import auth, builder, until
+    from test_claude_headless_supervision import cleanup
+    root = Path(recovery.state_root)
+    identity = str(uuid.uuid4())
+    async def scenario():
+        host = Host(root, root / 'unused.sock', builder, auth)
+        async def fail(*a, **kw):
+            raise OSError('inert Popen failure after registered snapshot')
+        with monkeypatch.context() as m:
+            m.setattr(asyncio, 'create_subprocess_exec', fail)
+            with pytest.raises(OSError):
+                await host.launch(native_uuid=identity, cwd=str(root), model='claude-haiku-5-5', effort='low',
+                                  system_prompt='fixture', role='Manager')
+        record = host.state(identity)
+        assert record['state'] == 'launch_failed' and record['owner'] == 'gone' and record['generation'] == 1
+        before = {name: (Path(record['run_dir']) / name).read_bytes() for name in ('prompt.md', 'settings.json', 'mcp.json')}
+        host.store.db.close()
+        os.close(host.host_lock)
+        host = Host(root, root / 'unused.sock', builder, auth)
+        try:
+            assert host.state(identity)['state'] == 'launch_failed'
+            result = await host.reconnect(execution_id='cc-' + identity, generation=1)
+            await until(lambda: host.state(identity).get('initialized') and not host.state(identity).get('setting_control_pending'))
+            assert result['generation'] == 2 and list(host.sessions) == [identity]
+            assert not host.store.receipts(identity)
+            assert before == {name: (Path(result['run_dir']) / name).read_bytes() for name in before}
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_inherited_host_lock_is_adopted_before_store_and_blocks_competing_reconstruction(recovery, monkeypatch):
+    from claude_headless import host as host_module
+    root = Path(recovery.state_root)
+    root.mkdir()
+    launcher = owner_lock(root / 'host.lock')
+    child = os.dup(launcher)
+    stores = []
+    store_class = host_module.Store
+    def opened(root):
+        assert not lock_free(Path(root) / 'host.lock')
+        stores.append(root)
+        return store_class(root)
+    monkeypatch.setattr(host_module, 'Store', opened)
+    try:
+        # The external launcher was admitted earlier; an inherited child must not retake
+        # the physical shared gate and deadlock a recovering coordinator's exclusive pass.
+        with accounts.transition_lock(root=root):
+            host = host_module.Host(root, root / 'unused.sock', host_lock_fd=child)
+            assert host.host_lock == child and len(stores) == 1
+            os.close(launcher)
+            launcher = None
+            assert not lock_free(root / 'host.lock')
+            with pytest.raises(RuntimeError, match='transition in progress'):
+                host_module.Host(root, root / 'unused.sock')
+        with pytest.raises(RuntimeError, match='owner lock held'):
+            host_module.Host(root, root / 'unused.sock')
+        assert len(stores) == 1  # no competing Store/reconstruction before singleton ownership
+    finally:
+        if launcher is not None:
+            os.close(launcher)
+        if 'host' in locals():
+            host.store.db.close()
+        os.close(child)
+    assert lock_free(root / 'host.lock')
+
+
+def test_external_start_reports_unfinished_operation_instead_of_bypassing_recovery(recovery, monkeypatch, capsys):
+    h = recovery
+    crash_after_stop(h)
+    monkeypatch.setattr(sys, 'argv', ['claude_host.py', '--state-root', h.state_root,
+                                     '--socket-path', h.client.socket_path, 'start'])
+    monkeypatch.setattr(claude_host.subprocess, 'Popen', lambda *a, **kw: pytest.fail('must reconcile R, not spawn'))
+    assert claude_host.main() == 1
+    assert h.operation_id in capsys.readouterr().err and h.starts == 0

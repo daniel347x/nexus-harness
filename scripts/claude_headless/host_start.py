@@ -2,6 +2,28 @@
 import os
 from pathlib import Path
 import time
+from contextlib import contextmanager
+
+
+@contextmanager
+def start_admission(root, operation_id=None, *, inherited=False):
+    """External starts honor existing transition ownership; admitted driver children don't relock it.
+
+    The driver already holds the exclusive transition lock across its maintained starter.
+    A plain start/serve uses the existing shared gate and reports any durable unfinished R,
+    not a second physical transition after its coordinator died. No new lock/lease is added.
+    """
+    if operation_id or inherited:
+        yield
+        return
+    from .accounts import transition_lock
+    from .restart_state import read_operations, physical_pending
+    with transition_lock(root=root, shared=True):
+        pending = [row for row in read_operations(root) if physical_pending(row)]
+        if pending:
+            raise RuntimeError('unfinished physical transition ' + pending[0]['operation_id'] +
+                '; use claude_restart.sh --status/--recover with that ID')
+        yield
 
 
 def write_start_receipt(root, socket_path, *, operation_id=None, start_token=None,

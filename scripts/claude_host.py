@@ -11,11 +11,12 @@ import sys
 from claude_headless.client import Client
 from claude_headless.host import Host, SOCKET_PATH, STATE_ROOT, owner_lock, witness
 from claude_headless.store import private_dir
+from claude_headless.host_start import start_admission
 
 
 # @beacon[
 #   id=opc@claude_host_main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
 #   comment=Maintained host start/serve: holds existing host.lock across Popen by inherited FD, retains operation/start identity before reconstruction and returns start_requested only; exact file-first client never drives a terminal.,
 # ]
@@ -47,7 +48,8 @@ def main():
                 host_lock_fd=args._host_lock_fd, operation_id=args.operation_id, start_token=args.start_token).serve())
         elif args.command == 'start':
             root = private_dir(args.state_root)
-            lock_fd = owner_lock(root / 'host.lock')
+            with start_admission(root, args.operation_id):
+                lock_fd = owner_lock(root / 'host.lock')
             try:
                 with (root / 'service.log').open('ab') as log:
                     (root / 'service.log').chmod(0o600)

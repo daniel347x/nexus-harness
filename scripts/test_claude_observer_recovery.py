@@ -491,3 +491,53 @@ def test_read_failures_and_archives_are_never_mislabelled_as_live_missing_or_con
         with pytest.raises(RuntimeError):
             await read_page(types.SimpleNamespace(call=call), '[ap:SAMEID]')
     asyncio.run(scenario())
+
+
+def test_lifecycle_recovery_and_publication_writers_merge_without_losing_facts(tmp_path, monkeypatch):
+    from test_claude_restart_recovery import recovery as fixture, invoke, crash_after_stop
+    from test_claude_headless_restart import Harness
+    from test_claude_accounts import native
+    from claude_headless import accounts
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    native(home)
+    native(home, home / '.claude-work', 'work@example.test')
+    accounts._write(accounts.registry_path(), {'emails': {'personal': 'personal@example.test', 'work': 'work@example.test'}})
+    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {
+        **accounts._folder_identity(home / '.claude-work', accounts._read(accounts.registry_path())), 'label': label})
+    h = Harness([], state_root=str(tmp_path / 'lifecycle'))
+    h.operation_id = 'lifecycle-publication'
+    crash_after_stop(h)
+    async def scenario():
+        store = Store(h.state_root)
+        wf = WorkflowyFixture(store, h.operation_id)
+        owner = ObserverRecovery(store, workflowy=wf, resolve_conductor=lambda program: 'ses_current')
+        original = owner.stage(h.operation_id, [observation()])
+        identities = {key: page['ap_id'] for key, page in original['pages'].items()}
+        ran = []
+        async def while_network_yields(family, verb, params):
+            if verb == 'read' and not ran:
+                ran.append(True)
+                other = Store(h.state_root)
+                try:
+                    ObserverRecovery(other).transition_update(h.operation_id,
+                        error={'phase': 'applying_target', 'type': 'OSError', 'message': 'original failure retained'})
+                finally:
+                    other.db.close()
+                result = invoke(h, recover=True)
+                assert result['direction'] == 'restore_old' and result['service']['state'] == 'ready'
+        wf.hook = while_network_yields
+        wf.capture_failure = 'after'
+        first = await owner.publish(h.operation_id)
+        assert first['publication']['status'] == 'pending' and first['transition']['service']['state'] == 'ready'
+        wf.capture_failure = None
+        second = await owner.publish(h.operation_id)
+        assert second['publication']['status'] == 'confirmed' and wf.count('point.capture') == len(identities)
+        assert {key: page['ap_id'] for key, page in second['pages'].items()} == identities
+        assert second['observations'][0]['terminal_evidence'] == original['observations'][0]['terminal_evidence']
+        assert any(error['message'] == 'original failure retained' for error in second['transition']['errors'])
+        assert second['facts']['direction'] == 'restore_old' and second['facts']['service']['state'] == 'ready'
+        assert h.starts == 1
+        store.db.close()
+    asyncio.run(scenario())

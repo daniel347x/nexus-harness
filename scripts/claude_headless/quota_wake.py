@@ -69,9 +69,9 @@ def record_account_switch_notice(store, *, notice_id, recipient=None, requested_
 
 # @beacon[
 #   id=opc@QuotaWake,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=Durable reset+300s, switch outcome and observer-recovery-index Manager notices with exact-episode defer/cancel; reconnect/Send admission recheck controls, admitted receipts never replay, and publication/alarms never hold close or switching.,
+#   comment=One durable reset+300s or lifecycle-outcome delivery owner: current-Manager reconnect/readiness and exact controls precede immutable recipient/generation/text/UUID admission; any admitted receipt reconciles without replay or retarget, independently of physical recovery/publication.,
 # ]
 class QuotaWake:
     def __init__(self, host, clock):
@@ -80,24 +80,41 @@ class QuotaWake:
         self.admissions = {}  # only exact notice Send tasks, never a reconnect or watched/native task
 
     def save(self, episode, **changes):
-        # A new halt can append affected IDs while reconnect/Send yields. Never overwrite that newer evidence.
-        previous = self.store.get('quota_checks', '', episode['episode_id'])
-        if previous and previous.get('status') in OPERATOR_STATUSES:
-            # Delivery can finish after the operator acted. Keep both facts, not a resurrected alarm.
-            if changes.get('status') and changes['status'] not in OPERATOR_STATUSES:
-                changes['delivery_status'] = changes.pop('status')
-            changes['due_at'] = None
-        latest = {**(previous if previous is not None else episode), **changes}
-        episode.clear()
-        episode.update(latest)
-        if previous != episode:
-            self.store.put('quota_checks', '', episode, episode['episode_id'])
-            self.host.changed.set()
+        # Offline lifecycle finalization can race this host connection. Writer admission
+        # precedes read/merge; publication/effect/controls are never overwritten by old rows.
+        with self.store.batch():
+            self.store.db.execute('UPDATE quota_checks SET body=body WHERE sid=? AND rid=?', ('', episode['episode_id']))
+            previous = self.store.get('quota_checks', '', episode['episode_id'])
+            retained = (previous or {}).get('submission')
+            if retained:
+                for field in ('recipient', 'generation', 'submitted', 'message_uuid'):
+                    if field in changes and changes[field] != retained[field]:
+                        raise ValueError('notice submission identity is immutable after possible Send admission')
+            if previous and previous.get('status') in OPERATOR_STATUSES:
+                if changes.get('status') and changes['status'] not in OPERATOR_STATUSES:
+                    changes['delivery_status'] = changes.pop('status')
+                changes['due_at'] = None
+            latest = {**(previous if previous is not None else episode), **changes}
+            episode.clear()
+            episode.update(latest)
+            if previous != episode:
+                self.store.put('quota_checks', '', episode, episode['episode_id'])
+                self.host.changed.set()
         return episode
 
+    def lifecycle_manager(self, episode, **facts):
+        if episode.get('kind') != 'observer_recovery':
+            return
+        from .observer_recovery import ObserverRecovery
+        owner = ObserverRecovery(self.store)
+        record = owner.read(episode['operation_id'])
+        if record and record.get('transition'):
+            owner.transition_update(episode['operation_id'], fields={'manager': {'policy': 'current', **facts}})
+
     def receipt(self, episode):
-        recipient = episode.get('recipient')
-        return self.store.get('receipts', recipient[3:], episode['message_uuid']) if recipient else None
+        retained = episode.get('submission') or episode
+        recipient = retained.get('recipient')
+        return self.store.get('receipts', recipient[3:], retained['message_uuid']) if recipient else None
 
     def display(self, episode):
         """One read-only alarm projection for control replies and halted session state."""
@@ -226,6 +243,8 @@ class QuotaWake:
                 self.tasks[key] = asyncio.create_task(self.advance(key))
 
     def message(self, episode):
+        if episode.get('submission'):
+            return episode['submission']['submitted']
         if episode.get('kind') == 'observer_recovery':
             from .observer_recovery import ObserverRecovery
             return ObserverRecovery(self.store).notice_text(episode['operation_id'])
@@ -282,6 +301,7 @@ class QuotaWake:
                "The host has not independently resumed Conductors or replayed tools."))
 
     def reconcile_receipt(self, episode):
+        """Read the retained submission's exact receipt FIRST; any admission forbids replay."""
         from .host import released_receipt
         if episode is None:
             return False
@@ -290,6 +310,10 @@ class QuotaWake:
         receipt = self.receipt(episode)
         if receipt is None:
             return False  # no durable Send admission: safe to use this SAME UUID, never a fresh message
+        binding = episode.get('submission')
+        if binding and (receipt.get('generation') != binding['generation'] or receipt.get('submitted') != binding['submitted']):
+            self.save(episode, status='delivery_problem', failure='exact admitted notice binding differs; reconcile retained UUID, never replay')
+            return True
         if receipt.get('acknowledged') or receipt.get('started') or receipt.get('completed'):
             if (episode.get('delivery_status') if episode['status'] in OPERATOR_STATUSES else episode['status']) != 'sent':
                 self.save(episode, status='sent', sent_at=self.clock(), failure=None)
@@ -302,18 +326,27 @@ class QuotaWake:
         return True  # any existing receipt forbids semantic replay, including accepted-but-not-written
 
     async def advance(self, key):
-        """Advance a notice outside session bookkeeping; every yielded preparation rechecks operator control."""
+        """One outcome snapshot, retained before possible Send; exact receipt wins every race.
+
+        Reconnect/readiness stays with this owner. Only the selected current Manager may be
+        restored before admission; no historical independent resume, leaf wake or text replay.
+        """
         episode = self.store.get('quota_checks', '', key)
         try:
             if self.reconcile_receipt(episode) or not self.enabled(episode):
                 return
-            intended = episode.get('requested_recipient')
+            submission = episode.get('submission')
+            intended = submission['recipient'] if submission else episode.get('requested_recipient')
             record = self.host.state(intended) if intended else self.current_manager()
             if record is None:
+                self.lifecycle_manager(episode, state='pending', error='no registered current Manager')
                 raise RuntimeError('no registered Manager; alarm retained until one is available')
             if record.get('role') != 'Manager':
                 raise RuntimeError('notice recipient is not a registered Manager')
             sid, eid = record['native_uuid'], record['execution_id']
+            if submission and (record['generation'] != submission['generation'] or record.get('owner') != 'host'):
+                raise RuntimeError('retained notice generation unavailable; reconcile exact recipient/UUID, never retarget or replay')
+            self.lifecycle_manager(episode, state='requested', execution_id=eid, generation=record['generation'])
             record = await self.host.reconnect(execution_id=eid, generation=record['generation'])
             episode = self.store.get('quota_checks', '', key)
             if self.reconcile_receipt(episode) or not self.enabled(episode):
@@ -321,15 +354,23 @@ class QuotaWake:
             session = self.host.sessions.get(sid)
             if session is None or record.get('state') == 'launch_blocked':
                 raise RuntimeError('Manager transport unavailable; inspect its host state')
-            if not record.get('initialized') or record.get('setting_control_pending'):
+            from .restart_state import manager_evidence
+            from .host import witness
+            lifecycle = (self.store.get('observer_recoveries', '', episode['operation_id'])
+                         if episode.get('kind') == 'observer_recovery' else None)
+            readiness = (manager_evidence(record, witness) if (lifecycle or {}).get('transition') else
+                {'state': 'ready' if record.get('initialized') and not record.get('setting_control_pending') else 'starting'})
+            self.lifecycle_manager(episode, **readiness)
+            if readiness['state'] == 'failed':
+                raise RuntimeError(readiness['error'])
+            if readiness['state'] != 'ready':
                 self.save(episode, status='preparing', recipient=eid, failure=None)
                 return  # readiness observed on later ticks, no sleeping native turn or wait task
             current = self.current_manager()
             if not intended and (current is None or current['native_uuid'] != sid):
                 return  # Dan moved to another Manager during reconnect: select again before ANY Send
             episode = self.store.get('quota_checks', '', key)
-            text = self.message(episode)
-            self.save(episode, status='sending', recipient=eid, generation=session.generation, submitted=text, failure=None)
+            self.save(episode, status='preparing', recipient=eid, generation=session.generation, failure=None)
             async def admit():
                 latest = self.store.get('quota_checks', '', key)
                 if self.reconcile_receipt(latest) or not self.enabled(latest):
@@ -338,7 +379,10 @@ class QuotaWake:
                 if not intended and (current is None or current['native_uuid'] != sid):
                     return
                 submitted = self.message(latest)
-                self.save(latest, submitted=submitted)
+                retained = latest.get('submission') or {'recipient': eid, 'generation': session.generation,
+                    'submitted': submitted, 'message_uuid': latest['message_uuid'], 'possible_admission': True}
+                self.save(latest, status='sending', submitted=submitted, recipient=eid,
+                          generation=session.generation, submission=retained)
                 # The native Send's only pre-admission await is its command lock. Operator control
                 # can stop this private task while it waits there; never cancel reconnect/real work.
                 await session.send(latest['message_uuid'], submitted, submitted, steer=True)

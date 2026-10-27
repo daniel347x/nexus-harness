@@ -43,7 +43,7 @@
     fx.accountPosts=[];fx.accountCancels=[];fx.accountOperation=null;fx.accountPhase='waiting';
     fx.transport=async(url,opts={})=>{
       fx.requests.push(String(url));const u=new URL(String(url),'http://inert'),q=Object.fromEntries(u.searchParams),body=opts.body?JSON.parse(opts.body):null;let d;
-      if(u.pathname==='/api/claude/accounts')d=env({available:true,selected:{label:'personal',identity:{email:'personal@fixture.invalid',plan:'Max'}},
+      if(u.pathname==='/api/claude/accounts')d=env({available:true,selected:{label:fx.accountSelected||'personal',identity:{email:'personal@fixture.invalid',plan:'Max'}},
         accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:fx.accountOperation});
       else if(u.pathname==='/api/usage'){
         const work=q.account==='work',now=Date.now()/1000;
@@ -143,7 +143,7 @@
         fx.accountPosts.length===1&&Object.keys(posted).sort().join('|')==='account|backend|operationId|schemaVersion'&&
         posted.account==='work'&&posted.backend==='claude'&&posted.schemaVersion===1&&typeof posted.operationId==='string'&&posted.operationId.length>10&&
         JSON.parse(w.sessionStorage.getItem('pane_claude_account_switch_v1')).id===posted.operationId&&switcher.disabled&&!cancel.hidden&&
-        /Running sessions keep their original login.*quiet host restart; the Manager resumes afterwards/.test(a('[data-account-status]').textContent)&&
+        /Running sessions keep their original login; Manager readiness will be reported separately/.test(a('[data-account-status]').textContent)&&
         w.getComputedStyle(a('[data-account-status]')).whiteSpace==='normal');
       personal.click();await until(()=>quotas()[0]?.querySelector('.m-meter-percent').textContent==='41% used','Personal while waiting');
       work.click();await until(()=>quotas()[0]?.querySelector('.m-meter-percent').textContent==='72% used','Work while waiting');
@@ -156,8 +156,23 @@
         personal.dataset.active==='true'&&work.dataset.active==='false'&&a('[data-account-current]').textContent==='Personal'&&!w.sessionStorage.getItem('pane_claude_account_switch_v1'));
       fx.accountPhase='switching';switcher.click();await until(()=>root.dataset.phase==='switching','host stopping');
       check('desktop: stopping/restarting offers no Cancel and explains it is too late; viewing still works',cancel.hidden&&switcher.disabled&&!personal.disabled&&!work.disabled&&
-        /old host is stopping or restarting. Too late to cancel/.test(a('[data-account-status]').textContent)&&fx.accountPosts.length===2&&
+        /stopping admission won; host exit and replacement readiness are not yet proved. Too late to cancel/.test(a('[data-account-status]').textContent)&&fx.accountPosts.length===2&&
         fx.accountPosts[1].operationId!==posted.operationId&&personal.dataset.active==='true');
+      const observe=async phase=>{fx.accountOperation={...fx.accountOperation,...phase,canCancel:false};accountApi.state.pendingId=null;await accountApi.refresh(false);};
+      await observe({phase:'unknown',detail:'Evidence pending; query this same ID.'});
+      check('desktop: unknown remains query-only after rehydration, with no second POST',root.dataset.phase==='unknown'&&fx.accountPosts.length===2&&switcher.disabled&&cancel.hidden);
+      await observe({phase:'starting',detail:'Personal replacement starting; Manager pending; notice pending.'});
+      check('desktop: viable replacement says starting, never failed/ready/resumed',root.dataset.phase==='starting'&&/Replacement starting; not ready yet.*Manager pending/.test(a('[data-account-status]').textContent)&&personal.dataset.active==='true');
+      await observe({phase:'restored',detail:'Switch failed; personal service restored. Manager pending; notice scheduled.'});
+      const oldRestore={...fx.accountOperation};
+      check('desktop: failed switch/old service restored keeps Personal ringed and Manager/notice pending honest',root.dataset.phase==='restored'&&/Switch failed; personal service restored.*Manager pending; notice scheduled/.test(a('[data-account-status]').textContent)&&personal.dataset.active==='true'&&work.dataset.active==='false');
+      fx.accountSelected='work';await observe({id:oldRestore.id+'-later',phase:'starting',detail:'Work selected; replacement starting. Manager pending; notice pending.'});
+      check('desktop: Work selection alone rings Work but does not claim operation active',work.dataset.active==='true'&&personal.dataset.active==='false'&&root.dataset.phase==='starting');
+      await observe({phase:'active',detail:'Work host ready. Manager pending; notice scheduled.'});
+      check('desktop: ready Work host does not claim a resumed Manager or delivered notice',/Work host ready. Manager pending; notice scheduled/.test(a('[data-account-status]').textContent)&&root.dataset.phase==='active');
+      await observe(oldRestore);
+      check('desktop: historical old-restore receipt never repaints today\'s selected Work ring',work.dataset.active==='true'&&personal.dataset.active==='false'&&fx.accountPosts.length===2);
+      fx.accountSelected='personal';
       // Synthetic-operation teardown only; no native host exists in this fixture.
       w.clearTimeout(accountApi.state.timer);accountApi.state.pendingId=null;accountApi.state.operation=null;fx.accountOperation=null;
       w.sessionStorage.removeItem('pane_claude_account_switch_v1');await accountApi.refresh();details.open=false;

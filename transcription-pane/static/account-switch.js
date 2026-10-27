@@ -8,7 +8,7 @@
 
 (function () {
   const LABELS = ['personal', 'work'];
-  const TERMINAL = ['active', 'refused', 'failed', 'unknown', 'cancelled'];
+  const TERMINAL = ['active', 'restored', 'recovery_required', 'refused', 'failed', 'cancelled'];
   const STATUS_URL = '/api/claude/accounts';
   const SWITCH_URL = '/api/claude/account-switch';
   const STORE_KEY = 'pane_claude_account_switch_v1';
@@ -37,9 +37,9 @@
 
   // @beacon[
   //   id=opc-pane@mountAccountSwitch,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=Account names view the same per-login Claude quota reading without switching; the active login keeps its green ring. Only explicit Switch or waiting Cancel posts; durable ID/revision recovery survives reloads and lost/late replies, and stopping cannot be cancelled. A stale provider reading keeps its last windows with the provider's own age and a quiet backoff countdown; ordinary viewing never forces a provider read.,
+  //   comment=Selection ring stays independent of lifecycle outcome: starting/recovering/unknown reconcile the same ID through GET only; restored is failed-switch/old-ready and Manager/notice pending stays explicit. Only Switch or waiting Cancel posts; late-reply guards and per-account quota viewing remain intact.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -120,15 +120,20 @@
         text = 'reading the Claude account…';
       } else if (busy) {
         phase = op?.phase || 'waiting';
-        text = op?.phase === 'switching'
-          ? 'Switching to ' + say(op.account) + ': the old host is stopping or restarting. Too late to cancel.'
-          : 'Waiting for running Claude work to finish before switching to ' + say(op?.account || view.shown) +
-            '. Running sessions keep their original login, so switching needs a quiet host restart; the Manager resumes afterwards.';
+        const messages = {
+          switching: 'Switching to ' + say(op?.account) + ': stopping admission won; host exit and replacement readiness are not yet proved. Too late to cancel.',
+          starting: 'Replacement starting; not ready yet. ' + (op?.detail || ''),
+          recovering: 'Recovering the same operation. ' + (op?.detail || ''),
+          unknown: 'Operation evidence pending/unknown; checking this same ID only. ' + (op?.detail || '')
+        };
+        text = messages[op?.phase] || (op && done(op.phase) ? op.detail : null) ||
+          'Waiting for running Claude work to finish before switching to ' + say(op?.account || view.shown) +
+          '. Running sessions keep their original login; Manager readiness will be reported separately.';
       } else if (op) {
         phase = op.phase;
-        text = op.phase === 'active'
-          ? (available && selected ? say(selected) + ' active' : (status.error || view.error || 'account status unavailable'))
-          : (op.detail || say(op.account) + ' ' + op.phase);
+        text = op.alreadyActive ? say(op.account) + ' already selected; service not checked' :
+          (op.detail || say(op.account) + ' ' + op.phase);
+        if (op.phase === 'recovery_required' && op.recoverCommand) text += ' · ' + op.recoverCommand;
       } else if (!available) {
         phase = 'unavailable';
         text = view.error || status.error || 'account switching is not available in this checkout';

@@ -231,7 +231,9 @@ class Harness:
                 raise ValueError('unknown exact execution ID')
             return self.state_record
         if method == 'reconnect':
-            self.state_record = {**self.state_record, **rec(9901, generation=3, owner='host', state='ready')}
+            old = self.state_record
+            self.state_record = {**old, **rec(9901, generation=old['generation'] + 1, owner='host', state='ready'),
+                'native_uuid': old['native_uuid'], 'execution_id': old['execution_id']}
             self.witnesses[9901] = wit(9901)
             return self.state_record
         if method == "launch":

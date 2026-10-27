@@ -18,7 +18,8 @@ import uuid
 def public_value(value):
     """Secret-free presentation, without private local paths or native/tool bodies."""
     private = {'config_dir', 'state_root', 'socket_path', 'control_path', 'run_dir', 'recipe',
-               'stdout', 'stderr', 'system_prompt', 'original', 'submitted'}
+               'stdout', 'stderr', 'system_prompt', 'original', 'submitted', 'input', 'input_raw',
+               'block_raw', 'raw', 'tool_input', 'tool_result', 'command', 'argv', 'env'}
     if isinstance(value, dict):
         return {k: public_value(v) for k, v in value.items() if k not in private}
     if isinstance(value, list):
@@ -54,6 +55,42 @@ def read_operations(root, operation_id=None):
             row = db.execute('SELECT body FROM observer_recoveries WHERE sid=? AND rid=?', ('', operation_id)).fetchone()
             return json.loads(row[0]) if row else None
         return [json.loads(row[0]) for row in db.execute('SELECT body FROM observer_recoveries WHERE sid=?', ('',))]
+
+
+def read_receipt(root, operation_id, *, public=False):
+    """Canonical row + independent delivery episode, read-only for pane/status consumers."""
+    record = read_operations(root, operation_id)
+    if record is None:
+        return None
+    episode = None
+    transition = record.get('transition')
+    if transition:
+        path = Path(root) / 'host.sqlite3'
+        with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as db:
+            value = db.execute('SELECT body FROM quota_checks WHERE sid=? AND rid=?',
+                               ('', transition['recipe']['episode_id'])).fetchone()
+            episode = json.loads(value[0]) if value else None
+    return envelope(record, episode=episode, public=public)
+
+
+def physical_pending(record):
+    """Durable ownership, including gate-stopping before the journal phase acknowledgement.
+
+    The gate file is atomic; this pure read neither acquires/creates its lock nor interprets
+    stopping as host exit. Ready physical service releases ownership even if its gate stays sticky.
+    """
+    transition = record.get('transition') or {}
+    if not transition or transition.get('service', {}).get('state') == 'ready':
+        return False
+    if transition.get('physical_active') or transition.get('host_stop_intended'):
+        return True
+    gate = transition['request'].get('control_path')
+    if not gate:
+        return False
+    try:
+        return json.loads(Path(gate).read_text(encoding='utf-8')).get('phase') == 'stopping'
+    except (OSError, ValueError):
+        return True  # missing gate evidence cannot prove that stopping admission never won
 
 
 @contextmanager
@@ -92,12 +129,14 @@ def envelope(record, *, admitted=True, episode=None, public=False):
               'revision': transition['revision'], 'request': request,
               **{k: deepcopy(transition.get(k)) for k in (
                   'phase', 'direction', 'requested_transition', 'service', 'manager', 'retry', 'errors')},
-              'effects': deepcopy(list(transition['effects'].values())),
+              'effects': public_value(list(transition['effects'].values())),
               'notice': {k: notice.get(k) for k in ('episode_id', 'message_uuid', 'status', 'recipient',
                                                   'generation', 'delivery_status', 'failure')},
               'publication': {**record['publication'], 'enabled': record.get('publication_enabled', True),
                               'index': record['pages']['master']['ap_id']},
               'commands': commands(record['operation_id'], request, public=public)}
+    if not (transition.get('notice_authorized') or record['observations'] or request.get('notify')):
+        result['notice']['status'] = 'not_requested'
     return public_value(result) if public else result
 
 
@@ -192,11 +231,15 @@ def finalize_service(store, operation_id, health, selector, witness_fn, *, sourc
             raise ValueError('service readiness evidence does not match this operation/selection')
         failed = transition['direction'] == 'restore_old'
         outcome = 'failed' if failed else 'succeeded'
+        post_stop_error = any(error.get('post_stop') or error.get('phase') in (
+            'host_stop_intended', 'old_host_exited', 'applying_target', 'selector_commit_intended',
+            'selector_observed', 'start_intended', 'starting', 'service_ready', 'followup_pending', 'recovery_required')
+            for error in transition['errors'])
         authorized = bool(transition.get('notice_authorized') or record['observations'] or
                           transition['request'].get('notify') or
-                          (transition.get('host_stop_intended') and (failed or transition['errors'])))
+                          (transition.get('host_stop_intended') and (failed or post_stop_error)))
         manager = transition['manager']
-        if failed and transition['request']['kind'] == 'account_switch':
+        if failed and transition['request']['kind'] == 'account_switch' and manager['policy'] != 'current':
             manager = {**manager, 'policy': 'current', 'state': 'pending'}
         record = owner.transition_update(operation_id, fields={
             'service': service, 'phase': 'service_ready', 'physical_active': False,

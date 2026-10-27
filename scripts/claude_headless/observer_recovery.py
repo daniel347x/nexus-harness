@@ -175,6 +175,8 @@ async def _client(injected):
 
 
 def _observation_text(row):
+    from .restart_state import public_value
+    row = public_value(row)  # exact native/tool bodies remain ONLY in the private local record
     owner = row.get('owner') or {}
     chain = row.get('ownership_chain') or []
     parent = chain[0].get('parent') if chain else None
@@ -204,7 +206,7 @@ def _observation_text(row):
 
 # @beacon[
 #   id=opc@ObserverRecovery,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
 #   comment=Owns observer obligations and versioned restart recipes in one writer-serialized row; merges exact action/error evidence with stable publication identities so offline recovery and host readiness/publication cannot overwrite each other or resume leaves.,
 # ]
@@ -293,6 +295,9 @@ class ObserverRecovery:
         if record.get('transition') and observations:
             record['publication_enabled'] = True
         record['facts'].update(deepcopy(facts))
+        if record.get('transition'):
+            from .restart_state import transition_facts
+            record['facts'].update(transition_facts(record['transition']))
         for row in record['observations']:
             group, program = _group(row)
             if group == 'program' and program not in record['pages']:
@@ -397,7 +402,12 @@ class ObserverRecovery:
                  'Only the Manager coordinates recovery with CURRENT program Conductors; no autonomous leaf resumes.',
                  'Session idle / waiter exit 0 is not accepted worker completion. '
                  'Read actual results, errors and sockets before deciding what remains.', '',
-                 '## Operation facts', '```json', _json(record['facts']), '```', '']
+                  '## Operation facts', '```json', _json(record['facts']), '```', '']
+        if record.get('transition'):
+            lines += ['Local status/recovery: `bash scripts/claude_restart.sh --status ' + record['operation_id'] +
+                      '` / `bash scripts/claude_restart.sh --recover ' + record['operation_id'] + '`.',
+                      'Selection, usable service, Manager transport, notice admission/delivery and publication '
+                      'are separate evidence; this page does not resume any program.']
         if key != 'master':
             lines += ['Master index: ' + record['pages']['master']['ap_id'],
                       'Program: ' + key, '## Current Conductor route',
@@ -406,7 +416,8 @@ class ObserverRecovery:
             selected = [row for row in rows if _group(row) == ('program', key)]
             lines.extend(_observation_text(row) for row in selected)
         else:
-            lines += ['Local queue: ' + self._local_queue(record['operation_id']), '## Programs']
+            lines += ['Local queue: ' + ('observer_recoveries · operation_id=' + record['operation_id'] if
+                record.get('transition') else self._local_queue(record['operation_id'])), '## Programs']
             for program, report in record['pages'].items():
                 if program == 'master':
                     continue
@@ -525,15 +536,54 @@ class ObserverRecovery:
                     return self._save(record)
 
     def notice_text(self, operation_id):
-        """Text for the caller's ONE exact Manager notice; this method never delivers it."""
+        """Latest as-of lifecycle/obligation snapshot BEFORE admission; never a direct Send.
+
+        QuotaWake retains submitted bytes after possible admission, so later facts/page states
+        cannot silently become a rewritten or second semantic outcome message.
+        """
         record = self.read(operation_id)
         if record is None:
             raise ValueError('unknown observer recovery operation')
         master = record['pages']['master']
-        lines = ['AUTOMATED OBSERVER RECOVERY INDEX — not a new message from Dan.',
+        transition = record.get('transition')
+        label = 'AUTOMATED OBSERVER RECOVERY INDEX'
+        lifecycle = []
+        if transition:
+            from .restart_state import public_value, commands, transition_facts
+            request, service = transition['request'], transition.get('service') or {}
+            if request['kind'] == 'account_switch':
+                label = ('AUTOMATED ACCOUNT SWITCH FAILED — SERVICE RESTORED' if
+                    transition['direction'] == 'restore_old' and service.get('state') == 'ready' else
+                    'AUTOMATED ACCOUNT SWITCH COMPLETE' if transition['requested_transition'] == 'succeeded' else
+                    'AUTOMATED ACCOUNT SWITCH FAILED')
+            else:
+                label = 'AUTOMATED RESTART RECOVERY'
+            account = service.get('account') or (transition.get('selector_observed') or {}).get('account') or {}
+            lifecycle = [
+                f"Requested: {request['kind']} / {request.get('account') or 'same selection'}. "
+                f"Requested outcome: {transition['requested_transition']}.",
+                f"Actual observed account: {account.get('label', 'unknown')} (epoch {account.get('epoch', 'unknown')}). "
+                f"Service: {service.get('state', 'unknown')}; old host exit proved: "
+                f"{bool(transition.get('old_host_exit_observed'))}; replacement/old-service readiness: "
+                f"{service.get('state') == 'ready'}.",
+                'Original/later failed phases and errors: ' + _json(public_value(transition['errors'])),
+                'Manager transport: ' + _json(public_value(transition['manager'])),
+                f"Recovery direction/result: {transition['direction']} / {transition['phase']}. "
+                'Remaining obstacle: ' + (public_value(transition['errors'][-1]['message']) if
+                    transition['phase'] == 'recovery_required' and transition['errors'] else
+                    'inspect current Manager/notice/publication fields; service readiness is not program completion'),
+                'Real partial close/settle/observer receipts: ' + _json(public_value(list(transition['effects'].values()))),
+                'Retained exact observer terminals: ' + _json(public_value([
+                    {key: row.get(key) for key in ('observation_id', 'status', 'terminal_evidence', 'retirement')}
+                    for row in record['observations']])),
+                'Fresh quota: unavailable (not required for lifecycle recovery).',
+                'Read-only status / supported same-ID recovery: ' + _json(commands(operation_id, request, public=True))]
+        lines = [label + ' — not a new message from Dan.',
                  'Operation: ' + operation_id,
+                 *lifecycle,
                  f"Master index: {master['ap_id']} (publication {master['publication']}; pending handles may not resolve yet).",
-                 'Local durable queue fallback: ' + self._local_queue(operation_id),
+                 'Local durable queue fallback: ' + ('observer_recoveries · operation_id=' + operation_id if transition else
+                                                      self._local_queue(operation_id)),
                  'Operation facts: ' + json.dumps(record['facts'], ensure_ascii=False, sort_keys=True),
                  'Manager: coordinate each program through its CURRENT Conductor on either backend. '
                  'Resolve again at recovery time; historical SIDs are not routing authority. '

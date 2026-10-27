@@ -1702,7 +1702,9 @@ class Host:
         self.next_orphan_check = monotonic() + 60
         self.root, self.socket_path = Path(root), Path(socket_path)
         private_dir(self.root)
-        self.host_lock = owner_lock(self.root / 'host.lock', inherited_fd=host_lock_fd)
+        from .host_start import start_admission
+        with start_admission(self.root, operation_id, inherited=host_lock_fd is not None):
+            self.host_lock = owner_lock(self.root / 'host.lock', inherited_fd=host_lock_fd)
         self.start_operation, self.start_token = operation_id, start_token
         self.ready_probe, self.ready_task = ready_probe, None
         self.start_receipt = None
@@ -1750,6 +1752,12 @@ class Host:
         except Exception as error:
             self.start_receipt_error = type(error).__name__
 
+    # @beacon[
+    #   id=opc@Host.finalize_start_ready,
+    #   slice_labels=opc-claude-restart,
+    #   kind=ast,
+    #   comment=After late binding, asynchronously probes ordinary health/list and shares the operation's exact factual ready/notice finalizer; no early endpoint, physical recovery coordinator, native launch or semantic replay.,
+    # ]
     async def finalize_start_ready(self):
         """Probe the EXISTING bound endpoint, then share the coordinator's factual finalizer.
 
@@ -1967,7 +1975,7 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Startup reconciliation of one stored record: PID/start witness and UUID lock decide ownership, unindexed bytes become gaps, durable named results settle absorbed inputs and closed-turn delivery evidence reports stale holds; uncertain claims never replay and a missing directory never resumes.,
+    #   comment=Startup reconciliation by PID/start witness and UUID lock; retained proved-no-process launch_failed evidence survives for same-UUID reconnect, unindexed bytes stay gaps and uncertain inputs never replay; missing worked history never becomes empty genesis.,
     # ]
     def reconstruct(self, record):
         sid = record['native_uuid']
@@ -1979,8 +1987,9 @@ class Host:
                 os.close(owner_lock(self.root / sid / 'owner.lock'))
             except RuntimeError:
                 held = True
+        no_process = record.get('state') == 'launch_failed' and not record.get('process_witness')
         record.update(owner='unknown' if alive or held else 'gone',
-                      state='ownership_unknown' if alive or held else 'exited')
+                      state='ownership_unknown' if alive or held else 'launch_failed' if no_process else 'exited')
         if missing:
             # Pruned by hand (or never created): no lock to hold and no snapshot to resume from.
             record['session_directory_missing'] = True
@@ -2142,7 +2151,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; one immutable selected account feeds auth preflight and launch and stamps every generation, while resumes/forks preserve stored prompt/config/cwd. fork_self_binding admits a Manager base for its own worker fork (fork_base). Every generation's initialize registers the root-search PreToolUse hook (INITIALIZE_HOOKS) and starts its witness (root_search_hook).,
+    #   comment=Registers/spawns under the existing transition/UUID gates with immutable selected account and stored snapshot parity; a failed admitted launch is launch_failed only after no process and a free UUID lock are proved, so the same Manager intent reconnects without a second persona. Manager self-fork and initialize root-search witnesses remain unchanged.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -2154,7 +2163,9 @@ class Host:
         may then be omitted (the base's is used); given, it must be the base's. ``fork_self_binding`` (the
         caller's CC_CONTEXT_BINDING) is a Manager forking itself into a worker from inside its own turn
         (``oc_seat quick --fork-self``; fork_base checks it); the fork carries the Manager's stored agent
-        definitions and request environment (build_launch)."""
+        definitions and request environment (build_launch). A pre-process failure preserves
+        its registered snapshot/UUID; only a free owner lock proves launch_failed. A possible
+        child keeps uncertain ownership, never permission to create a second native owner."""
         from .launch import build_launch
         from .context import validate_target
         from .accounts import launch_gate, selected_account
@@ -2358,6 +2369,15 @@ class Host:
                         'role': role, 'parent': parent, 'owning_conductor': owning_conductor,
                         'program': program, 'socket': socket_handle, 'labels': labels,
                         'last_activity_at': self.supervisor.clock()}  # so the list window can age it out
+                    if process is None and prior.get('state') == 'launching' and not prior.get('process_witness'):
+                        try:
+                            probe = owner_lock(directory / 'owner.lock')
+                        except RuntimeError:
+                            prior.update(owner='unknown', state='ownership_unknown')
+                        else:
+                            os.close(probe)
+                            prior.update(owner='gone', state='launch_failed', launch_failure=type(error).__name__)
+                        self.store.put('sessions', sid, prior)
                     self.supervisor.incident(prior, 'launch_failure', 'alert_no_retry',
                         detail={'failure': type(error).__name__, 'automatic_respawn': False}, attention=True)
                 raise
