@@ -19,6 +19,7 @@ from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_p
 from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, user_origin
 from .settlement import RECONNECT_POLICY, native_turn_over
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page
+from .root_search import judge as judge_root_search
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -1110,6 +1111,12 @@ class NativeSession:
             self.host.supervisor.incident(self.record, 'execution_model_mismatch', 'escalate', cursor,
                 sorted(self.pending), {'expected_applied_model': expected, 'execution_model': model}, True)
 
+    # @beacon[
+    #   id=opc@NativeSession.permission,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Answers every native can_use_tool at once, journaled in the permissions table: allow with the input's exact lexical JSON, or deny with a message for a root search (root_search.judge). Duplicate request IDs replay the cached decision; other control requests escalate.,
+    # ]
     def permission(self, event, text, cursor):
         request = event.get('request', {})
         rid = event.get('request_id')
@@ -1119,10 +1126,14 @@ class NativeSession:
             # A subagent's own tool permission (native agent_id) is not the Manager's turn.
             **({'agent_id': request['agent_id']} if isinstance(request.get('agent_id'), str) else {})}
         self.update(pending_native_requests=pending)
+        # A root search (docs/root-search-guard.md) is refused; the check allows on any doubt.
+        refusal = (judge_root_search(request.get('tool_name'), request.get('input'), self.record.get('cwd'))
+                   if request.get('subtype') == 'can_use_tool' else None)
+        behavior = 'deny' if refusal else 'allow'
         self.host.supervisor.incident(self.record, 'permission_request', source_cursor=cursor,
             mids=sorted(self.pending), detail={'request_id': rid, 'request_raw': member_raw(text, 'request'),
                 'tool_name': request.get('tool_name'), 'tool_use_id': request.get('tool_use_id'),
-                'behavior': 'allow' if request.get('subtype') == 'can_use_tool' else 'not_automatically_answered'})
+                'behavior': behavior if request.get('subtype') == 'can_use_tool' else 'not_automatically_answered'})
         if request.get('subtype') != 'can_use_tool' or not isinstance(rid, str):
             self.event('unsupported_control_request', {'frame_cursor': cursor,
                        'request_id': rid, 'subtype': request.get('subtype')})
@@ -1141,11 +1152,15 @@ class NativeSession:
         # No float roundtrip: input's exact lexical JSON is transplanted into updatedInput.
         input_present = 'input' in request
         input_raw = member_raw(text, 'request', 'input') if input_present else None
-        response_raw = ('{"type":"control_response","response":{"subtype":"success",'
-            '"request_id":' + json.dumps(rid) + ',"response":{"behavior":"allow",'
-            '"updatedInput":' + input_raw + '}}}') if input_present else (
-            '{"type":"control_response","response":{"subtype":"success","request_id":' +
-            json.dumps(rid) + ',"response":{"behavior":"allow"}}}')
+        if refusal:
+            response_raw = ('{"type":"control_response","response":{"subtype":"success","request_id":' +
+                json.dumps(rid) + ',"response":{"behavior":"deny","message":' + json.dumps(refusal.message) + '}}}')
+        else:
+            response_raw = ('{"type":"control_response","response":{"subtype":"success",'
+                '"request_id":' + json.dumps(rid) + ',"response":{"behavior":"allow",'
+                '"updatedInput":' + input_raw + '}}}') if input_present else (
+                '{"type":"control_response","response":{"subtype":"success","request_id":' +
+                json.dumps(rid) + ',"response":{"behavior":"allow"}}}')
         body = {'request_id': rid, 'request_cursor': cursor,
                 'decision_generation': self.generation,
                 'request_raw': member_raw(text, 'request'), 'input_raw': input_raw,
@@ -1155,15 +1170,17 @@ class NativeSession:
                                   if key not in ('input', 'subtype', 'tool_name', 'tool_use_id')},
                 'reason': 'unknown' if not any(key not in ('input', 'subtype', 'tool_name', 'tool_use_id')
                                              for key in request) else 'native fields retained',
-                'behavior': 'allow', 'response_raw': response_raw}
+                'behavior': behavior, 'response_raw': response_raw,
+                **({'root_search': refusal.record()} if refusal else {})}
         self.store.permission(self.sid, self.generation, rid, body)
         if not input_present:
             self.event('permission_input_absent', {'request_id': rid, 'frame_cursor': cursor,
                        'behavior': 'allow', 'updated_input': 'omitted; no original input supplied'})
             self.update(protocol_attention=True)
-        self.event('permission_decision', {'request_id': rid, 'behavior': 'allow',
+        self.event('permission_decision', {'request_id': rid, 'behavior': behavior,
                     'tool_name': body['tool_name'], 'tool_use_id': body['tool_use_id'],
-                    'request_cursor': cursor, 'reason': body['reason']})
+                    'request_cursor': cursor, 'reason': body['reason'],
+                    **({'root_search': refusal.record()} if refusal else {})})
         self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
 
     async def stderr(self):

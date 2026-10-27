@@ -166,6 +166,62 @@ def test_permission_lexical_input_and_duplicate_decision(tmp_path, input_raw):
     asyncio.run(scenario())
 
 
+def test_root_search_is_denied_with_its_message_and_recorded(tmp_path):
+    """docs/root-search-guard.md: a whole-tree search at a repository root is denied, a subfolder search allowed."""
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            repo = tmp_path / 'repo'
+            (repo / '.git').mkdir(parents=True)
+            (repo / 'scripts').mkdir()
+            (repo / 'tmp').mkdir()
+            calls = {'root-search': f'cd {repo} && git status; grep -rn foo . | head',
+                     'subfolder-search': f'cd {repo} && grep -rn foo scripts'}
+            for rid, command in calls.items():
+                data = (json.dumps({'type': 'control_request', 'request_id': rid, 'request': {
+                    'subtype': 'can_use_tool', 'tool_name': 'Bash', 'tool_use_id': 'tool-' + rid,
+                    'input': {'command': command}}}) + '\n').encode()
+                offset = host.store.append_bytes(session.sid, 1, 'stdout', data)
+                session.frame(data, offset, len(data))
+            denied = host.store.permission(session.sid, 1, 'root-search')
+            refusal = denied['root_search']
+            assert denied['behavior'] == 'deny'
+            assert (refusal['root'], refusal['root_kind'], refusal['piece']) == (str(repo), 'repository', 'grep -rn foo .')
+            assert json.loads(denied['response_raw'])['response'] == {'subtype': 'success', 'request_id': 'root-search',
+                'response': {'behavior': 'deny', 'message': refusal['message']}}
+            assert 'repo holds: scripts)' in refusal['message']  # tmp/ is never offered
+            allowed = host.store.permission(session.sid, 1, 'subfolder-search')
+            assert allowed['behavior'] == 'allow' and 'root_search' not in allowed
+            await until(lambda: session.writes.empty())
+            written = [json.loads(line) for line in host.store.path(session.sid, 1, 'stdin').read_bytes().splitlines()]
+            assert {r['response']['request_id']: r['response']['response']['behavior'] for r in written
+                    if r['type'] == 'control_response'} == {'root-search': 'deny', 'subfolder-search': 'allow'}
+            decisions = {e['detail']['request_id']: e['detail'] for e in host.store.replay(limit=500)['events']
+                         if e['kind'] == 'permission_decision'}
+            assert decisions['root-search']['behavior'] == 'deny'
+            assert decisions['root-search']['root_search'] == refusal
+            assert 'root_search' not in decisions['subfolder-search']
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_root_search_check_failure_allows(tmp_path, monkeypatch):
+    import claude_headless.root_search as root_search
+    monkeypatch.setattr(root_search, 'judge_shell', lambda *args, **kwargs: 1 / 0)
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            data = (json.dumps({'type': 'control_request', 'request_id': 'broken-check', 'request': {
+                'subtype': 'can_use_tool', 'tool_name': 'Bash', 'input': {'command': 'grep -rn foo /'}}}) + '\n').encode()
+            offset = host.store.append_bytes(session.sid, 1, 'stdout', data)
+            session.frame(data, offset, len(data))
+            assert host.store.permission(session.sid, 1, 'broken-check')['behavior'] == 'allow'
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
 def test_malformed_unknown_split_utf8_stderr_and_exact_tool_snapshot(tmp_path):
     async def scenario():
         host, serving, client, row, session = await setup(tmp_path)
