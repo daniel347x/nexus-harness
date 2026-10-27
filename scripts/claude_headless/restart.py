@@ -1614,7 +1614,10 @@ def main(argv=None) -> int:
             actual_root = report['request']['namespace']['state_root']
             finalized = complete_followup(client, actual_root, operation_id)
             if report['service'].get('durable') is False and finalized.get('service', {}).get('state') != 'ready':
-                finalized.pop('service', None)  # don't erase a truthful, explicitly non-durable endpoint observation
+                # A read of the older durable row must not erase this invocation's exact
+                # restoration/error observations merely because finalization storage failed.
+                for key in ('service', 'direction', 'requested_transition', 'errors'):
+                    finalized.pop(key, None)
             report.update(finalized)
             report['followup'] = {'status': report['manager']['state'], 'sent': False}
             if report['manager']['state'] == 'failed':

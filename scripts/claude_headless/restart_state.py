@@ -187,11 +187,14 @@ def service_evidence(transition, health, selector, witness_fn, *, source):
         return None
     if health.get('required_service_error'):
         return None
+    token = bound.get('start_token')
+    recorded_attempt = bool(token and (token == transition.get('start_token') or (
+        bound.get('operation_id') == transition['operation_id'] and
+        token in (transition['recipe'].get('start_tokens') or {}).values())))
     return {'state': 'ready', 'account': selector['account'], 'host_pid': health['host_pid'], 'error': None, 'reason': None,
             'process_witness': witness, 'evidence': {'source': source, 'health_confirmed': True,
                 'selector_verified': True, 'namespace_verified': True,
-                'start_binding': 'recorded_attempt' if bound.get('start_token') == transition.get('start_token') else
-                                 'externally_restored_service',
+                'start_binding': 'recorded_attempt' if recorded_attempt else 'externally_restored_service',
                 'start_token': bound.get('start_token'), 'operation_id': bound.get('operation_id'),
                 'supervision_error': health.get('supervision_error'),
                 'supervision_attention': health.get('supervision_attention'),

@@ -443,7 +443,8 @@ def test_manager_failure_is_separate_from_switched_ready_host(recovery, problem)
         assert result['errors']
 
 
-def test_later_journal_failure_does_not_disable_authorized_old_service_restoration(recovery, monkeypatch):
+@pytest.mark.parametrize('entry', ['engine', 'cli'])
+def test_later_journal_failure_does_not_disable_authorized_old_service_restoration(recovery, monkeypatch, capsys, entry):
     h = recovery
     failed = [False]
     update = ObserverRecovery.transition_update
@@ -467,15 +468,27 @@ def test_later_journal_failure_does_not_disable_authorized_old_service_restorati
             'phase': 'bound'})
         return answer
     h.starter = child
-    with pytest.raises(restart.RestartError) as error:
-        invoke(h)
-    result = error.value.report
+    if entry == 'engine':
+        with pytest.raises(restart.RestartError) as error:
+            invoke(h)
+        result = error.value.report
+    else:
+        monkeypatch.setattr(restart, 'open_client', lambda args: h.client)
+        monkeypatch.setattr(restart, '_posix_witness', h.witness)
+        monkeypatch.setattr(restart, '_sigterm', h.kill)
+        monkeypatch.setattr(restart, 'start_host_fresh', lambda *a, **kw: child())
+        monkeypatch.setattr(__import__('claude_manager_headless'), 'run_prepare', lambda args: {'status': 'prepared'})
+        assert restart.main(['--account', 'work', '--close-idle', '--operation-id', h.operation_id,
+                             '--state-root', h.state_root]) == 1
+        result = json.loads(capsys.readouterr().out)
     assert h.starts == 1 and accounts.selected_account()['label'] == 'personal'
+    assert result['direction'] == 'restore_old' and result['requested_transition'] == 'failed'
     assert result['service']['state'] == 'ready' and result['service']['durable'] is False
     assert result['finalization_pending'] and any(e.get('durable') is False for e in result['errors'])
     failed[0] = False
     result = invoke(h, recover=True)
     assert result['service']['state'] == 'ready' and result['requested_transition'] == 'failed'
+    assert result['service']['evidence']['start_binding'] == 'recorded_attempt'
     assert h.starts == 1 and h.kills == [HOST_PID]
 
 
