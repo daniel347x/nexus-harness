@@ -1,5 +1,5 @@
 {
- "about": "Shared test vectors for the root-search guard (docs/root-search-guard.md), run by the Python check (scripts/test_root_search_guard.py); the held OpenCode port (branch feat/root-search-guard-2) must pass them before it ships. Replace @REPOS@ and @HOME@ in every string with the environment below (a neutral layout, nobody's real one). `extra_roots` is the setting's list of extra root folders (each with every ancestor a root); `repos` are the folders that hold a .git entry; `folders` gives the subfolder names a listing of that folder returns (any other folder lists none); listing a folder in `unreadable` fails (an OSError). `cwd` is the session working directory: what a Grep/Glob call with no path searches, and where an OpenCode `shell` call without `workdir` starts. `shell_cwd` (Claude Code Bash only) is the folder the command starts in, as Claude Code reports it; absent, it is unknown. Tools: Claude Code's Bash, Grep, Glob; OpenCode's shell, grep, glob. expect: refuse | allow; `root` is the root a refusal names; `message`, when present, is the exact refusal text.",
+ "about": "Shared test vectors for the root-search guard (docs/root-search-guard.md), run by the Python check (scripts/test_root_search_guard.py); the held OpenCode port (branch feat/root-search-guard-2) must pass them before it ships. Replace @REPOS@ and @HOME@ in every string with the environment below (a neutral layout, nobody's real one). `extra_roots` is the setting's list of extra root folders (each with every ancestor a root); `repos` are the folders that hold a .git entry; `folders` gives the subfolder names a listing of that folder returns (any other folder lists none); listing a folder in `unreadable` fails (an OSError); `glob_honours_gitignore` is whether Claude Code's Glob honours .gitignore (the session's settings env has CLAUDE_CODE_GLOB_NO_IGNORE=false, as every fresh host launch does), and a vector may override it. `cwd` is the session working directory: what a Grep/Glob call with no path searches, and where an OpenCode `shell` call without `workdir` starts. `shell_cwd` (Claude Code Bash only) is the folder the command starts in, as Claude Code reports it; absent, it is unknown. Tools: Claude Code's Bash, Grep, Glob; OpenCode's shell, grep, glob. expect: refuse | allow; `root` is the root a refusal names; `message`, when present, is the exact refusal text.",
  "environment": {
   "repos_root": "/mnt/d/work/repos",
   "home": "/home/user",
@@ -57,7 +57,8 @@
   },
   "unreadable": [
    "@HOME@/locked"
-  ]
+  ],
+  "glob_honours_gitignore": true
  },
  "vectors": [
   {
@@ -69,7 +70,7 @@
     "path": "@REPOS@/opencode-companion"
    },
    "expect": "allow",
-   "why": "MS186: Glob walks the whole repository whatever the pattern (104 s); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "MS186: Glob walks the whole repository whatever the pattern (104 s); allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms186-glob-quick",
@@ -80,7 +81,7 @@
     "path": "@REPOS@/opencode-companion"
    },
    "expect": "allow",
-   "why": "MS186: Glob walks the whole repository whatever the pattern (104 s); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "MS186: Glob walks the whole repository whatever the pattern (104 s); allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms186-subagent-grep-dot",
@@ -124,7 +125,7 @@
     "path": "@REPOS@/opencode-companion"
    },
    "expect": "allow",
-   "why": "MS204: Glob at the companion root (298 s; quick-worker is a sibling repository); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "MS204: Glob at the companion root (298 s; quick-worker is a sibling repository); allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms207-glob",
@@ -135,7 +136,7 @@
     "path": "@REPOS@/opencode-companion"
    },
    "expect": "allow",
-   "why": "MS207: Glob at the companion root (306 s; quick-worker is a sibling repository); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "MS207: Glob at the companion root (306 s; quick-worker is a sibling repository); allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms216-glob",
@@ -146,7 +147,7 @@
     "path": "@REPOS@/opencode-companion"
    },
    "expect": "allow",
-   "why": "MS216: Glob at the companion root (359 s; quick-worker is a sibling repository); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "MS216: Glob at the companion root (359 s; quick-worker is a sibling repository); allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms220",
@@ -348,7 +349,7 @@
     "pattern": "**/*.md"
    },
    "expect": "allow",
-   "why": "no path = the working directory, a repository root; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "no path = the working directory, a repository root; allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
   },
   {
    "id": "glob-no-path-at-home",
@@ -383,7 +384,7 @@
     "path": "diagnostics/opencode-src/opencode-v2.0.24"
    },
    "expect": "allow",
-   "why": "a relative path resolves against the working directory: the OpenCode source clone is a git top-level; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "a relative path resolves against the working directory: the OpenCode source clone is a git top-level; allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
   },
   {
    "id": "glob-subfolder",
@@ -404,7 +405,7 @@
     "pattern": "@REPOS@/opencode-companion/**/*.md"
    },
    "expect": "allow",
-   "why": "an absolute pattern starts at its literal prefix, the repository root; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "an absolute pattern starts at its literal prefix, the repository root; allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
   },
   {
    "id": "glob-absolute-pattern-subfolder",
@@ -437,7 +438,7 @@
     "path": "@REPOS@/oc-worktrees/root-search-guard"
    },
    "expect": "allow",
-   "why": "a worktree (a .git file) is a repository root; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "a worktree (a .git file) is a repository root; allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
   },
   {
    "id": "other-tool",
@@ -1435,7 +1436,45 @@
     "pattern": "**/*.py"
    },
    "expect": "allow",
-   "why": "Glob with no path walks the folder Claude Code stands in: the repository root; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
+   "why": "Glob with no path walks the folder Claude Code stands in: the repository root; allowed now: Glob honours .gitignore where the session's settings say CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch, launch.FORCED_PROFILE_ENV), like Grep, so one repository root is allowed"
+  },
+  {
+   "id": "glob-repo-root-without-gitignore",
+   "tool": "Glob",
+   "cwd": "@REPOS@/opencode-companion",
+   "glob_honours_gitignore": false,
+   "input": {
+    "pattern": "**/*.py"
+   },
+   "expect": "refuse",
+   "root": "@REPOS@/opencode-companion",
+   "message": "Refused by the Claude host's root-search guard: Glob with path @REPOS@/opencode-companion walks every file under the root of the repository opencode-companion (@REPOS@/opencode-companion) whatever the pattern, and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Set `path` to the subfolder you mean (opencode-companion holds: agents, chrome-extension, config, docs, packages, plugins, proxy, scripts, transcription-pane), or list files with `rg --files -g '<pattern>' @REPOS@/opencode-companion`, which honors .gitignore.",
+   "why": "a session whose settings predate CLAUDE_CODE_GLOB_NO_IGNORE=false (a resume keeps its stored profile): its Glob walks ignored folders, so a repository root is refused"
+  },
+  {
+   "id": "incident-ms186-glob-astra-without-gitignore",
+   "tool": "Glob",
+   "cwd": "@REPOS@/manager-sessions",
+   "glob_honours_gitignore": false,
+   "input": {
+    "pattern": "agents/agent/*astra*",
+    "path": "@REPOS@/opencode-companion"
+   },
+   "expect": "refuse",
+   "root": "@REPOS@/opencode-companion",
+   "why": "MS186 as it happened (104 s): Glob ignoring .gitignore walks the whole repository whatever the pattern"
+  },
+  {
+   "id": "glob-subfolder-without-gitignore",
+   "tool": "Glob",
+   "cwd": "@REPOS@/manager-sessions",
+   "glob_honours_gitignore": false,
+   "input": {
+    "pattern": "quick-*",
+    "path": "@REPOS@/opencode-companion/agents/agent"
+   },
+   "expect": "allow",
+   "why": "a subfolder is never a root, whatever Glob ignores"
   },
   {
    "id": "repo-root-session-glob-no-path-in-subfolder",

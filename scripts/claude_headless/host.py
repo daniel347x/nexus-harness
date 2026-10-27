@@ -38,6 +38,7 @@ stopped answering for `timeout` (30 s) would make each such call fail with Claud
 not respond before its timeout" error (the call does not run; the turn goes on). Nothing hangs either way.
 NativeSession.root_search_witness checks on every generation that the hook is really called."""
 WITNESSED_TOOLS = ('Bash', 'Grep', 'Glob')
+GLOB_IGNORE_ENV = 'CLAUDE_CODE_GLOB_NO_IGNORE'  # 'false' in a generation's settings env: its Glob honours .gitignore
 ROOT_SEARCH_FLAGS = {
     'missing_callback': 'the root-search hook was not called on Claude Code {version}: a {tool} call ran unseen by '
                         'the guard, so searches Claude Code approves itself are unguarded. Nothing was refused; tell Dan',
@@ -1199,7 +1200,8 @@ class NativeSession:
         # PreToolUse hook judged (with the folder Claude Code reported) is not judged again here. A request
         # carries no folder and the shell may have moved since launch, so the folder is unknown: a relative
         # or missing Grep/Glob path is never judged against the launch folder.
-        refusal = (judge_root_search(request.get('tool_name'), request.get('input'), None)
+        refusal = (judge_root_search(request.get('tool_name'), request.get('input'), None,
+                                     glob_honours_gitignore=self.record.get('glob_honours_gitignore') is True)
                    if request.get('subtype') == 'can_use_tool'
                    and request.get('tool_use_id') not in self.root_search_hooked else None)
         behavior = 'deny' if refusal else 'allow'
@@ -1297,7 +1299,8 @@ class NativeSession:
             cwd = hook_input.get('cwd') if isinstance(hook_input.get('cwd'), str) else None
             if others_running:
                 cwd = None
-            refusal = judge_root_search(hook_input.get('tool_name'), hook_input.get('tool_input'), cwd, shell_cwd=cwd)
+            refusal = judge_root_search(hook_input.get('tool_name'), hook_input.get('tool_input'), cwd, shell_cwd=cwd,
+                                        glob_honours_gitignore=self.record.get('glob_honours_gitignore') is True)
         behavior = 'deny' if refusal else 'no_opinion'
         if judged and isinstance(tool_use_id, str):
             self.root_search_hooked[tool_use_id] = behavior
@@ -2177,7 +2180,12 @@ class Host:
                     'recovery_attempt_failed': (old or {}).get('recovery_attempt_failed', False),
                     'prompt_sha256': hashlib.sha256(system_prompt.encode()).hexdigest(),
                     'native_transcript_path_expected': str(Path.home() / '.claude/projects' /
-                         re.sub(r'[^a-zA-Z0-9]', '-', cwd) / (sid + '.jsonl'))}
+                         re.sub(r'[^a-zA-Z0-9]', '-', cwd) / (sid + '.jsonl')),
+                    # Whether this generation's Glob honours .gitignore (its settings env says
+                    # CLAUDE_CODE_GLOB_NO_IGNORE=false: launch.FORCED_PROFILE_ENV on a fresh launch; a resume
+                    # keeps its stored profile, which may predate it). The root-search guard reads it.
+                    'glob_honours_gitignore': ((spec.get('profile') or {}).get('env') or {}).get(
+                        GLOB_IGNORE_ENV) == 'false'}
                 self.store.put('sessions', sid, record)
                 self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
                 process = await asyncio.create_subprocess_exec(*spec['argv'], cwd=cwd, env=spec['env'],

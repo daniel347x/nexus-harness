@@ -36,8 +36,8 @@ async def until(predicate):
     await asyncio.wait_for(poll(), 30)  # fixture budget only
 
 
-async def setup(tmp_path):
-    host = Host(tmp_path / 'state', tmp_path / 'host.sock', launch_builder=builder, auth_check=auth)
+async def setup(tmp_path, launch_builder=builder):
+    host = Host(tmp_path / 'state', tmp_path / 'host.sock', launch_builder=launch_builder, auth_check=auth)
     serving = asyncio.create_task(host.serve())
     await until(lambda: host.socket_path.exists())
     client = Client(host.socket_path)
@@ -257,8 +257,8 @@ def test_hook_judges_a_session_launched_in_a_repository_root(tmp_path):
                                                     'permissionDecisionReason': denied['root_search']['message']}}}
             assert 'Nothing in this command ran.' in denied['root_search']['message']
             assert host.store.permission(session.sid, 1, 'in-sub')['behavior'] == 'no_opinion'
-            # Glob honors .gitignore under the host profile (lever D): one repository root is allowed.
-            assert host.store.permission(session.sid, 1, 'glob-root')['behavior'] == 'no_opinion'
+            # The fixture's settings say nothing about Glob, so its Glob walks ignored folders: a repository root is refused.
+            assert host.store.permission(session.sid, 1, 'glob-root')['behavior'] == 'deny'
             assert host.store.permission(session.sid, 1, 'not-ours')['behavior'] == 'no_opinion'
             await until(lambda: session.writes.empty())
             written = [json.loads(line) for line in host.store.path(session.sid, 1, 'stdin').read_bytes().splitlines()]
@@ -322,6 +322,33 @@ def test_root_search_check_failure_allows(tmp_path, monkeypatch):
             assert host.store.permission(session.sid, 1, 'broken-check')['behavior'] == 'allow'
             feed(host, session, hook_frame('broken-hook', 'Bash', {'command': 'grep -rn foo .'}, '/'))
             assert host.store.permission(session.sid, 1, 'broken-hook')['behavior'] == 'no_opinion'
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_glob_is_judged_by_the_generation_settings(tmp_path):
+    """Lever D: a generation whose settings env has CLAUDE_CODE_GLOB_NO_IGNORE=false (every fresh launch) gets an
+    ignore-aware Glob, allowed at one repository root; one whose stored settings predate it keeps the walk rule."""
+    from claude_headless.host import GLOB_IGNORE_ENV
+    def lever_d_builder(run_dir, **kwargs):
+        return {**builder(run_dir, **kwargs), 'profile': {'env': {GLOB_IGNORE_ENV: 'false'}}}
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path, lever_d_builder)
+        try:
+            assert session.record['glob_honours_gitignore'] is True
+            repo = tmp_path / 'repo'
+            (repo / '.git').mkdir(parents=True)
+            feed(host, session, hook_frame('glob-repo', 'Glob', {'pattern': '**/*.py'}, str(repo)))
+            feed(host, session, hook_frame('glob-top', 'Glob', {'pattern': '**/*.py'}, '/'))
+            assert host.store.permission(session.sid, 1, 'glob-repo')['behavior'] == 'no_opinion'
+            denied = host.store.permission(session.sid, 1, 'glob-top')
+            assert denied['behavior'] == 'deny' and denied['root_search']['walk'] == 'ignore-aware'
+            assert "60 s Glob limit" in denied['root_search']['message']
+            session.update(glob_honours_gitignore=False)  # as a resume of an older stored profile
+            feed(host, session, hook_frame('glob-repo-old', 'Glob', {'pattern': '**/*.py'}, str(repo)))
+            assert host.store.permission(session.sid, 1, 'glob-repo-old')['behavior'] == 'deny'
+            await until(lambda: session.writes.empty())
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())

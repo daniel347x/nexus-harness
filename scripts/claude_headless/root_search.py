@@ -897,12 +897,20 @@ def message(refusal, env):
         folders = []
     listed = ', '.join(folders[:LISTED_MAX]) + (', …' if len(folders) > LISTED_MAX else '')
     folders_line = f' ({name} holds: {listed})' if listed else ''
-    # Claude Code's Glob honors .gitignore and stops at 60 s under the host profile
-    # (config/claude-headless-settings.json: CLAUDE_CODE_GLOB_NO_IGNORE=false, CLAUDE_CODE_GLOB_TIMEOUT_SECONDS=60).
-    cost = "which runs until Claude Code's 60 s Glob limit stops it" if refusal.tool == 'Glob' else 'which hangs for minutes'
+    # An ignore-aware Glob runs under the host's Glob settings: CLAUDE_CODE_GLOB_NO_IGNORE=false (launch.py) with
+    # CLAUDE_CODE_GLOB_TIMEOUT_SECONDS=60 (config/claude-headless-settings.json).
+    glob_cost = "which runs until Claude Code's 60 s Glob limit stops it"
+    cost = glob_cost if refusal.tool == 'Glob' and refusal.walk == 'ignore-aware' else 'which hangs for minutes'
     if refusal.walk == 'ignore-aware':
         what = f'`{piece}` searches every repository under {where}'
         instead = f'Give it one repository or one of its subfolders{folders_line}'
+    elif refusal.tool == 'Glob':
+        # A generation whose settings predate CLAUDE_CODE_GLOB_NO_IGNORE=false: its Glob walks ignored folders.
+        what = (f'Glob with path {root} walks every file under {where} whatever the pattern, and '
+                'ignores .gitignore (tmp/, node_modules/, .git/)')
+        instead = (f'Set `path` to the subfolder you mean{folders_line}'
+                   + (f", or list files with `rg --files -g '<pattern>' {root}`, which honors .gitignore"
+                      if refusal.root_kind == 'repository' else ''))
     else:
         what = f'`{piece}` walks the whole tree at {where} and ignores .gitignore (tmp/, node_modules/, .git/)'
         grep_tool = 'grep tool' if refusal.tool in OPENCODE_TOOLS else 'Grep tool'
@@ -933,15 +941,17 @@ def shell_start(tool_name, tool_input, cwd, shell_cwd, env):
 #   id=opc@root_search.judge,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The root-search guard: refuses a Bash/Grep/Glob (or OpenCode shell/grep/glob) call that walks a whole tree from a repository root or above, or searches a folder above repositories (configured roots, $HOME, a folder of repositories; docs/root-search-guard.md); chained shell is split quote-aware and walked tracking cd from the known starting folder; any doubt allows.,
+#   comment=The root-search guard: refuses a Bash/Grep/Glob (or OpenCode shell/grep/glob) call that walks a whole tree from a repository root or above, or searches a folder above repositories (configured roots, $HOME, a folder of repositories; docs/root-search-guard.md); Glob counts as ignore-aware only when the session's settings make it honour .gitignore; chained shell is split quote-aware and walked tracking cd from the known starting folder; any doubt allows.,
 # ]
-def judge(tool_name, tool_input, cwd, env=None, shell_cwd=None):
+def judge(tool_name, tool_input, cwd, env=None, shell_cwd=None, glob_honours_gitignore=False):
     """A Refusal when this call is a root search (docs/root-search-guard.md), else None.
 
     ``cwd`` is the session's working directory: what a Grep/Glob call with no path searches, and
     where OpenCode's shell starts without a ``workdir``. ``shell_cwd`` is the folder a Claude Code
     Bash command starts in, when known (None: unknown, so a relative operand before an absolute
-    ``cd`` is never judged). Never raises: any doubt or error allows the call."""
+    ``cd`` is never judged). ``glob_honours_gitignore``: the session's settings make Claude Code's Glob
+    honour .gitignore (CLAUDE_CODE_GLOB_NO_IGNORE=false); otherwise Glob walks ignored folders and is a
+    whole-tree walk. Never raises: any doubt or error allows the call."""
     try:
         env = env or default_env()
         if not isinstance(tool_input, dict):
@@ -954,15 +964,17 @@ def judge(tool_name, tool_input, cwd, env=None, shell_cwd=None):
                 if refusal:
                     refusal.tool = tool_name
         elif tool_name in ('Glob', 'Grep', 'grep', 'glob'):
-            # All four honor .gitignore (Claude Code's Glob under the host profile's CLAUDE_CODE_GLOB_NO_IGNORE=false;
-            # OpenCode's grep and glob run ripgrep), so one repository root is allowed, a folder above repositories not.
+            # Ignore-aware (one repository root allowed, a folder above repositories not): Grep and OpenCode's grep and
+            # glob (ripgrep) always, Claude Code's Glob when the session's settings make it honour .gitignore.
+            ignore_aware = tool_name != 'Glob' or glob_honours_gitignore
             start = (glob_start(tool_input, cwd, env) if tool_name == 'Glob' else
                      tool_path(tool_input.get('path'), cwd, env))
             kind = env.root_kind(start) if start else None
-            if kind and kind != 'repository':
+            if kind and (not ignore_aware or kind != 'repository'):
                 pattern = tool_input.get('pattern')
                 piece = f'{tool_name} {json.dumps(pattern if isinstance(pattern, str) else "", ensure_ascii=False)} at {start}'
-                refusal = Refusal(tool_name, piece, tool_name, 'ignore-aware', start, kind)
+                refusal = Refusal(tool_name, piece, tool_name, 'ignore-aware' if ignore_aware else 'whole-tree',
+                                  start, kind)
         if refusal:
             refusal.message = message(refusal, env)
         return refusal

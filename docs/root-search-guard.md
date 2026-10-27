@@ -40,14 +40,18 @@ normalization; symlinks are not resolved. `E:\…` and `E:/…` mean `/mnt/e/…
 
 | Kind | Commands and tools | Refused at |
 |---|---|---|
-| **Whole-tree walk** (ignores `.gitignore`) | shell `grep`/`egrep`/`fgrep` with `-r`, `-R`, `--recursive`, `--dereference-recursive` or `-d recurse`, and `rgrep`; `find`; `ls -R`; `tree`; `du`; `ack`; `rg`/`fd`/`ag` with ignore handling off (`rg -u`/`-uu`/`-uuu`, `--unrestricted`, `--no-ignore`, `--no-ignore-vcs`; `fd -I`/`-u`/`--no-ignore`/`--no-ignore-vcs`; `ag -u`/`-U`/`-a`) | any root |
-| **Ignore-aware search** (honors `.gitignore`) | Claude Code's **Grep** and **Glob** tools; OpenCode's `grep` and `glob` tools (ripgrep, 30 s timeout); shell `rg`, `fd`, `ag` | a folder above repositories only (a fixed root or a folder of repositories): **one repository root is allowed** |
+| **Whole-tree walk** (ignores `.gitignore`) | shell `grep`/`egrep`/`fgrep` with `-r`, `-R`, `--recursive`, `--dereference-recursive` or `-d recurse`, and `rgrep`; `find`; `ls -R`; `tree`; `du`; `ack`; `rg`/`fd`/`ag` with ignore handling off (`rg -u`/`-uu`/`-uuu`, `--unrestricted`, `--no-ignore`, `--no-ignore-vcs`; `fd -I`/`-u`/`--no-ignore`/`--no-ignore-vcs`; `ag -u`/`-U`/`-a`); Claude Code's **Glob** in a session whose settings do not make it honour `.gitignore` (below) | any root |
+| **Ignore-aware search** (honors `.gitignore`) | Claude Code's **Grep** tool, and its **Glob** tool where the session's settings make it honour `.gitignore`; OpenCode's `grep` and `glob` tools (ripgrep, 30 s timeout); shell `rg`, `fd`, `ag` | a folder above repositories only (a fixed root or a folder of repositories): **one repository root is allowed** |
 
-Claude Code's Glob honours `.gitignore` and stops after 60 s because the host's Claude Code profile
-(`config/claude-headless-settings.json`) sets `CLAUDE_CODE_GLOB_NO_IGNORE=false` and
-`CLAUDE_CODE_GLOB_TIMEOUT_SECONDS=60`; without them it would walk ignored folders. So a Glob at a
-repository root lists that repository's files quickly, and is allowed like Grep; at a folder above
-repositories it lists every repository and may run its full 60 s.
+**Claude Code's Glob.** By default it walks ignored folders. Every fresh host launch sets
+`CLAUDE_CODE_GLOB_NO_IGNORE=false` in the session's settings (`launch.FORCED_PROFILE_ENV`), which
+makes it honour `.gitignore`, and the host profile `config/claude-headless-settings.json` stops it
+after 60 s (`CLAUDE_CODE_GLOB_TIMEOUT_SECONDS`). A resume keeps the settings its session was launched
+with, which may predate the first. So the host records, per generation, whether its settings say
+`CLAUDE_CODE_GLOB_NO_IGNORE=false` (`glob_honours_gitignore` in `state`), and judges Glob by it: where
+they do, a Glob at a repository root lists that repository's files quickly and is allowed like Grep,
+and one at a folder above repositories lists every repository and may run its full 60 s; where they
+do not, Glob is a whole-tree walk, refused at any root.
 
 A shallow depth limit is not a whole-tree walk and is allowed anywhere: `find -maxdepth` 0–2,
 `tree -L` 1–2, `rg`/`fd --max-depth` 0–2. `git grep` and `git ls-files` are not walks; neither are
@@ -168,9 +172,9 @@ printf '{}' | bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 and `extra_roots` shows the setting in force. A hook that stopped working leaves the
 permission-answer check (calls outside the session's own folder) still refusing root searches.
 
-The Glob settings (above) have no witness. To check them after an update, Glob a pattern in a
-scratch git repository whose `.gitignore` lists a folder holding a matching file: the file must not
-be listed.
+The Glob setting (above) has no witness, and Claude Code could rename it. To check it after an
+update, from a freshly launched session, Glob a pattern in a scratch git repository whose
+`.gitignore` lists a folder holding a matching file: the file must not be listed.
 
 ## Test vectors
 

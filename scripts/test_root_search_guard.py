@@ -43,7 +43,8 @@ def fixture_env(**kwargs):
 @pytest.mark.parametrize('vector', VECTORS['vectors'], ids=[v['id'] for v in VECTORS['vectors']])
 def test_shared_vectors(vector):
     vector = expand(vector)
-    refusal = judge(vector['tool'], vector['input'], vector['cwd'], fixture_env(), shell_cwd=vector.get('shell_cwd'))
+    refusal = judge(vector['tool'], vector['input'], vector['cwd'], fixture_env(), shell_cwd=vector.get('shell_cwd'),
+                    glob_honours_gitignore=vector.get('glob_honours_gitignore', ENV['glob_honours_gitignore']))
     assert ('refuse' if refusal else 'allow') == vector['expect'], vector['why']
     if refusal and 'root' in vector:
         assert refusal.root == vector['root']
@@ -66,15 +67,18 @@ def test_message_names_the_piece_why_and_the_subfolders_to_use():
 
 
 def test_glob_and_grep_tool_messages():
-    """Glob honors .gitignore under the host profile (lever D), so like Grep it may search one repository and is
-    refused only above repositories; no message says it walks ignored folders or runs for an hour."""
+    """Where the session's settings make Glob honour .gitignore (lever D, every fresh launch), Glob may search one
+    repository like Grep and is refused only above repositories, and its message says neither that it walks ignored
+    folders nor that it runs for an hour. Without them (an older stored profile) it is the old whole-tree walk."""
     env = fixture_env()
-    assert judge('Glob', {'pattern': '**/quick-worker/AGENTS.md', 'path': expand('@REPOS@/opencode-companion')},
-                 None, env) is None
-    glob = judge('Glob', {'pattern': '*/AGENTS.md', 'path': expand('@REPOS@')}, None, env)
+    companion = {'pattern': '**/quick-worker/AGENTS.md', 'path': expand('@REPOS@/opencode-companion')}
+    assert judge('Glob', companion, None, env, glob_honours_gitignore=True) is None
+    glob = judge('Glob', {'pattern': '*/AGENTS.md', 'path': expand('@REPOS@')}, None, env, glob_honours_gitignore=True)
     assert glob.root_kind == 'fixed' and glob.walk == 'ignore-aware'
     assert "Claude Code's 60 s Glob limit" in glob.message and 'ignores .gitignore' not in glob.message
     assert 'hour' not in glob.message and 'Nothing in this command ran' not in glob.message
+    walk = judge('Glob', companion, None, env)  # the default: settings unknown, so Glob walks ignored folders
+    assert walk.walk == 'whole-tree' and 'whatever the pattern' in walk.message and 'rg --files' in walk.message
     grep = judge('Grep', {'pattern': 'foo', 'path': expand('@REPOS@')}, None, env)
     assert grep.root_kind == 'fixed' and grep.walk == 'ignore-aware'
     assert 'searches every repository' in grep.message and 'one repository' in grep.message

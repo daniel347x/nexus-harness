@@ -572,7 +572,10 @@ The one exception is a **root search**: a Bash, Grep or Glob call that walks a w
 repository root or above, or searches across the repositories under a folder above them, is answered
 `{"behavior":"deny","message":"…"}` instead, its permission record carrying `behavior: "deny"` and a
 `root_search` record ([root-search guard](root-search-guard.md); any doubt allows). A permission
-request carries no folder, so it is judged with the folder unknown (never the launch folder).
+request carries no folder, so it is judged with the folder unknown (never the launch folder). Each
+generation's record says whether its settings env makes Glob honour `.gitignore`
+(`glob_honours_gitignore`: `CLAUDE_CODE_GLOB_NO_IGNORE=false`, forced on every fresh launch; a resume
+keeps its stored settings), and Glob is judged by it.
 
 **The root-search hook.** Every launch's `initialize` registers one SDK hook,
 `{"PreToolUse":[{"matcher":"Bash|Grep|Glob","hookCallbackIds":["root-search-guard"],"timeout":30}]}`
