@@ -119,6 +119,24 @@ CF-2 · TOLERATED · verification · destination: watch · status: open — watc
     assert ids(note) == ["CF-1"]
 
 
+def test_existing_qualified_item_ids_and_their_ranges_keep_their_spelling():
+    # The Toolkit's MCI examples cite these real qualified labels; no renumbering.
+    note = """| id | type | class | status |
+|---|---|---|---|
+| CF-S07-O1 | OBLIGATION | release-on-exception guard | open |
+| CF-S07-O2 | OBLIGATION | another obligation | open |
+| CF-S05-H1 | HARDENING | Ruff findings | open |
+| CF-A01 | HARDENING | immutability test proxy | open |
+| CF-A02 | OBLIGATION | immutability warning | open |
+
+## Curation
+- CF-S07-O1..CF-S07-O2, CF-A01 · curated · M · date · hold · until its named unit
+- CF-S07-O1, CF-A01–02 · re-opened · M · date · promoted → [ap:TODO]
+"""
+    assert ids(note) == ["CF-S07-O2", "CF-S05-H1"]
+    assert S.ledger_curation_items(note)[0]["curation"] == "hold · until its named unit"
+
+
 def test_empty_seed_and_fenced_examples_and_other_sections():
     note = ledger({}) + """
 ```markdown

@@ -430,9 +430,7 @@ async def cmd_fold(ctx: Ctx, a: argparse.Namespace) -> int:
 # enough to be unique; full_uuids renders print the full 36. Accept 8-36.
 _HEAD = re.compile(r"^(#+)\s+\[([0-9a-f-]{8,36})\]\s+(.*?)(?:\s+▸(\d+|\?)(?:\s+·.*)?)?\s*$")
 _LEDGER_TAG = re.compile(r"(?:^|\s)#prog-ledger(?=\s|$)")
-_ITEM_ID = re.compile(r"([A-Z][A-Z0-9_-]*?)-(\d+)", re.I)
-_ITEM_REFS = re.compile(r"([A-Z][A-Z0-9_-]*?)-(\d+)"
-                        r"(?:\s*(?:\.\.|[–—-])\s*(?:([A-Z][A-Z0-9_-]*?)-)?(\d+))?", re.I)
+_ITEM_ID = re.compile(r"([A-Z][A-Z0-9_-]*?)(\d+)", re.I)
 
 
 def _ledger_text(text: str, limit: int = 0) -> str:
@@ -491,17 +489,19 @@ def _ledger_rows(lines: list[str]) -> list[dict]:
 
 
 def _ledger_references(subject: str, rows: list[dict]) -> set[str]:
-    """Match lists/ranges against actual row identities, retaining their spelling and zero padding."""
+    """Match actual row prefixes, including older CF-S07-O1 / CF-A01 identities."""
     known = [(row["id"], _ITEM_ID.fullmatch(row["id"])) for row in rows]
     found = set()
-    for m in _ITEM_REFS.finditer(subject):
-        prefix, start, end_prefix, end = m.groups()
-        lo, hi = int(start), int(end or start)
-        if end_prefix and end_prefix.lower() != prefix.lower():
-            continue
-        for item_id, identity in known:
-            if identity.group(1).lower() == prefix.lower() and lo <= int(identity.group(2)) <= hi:
-                found.add(item_id)
+    for prefix in {identity.group(1).lower() for _, identity in known}:
+        label = re.escape(prefix)
+        refs = re.compile(r"(?<![A-Z0-9_-])" + label + r"(\d+)"
+                          r"(?:\s*(?:\.\.|[–—-])\s*(?:" + label + r")?(\d+))?"
+                          r"(?![A-Z0-9_-])", re.I)
+        for m in refs.finditer(subject):
+            lo, hi = int(m[1]), int(m[2] or m[1])
+            for item_id, identity in known:
+                if identity.group(1).lower() == prefix and lo <= int(identity.group(2)) <= hi:
+                    found.add(item_id)
     return found
 
 
@@ -541,12 +541,13 @@ def _ledger_fates(lines: list[str], rows: list[dict]) -> dict[str, str]:
 #   id=oc-session@ledger_curation_items,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Deterministic curation selection from named status columns and append-only fates; multi-item lists/ranges and later re-fates win; holds retain their whole condition.,
+#   comment=Deterministic curation from named status columns and append-only fates; stable simple/qualified item ids and list/range subjects; latest re-fates win and hold conditions stay whole.,
 # ]
 def ledger_curation_items(note: str) -> list[dict]:
     """Open by the conductor's status with no current fate, plus every latest hold.
 
-    Curation history is ordered by position, not by date. A re-open without a
+    Simple and older qualified ids keep their existing spellings. Curation
+    history is ordered by position, not by date. A re-open without a
     replacement fate removes the earlier fate. Closed/discharged table rows can
     still have a hold: it is the Manager who decides whether its condition is met.
     """
