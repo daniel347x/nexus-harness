@@ -112,7 +112,6 @@ from history_archive import HistoryArchive, encode_answer  # noqa: E402
 from history_sweep import HistorySweep  # noqa: E402  (the pane's daily history sweep; started in main only)
 from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
 from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots  # noqa: E402
-from program_titles import ProgramTitles  # noqa: E402 (cached full root names, never session title writes)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -1898,10 +1897,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel keeps whole/budgeted Refine, Send/control and Inspect separate; native=0 is host summaries, live=1 terminal-free activity, details=0 no ledgers. Windowed inventory alone gets view week/month/all and cached full programTitles; the activity lane never asks Workflowy. Manager pickers stay view-free and visible rows alone ask /turns.,
+    #   comment=Guarded Claude funnel keeps whole/budgeted Refine, Send/control and Inspect separate; native=0 is host summaries, live=1 terminal-free activity, details=0 no ledgers. Windowed inventory alone gets view week/month/all; program names come from stored Conductor labels without Workflowy reads. Manager pickers stay view-free and visible rows alone ask /turns.,
     # ]
     def _claude_route(self, path, query):
-        """Route current-work summaries separately from optional transcript history and row facts."""
+        """Route stored-label summaries without Workflowy reads, separately from optional history and row facts."""
         try:
             self._claude_origin()
             if path in ('/api/claude/accounts', '/api/claude/account-switch', '/api/claude/account-switch/cancel'):
@@ -2025,9 +2024,6 @@ class Handler(BaseHTTPRequestHandler):
                             claude_launch.apply_names(result["sessions"], reader.names.all())
                     except Exception:  # noqa: BLE001
                         pass
-                    names = getattr(self.server, "program_titles", None)
-                    if path == "/api/claude/sessions" and args.get("live") is not True and names is not None:
-                        result = names.attach(result)
                     try:
                         if hasattr(native_reader, "attach_turn_facts"):
                             # Activity/tree summaries must never scan every host transcript. The sidebar
@@ -2391,10 +2387,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) plus cached full programTitles, never holding the inventory for Workflowy. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials.,
+    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and returns stored session titles without Workflowy reads. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials.,
     # ]
     def _opencode_route(self, path, query):
-        """One guarded OpenCode funnel; Manager operations do not enter the legacy Send bridge."""
+        """One guarded OpenCode funnel with stored-label inventory, no Workflowy reads or legacy Manager Send bridge."""
         try:
             self._claude_origin()
             reader = getattr(self.server, "opencode_conversation", _opencode_conversation)
@@ -2498,9 +2494,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError()
                 except ValueError:
                     raise ReaderError(400, "schema", "programs takes at most view=week|month|all") from None
-                result = programs.programs(**({"view": q["view"][0]} if q else {}))
-                names = getattr(self.server, "program_titles", None)
-                return self._json(200, names.attach(result) if names is not None else result)
+                return self._json(200, programs.programs(**({"view": q["view"][0]} if q else {})))
             if path == "/api/opencode/activity":
                 if query:
                     raise ReaderError(400, "schema", "activity takes no query")
@@ -3313,7 +3307,6 @@ def main() -> int:
         print(error, file=sys.stderr, flush=True)
         nexus_checkout_error = str(error)
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
-    httpd.program_titles = ProgramTitles()  # one cache across both inventories; no startup lookup
     httpd.remote_origin_policy = load_remote_policy()
     httpd.nexus_checkout = nexus_checkout
     httpd.nexus_checkout_error = nexus_checkout_error

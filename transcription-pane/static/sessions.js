@@ -48,7 +48,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared desktop viewer/sidebar and phone Programs owner: selected Manager families stay primary-first at the top, cached full program names use the existing rows, and page-local universe views/stars stay independent. Old servers retain legacy lists; Manager validation, paging, Inspect and the two-slot optional-detail lane never change each other's authority or readable anchors.,
+  //   comment=Shared desktop viewer/sidebar and phone Programs owner: selected Manager families stay primary-first at the top, program names use stored Conductor labels without enrichment, and page-local universe views/stars stay independent. Old servers retain legacy lists; Manager validation, paging, Inspect and the two-slot optional-detail lane never change each other's authority or readable anchors.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -62,7 +62,7 @@
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null,
-      inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, programTitles:{}, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
+      inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -405,13 +405,7 @@
     }
     function conductorName(n,title,programTitle,entry) {
       const own=shortTitle(title).replace(/^⚡\s*/,'');
-      return (Number.isSafeInteger(n)?'-'+String(n).padStart(3,'0'):'number unknown')+(own && !String(programTitle || '').startsWith(own)?' · '+own:'')+(entry==='resume'?' · resumed':'');
-    }
-    // Cosmetic names ride the existing inventory reads, never a renderer-initiated lookup. Missing/old-server
-    // replies retain the last known full name; each session's own title and every explicit different name stay intact.
-    function mergeProgramTitles(data) {
-      if(!data?.programTitles || typeof data.programTitles!=='object' || Array.isArray(data.programTitles))return;
-      for(const [core,title] of Object.entries(data.programTitles))if(/^[A-Z0-9]{6}$/.test(core) && typeof title==='string' && title.trim())state.programTitles[core]=title;
+      return (Number.isSafeInteger(n)?'-'+String(n).padStart(3,'0'):'number unknown')+(own && own!==programTitle?' · '+own:'')+(entry==='resume'?' · resumed':'');
     }
     // Line 1 of every row: the role word first, then the name (one line, ellipsis; the full text is on hover).
     function nameLine(roleName,name,waiting=null,waitingText='waiting') {
@@ -1038,9 +1032,9 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots. Cached full program-root names extend their matching Conductor labels without changing custom names or session titles; actual OpenCode Managers keep their own home. Unlisted parents never hide a row; facts/activity keep their source basis.,
+    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Unlisted parents never hide a row; facts/activity keep their source basis.,
     // ]
-    function lineageTree(claudeRows,ocRows=[],listWindowDays=null,programTitles={}) {
+    function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
       const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null;
       const program=core=>{if(!programs.has(core))programs.set(core,{core,key:'p:'+core,slots:new Map(),top:[],members:[]});return programs.get(core);};
       // The freestanding forest's pseudo-home: no program row of its own; its roots sit in their section.
@@ -1086,8 +1080,7 @@
         const newest=[...p.slots.values()].sort((a,b)=>b.slot-a.slot)[0] || p.members.filter(m=>m.lin.kind==='conductor').sort(byCreated).at(-1);
         const first=[...p.members].sort(byCreated).find(m=>m.lin.kind!=='conductor');
         p.conductorListed=!!newest;
-        const derived=shortTitle(newest?titleOf(newest):first?titleOf(first):'').replace(/^⚡\s*/,''),full=programTitles[p.core];
-        p.title=(typeof full==='string' && (!derived || full.startsWith(derived))?full:derived) || '[ap:'+p.core+']';
+        p.title=shortTitle(newest?titleOf(newest):first?titleOf(first):'').replace(/^⚡\s*/,'') || '[ap:'+p.core+']';
         const flag=p.members.map(m=>m.lin.quickProgram).find(v=>typeof v==='boolean');
         p.kind=flag!==undefined?(flag?'quick':'full'):newest?(/^⚡/.test(shortTitle(titleOf(newest)))?'quick':'full'):p.members.some(m=>m.lin.quick===true)?'quick':'full';
         p.managerSession=newest?.lin.managerSession || p.members.map(m=>m.lin.managerSession).find(v=>typeof v==='string') || null;
@@ -1516,7 +1509,7 @@
     //   id=opc-pane@listOpenCodePrograms,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View-bound OpenCode tree metadata and cached full programTitles on its independent 15 s cadence, without a conversation-page byte cap. Old-server view 400 retries without it; superseded views cannot publish. Keep source observedAt and last-known rows/names on failure; inventory and optional details never gate fast activity.,
+    //   comment=View-bound OpenCode tree metadata with stored session titles on its independent 15 s cadence, without a conversation-page byte cap or title-enrichment reads. Old-server view 400 retries without it; superseded views cannot publish. Keep source observedAt and last-known rows on failure; inventory and optional details never gate fast activity.,
     // ]
     async function ocList() {
       if(state.ocBusy || state.archive)return;state.ocBusy=true; // never while 📦 History is the list's source
@@ -1531,7 +1524,6 @@
         if(generation!==state.ocGeneration)return;
         if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || !Array.isArray(data.sessions))throw new Error('invalid OpenCode program list');
         if(data.status!=='complete')throw new Error(typeof data.error==='string' && data.error?data.error:'status '+data.status);
-        mergeProgramTitles(data);
         state.oc={rows:data.sessions.filter(r=>r && typeof r.id==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id)),status:'complete',error:null,stale:false,
           observedAt:typeof data.observedAt==='number' && data.observedAt>0?data.observedAt*1000:null};
       } catch(e) {if(generation===state.ocGeneration)state.oc={rows:state.oc.rows,status:'unavailable',error:String(e.message || e).slice(0,200),stale:state.oc.rows.length>0};}
@@ -2191,7 +2183,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild the one desktop/phone tree from server-selected whole units plus the selected Manager's complete summary family, pinned primary then a/b/c across both backends. Stars, native children, readable anchors, touch/scroll holds, viewport detail slots and existing home paging stay independent; no browser universe filter.,
+    //   comment=Rebuild the one desktop/phone tree from server-selected whole units and stored Conductor labels plus the selected Manager's complete summary family, pinned primary then a/b/c across both backends. Stars, native children, readable anchors, touch/scroll holds, viewport detail slots and existing home paging stay independent; no title enrichment or browser universe filter.,
     // ]
     function inventory(now=false) {
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
@@ -2216,7 +2208,7 @@
       // Sessions with launch edges (Claude host rows, OpenCode's rows) form one tree per program, plus the
       // freestanding forest of quick workers and helpers outside any program.
       const ocKnown=new Set(state.oc.rows.map(row=>row.id)),ocFamily=state.archive?[]:familyRows(state.managerFamilyRows?.opencode,true);
-      const tree=lineageTree(primaries,[...state.oc.rows,...ocFamily.filter(row=>!ocKnown.has(row.id))],state.listWindowDays,state.programTitles),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
+      const tree=lineageTree(primaries,[...state.oc.rows,...ocFamily.filter(row=>!ocKnown.has(row.id))],state.listWindowDays),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
       if(state.reveal && !state.reveal.opened && Date.now()-state.reveal.at<REVEAL_MS)revealOpen(); // a session drawn for the first time
       for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
       const roots=rows.filter(row=>!inTree.has(row) && !(filter==='all' && role(row)==='subagent' && parentOf(row)) && twins.get(row.uuid)!==row);
@@ -2407,7 +2399,7 @@
         if(open){const sub=element('div',undefined,'tree-children');for(const kid of kids)sub.append(treeNode(kid,entry));box.append(sub);}
         return box;
       }
-      // A program row: its full cached root name (matching Conductor label as fallback), core, Manager Session and size.
+      // A program row: its newest Conductor's stored label, core, Manager Session and size; open while live.
       function programBlock(p,groupKey) {
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
         state.treeDefaults.set(p.key,p.live || p.active);
@@ -2726,7 +2718,7 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view plus cached full programTitles, without an inventory page cap; old-server view 400 retries legacy. Stars and the selected Manager's unwindowed family refresh independently. Only deliberate Stored native history walks transcripts; superseded views cannot publish and failures retain rows/names.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view, preserving stored session titles without enrichment or an inventory page cap; old-server view 400 retries legacy. Stars and the selected Manager's unwindowed family refresh independently. Only deliberate Stored native history walks transcripts; superseded views cannot publish and failures retain rows.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
@@ -2740,7 +2732,6 @@
           try {data=await json(route+(state.viewSupported.claude?'&view='+selectedView:''),{signal:state.listAbort.signal});}
           catch(e) {if(e.code!==400 || !state.viewSupported.claude)throw e;state.viewSupported.claude=false;data=await json(route,{signal:state.listAbort.signal});}
           if(generation!==state.listGeneration)return; envelope(data);
-          mergeProgramTitles(data);
           if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
           if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance; refresh scan');
           for(const row of data.sessions) {

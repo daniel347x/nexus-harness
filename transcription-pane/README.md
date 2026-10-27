@@ -493,7 +493,7 @@ no restart or page reload is needed for future launches. This is best-effort seq
 not a reservation registry for concurrent forced launches or completely deleted history.
 
 **Programs nested (round 7).** Every program session sits in one tree per program: the program row
-(full program-root name, with its newest Conductor's label as fallback; `[ap:CORE] · from
+(its newest Conductor's stored label; `[ap:CORE] · from
 Manager-Session-NNN · N sessions`; a green dot while any member runs) → its Conductor sessions by
 registry number (`-001`, `-002 · resumed` …) → the seats each one started (workers, lead seats, quick
 workers) → their helpers. Edges come only from the immutable launch labels (`ClaudeFacade._lineage`:
@@ -504,16 +504,14 @@ no number (started before its Conductor) belongs to row 001. **A session whose p
 sits one level higher with a dim "started by …, not listed" note: never hidden, never under the
 wrong parent.**
 
-**Full program names:** Conductor labels can be cut to 60 characters upstream. `program_titles.ProgramTitles`
-reads the existing program roots in one batched headings-only NEXUS estate, shared by both inventories,
-and carries a display-only `programTitles` map on their existing replies. Missing/stale names fill in the
-background, cached for 15 minutes (failed entries retry after a minute); inventory, activity and Send never
-wait on it. Rendering makes no Workflowy read. A full root name extends its matching Conductor label; a
-different explicit Conductor name stays as chosen. Session titles are never rewritten. Until a name can be
-read, the prior label stays; a failed refresh retains the last full name. Desktop keeps the exact one-line
-layout: the name uses the available width, busy/waiting beside it, existing widgets on the right, ellipsis
-only when space runs out. Phone Programs wraps the whole name onto as many lines as needed. Activate with
-the guarded pane-server restart, then reload desktop and `/m`; no host/OpenCode/daemon restart.
+**Full program names:** program headers use the newest Conductor's stored session label directly, without
+a Workflowy lookup, name cache or delayed enrichment. The launcher stores the full program name; the pane
+strips its launch prefix, not its length. A different explicit Conductor name stays as chosen; older cut
+labels stay cut until their stored titles are corrected. An unlisted Conductor keeps the existing orphan
+session-label/core fallback. Desktop keeps the exact one-line layout: the name uses the available width,
+busy/waiting beside it, existing widgets on the right, ellipsis only when space runs out. Phone Programs
+wraps the whole name onto as many lines as needed. Activate with the guarded pane-server restart, then
+reload desktop and `/m`; no host/OpenCode/daemon restart.
 
 **Freestanding quick workers.** A quick worker a Manager starts outside any program (`oc_seat quick` without
 `--program`), and its helpers, on either backend, sit in **Quick workers and helpers** as one forest built by

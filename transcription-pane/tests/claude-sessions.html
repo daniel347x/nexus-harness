@@ -288,11 +288,11 @@
       gauge('Manager-Session-206')?.dataset.open==='false'&&gauge('Manager-Session-206').dataset.known==='false'&&gauge('Manager-Session-206').title==='closed'&&
       getComputedStyle(gauge('Manager-Session-206')).backgroundImage==='none');
     check('usage-limit halt: no page errors',w.fixture.errors.length===0);
-    // Full program names use the row's actual available width, not the launcher's 60-character prefix. The
+    // Full stored Conductor names use the row's actual available width, without title enrichment. The
     // desktop layout is deliberately unchanged: one line, badge beside the name, the old widgets at the right.
     const fullTitle='PROGRAM · Millions of events: keep the Claude host and the Manager App fast';
-    conductor.title=conductor.lineage.title='[ap:TREE01]-001 · '+fullTitle.slice(0,60);
-    conductor.liveState={primary_turn_open:true};api.state.inventoryAt=Date.now();api.state.programTitles={TREE01:fullTitle};
+    conductor.title=conductor.lineage.title='[ap:TREE01]-001 · '+fullTitle;
+    conductor.liveState={primary_turn_open:true};api.state.inventoryAt=Date.now();
     api.state.lineageOpen.set('p:TREE01',false);frame.style.width='1400px';api.setSideWidth(70);api.inventory(true);await sleep(30);
     const root=()=>d.querySelector('.program-head'),name=()=>root().querySelector('.program-title > .name-text');
     const nr=name().getBoundingClientRect(),badge=root().querySelector('.rollup-badge'),br=badge?.getBoundingClientRect();

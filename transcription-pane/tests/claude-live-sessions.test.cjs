@@ -732,25 +732,27 @@ test('lineageTree: program → Conductors by number (handoff -001/-002) → seat
   assert.equal(p.title,'Pane round 7: programs');assert.equal(p.kind,'quick');assert.equal(p.managerSession,'184');assert.equal(p.count,7);
   assert.deepEqual(Array.from(tree.ancestors.get('s:'+helper.executionId)),['p:UF5GX3','s:'+c2.executionId,'s:'+s2.executionId]);
 });
-test('full programTitles ride either inventory, extend truncated labels, retain custom names and never duplicate the clipped tail on Conductors',async()=>{
+test('full stored Conductor titles name either backend immediately, retain custom names and never enrich clipped labels',async()=>{
   const full='PROGRAM · Millions of events: keep the Claude host and the Manager App fast as the stores grow — every program readable 雪';
-  const short=full.slice(0,60),c=cond(1,'UF5GX3',1,{title:'[ap:UF5GX3]-001 · '+short,lineage:{title:'[ap:UF5GX3]-001 · '+short}});
-  let names={UF5GX3:full};
-  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[c],status:'complete',hasMore:false,programTitles:names}):undefined);
+  const c=cond(1,'UF5GX3',1,{title:'[ap:UF5GX3]-001 · '+full,lineage:{title:'[ap:UF5GX3]-001 · '+full}});
+  const f=fixture(sessionsOf(c));
   await f.api.list();
   assert.equal(f.api.state.tree.programs[0].title,full);
-  assert.equal(c.title,'[ap:UF5GX3]-001 · '+short,'stored/display session title is never rewritten');
+  assert.equal(c.title,'[ap:UF5GX3]-001 · '+full,'stored/display session title is never rewritten');
   f.api.state.lineageOpen.set('p:UF5GX3',true);f.api.inventory();
   const program=find(f.el('sessions-list'),'program')[0];
-  assert.deepEqual(find(program,'name-text').map(n=>n.textContent),[full,'[ap:UF5GX3]-001'],'Conductor does not echo the old 60-char tail');
+  assert.deepEqual(find(program,'name-text').map(n=>n.textContent),[full,'[ap:UF5GX3]-001'],'the same Conductor label is not repeated below its program');
   const reads=f.requests.length;f.api.inventory();f.api.inventory();assert.equal(f.requests.length,reads,'a full-name render reads nothing');
-  names={};await f.api.list();assert.equal(f.api.state.tree.programs[0].title,full,'an old server or a failed metadata fill retains the last full name');
   const custom=cond(2,'UF5GX3',2,{title:'[ap:UF5GX3]-002 · Deliberately chosen name',lineage:{title:'[ap:UF5GX3]-002 · Deliberately chosen name'}});
-  assert.equal(f.api.lineageTree([c,custom],[],null,names).programs[0].title,'Deliberately chosen name');
-  assert.equal(f.api.lineageTree([custom],[],null,{UF5GX3:full}).programs[0].title,'Deliberately chosen name','a different explicit Conductor name still wins');
-  const oc=ocRow('fulltitle',{program:'AAAAAA',kind:'conductor',title:'[ap:AAAAAA]-001 · '+short,conductorN:1});
-  const g=fixture(undefined,{opencode:()=>({...ocEnv([oc]),programTitles:{AAAAAA:full}})});await g.api.ocList();
-  assert.equal(g.api.state.tree.programs.find(p=>p.core==='AAAAAA').title,full,'OpenCode-only programs use the same full-name projection');
+  assert.equal(f.api.lineageTree([c,custom]).programs[0].title,'Deliberately chosen name','the newest Conductor label wins exactly as stored');
+  const short=full.slice(0,60);c.title=c.lineage.title='[ap:UF5GX3]-001 · '+short;
+  await f.api.list();assert.equal(f.api.state.tree.programs[0].title,short,'a stored clipped title stays clipped, never extended by a name cache');
+  const older=cond(3,'UF5GX3',1,{title:'[ap:UF5GX3]-001 · '+short,lineage:{title:'[ap:UF5GX3]-001 · '+short}}),newer=cond(4,'UF5GX3',2,{title:'[ap:UF5GX3]-002 · '+full,lineage:{title:'[ap:UF5GX3]-002 · '+full}});
+  f.api.state.inventory=[older,newer];f.api.inventory();f.api.setAllPrograms(true); // expose the automatic quiet-Conductor fold
+  assert.deepEqual(find(find(f.el('sessions-list'),'program')[0],'name-text').map(n=>n.textContent),[full,'[ap:UF5GX3]-001 · '+short,'[ap:UF5GX3]-002'],'a different prefix-only older label is not mistaken for the full stored label');
+  const oc=ocRow('fulltitle',{program:'AAAAAA',kind:'conductor',title:'[ap:AAAAAA]-001 · '+full,conductorN:1});
+  const g=fixture(undefined,{opencode:()=>ocEnv([oc])});await g.api.ocList();
+  assert.equal(g.api.state.tree.programs.find(p=>p.core==='AAAAAA').title,full,'OpenCode-only programs use the stored Conductor title without enrichment');
 });
 test('a mixed program reads as one tree: a Claude Conductor and lead seat with OpenCode helpers under the lead, an OpenCode worker under the Conductor; non-program rows keep their groups',async()=>{
   const c=cond(1,'UHZREM',1),lead=seat(2,{program:'UHZREM',kind:'seat',fresh:true,seatRole:'lead',conductorN:1,conductorId:cc(1),title:'[ap:UHZREM]-001 ▸ seat · [ap:VRF26N]'},{displayRole:'lead-seat',cwd:'/home/dan'});

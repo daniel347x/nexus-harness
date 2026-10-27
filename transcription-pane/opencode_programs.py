@@ -162,11 +162,12 @@ def _freestanding(metadata):
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. Display clocks stay separate and busy is the caller's live augmentation.,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
 # ]
 def opencode_row(info, by_id) -> dict | None:
-    """Build one display row, without a live-view filter, clock read or busy state.
+    """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
 
+    Titles keep their existing whitespace cleanup and id fallback, never a character crop.
     Plain children inherit only their parent's program, not its other launch labels.
     An absent/cyclic ancestor chain is unattributed. A title on a plain child never
     makes it a parked fork: its existing parent-join attribution takes precedence.
@@ -244,7 +245,7 @@ def opencode_row(info, by_id) -> dict | None:
             row["parentId"] = info["parentID"]
     times = info.get("time") if isinstance(info.get("time"), dict) else {}
     cost = info.get("cost")
-    row.update(title=_text(info.get("title"), 300) or info["id"], agent=_text(info.get("agent"), 80),
+    row.update(title=_text(info.get("title"), None) or info["id"], agent=_text(info.get("agent"), 80),
                model=_model(info.get("model")),
                cost=round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None,
                createdAt=_ms(times.get("created")), updatedAt=_ms(times.get("updated")), idleAt=_ms(times.get("idle")),
@@ -684,9 +685,10 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.glance,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/glance?id=ses_…: one OpenCode session's busy/idle, outcome, model, cost, its last few text messages (glance_messages: text parts only, each clipped), its running or latest tool call (glance_call: the conversation row's own name, preview data and times) and every still-open call of the same newest-24 page (running_calls, with toolStatus disclosing an unreadable detail page), from one bounded page read server-side; never a transcript, never a write.,
+    #   comment=GET /api/opencode/glance?id=ses_…: one OpenCode session's whole stored title without a character crop, busy/idle, outcome, model, cost, its last few text messages (glance_messages: text parts only, each clipped), its running or latest tool call (glance_call: the conversation row's own name, preview data and times) and every still-open call of the same newest-24 page (running_calls, with toolStatus disclosing an unreadable detail page), from one bounded page read server-side; other field limits stay unchanged, never a transcript or write.,
     # ]
     def glance(self, sid: str) -> dict:
+        """Read one glance with the whole stored title; message previews and other field limits stay bounded."""
         if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
             raise ValueError("an exact ses_ id is required")
         base = "/api/session/" + urllib.parse.quote(sid, safe="")
@@ -715,7 +717,7 @@ class OpenCodePrograms:
         times = session.get("time") if isinstance(session.get("time"), dict) else {}
         cost = session.get("cost")
         return {"schemaVersion": 1, "backend": "opencode", "status": "complete", "id": sid,
-                "title": _text(session.get("title"), 300) or sid, "busy": busy,
+                "title": _text(session.get("title"), None) or sid, "busy": busy,
                 "outcome": _text(session.get("outcome"), 40) if isinstance(session.get("outcome"), str) else None,
                 "model": _model(session.get("model")), "agent": _text(session.get("agent"), 80),
                 "directory": _directory(session),

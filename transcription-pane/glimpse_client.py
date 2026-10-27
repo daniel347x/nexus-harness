@@ -45,13 +45,10 @@ class _SessionLost(Exception):
 #   id=opc-pane@GlimpseClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-    #   comment=One request/batch's stdlib MCP JSON/SSE transport using oc_view lookup (View requests and the inventory's cached program-name fill); retries session loss once except cache refresh. Returns literal Markdown or requested include_rows envelopes; daemon faults retain their structured code and own safe message, never a dict repr. The caller owns any scheduling.,
+#   comment=Request-local stdlib MCP JSON/SSE reads for explicit View requests using oc_view lookup; retries session loss once except cache refresh. Returns literal Markdown or requested include_rows envelopes; daemon faults retain their structured code and own safe message, never a dict repr. No inventory lookups, pooling or background traffic.,
 # ]
 class GlimpseClient:
-    """Initialize once per request/batch; no pool or scheduling in this transport.
-
-    View calls it on demand; ProgramTitles owns the inventory's cached name fills.
-    """
+    """Initialize once per explicit View request/batch; no pool, polling or background traffic."""
 
     def __init__(self, *, url=None, token=None, timeout=30):
         try:

@@ -116,6 +116,21 @@ SESSIONS = [
 
 
 class ProgramRows(unittest.TestCase):
+    def test_stored_conductor_titles_stay_whole_beyond_300_and_4096_characters(self):
+        for size in (350, 5000):
+            title = '[ap:LONG01]-001 · ' + ('A long program name 雪 — ' * size)[:size] + ' complete tail 雪'
+            self.assertGreater(len(title), 300)
+            for metadata in (None, {'kind': 'conductor', 'program': '[ap:LONG01]', 'conductor_n': 1}):
+                with self.subTest(size=size, metadata=metadata):
+                    stored = oc_session('ses_longcond001', title, metadata, agent='a' * 100,
+                                        model={'providerID': 'p', 'id': 'm' * 250}, outcome='o' * 60)
+                    row = opencode_programs.opencode_row(stored, {stored['id']: stored})
+                    self.assertEqual((row['kind'], row['program'], row['title']), ('conductor', 'LONG01', title))
+                    self.assertEqual(program_rows([stored], set(), NOW)[0]['title'], title)
+                    self.assertEqual(stored['title'], title, 'never rewrite the stored source')
+                    self.assertEqual((len(row['agent']), len(row['model']), len(row['outcome'])), (80, 200, 40),
+                                     'unrelated display-field limits are unchanged')
+
     def test_metadata_first_title_fallback_children_by_parent_only_parked_warm_sessions_dropped(self):
         rows = {r['id']: r for r in program_rows(SESSIONS, {'ses_seat0000001'}, NOW)}
         self.assertEqual(set(rows), {'ses_cond0000001', 'ses_child000001', 'ses_helper00001', 'ses_seat0000001',
@@ -218,6 +233,17 @@ class Reader(unittest.TestCase):
                 got = OpenCodePrograms(request=FakeOpenCode(SESSIONS, active_answer=answer)).programs()
                 self.assertEqual((got['status'], got['sessions']), ('unavailable', []))
                 self.assertIn('unexpected shape', got['error'])
+
+    def test_a_glance_preserves_long_stored_conductor_titles_without_changing_other_field_limits(self):
+        for size in (350, 5000):
+            title = '[ap:LONG01]-001 · ' + ('A long program name 雪 — ' * size)[:size] + ' complete tail 雪'
+            with self.subTest(size=size):
+                stored = oc_session('ses_longcond001', title, agent='a' * 100,
+                                    model={'providerID': 'p', 'id': 'm' * 250}, outcome='o' * 60)
+                got = OpenCodePrograms(request=FakeOpenCode([stored])).glance(stored['id'])
+                self.assertEqual((got['status'], got['title']), ('complete', title))
+                self.assertEqual(stored['title'], title, 'a glance never rewrites its source')
+                self.assertEqual((len(got['agent']), len(got['model']), len(got['outcome'])), (80, 200, 40))
 
     def test_a_glance_is_text_only_newest_five_clipped_and_needs_an_exact_id(self):
         messages = [{'type': 'assistant', 'time': {'created': (NOW - i) * 1000},
