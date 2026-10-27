@@ -371,18 +371,30 @@ conversation so far — its reading this turn included — the Manager forks its
 (Bash `run_in_background: true`, `timeout: 3600000`):
 
 ```sh
-bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] --title "‹what›"
+bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title "‹what›"
 ```
 
 Nothing else goes in: no job text, no socket, no id. The fork is the conversation, so its job is what
-was asked just before the call; its first message (`manager_fork_prompt`) says it is the fork, no longer
-the Manager, and to proceed. The script finds the Manager from its own environment
+was asked just before the call; its first message (`manager_fork_prompt`) says it is a fork doing one
+job for the Manager: a quick fork worker, or the Manager for its one forklift job. The script finds the Manager from its own environment
 (`CC_CONTEXT_EXECUTION_ID`; its `CC_CONTEXT_BINDING` proves the call to the host), and finds its own call
 in the Manager's main-chain transcript by `--fork-self` and its exact `--title` (`manager_fork_call`), so
 a `manager-quick` or native subagent, whose calls live in its own sidechain file, is refused. The fork
 is an ordinary top-level `cc-…` worker holding the whole conversation (no cut, a full prompt-cache hit),
-role worker in the Manager's cwd at its model and level, with its stored system prompt and agent
-definitions; it works by `quick-worker/AGENTS.md` and ends with its result as its final message. The call
+role worker in the Manager's cwd at its model and level (`--variant` changes only the fork's level,
+cache kept), with its stored system prompt and agent definitions; it works by `quick-worker/AGENTS.md`.
+A quick fork worker writes its result to a local session-Dock Anchor Point (`🍴 Result · ‹title›`,
+`ap_id: auto`), names that AP-ID first in its final message, and the Manager reads it and reports it.
+On "forklift X", the Manager does zero preparation: one background call with a title naming its part,
+a one-line "which title does what" for several, and back to Dan in under 15 s. Any check the forklift
+can do, the Manager does not. The forklift quickly checks both providers' quota (`oc.sh usage`),
+network / modem trouble, Claude host and OpenCode health, running programs touching the same repository
+or files, Project Maps, Residue and Board for conflicts or anything urgent, then launches. A real
+blocker means no launch and an immediate final message; minor issues are mentioned, not a launch gate.
+Its writes remain its own program's records and one Board-row insert; no other existing AP, no Residue.
+New APs are allowed, slightly discouraged but encouraged when of clear value: local, in the session
+Dock, each opening with `Created by forklift "‹title›" (cc-…).`, all listed in its final message.
+Residue, curation, steering other programs and the rest of the Board stay the primary Manager's. The call
 is its doorbell. Its start (the proof, the ready wait, the first message; normally under 10 s) runs
 before it waits, inside the background task's 1 h ceiling, and only the Manager's own process ending (a
 guarded restart, a crash) stops it unheard, as it stops every waiter today; the fork runs on, and
@@ -394,7 +406,8 @@ one whose `launched_by` label names the forklift, and rings when it stops. `--do
 nothing. Exit 2 prints the re-arm (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`). Refused with
 `Nothing started`: a caller that is not a Manager (a fork never forks), a call the transcript does not
 hold, a Manager past 55% of its window, 8 live forks of the same Manager (counted under the seat start
-lock), a call that already made a fork, `--socket` (there is no socket form); then the quota guard and
+lock), a call that already made a fork, `--socket` (there is no socket form; a Manager meeting this
+refusal has an old system prompt from before the merge, and a fresh Manager Session has the new one); then the quota guard and
 seat cap. Run in the foreground by mistake, it forks and returns with a warning instead of waiting.
 `--fork-from` remains OpenCode-only.
 

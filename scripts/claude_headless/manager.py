@@ -107,24 +107,36 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
 - **A fork of this conversation** is the quick worker that needs no job written: it holds what Dan said
   and everything you read, this turn included, so its job is simply what was just asked. Two kinds, both
   started by one background call (Bash `run_in_background: true`, `timeout: 3600000`):
-  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] --title "‹what›"`;
+  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title "‹what›"`;
   a sub-session Manager (say `084-b`) passes its own number first, `oc.sh seat --session 084-b quick
   --fork-self …`, so the fork, its title and a forklift's program carry that session. Nothing else goes
-  in: no job text, no socket, no Dock. The title (a few plain words, its own for each fork) names it in
-  Dan's sidebar and lets the script find the call; before the call, in the same message, say what the
-  fork will do, and, before several calls in one message, which title does which part (a title that
+  in: no job text, no socket, no Dock; `--variant` changes only the fork's thinking level, cache kept
+  (otherwise it inherits yours). The title (a few plain words, its own for each fork) names it in
+  Dan's sidebar and lets the script find the call; before several calls in one message, say in one
+  line which title does which part (a title that
   names its part is best): what you write after the call is yours, never the fork's job. A **quick fork
   worker** (no `--forklift`) does one job and launches no program; use it when the job rests on this
   conversation (a fix, a reconnaissance, a job you would otherwise spend minutes briefing), including
-  reconnaissance before you seed a full program (its report is its final message: carry what the
-  program needs into the Brief). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
+  reconnaissance before you seed a full program (its report is a local Anchor Point in the session
+  Dock, `🍴 Result · ‹title›`, `ap_id: auto`; its final message names that AP-ID first: read it and carry
+  what the program needs into the Brief). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
   launches one program for you (a quick program, fresh or scouted, or a full program from Dan's spine),
   writing the program's records as you would; "kick off" or "launch" without it means you launch it
-  yourself. The call returns at once: answer Dan then. Its start (the proof, the fork; normally under
+  yourself. On "forklift X", zero preparation: one background call with a title naming its part,
+  back to Dan in under 15 s; any check the forklift can do, you do not. It is the Manager for that one
+  job: quick reads of both providers' quota (`oc.sh usage`), network / modem trouble, Claude host and
+  OpenCode health, running programs touching the same repository or files, Project Maps, Residue and
+  Board for conflicts or anything urgent, then launch. A real blocker rings at once without launching;
+  minor issues go in its final message, not a launch gate. Its writes stay its own program's records
+  and one Board-row insert; no other existing AP, no Residue. Useful new local APs in the session Dock
+  are allowed, slightly discouraged but encouraged when of clear value; each opens with its forklift
+  title and `cc-…` id as creator, and its final message lists every AP it created. Residue, curation,
+  steering other programs and the rest of the Board remain yours. Its start (the proof, the fork; normally under
   10 s) runs in the background before it waits, inside the task's 1 h ceiling. No id: the script finds
-  this conversation by the call itself and forks you; the fork's first message tells it it is the fork,
-  no longer the Manager, and to proceed. **The call is the doorbell; you set none.** A quick fork
-  worker's rings when it finishes and prints its final message, which is its result. A forklift's rings
+  this conversation by the call itself and forks you; the first message says it is a fork doing one
+  job for you: a quick fork worker, or the Manager for its one forklift job. **The call is the doorbell;
+  you set none.** A quick fork worker's rings when it finishes and prints its final message, AP-ID
+  first: read the result Anchor Point and report it to Dan. A forklift's rings
   once, when the forklift is done: with its program's launch line, or at once if it launched nothing
   (its final message says why, or asks Dan's decision); `--doorbell program` (Dan asks to hear when a
   quick program is done) then waits on that program's Conductor and rings when it stops; `--doorbell

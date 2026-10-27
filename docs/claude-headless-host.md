@@ -851,11 +851,14 @@ occupancy (input + cache read + cache write of the base's last completed call wh
 (exit 8) until Dan's guarded host restart.
 
 **A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self [--forklift]
-[--doorbell none|launch|program] --title T`, one background call by a Claude Manager, forks that
+[--doorbell none|launch|program] [--variant V] --title T`, one background call by a Claude Manager, forks that
 Manager's whole conversation — this turn's reading included, no cut, a full prompt-cache hit — into a
-top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level,
-its stored system prompt and agent definitions) with no socket, whose job is the conversation and whose
-result is its final message; `wait`, `info`, `steer` and `oc.sh claude follow-up` apply unchanged. The
+top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level
+unless `--variant` changes the fork's launch effort, cache kept,
+its stored system prompt and agent definitions) with no socket, whose job is the conversation. A quick
+fork worker writes its result to a local session-Dock AP (`🍴 Result · ‹title›`, `ap_id: auto`) and names
+that AP-ID first in its final message; the doorbell prints it for the Manager to read and report.
+`wait`, `info`, `steer` and `oc.sh claude follow-up` apply unchanged. The
 Manager is found from the script's own environment (`CC_CONTEXT_EXECUTION_ID`, on its own host), never
 typed, and its `CC_CONTEXT_BINDING` proves the call to the host (`fork_self_binding`). Refused: a caller
 that is not a Manager (a fork never forks), a call the Manager's own main chain does not hold (a Bash
@@ -866,10 +869,21 @@ that Manager already (`MAX_LIVE_MANAGER_FORKS`, counted inside the seat start lo
 guard and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · T` (a forklift's
 `Manager-Session-NNN ▸ 🚜 forklift · T`, label `forklift: true`); labels `kind: fork`, `quick: true`,
 `forked_from`, `fork_source: manager`, `fork_point: call`, `manager_session`, `fork_call` (the creating
-Bash `tool_use` id), `fork_mode`. Its first message says it is a FORK, no longer the Manager, that the
+Bash `tool_use` id), `fork_mode`. Its first message says it is a fork doing one job for the Manager, that the
 call above created it (shown interrupted, or stopped in its copy) and must never run again, that its
 job is what was asked just before that call, and that the quick worker's `AGENTS.md` is its working
-rules. A host without `manager_fork` refuses (exit 8). Only this Manager-fork start also waits for
+rules. A forklift is the Manager for its one job: quickly check both providers' quota (`oc.sh usage`),
+network / modem trouble, Claude host and OpenCode health, running programs touching the same repository
+or files, Project Maps, Residue and Board for conflicts or anything urgent, then launch. These are
+reads in its background time, not a new scripted gate: real blockers mean no launch and an immediate
+final message; minor issues are mentioned there. It writes only its own program records and one Board-row
+insert, edits no other existing AP and never Residue. Useful new local APs in the session Dock are allowed,
+slightly discouraged but encouraged when of clear value, each opening with `Created by forklift "‹title›"
+(cc-…).` and all listed in its final message. Residue, curation, steering other programs and the rest
+of the Board remain the primary Manager's. On "forklift X", that Manager does zero preparation: one
+background call titled for its part, a one-line "which title does what" for several, and back to Dan
+in under 15 s; any check the forklift can do, the Manager does not.
+A host without `manager_fork` refuses (exit 8). Only this Manager-fork start also waits for
 native input readiness: a background copy's orphan-notice startup result must be followed by an idle
 state push (an initialize readback saying idle is not that witness). Within the same `READY_BUDGET`,
 one own-turn refusal explicitly confirmed undelivered may be completed once after idle; an accepted

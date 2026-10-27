@@ -47,10 +47,11 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              its latest user message, only while it is running that turn),
                                                               and --map names every Project Map the fork cross-checks,
                                                               else the program's maps (--no-map omits them)
-  quick   --fork-self [--forklift] [--doorbell none|launch|program] --title T [--max 3000]
+  quick   --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title T [--max 3000]
                                                            → a CLAUDE Manager forks ITSELF with ONE background call:
                                                              no socket, no job text; its job is the conversation and its
-                                                             result its final message. The call is its doorbell
+                                                             result a local AP named first in its final message.
+                                                             The call is its doorbell
   dispatch --agent CAST-AGENT --socket "[ap:S]" --program "[ap:PROG]" [--lead [--pre-pass]] [--variant V] [--target F] [--model P/M]
           [--title T] [--no-wait] [--timeout 540] [--force]
                                                            → FRESH SEATS: a program WORKER (with --lead, a LEAD SEAT with no
@@ -151,10 +152,10 @@ occupancy, else MISS. `dispatch --lead --pre-pass` labels a Claude lead seat a p
 again by `resume`.
 
 MANAGER FORKS. A Claude Manager forks its own whole conversation (this turn's reading included, no cut, a full cache
-hit) into a top-level quick fork worker: role worker in the Manager's cwd, its model and level, its stored system prompt
+hit) into a top-level quick fork worker: role worker in the Manager's cwd, its model and level (unless --variant), its stored system prompt
 and agent definitions. The Manager is found from the script's own environment (CC_CONTEXT_EXECUTION_ID, on its own
 host), never typed; its CC_CONTEXT_BINDING proves the call to the host.
-  THE ONE CALL  `quick --fork-self [--forklift] [--doorbell none|launch|program] --title T`, in the Manager's background
+  THE ONE CALL  `quick --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title T`, in the Manager's background
                 (Bash run_in_background: true, timeout: 3600000). No socket or job text: the fork's job is what was
                 asked just before the call, as the conversation states it. The title is a few plain words, its own for
                 each fork, with no $, backticks or backslashes; it names the fork in the sidebar and is the proof's
@@ -180,9 +181,11 @@ launched fork whose first message is still being sent), --socket (there is no so
 cap. Fall back to a fresh quick worker with context in its socket, or launch the program yourself. Title
 `Manager-Session-NNN ▸ ⚡ quick fork worker · T` (a forklift's `Manager-Session-NNN ▸ 🚜 forklift · T`); labels kind fork,
 quick, forked_from, fork_source manager, fork_point call, manager_session, fork_call (its Bash tool_use id), fork_mode
-(a forklift adds forklift). Its first message (manager_fork_prompt) says it is a FORK, no longer the Manager, that the
-call above created it and must never run again, that its job is the conversation and its final message the result,
-and that the quick worker's AGENTS.md is its working rules (the note replaces its socket clauses).
+(a forklift adds forklift). Its first message (manager_fork_prompt) says it is a fork doing one job for the Manager,
+that the creating call must never run again, and that the quick worker's AGENTS.md is its working rules (the note
+replaces its socket clauses). A quick fork worker writes its result to a local Anchor Point in the session Dock,
+AP-ID first in its final message. A forklift is the Manager for its one job: quick preparatory checks, then one launch;
+its own program records and one Board-row insert only, plus useful new local APs attributed to it and listed at the end.
 
 MANIFEST: the ONE fenced block under `## Manifest` on the conductor's seat-base node (oc_pack.parse_manifest):
 `map [ap:…]` (REQUIRED, one or more) · `skyview [ap:…]` (if the program has one) · then note · ap · file · dock ·
@@ -1678,13 +1681,14 @@ FORK_RESULT_TAIL = 20000
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The opening note of a Manager's socketless fork: the exact FORK prefix (pane/usage/telemetry), its creating call by title and tool_use id, the conversation up to that call as its job and its final message as its result. The quick worker's rules with their socket clauses replaced; no other Manager duties. A quick fork worker launches nothing; a forklift prepares and launches one program as the Manager's delegate, including its own records and full-program Board row. Five bell sentences: done, launch, program, none, foreground.,
+#   comment=The opening note of a Manager's socketless fork: preserve the FORK reader prefix and creating-call boundary. A quick fork worker launches nothing and writes its result to a local session-Dock AP, AP-ID first in its final message. A forklift is the Manager for its one job: quick preparatory reads then one launch, its own records and Board-row insert, plus useful attributed new local APs listed in its final message. Quick rules replace socket clauses; five bell sentences unchanged.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str) -> str:
-    """The two opening notes of UnitSpec [ap:MAUHDF] P7, word for word, with their five bell sentences.
+    """P7's two opening notes, updated by Unit 2 [ap:IGHNIN], with the same five bell sentences.
     No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
-    and tool_use id; its final message is the result. This note overrides the quick rules' socket clauses."""
+    and tool_use id. Quick results live in a local AP; a forklift does the Manager's preparation for its one launch.
+    This note overrides the quick rules' socket clauses; the reader-keyed FORK prefix stays unchanged."""
     bell = {
         "done": "It runs on in the Manager's background as its doorbell on you: when you finish, it rings the Manager and prints your final message.",
         "launch": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message, with your program's launch line if you launched one.",
@@ -1694,7 +1698,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     }[bell]
     call = "--fork-self --forklift" if forklift else "--fork-self"
     head = (f"You are a FORK (session {sid}) of {manager}, the Claude Manager conversation of Manager-Session-"
-            f"{session}, copied just after the call that started you. You are no longer the Manager. Everything above "
+            f"{session}, copied just after the call that started you. You are a fork of the Manager, doing one job for it. Everything above "
             "is that conversation, what Dan said and what the Manager read and did, and you hold it as your own. "
             "The call that created you is the "
             f"`oc.sh seat quick {call} … --title \"{title}\"` call above (tool call {tool_use_id}): it took effect, and "
@@ -1711,8 +1715,10 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "`context_status` measures you. Your working rules are the "
             f"quick worker's: read {QUICK_RULES} now; where it differs from the Manager instructions in your system "
             "prompt, it and this message win. Where it speaks of your socket, this message replaces it: your prompt "
-            "is that request, and there is nothing to read first; your result, and any PARTIAL, is your final message; "
-            "an account for Dan, if one was asked for, ends that message; your helpers' sockets go in this session's "
+            "is that request, and there is nothing to read first; write your result, and any PARTIAL, to a local Anchor "
+            f"Point in this session's Dock (`🍴 Result · {title}`, `ap_id: auto`); "
+            "Anchor Points are encouraged, consolidated there. An account for Dan, if one was asked for, ends that note; "
+            "your helpers' sockets go in this session's "
             f"Dock, the one this conversation captures into (its number is {session} by the shared stamp; where they "
             "differ, the Dock this conversation uses and its number win). None of the Manager's duties are yours: "
             "you do not talk to Dan, create "
@@ -1721,10 +1727,11 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "and stop), and steer, wait on, seal, resume, cancel or restart nothing the request does not name. Never pass "
             f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
             f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project: use absolute paths in "
-            "the repository the request names. End with your result as your final message, whole and under 20,000 "
-            f"characters: its first line `Worker: {sid} · fork of Manager-Session-{session} ({manager})`, then the "
-            "outcome (done, partial or failed), what you did and found, the evidence, the files and commits, and "
-            "anything the Manager must decide or do.")
+            "the repository the request names. In that result Anchor Point put the outcome (done, partial or failed), "
+            "what you did and found, the evidence, the files and commits, and anything the Manager must decide or do. "
+            "End with a short final message, under 20,000 characters: its first line is the result's AP-ID, then "
+            f"`Worker: {sid} · fork of Manager-Session-{session} ({manager})` and the outcome. "
+            "The doorbell prints that message; the Manager reads the Anchor Point and reports it to Dan.")
     return head + (
         "You are now the Manager's FORKLIFT: a quick worker that prepares and launches, for the Manager, the one "
         "program asked for just before that call, as the conversation up to and including that call states it "
@@ -1735,15 +1742,26 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         f"You run as role worker, Claude Code, {model} at {effort}; your own id is {sid}, and `context_status` measures "
         f"you. Your working rules are the quick worker's: read {QUICK_RULES} now; "
         "where it differs from the Manager instructions in your system prompt, it and this message win, except that "
-        "for that one program you act as the Manager's delegate: the Program Interface's Manager "
+        "you are the Manager for this one job: the Program Interface's Manager "
         "obligations bind you for that one seed, and you follow the Manager's launch doctrine (⚡ QUICK PROGRAM "
         "[ap:XUWU84] *For the Manager* for a quick program; the seeding reads for a full one), reusing what this "
-        "conversation already holds. Where the rules speak of your socket, this message replaces it: your prompt is "
+        "conversation already holds. Quickly do every preparatory check a Manager would before launching: quota on "
+        "both providers (`oc.sh usage`), network / modem trouble, Claude host and OpenCode health, running programs "
+        "that touch the same repository or files, the Project Maps, Residue and the Board for conflicts or anything "
+        "urgent. These are quick reads in your own background time, reusing what the conversation holds, then launch. "
+        "A real blocker means do not launch: end at once with the reason so the doorbell rings. Minor issues and soft "
+        "signals are not a launch gate; mention them in your final message. Where the rules speak of your socket, "
+        "this message replaces it: your prompt is "
         "that request; your result is your final message; your helpers' sockets go in this session's Dock. You write "
         "the program's own records (a quick program's job note; a full program's root, SkyView, StageConfiguration, "
         "Brief and Board row) exactly as the Manager would, under this session's Dock, the one this conversation "
         f"captures into, with that session's number (it is {session} by the shared stamp; where they differ, the Dock "
-        "this conversation uses and its number win). Launch exactly that program, once, in the foreground: "
+        "this conversation uses and its number win). New Anchor Points beyond those records are allowed, slightly "
+        "discouraged but encouraged when of clear value: only local Anchor Points in this session's Dock. Each opens "
+        f"with `Created by forklift \"{title}\" ({sid}).` so curation picks it up; list every Anchor Point you create "
+        "in your final message. Edit no other existing Anchor Point: your writes remain your own program's records "
+        "and its one Board-row insert. Residue, curation, steering other programs and the rest of the Board stay the "
+        "primary Manager's. Launch exactly that program, once, in the foreground: "
         "`oc.sh quick … --parent \"‹that Dock›\" --session ‹its number›` (Bash `timeout` 300000), or, for a full program, "
         "its seed under that Dock, "
         "`oc.sh preflight`, then `oc.sh launch … --seeded`. Skip QUICK PROGRAM's background launch and its doorbell "
@@ -1759,7 +1777,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         f"final message, whole and under 20,000 characters: its first line `Worker: {sid} · forklift of "
         f"Manager-Session-{session} ({manager})`, then the "
         "program root, its job or Brief, the worker and Conductor ids, the launch line, whether the full program's "
-        "Board row landed and the choices you made, or the question for Dan.")
+        "Board row landed, every Anchor Point you created, minor issues and the choices you made, or the question for Dan.")
 
 
 def fork_call_refusal(why: str, *, forklift: bool = False) -> SystemExit:
@@ -1938,15 +1956,16 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The only Manager fork path (oc_claude.start with fork_self_binding): self from the Manager's own environment, role check, title/kind call proof, room check, then the in-lock live-fork count (including unsent starts) and one-fork-per-call claim before quota/cap. No Workflowy, stdin, socket or job; socket=None at launch. Title Manager-Session-NNN ▸ ⚡ quick fork worker · T or ▸ 🚜 forklift · T; fork_call/fork_mode labels. P7's note names the conversation as the job and the final message as the result, with the chosen bell. Before the id announcement, exit 5 says the launch outcome is unknown and names the allocated id to inspect; other refusals say Nothing started. Returns ManagerFork.,
+#   comment=The only Manager fork path (oc_claude.start with fork_self_binding): self from its environment, role/title/kind call proof, room check, then in-lock live-fork count and one-fork-per-call claim before quota/cap. No Workflowy, stdin, socket or job; socket=None. Manager model and level unless --variant changes effort on the fork's launch line (cache kept). Titles and labels unchanged; Unit 2's opening note and chosen bell. Pre-announcement exit 5 names the allocated id to inspect; other refusals say Nothing started. Returns ManagerFork.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
-                       environ: dict | None = None) -> "ManagerFork":
+                       variant: str | None = None, environ: dict | None = None) -> "ManagerFork":
     """Fork the calling Claude Manager into a quick fork worker (or, `forklift`, a forklift), printed as soon as the
     host has registered it. The Manager is found from this process's own environment (CC_CONTEXT_EXECUTION_ID, set by
     the host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host
     that the call comes from inside it. Prove this title/kind call, check room, and pass the live-count/claim precheck
-    into oc_claude.start's lock. No socket or job text, no Workflowy call; P7's note uses the conversation as the job.
+    into oc_claude.start's lock. No socket or job text, no Workflowy call; Unit 2's note uses the conversation as the job.
+    Inherit the Manager's model/level unless variant sets the fork's launch effort (native fork cache kept).
     Returns ManagerFork. Raises SystemExit, or oc_backend.SeatError (5 unknown launch outcome, 6 quota, 7 seat cap,
     8 no usable host). A pre-announcement exit 5 names the allocated id to inspect, never claims Nothing started;
     other pre-announcement refusals keep that line. No retry or existence lookup."""
@@ -2002,7 +2021,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
                              "call makes one fork. Nothing started.")
 
     now = oc_claude.current_settings(record)
-    choice = oc_backend.claude_launch_choice(model=f"anthropic/{now['model']}", variant=now["effort"])
+    choice = oc_backend.claude_launch_choice(model=f"anthropic/{now['model']}", variant=variant or now["effort"])
     session = manager_session()
     kind = "🚜 forklift" if forklift else "⚡ quick fork worker"
     full_title = f"Manager-Session-{session} ▸ {kind} · {title}"
@@ -2235,11 +2254,12 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh workers/helpers and OpenCode forks keep their map selection and wait routes. --fork-self is one socketless call (--title, --forklift, --doorbell none|launch|program, --max), reads no stdin and constructs no Workflowy client; --socket is refused with the teaching line, seat flags refused. start_manager_fork proves and starts it; none returns at start, foreground warns with the re-arm, background is its own bell (fork_doorbell or forklift_wait).,
+#   comment=`oc_seat quick`: fresh workers/helpers and OpenCode forks unchanged. --fork-self is one socketless call (--title, --forklift, --doorbell none|launch|program, --max, optional --variant), no stdin or Workflowy client; retired --socket form teaches the one call and fresh-Manager prompt, other seat flags refused. start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own bell (fork_doorbell or forklift_wait).,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
-    Read no stdin on --fork-self; reject its old socket form first. None rings nothing; a foreground call returns
+    Read no stdin on --fork-self; reject its old socket form first with the stale-prompt teaching line; allow variant.
+    None rings nothing; a foreground call returns
     its warning/re-arm; a background call owns its bell. getattr defaults also support direct Namespace callers."""
     from oc_common import map_arguments
     timeout = 540 if getattr(a, "timeout", None) is None else getattr(a, "timeout")
@@ -2263,16 +2283,18 @@ def cmd_quick(a) -> int:
             raise SystemExit("❌ --fork-self has no socket form: the fork is this conversation, and its job is what "
                              "was just asked. Run oc.sh seat quick --fork-self [--forklift] --title \"‹what›\" in the "
                              "background (Bash run_in_background: true, timeout: 3600000): the call is its doorbell. "
+                             "A Manager meeting this refusal has an old system prompt, started before the merge; "
+                             "a fresh Manager Session has the new one. "
                              "Nothing started.")
         given = [flag for flag, value in (("--fork-from", fork_from), ("--before", before), ("--map", maps),
                                           ("--no-map", no_map), ("--agent", agent), ("--program", program),
                                           ("--parent-seat", parent_seat), ("--helper", helper),
-                                          ("--model", model), ("--variant", variant), ("--target", target is not None),
+                                          ("--model", model), ("--target", target is not None),
                                           ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
                                           ("--force", force)) if value]
         if given:
-            raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell and --max: "
-                             "the fork is the Manager's own conversation, model and level, and the "
+            raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max and --variant: "
+                             "the fork is the Manager's own conversation and model (level inherited unless --variant), and the "
                              f"call is its doorbell ({', '.join(given)} given). Nothing started.")
         if doorbell in ("launch", "program") and not forklift:
             raise SystemExit("❌ a quick fork worker's call rings when it finishes; --doorbell none for no bell. "
@@ -2280,11 +2302,11 @@ def cmd_quick(a) -> int:
         if not (title or "").strip():
             raise SystemExit("❌ --fork-self needs --title \"‹what›\" (a few plain words, its own for each fork). "
                              "Nothing started.")
-        fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell)
+        fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell, variant=variant)
         max_s = FORK_WAIT_MAX if maximum is None else maximum
         if doorbell == "none":
             print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {fork.eid} · {title} started · no doorbell "
-                  f"(--doorbell none): its result will be its final message: oc.sh seat info {fork.eid} "
+                  f"(--doorbell none): read its final message: oc.sh seat info {fork.eid} "
                   f"--tail {FORK_RESULT_TAIL}", flush=True)
             return 0
         if not fork.background:
