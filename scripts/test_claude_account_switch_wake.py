@@ -243,6 +243,9 @@ def test_queued_restart_preserves_notify_flag_and_retries_only_pre_stop_refusals
         commands.append(command)
         code = next(codes)
         receipt = {'schema': 'claude-restart/1', 'operation_id': operation_id,
+            'admitted': True, 'request': {'kind': 'account_switch', 'account': 'work', 'close_idle': True,
+                'namespace': {}, 'manager': {'policy': 'exact'}, 'notify': True},
+            'requested_transition': 'refused' if code == 3 else 'succeeded', 'publication': {}, 'errors': [],
             'phase': 'waiting' if code == 3 else 'service_ready', 'effects': [],
             'retry': {'classification': 'settlement', 'safe_pre_stop_retry': code == 3},
             'service': {'state': 'unchecked' if code == 3 else 'ready'},
@@ -407,7 +410,7 @@ def test_current_manager_unavailable_and_episode_controls_survive_recovery(tmp_p
 
 @pytest.mark.parametrize('cause,exit_code,retry_count', [
     ('own_turn', 3, 2), ('settlement', 3, 2), ('transition_lock', 3, 2),
-    ('permanent', 3, 1), ('unknown', 3, 1), ('malformed', 3, 1),
+    ('permanent', 3, 1), ('unknown', 3, 1), ('malformed', 3, 1), ('incomplete', 3, 1),
     ('post_stop', 3, 1), ('lost_post_stop', 1, 1), ('restored_old', 1, 1)])
 def test_wrapper_retries_only_typed_pre_stop_transients(monkeypatch, cause, exit_code, retry_count):
     import subprocess
@@ -418,11 +421,17 @@ def test_wrapper_retries_only_typed_pre_stop_transients(monkeypatch, cause, exit
         commands.append(command)
         code = exit_code if len(commands) == 1 else 0
         receipt = {'schema': 'claude-restart/1', 'operation_id': operation,
+            'admitted': True, 'request': {'kind': 'restart', 'account': None, 'close_idle': True,
+                'namespace': {}, 'manager': {'policy': 'none'}, 'notify': False},
+            'publication': {}, 'errors': [], 'requested_transition': 'refused' if code == 3 else 'succeeded',
             'phase': 'host_stop_intended' if cause == 'post_stop' else 'waiting',
             'retry': {'classification': 'settlement' if cause == 'post_stop' else cause, 'safe_pre_stop_retry': True}, 'effects': [],
             'service': {'state': 'ready' if code == 0 or cause == 'restored_old' else 'unchecked',
                         'account': {'label': 'personal'}}, 'manager': {'state': 'pending'},
             'notice': {'status': 'scheduled'}, 'direction': 'restore_old' if cause == 'restored_old' else 'normal'}
+        if cause == 'incomplete':
+            receipt.pop('request')
+            receipt['retry']['classification'] = 'settlement'
         return subprocess.CompletedProcess(command, code, stdout=(
             'not JSON' if cause == 'malformed' else '' if cause == 'lost_post_stop' else json.dumps(receipt)), stderr='')
     monkeypatch.setattr(queue.subprocess, 'run', run)

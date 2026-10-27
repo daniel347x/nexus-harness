@@ -62,6 +62,19 @@ def restart_envelope(text, operation_id=None):
             continue
         if (isinstance(candidate, dict) and candidate.get('schema') == 'claude-restart/1'
                 and (operation_id is None or candidate.get('operation_id') == operation_id)):
+            request = candidate.get('request')
+            if (type(candidate.get('admitted')) is not bool or not isinstance(request, dict)
+                    or request.get('kind') not in ('restart', 'account_switch')
+                    or not all(key in request for key in ('account', 'close_idle', 'namespace', 'manager', 'notify'))
+                    or type(request['close_idle']) is not bool or type(request['notify']) is not bool
+                    or not isinstance(request['namespace'], dict) or not isinstance(request['manager'], dict)
+                    or not all(isinstance(candidate.get(key), dict) for key in ('service', 'manager', 'notice', 'publication', 'retry'))
+                    or not all(isinstance(candidate.get(key), list) for key in ('effects', 'errors'))
+                    or not all(isinstance(effect, dict) for effect in candidate['effects'])
+                    or not all(isinstance(error, dict) for error in candidate['errors'])
+                    or not isinstance(candidate.get('phase'), str)
+                    or candidate.get('requested_transition') not in ('pending', 'succeeded', 'failed', 'refused', 'cancelled')):
+                continue  # missing facts are malformed evidence, never proof that no stop happened
             found = candidate
     return found
 
@@ -71,6 +84,7 @@ def retryable(envelope):
         return False
     retry = envelope.get('retry') or {}
     return (retry.get('safe_pre_stop_retry') is True and
+        envelope.get('requested_transition') == 'refused' and
         retry.get('classification') in ('own_turn', 'settlement', 'transition_lock') and
         envelope.get('phase') in ('waiting', 'settling') and
         not any(effect.get('kind') in ('host_signal', 'selector_commit', 'start_host')

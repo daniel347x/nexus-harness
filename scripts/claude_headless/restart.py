@@ -1636,7 +1636,7 @@ def unadmitted_receipt(operation_id, args, policy, error):
     """Machine truth for initial refusal/storage/transport failures before recipe admission."""
     from .restart_state import commands
     request = {'kind': 'account_switch' if args.account else 'restart', 'account': args.account,
-        'close_idle': args.close_idle, 'manager': policy,
+        'close_idle': args.close_idle, 'manager': policy, 'notify': bool(args.notify_manager),
         'namespace': {'state_root': str(args.state_root) if args.state_root else None,
                       'socket_path': str(args.socket_path) if args.socket_path else None}}
     return {'schema': 'claude-restart/1', 'operation_id': operation_id, 'admitted': False,
