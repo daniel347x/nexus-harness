@@ -3459,7 +3459,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell moves nothing under a tap's finger, whenever the browser places its caret (on iOS after the focus event, against the layout as it is then): the box's text keeps its width (m.css: its right padding holds the strip's room until the shell takes it, so nothing rewraps) and, opened by the box's own focus, the box keeps its place on the screen; home (the text box and its buttons at the bottom of the screen) follows once the frame resizes (the keyboard arriving) and is kept as the keyboard, the box or its status change, until a drag or a touch moves away. The line Dan is reading in the conversation stays where it is on the screen through all of it (hold: taken before the shell opens or closes, put back after each change the shell makes, sync/off/fit, measured fresh each time): the shell narrows the content by the strip's width, every row rewraps, and without scroll anchoring (Safari before 27) the same scrollTop would point turns away; his own touch, wheel or strip press lets it go, and a conversation following its newest message keeps following instead. A finger on one of the text box's buttons holds the shell still until that tap's click (no home keeping, no shell-off on a blur; the click, a cancelled touch or a touch elsewhere lets go), so iOS's click lands on the button touched instead of the keyboard going away (the action row itself acts on the lift, wireTapOnLift, whose click lets go at once); a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back (the scroll event its own write raises, arriving after the lift, is not judged again by the looser rule). A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
+  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell moves nothing under a tap's finger, whenever the browser places its caret (on iOS after the focus event, against the layout as it is then): the box's text keeps its width (m.css: its right padding holds the strip's room until the shell takes it, so nothing rewraps) and, opened by the box's own focus, the box keeps its place on the screen; home (the text box and its buttons at the bottom of the screen) follows once the frame resizes (the keyboard arriving) and is kept as the keyboard, the box or its status change, until a drag or a touch moves away. The line at the top of what Dan sees of the conversation stays the top line as the keyboard comes and as it goes, the same line every cycle, touched or not (hold: taken afresh at every opening and closing, put back after each change that follows, sync/off/fit, each viewport resize or pan with the shell on or off and the page's own scroll as iOS scrolls it back, measured fresh each time against the screen in client coordinates, visualViewport.pageTop less window.scrollY, since iOS WebKit measures those from the visual viewport and Chrome from the layout viewport): the shell narrows the content by the strip's width, every row rewraps, and uncorrected the same scrollTop would point turns away (no scroll anchoring acted on an iPhone with iOS 27 either); his own press, touch or wheel anywhere lets it go, and a conversation following its newest message keeps following instead. A finger on one of the text box's buttons holds the shell still until that tap's click (no home keeping, no shell-off on a blur; the click, a cancelled touch or a touch elsewhere lets go), so iOS's click lands on the button touched instead of the keyboard going away (the action row itself acts on the lift, wireTapOnLift, whose click lets go at once); a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back (the scroll event its own write raises, arriving after the lift, is not judged again by the looser rule). A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -3473,29 +3473,40 @@ const phoneManager = (() => {
     const chatAt=()=>Math.min(room(view),Math.max(0,Math.round(view.scrollTop+$('chat').getBoundingClientRect().top-viewTop())));
     const homeAt=()=>Math.min(room(view),Math.max(0,Math.round(view.scrollTop+$('composer').getBoundingClientRect().bottom+8-viewTop()-view.clientHeight)));
     // settle: the frame's height when a tap's focus opened the shell away from home (home follows once it resizes: the
-    // keyboard); press: a finger on one of the text box's buttons, holding the shell still (below); hold: the line Dan
-    // is reading in the conversation, kept still on the screen through the shell's own layout changes (below).
+    // keyboard); press: a finger on one of the text box's buttons, holding the shell still (below); hold: the line at the
+    // top of what Dan sees of the conversation, kept the top line as the keyboard comes and goes (below).
     let shell=false, home=true, drag=null, glide=0, glideRun=0, carry=0, pageScroll=0, settle=null, press=null, hold=null;
     function goHome() { view.scrollTop=homeAt(); home=true; }
     function stop() {
       glideRun++; cancelAnimationFrame(glide); glide=0; carry=0; drag=null; settle=null; delete strip.dataset.pressed; state.stripDriving=false;
     }
     // The reading line. Opening or closing the shell narrows or widens the content by the strip's width (every row
-    // rewraps, about 13 % taller or shorter) and moves the chat (one screen tall, home); the conversation's scrollTop
-    // stays the same number, so without scroll anchoring (Safari before 27) it would then point turns away from what Dan
-    // was reading, thousands of pixels on a long conversation. So the line at the top of what he sees is taken before
-    // the shell changes anything (the block it is in and how far down that block) and put back at the same place on the
-    // screen after every change the shell itself makes (sync, off, fit: the keyboard's resizes and pans, home). Each
-    // put-back measures the page as it is then, so however many viewport events iOS sends, in whatever order, the line
-    // ends where it was. Dan's own scrolling lets it go (the next change holds the line he is on then), and a
-    // conversation following its newest message keeps following instead. Only the conversation's own scrollTop moves.
-    const screenTop=()=>window.visualViewport?.offsetTop || 0;
-    // The part of the conversation on the screen: its box clipped to the shell's frame, or to the visual viewport.
-    function seenPart() {
-      const c=conv.getBoundingClientRect(), top=c.top+conv.clientTop, bottom=top+conv.clientHeight;
-      const f=shell ? $('page').getBoundingClientRect() : {top:screenTop(),bottom:screenTop()+(window.visualViewport?.height || window.innerHeight)};
-      return {top:Math.max(top,f.top),bottom:Math.min(bottom,f.bottom)};
+    // rewraps, about 13 % taller or shorter) and moves the chat (one screen tall, home), and the keyboard then shrinks
+    // the screen and iOS pans or scrolls the page under it; the conversation's scrollTop stays the same number, so
+    // uncorrected it would point turns away from what Dan was reading, thousands of pixels on a long conversation (Safari
+    // before 27 has no scroll anchoring, and on an iPhone with iOS 27 none acted either). So at every opening and every
+    // closing the line at the top of what he sees of the conversation is taken afresh (the block it is in and how far
+    // down that block) and kept the top line through every change that follows: the shell's own (sync, off, fit: home,
+    // the box), each of the keyboard's resizes and pans as it comes or goes, and the page scrolling under it (iOS scrolls
+    // it back as the keyboard leaves). Each put-back measures the page as it is then, so however many viewport events
+    // iOS sends, in whatever order, the line ends at the top of what is on screen of the conversation, the same line
+    // every time. Dan's own touch, press or wheel anywhere lets it go, and a conversation following its newest message
+    // keeps following instead. Only the conversation's own scrollTop moves.
+    // The screen in client coordinates (getBoundingClientRect's), which engines measure from different places: Chrome
+    // from the layout viewport, so the screen's top is visualViewport.offsetTop; iOS WebKit from the visual viewport
+    // itself, so it is 0 (with the keyboard up an iPhone reports offsetTop 340 and window.scrollY 340, and the frame
+    // over the screen reads 0). Where the visual viewport sits in the document less the document's scroll is the
+    // screen's top in both.
+    function screenNow() {
+      const vv=window.visualViewport, top=!vv ? 0 : Number.isFinite(vv.pageTop) ? vv.pageTop-window.scrollY : vv.offsetTop || 0;
+      return {top,bottom:top+(vv?.height || window.innerHeight)};
     }
+    // The part of the conversation on the screen: its box clipped to the screen and, with the shell on, to its frame.
+    function seenPart() {
+      const c=conv.getBoundingClientRect(), s=screenNow(), f=shell ? $('page').getBoundingClientRect() : s, top=c.top+conv.clientTop;
+      return {top:Math.max(top,s.top,f.top),bottom:Math.min(top+conv.clientHeight,s.bottom,f.bottom)};
+    }
+    // The line at the top of that part (1 px in): the innermost block there, and how far down that block it is.
     function readingLine() {
       if (state.follow || state.view !== 'chat') return null;
       const part=seenPart(), y=part.top+1;
@@ -3506,24 +3517,26 @@ const phoneManager = (() => {
         const r=n.getBoundingClientRect(); if (r.height > 0 && r.top <= y && r.bottom > y) node=n;
       }
       const r=node.getBoundingClientRect();
-      return {node,fraction:(y-r.top)/Math.max(1,r.height),screen:y-screenTop()};
+      return {node,fraction:(y-r.top)/Math.max(1,r.height)};
     }
+    // The held line back at the top of what is on screen of the conversation now (1 px in, as it was taken).
     function keepReading() {
       if (!hold) return;
       if (state.follow || !hold.node.isConnected) { hold=null; return; }  // following wins; a row repainted away is gone
       const part=seenPart(), r=hold.node.getBoundingClientRect();
-      if (!(part.bottom > part.top) || !r.height) return;  // the conversation is not on the screen (a maximized panel)
-      // The same place on the screen, kept inside what is on screen of the conversation now (it may have shrunk).
-      const y=r.top+hold.fraction*r.height, want=Math.min(Math.max(hold.screen+screenTop(),part.top+1),Math.max(part.top+1,part.bottom-24));
-      const move=Math.round(y-want);  // whole pixels: WebKit drops a scroll position's fraction
-      if (move) { conv.scrollTop+=move; stripLog?.record('hold:'+move); }
+      if (!(part.bottom > part.top) || !r.height) return;  // the conversation is not on the screen (a maximized panel, another view)
+      const move=Math.round(r.top+hold.fraction*r.height-part.top-1);  // whole pixels: WebKit drops a scroll position's fraction
+      if (!move) return;
+      const at=conv.scrollTop; conv.scrollTop=at+move;
+      if (conv.scrollTop !== at) stripLog?.record('hold:'+Math.round(conv.scrollTop-at));
     }
     // The shell is on while the text box has focus in the combined view (not maximized, not a read-only view); it opens at
-    // home, or, for the box's own focus (keep), exactly where the box already is. The reading line is taken first and
-    // put back once the shell has changed (opening at home, where the box was, or closing).
+    // home, or, for the box's own focus (keep), exactly where the box already is. The reading line is taken afresh first
+    // (one still held from an earlier change stays only while the conversation is not on the screen to take it from)
+    // and put back once the shell has changed (opening at home, where the box was, or closing).
     function sync(focused, keep=false) {
       const was=keep && !shell ? box.getBoundingClientRect().top : null, on=focused && !state.viewing && !state.maximized;
-      if (on !== shell && !(hold?.node.isConnected && !state.follow)) hold=readingLine();
+      if (on !== shell) hold=readingLine() || (state.follow ? null : hold);
       document.body.dataset.thumb=focused && !state.viewing ? 'on' : '';
       if (on === shell) return;
       shell=on; stop(); stripLog?.record(on ? 'shell-on' : 'shell-off');
@@ -3628,24 +3641,29 @@ const phoneManager = (() => {
     strip.addEventListener('touchmove',event=>event.preventDefault(),{passive:false});
     // A touch on the shell's content scrolls it natively; home is wherever that leaves it.
     view.addEventListener('scroll',()=>{ if (shell && !drag && !glide) home=Math.abs(view.scrollTop-homeAt()) < 2; },{passive:true});
-    // Dan's own scrolling lets the reading line go (a touch or the wheel on the conversation, a touch moving anywhere in
-    // the page, a press on the strip): the shell's next change holds the line he is on then.
+    // Dan's own doing lets the reading line go: a press anywhere in the page (a tap into the box comes before its focus,
+    // which takes the line afresh), the wheel, a touch moving, a key in the conversation; the next opening or closing
+    // holds the line he is on then.
     const letLineGo=()=>{ hold=null; };
-    for (const kind of ['touchstart','wheel','pointerdown']) conv.addEventListener(kind,letLineGo,{passive:true});
-    view.addEventListener('touchmove',letLineGo,{passive:true});
+    for (const kind of ['pointerdown','wheel']) document.addEventListener(kind,letLineGo,{capture:true,passive:true});
+    conv.addEventListener('touchstart',letLineGo,{passive:true}); view.addEventListener('touchmove',letLineGo,{passive:true}); conv.addEventListener('keydown',letLineGo);
     // Kept in place as the layout changes: home stays home (the keyboard arriving or leaving, the text box growing, a
     // status line), a conversation that follows its newest message keeps following when its box resizes, and otherwise
-    // the line Dan is reading stays where it is on the screen. The viewport and the text box call it directly; the
-    // observer catches everything else. A shell opened where the box was goes home once the frame resizes; under a
-    // pressed button nothing moves until that tap is done (letGo).
+    // a held reading line stays the top line of what is on screen of the conversation, the shell on or off (the keyboard
+    // leaving after the shell has gone). The viewport and the text box call it directly; the observer catches everything
+    // else. A shell opened where the box was goes home once the frame resizes; under a pressed button nothing moves until
+    // that tap is done (letGo).
     function fit() {
       if (state.follow && room(conv)-conv.scrollTop > .5) conv.scrollTop=conv.scrollHeight;
       if (press) return;
       if (shell && settle !== null && Math.abs(view.clientHeight-settle) > .5) { settle=null; home=true; }
       if (shell && home && !drag && !glide) { const at=homeAt(); if (Math.abs(view.scrollTop-at) > .5) view.scrollTop=at; }
-      if (shell && !drag && !glide) keepReading();
+      if (!drag && !glide) keepReading();
     }
     if (typeof ResizeObserver === 'function') { const keep=new ResizeObserver(fit); keep.observe(view); keep.observe($('composer')); keep.observe(conv); }
+    // The page scrolling under the conversation moves what is on screen of it (iOS scrolls the page back as the keyboard
+    // leaves, after the shell has gone): the held line goes back to the top.
+    window.addEventListener('scroll',()=>{ if (hold && !press && !drag && !glide) keepReading(); },{passive:true});
     return {sync:()=>sync(document.activeElement === box),fit,held:()=>!!press};
   }
   // @beacon[
