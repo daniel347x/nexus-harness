@@ -26,7 +26,7 @@
         else if (url.startsWith('/api/tool-record')) { fixture.readCount++; data = fixture.nativeRecord || {epoch:'fixture', revision:fixture.revision, part:{id:fixture.selection.partId,type:'tool',state:fixture.state},diff:fixture.diff,fetchedAt:Date.now()}; }
         else if (url.startsWith('/api/claude/artifact?')) { fixture.artifactReads=(fixture.artifactReads||0)+1; data=fixture.artifact; }
         else if (url === '/api/tool-selection/clear') { fixture.revision++; fixture.selection=null; data={ok:true}; }
-        else if (url.startsWith('/api/claude/events?')) {
+        else if (url.startsWith('/api/claude/events?') || url.startsWith('/api/claude/target?')) {
           if (fixture.deferTargets) return await new Promise(resolve=>fixture.targetReads.push(resolve));
           data=fixture.targetData;
         }
