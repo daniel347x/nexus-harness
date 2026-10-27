@@ -1052,8 +1052,9 @@ test('Reconnect: with nothing selected it opens the newest live Manager; with a 
   });
   await f.api.reconnect();
   assert.equal(f.api.state.session.sessionLabel,'Manager-Session-184','nothing selected: the newest live Manager, not the newest ended one');
-  // The pane server restarts: the view stops, visibly; one Reconnect finds the same conversation under its new handle.
-  gen=2;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,true);assert.equal(f.el('history-follow').getAttribute('aria-pressed'),'false');
+  // A real 409 starts the existing in-place resync (the fixture used to JSON-encode Response as {},
+  // accidentally testing a schema failure). Manual Reconnect still finds the same new handle.
+  gen=2;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assert.ok(f.api.state.resync);
   await f.api.reconnect();
   assert.equal(f.api.state.session.sessionRef,'s4g2');assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.follow,true);
   assert.equal(f.el('history-follow').getAttribute('aria-pressed'),'true');assert.equal(reads.at(-1),'s4g2');

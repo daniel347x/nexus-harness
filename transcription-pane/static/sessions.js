@@ -843,7 +843,7 @@
       if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
       if(readable(row)){button.classList.add('readable');button.append(readChip(claudeOpen(row,desc || type)));}
       button.dataset.anchor='a:'+identityOf(parent)+':'+(row.agentId || row.sessionRef);
-      const star=starButton(starKey(row));if(star)button.children[0].prepend(star);
+      const star=starButton(starKey(row));if(star)button.children[0].append(star);
       if(!sidebarOnly)button.onclick=()=>{showPane('conversation');void browse(row);};return button;
     }
     // Phone Programs only: Read › asks the phone page around this frame to open the session read-only
@@ -1979,7 +1979,7 @@
         item.append(button,glanceChip());
       }
       const links=waitLinks(waits);if(links)item.append(links);
-      const star=starButton('session:opencode:'+r.id);if(star)line.prepend(star);
+      const star=starButton('session:opencode:'+r.id);if(star)line.append(star);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
       if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
       return item;
@@ -2214,7 +2214,7 @@
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;open.setAttribute('aria-pressed',String(isSelected(row)));
         if(!sidebarOnly)open.onclick=()=>{showPane('conversation');void browse(row);};item.append(open);
-        const star=starButton(starKey(row));if(star)line.prepend(star);
+        const star=starButton(starKey(row));if(star)line.append(star);
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
