@@ -17,7 +17,8 @@ What it does, and refuses to do:
   2. beacon(verb='map.refresh', {node_handle, mode}) EXACTLY ONCE. Prints the job record, keeps job_id. A refusal
      (cooldown_active with retry_after · overlap_conflict · coherence_barrier_active · map_target_invalid ·
      governance_cleanup_required · anything else) exits non-zero with the daemon's own message. NEVER retries, NEVER `force`.
-  3. Polls system(verb='job.status', {job_id}) every --poll seconds until terminal:
+  3. Polls system(verb='job.status', {job_id, view: 'summary'}) every --poll seconds until terminal
+     (one logged fallback to the old default if an older daemon rejects `view`):
      completed / completed_with_warnings → continue (warnings printed) · failed / cancelled → exit non-zero.
   4. Waits for the trailing cache refresh: polls beacon(verb='resolve', {source_handle: <sentinel>}) every 30 s until
      match_count >= 1 (bounded by --timeout; on the cap exit 0 with a WARNING — a stale cache is not a failed refresh).
@@ -187,8 +188,10 @@ def _probe_text(fn: str) -> str:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=One map refresh and the existing terminal/readiness wait; each job poll names the summary view, with one logged legacy-schema fallback and no detail fetch. Existing terminal detection, warnings and exits stay unchanged.,
 # ]
 async def main(a: argparse.Namespace) -> int:
+    """Launch once and poll summaries; an older schema falls back for this run only."""
     t0 = time.monotonic()
     probe_path: Path | None = None
     sentinel_symbol: str | None = a.expect_symbol
@@ -256,13 +259,21 @@ async def main(a: argparse.Namespace) -> int:
 
             # -- 3 · poll to terminal
             status, rec = "", {}
+            summary_view = True
             while True:
                 if time.monotonic() - t0 > a.timeout:
                     print(f"TIMEOUT after {_elapsed(t0)} — job {job_id} is still running detached (last status {status or '?'}). "
                           f"Poll system(verb='job.status', params={{'job_id': '{job_id}'}}); do NOT re-fire.", file=sys.stderr)
                     return EXIT_TIMEOUT
                 await asyncio.sleep(a.poll)
-                rec = _j(await wf.call("system", "job.status", {"job_id": job_id}))
+                params = {"job_id": job_id, **({"view": "summary"} if summary_view else {})}
+                rec = _j(await wf.call("system", "job.status", params))
+                error = rec.get("error")
+                if (summary_view and rec.get("success") is False and isinstance(error, dict)
+                        and error.get("code") == "forbidden_parameter" and "view" in str(error.get("message", ""))):
+                    print("Older daemon rejects view; polling its default job status for the rest of this run.")
+                    summary_view = False
+                    rec = _j(await wf.call("system", "job.status", {"job_id": job_id}))
                 status = str(rec.get("status") or "").lower()
                 prog = rec.get("progress") or {}
                 done, total, phase = prog.get("completed_files"), prog.get("total_files"), prog.get("current_phase") or ""
@@ -271,7 +282,7 @@ async def main(a: argparse.Namespace) -> int:
                     break
             summary = rec.get("result_summary") or {}
             files = summary.get("files_refreshed")
-            warnings = rec.get("warnings") or summary.get("warnings") or []
+            warnings = rec.get("warnings") or []
             if status in TERMINAL_BAD:
                 print(f"FAILED — {job_id} ended {status}: {_err_text(rec)}", file=sys.stderr)
                 for w in warnings[:10]:
