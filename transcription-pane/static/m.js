@@ -2770,7 +2770,7 @@ const phoneManager = (() => {
       text($('new-choice'), ($('new-agent')?.value || ocLaunch.agent || 'manager')+' · '+(newRef() ? ocName(newRef()) : 'choose a model'));
       return;
     }
-    text($('new-choice'),($('new-model').value.trim() || 'claude-opus-5-5')+' · '+($('new-effort').value || 'high'));
+    text($('new-choice'),($('new-model').value.trim() || 'claude-opus-5-5')+' · '+($('new-effort').value || 'xhigh'));
   }
   // Runtime choice: the native Claude form fields or the real OpenCode catalog/persona fields, one at a time.
   function showRuntimePanels() {
@@ -2848,13 +2848,13 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ＋ New Manager Start: the desktop's exact POST /api/claude/launch-manager with a browser-allocated UUID (a repeat or lost reply answers the first launch, never a second conversation) and its reply checks; the current Manager and the draft are untouched, and the list then adopts the new Manager and sends its first message (the saved default, or ↳'s text via given = {name, opening}).,
+  //   comment=Phone ＋ New Manager Start: the desktop's exact POST /api/claude/launch-manager with a browser-allocated UUID (a repeat or lost reply answers the first launch, never a second conversation) and its reply checks, Opus 5.5 / xhigh unless chosen; the current Manager and the draft are untouched, and the list then adopts the new Manager and sends its first message (the saved default, or ↳'s text via given = {name, opening}).,
   // ]
   async function phoneLaunchManager(given={}) {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
     if (newRuntime() === 'opencode') return phoneLaunchOpenCode(given);
     // Free entry: any model the host's own launch rule accepts (a new release needs no phone change).
-    const name=String(given.name ?? $('new-name').value).trim(), model=$('new-model').value.trim() || 'claude-opus-5-5', effort=$('new-effort').value || 'high';
+    const name=String(given.name ?? $('new-name').value).trim(), model=$('new-model').value.trim() || 'claude-opus-5-5', effort=$('new-effort').value || 'xhigh';
     if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
     $('new-name').blur();
     const launch={uuid:crypto.randomUUID(),name,model,effort,phase:'launching',started:Date.now(),selectionRevision:state.selectionRevision};

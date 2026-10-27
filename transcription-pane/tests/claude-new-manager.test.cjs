@@ -34,7 +34,7 @@ function setup({launchError = null, ready = true, managerNames = [], order = tru
     const body = options?.body && JSON.parse(options.body);
     server.calls.push({url, body});
     if (url === '/api/claude/launch-defaults')
-      return response({schemaVersion:1,backend:'claude',name:'Manager-Session-183',model:'claude-opus-5-5',effort:'high'});
+      return response({schemaVersion:1,backend:'claude',name:'Manager-Session-183',model:'claude-opus-5-5',effort:'xhigh'});
     if (url === '/api/claude/first-messages') {
       if (body) for (const k of ['manager','subSession']) if (k in body) server.messages[k] = body[k] || 'default '+k;
       return response({schemaVersion:1,backend:'claude',...server.messages,defaults:{},custom:{}});
@@ -81,7 +81,7 @@ test('New Manager launches one named conversation and selects it once ready; the
   const post = server.calls.find(c => c.url === '/api/claude/launch-manager').body;
   assert.deepEqual(Object.keys(post).sort(), ['backend','effort','model','name','nativeUuid','schemaVersion']);
   assert.match(post.nativeUuid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-  assert.deepEqual([post.name, post.model, post.effort], ['Manager-Session-183', 'claude-opus-5-5', 'high']);
+  assert.deepEqual([post.name, post.model, post.effort], ['Manager-Session-183', 'claude-opus-5-5', 'xhigh']);
   assert.equal(f.api.state.claudeTarget.uuid, post.nativeUuid);
   assert.equal(f.api.state.claudeTarget.title, 'Manager-Session-183');
   assert.equal(f.api.isClaudeManager(), true);
@@ -102,6 +102,18 @@ test('New Manager launches one named conversation and selects it once ready; the
   assert.equal(server.posted[1].uuid, post.nativeUuid);
 });
 
+test('an explicit high choice survives refreshed defaults and is launched unchanged', async () => {
+  const {f, server} = setup();
+  vm.runInContext('wireNewManager()', f.ctx);
+  await f.api.openNewManager();
+  f.el('claude-new-effort').value = 'high';
+  f.el('claude-new-effort').onchange({target:f.el('claude-new-effort')});
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-effort').value, 'high');
+  await f.api.launchNewManager();
+  assert.equal(server.calls.find(c => c.url === '/api/claude/launch-manager').body.effort, 'high');
+});
+
 test('with its checkbox off New Manager sends nothing; without manager-order.js it launches anyway and says so', async () => {
   for (const variant of ['unticked', 'no-order']) {
     const {f, server} = setup({order: variant !== 'no-order'});
@@ -111,6 +123,8 @@ test('with its checkbox off New Manager sends nothing; without manager-order.js 
     await settle();
     assert.equal(f.api.state.claudeTarget.title, 'Manager-Session-184', variant);
     assert.equal(server.sends.length, 0, variant);
+    // No form defaults were loaded: the empty-field launch fallback must agree with the HTML and route.
+    assert.equal(server.calls.find(c => c.url === '/api/claude/launch-manager').body.effort, 'xhigh', variant);
     assert.ok(!server.calls.some(c => c.url === '/api/claude/first-messages'), variant);
   }
 });
@@ -129,6 +143,7 @@ test('↳ Sub-session names the newest primary’s next letter, fills the saved 
   await settle();
   const post = server.calls.find(c => c.url === '/api/claude/launch-manager').body;
   assert.equal(post.name, 'Manager-Session-219-d');
+  assert.equal(post.effort, 'xhigh');
   assert.equal(f.el('claude-new-sub-form').hidden, true);
   assert.equal(f.api.state.claudeTarget.title, 'Manager-Session-219-d');
   assert.equal(server.sends.length, 1);

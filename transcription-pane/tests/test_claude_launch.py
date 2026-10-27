@@ -239,11 +239,13 @@ class LaunchRoutes(unittest.TestCase):
     def test_defaults_and_a_named_launch_show_up_as_the_row_title(self):
         status, defaults = self.request('/api/claude/launch-defaults')
         self.assertEqual(status, 200, defaults)
-        self.assertEqual((defaults['model'], defaults['effort']), ('claude-opus-5-5', 'high'))
+        self.assertEqual((defaults['model'], defaults['effort']), ('claude-opus-5-5', 'xhigh'))
         self.assertTrue(defaults['name'].startswith('Manager-Session-'))
         status, body = self.request('/api/claude/launch-manager', 'POST', self.body())
         self.assertEqual(status, 200, body)
         self.assertEqual((body['uuid'], body['name'], body['sent']), (NEW, 'Manager-Session-183', False))
+        # The route's new default never overrides an explicit choice in the launch request.
+        self.assertEqual(next(args for method, args in self.host.calls if method == 'launch')['effort'], 'high')
         state = self.reader._call('state', execution_id='cc-' + NEW)
         self.assertEqual(self.reader._label(state), 'Manager-Session-183')
         self.assertEqual(self.reader._inventory_record(state)['sessionLabel'], 'Manager-Session-183')
@@ -311,6 +313,7 @@ class PhoneLaunchRoute(LaunchRoutes):
                                       self.phone(**{'Tailscale-User-Login': 'someone@else.test'}))[0], 403)
         status, defaults = self.request('/api/claude/launch-defaults', headers=self.phone())
         self.assertEqual(status, 200, defaults)
+        self.assertEqual((defaults['model'], defaults['effort']), ('claude-opus-5-5', 'xhigh'))
         self.assertTrue(defaults['name'].startswith('Manager-Session-'))
         status, body = self.request('/api/claude/launch-manager', 'POST', self.body(), self.phone())
         self.assertEqual(status, 200, body)

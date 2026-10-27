@@ -1630,14 +1630,14 @@ async function adoptOpenCodeLaunch(given=null) {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing New Manager form dispatches its explicit runtime: native Claude keeps its caller-UUID host launch/adoption; OpenCode uses a persisted catalog-backed native creation intent. Each launch carries its first message (the saved default, or ↳ Sub-session's text via given = {name, opening}), sent once it is adopted; current Managers remain untouched.,
+//   comment=The existing New Manager form dispatches its explicit runtime: native Claude keeps its caller-UUID host launch/adoption (Opus 5.5 / xhigh unless chosen); OpenCode uses a persisted catalog-backed native creation intent. Each launch carries its first message (the saved default, or ↳ Sub-session's text via given = {name, opening}), sent once it is adopted; current Managers remain untouched.,
 // ]
 async function launchNewManager(given={}) {
   if (nm('manager-new-runtime')?.value === 'opencode') return launchOpenCodeManager(given);
   if (state.claudeLaunch?.phase === 'launching') return false;
   // Free entry: any model the host's own launch rule accepts (a new release needs no pane change).
   const name = String(given.name ?? nm('claude-new-name').value ?? '').trim(), model = String(nm('claude-new-model').value || '').trim() || 'claude-opus-5-5',
-    effort = nm('claude-new-effort').value || 'high';
+    effort = nm('claude-new-effort').value || 'xhigh';
   if (!name) { newManagerStatus('Type a name first, e.g. Manager-Session-183.', true); return false; }
   if (!globalThis.crypto?.randomUUID) { newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true); return false; }
   const launch = {uuid:crypto.randomUUID(), name, model, effort, phase:'launching', started:Date.now()};

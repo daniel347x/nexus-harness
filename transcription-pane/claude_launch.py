@@ -36,7 +36,7 @@ OC_CONFIG = SCRIPTS / '.oc_config.json'
 NAME_LIMIT = 80
 NAMES_LIMIT = 4096
 SESSION_NUMBER = re.compile(r'Manager-Session-([0-9]{1,6})(?![0-9])')
-DEFAULT_MODEL, DEFAULT_EFFORT = 'claude-opus-5-5', 'high'
+DEFAULT_MODEL, DEFAULT_EFFORT = 'claude-opus-5-5', 'xhigh'
 # Suggestions for the New Manager form only, never a gate: the form takes any model and the
 # host's own launch rule (claude_headless.launch._validated_model) decides, so a new release
 # launches from the pane without a code change.

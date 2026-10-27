@@ -125,7 +125,7 @@
             output:fixture.toolOutput??'TOOL_OUTPUT <img src=x onerror=bad()>\\n雪',inputAvailability:'stored',outputAvailability:'stored',
             status:fixture.toolLive?'pending-or-missing':'stored',live:true,terminal:!fixture.toolLive,...(fixture.toolTimes||{}),...(fixture.toolDiff!==undefined?{diff:fixture.toolDiff}:{})});
         }else if(u.pathname==='/api/claude/state'){data=live(q);fixture.afterState?.(q);}
-        else if(u.pathname==='/api/claude/launch-defaults')data=env({name:'Manager-Session-186',model:'claude-opus-5-5',effort:'high',
+        else if(u.pathname==='/api/claude/launch-defaults')data=env({name:'Manager-Session-186',model:'claude-opus-5-5',effort:'xhigh',
           models:['claude-opus-5-5','claude-fable-5-1'],efforts:['low','medium','high','xhigh','max']});
         else if(u.pathname==='/api/claude/launch-manager'){
           fixture.launches.push(body);
@@ -1462,14 +1462,18 @@
     edit('My first message for the new Manager.');box.blur();
     await click('new',()=>el('new-name').value==='Manager-Session-186');
     check('tapping ＋ opens the phone form pre-filled from the desktop’s launch defaults, model and thinking folded away, no keyboard',
-      !form.hidden&&defaultsReads()===1&&el('new-model').value==='claude-opus-5-5'&&el('new-effort').value==='high'&&!el('new-options').open&&
-      el('new-choice').textContent==='claude-opus-5-5 · high'&&d.activeElement!==el('new-name')&&plus.getAttribute('aria-expanded')==='true'&&
+      !form.hidden&&defaultsReads()===1&&el('new-model').value==='claude-opus-5-5'&&el('new-effort').value==='xhigh'&&!el('new-options').open&&
+      el('new-choice').textContent==='claude-opus-5-5 · xhigh'&&d.activeElement!==el('new-name')&&plus.getAttribute('aria-expanded')==='true'&&
       rect(form).top>=rect(bar).bottom&&rect(form).left>=0&&rect(form).right<=w.innerWidth+0.5&&el('new-start').textContent==='Start');
     d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     const escapeClosed=form.hidden&&plus.getAttribute('aria-expanded')==='false';
     await click('new',()=>!form.hidden&&defaultsReads()===2);
+    el('new-effort').value='';el('new-effort').dispatchEvent(new w.Event('change'));
+    check('an empty thinking field’s summary falls back to xhigh',el('new-choice').textContent==='claude-opus-5-5 · xhigh');
     phoneFixture.launchRefusal='fixture host refused the launch';
     await click('new-start',()=>phoneFixture.launches.length===1&&!api.state.launch);phoneFixture.launchRefusal=null;
+    check('an empty thinking field’s launch falls back to xhigh',phoneFixture.launches[0].effort==='xhigh');
+    el('new-effort').value='xhigh';el('new-effort').dispatchEvent(new w.Event('change'));
     check('a refused launch says why and changes nothing: the form stays open, the same Manager and draft (Escape closed it before)',escapeClosed&&!form.hidden&&
       el('new-status').dataset.error==='true'&&el('new-status').textContent.includes('fixture host refused the launch')&&api.state.selected===A.executionId&&
       box.value==='My first message for the new Manager.'&&!phoneFixture.launched&&!el('new-start').disabled);
@@ -1480,7 +1484,7 @@
     check('Start posts the desktop’s exact New Manager request once, with a fresh browser UUID; nothing is sent to anyone',
       Object.keys(launched).sort().join('|')==='backend|effort|model|name|nativeUuid|schemaVersion'&&launched.schemaVersion===1&&launched.backend==='claude'&&
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(launched.nativeUuid)&&launched.nativeUuid!==phoneFixture.launches[0].nativeUuid&&
-      launched.name==='Manager-Session-186'&&launched.model==='claude-opus-5-5'&&launched.effort==='high'&&
+      launched.name==='Manager-Session-186'&&launched.model==='claude-opus-5-5'&&launched.effort==='xhigh'&&
       phoneFixture.posts.length===postsBeforeLaunch&&phoneFixture.controls.length===controlsBeforeLaunch);
     const chip=el('managers').querySelector('[aria-pressed="true"]');
     check('the new Manager is selected in the chip row at once, before it has any message; form closed, draft kept ['+el('status').textContent+' | '+el('state').textContent+']',
@@ -1500,11 +1504,14 @@
       (phoneFixture.waitNotice||'').endsWith('edit or choose another Manager to cancel this Send')&&phoneFixture.posts.length===postsBeforeFirst+1&&
       first.body.executionId===fresh.executionId&&first.body.generation===1&&first.body.targetRef===fresh.targetRef&&first.journalBeforePost&&
       first.body.original==='My first message for the new Manager.'&&!first.body.steer&&box.value===''&&phoneFixture.reconnects.length===reconnectsBefore);
+    el('new-effort').value='high';el('new-effort').dispatchEvent(new w.Event('change'));
     phoneFixture.launchDefer=true;await click('new',()=>!form.hidden&&el('new-name').value==='Manager-Session-186');
+    check('an explicit high choice survives reopening and the server’s xhigh defaults',el('new-effort').value==='high'&&el('new-choice').textContent==='claude-opus-5-5 · high');
     el('new-name').value='Manager-Session-187';await click('new-start',()=>phoneFixture.launchRelease);
     check('while it starts, Start is disabled and says so',el('new-start').disabled&&el('new-start').textContent==='Starting…'&&plus.dataset.busy==='true');
     await api.selectManager(A.executionId);phoneFixture.launchDefer=false;phoneFixture.launchRelease();
     await until(()=>phoneFixture.launched.length===2);await settleLaunch();
+    check('an explicit high choice is posted unchanged',phoneFixture.launches.at(-1).effort==='high');
     check('choosing another Manager during a launch wins: the new one is listed, not selected',api.state.selected===A.executionId&&!api.state.launch&&
       [...el('managers').children].some(n=>n.textContent==='Manager-Session-187')&&el('new-status').textContent.includes('not selected because you chose another Manager')&&
       !el('new-start').disabled&&el('new-start').textContent==='Start');

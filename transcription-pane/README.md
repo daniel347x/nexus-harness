@@ -1136,7 +1136,7 @@ current behavior only.
   labels), **runtime** (Native Claude, the default, or catalog-backed OpenCode as above), model (for
   Native Claude, free entry with suggestions: any model the host's own launch rule accepts, so a new
   release needs no pane change; paid-context/provider routes stay refused by the host) and thinking
-  (default Opus 5.5 / high). **Launch & select** posts
+  (default Opus 5.5 / xhigh; an explicit choice is kept). **Launch & select** posts
   `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort}`;
   the server (`claude_launch.py`) runs the operator launcher's exact `run_launch` (compose, publish,
   one host `launch` with role Manager, nothing sent), starting a stopped host first with
@@ -1163,7 +1163,7 @@ current behavior only.
   `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`. Under
   the text sit **New Manager's own runtime, model and thinking controls** (one set of controls that
   moves into whichever box is open, desktop and phone alike, so the two never differ; Native Claude
-  and Opus 5.5 / high by default, as before). Dan adds the reason, picks the runtime if Claude is
+  and Opus 5.5 / xhigh by default). Dan adds the reason, picks the runtime if Claude is
   not the one that works (OpenCode → persona, catalog model such as `openai/gpt-6.1-sol-fast`,
   thinking such as `xhigh`), and presses **Send**, which launches `Manager-Session-219-b` through
   New Manager's own path and sends that text as its first message (an OpenCode sub-session gets
@@ -2593,7 +2593,7 @@ offers no Apply. Close, Escape or a touch outside closes it; the draft and Sends
 desktop's New Manager at phone size, with **Native Claude | OpenCode** runtime choice. OpenCode
 offers catalog model/thinking/persona, entirely from `/m`. Native Claude's form
 is pre-filled from the same
-`GET /api/claude/launch-defaults`: the next `Manager-Session-NNN` name and Opus 5.5 / high, with
+`GET /api/claude/launch-defaults`: the next `Manager-Session-NNN` name and Opus 5.5 / xhigh, with
 model and thinking folded under *Model and thinking*. **Start** posts the desktop's exact
 `POST /api/claude/launch-manager` with a UUID the phone allocates (see *New Manager, way-out
 controls and honest refusals*). Both routes already sat behind the same origin policy as `/m`
