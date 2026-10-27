@@ -1619,6 +1619,7 @@ class Host:
         private_dir(self.root)
         self.host_lock = owner_lock(self.root / 'host.lock')
         self.store = Store(self.root)
+        self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
         self.store.rows_writer = self.append_rows
         self.changed = asyncio.Event()

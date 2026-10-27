@@ -42,7 +42,7 @@ def private_file(path, data):
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only native bytes with durable event cursors and exact send receipts; independent quota_checks, observations and observer_recoveries retain alarms, exact wait obligations and publication identities without session holds; batch() commits each native read once after raw fsync.,
+#   comment=Private append-only native bytes with durable event cursors and exact send receipts; independent quota_checks, observations and observer_recoveries retain alarms, exact wait obligations and publication identities without session holds; batch() commits each native read once after raw fsync; an in-memory copy of the committed session records (cached_sessions) changes only when a record write commits.,
 # ]
 class Store:
     def __init__(self, root):
@@ -110,6 +110,10 @@ class Store:
         self.seq_floor = 0      # after a rolled-back batch: no later event reuses a seq it handed out
         self.synced = set()     # raw files whose directory entry this process has fsynced
         self.rows_writer = None  # the host installs its synchronous append hook, never a second connection
+        # sid -> (record, its committed JSON) in table order: the session records as the table holds them, filled by
+        # the first cached_sessions() (the host's, at open) and changed only when a record write commits. None = not
+        # filled yet, or dropped by a failed write or a rollback (the next read decodes the table again).
+        self.session_cache = None
         self.migrate(indexing)
 
     # @beacon[
@@ -171,7 +175,7 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One SQLite transaction for everything inside (one stdout/stderr read, one writer step): events, receipts, projections and ONE whole-record write per session, committed at the end; any failure rolls all of it back and no later event reuses a cursor it handed out.,
+    #   comment=One SQLite transaction for everything inside (one stdout/stderr read, one writer step): events, receipts, projections and ONE whole-record write per session, committed at the end, and only then copied into the session-record cache; any failure rolls all of it back (dropping that cache) and no later event reuses a cursor it handed out.,
     # ]
     @contextmanager
     def batch(self):
@@ -180,9 +184,11 @@ class Store:
         Raw bytes are appended (and fsynced) by the caller before the index rows that point at them, so the
         ordering guarantee is unchanged; a crash before the commit leaves retained bytes that startup indexes as a
         ``raw_reconciliation_gap``. Session records are written once each, at the commit (``put('sessions')``
-        inside a batch keeps the latest object). Any exception rolls the whole transaction back and re-raises: the
-        caller declares the durability failure, and the bytes of that read become a gap once storage works again.
-        Cursors handed out inside a rolled-back batch are never reused (``seq_floor``)."""
+        inside a batch keeps the latest object), and enter the record cache (:meth:`cached_sessions`) only after it.
+        Any exception rolls the whole transaction back and re-raises: the caller declares the durability failure,
+        and the bytes of that read become a gap once storage works again. The rollback also drops the record cache,
+        so the next read decodes the table as it now is. Cursors handed out inside a rolled-back batch are never
+        reused (``seq_floor``)."""
         if self.depth:
             self.depth += 1
             try:
@@ -191,19 +197,24 @@ class Store:
                 self.depth -= 1
             return
         self.depth = 1
+        written = []
         try:
             yield
             for sid, record in self.dirty.items():
-                self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)',
-                                (sid, json.dumps(record, ensure_ascii=False)))
+                text = json.dumps(record, ensure_ascii=False)
+                self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, text))
+                written.append((sid, text))
             self.db.commit()
         except BaseException:
             self.seq_floor = max(self.seq_floor, self.batch_high)
+            self.session_cache = None
             try:
                 self.db.rollback()
             except sqlite3.Error:
                 pass
             raise
+        else:
+            self.cache_sessions(written)
         finally:
             self.depth, self.batch_high = 0, 0
             self.dirty.clear()
@@ -228,16 +239,64 @@ class Store:
             self.dirty[sid] = body  # written once, at the batch's commit
             return
         data = json.dumps(body, ensure_ascii=False)
-        if table == 'sessions':
-            self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, data))
-        else:
+        if table != 'sessions':
             self.db.execute(f'INSERT OR REPLACE INTO {table} VALUES (?,?,?)', (sid, key, data))
-        self.commit()
+            self.commit()
+            return
+        try:
+            self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, data))
+            self.commit()
+        except BaseException:
+            self.session_cache = None  # what the table holds now is unknown here: the next read decodes it again
+            raise
+        self.cache_sessions([(sid, data)])
 
     def sessions(self):
         records = {row[0]: row[1] for row in self.db.execute('SELECT sid, record FROM sessions')}
         records.update({sid: json.dumps(record, ensure_ascii=False) for sid, record in self.dirty.items()})
         return [json.loads(text) for text in records.values()]
+
+    # @beacon[
+    #   id=opc@Store.cached_sessions,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=The session records from memory (list, the orphan recheck, the five-hour notice's Manager): what sessions() would decode, in its order with the open batch overlaid, filled once and changed only by committed record writes; choose with the cached record, hand out Store.fresh copies.,
+    # ]
+    def cached_sessions(self):
+        """Every session record as ``(sid, record, text)``: what :meth:`sessions` would decode, in the same order and
+        with the open batch's records overlaid, from memory instead of decoding the whole table.
+
+        ``record`` is the cache's own object (mid-batch, the writer's): choose with it, never change it or hand it
+        out; ``Store.fresh(record, text)`` is the copy to hand out (``text``, its committed JSON, is None for a record
+        the open batch has not written yet). The first call fills the cache (the host's, at open); after that only a
+        committed record write changes it (:meth:`put`, :meth:`batch`), and a failed write or a rollback drops it so
+        the next call decodes the table as it now is."""
+        if self.session_cache is None:
+            self.session_cache = {sid: (json.loads(text), text)
+                                  for sid, text in self.db.execute('SELECT sid, record FROM sessions')}
+        if not self.dirty:
+            return [(sid, record, text) for sid, (record, text) in self.session_cache.items()]
+        entries = dict(self.session_cache)
+        entries.update({sid: (record, None) for sid, record in self.dirty.items()})
+        return [(sid, record, text) for sid, (record, text) in entries.items()]
+
+    @staticmethod
+    def fresh(record, text=None):
+        """A fresh deep copy of a record from :meth:`cached_sessions`: its committed JSON decoded again (a record the
+        open batch holds: a JSON round trip, as :meth:`get` makes)."""
+        return json.loads(text if text is not None else json.dumps(record, ensure_ascii=False))
+
+    def cache_sessions(self, written):
+        """Committed record writes enter the cache in commit order: INSERT OR REPLACE moves a row to the table's end,
+        and so does this. Anything unexpected drops the cache rather than leave it unlike the table."""
+        if self.session_cache is None:
+            return
+        try:
+            for sid, text in written:
+                self.session_cache.pop(sid, None)
+                self.session_cache[sid] = (json.loads(text), text)
+        except Exception:
+            self.session_cache = None
 
     def result_seen(self, sid, identity):
         return self.db.execute('SELECT 1 FROM results WHERE sid=? AND identity=?', (sid, identity)).fetchone() is not None
