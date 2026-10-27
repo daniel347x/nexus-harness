@@ -821,10 +821,12 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
         "headers: Record<string, string>",
     ))
     if model_request is not None:
-        c.need("readonly headers" not in model_request,
-               "SessionModelRequest: `headers` must stay mutable for chatgpt-cache-affinity")
+        c.need(re.search(r"\breadonly\s+(?:headers|baseURL)\b", model_request) is None,
+               "SessionModelRequest: `headers` and `baseURL` must stay mutable for request hooks")
     http_response = src.need_block(c, "plugin/src/promise/session.ts", "export interface SessionHttpResponse", (
         "readonly sessionID: Session.ID",
+        "readonly agent: Agent.ID",
+        "readonly model: Model.Ref",
         "readonly kind: SessionRequestKind",
         "request: Request",
         "response: Response",

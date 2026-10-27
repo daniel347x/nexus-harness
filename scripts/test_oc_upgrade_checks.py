@@ -279,6 +279,24 @@ def test_affinity_relocated_after_prepare_is_not_request_path_use(tmp_path):
     assert "inside named" in output
 
 
+@pytest.mark.parametrize("mutation", ["readonly-baseURL", "missing-response-agent", "missing-response-model"])
+def test_up10_checks_each_consumed_hook_shape_not_echoes_in_other_interfaces(tmp_path, mutation):
+    packages = copy_fixture(tmp_path / "candidate")
+    path = packages / "plugin/src/promise/session.ts"
+    text = path.read_text()
+    if mutation == "readonly-baseURL":
+        text = text.replace("  baseURL?: string", "  readonly baseURL?: string", 1)
+    else:
+        at = text.index("export interface SessionHttpResponse")
+        before, body = text[:at], text[at:]
+        field = "agent: Agent.ID" if mutation.endswith("agent") else "model: Model.Ref"
+        assert f"  readonly {field}" in body
+        text = before + body.replace(f"  readonly {field}", "", 1)
+    path.write_text(text)
+    output = run_checker(packages).stdout
+    assert row_marks(output)["UP-10"] == "❌", output
+
+
 # ───────────────────────────── SOURCE witnesses ─────────────────────────────
 
 @pytest.mark.parametrize(("rel", "old", "new", "uid"), [
