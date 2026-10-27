@@ -1471,7 +1471,7 @@ def _quick_model_problem(catalog, model_ref: dict) -> tuple[str, bool]:
 #   id=oc-seat@validate_quick_runtime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Quick launch preflight: retry cold/partial/failed catalog reads and explicit model mismatches with backoff; unresolved availability warns and keeps the requested model/thinking pinned for OpenCode to validate (never a fallback). Explicit disabled/unsupported/non-priority information still refuses; missing quick agents require restart (dry-run reports pending activation).,
+#   comment=Quick launch preflight: retry cold/partial/failed catalog reads and explicit model mismatches with backoff; unresolved availability warns and keeps the requested model/thinking pinned for OpenCode to validate (never a fallback). Explicit disabled/unsupported/non-priority information still refuses; a quick agent missing from four agent-list reads (backoff; a cold list can omit installed agents) requires restart (dry-run reports pending activation).,
 # ]
 def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run: bool = False) -> None:
     """Read-only admission shared by quick programs and fresh workers; unknown catalog state warns, never denies.
@@ -1496,7 +1496,21 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
     if agent is not None:
         if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent):
             raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")
-        installed = next((a for a in oc_get("/api/agent") if (a.get("id") or a.get("name")) == agent), None)
+        # A cold or partially filled agent list (the directory graph re-warming) can omit an installed agent:
+        # re-read with backoff before calling it missing.
+        installed, read_error = None, None
+        for delay in (0, 1, 2, 4):
+            if delay:
+                time.sleep(delay)
+            try:
+                installed = next((a for a in oc_get("/api/agent") if (a.get("id") or a.get("name")) == agent), None)
+                read_error = None
+            except Exception as e:  # noqa: BLE001 — a failed read is not evidence the agent is missing
+                installed, read_error = None, e
+            if installed is not None:
+                break
+        if installed is None and read_error is not None:
+            raise read_error
         if installed is None:
             message = f"{agent} is not installed; restart OpenCode through restart_oc_server.sh when all sessions are idle"
             if dry_run:
