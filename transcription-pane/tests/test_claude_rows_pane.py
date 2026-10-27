@@ -1054,10 +1054,10 @@ class RowsPaneTests(unittest.TestCase):
                 fails = ((state['failure'] == 'head' and method == 'rows' or
                           state['failure'] == 'witnesses' and method == 'row_witnesses') and
                          params.get('execution_id') == 'cc-'+bad)
-                # U10 reads health once for the inventory's list-window setting before
-                # the per-owner mirror probes; inject at the last OWNER, not that read.
+                # U10's window read comes first; row capabilities are now shared once
+                # per outer native page (eight owners), so fail the last PAGE's probe.
                 fails = fails or (state['failure'] == 'health' and method == 'health' and
-                                  state['health'] >= count + 1)
+                                  state['health'] >= (count - 1) // 8 + 2)
                 if fails:
                     state['failed'].append(method)
                     raise ReaderError(502, 'read-failure', 'synthetic owner rows failure')
@@ -1148,7 +1148,7 @@ class RowsPaneTests(unittest.TestCase):
                 self.assertTrue(visible[0]['title'].startswith('Native history boundary'))
                 self.assertEqual(state['failed'], [{'head':'rows', 'health':'health',
                     'witnesses':'row_witnesses'}[failure]])
-                self.assertEqual(sum(m == 'health' for m,p in calls), 10)  # one window + nine owner probes
+                self.assertEqual(sum(m == 'health' for m,p in calls), 3)  # one window + one per native page
                 self.assertEqual(sum(m == 'row_witnesses' for m,p in calls), 9 if failure == 'witnesses' else 8)
 
     def test_inventory_one_bad_owner_keeps_other_exact_mirror_hidden(self):

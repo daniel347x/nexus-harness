@@ -603,6 +603,13 @@ unique append may update earlier tool status/counts through reader-owned
 
 Viewport limits: 200 whole events / 16 MiB view accounting, 256 page checkpoints,
 pages ≤8 MiB/100 events, 12 s read deadline, no overlapping reads, 3–15 s transient backoff.
+When host health advertises `raw_frames`, page bodies, changed/late-label rows, child activity,
+Refine context and selected tool snapshots prefetch whole raw frames in byte-bounded batches
+(≤4 MiB per host call, with continuations until every requested frame is considered). The same
+renderer/parser and exact raw hash witnesses still read every body; nothing is cropped and whole
+Refine context is unchanged. Bytes live only for this reader operation. An older host is never sent
+the verb; a refusal, skipped large frame or incomplete hint uses the existing paged per-frame `raw`
+path, so the pane works before the host's next guarded restart too.
 The sidebar reads at most 1024 inventory pages per refresh.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
