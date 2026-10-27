@@ -667,6 +667,8 @@ class Supervisor:
             return
         sid = recovery['execution_id'][3:]
         record = self.host.state(sid)
+        if record.get('archived'):
+            return  # forget owns the remaining rows; never schedule a tombstone's recovery
         if record.get('role') == 'Manager':
             # Never run, even if scheduled before Dan's ruling (Manager-Session-208): cancel it at once, journaled,
             # not only when it falls due (a pending recovery would otherwise hold close/restart until then).
@@ -694,6 +696,8 @@ class Supervisor:
     async def execute(self, recovery):
         sid, rid = recovery['execution_id'][3:], recovery['recovery_id']
         record = self.host.state(sid)
+        if record.get('archived'):
+            return
         # Durable claim precedes ANY launch/write: restart cannot repeat an uncertain action.
         recovery['status'] = 'claimed'
         self.store.put('recoveries', sid, recovery, rid)
@@ -725,6 +729,8 @@ class Supervisor:
             self.incident(session.record, 'recovery_continue', 'inspect_then_continue', receipt['intent_cursor'],
                           [receipt['message_uuid']], {'recovery_id': rid, 'original_replay': False})
         except Exception as error:
+            if (self.store.get('sessions', sid) or {}).get('archived'):
+                return  # forget may have committed while auth yielded; do not recreate its journal
             recovery.update(status='blocked', failure=type(error).__name__)
             self.store.put('recoveries', sid, recovery, rid)
             session = self.host.sessions.get(sid)

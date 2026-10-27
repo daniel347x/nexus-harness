@@ -1,5 +1,7 @@
 """One native owner/writer; durable supervision, never an execution/silence deadline."""
 import asyncio
+from collections import deque
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -8,16 +10,17 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import struct
 import time
 import uuid
 
-from .store import Store, private_dir, private_file
+from .store import FORGET_TABLES, Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, user_origin
-from .settlement import RECONNECT_POLICY, native_turn_over
+from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page
 from .root_search import judge as judge_root_search
 
@@ -63,6 +66,14 @@ def native_id(value):
     if canonical != value:
         raise ValueError('use an exact canonical UUID or cc-UUID')
     return canonical
+
+
+def refuse_archived(record):
+    """One refusal for every way to resume or fork a forgotten conversation."""
+    archived = record.get('archived') if record else None
+    if archived:
+        date = datetime.fromtimestamp(archived['at'] / 1000, timezone.utc).isoformat(timespec='seconds')
+        raise ValueError(f"archived on {date}; its conversation is in 📦 History ({archived['key']})")
 
 
 LABEL_KEY = re.compile(r'[a-z][a-z0-9_]{0,63}')
@@ -310,13 +321,14 @@ def list_program(record):
 #   id=opc@list_view,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The host list's ONE window and its modes: by default the last two weeks (LIST_WINDOW_DAYS) plus anything live or busy; all or window_days widen it; the selectors execution_ids (by id) and programs (every member of those cores) and live (every record not ended) answer at any age instead; summary drops the bulky fields, socket narrows; the host's answer hook builds only the rows kept. Unknown parameters are ignored, so every caller still filters what it gets.,
+#   comment=The host list's ONE window and its modes: by default the last two weeks (LIST_WINDOW_DAYS) plus anything live or busy; a newly archived tombstone is visible for that window without changing its historical activity; all or window_days widen it; execution_ids and programs and live select at any age instead; summary drops bulky fields and socket narrows. Unknown parameters are ignored, so callers still filter.,
 # ]
 def list_view(records, params, now=None, answer=None):
     """``list``'s window and optional modes over the records it would return.
 
     By default only records whose most recent turn (:func:`list_recency`) is within ``LIST_WINDOW_DAYS``, plus every
-    live or busy one (:func:`list_kept_regardless_of_age`). ``all: true`` keeps every record; ``window_days`` (a
+    live or busy one (:func:`list_kept_regardless_of_age`). A tombstone's archive time also keeps it visible for
+    that window, without changing the conversation's activity timestamps. ``all: true`` keeps every record; ``window_days`` (a
     positive number) sets another window. Three selectors answer at any age instead of a window, together every
     record any of them names: ``execution_ids`` (list of cc-ids) exactly those; ``programs`` (list of program cores,
     ``CORE`` or ``[ap:CORE]``) every member of those programs (:func:`list_program`); ``live: true`` every record
@@ -340,7 +352,8 @@ def list_view(records, params, now=None, answer=None):
             days = LIST_WINDOW_DAYS
         cutoff = (time.time() if now is None else now) - days * 86400
         records = [r for r in records if list_kept_regardless_of_age(r)
-                   or (stamp := list_recency(r)) is None or stamp >= cutoff]
+                   or (stamp := list_recency(r)) is None or stamp >= cutoff
+                   or (r.get('archived') or {}).get('at', 0) >= cutoff * 1000]
     socket_handle = params.get('socket')
     if isinstance(socket_handle, str) and socket_handle.strip():
         core = _AP_CORE.search(socket_handle)
@@ -1712,6 +1725,14 @@ class Host:
         self.observer_publications = {}
         self.supervisor_task = None
         self.rows_backfill_task = None
+        self.forget_task = None
+        self.forget_queue = deque()
+        self.forget_job = None
+        self.forget_admitting = 0
+        self.forget_status, self.forget_current = 'idle', None
+        self.forget_rows_deleted = self.forget_done = self.forget_batches = 0
+        self.forget_failed = []
+        self.forget_max_transaction_ms = 0
         self.rows_unreadable = []
         self.rows_backfill_status = 'idle'
         # Set by the Supervisor only for a tick failure no single session explains; the next clean tick clears it.
@@ -1744,13 +1765,136 @@ class Host:
                 raise
 
     # @beacon[
+    #   id=opc@Host.forget,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Admit exact ended conversations using only owner_proved_gone: commit each exited/gone tombstone through Store.batch before queueing the single background deleter; unknown and already-archived ids are reported, never an eligibility policy or a bulk deletion on the request lane.,
+    # ]
+    async def forget(self, params):
+        """Answer with admissions, not deletion completion; no cap on requested IDs."""
+        if set(params) != {'execution_ids'} or not isinstance(params['execution_ids'], list):
+            raise ValueError('forget requires execution_ids (a list of exact IDs)')
+        ids = params['execution_ids']
+        if not all(isinstance(eid, str) for eid in ids):
+            raise ValueError('execution_ids must be a list of exact IDs')
+        sids = [native_id(eid) for eid in ids]  # validate the whole request before writing anything
+        accepted, skipped = [], []
+        job = self.forget_job
+        self.forget_admitting += 1
+        try:
+            for sid in sids:
+                eid = 'cc-' + sid
+                record = self.store.get('sessions', sid)
+                reason = ('unknown' if record is None else 'already-archived' if record.get('archived')
+                          else 'not-ended' if not owner_proved_gone(record) else None)
+                if reason:
+                    skipped.append({'id': eid, 'reason': reason})
+                    continue
+                record.update(state='exited', owner='gone', archived={
+                    'at': int(self.supervisor.clock() * 1000), 'key': 'claude:' + eid, 'by': 'forget'},
+                    forget_pending=True)
+                with self.store.batch():
+                    self.store.put('sessions', sid, record)
+                job = self.queue_forget(sid)
+                accepted.append(eid)
+                await asyncio.sleep(0)
+        finally:
+            self.forget_admitting -= 1
+        return {'job': job, 'accepted': accepted, 'skipped': skipped}
+
+    def queue_forget(self, sid):
+        """One worker, with further calls joining its queue; tombstones are its durable work list."""
+        if self.forget_task is None or self.forget_task.done():
+            self.forget_job = 'forget-' + uuid.uuid4().hex
+            self.forget_rows_deleted = self.forget_done = self.forget_batches = 0
+            self.forget_failed = []
+            self.forget_max_transaction_ms = 0
+            self.forget_status = 'running'
+            self.forget_task = asyncio.create_task(self.run_forgets())
+        if sid not in self.forget_queue and self.forget_current != 'cc-' + sid:
+            self.forget_queue.append(sid)
+        return self.forget_job
+
+    def forget_health(self):
+        """Progress is already in memory; health never counts the rows being deleted."""
+        return {'status': self.forget_status, 'queued': len(self.forget_queue), 'current': self.forget_current,
+                'rows_deleted': self.forget_rows_deleted, 'done': self.forget_done,
+                'failed': [dict(item) for item in self.forget_failed]}
+
+    def remove_forget_files(self, record):
+        """Run only in the executor: the complete run folder, transcript and native subagents."""
+        sid = record['native_uuid']
+        paths = [self.root / sid]
+        if record.get('native_transcript_path_expected'):
+            transcript = Path(record['native_transcript_path_expected'])
+            paths.extend((transcript, transcript.parent / sid))
+        for path in paths:
+            try:
+                if path.is_symlink() or not path.is_dir():
+                    path.unlink()
+                else:
+                    shutil.rmtree(path)
+            except FileNotFoundError:
+                pass  # already gone is success, including a restart after removing just some paths
+
+    # @beacon[
+    #   id=opc@Host.run_forgets,
+    #   slice_labels=opc-basic,opc-rows,
+    #   kind=ast,
+    #   comment=The single background forget worker: one measured exact-sid Store.batch then an asyncio yield, at most 2000 rows with an adaptive smaller budget after a slow commit; remove files in the executor only after all thirteen tables, then clear forget_pending in one committed record write. Failures keep the durable pending marker for restart.,
+    # ]
+    async def run_forgets(self):
+        """No transaction crosses a yield; cancellation leaves restart-safe pending work."""
+        try:
+            while self.forget_queue or self.forget_admitting:
+                if not self.forget_queue:
+                    await asyncio.sleep(0)
+                    continue
+                sid = self.forget_queue.popleft()
+                self.forget_current = 'cc-' + sid
+                try:
+                    limit = 2000
+                    for table in FORGET_TABLES:
+                        while True:
+                            deleted, elapsed = self.store.forget_batch(table, sid, limit)
+                            self.forget_rows_deleted += deleted
+                            self.forget_batches += 1
+                            self.forget_max_transaction_ms = max(self.forget_max_transaction_ms, elapsed)
+                            limit = min(2000, max(1, int(limit * min(2, 5 / max(elapsed, .01)))))
+                            await asyncio.sleep(0)
+                            if not deleted:
+                                break
+                    record = self.store.get('sessions', sid)
+                    await asyncio.get_running_loop().run_in_executor(None, self.remove_forget_files, record)
+                    record = self.store.get('sessions', sid)
+                    with self.store.batch():
+                        record.pop('forget_pending', None)
+                        self.store.put('sessions', sid, record)
+                    self.forget_done += 1
+                except Exception as error:
+                    self.forget_failed.append({'id': self.forget_current, 'error': type(error).__name__})
+                finally:
+                    self.forget_current = None
+                await asyncio.sleep(0)
+            self.forget_status = 'failed' if self.forget_failed else 'complete'
+        except asyncio.CancelledError:
+            self.forget_status = 'interrupted'
+            raise
+
+    def resume_forgets(self):
+        """Called only after bind: reconstruction itself never probes or writes a tombstone."""
+        for sid, record, _ in self.store.cached_sessions():
+            if record.get('archived') and record.get('forget_pending'):
+                self.queue_forget(sid)
+
+    # @beacon[
     #   id=opc@Host.backfill_rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Background convergence, live sessions first then newest logs: one 250-event page per batch with an await between; unreadable sessions stay queued while the walk continues, and an escaping task failure names failed status and error in health.,
+    #   comment=Background convergence, live sessions first then newest logs: one 250-event page per batch with an await between; recheck tombstones before each page so forget cannot be undone; unreadable sessions stay queued while the walk continues, and an escaping task failure names failed status and error in health.,
     # ]
     async def backfill_rows(self):
-        """Walk resumable pages once; an escaping failure ends as failed with a health error."""
+        """Walk resumable pages once, skipping tombstones even if forgotten during a yield."""
         try:
             self.rows_backfill_status = 'running'
             self.rows_backfill_error = None
@@ -1762,6 +1906,8 @@ class Host:
             for sid, _ in sessions:
                 backend = SqliteRows(self.store, sid)
                 while backend.data['status'] != 'complete':
+                    if (self.store.get('sessions', sid) or {}).get('archived'):
+                        break
                     try:
                         backend = backfill_rows_page(self.store, sid, backend)
                     except Exception:
@@ -1908,9 +2054,11 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Startup reconciliation of one stored record: PID/start witness and UUID lock decide ownership, unindexed bytes become gaps, durable named results settle absorbed inputs and closed-turn delivery evidence reports stale holds; uncertain claims never replay and a missing directory never resumes.,
+    #   comment=Startup reconciliation of one stored record: tombstones are skipped without probes or writes (forget_pending resumes after bind); otherwise PID/start witness and UUID lock decide ownership, unindexed bytes become gaps, durable named results settle absorbed inputs and closed-turn delivery evidence reports stale holds; uncertain claims never replay and a missing directory never resumes.,
     # ]
     def reconstruct(self, record):
+        if record.get('archived'):
+            return
         sid = record['native_uuid']
         alive = bool(record.get('process_witness') and witness(record['pid']) == record['process_witness'])
         missing = not (self.root / sid).is_dir()
@@ -2030,7 +2178,7 @@ class Host:
     #   id=opc@Host.fork_base,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=The base a fork starts from: a host-owned session in the fork's role and cwd (Claude Code finds the base's transcript by cwd) with a completed turn, its own turn closed now (fork_blockers), its stored snapshot present. A Manager base only through its own self-fork (oc_seat quick --fork-self): a worker fork, the binding of the Manager's live generation, its open turn admitted. Else a plain-words refusal.,
+    #   comment=The base a fork starts from: a host-owned non-archived session in the fork's role and cwd with a completed turn, its own turn closed now (fork_blockers), its stored snapshot present. A tombstone names its History key before any path probe. A Manager base only through its own self-fork: a worker fork, the binding of the Manager's live generation, its open turn admitted.,
     # ]
     def fork_base(self, fork_from, *, sid, cwd, role, self_binding=None):
         """The base record a fork of ``fork_from`` starts from (its live record when its process runs), or a refusal.
@@ -2039,13 +2187,15 @@ class Host:
         generation (CC_CONTEXT_BINDING, which only its own process tree holds), so the call provably comes from
         inside that Manager; the fork's role is ``worker``, never a second Manager. Its open turn is the
         conversation being copied, so it is admitted, and its transcript on disk stands for a completed turn.
-        A self-fork of anything but a Manager is refused: a fork never forks."""
+        A self-fork of anything but a Manager is refused: a fork never forks. A tombstone
+        names its archive instead of probing the removed snapshot."""
         base_sid = native_id(fork_from)
         if base_sid == sid:
             raise ValueError('a session cannot fork itself')
         stored = self.store.get('sessions', base_sid)
         if not stored:
             raise ValueError(f'fork_from cc-{base_sid}: no such host-owned session')
+        refuse_archived(stored)
         live = base_sid in self.sessions and self.sessions[base_sid].process.returncode is None
         base = self.sessions[base_sid].record if base_sid in self.sessions else stored
         manager = base.get('role') == 'Manager'
@@ -2083,7 +2233,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; one immutable selected account feeds auth preflight and launch and stamps every generation, while resumes/forks preserve stored prompt/config/cwd. fork_self_binding admits a Manager base for its own worker fork (fork_base). Every generation's initialize registers the root-search PreToolUse hook (INITIALIZE_HOOKS) and starts its witness (root_search_hook).,
+    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; resumes/forks refuse tombstones, rechecked after auth yields, and preserve stored prompt/config/cwd. One selected account feeds auth and launch. fork_self_binding admits a Manager base for its own worker fork. Every initialize registers INITIALIZE_HOOKS and starts root_search_hook's witness.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -2095,7 +2245,8 @@ class Host:
         may then be omitted (the base's is used); given, it must be the base's. ``fork_self_binding`` (the
         caller's CC_CONTEXT_BINDING) is a Manager forking itself into a worker from inside its own turn
         (``oc_seat quick --fork-self``; fork_base checks it); the fork carries the Manager's stored agent
-        definitions and request environment (build_launch)."""
+        definitions and request environment (build_launch). Tombstones are refused before
+        path probes and again after asynchronous auth, never resurrected by an in-flight resume."""
         from .launch import build_launch
         from .context import validate_target
         from .accounts import launch_gate, selected_account
@@ -2114,6 +2265,8 @@ class Host:
             raise ValueError('system_prompt required')
         async with self.launch_lock, launch_gate(self.root):
             old = self.store.get('sessions', sid)
+            if resume:
+                refuse_archived(old)
             if old and not resume:
                 raise RuntimeError('UUID already registered; explicit resume required')
             if resume and not old:
@@ -2171,6 +2324,10 @@ class Host:
                     labels = old.get('labels')
                 account = selected_account()
                 auth = await self.auth_check() if self.auth_check else await subscription_preflight(account)
+                if old:
+                    refuse_archived(self.store.get('sessions', sid))
+                if base:
+                    refuse_archived(self.store.get('sessions', base['native_uuid']))
                 generation = old['generation'] + 1 if old else 1
                 run_dir = private_dir(directory / f'g{generation:06d}')
                 # A fork (or a re-fork) is built from the stored snapshot: the base's, or its own unstarted one.
@@ -2293,7 +2450,8 @@ class Host:
                         session.start()
                     else:
                         self.sessions[sid].failed_storage(error)
-                if not isinstance(error, asyncio.CancelledError):
+                if (not isinstance(error, asyncio.CancelledError) and
+                        not (self.store.get('sessions', sid) or {}).get('archived')):
                     prior = self.store.get('sessions', sid) or {'native_uuid': sid, 'generation': 0,
                         'execution_id': 'cc-' + sid, 'state': 'launch_failed', 'owner': 'gone', 'initialized': False,
                         'role': role, 'parent': parent, 'owning_conductor': owning_conductor,
@@ -2305,6 +2463,7 @@ class Host:
 
     async def resume_snapshot(self, execution_id):
         old = self.state(execution_id)
+        refuse_archived(old)
         if not old.get('run_dir') or not (Path(old['run_dir']) / 'prompt.md').is_file():
             raise ValueError('its stored run directory is gone (pruned?), so this conversation cannot be resumed; '
                              'start a fresh session')
@@ -2343,13 +2502,14 @@ class Host:
     #   id=opc@Host.reconnect,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Idempotent exact-conversation transport restoration under the shared reconnect_blockers rule; a proved-gone owner's dead-generation markers and uncertain inputs are released with a logged incident, never replayed; a live owner is reused.,
+    #   comment=Idempotent exact-conversation transport restoration under the shared reconnect_blockers rule; a tombstone refuses with its History key before role or path checks; a proved-gone owner's dead-generation markers and uncertain inputs are released with a logged incident, never replayed; a live owner is reused.,
     # ]
     async def reconnect(self, *, execution_id, generation):
         sid = native_id(execution_id)
         lock = self.reconnect_locks.setdefault(sid, asyncio.Lock())
         async with lock:
             old = self.state(sid)
+            refuse_archived(old)
             if old.get('role') != 'Manager':
                 raise ValueError('pane reconnect is registered Manager-only')
             if type(generation) is not int or generation < 1 or generation > old['generation']:
@@ -2875,6 +3035,12 @@ class Host:
         return {'input': inputs[0] if inputs else None, 'outputs': outputs,
                 'available': bool(inputs or outputs), 'diagnostic_payload_is_model_facing': False}
 
+    # @beacon[
+    #   id=opc@Host.dispatch,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=One local verb branch per capability; health advertises forget and its six in-memory progress fields (no deletion row counts), while state/list keep answering committed tombstones from the ordinary store and record cache.,
+    # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(params, dict):
@@ -2892,7 +3058,8 @@ class Host:
                          'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                          'quota_pause', 'quota_checks', 'quota_check_control'],
+                           'quota_pause', 'quota_checks', 'quota_check_control', 'forget'],
+                    'forget': self.forget_health(),
                     'five_hour_recovery_check': 1,
                     'row_schema': 1, 'rows_backfill': self.rows_health(),
                     # `list` answers the last two weeks plus anything live or busy unless `all`/`window_days`.
@@ -2943,6 +3110,8 @@ class Host:
                     'pending_unit': {'seats': 'scripts/oc_claude.py core adapter (U1a); oc_seat wiring U1b+'}}
         if method == 'launch':
             return await self.launch(**params)
+        if method == 'forget':
+            return await self.forget(params)
         if method == 'quota_pause':
             return self.supervisor.quota_wake.arm(**params)
         if method == 'quota_checks':
@@ -3147,6 +3316,12 @@ class Host:
             except ConnectionError:
                 pass
 
+    # @beacon[
+    #   id=opc@Host.serve,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Bind the private socket before starting resumable background forget and row backfill beside supervision; shutdown cancels the worker without waiting for deletion, leaving forget_pending for the next start.,
+    # ]
     async def serve(self):
         private_dir(self.socket_path.parent)
         if len(os.fsencode(self.socket_path)) > 100:
@@ -3164,12 +3339,16 @@ class Host:
                 probe.close()
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
         self.socket_path.chmod(0o600)
+        self.resume_forgets()
         self.supervisor_task = asyncio.create_task(self.supervisor.run())
         self.rows_backfill_task = asyncio.create_task(self.backfill_rows())
         try:
             async with self.server:
                 await self.server.serve_forever()
         finally:
+            if self.forget_task:
+                self.forget_task.cancel()
+                await asyncio.gather(self.forget_task, return_exceptions=True)
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.
