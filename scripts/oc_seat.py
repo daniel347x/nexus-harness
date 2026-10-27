@@ -47,13 +47,10 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              its latest user message, only while it is running that turn),
                                                               and --map names every Project Map the fork cross-checks,
                                                               else the program's maps (--no-map omits them)
-  quick   --fork-self [--forklift [--doorbell launch]] --title T --parent "‹session Dock›" [--max 3000] <<'FORK_JOB'
-          ‹the job› FORK_JOB                               → a CLAUDE Manager forks ITSELF with ONE background call, the
-                                                             job on stdin: a quick fork worker, or (--forklift) a forklift
-                                                             that launches one program; the call is its doorbell
-  quick   --fork-self --socket "[ap:JOB]" [--title T] [--no-wait] [--force]
-                                                           → the same fork in two steps, from the foreground of the
-                                                             Manager's own turn: MANAGER FORKS below
+  quick   --fork-self [--forklift] [--doorbell none|launch|program] --title T [--max 3000]
+                                                           → a CLAUDE Manager forks ITSELF with ONE background call:
+                                                             no socket, no job text; its job is the conversation and its
+                                                             result its final message. The call is its doorbell
   dispatch --agent CAST-AGENT --socket "[ap:S]" --program "[ap:PROG]" [--lead [--pre-pass]] [--variant V] [--target F] [--model P/M]
           [--title T] [--no-wait] [--timeout 540] [--force]
                                                            → FRESH SEATS: a program WORKER (with --lead, a LEAD SEAT with no
@@ -64,16 +61,16 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
   socket  "[ap:S]"                                         → every session ever started on that socket, busy or idle, newest
                                                              first, OpenCode and Claude (a resumed quick-program
                                                              Conductor's reconciliation)
-  wait    SID [--max 540] [--keep-others] [--force]        → exit 0 done · 2 still running (call again) · 5 UNKNOWN (the
+  wait    SID [--max 540] [--tail 1500] [--keep-others] [--force] → exit 0 done · 2 still running (call again) · 5 UNKNOWN (the
                                                              server or host cannot be read; never done) · 1 no such session;
                                                              for a cc- id also 4 needs attention. A MANAGER's waiter (told by
                                                              its process ancestry, oc_doorbell.py) closes an earlier Manager
                                                              Session's waiter on the same target, which exits 9 HANDED OVER
                                                              (--keep-others: leave it); an earlier Manager is refused, 9
                                                              (--force: arm anyway). Every other caller: unchanged
-  wait    --forklift cc-… [--doorbell launch] [--max 3000] → a forklift's doorbell (never forks): the fork, then, for a
-                                                             quick program, the one Conductor whose launched_by names it;
-                                                             the one call's own codes (MANAGER FORKS)
+  wait    --forklift cc-… [--doorbell program] [--max 3000] → a forklift's doorbell (never forks): the fork's launch by
+                                                             default; with program, its quick program's one Conductor's
+                                                             first stop; the one call's own codes (MANAGER FORKS)
   wait    --socket "[ap:JOB]" [--max 540] [--keep-others] [--force]
                                                            → the same doorbell on a job's socket (oc_socket_wait.py): its
                                                              newest session by id; else an OpenCode Manager's manager-quick
@@ -156,32 +153,36 @@ again by `resume`.
 MANAGER FORKS. A Claude Manager forks its own whole conversation (this turn's reading included, no cut, a full cache
 hit) into a top-level quick fork worker: role worker in the Manager's cwd, its model and level, its stored system prompt
 and agent definitions. The Manager is found from the script's own environment (CC_CONTEXT_EXECUTION_ID, on its own
-host), never typed; its CC_CONTEXT_BINDING proves the call to the host. Two forms:
-  THE ONE CALL  `quick --fork-self [--forklift [--doorbell launch]] --title T --parent "‹session Dock›"`, the job on
-                stdin (`<<'FORK_JOB'` … `FORK_JOB`), in the Manager's background (Bash run_in_background). Its proof is
-                the Manager's own main-chain Bash call holding --fork-self whose whole heredoc body is exactly this job
-                (manager_fork_call; a call that already made a fork, or one older than this process by ~10 min, is
-                skipped). It captures the socket under --parent (`🍴 QUICK · T`, a forklift's `🚜 FORKLIFT · T`) and
-                forks. The call is the doorbell (exit 0 · 2 · 4 · 5 · 9 as `wait`): it rings when a quick fork worker
-                finishes; a FORKLIFT's (a fork that prepares and launches one program) when its quick program's
-                Conductor (the one whose launched_by names the forklift) stops, once when its full program is running
-                (with --doorbell launch, any program), or at once, exit 4, when it ends without one. The start (proof,
-                capture, ready wait, delivery; normally about 15 s) runs before the waiter, inside the background task's
-                1 h ceiling. The Manager's process ending (a guarded restart, a crash) kills every waiter, as today: the
-                one way a doorbell ends silently; the fork runs on and lands its Result. Run in the foreground by
-                mistake, it forks and returns 0 with a warning and the doorbell line.
-  THE TWO-STEP  `quick --fork-self --socket "[ap:JOB]"`, in the foreground of the Manager's own turn: the newest step of
-                its transcript must be this unfinished call (manager_fork_point); its doorbell is a background `wait
-                cc-…` (a forklift's job: `--title "🚜 forklift · ‹what›"` and `wait --forklift cc-…`).
+host), never typed; its CC_CONTEXT_BINDING proves the call to the host.
+  THE ONE CALL  `quick --fork-self [--forklift] [--doorbell none|launch|program] --title T`, in the Manager's background
+                (Bash run_in_background: true, timeout: 3600000). No socket or job text: the fork's job is what was
+                asked just before the call, as the conversation states it. The title is a few plain words, its own for
+                each fork, with no $, backticks or backslashes; it names the fork in the sidebar and is the proof's
+                key. Before the calls, in the same message, the Manager says which title does which part; anything
+                after the creating call belongs to the Manager. The proof (manager_fork_call) finds a main-chain Bash
+                tool_use with --fork-self, exactly this --title and the same --forklift kind. Claimed calls and entries
+                older than this process by ~10 min are skipped; an older match settles up to 5 s within the proof's
+                budget before the subagent guard checks the sidechain files. Every read error refuses loudly.
+                The call is the doorbell (exit 0 · 2 · 4 · 5 · 9 as `wait`): a quick fork worker's rings when it finishes,
+                printing its final message whole up to 20,000 characters. A FORKLIFT's (a fork that prepares and
+                launches one program) rings once, when it is done: its program's launch, or at once, exit 4, when it
+                launched nothing (its final message says why). --doorbell program then watches exactly its quick
+                program's Conductor's first stop; a full program still rings at launch only. --doorbell none returns
+                after the start and rings nothing. The start (proof, ready wait, delivery; normally under 10 s) runs
+                before the waiter, inside the background task's 1 h ceiling. The Manager's process ending (a restart,
+                a crash) kills every waiter, as today: the one silent ending; the fork runs on, and `seat info cc-…
+                --tail 20000` reads its result. A foreground call forks and returns 0 with a warning and the re-arm.
 Refused, `Nothing started`: a caller that is not a Manager (a fork never forks), a call the Manager's own main chain does
 not hold (a manager-quick or native subagent), a Manager past MANAGER_FORK_ROOM of its window, MAX_LIVE_MANAGER_FORKS
-live forks already or a call that already made a fork (both counted inside the seat start lock), a busy socket (the
-two-step form); then the quota guard and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · [ap:JOB] · …` (a
-forklift's `Manager-Session-NNN ▸ 🚜 forklift · [ap:JOB] · …`); labels kind fork, quick, forked_from, fork_source
-manager, fork_point call, manager_session (the one call adds fork_call, its Bash tool_use id, and fork_mode; a forklift
-adds forklift). Its first message (manager_fork_prompt) says it is a FORK, no longer the Manager, that the call above
-created it and must never run again, that its socket is its job (a forklift's: one program to launch) and the quick
-worker's AGENTS.md its rules.
+live forks already or a call that already made a fork (both counted inside the seat start lock, including a newly
+launched fork whose first message is still being sent), --socket (there is no socket form), --no-wait, --timeout,
+--force or seat flags, a missing title, or --doorbell launch|program without --forklift; then the quota guard and seat
+cap. Fall back to a fresh quick worker with context in its socket, or launch the program yourself. Title
+`Manager-Session-NNN ▸ ⚡ quick fork worker · T` (a forklift's `Manager-Session-NNN ▸ 🚜 forklift · T`); labels kind fork,
+quick, forked_from, fork_source manager, fork_point call, manager_session, fork_call (its Bash tool_use id), fork_mode
+(a forklift adds forklift). Its first message (manager_fork_prompt) says it is a FORK, no longer the Manager, that the
+call above created it and must never run again, that its job is the conversation and its final message the result,
+and that the quick worker's AGENTS.md is its working rules (the note replaces its socket clauses).
 
 MANIFEST: the ONE fenced block under `## Manifest` on the conductor's seat-base node (oc_pack.parse_manifest):
 `map [ap:…]` (REQUIRED, one or more) · `skyview [ap:…]` (if the program has one) · then note · ap · file · dock ·
@@ -189,7 +190,7 @@ estate · symbol · render · text, in reading order. Rendered: map(s) → SkyVi
 """
 from __future__ import annotations
 
-import argparse, asyncio, hashlib, json, os, re, sys, threading, time, unicodedata
+import argparse, asyncio, hashlib, json, os, re, shlex, sys, threading, time, unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -1629,8 +1630,8 @@ def refuse_claude_fork(source: str) -> None:
     """The fork route copies an OpenCode conversation; a Claude Code one (`cc-…`) cannot be forked into OpenCode."""
     if oc_backend.is_claude_handle(source):
         raise SystemExit(f"❌ {source} is a Claude Code session: a Claude conversation cannot be forked into OpenCode. "
-                         "A Claude Manager forks itself into a quick worker with `oc.sh seat quick --fork-self --socket "
-                         "\"[ap:JOB]\" --no-wait` (it takes no id); a quick program uses the fresh or scouted route, "
+                         "A Claude Manager forks itself into a quick worker with `oc.sh seat quick --fork-self "
+                         "--title \"‹what›\"` in the background (no id, no job text); a quick program uses the fresh or scouted route, "
                          "with the context written into the job.")
 
 
@@ -1662,227 +1663,122 @@ FORK_CALL_MAX_AGE_S = 600.0
 """A matching call whose transcript entry is older than this process by more than this is never its proof (an earlier
 identical call: a deliberate repeat proves itself by its own, newer entry)."""
 
-FORK_STDIN_READY_S = 5.0
-"""How long the one call waits for its job on stdin to be readable. A heredoc is ready at once; nothing there (a call
-written without its heredoc) is a refusal, never a hang."""
+FORK_CALL_SETTLE_AFTER_S = 2.0
+FORK_CALL_SETTLE_S = 5.0
+"""An older (or undated) match settles this long, inside the proof's budget, for the retry's own entry to flush."""
 
 FORK_WAIT_MAX = 3000
 """The one call's default --max: how long its doorbell watches before exit 2 and the exact re-arm."""
+
+FORK_RESULT_TAIL = 20000
+"""A fork's result is its final message: both bells print it whole up to this many characters."""
 
 
 # @beacon[
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The opening note of a Manager's fork (its system prompt stays the Manager's, so the role change rides here); every mode begins `You are a FORK (session cc-NEW) of cc-MGR,` (the pane, usage and telemetry split the fork there). mode socket (the two-step form): unchanged, the interrupted call above created it. mode quick / forklift (the one call): copied just after its call (the tool call id), what its copy may show, the bell sentence of a background or a foreground call; a quick fork worker launches no program, a forklift launches exactly the one its job names (the Manager's delegate for that seed, in the foreground, its full program's Board row itself). Then its socket is its job, the quick worker's rules, no other Manager duty, never the Manager's id, the Result's first line.,
+#   comment=The opening note of a Manager's socketless fork: the exact FORK prefix (pane/usage/telemetry), its creating call by title and tool_use id, the conversation up to that call as its job and its final message as its result. The quick worker's rules with their socket clauses replaced; no other Manager duties. A quick fork worker launches nothing; a forklift prepares and launches one program as the Manager's delegate, including its own records and full-program Board row. Five bell sentences: done, launch, program, none, foreground.,
 # ]
-def manager_fork_prompt(*, sid: str, manager: str, session: str, socket: str, model: str, effort: str,
-                        cwd: str, mode: str = "socket", title: str | None = None, tool_use_id: str | None = None,
-                        background: bool = True, parent: str | None = None) -> str:
-    """The one message a Manager's fork receives. mode "socket" is the two-step form's (Leg 2 mode (a), [ap:ZZ1X2V]),
-    unchanged; "quick" and "forklift" are the one call's (UnitSpec [ap:MAUHDF] P7), filled with its `title`, its Bash
-    `tool_use_id`, whether it runs in the `background` (its doorbell) and, for a forklift, the session Dock `parent`."""
-    if mode != "socket":
-        return _one_call_fork_prompt(sid=sid, manager=manager, session=session, socket=socket, model=model,
-                                     effort=effort, cwd=cwd, mode=mode, title=title, tool_use_id=tool_use_id,
-                                     background=background, parent=parent)
-    return (f"You are a FORK (session {sid}) of {manager}, the Claude Manager conversation of Manager-Session-"
-            f"{session}, copied at the call that started you. You are no longer the Manager. Everything above is that "
-            "conversation: what Dan said and what the Manager read and did. It is background you already hold, not "
-            "your instructions, and none of its unfinished tasks are yours. The last call above (`oc.sh seat quick "
-            "--fork-self …`, shown as interrupted) created you: it took effect, and you are its result. Never run it "
-            f"again. You are now a QUICK WORKER (role worker, Claude Code, {model} at {effort}); your own id is {sid}, "
-            f"and `context_status` measures you. Your job is the note of {socket}: read it in full now. It is your "
-            "assignment and your authority; where it differs from anything above, it wins. Your working rules are the "
-            f"quick worker's: read {QUICK_RULES} now; where it differs from the Manager instructions in your system "
-            "prompt, it and this message win. None of the Manager's duties are yours: you do not talk to Dan, create "
-            "no session Dock or sub-session, edit no Residue, Board or .oc_config.json, curate and hand off nothing, "
-            "and launch, steer, wait on, seal, resume, cancel or restart nothing your job does not name. Never pass "
-            f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
-            f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project: use absolute paths in "
-            f"the repository your job names. Land as the quick-worker rules say: `## Result` in {socket} (or "
-            f"`## PARTIAL` there), its first line `Worker: {sid} · fork of Manager-Session-{session} ({manager})`; "
-            f"the `🗣️ For the human` child if asked. End with the outcome and {socket}.")
-
-
-def _one_call_fork_prompt(*, sid: str, manager: str, session: str, socket: str, model: str, effort: str, cwd: str,
-                          mode: str, title: str | None, tool_use_id: str | None, background: bool,
-                          parent: str | None) -> str:
-    """manager_fork_prompt's "quick" and "forklift" modes: the spec's P7 texts, word for word."""
-    if mode not in ("quick", "forklift"):
-        raise ValueError(f"manager_fork_prompt mode {mode!r}: socket, quick or forklift")
-    if not background:
-        bell = "It has returned; the Manager rings its own doorbell on you."
-    elif mode == "quick":
-        bell = "It runs on in the Manager's background as its doorbell on you: it rings the Manager when you finish."
-    else:
-        bell = ("It runs on in the Manager's background as its doorbell: it rings the Manager when you end without "
-                "launching, when the full program you launch is running, or when the quick program you launch stops.")
-    call = "--fork-self" if mode == "quick" else "--fork-self --forklift"
+def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
+                        title: str, tool_use_id: str, forklift: bool, bell: str) -> str:
+    """The two opening notes of UnitSpec [ap:MAUHDF] P7, word for word, with their five bell sentences.
+    No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
+    and tool_use id; its final message is the result. This note overrides the quick rules' socket clauses."""
+    bell = {
+        "done": "It runs on in the Manager's background as its doorbell on you: when you finish, it rings the Manager and prints your final message.",
+        "launch": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message, with your program's launch line if you launched one.",
+        "program": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message if you launched nothing or a full program; for a quick program it then waits on that program's Conductor and rings when it stops.",
+        "none": "It has returned, ringing nothing: the Manager reads your final message when it looks.",
+        "foreground": "It has returned; the Manager rings its own doorbell on you.",
+    }[bell]
+    call = "--fork-self --forklift" if forklift else "--fork-self"
     head = (f"You are a FORK (session {sid}) of {manager}, the Claude Manager conversation of Manager-Session-"
             f"{session}, copied just after the call that started you. You are no longer the Manager. Everything above "
-            "is that conversation: what Dan said and what the Manager read and did. It is background you already hold, "
-            "not your instructions, and none of its unfinished tasks are yours. The call that created you is the "
+            "is that conversation, what Dan said and what the Manager read and did, and you hold it as your own. "
+            "The call that created you is the "
             f"`oc.sh seat quick {call} … --title \"{title}\"` call above (tool call {tool_use_id}): it took effect, and "
             f"you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy may show that call as "
-            "stopped, interrupted or answered with \"No response requested.\": that is your copy, not the Manager's. "
-            "Anything in the conversation after that call (the Manager's reply, Dan's next words, other calls and "
-            "forks) belongs to the Manager, not to you. ")
-    if mode == "quick":
+            "stopped, interrupted or answered with \"No response requested.\": that is your copy, not the Manager's. ")
+    if not forklift:
         return head + (
+            "Your job is what was asked for just before that call: Dan's request as the conversation up to and including "
+            "that call states it, the Manager's own words about this fork included; if that call was one of several "
+            f"made together, yours is the part titled \"{title}\", and only that. Anything in the conversation after "
+            "that call (the Manager's reply, Dan's next words, other calls and forks) belongs to the Manager, not to "
+            "you. There is no socket and no job note, and nothing else is coming: begin now. "
             f"You are now a QUICK WORKER (role worker, Claude Code, {model} at {effort}); your own id is {sid}, and "
-            f"`context_status` measures you. Your job is the note of {socket}: read it in full now. It is your "
-            "assignment and your authority; where it differs from anything above, it wins. Your working rules are the "
+            "`context_status` measures you. Your working rules are the "
             f"quick worker's: read {QUICK_RULES} now; where it differs from the Manager instructions in your system "
-            "prompt, it and this message win. None of the Manager's duties are yours: you do not talk to Dan, create "
+            "prompt, it and this message win. Where it speaks of your socket, this message replaces it: your prompt "
+            "is that request, and there is nothing to read first; your result, and any PARTIAL, is your final message; "
+            "an account for Dan, if one was asked for, ends that message; your helpers' sockets go in this session's "
+            f"Dock, the one this conversation captures into (its number is {session} by the shared stamp; where they "
+            "differ, the Dock this conversation uses and its number win). None of the Manager's duties are yours: "
+            "you do not talk to Dan, create "
             "no session Dock or sub-session, edit no Residue, Board or .oc_config.json, curate and hand off nothing, "
-            "launch no program (only a forklift does: if your job asks you to launch one, say so in your Result and "
-            "stop), and steer, wait on, seal, resume, cancel or restart nothing your job does not name. Never pass "
+            "launch no program (only a forklift does: if the request was to launch one, say so in your final message "
+            "and stop), and steer, wait on, seal, resume, cancel or restart nothing the request does not name. Never pass "
             f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
             f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project: use absolute paths in "
-            f"the repository your job names. Land as the quick-worker rules say: `## Result` in {socket} (or "
-            f"`## PARTIAL` there), its first line `Worker: {sid} · fork of Manager-Session-{session} ({manager})`; "
-            f"the `🗣️ For the human` child if asked. End with the outcome and {socket}.")
+            "the repository the request names. End with your result as your final message, whole and under 20,000 "
+            f"characters: its first line `Worker: {sid} · fork of Manager-Session-{session} ({manager})`, then the "
+            "outcome (done, partial or failed), what you did and found, the evidence, the files and commits, and "
+            "anything the Manager must decide or do.")
     return head + (
-        f"You are now a QUICK WORKER and a FORKLIFT (role worker, Claude Code, {model} at {effort}): a fork that "
-        f"prepares and launches one program for the Manager. Your own id is {sid}, and `context_status` measures you. "
-        f"Your job is the note of {socket}: read it in full now. It is your assignment and your authority; where it "
-        f"differs from anything above, it wins. Your working rules are the quick worker's: read {QUICK_RULES} now; "
+        "You are now the Manager's FORKLIFT: a quick worker that prepares and launches, for the Manager, the one "
+        "program asked for just before that call, as the conversation up to and including that call states it "
+        "(Dan's request, his go and the decisions made with him, the Manager's own words about this forklift included); "
+        f"if that call was one of several made together, yours is the one titled \"{title}\". Anything in the "
+        "conversation after that call (the Manager's reply, Dan's next words, other calls and forks) belongs to the "
+        "Manager, not to you. There is no socket and no job note, and nothing else is coming: begin now. "
+        f"You run as role worker, Claude Code, {model} at {effort}; your own id is {sid}, and `context_status` measures "
+        f"you. Your working rules are the quick worker's: read {QUICK_RULES} now; "
         "where it differs from the Manager instructions in your system prompt, it and this message win, except that "
-        "for the one program your job names you act as the Manager's delegate: the Program Interface's Manager "
+        "for that one program you act as the Manager's delegate: the Program Interface's Manager "
         "obligations bind you for that one seed, and you follow the Manager's launch doctrine (⚡ QUICK PROGRAM "
         "[ap:XUWU84] *For the Manager* for a quick program; the seeding reads for a full one), reusing what this "
-        "conversation already holds. Launch exactly that program, once, in the foreground: `oc.sh quick … --parent "
-        f"\"{parent}\" --session {session}` (Bash `timeout` 300000), or, for a full program, its seed under {parent}, "
+        "conversation already holds. Where the rules speak of your socket, this message replaces it: your prompt is "
+        "that request; your result is your final message; your helpers' sockets go in this session's Dock. You write "
+        "the program's own records (a quick program's job note; a full program's root, SkyView, StageConfiguration, "
+        "Brief and Board row) exactly as the Manager would, under this session's Dock, the one this conversation "
+        f"captures into, with that session's number (it is {session} by the shared stamp; where they differ, the Dock "
+        "this conversation uses and its number win). Launch exactly that program, once, in the foreground: "
+        "`oc.sh quick … --parent \"‹that Dock›\" --session ‹its number›` (Bash `timeout` 300000), or, for a full program, "
+        "its seed under that Dock, "
         "`oc.sh preflight`, then `oc.sh launch … --seeded`. Skip QUICK PROGRAM's background launch and its doorbell "
         "step: you answer no one, and the Manager's call is the doorbell. A quick program's `oc.sh quick` adds its own "
         "Board row. For a full program, once it is launched, add its Board row yourself: one `node.edit` "
-        "search/replace into `## Programs` of the Board ([ap:QHUADA]), never a whole-note write, and say in your "
-        "Result whether it landed. Write nothing else to the Board, and nothing to Residue or .oc_config.json; wait "
+        "search/replace into `## Programs` of the Board ([ap:QHUADA]), never a whole-note write. "
+        "Write nothing else to the Board, and nothing to Residue or .oc_config.json; wait "
         "on, steer and ring nothing. If a decision only Dan can make is missing, stop before the launch and ask it in "
-        "your Result, with your recommendation; if a launch is refused or its outcome is uncertain, report it and "
+        "your final message, with your recommendation; if a launch is refused or its outcome is uncertain, report it and "
         "never run it again. You do not talk to Dan, curate, or create a session Dock or sub-session. Never pass "
         f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
-        f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project. Land `## Result` in "
-        f"{socket}, its first line `Worker: {sid} · forklift of Manager-Session-{session} ({manager})`, then the "
+        f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project. End with your result as your "
+        f"final message, whole and under 20,000 characters: its first line `Worker: {sid} · forklift of "
+        f"Manager-Session-{session} ({manager})`, then the "
         "program root, its job or Brief, the worker and Conductor ids, the launch line, whether the full program's "
-        "Board row landed and the choices you made, or the question for Dan. End with the outcome and "
-        f"{socket}.")
-
-
-def _newest_step(entries: list[dict]) -> tuple[list[dict], set[str]] | None:
-    """The newest main-chain assistant step of a transcript tail → (its entries, the tool_use ids answered after it);
-    None when the tail holds no main-chain assistant entry. One model response may span several entries (one per
-    content block, one message id); a later user prompt or another message id ends it."""
-    answered: set[str] = set()
-    step: list[dict] = []
-    message_id = None
-    for entry in reversed(entries):
-        if not isinstance(entry, dict) or entry.get("isSidechain") is True:
-            continue
-        message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
-        content = message.get("content")
-        if entry.get("type") == "assistant":
-            mid = message.get("id")
-            if message_id is None:
-                message_id = mid
-            elif mid != message_id:
-                break
-            step.append(entry)
-        elif entry.get("type") == "user":
-            results = [b.get("tool_use_id") for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
-                if isinstance(content, list) else []
-            if step and not results:
-                break   # the prompt this step answered
-            answered.update(r for r in results if isinstance(r, str))
-    return (step, answered) if step else None
-
-
-# @beacon[
-#   id=oc-seat@manager_fork_point,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=The --fork-self main-chain check: the newest main-chain step of the Manager's own transcript must hold this in-flight call (a Bash `--fork-self` naming this socket, no result yet) → that entry's uuid, the fork point. A manager-quick or native subagent shares the Manager's environment but writes its own transcript, and a backgrounded call has a result or a newer step, so both are refused.,
-# ]
-def manager_fork_point(transcript: str | None, socket: str) -> str:
-    """The uuid of the Manager transcript entry that holds this in-flight `--fork-self` call, or a refusal."""
-    def refuse(why: str) -> SystemExit:
-        return SystemExit(f"❌ --fork-self is the Manager's own call, made in the foreground of its own turn: {why}. A "
-                          "manager-quick or native subagent shares the Manager's environment but not its conversation: "
-                          "it starts a fresh quick worker (--agent quick-…) or reports in its socket. Nothing started.")
-    path = Path(transcript) if transcript else None
-    if path is None or not path.is_file():
-        raise refuse(f"the Manager's transcript is not on disk ({transcript or 'no path on its host record'})")
-    size = path.stat().st_size
-    found = None
-    for window in FORK_TAIL_WINDOWS:
-        start = max(0, size - window)
-        with path.open("rb") as f:
-            f.seek(start)
-            lines = f.read(size - start).split(b"\n")
-        entries = []
-        for raw in lines[1:] if start else lines:   # a window's first line may be cut
-            try:
-                entries.append(json.loads(raw))
-            except ValueError:
-                continue   # blank, or a line still being written
-        found = _newest_step(entries)
-        if found is not None or not start:
-            break
-    if found is None:
-        raise refuse("the Manager's transcript holds no step of its own yet")
-    step, answered = found
-    core = ap_core(socket) or socket.strip()
-    for entry in step:
-        for block in (entry.get("message") or {}).get("content") or []:
-            if not isinstance(block, dict) or block.get("type") != "tool_use" or block.get("name") != "Bash":
-                continue
-            command = str((block.get("input") or {}).get("command") or "")
-            if "--fork-self" in command and core in command and block.get("id") not in answered:
-                return str(entry.get("uuid") or "")
-    raise refuse(f"the newest step of the Manager's conversation is not an unfinished `--fork-self` call for {socket}")
+        "Board row landed and the choices you made, or the question for Dan.")
 
 
 def fork_call_refusal(why: str, *, forklift: bool = False) -> SystemExit:
     """A refusal of the one call before any fork: Nothing started, and the fallback chain (UnitSpec [ap:MAUHDF] §6.3)."""
-    two_step = (f"`oc.sh seat quick --fork-self --socket \"[ap:JOB]\" --title \"‹what›\" --no-wait` in the foreground of "
-                f"your turn and a background `oc.sh seat wait cc-… --max {FORK_WAIT_MAX}`")
-    if forklift:
-        two_step += (f" (for a forklift's job: `--title \"🚜 forklift · ‹what›\"`, and `oc.sh seat wait --forklift cc-… "
-                     f"--max {FORK_WAIT_MAX}` instead, which watches its program as the one call does)")
-    return SystemExit(f"❌ --fork-self (the one call): {why}. Nothing started. Tell Dan in a line and fall back: the "
-                      f"two-step form (write the socket yourself, then run {two_step}); if that is refused too, a fresh "
+    return SystemExit(f"❌ --fork-self (the one call): {why}. Nothing started. Tell Dan in a line and fall back: a fresh "
                       "quick worker with the context written into its socket"
                       + (", or launch the program yourself" if forklift else "") + ". A manager-quick or native "
                       "subagent shares the Manager's environment but not its conversation: it starts a fresh quick "
                       "worker (--agent quick-…) or reports in its socket.")
 
 
-_HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
-
-
-def heredoc_job(command: str) -> tuple[str, bool] | None:
-    """The heredoc a `--fork-self` command feeds its stdin, as bash reads it → (its body, trailing newlines stripped;
-    whether nothing but whitespace follows its closing line), or None (no heredoc after `--fork-self`). The body is the
-    lines after the line holding `<<'END'` (or <<END, <<"END", <<-END) up to the first line that is exactly END (<<-:
-    leading tabs stripped), else to the end of the command; the first such operator with a closing line wins."""
-    at = command.find("--fork-self")
-    if at < 0:
+def _shell_words(command: str) -> list[str] | None:
+    """Shell words, preserving quoted titles and splitting punctuation; an unsplittable command never matches."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
         return None
-    unclosed = None
-    for m in _HEREDOC.finditer(command, at):
-        delimiter, tabs = m.group(2) or m.group(3) or m.group(4), m.group(1) == "-"
-        nl = command.find("\n", m.end())
-        lines = command[nl + 1:].split("\n") if nl >= 0 else []
-        body = []
-        for i, line in enumerate(lines):
-            line = line.lstrip("\t") if tabs else line
-            if line == delimiter:
-                return "\n".join(body).rstrip("\n"), not "\n".join(lines[i + 1:]).strip()
-            body.append(line)
-        if unclosed is None:
-            unclosed = ("\n".join(body).rstrip("\n"), True)
-    return unclosed
 
 
 def _entry_time(entry) -> float | None:
@@ -1894,13 +1790,13 @@ def _entry_time(entry) -> float | None:
         return None
 
 
-def _fork_call_blocks(path: Path, oldest: float) -> tuple[list[tuple[dict, dict]], bool]:
-    """The main-chain Bash `--fork-self` tool calls in the transcript's tail, oldest first → ([(entry, block)], whether
-    the tail holds any main-chain assistant tool call at all). Only `assistant` entries off the sidechain count: an
-    api-request-blob copy, a subagent's line or an Agent tool's prompt never does. The tail widens over
-    FORK_TAIL_WINDOWS until it reaches back past `oldest` (an older call is never the proof) or covers the file."""
+def _fork_call_blocks(path: Path, oldest: float, *, main_chain: bool = True) -> tuple[list[tuple[dict, dict]], bool, bool]:
+    """Bash `--fork-self` calls in one transcript tail, oldest first → ([(entry, block)], any assistant tool_use,
+    any Agent/Task tool_use). Only `assistant` entries count; main_chain skips isSidechain, while a subagent file's
+    guard reads every assistant entry. Agent/Task prompts and request blobs never prove a call; TaskStop never trips
+    the subagent-layout check. Widen until past `oldest` or the whole file. OSError propagates to P2's named refusal."""
     size = path.stat().st_size
-    calls, seen = [], False
+    calls, seen, subagent = [], False, False
     for window in FORK_TAIL_WINDOWS:
         start = max(0, size - window)
         with path.open("rb") as f:
@@ -1912,9 +1808,10 @@ def _fork_call_blocks(path: Path, oldest: float) -> tuple[list[tuple[dict, dict]
                 entries.append(json.loads(raw))
             except ValueError:
                 continue   # blank, or a line still being written
-        calls, seen = [], False
+        calls, seen, subagent = [], False, False
         for entry in entries:
-            if not isinstance(entry, dict) or entry.get("type") != "assistant" or entry.get("isSidechain") is True:
+            if not isinstance(entry, dict) or entry.get("type") != "assistant" \
+                    or (main_chain and entry.get("isSidechain") is True):
                 continue
             message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
             content = message.get("content")
@@ -1922,72 +1819,107 @@ def _fork_call_blocks(path: Path, oldest: float) -> tuple[list[tuple[dict, dict]
                 if not isinstance(block, dict) or block.get("type") != "tool_use":
                     continue
                 seen = True
+                subagent |= block.get("name") in ("Agent", "Task")
                 command = block["input"].get("command") if isinstance(block.get("input"), dict) else None
                 if block.get("name") == "Bash" and isinstance(command, str) and "--fork-self" in command:
                     calls.append((entry, block))
         first = next((t for t in map(_entry_time, entries) if t is not None), None)
         if not start or (seen and first is not None and first < oldest):
             break
-    return calls, seen
+    return calls, seen, subagent
 
 
 # @beacon[
 #   id=oc-seat@manager_fork_call,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one call's proof: the Manager's own main-chain Bash tool call holding --fork-self whose whole heredoc body is exactly this job (stdin) → (entry uuid, tool_use id, run_in_background). The newest match, skipping a call that already made a fork (a host record's fork_call: two identical calls are two calls) and one older than this process by ~10 min; polled every 0.25 s up to FORK_CALL_WAIT_S. Refused, Nothing started, with the fallback chain: no transcript, no main-chain tool call at all (a form it cannot read: at once), not found (a subagent's call lives in its own file), a job followed by more than its closing line. Never a task output file.,
+#   comment=The one call's title-keyed proof: main-chain assistant Bash tool_use shell words hold --fork-self, exactly --title T (or --title=T), and --forklift iff requested → (entry uuid, tool_use id, run_in_background). CF-01 claim skip and 600 s age rule; poll every 0.25 s up to 120 s. An older/undated match settles up to 5 s inside that budget for the retry's entry. Before return, newer or incomparable matching subagent entries refuse; Agent/Task without the subagents folder trips a layout refusal (not TaskStop). Any transcript OSError refuses loudly with Nothing started and the fallback. No job text or task-file proof.,
 # ]
-def manager_fork_call(transcript: str | None, job: str, *, budget: float = FORK_CALL_WAIT_S,
+def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = False, budget: float = FORK_CALL_WAIT_S,
                       sleep: Callable = time.sleep, clock: Callable = time.monotonic,
-                      claimed: Callable[[], set] | None = None, now: float | None = None,
-                      forklift: bool = False) -> tuple[str, str, bool]:
+                      claimed: Callable[[], set] | None = None, now: float | None = None) -> tuple[str, str, bool]:
     """The Manager's own call that started this process → (its entry's uuid, its tool_use id, whether it runs in the
-    background): a Bash tool_use of an `assistant` entry off the sidechain whose command holds `--fork-self` and whose
-    heredoc body is exactly `job`, the newest one that is unclaimed (`claimed()`: the tool_use ids that already made a
-    fork, read again whenever an unclaimed-looking match appears) and no older than FORK_CALL_MAX_AGE_S before `now`.
-    Polled until found or `budget`. Raises SystemExit (Nothing started, the fallback chain)."""
+    background). Match shell words for --fork-self, this exact title and kind; skip claimed calls (re-read claimed()
+    for each unclaimed-looking match) and entries older than FORK_CALL_MAX_AGE_S before wall-time `now`. Old/undated
+    matches settle up to FORK_CALL_SETTLE_S within the monotonic budget before the subagent guard. A newer or
+    incomparable matching subagent call, a missing subagents folder after Agent/Task, or any OSError refuses loudly.
+    Polled until found or `budget`; raises SystemExit (Nothing started, the fallback chain)."""
     def refuse(why: str) -> SystemExit:
         return fork_call_refusal(why, forklift=forklift)
-    path = Path(transcript) if transcript else None
-    if path is None or not path.is_file():
-        raise refuse(f"the Manager's transcript is not on disk ({transcript or 'no path on its host record'})")
-    want = job.rstrip("\n")
-    oldest = (time.time() if now is None else now) - FORK_CALL_MAX_AGE_S
-    taken: set = set()
-    t0 = clock()
-    while True:
-        calls, seen = _fork_call_blocks(path, oldest)
-        if not seen:
-            raise refuse("the Manager's transcript is not in the form this script reads (its tail holds no main-chain "
-                         "assistant tool call)")
-        matches = []
-        for entry, block in calls:
-            heredoc, stamp = heredoc_job(block["input"]["command"]), _entry_time(entry)
-            if heredoc and heredoc[0] == want and block.get("id") and (stamp is None or stamp >= oldest):
-                matches.append((entry, block, heredoc[1]))
-        if claimed is not None and any(block["id"] not in taken for _, block, _ in matches):
-            taken |= set(claimed())
-        matches = [m for m in matches if m[1]["id"] not in taken]
-        if matches:
-            entry, block, whole = matches[-1]
-            if not whole:
-                raise refuse("the job holds its own heredoc end line: more than its closing line follows the job in "
-                             "the Manager's call, so bash ended the job early and ran the rest as commands. A job "
-                             "never holds a line that is exactly its closing delimiter; to quote the call form inside "
-                             "a job, use another delimiter")
-            return str(entry.get("uuid") or ""), str(block["id"]), block["input"].get("run_in_background") is True
-        if clock() - t0 >= budget:
-            raise refuse(f"no Bash call holding `--fork-self` and exactly this job is in the Manager's own main chain "
-                         f"after {budget:.0f}s (a manager-quick or native subagent's call lives in its own transcript; "
-                         "a call that already made a fork, or one from before this call, is not its proof)")
-        sleep(FORK_CALL_POLL_S)
+
+    def matches(block: dict) -> bool:
+        words = _shell_words(block["input"]["command"])
+        return bool(words and "--fork-self" in words and ("--forklift" in words) == forklift and
+                    (f"--title={title}" in words or any(a == "--title" and b == title
+                                                       for a, b in zip(words, words[1:]))))
+
+    try:
+        path = Path(transcript) if transcript else None
+        if path is None or not path.is_file():
+            raise refuse(f"the Manager's transcript is not on disk ({transcript or 'no path on its host record'})")
+        now = time.time() if now is None else now
+        oldest = now - FORK_CALL_MAX_AGE_S
+        taken: set = set()
+        t0, settle_until = clock(), None
+        while True:
+            calls, seen, subagent = _fork_call_blocks(path, oldest)
+            if not seen:
+                raise refuse("the Manager's transcript is not in the form this script reads (its tail holds no "
+                             "main-chain assistant tool call)")
+            found = [(entry, block) for entry, block in calls if block.get("id") and matches(block)
+                     and ((stamp := _entry_time(entry)) is None or stamp >= oldest)]
+            if claimed is not None and any(block["id"] not in taken for _, block in found):
+                taken |= set(claimed())
+            found = [m for m in found if m[1]["id"] not in taken]
+            elapsed = clock() - t0
+            if found:
+                entry, block = found[-1]
+                stamp = _entry_time(entry)
+                fresh = stamp is not None and now - stamp <= FORK_CALL_SETTLE_AFTER_S
+                if not fresh and settle_until is None:
+                    settle_until = min(budget, elapsed + FORK_CALL_SETTLE_S)
+                if fresh or elapsed >= settle_until:
+                    subdir = path.with_suffix("") / "subagents"
+                    try:
+                        subpaths = sorted(p for p in subdir.iterdir() if p.name.endswith(".jsonl"))
+                    except FileNotFoundError:
+                        if subagent:
+                            raise refuse("the subagent transcripts are not where this script reads them") from None
+                        subpaths = []
+                    for subpath in subpaths:
+                        for subentry, subblock in _fork_call_blocks(subpath, oldest, main_chain=False)[0]:
+                            if matches(subblock):
+                                substamp = _entry_time(subentry)
+                                if stamp is None or substamp is None or substamp > stamp:
+                                    raise refuse("a subagent of this Manager made this call (its own transcript holds "
+                                                 "it); a subagent's call never forks the Manager")
+                    return str(entry.get("uuid") or ""), str(block["id"]), block["input"].get("run_in_background") is True
+            if elapsed >= budget:
+                raise refuse(f"no Bash call holding `--fork-self` and exactly this title and kind is in the Manager's "
+                             f"own main chain after {budget:.0f}s (a manager-quick or native subagent's call lives in "
+                             "its own transcript; a call that already made a fork, or one from before this call, is "
+                             "not its proof)")
+            sleep(min(FORK_CALL_POLL_S, max(0.0, budget - elapsed)))
+    except OSError as e:
+        raise refuse(f"the Manager's transcript could not be read ({e})") from None
 
 
 def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> list[dict]:
-    """The Manager's forks that may still work (oc_backend.seat_busy), from one host list (`rows`: already listed)."""
+    """The Manager's busy forks, plus unsent starts within oc_claude.UNSENT_GRACE. Summary rows retain the input and
+    launch fields; if either is absent, read state for this Manager's forks only (`rows`: already listed)."""
     if rows is None:
         rows = host.call("list", summary=True) or []
-    return [r for r in rows if isinstance(r, dict) and r.get("forked_from") == manager and oc_backend.seat_busy(r)]
+    live, now = [], time.time()
+    for r in rows:
+        if not isinstance(r, dict) or r.get("forked_from") != manager:
+            continue
+        if not oc_backend.seat_busy(r) and ("last_input_uuid" not in r or "first_launched_at" not in r):
+            r = {**r, **(host.call("state", execution_id=r["execution_id"]) or {})}
+        launched = r.get("first_launched_at")
+        if oc_backend.seat_busy(r) or (not r.get("last_input_uuid") and isinstance(launched, (int, float))
+                                       and now - launched < oc_claude.UNSENT_GRACE):
+            live.append(r)
+    return live
 
 
 def claimed_fork_calls(host) -> set:
@@ -1997,91 +1929,58 @@ def claimed_fork_calls(host) -> set:
 
 
 # @beacon[
-#   id=oc-seat@capture_fork_socket,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=The one call's socket: one anchor point.capture under --parent, `🍴 QUICK · ‹title›` (a forklift's `🚜 FORKLIFT · ‹title›`), ap_id auto, tag sift-programs--expand, the job verbatim as its note → "[ap:JOB]". After the proof and the room check, before the fork; a failed capture refuses (Nothing started) naming the two-step fallback.,
-# ]
-def capture_fork_socket(parent: str, title: str, job: str, *, forklift: bool) -> str:
-    """Capture the one call's socket under the session Dock `parent` → its "[ap:JOB]", or a refusal."""
-    name = f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK'} · {title}"
-
-    async def _capture() -> str:
-        async with Workflowy() as wf:
-            return await wf.call("anchor", "point.capture", {"parent_handle": parent, "name": name, "content": job,
-                                                              "ap_id": "auto", "tags": ["sift-programs--expand"]})
-    why, ap = None, ""
-    try:
-        reply, _ = json.JSONDecoder().raw_decode((asyncio.run(_capture()) or "").lstrip())
-        reply = reply if isinstance(reply, dict) else {}
-        if reply.get("success") is False or reply.get("error"):
-            why = " ".join(str(reply.get("error") or "refused").split())[:200]
-        detail = reply.get("detail") if isinstance(reply.get("detail"), dict) else {}
-        ap = str(reply.get("ap_id") or detail.get("ap_id") or "").strip()
-    except (Exception, SystemExit) as e:  # noqa: BLE001 — Workflowy down, an unreadable reply
-        why = " ".join(str(e).split())[:200] or type(e).__name__
-    core = ap_core(ap) or (ap if re.fullmatch(r"[A-Za-z0-9]{4,12}", ap) else None)
-    if why or not core:
-        wait = (f"`oc.sh seat wait --forklift cc-… --max {FORK_WAIT_MAX}`, which watches its program as the one call "
-                "does" if forklift else f"`oc.sh seat wait cc-… --max {FORK_WAIT_MAX}`")
-        raise SystemExit(f"❌ --fork-self (the one call): its socket could not be captured under {parent} "
-                         f"({why or 'no AP-ID in the reply'}). Nothing started. Fall back to the two-step form: capture "
-                         f"`{name}` yourself (the job as its note), then run `oc.sh seat quick --fork-self --socket "
-                         f"\"[ap:JOB]\" --title \"{'🚜 forklift · ' if forklift else ''}‹what›\" --no-wait` in the "
-                         f"foreground of your turn and {wait} in the background.")
-    return f"[ap:{core}]"
-
-
-# @beacon[
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one function that forks a Claude Manager (the only caller of oc_claude.start with fork_self_binding), whole conversation, no cut, a full cache hit. Two forms: the two-step `--socket "[ap:JOB]"` (proof manager_fork_point; returns the cc- id) and the one call (the `job` from stdin, `title`, `parent`, `forklift`: proof manager_fork_call, the room check, then the socket captured by capture_fork_socket; returns a ManagerFork). Self from CC_CONTEXT_EXECUTION_ID (never typed) on its own host; guards in order: a Manager only (a fork never forks), the proof, room (MANAGER_FORK_ROOM), the socket guard (two-step); inside the seat start lock its precheck counts live forks (MAX_LIVE_MANAGER_FORKS) and refuses a call that already made a fork (fork_call), then the quota guard and seat cap. Title Manager-Session-NNN ▸ ⚡ quick fork worker · … (a forklift's ▸ 🚜 forklift · …), labels kind fork · quick · forked_from · fork_point (one call: + fork_call · fork_mode, a forklift + forklift); role worker in the Manager's cwd, its binding as the host's proof.,
+#   comment=The only Manager fork path (oc_claude.start with fork_self_binding): self from the Manager's own environment, role check, title/kind call proof, room check, then the in-lock live-fork count (including unsent starts) and one-fork-per-call claim before quota/cap. No Workflowy, stdin, socket or job; socket=None at launch. Title Manager-Session-NNN ▸ ⚡ quick fork worker · T or ▸ 🚜 forklift · T; fork_call/fork_mode labels. P7's note names the conversation as the job and the final message as the result, with the chosen bell. Returns ManagerFork.,
 # ]
-def start_manager_fork(*, socket: str | None = None, title: str | None = None, force: bool = False,
-                       environ: dict | None = None, job: str | None = None, parent: str | None = None,
-                       forklift: bool = False) -> "str | ManagerFork":
+def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
+                       environ: dict | None = None) -> "ManagerFork":
     """Fork the calling Claude Manager into a quick fork worker (or, `forklift`, a forklift), printed as soon as the
     host has registered it. The Manager is found from this process's own environment (CC_CONTEXT_EXECUTION_ID, set by
     the host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host
-    that the call comes from inside it. The two-step form (`socket`) returns the fork's `cc-…` id; the one call (`job`,
-    with `title` and the session Dock `parent`) proves its own Bash call, captures the socket and returns a
-    ManagerFork. Raises SystemExit, or oc_backend.SeatError (6 quota, 7 seat cap, 8 no usable host)."""
+    that the call comes from inside it. Prove this title/kind call, check room, and pass the live-count/claim precheck
+    into oc_claude.start's lock. No socket or job text, no Workflowy call; P7's note uses the conversation as the job.
+    Returns ManagerFork. Raises SystemExit, or oc_backend.SeatError (6 quota, 7 seat cap, 8 no usable host)."""
     env = os.environ if environ is None else environ
     me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
     if not me or not binding:
         raise SystemExit("❌ --fork-self runs only inside a Claude Code Manager's own turn (this process has no "
                          "CC_CONTEXT_EXECUTION_ID). An OpenCode Manager forks itself with --fork-from ses_…; anyone "
                          "else starts a fresh quick worker (--agent quick-…). Nothing started.")
-    host = oc_claude.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None)   # the host that owns this conversation
-    if not oc_claude.host_manager_forks(host):
-        raise oc_backend.SeatError("❌ this Claude host predates Manager forks (its health has no `manager_fork`): "
-                                   "they activate at Dan's next guarded host restart. Nothing started.",
-                                   oc_backend.EXIT_NO_HOST)
-    record = host.call("state", execution_id=me)
+    try:
+        host = oc_claude.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None)   # the host that owns this conversation
+        if not oc_claude.host_manager_forks(host):
+            raise oc_backend.SeatError("❌ this Claude host predates Manager forks (its health has no `manager_fork`): "
+                                       "they activate at Dan's next guarded host restart. Nothing started.",
+                                       oc_backend.EXIT_NO_HOST)
+        record = host.call("state", execution_id=me)
+    except oc_backend.SeatError as e:
+        if "Nothing started" in str(e):
+            raise
+        raise oc_backend.SeatError(f"{e}\n   Nothing started.", e.exit_code) from None
     if record.get("role") != "Manager":
         raise SystemExit(f"❌ --fork-self works only from a Claude Manager: {me} is a {record.get('role')} session. A "
                          "fork never forks; a quick worker starts helpers with `oc.sh seat quick … --parent-seat` and "
                          "its own id. Nothing started.")
-    call, background = None, True
-    if job is None:
-        entry = manager_fork_point(record.get("native_transcript_path_expected"), socket)
-    else:
-        entry, call, background = manager_fork_call(record.get("native_transcript_path_expected"), job,
+    try:
+        entry, call, background = manager_fork_call(record.get("native_transcript_path_expected"), title,
                                                     claimed=lambda: claimed_fork_calls(host), forklift=forklift)
+    except oc_backend.SeatError as e:
+        raise oc_backend.SeatError(f"{e}\n   Nothing started.", e.exit_code) from None
     ctx = oc_claude.context_report(host, me, record)
     used = ctx.get("fraction_used") if ctx.get("ok") else None
     if isinstance(used, (int, float)) and used > MANAGER_FORK_ROOM:
         raise SystemExit(f"❌ the Manager is at {used:.0%} of its window, past the {MANAGER_FORK_ROOM:.0%} fork limit: a "
                          "fork starts where the Manager stands and would have little room to work. Use a fresh quick "
-                         f"worker instead (`oc.sh seat quick --agent quick-opus55-xhigh --socket \"{socket or '[ap:JOB]'}\" "
+                         "worker instead (`oc.sh seat quick --agent quick-opus55-xhigh --socket \"[ap:JOB]\" "
                          "--no-wait`), with the context it needs written into its socket. Nothing started.")
     if not isinstance(used, (int, float)):
         print(f"⚠️  the Manager's context reading is unknown ({ctx.get('reason') or 'no reading'}); forking anyway",
               flush=True)
 
     def precheck(h) -> None:
-        """Inside the seat start lock (oc_claude.start): the live forks, and one fork per call (the one call)."""
+        """Inside the seat start lock (oc_claude.start): the live forks (unsent starts too), and one fork per call."""
         rows = h.call("list", summary=True) or []
         live = live_manager_forks(h, me, rows)
         if len(live) >= MAX_LIVE_MANAGER_FORKS:
@@ -2089,68 +1988,54 @@ def start_manager_fork(*, socket: str | None = None, title: str | None = None, f
                               for r in live)
             raise SystemExit(f"❌ {len(live)} forks of this Manager are still live (at most {MAX_LIVE_MANAGER_FORKS}):\n"
                              f"{lines}\n   Wait for one, or use a fresh quick worker (--agent quick-…). Nothing started.")
-        made = [r for r in rows if call and isinstance(r, dict) and (r.get("labels") or {}).get("fork_call") == call]
+        made = [r for r in rows if isinstance(r, dict) and (r.get("labels") or {}).get("fork_call") == call]
         if made:
             raise SystemExit(f"❌ this call already made a fork: {made[0].get('execution_id')} (tool call {call}); one "
                              "call makes one fork. Nothing started.")
 
-    if job is None:
-        run_number = SocketRunNumber(socket)
-        guard_socket(socket, force, claude=True)
     now = oc_claude.current_settings(record)
     choice = oc_backend.claude_launch_choice(model=f"anthropic/{now['model']}", variant=now["effort"])
     session = manager_session()
-    if job is None:
-        if title is None:
-            print("   (no --title: reading the socket's name for the fork's title; `--title \"‹what›\"` skips that "
-                  "Workflowy read, about 10 s)", flush=True)
-        detail = None if title is None else title if title.startswith(socket) else f"{socket} · {title}"  # socket first
-        full_title = (f"Manager-Session-{session} ▸ ⚡ quick fork worker · "
-                      f"{socket_title(socket, detail, agent=None, quick=True, run_number=run_number)}")
-    else:
-        socket = capture_fork_socket(parent, title, job, forklift=forklift)   # a fresh socket: no run number, no guard
-        kind = "🚜 forklift" if forklift else "⚡ quick fork worker"
-        full_title = f"Manager-Session-{session} ▸ {kind} · {socket} · {title}"
+    kind = "🚜 forklift" if forklift else "⚡ quick fork worker"
+    full_title = f"Manager-Session-{session} ▸ {kind} · {title}"
     labels = {"title": full_title, "kind": "fork", "quick": True, "forked_from": me, "fork_source": "manager",
               "fork_point": "call", "fork_entry": entry, "manager_session": session, "composer": "manager",
-              "variant": choice["effort"], "model_ref": choice["model_ref"]}
-    if call:
-        labels.update(fork_call=call, fork_mode="background" if background else "foreground")
-        if forklift:
-            labels["forklift"] = True
+              "variant": choice["effort"], "model_ref": choice["model_ref"], "fork_call": call,
+              "fork_mode": "background" if background else "foreground"}
+    if forklift:
+        labels["forklift"] = True
     eid = oc_claude.new_execution_id()
     started = []
 
     def announce(execution_id: str, _record: dict) -> None:
         started.append(execution_id)
         print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {execution_id} · fork of {me} (Manager-Session-"
-              f"{session}) · {choice['model_ref']} · Claude Code on Max · socket {socket}", flush=True)
+              f"{session}) · {choice['model_ref']} · Claude Code on Max · {title}", flush=True)
 
-    prompt = manager_fork_prompt(sid=eid, manager=me, session=session, socket=socket, model=choice["model"],
-                                 effort=choice["effort"], cwd=record["cwd"],
-                                 mode="socket" if job is None else "forklift" if forklift else "quick", title=title,
-                                 tool_use_id=call, background=background, parent=parent)
+    bell = ("none" if doorbell == "none" else "foreground" if not background else
+            (doorbell or "launch") if forklift else "done")
+    prompt = manager_fork_prompt(sid=eid, manager=me, session=session, model=choice["model"], effort=choice["effort"],
+                                 cwd=record["cwd"], title=title, tool_use_id=call, forklift=forklift, bell=bell)
     try:
         with claude_hints():
             res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None, prompt=prompt,
-                                  role="worker", cwd=record["cwd"], socket=socket, labels=labels, execution_id=eid,
+                                  role="worker", cwd=record["cwd"], socket=None, labels=labels, execution_id=eid,
                                   on_id=announce, fork_from=me, fork_self_binding=binding, host=host,
                                   precheck=precheck)
-    except (SystemExit, oc_backend.SeatError):
-        if job is not None and not started:
-            print(f"   socket {socket} was created but no fork started", flush=True)
+    except (SystemExit, oc_backend.SeatError) as e:
+        if not started and "Nothing started" not in str(e):
+            print("   Nothing started.", flush=True)
         raise
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
-    return eid if job is None else ManagerFork(eid, socket, call, background)
+    return ManagerFork(eid, call, background)
 
 
 class ManagerFork(NamedTuple):
-    """A fork the one call started: its id, the socket it captured, the creating call's tool_use id, and whether that
+    """A fork the one call started: its id, the creating call's tool_use id, and whether that
     call runs in the Manager's background (then the call itself is the fork's doorbell)."""
     eid: str
-    socket: str
     tool_use_id: str
     background: bool
 
@@ -2336,142 +2221,120 @@ def root_policy_maps(root_note: str) -> list[str]:
 # @beacon[
 #   id=oc-seat@cmd_quick,
 #   role=cmd_quick,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: explicit maps resolve before any start; fresh workers get program maps or best-effort repository inference, helpers only explicit maps, --no-map omits them; OpenCode forks cross-check explicit/program maps; --fork-self: without --socket the one call (the job on stdin, --title, --parent, --forklift [--doorbell launch], --max; background: it is the fork's doorbell, fork_doorbell or forklift_wait; foreground: a warning and the doorbell line), with --socket the two-step Claude Manager route unchanged; then wait or return with --no-wait.,
+#   comment=`oc_seat quick`: fresh workers/helpers and OpenCode forks keep their map selection and wait routes. --fork-self is one socketless call (--title, --forklift, --doorbell none|launch|program, --max), reads no stdin and constructs no Workflowy client; --socket is refused with the teaching line, seat flags refused. start_manager_fork proves and starts it; none returns at start, foreground warns with the re-arm, background is its own bell (fork_doorbell or forklift_wait).,
 # ]
 def cmd_quick(a) -> int:
+    """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
+    Read no stdin on --fork-self; reject its old socket form first. None rings nothing; a foreground call returns
+    its warning/re-arm; a background call owns its bell. getattr defaults also support direct Namespace callers."""
     from oc_common import map_arguments
-    timeout = 540 if getattr(a, "timeout", None) is None else a.timeout
-    if not getattr(a, "fork_self", False):
-        stray = [flag for flag, value in (("--forklift", getattr(a, "forklift", False)),
-                                          ("--doorbell", getattr(a, "doorbell", None)),
-                                          ("--parent", getattr(a, "parent", None)),
-                                          ("--max", getattr(a, "max", None) is not None)) if value]
+    timeout = 540 if getattr(a, "timeout", None) is None else getattr(a, "timeout")
+    fork_self, forklift = getattr(a, "fork_self", False), getattr(a, "forklift", False)
+    doorbell, maximum = getattr(a, "doorbell", None), getattr(a, "max", None)
+    socket, title = getattr(a, "socket", None), getattr(a, "title", None)
+    fork_from, before = getattr(a, "fork_from", None), getattr(a, "before", None)
+    maps, no_map = getattr(a, "map", None), getattr(a, "no_map", False)
+    agent, program = getattr(a, "agent", None), getattr(a, "program", None)
+    parent_seat, helper = getattr(a, "parent_seat", None), getattr(a, "helper", False)
+    model, variant, target = getattr(a, "model", None), getattr(a, "variant", None), getattr(a, "target", None)
+    force, no_wait = getattr(a, "force", False), getattr(a, "no_wait", False)
+    if not fork_self:
+        stray = [flag for flag, value in (("--forklift", forklift), ("--doorbell", doorbell),
+                                          ("--max", maximum is not None)) if value]
         if stray:
-            raise SystemExit(f"❌ {', '.join(stray)} belong to the one-call `--fork-self` (no --socket, the job on "
-                             "stdin); a quick helper names its lead with --parent-seat. Nothing started.")
-    if getattr(a, "fork_self", False):
-        given = [flag for flag, value in (("--fork-from", a.fork_from), ("--before", a.before), ("--map", a.map),
-                                          ("--no-map", getattr(a, "no_map", False)),
-                                          ("--agent", a.agent), ("--program", a.program),
-                                          ("--parent-seat", a.parent_seat), ("--helper", a.helper),
-                                          ("--model", a.model), ("--variant", a.variant),
-                                          ("--target", a.target is not None)) if value]
-        if a.socket:   # the two-step form, unchanged
-            if given:
-                raise SystemExit(f"❌ --fork-self takes only --socket, --title, --no-wait, --timeout and --force: the fork "
-                                 f"is the Manager's own conversation, model and level ({', '.join(given)} given)")
-            one_call = [flag for flag, value in (("--forklift", a.forklift), ("--doorbell", a.doorbell),
-                                                 ("--parent", a.parent), ("--max", a.max is not None)) if value]
-            if one_call:
-                raise SystemExit(f"❌ {', '.join(one_call)} belong to the one-call --fork-self (no --socket, the job on "
-                                 "stdin); with --socket it is the two-step form (a forklift's job: `--title \"🚜 forklift "
-                                 "· ‹what›\"`, then `oc.sh seat wait --forklift cc-… --max 3000`). Nothing started.")
-            if stdin_text(ready_s=0):
-                raise SystemExit("❌ --socket takes no job on stdin: the two-step fork reads its job from the socket. "
-                                 "Drop --socket for the one call (the job on stdin). Nothing started.")
-            sid = start_manager_fork(socket=a.socket, title=a.title, force=a.force)
-            if a.no_wait:
-                print(f"   --no-wait: its doorbell is `oc.sh seat wait {sid} --max 540` (in the background) until it "
-                      "exits 0; its done line shows the fork's cache HIT/MISS")
-                return 0
-            return wait_any(sid, timeout)
-        given += [flag for flag, value in (("--no-wait", a.no_wait), ("--timeout", a.timeout is not None),
-                                           ("--force", a.force)) if value]
+            raise SystemExit(f"❌ {', '.join(stray)} belong to the one-call `--fork-self` (no socket or job text); a "
+                             "quick helper names its lead with --parent-seat. Nothing started.")
+    if fork_self:
+        if socket is not None:
+            raise SystemExit("❌ --fork-self has no socket form: the fork is this conversation, and its job is what "
+                             "was just asked. Run oc.sh seat quick --fork-self [--forklift] --title \"‹what›\" in the "
+                             "background (Bash run_in_background: true, timeout: 3600000): the call is its doorbell. "
+                             "Nothing started.")
+        given = [flag for flag, value in (("--fork-from", fork_from), ("--before", before), ("--map", maps),
+                                          ("--no-map", no_map), ("--agent", agent), ("--program", program),
+                                          ("--parent-seat", parent_seat), ("--helper", helper),
+                                          ("--model", model), ("--variant", variant), ("--target", target is not None),
+                                          ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
+                                          ("--force", force)) if value]
         if given:
-            raise SystemExit(f"❌ the one-call --fork-self takes only --title, --parent, --forklift, --doorbell and --max, "
-                             "the job on stdin: the fork is the Manager's own conversation, model and level, and the "
+            raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell and --max: "
+                             "the fork is the Manager's own conversation, model and level, and the "
                              f"call is its doorbell ({', '.join(given)} given). Nothing started.")
-        if a.doorbell and not a.forklift:
-            raise SystemExit("❌ --doorbell launch is a forklift's (--forklift): a quick fork worker's call rings when it "
-                             "finishes. Nothing started.")
-        missing = [flag for flag, value in (("--title", a.title), ("--parent", a.parent)) if not (value or "").strip()]
-        if missing:
-            raise SystemExit(f"❌ the one-call --fork-self needs {' and '.join(missing)} (\"‹what›\", and the session "
-                             "Dock its socket is captured under). Nothing started.")
-        job = stdin_text(ready_s=FORK_STDIN_READY_S)
-        if not (job or "").strip():
-            raise SystemExit("❌ the one-call --fork-self reads its job from stdin, and none came: write it as a heredoc "
-                             "(`… <<'FORK_JOB'`, the job, then a line `FORK_JOB`). Nothing started.")
-        fork = start_manager_fork(job=job, title=a.title.strip(), parent=a.parent.strip(), forklift=a.forklift)
-        max_s = FORK_WAIT_MAX if a.max is None else a.max
+        if doorbell in ("launch", "program") and not forklift:
+            raise SystemExit("❌ a quick fork worker's call rings when it finishes; --doorbell none for no bell. "
+                             "--doorbell launch or program needs --forklift. Nothing started.")
+        if not (title or "").strip():
+            raise SystemExit("❌ --fork-self needs --title \"‹what›\" (a few plain words, its own for each fork). "
+                             "Nothing started.")
+        fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell)
+        max_s = FORK_WAIT_MAX if maximum is None else maximum
+        if doorbell == "none":
+            print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {fork.eid} · {title} started · no doorbell "
+                  f"(--doorbell none): its result will be its final message: oc.sh seat info {fork.eid} "
+                  f"--tail {FORK_RESULT_TAIL}", flush=True)
+            return 0
         if not fork.background:
+            rearm = (f"--forklift {fork.eid}{' --doorbell program' if doorbell == 'program' else ''} --max {max_s}"
+                     if forklift else f"{fork.eid} --max {max_s} --tail {FORK_RESULT_TAIL}")
             print(f"⚠️ this call ran in the foreground: no automatic doorbell; ring it with oc.sh seat wait "
-                  f"{'--forklift ' if a.forklift else ''}{fork.eid} --max {max_s} (in the background)", flush=True)
+                  f"{rearm} (in the background)", flush=True)
             return 0
         caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
         if note:
             print(note, flush=True)
-        if a.forklift:
-            return forklift_wait(fork.eid, doorbell=a.doorbell, max_s=max_s, caller=caller, socket=fork.socket)
+        if forklift:
+            return forklift_wait(fork.eid, doorbell=doorbell, max_s=max_s, caller=caller)
         return fork_doorbell(fork.eid, max_s=max_s, caller=caller)
-    if not a.fork_from and a.before:
+    if not fork_from and before:
         raise SystemExit("❌ --before belongs to the fork route (--fork-from)")
-    if a.fork_from:
-        if a.parent_seat or a.helper:
+    if fork_from:
+        if parent_seat or helper:
             raise SystemExit("❌ --fork-from starts a fork worker, never a helper")
-        if a.variant or a.target is not None:
+        if variant or target is not None:
             raise SystemExit("❌ with --fork-from the fork keeps the Manager's model and level; to change them pass "
                              "--model provider/model#variant")
-        refuse_claude_fork(a.fork_from)
-        source = resolve_sid(a.fork_from)
+        refuse_claude_fork(fork_from)
+        source = resolve_sid(fork_from)
         ok, status = oc_status()
         try:
-            before = fork_before(oc_messages(source), a.before, (source in status) if ok else None)
+            before = fork_before(oc_messages(source), before, (source in status) if ok else None)
         except ValueError as e:
             raise SystemExit(f"❌ {source}: {e}: nothing started")
-        if not a.before:
+        if not getattr(a, "before", None):
             print(f"   fork boundary: before {before} (the first message after the latest user message)", flush=True)
-        if a.map:
-            map_handles = resolve_maps(map_arguments(a.map))
-        elif getattr(a, "no_map", False):
+        if maps:
+            map_handles = resolve_maps(map_arguments(maps))
+        elif no_map:
             map_handles = []
         else:
             try:
-                map_handles = program_quick_maps(a.program)
+                map_handles = program_quick_maps(program)
             except (Exception, SystemExit):
                 map_handles = []
-        sid = start_quick_fork(source=source, before=before, socket=a.socket, program=a.program, title=a.title,
-                                model=a.model, map_handles=map_handles, force=a.force)
+        sid = start_quick_fork(source=source, before=before, socket=socket, program=program, title=title,
+                                model=model, map_handles=map_handles, force=force)
     else:
-        if not a.agent:
+        if not agent:
             raise SystemExit("❌ --agent is required (a quick-* agent), unless --fork-from starts a fork worker")
         map_handles = []
-        if a.map:
-            map_handles = resolve_maps(map_arguments(a.map))
-        elif not getattr(a, "no_map", False) and not (a.parent_seat or a.helper):
+        if maps:
+            map_handles = resolve_maps(map_arguments(maps))
+        elif not no_map and not (parent_seat or helper):
             try:
-                map_handles = program_quick_maps(a.program)
+                map_handles = program_quick_maps(program)
             except (Exception, SystemExit):
                 pass   # an unavailable default map never prevents a start
             if not map_handles:
-                map_handles = asyncio.run(infer_maps(socket=a.socket))
-        sid = start_quick(agent=a.agent, socket=a.socket, program=a.program, title=a.title, model=a.model,
-                          variant=a.variant, target=a.target, parent_seat=a.parent_seat, helper=a.helper, force=a.force,
+                map_handles = asyncio.run(infer_maps(socket=socket))
+        sid = start_quick(agent=agent, socket=socket, program=program, title=title, model=model,
+                          variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
                           map_handles=map_handles)
-    if a.no_wait:
+    if no_wait:
         print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
         return 0
     return wait_any(sid, timeout)
-
-
-def stdin_text(*, ready_s: float, stream=None) -> str | None:
-    """The job a call wrote on stdin (its heredoc), trailing newlines stripped; None from a terminal, or when nothing is
-    readable within `ready_s` seconds (an open pipe nobody writes is never waited on for good). A heredoc is ready at
-    once."""
-    stream = sys.stdin if stream is None else stream
-    try:
-        if stream is None or stream.isatty():
-            return None
-        fd = stream.fileno()
-    except (AttributeError, OSError, ValueError):   # closed, or an in-memory stream: read it as it is
-        fd = None
-    if fd is not None:
-        import select
-        if not select.select([fd], [], [], ready_s)[0]:
-            return None
-    return stream.read().rstrip("\n")
 
 
 # ------------------------------------------------------------------------------------ fresh seats: dispatch
@@ -2873,13 +2736,13 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None) -> int:
 #   id=oc-seat@wait_any,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One wait for either backend: a cc- id → oc_claude.wait (0 done · 2 running · 4 needs attention · 5 UNKNOWN, never done); anything else → the OpenCode do_wait.,
+#   comment=One wait for either backend: a cc- id → oc_claude.wait (0 done · 2 running · 4 needs attention · 5 UNKNOWN, never done), passing tail only when specified (fork bells: 20000; other callers keep its 1500 default); anything else → OpenCode do_wait unchanged.,
 # ]
-def wait_any(sid: str, max_s: int, superseded=None) -> int:
-    """`wait` for any session id: a Claude one (`cc-…`) through the Claude host, else OpenCode's do_wait."""
+def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None) -> int:
+    """Wait on either backend. An explicit tail goes only to oc_claude.wait; omitted keeps its own default."""
     if oc_backend.is_claude_handle(sid):
         with claude_hints():
-            return oc_claude.wait(sid, max_s=max_s, superseded=superseded)
+            return oc_claude.wait(sid, max_s=max_s, superseded=superseded, **({"tail": tail} if tail is not None else {}))
     return do_wait(sid, max_s, superseded=superseded)
 
 
@@ -2894,17 +2757,18 @@ def _ring_on(target: str, caller, *, keep_others: bool = False, force: bool = Fa
 def fork_doorbell(fork: str, *, max_s: int, caller) -> int:
     """The one call's doorbell on its quick fork worker (UnitSpec [ap:MAUHDF] P5): a Manager caller's Bell on
     `cc-‹fork›` (refused: exit 9), the wait (wait_any, its codes passed through), the Bell disarmed whatever happens;
-    at exit 2 or 5 the exact re-arm."""
+    its final message up to FORK_RESULT_TAIL characters; at exit 2 or 5 the exact re-arm with that same tail."""
     bell = _ring_on(fork, caller) if caller else None
     try:
         if bell and bell.refused:
             return oc_backend.EXIT_HANDED_OVER
-        code = wait_any(fork, max_s, bell.handed_over if bell else None)
+        code = wait_any(fork, max_s, bell.handed_over if bell else None, tail=FORK_RESULT_TAIL)
     finally:
         if bell:
             bell.disarm()
     if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
-        print(f"   re-arm its doorbell (in the background): `oc.sh seat wait {fork} --max {max_s}`", flush=True)
+        print(f"   re-arm its doorbell (in the background): `oc.sh seat wait {fork} --max {max_s} "
+              f"--tail {FORK_RESULT_TAIL}`", flush=True)
     return code
 
 
@@ -2943,44 +2807,42 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
     return found, None
 
 
-def _fork_socket(fork: str) -> str | None:
-    """A fork's socket from its host record, for the forklift's lines; None when it cannot be read."""
-    try:
-        return oc_claude.connect(require_seats=False).call("state", execution_id=fork).get("socket")
-    except (oc_backend.SeatError, AttributeError):
-        return None
-
-
 # @beacon[
 #   id=oc-seat@forklift_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A forklift's doorbell (the one call, or `wait --forklift cc-…`): phase 1 waits on the fork under its own Bell; at 2 or 5 the exact re-arm, beside any Conductor already running with its own re-arm; at 0 or 4 it looks the Conductor up once (launched_conductors): none, more than one, one never ignited, or OpenCode unreadable with no host match → exit 4 naming the socket; one → 🚀 launched, then exit 0 for a full program or --doorbell launch, else phase 2: the fork's Bell disarmed, the Conductor's armed (refused: 9), wait_any on it with codes passed through. Never a second Conductor, a registry or a successor.,
+#   comment=A forklift's socketless doorbell: phase 1 waits on the fork under its Bell, printing the final message up to 20000 characters; 2/5 print the exact re-arm and any ignited Conductor's own re-arm. After each launched_conductors lookup re-check handover (9) before announcing anything. None, multiple, never-ignited or unreadable OpenCode → 4 pointing at the final message; one → launched, exit 0 by default. Only --doorbell program on a quick program moves to the Conductor's own Bell, waiting with the remaining budget and 20000 tail; a full program rings at launch only. Both Bells disarm in finally; never a registry or successor.,
 # ]
-def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller, socket: str | None = None,
+def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                   keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic) -> int:
     """The forklift's doorbell (UnitSpec [ap:MAUHDF] P6, with CF-02). `caller` is oc_doorbell.identify_caller's result:
     a Manager's waiter registers a Bell on the fork's target, then on the Conductor's (the exact string `wait` arms for
     its re-arm); None waits unregistered, as `wait` does. Whichever Bell is armed is disarmed in the end. Exit codes:
-    0 · 2 · 4 · 5 · 9 as `wait`'s; a forklift that ends without one running Conductor is 4."""
+    0 · 2 · 4 · 5 · 9 as `wait`'s; a forklift that ends without one running Conductor is 4, its final message saying
+    why. Default/None means launch; program alone watches a quick Conductor's first stop, with the remaining budget.
+    Both waits print FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2."""
     t0 = clock()
-    rearm = f"oc.sh seat wait --forklift {fork}{' --doorbell launch' if doorbell == 'launch' else ''} --max {max_s}"
+    doorbell = doorbell or "launch"
+    rearm = f"oc.sh seat wait --forklift {fork}{' --doorbell program' if doorbell == 'program' else ''} --max {max_s}"
     bell = None
     try:
         if caller:
             bell = _ring_on(fork, caller, keep_others=keep_others, force=force)
             if bell.refused:
                 return oc_backend.EXIT_HANDED_OVER
-        code = wait_any(fork, max_s, bell.handed_over if bell else None)
+        code = wait_any(fork, max_s, bell.handed_over if bell else None, tail=FORK_RESULT_TAIL)
         if code == oc_backend.EXIT_HANDED_OVER:
             return code
         if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
-            print(f"   🚜 this is a forklift's doorbell: re-arm it (in the background) with `{rearm}`, not the plain "
-                  "wait above, which would not follow its program", flush=True)
             try:
                 running = [c for c in launched_conductors(fork)[0] if c["ignited"]]
             except Exception:  # noqa: BLE001 — naming its program is a courtesy; the forklift's re-arm is the doorbell
                 running = []
+            if bell and (gone := bell.handed_over()):
+                print(gone, flush=True)
+                return oc_backend.EXIT_HANDED_OVER
+            print(f"   🚜 this is a forklift's doorbell: re-arm it (in the background) with `{rearm}`, not the plain "
+                  "wait above, which would not follow its program", flush=True)
             for c in running:
                 print(f"   its program is already running: {c['id']} · {c['root']} · "
                       f"{'quick' if c['quick'] else 'full'}; its own re-arm: `oc.sh seat wait {c['id']} --max {max_s}`",
@@ -2989,10 +2851,16 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller, socket
         try:
             found, opencode_unknown = launched_conductors(fork)
         except oc_backend.SeatError as e:
+            if bell and (gone := bell.handed_over()):
+                print(gone, flush=True)
+                return oc_backend.EXIT_HANDED_OVER
             print(f"❓ 🚜 forklift {fork} ended, but the Claude host could not be read to find its Conductor "
                   f"({str(e).splitlines()[0][:160]}). Never treat it as done; re-arm: `{rearm}`", flush=True)
             return oc_backend.EXIT_UNKNOWN
-        where = f"read {socket or _fork_socket(fork) or 'its socket'}"
+        if bell and (gone := bell.handed_over()):
+            print(gone, flush=True)
+            return oc_backend.EXIT_HANDED_OVER
+        where = "its final message above says why"
         ignited = [c for c in found if c["ignited"]]
         never = [c for c in found if not c["ignited"]]
         if len(ignited) > 1:
@@ -3016,9 +2884,12 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller, socket
             print(f"   (OpenCode could not be read ({opencode_unknown}): a second, Sol Conductor is not ruled out)",
                   flush=True)
         cid = conductor["id"]
-        print(f"🚀 launched: {cid} · {conductor['root']} · {'quick' if conductor['quick'] else 'full'} · {where}",
+        print(f"🚀 launched: {cid} · {conductor['root']} · {'quick' if conductor['quick'] else 'full'}",
               flush=True)
-        if doorbell == "launch" or not conductor["quick"]:
+        if doorbell == "launch":
+            return oc_backend.EXIT_DONE
+        if not conductor["quick"]:
+            print("   a full program's doorbell rings at its launch only", flush=True)
             return oc_backend.EXIT_DONE
         if bell:
             bell.disarm()
@@ -3029,9 +2900,11 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller, socket
             if bell.refused:
                 return oc_backend.EXIT_HANDED_OVER
         print(f"🔔 this doorbell now waits on its quick program's Conductor {cid}: it rings when it stops", flush=True)
-        code = wait_any(cid, max(0, int(max_s - (clock() - t0))), bell.handed_over if bell else None)
+        code = wait_any(cid, max(0, int(max_s - (clock() - t0))), bell.handed_over if bell else None,
+                        tail=FORK_RESULT_TAIL)
         if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
-            print(f"   re-arm its doorbell (in the background): `oc.sh seat wait {cid} --max {max_s}`", flush=True)
+            print(f"   🚜 re-arm its doorbell (in the background) with oc.sh seat wait {cid} --max {max_s}, "
+                  "not the plain wait above", flush=True)
         return code
     finally:
         if bell:
@@ -3042,17 +2915,20 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller, socket
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat wait SID | --socket "[ap:JOB]" | --forklift cc-… [--doorbell launch] [--max] [--keep-others] [--force]`: one doorbell for either backend, for a socket (socket_wait), or a forklift's (forklift_wait: the fork, then its quick program's one Conductor; it never forks). A Manager caller (oc_doorbell.identify_caller) registers its waiter on the target (the session id, or the socket): it closes earlier Managers' waiters there, is refused (9) under a newer Manager's claim, and exits 9 when handed over; every other caller waits exactly as before.,
+#   comment=`oc_seat wait SID | --socket "[ap:JOB]" | --forklift cc-… [--doorbell launch|program] [--max] [--tail N] [--keep-others] [--force]`: one doorbell for either backend/socket, or the forklift's launch (default) / quick-Conductor stop (program); never forks. tail goes only to Claude wait (default 1500; forklift bells use 20000). Manager callers register the same target as the printed re-arm, closing earlier Managers' waiters, refusing (9) under a newer claim and exiting 9 on handover; others wait unregistered.,
 # ]
 def cmd_wait(a) -> int:
+    """Re-arm a session/socket bell, or a forklift's launch/program bell without forking. --tail goes only to Claude
+    waits (default 1500); forklift_wait owns its two Bells and uses the full fork-result tail."""
     if bool(a.sid) == bool(a.socket):
         raise SystemExit("❌ wait takes one target: a session id (ses_… or cc-…) or --socket \"[ap:JOB]\""
                          + (", not both" if a.sid else ""))
     forklift = getattr(a, "forklift", False)
     if getattr(a, "doorbell", None) and not forklift:
-        raise SystemExit("❌ --doorbell launch belongs to --forklift (`wait --forklift cc-… --doorbell launch`)")
+        raise SystemExit("❌ --doorbell launch|program belongs to --forklift (`wait --forklift cc-… "
+                         "[--doorbell program]`)")
     if forklift and not (a.sid and oc_backend.is_claude_handle(a.sid)):
-        raise SystemExit("❌ --forklift takes the forklift's own id: `wait --forklift cc-… [--doorbell launch] "
+        raise SystemExit("❌ --forklift takes the forklift's own id: `wait --forklift cc-… [--doorbell program] "
                          "--max 3000`")
     claude = bool(a.sid) and oc_backend.is_claude_handle(a.sid)
     sid = None if a.socket else a.sid if claude else resolve_sid(a.sid)
@@ -3075,7 +2951,8 @@ def cmd_wait(a) -> int:
             return socket_wait(a.socket, a.max, superseded=bell.handed_over if bell else None)
         if claude:
             with claude_hints():
-                return oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None)
+                return oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None,
+                                      tail=getattr(a, "tail", 1500))
         return do_wait(sid, a.max, superseded=bell.handed_over if bell else None)
     finally:
         if bell:
@@ -3443,19 +3320,18 @@ def main() -> int:
                    "quick-opus55-‹level› · quick-fable51-‹level› (medium|high|xhigh|max) on Claude Code, Dan's Max subscription); "
                    "required unless "
                    "--fork-from")
-    q.add_argument("--socket", help="the socket whose note holds this worker's prompt (required, except for the "
-                   "one-call --fork-self, which captures its own)")
+    q.add_argument("--socket", help="the socket whose note holds this worker's prompt (required except with "
+                   "--fork-self, which refuses it: a Manager fork has no socket)")
     q.add_argument("--fork-self", action="store_true", help="a CLAUDE Manager forks itself: its whole conversation, "
-                   "model and level (no id: the script finds the Manager from its own environment). Without --socket, "
-                   "ONE background call with the job on stdin (a heredoc), --title and --parent: it captures the "
-                   "socket, forks, and is the fork's doorbell. With --socket, the two-step form from the foreground "
-                   "of the Manager's turn: --title, --no-wait, --timeout, --force only")
+                   "model and level (no id: the script finds the Manager from its own environment). ONE background "
+                   "call with --title (no job text, no stdin, no socket): its job is the conversation and its result "
+                   "its final message; the call is its doorbell")
     q.add_argument("--forklift", action="store_true", help="with the one-call --fork-self: the fork is a FORKLIFT that "
-                   "prepares and launches the one program its job names; the call rings when its quick program's "
-                   "Conductor stops, once when its full program is running, at once if it launches none")
-    q.add_argument("--doorbell", choices=("launch",), help="with --forklift: ring only at the launch (a quick program "
-                   "that will plainly run long)")
-    q.add_argument("--parent", help="with the one-call --fork-self: the session Dock its socket is captured under")
+                   "prepares and launches the one program asked for; the call rings at launch by default, or at once "
+                   "if it launches none (its final message says why)")
+    q.add_argument("--doorbell", choices=("none", "launch", "program"), help="with --fork-self: none rings nothing; "
+                   "a quick fork worker otherwise rings when it finishes. With --forklift: launch (default), or "
+                   "program to wait on its quick program's one Conductor's first stop (full: launch only)")
     q.add_argument("--max", type=int, help=f"with the one-call --fork-self: how long its doorbell watches before exit 2 "
                    f"and the exact re-arm (default {FORK_WAIT_MAX})")
     q.add_argument("--fork-from", help="the Manager session to fork: a quick program's policy.fork_from.session, or the "
@@ -3516,11 +3392,14 @@ def main() -> int:
                    "doorbells on this target running (default: close them)")
     w.add_argument("--force", action="store_true", help="a Manager's waiter: arm even though a newer Manager Session "
                    "holds this doorbell (default: refused, exit 9)")
-    w.add_argument("--forklift", action="store_true", help="the sid is a forklift (cc-…): wait on it, then, for a "
-                   "quick program, on the one Conductor whose launched_by names it; 4 when it ends without one. Never "
+    w.add_argument("--forklift", action="store_true", help="the sid is a forklift (cc-…): wait on it and ring at its "
+                   "launch by default; program also watches its quick program's one Conductor's first stop; "
+                   "4 when it ends without one. Never "
                    "forks: the re-arm of a forklift's doorbell")
-    w.add_argument("--doorbell", choices=("launch",), help="with --forklift: ring at the launch, not at the quick "
-                   "program's stop")
+    w.add_argument("--doorbell", choices=("launch", "program"), help="with --forklift: launch (default), or program "
+                   "for a quick program's one Conductor's first stop (a full program still rings at launch)")
+    w.add_argument("--tail", type=int, default=1500, help="Claude final-message characters (default 1500; a quick fork "
+                   "worker's re-arm uses 20000); OpenCode ignores it, --forklift always uses 20000")
     w.set_defaults(fn=cmd_wait)
     i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, last words); "
                        "use instead of raw curl on /api/session/…")
