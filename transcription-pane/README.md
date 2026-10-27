@@ -203,7 +203,9 @@ neutral and capped at three seconds. A streaming `not-final-fragment` call is
 labeled streaming; unknown cosmetic statuses/counts/disclosures are labeled
 unknown rather than rejecting a whole page. Identity/epoch/schema and resource
 boundaries still refuse. Resident events deduplicate by UUID plus scope even if
-a later page changes their opaque record handle; no text-only deduplication.
+a later page changes their opaque record handle; native task observations also include their process generation,
+so a resumed task notification cannot swallow an earlier row and strand all later messages behind a sequence gap.
+Replayed prose UUIDs still deduplicate across generations; no text-only deduplication.
 Only an explicitly **host-registered Manager** can Send or change native model/thinking/interrupt
 from the editor. Selecting its live, sleeping or reconnectable ended row in the integrated viewer
 targets that exact conversation automatically, replacing the previous editor target;

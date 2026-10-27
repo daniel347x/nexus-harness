@@ -78,7 +78,13 @@
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
     function count(value,field) {if(value==null)return null;if(Number.isSafeInteger(value)&&value>=0)return value;warn(field);return null;}
     function callStatus(value) {if(Object.hasOwn(CALL_STATUS,value))return CALL_STATUS[value];warn('call status');return 'unknown';}
-    function eventIdentity(event) {return typeof event.uuid==='string'&&event.uuid?JSON.stringify([event.scope ?? state.scope.scopeRef,event.uuid]):null;}
+    function eventIdentity(event) {
+      if(typeof event.uuid!=='string' || !event.uuid)return null;
+      const identity=[event.scope ?? state.scope.scopeRef,event.uuid];
+      // Native task IDs are generation-local; replayed prose UUIDs are not.
+      if(event.kind==='task' && Number.isSafeInteger(event.generation) && event.generation>=1)identity.push(event.generation);
+      return JSON.stringify(identity);
+    }
     function resident(event) {const identity=eventIdentity(event);return state.rows.get(event.recordRef) || (identity?state.rows.get(state.identities.get(identity)):[...state.rows.values()].find(row=>JSON.parse(row.signature).recordRef===event.recordRef));}
     function element(tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent=text; if(cls)node.className=cls; return node; }
     function storedList(key) { try{const v=JSON.parse(doc.defaultView?.localStorage?.getItem(key) || '[]');return Array.isArray(v)?v.filter(x=>typeof x==='string'):[];}catch(_){return [];} }
@@ -3694,7 +3700,7 @@
     //   id=opc-pane@reconcileHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reconcile record and UUID-scope keys without duplicate mounts: refresh resident OpenCode Inspect bindings and deferred epochs even for unchanged JSON without repainting bodies; selected partial-final text stays deferred, new rows extend the contiguous run, then trim from an end; preserve the pixel anchor and never transfer an old-epoch highlight. Live-tail rows (a delta read while paused) go to the seen tracker as possibly new; rows filled in above never are.,
+    //   comment=Reconcile record and UUID-scope keys (native tasks also generation-scoped) without duplicate mounts: refresh resident OpenCode Inspect bindings and deferred epochs even for unchanged JSON without repainting bodies; selected partial-final text stays deferred, new rows extend the contiguous run, then trim from an end; preserve the pixel anchor and never transfer an old-epoch highlight. Live-tail rows (a delta read while paused) go to the seen tracker as possibly new; rows filled in above never are.,
     // ]
     function reconcile(events, mode, epoch, checkpoint=null, from=null) {
       const saved=anchor(), fresh=[], repainted=[];let updated=0;
