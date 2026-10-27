@@ -686,6 +686,12 @@ handling; no cross-origin OPTIONS grant; no-store):
   host target reads may additionally pin `leafRef`+`fileEpoch` for frozen Refine context; explicit
   leaves, separate trace labels, chronological supported prose and bounded call
   summaries, with server/reader-owned `targetInfo`.
+- `GET /api/claude/target` — a host target's **authority without its history**: `targetRef`, or
+  `sessionRef`+`scopeRef` (main only; the answer mints the live or archived target ref the fresh state
+  proves). One exact host `state` read, never a page of rows: `status:"authority"` and a `targetInfo`
+  with the same identity, role, capabilities, lifecycle and refs as a history read's, its `leafRef`,
+  `fileEpoch`, `leafUuid` and `contextIdentity` null. A handle the host facade does not own answers 409
+  `history-target`, and the editor validates that native target through `GET /api/claude/events` as before.
 - `GET /api/claude/context` — `targetRef` plus required integer `targetRevision`,
   optional `historyMode=whole|budgeted` and `budgetBytes`. Refine explicitly requests
   `whole` by default: every eligible main-path prose turn, without a byte crop.
@@ -911,7 +917,12 @@ started before the steer refuses it in plain words until its guarded restart. `p
 Host Send binds to the registered **executionId + generation, role and current
 capabilities**, not a selection-time history leaf. New records and per-block
 partial→final replacements cannot invalidate it; incomplete/bounded history may
-block Refine, not session Send authority. After pane reconstruction, handle expiry, transient
+block Refine, not session Send authority. **Selecting a Manager never reads its history:** the
+editor validates the target (and the reconnect, reselect and New Manager adoption paths validate their
+row) through `GET /api/claude/target`, one host `state` read, so Send is ready within a second or two
+even while a slow host is still loading the conversation. Refine's frozen pin is unchanged: its context
+read mints `leafRef`/`fileEpoch`/`contextIdentity`, and its pinned re-checks read the history with them
+(`_frozen_changes` still refuses a rewritten message). After pane reconstruction, handle expiry, transient
 validation errors or a generation change, the same registered execution is automatically
 rediscovered and validated; frozen work is cancelled and drafts/old receipts are retained.
 A selection during initialization is polled until writable. An ended or **sleeping** Manager

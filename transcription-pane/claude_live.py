@@ -2317,20 +2317,69 @@ class ClaudeFacade:
         if leaf and leaf[0] == 'leaf' and leaf[1][:3] == (execution, idx.epoch, 'main') and leaf[1][3] <= len(rows):
             boundary, revision = leaf[1][3], leaf[1][4]
         rows = rows[:boundary]
+        return envelope(**{**self._target_fields(ref, execution, generation, state, archived),
+            'sessionRef': result['sessionRef'], 'scopeRef': result['scopeRef'], 'leafRef': result['leafRef'],
+            'fileEpoch': idx.epoch, 'leafUuid': canonical_leaf(rows), 'status': idx.status,
+            'contextIdentity': self._ref('context', (execution, generation, idx.epoch, boundary, revision))})
+
+    def _target_fields(self, ref, execution, generation, state, archived):
+        """A host target's session authority, from its registry state alone (no history field)."""
         cwd = state.get('cwd')
         cwd = cwd if isinstance(cwd, str) and len(cwd.encode()) <= 4096 else 'unknown'
-        return envelope(targetRef=ref, storeRef=self.store_ref, sessionRef=result['sessionRef'],
-            scopeRef=result['scopeRef'], leafRef=result['leafRef'], fileEpoch=idx.epoch, scope='main',
-            uuid=execution[3:], leafUuid=canonical_leaf(rows),
-            title=self._label(state, execution), cwd=cwd,
+        return dict(targetRef=ref, storeRef=self.store_ref,
+            sessionRef=self._ref('session', (execution, generation)),
+            scopeRef=self._ref('scope', (execution, generation, 'main')), scope='main',
+            uuid=execution[3:], title=self._label(state, execution), cwd=cwd,
             source='host', role=state.get('role', 'unknown'), executionId=execution,
             generation=generation, state=state.get('state', 'unknown'), liveState=self._live_state(state),
-            capabilities=self._capabilities(state), status=idx.status, bindingRef=None,
+            capabilities=self._capabilities(state), bindingRef=None,
             authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle(state),
             successor=self._successor_for(state) if archived else None,
             reconnectBlocked=((self._reconnect_blockers(state) or [None])[0]
-                              if state.get('role') == 'Manager' and self._ended(state) else None),
-            contextIdentity=self._ref('context', (execution, generation, idx.epoch, boundary, revision)))
+                              if state.get('role') == 'Manager' and self._ended(state) else None))
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.target_authority,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Selection/Send authority from one exact host state read, never a history page: a targetRef keeps its live/archived kind, sessionRef+scopeRef mints the kind fresh state proves; history fields stay null and Refine's pin keeps its own pinned history read.,
+    # ]
+    @reader_operation
+    def target_authority(self, targetRef=None, sessionRef=None, scopeRef=None):
+        """A host target's authority without rendering its history.
+
+        The same exact execution, generation, role, capabilities and lifecycle that a history
+        read's targetInfo carries, from one host `state` read; leafRef, fileEpoch, leafUuid and
+        contextIdentity are null. Send and selection therefore never wait on a page of history,
+        while Refine's frozen pin is still minted and checked by the history reads (context, and
+        events with leafRef+fileEpoch). A handle the facade does not own is a native history
+        target: its own history read validates it, as before."""
+        if targetRef is not None and (sessionRef is not None or scopeRef is not None):
+            raise ReaderError(400, 'schema', 'mixed addressing forms')
+        if targetRef is None and (sessionRef is None or scopeRef is None):
+            raise ReaderError(400, 'schema', 'targetRef, or sessionRef with scopeRef, required')
+        if (targetRef if targetRef is not None else sessionRef) not in self.handles:
+            raise ReaderError(409, 'history-target', 'not a host session handle; its history read validates it')
+        with self.lock:
+            if targetRef is not None:
+                kind, (execution, generation) = self._get_target(targetRef)
+                archived = kind == 'archive'
+                state = self._authority_state(execution, generation, archived)
+            else:
+                execution, generation = self._get_live(sessionRef, 'session')
+                ex, gen, scope = self._get_live(scopeRef, 'scope')
+                if (ex, gen) != (execution, generation):
+                    raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
+                if scope != 'main':
+                    raise ReaderError(400, 'schema', 'only the main conversation can be targeted')
+                state = self._state(execution, generation)
+                archived = self._ended(state)
+                targetRef = self._ref('archive' if archived else 'target', (execution, generation))
+            info = envelope(**self._target_fields(targetRef, execution, generation, state, archived),
+                            leafRef=None, fileEpoch=None, leafUuid=None, contextIdentity=None, status='authority')
+            return envelope(targetRef=targetRef, sessionRef=info['sessionRef'], scopeRef=info['scopeRef'],
+                            status='authority', source='host', role=info['role'], executionId=execution,
+                            generation=generation, liveState=info['liveState'], targetInfo=info)
 
     def _manager_identity(self, targetRef, executionId, generation, *, recovery=False, mutation=False):
         if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
