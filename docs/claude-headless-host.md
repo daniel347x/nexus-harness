@@ -568,6 +568,24 @@ native output (health `collection_gate: native_capabilities` and `collection_nat
 {"type":"control_response","response":{"subtype":"success","request_id":"<same-id>","response":{"behavior":"allow","updatedInput":"<original input JSON value, not this placeholder>"}}}
 ```
 
+The one exception is a **root search**: a Bash, Grep or Glob call that walks a whole tree from a
+repository root or above is answered `{"behavior":"deny","message":"…"}` instead, its permission
+record carrying `behavior: "deny"` and a `root_search` record
+([root-search guard](root-search-guard.md); any doubt allows).
+
+**The root-search hook.** Every launch's `initialize` registers one SDK hook,
+`{"PreToolUse":[{"matcher":"Bash|Grep|Glob","hookCallbackIds":["root-search-guard"],"timeout":30}]}`
+(`INITIALIZE_HOOKS`), so Claude Code sends every Bash, Grep and Glob call, including those it would
+approve itself, as a `hook_callback` before any permission check, carrying the folder its shell
+stands in (`cwd`). The host answers each one at once: a root search gets
+`{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"…"}}`,
+which Claude Code shows the model as the tool's error; anything else gets `{}` (no opinion: the
+normal permission path follows, and does not judge that call again). Each answer is journaled in the
+permissions table (`kind: "hook_callback"`, `behavior: "deny"` or `"no_opinion"`, `hook_cwd`,
+`cwd_known`) with a `hook_decision` event; duplicate request IDs replay. Callback hooks are not
+settings: the effective-settings readback carries none, and the collector's readback `initialize`
+(no `hooks` key) keeps them.
+
 The real `updatedInput` is the input's **original lexical JSON slice**, avoiding float/Unicode/
 escape roundtrip changes. No `updatedPermissions` is ever emitted. The full input/request and all
 optional fields (workingDir, safetyCheck, consent, matched rules, suggestions, etc.) remain private
