@@ -198,12 +198,19 @@ class QuotaWake:
         return {**self.display(episode), 'resets_at': reset}
 
     def current_manager(self):
-        records = {r['native_uuid']: r for r in self.store.sessions() if r.get('role') == 'Manager'}
+        # Chosen on the record cache: a stored winner is answered as a fresh copy, a live one as its own record.
+        stored = {r['native_uuid']: (r, text) for _, r, text in self.store.cached_sessions()
+                  if r.get('role') == 'Manager'}
+        records = {sid: r for sid, (r, _) in stored.items()}
         records.update({sid: s.record for sid, s in self.host.sessions.items() if s.record.get('role') == 'Manager'})
         def recency(r):
             return (r.get('last_input_at') or r.get('first_launched_at') or 0,
                     r.get('first_launched_at') or 0, r['native_uuid'])
-        return max(records.values(), key=recency) if records else None
+        if not records:
+            return None
+        best = max(records.values(), key=recency)
+        entry = stored.get(best['native_uuid'])
+        return self.store.fresh(*entry) if entry is not None and entry[0] is best else best
 
     def tick(self, now):
         for episode in self.store.records('quota_checks'):

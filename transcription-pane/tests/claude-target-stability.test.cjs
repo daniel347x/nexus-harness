@@ -71,8 +71,8 @@ test('stale generation stays blocked and one click reselects only the same ready
   const calls=[];f.ctx.fetch=async url=>{calls.push(url);
     if(url==='/api/claude/sessions')return response({schemaVersion:1,backend:'claude',sessions:[{...row(fresh),executionId:'cc-other',uuid:'other'}],hasMore:true,nextCursor:ref('C')});
     if(url.startsWith('/api/claude/sessions?'))return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false});
-    if(url.startsWith('/api/claude/events?sessionRef='))return response(envelope(fresh));
-    if(url==='/api/claude/events?targetRef='+fresh.targetRef)return response(envelope(fresh));
+    if(url.startsWith('/api/claude/target?sessionRef='))return response(envelope(fresh)); // authority, never a history page
+    if(url==='/api/claude/target?targetRef='+fresh.targetRef)return response(envelope(fresh));
     throw new Error('unexpected '+url);
   };
   await f.api.blockClaudeTarget(new Error('host generation changed from 1 to 2'));
@@ -104,9 +104,52 @@ test('late recovery inventory/reselection cannot override a newer deliberate tar
 test('startup never silently accepts changed generation or capabilities under a saved ref',async()=>{
   for(const patch of [{generation:2},{capabilities:{nativeInput:false,controls:false}}]){
     const f=pane(),t=target();f.storage.set(f.api.K.backend,'claude');f.storage.set(f.api.K.claudeTarget,JSON.stringify(t));
-    f.ctx.fetch=async url=>url.startsWith('/api/claude/events?')?response(envelope({...t,...patch})):
+    f.ctx.fetch=async url=>url.startsWith('/api/claude/target?')?response(envelope({...t,...patch})):
       response({schemaVersion:1,backend:'claude',sessions:[],hasMore:false});
     await f.api.initializeTargetState();assert.equal(f.api.state.claudeTarget,null);
     assert.match(f.el('status').textContent,/generation\/role\/capabilities changed/);assert.equal(f.el('send-btn').disabled,true);
   }
+});
+// U1.1 · Selection and Send authority come from the host's registry state (GET /api/claude/target),
+// never from a page of history; Refine's frozen pin is still minted and checked by its own history reads.
+const authority=t=>({schemaVersion:1,backend:'claude',targetRef:t.targetRef,sessionRef:t.sessionRef,scopeRef:t.scopeRef,
+  status:'authority',source:'host',role:t.role,executionId:t.executionId,generation:t.generation,
+  targetInfo:{...t,leafRef:null,fileEpoch:null,leafUuid:null,contextIdentity:null,status:'authority'}});
+test('U1.1: selecting a Manager reads its registry authority only, never a history page, and Send is ready at once',async()=>{
+  const f=pane(),t=target(),requests=[];f.api.state.backend='claude';
+  f.ctx.fetch=async url=>{requests.push(url);
+    if(url==='/api/claude/target?targetRef='+t.targetRef)return response(authority(t));
+    throw new Error('a selection must not read history: '+url);};
+  const accepted=await f.api.acceptClaudeTarget(t.targetRef,f.api.state.targetRevision,()=>true);
+  assert.deepEqual(requests,['/api/claude/target?targetRef='+t.targetRef]);
+  assert.equal(accepted.executionId,t.executionId);assert.equal(accepted.generation,1);assert.equal(f.api.isClaudeManager(),true);
+  for(const k of ['leafRef','fileEpoch','leafUuid','contextIdentity'])assert.equal(accepted[k],null,k);
+  assert.equal(f.el('send-btn').disabled,false);assert.equal(f.el('refine-btn').disabled,false);
+});
+test('U1.1: the authority shape is host-only and never carries history fields; a native target keeps its history read',async()=>{
+  const f=pane(),t=target();
+  assert.equal(f.api.validatedClaudeTarget(authority(t),t.targetRef).leafRef,null);
+  for(const k of ['leafRef','fileEpoch','leafUuid','contextIdentity']){const data=authority(t);data.targetInfo[k]=ref('Z');
+    assert.throws(()=>f.api.validatedClaudeTarget(data,t.targetRef),/Claude target validation failed/,k);}
+  const native=authority({...t,source:'native'});assert.throws(()=>f.api.validatedClaudeTarget(native,t.targetRef),/history status authority/);
+  // A handle the facade does not own (native history) is answered through its history read, as before.
+  const requests=[];f.api.state.backend='claude';
+  f.ctx.fetch=async url=>{requests.push(url);
+    if(url.startsWith('/api/claude/target?'))return response({schemaVersion:1,backend:'claude',status:'history-target',error:'not a host session handle'},409);
+    return response(envelope(t));};
+  assert.equal((await f.api.acceptClaudeTarget(t.targetRef,f.api.state.targetRevision,()=>true)).leafRef,t.leafRef);
+  assert.deepEqual(requests,['/api/claude/target?targetRef='+t.targetRef,'/api/claude/events?targetRef='+t.targetRef]);
+});
+test('U1.1: Refine from an authority-only target still freezes and re-checks its context through the pinned history read',async()=>{
+  const f=pane(),t={...target(),leafRef:null,fileEpoch:null,leafUuid:null,contextIdentity:null};
+  const context={...t,leafRef:ref('F'),fileEpoch:ref('E'),leafUuid:null,contextIdentity:ref('C'),
+    targetRevision:0,text:'[USER]\nquestion',bytes:0,turns:1,users:1,readAt:10,status:'stored'};
+  context.bytes=Buffer.byteLength(context.text);f.api.state.backend='claude';f.api.state.claudeTarget=t;const frozen=f.api.freezeRefineTarget();
+  const pins=[];let moved=false;
+  f.ctx.fetch=async url=>{if(url.startsWith('/api/claude/context?'))return response(context);
+    assert.ok(url.startsWith('/api/claude/events?'),url);const q=new URLSearchParams(url.split('?')[1]);pins.push([q.get('leafRef'),q.get('fileEpoch')]);
+    return response(envelope({...t,leafRef:context.leafRef,fileEpoch:context.fileEpoch,contextIdentity:moved?ref('D'):context.contextIdentity}));};
+  const ctx=await f.api.buildContext(frozen);await f.api.revalidateRefineTarget(frozen,undefined,ctx);
+  assert.deepEqual(pins,[[context.leafRef,context.fileEpoch]]);
+  moved=true;await assert.rejects(f.api.revalidateRefineTarget(frozen,undefined,ctx),/source\/path\/epoch changed/);
 });

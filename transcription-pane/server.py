@@ -1932,6 +1932,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role", "details", "native", "live"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq"},
+                "/api/claude/target": {"targetRef", "sessionRef", "scopeRef"},
                 "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes", "historyMode"},
                 "/api/claude/artifact": {"artifactRef", "callRef", "fileEpoch"},
                 "/api/claude/tool-record": {"callRef", "fileEpoch"},
@@ -1974,6 +1975,12 @@ class Handler(BaseHTTPRequestHandler):
                 if "storeRef" in args and args["storeRef"] != reader.store_ref:
                     raise ReaderError(400, "schema", "native=0 requires the host store")
                 args["storeRef"] = reader.store_ref
+            if path == "/api/claude/target":
+                # Selection/Send authority from the host's registry state alone, never a history page.
+                # A native history target (or a pane without the host facade) keeps its history read.
+                if not isinstance(reader, ClaudeFacade):
+                    raise ReaderError(409, "history-target", "no host reader; the history read validates this target")
+                return self._json(200, reader.target_authority(**args))
             method = {"/api/claude/sessions": reader.sessions, "/api/claude/events": reader.events,
                       "/api/claude/subagents": reader.subagents,
                       "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact,

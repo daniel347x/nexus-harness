@@ -1493,11 +1493,58 @@ def _quick_model_problem(catalog, model_ref: dict) -> tuple[str, bool]:
     return "", False
 
 
+OC_AGENTS_DIR = Path.home() / ".config" / "opencode" / "agents"
+
+
+def _oc_service_started_at() -> float | None:
+    """Start time (epoch seconds) of the OpenCode service process, or None when it cannot be read."""
+    try:
+        import subprocess
+        out = subprocess.run(["ps", "-eo", "lstart=,args="], capture_output=True, text=True, timeout=10).stdout
+        for line in out.splitlines():
+            if "opencode serve" in line:
+                return datetime.strptime(" ".join(line.split()[:5]), "%a %b %d %H:%M:%S %Y").timestamp()
+    except Exception:  # noqa: BLE001 — unknown, not evidence either way
+        return None
+    return None
+
+
+# @beacon[
+#   id=oc-seat@agent_installed,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Is an OpenCode agent loaded? The live /api/agent list first (with backoff: a cold directory graph can serve a partial list); if it still lacks the agent, decide from disk, not timing: installed file older than the running service = loaded (launch; OpenCode itself fails loudly with AgentNotFoundError if not); no file, or a file newer than the service start = genuinely awaiting restart.,
+# ]
+def agent_installed(agent: str) -> bool:
+    """True when OpenCode has (or certainly will have) the agent; False only on positive evidence it does not."""
+    read_error = None
+    for delay in (0, 0.5, 1, 2):
+        if delay:
+            time.sleep(delay)
+        try:
+            if any((a.get("id") or a.get("name")) == agent for a in oc_get("/api/agent")):
+                return True
+            read_error = None
+        except Exception as e:  # noqa: BLE001 — a failed read is not evidence the agent is missing
+            read_error = e
+    f = OC_AGENTS_DIR / f"{agent}.md"
+    if not f.exists():
+        if read_error is not None:
+            raise read_error
+        return False
+    started = _oc_service_started_at()
+    if started is not None and f.stat().st_mtime > started:
+        return False  # written after the service started: it really needs the restart
+    print(f"⚠️  /api/agent did not list {agent} (a cold or partial list); its installed file {f} predates the "
+          "running service, so launching (OpenCode refuses loudly if the agent were truly missing)")
+    return True
+
+
 # @beacon[
 #   id=oc-seat@validate_quick_runtime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Quick launch preflight: retry cold/partial/failed catalog reads and explicit model mismatches with backoff; unresolved availability warns and keeps the requested model/thinking pinned for OpenCode to validate (never a fallback). Explicit disabled/unsupported/non-priority information still refuses; missing quick agents require restart (dry-run reports pending activation).,
+#   comment=Quick launch preflight: retry cold/partial/failed catalog reads and explicit model mismatches with backoff; unresolved availability warns and keeps the requested model/thinking pinned for OpenCode to validate (never a fallback). Explicit disabled/unsupported/non-priority information still refuses; a quick agent counts as missing only on disk evidence (agent_installed: no installed file, or one newer than the running service) and then requires restart (dry-run reports pending activation).,
 # ]
 def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run: bool = False) -> None:
     """Read-only admission shared by quick programs and fresh workers; unknown catalog state warns, never denies.
@@ -1522,8 +1569,7 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
     if agent is not None:
         if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent):
             raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")
-        installed = next((a for a in oc_get("/api/agent") if (a.get("id") or a.get("name")) == agent), None)
-        if installed is None:
+        if not agent_installed(agent):
             message = f"{agent} is not installed; restart OpenCode through restart_oc_server.sh when all sessions are idle"
             if dry_run:
                 print(f"⚠️  pending activation: {message} (dry-run only; a real launch refuses before writes)")
@@ -2471,7 +2517,7 @@ def validate_cast_runtime(model_ref: dict, agent: str) -> None:
     """An OpenCode fresh seat's read-only checks: the model is enabled in the live catalog at a supported level (as for
     a quick worker), and the cast agent is installed in OpenCode (a new file waits for an idle restart)."""
     validate_quick_runtime(model_ref)
-    if not any((x.get("id") or x.get("name")) == agent for x in oc_get("/api/agent")):
+    if not agent_installed(agent):
         raise SystemExit(f"❌ {agent} is not installed in OpenCode; restart OpenCode through restart_oc_server.sh when "
                          "all sessions are idle; nothing started")
 

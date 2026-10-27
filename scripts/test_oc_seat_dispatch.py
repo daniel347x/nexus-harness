@@ -152,6 +152,8 @@ def test_an_opencode_fresh_lead_seat_and_a_level_override(host, opencode):
 
 def test_an_agent_opencode_has_not_installed_refuses_before_any_session(host, opencode, monkeypatch):
     monkeypatch.setattr(oc_seat, "oc_get", lambda path: [{"name": "ds41-flash"}])
+    monkeypatch.setattr(oc_seat, "OC_AGENTS_DIR", oc_seat.Path("/nonexistent-oc-agents"))
+    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
     with pytest.raises(SystemExit, match="not installed in OpenCode"):
         oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:S]", program="[ap:P]")
     assert not opencode["created"] and not opencode["sent"]

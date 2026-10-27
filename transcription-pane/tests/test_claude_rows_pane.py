@@ -197,7 +197,7 @@ class RowsPaneTests(unittest.TestCase):
                     self.assertIs(reader.indexes[EX], retained)
                     self.assertIsInstance(retained, live.LiveIndex)
 
-    def test_u6_cf12_rows_attempt_deadlines_retry_once_and_discard_every_staged_execution(self):
+    def test_u6_cf12_rows_deadlines_discard_nothing_and_real_rows_failure_retries_once(self):
         class Clock:
             offset = 0
             def monotonic(self):
@@ -215,18 +215,22 @@ class RowsPaneTests(unittest.TestCase):
                 reader.history.host_turn_ledger = lambda *a, **kw: None
                 other = reader.sessions()['sessions'][0]
                 args = dict(sessionRef=other['sessionRef'], scopeRef=other['scopes'][0]['scopeRef'], fromSeq=0)
+                reader.events(**args)
+                retained = reader.indexes[EX]
                 previous = None if outer is None else clock.monotonic() + outer
                 reader._deadline = previous
                 attempts, replay = [], []
                 tail, info = reader._rows_activity_tail, reader.target_info
                 def staged():
-                    return any(idx is not None for idx in reader._row_reads.values())
+                    return reader._row_reads.get(EX) is not None
                 def activity(idx, state):
                     if fault in ('activity-timeout', 'replay-failure'):
                         attempts.append(fault)
                         other_idx = copy.copy(idx); other_idx.execution = sibling
                         reader._row_reads[sibling] = other_idx
                         reader._row_origins[(sibling, 'synthetic')] = {}
+                        if fault == 'replay-failure':
+                            raise live.RowsUnavailable(EX, 'synthetic rows failure')
                         raise TimeoutError('synthetic activity tail deadline')
                     return tail(idx, state)
                 def call(method, **params):
@@ -238,9 +242,8 @@ class RowsPaneTests(unittest.TestCase):
                         self.assertGreaterEqual(reader._deadline, clock.monotonic() + 11)
                         if previous is not None:
                             self.assertGreaterEqual(reader._deadline, previous)
-                        self.assertTrue({EX, sibling}.issubset(reader._rows_failed)
-                                        if fault in ('activity-timeout', 'replay-failure') else EX in reader._rows_failed)
-                        self.assertFalse(any(k[0] == sibling for k in reader._row_origins))
+                        self.assertIn(EX, reader._rows_failed)
+                        self.assertNotIn(sibling, reader._rows_failed)  # a different execution's rows are not corrupt
                         if fault == 'replay-failure':
                             raise ReaderError(502, 'read-failure', 'synthetic replay failure')
                     return original(method, **params)
@@ -253,22 +256,28 @@ class RowsPaneTests(unittest.TestCase):
                 with patch.object(live, 'time', clock), patch.object(self.host, 'call', side_effect=call), \
                         patch.object(reader, '_rows_activity_tail', side_effect=activity), \
                         patch.object(reader, 'target_info', side_effect=target_info), \
-                        patch.object(reader, '_discard_rows', wraps=reader._discard_rows) as discard:
+                        patch.object(reader, '_discard_rows', wraps=reader._discard_rows) as discard, \
+                        patch.object(reader, '_publish_rows', wraps=reader._publish_rows) as publish:
                     if fault == 'replay-failure':
                         with self.assertRaises(ReaderError) as error:
                             reader.events(**args)
                         self.assertEqual(str(error.exception), 'synthetic replay failure')
                     else:
-                        result = reader.events(**args)
-                        self.assertEqual((result['rowSource'], result['status']), ('fallback', 'complete'))
-                        self.assertEqual([r['seq'] for r in result['events']], [0, 1, 2])
+                        with self.assertRaises(ReaderError) as error:
+                            reader.events(**args)
+                        self.assertEqual((error.exception.code, error.exception.status), (502, 'read-failure'))
+                        self.assertEqual(str(error.exception), 'pane host read deadline; native execution untouched')
                     self.assertEqual([c.args[0] for c in discard.call_args_list],
-                                     [EX, sibling] if fault in ('activity-timeout', 'replay-failure') else [EX])
+                                     [EX] if fault == 'replay-failure' else [])
+                    self.assertEqual(publish.call_count, 0)
+                    if fault != 'replay-failure':
+                        self.assertIs(reader.indexes[EX], retained)
                 self.assertEqual(attempts, [fault])
-                self.assertEqual(len(replay), 1)  # replay failure never starts a third attempt
+                self.assertEqual(len(replay), int(fault == 'replay-failure'))
                 self.assertEqual(reader._deadline, previous)
                 self.assertEqual((reader._row_reads, reader._rows_failed, reader._row_origins), ({}, set(), {}))
-        # No staged rows means today's timeout propagation; unrelated errors are not retry triggers.
+                self.assertEqual(reader.events(**args)['rowSource'], 'host')
+        # Unstaged deadlines have the same honest 502; unrelated errors are not retry triggers.
         for error in (TimeoutError('no rows staged'), ReaderError(502, 'read-failure', 'not a deadline')):
             reader = self.facade()
             other = reader.sessions()['sessions'][0]
@@ -276,8 +285,9 @@ class RowsPaneTests(unittest.TestCase):
                     patch.object(reader, '_refresh', wraps=reader._refresh) as refresh:
                 if isinstance(error, TimeoutError):
                     self.host.enabled = False
-                    with patch.object(reader, '_state', side_effect=error), self.assertRaises(TimeoutError):
+                    with patch.object(reader, '_state', side_effect=error), self.assertRaises(ReaderError) as caught:
                         reader.events(sessionRef=other['sessionRef'], scopeRef=other['scopes'][0]['scopeRef'])
+                    self.assertEqual((caught.exception.code, caught.exception.status), (502, 'read-failure'))
                     self.host.enabled = True
                 else:
                     with self.assertRaises(ReaderError) as caught:
@@ -509,7 +519,7 @@ class RowsPaneTests(unittest.TestCase):
                 self.assertEqual(page['rowSource'],'fallback')
                 self.assertEqual([e['seq'] for e in page['events']],[0,1,2])
 
-    def test_health_missing_error_or_timeout_falls_back_without_fixture_politeness(self):
+    def test_health_missing_or_error_falls_back_but_timeout_keeps_rows_for_next_poll(self):
         self.seed(3)
         for error in (ValueError('unknown method'), ReaderError(502,'read-failure','health refused'),
                       TimeoutError('health observer timeout')):
@@ -522,9 +532,14 @@ class RowsPaneTests(unittest.TestCase):
                         raise error
                     return original(method, **params)
                 with patch.object(self.reader.client,'call',side_effect=call):
-                    page=self.page(address)
-                self.assertEqual(page['rowSource'],'fallback')
-                self.assertEqual([e['seq'] for e in page['events']],[0,1,2])
+                    if isinstance(error, TimeoutError):
+                        code, _, failure = self.request('/api/claude/events?' + urlencode(address))
+                        self.assertEqual((code, failure['status']), (502, 'read-failure'))
+                    else:
+                        page=self.page(address)
+                        self.assertEqual(page['rowSource'],'fallback')
+                        self.assertEqual([e['seq'] for e in page['events']],[0,1,2])
+                self.assertEqual(self.page(address)['rowSource'], 'host')
 
     def test_restart_reads_by_position_with_durable_epoch_without_history_drain(self):
         self.seed(530)
@@ -921,7 +936,7 @@ class RowsPaneTests(unittest.TestCase):
                 self.assertEqual(sum(m == 'rows' and 'by_origin' in p for m,p in self.host.calls),
                                  0 if held else 1)
 
-    def test_spent_rows_budget_rearms_replay_without_shortening_outer_budget(self):
+    def test_real_rows_failure_rearms_replay_but_spent_deadline_does_not(self):
         class Clock:
             offset = 0
             def monotonic(self):
@@ -950,10 +965,17 @@ class RowsPaneTests(unittest.TestCase):
                     # A 60s/infinite outer budget is not spent by 13s, so explicitly
                     # fail the downstream read in those cases as well.
                     self.host.fail = None if outer is None else 'row_diagnostics'
-                    page = reader.events(sessionRef=other['sessionRef'],
-                        scopeRef=other['scopes'][0]['scopeRef'], fromSeq=0)
-                self.assertEqual((page['rowSource'], page['status']), ('fallback', 'complete'))
-                self.assertEqual([r['seq'] for r in page['events']], list(range(100)))
+                    with patch.object(reader, '_discard_rows', wraps=reader._discard_rows) as discard:
+                        if outer is None:
+                            with self.assertRaises(ReaderError) as error:
+                                reader.events(sessionRef=other['sessionRef'], scopeRef=other['scopes'][0]['scopeRef'], fromSeq=0)
+                            self.assertEqual((error.exception.code, error.exception.status), (502, 'read-failure'))
+                            self.assertEqual(discard.call_count, 0)
+                        else:
+                            page = reader.events(sessionRef=other['sessionRef'],
+                                scopeRef=other['scopes'][0]['scopeRef'], fromSeq=0)
+                            self.assertEqual((page['rowSource'], page['status']), ('fallback', 'complete'))
+                            self.assertEqual([r['seq'] for r in page['events']], list(range(100)))
                 self.assertEqual(reader._deadline, previous)
         self.host.fail = None
 
@@ -1054,10 +1076,10 @@ class RowsPaneTests(unittest.TestCase):
                 fails = ((state['failure'] == 'head' and method == 'rows' or
                           state['failure'] == 'witnesses' and method == 'row_witnesses') and
                          params.get('execution_id') == 'cc-'+bad)
-                # U10 reads health once for the inventory's list-window setting before
-                # the per-owner mirror probes; inject at the last OWNER, not that read.
+                # U10's window read comes first; row capabilities are now shared once
+                # per outer native page (eight owners), so fail the last PAGE's probe.
                 fails = fails or (state['failure'] == 'health' and method == 'health' and
-                                  state['health'] >= count + 1)
+                                  state['health'] >= (count - 1) // 8 + 2)
                 if fails:
                     state['failed'].append(method)
                     raise ReaderError(502, 'read-failure', 'synthetic owner rows failure')
@@ -1148,7 +1170,7 @@ class RowsPaneTests(unittest.TestCase):
                 self.assertTrue(visible[0]['title'].startswith('Native history boundary'))
                 self.assertEqual(state['failed'], [{'head':'rows', 'health':'health',
                     'witnesses':'row_witnesses'}[failure]])
-                self.assertEqual(sum(m == 'health' for m,p in calls), 10)  # one window + nine owner probes
+                self.assertEqual(sum(m == 'health' for m,p in calls), 3)  # one window + one per native page
                 self.assertEqual(sum(m == 'row_witnesses' for m,p in calls), 9 if failure == 'witnesses' else 8)
 
     def test_inventory_one_bad_owner_keeps_other_exact_mirror_hidden(self):

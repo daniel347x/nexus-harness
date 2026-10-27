@@ -156,6 +156,37 @@ test('same uuid+scope is mounted once even when a page or resident update re-key
   f.api.reconcile([{...event(1),recordRef:'other-scope',scope:'worker'}],'forward','epoch');assert.equal(f.api.state.rows.size,4); // no text-only/uuid-only dedup
   assert.throws(()=>f.api.reconcile([{...event(2),recordRef:'r1'}],'delta','epoch'),/conflicting event identity/);
 });
+test('resumed task IDs stay generation-scoped so a newest page retains every row after the resume',async()=>{
+  const task=(n,generation)=>({...event(n,'task generation '+generation),seq:n,uuid:'task:doorbell',kind:'task',scope:'main',generation});
+  const rows=[{...event(0),seq:0},task(1,1),{...event(2),seq:2},task(3,2),{...event(4,'Manager recovered and programs resumed'),seq:4}];
+  const f=fixture(()=>page(rows));await f.api.browse(host);
+  assert.equal(f.api.state.rows.size,5);
+  assert.deepEqual(Array.from(f.api.state.order,k=>f.api.state.rows.get(k).seq),[0,1,2,3,4]);
+  assert.equal(f.api.state.dropped,false);
+  assert.match(f.el('history-events').textContent,/Manager recovered and programs resumed/);
+});
+test('resumed task IDs append across pages and still deduplicate re-keyed updates within one generation',async()=>{
+  const task=(n,generation,text)=>({...event(n,text),seq:n,uuid:'task:doorbell',kind:'task',scope:'main',generation});
+  const f=fixture(()=>page([task(0,1,'old doorbell'),{...event(1),seq:1}]));await f.api.browse(host);
+  f.api.reconcile([task(2,2,'new notification'),{...event(3,'new reply'),seq:3}],'forward','epoch');
+  assert.equal(f.api.state.rows.size,4);
+  assert.deepEqual(Array.from(f.api.state.order,k=>f.api.state.rows.get(k).seq),[0,1,2,3]);
+  assert.match(f.api.state.rows.get('r0').node.textContent,/old doorbell/);
+  const row=f.api.state.rows.get('r2');
+  f.api.reconcile([{...task(2,2,'updated notification'),recordRef:'new-task-handle'}],'delta','epoch');
+  assert.equal(f.api.state.rows.size,4);
+  assert.equal(f.api.state.rows.get('r2'),row);
+  assert.match(row.node.textContent,/updated notification/);
+  assert.equal(f.api.state.dropped,false);
+});
+test('replayed prose UUIDs still deduplicate across process generations',async()=>{
+  const f=fixture(()=>page([{...event(0,'original prose'),seq:0,generation:1}]));await f.api.browse(host);
+  const row=f.api.state.rows.get('r0');
+  f.api.reconcile([{...event(0,'replayed prose'),seq:0,generation:2,recordRef:'resumed-prose-handle'}],'delta','epoch');
+  assert.equal(f.api.state.rows.size,1);
+  assert.equal(f.api.state.rows.get('r0'),row);
+  assert.match(row.prose.textContent,/replayed prose/);
+});
 test('a host final native uuid replaces its synthetic streaming uuid under the same record witness',async()=>{
   const f=fixture(()=>page([{...event(1,'partial'),uuid:'synthetic',partial:true}]));await f.api.browse(host);const row=f.api.state.rows.get('r1');
   f.api.reconcile([{...event(1,'final'),uuid:'native',partial:false}],'summary','epoch');

@@ -153,86 +153,132 @@ def _forked(metadata) -> bool:
             or isinstance(md.get("seat_base"), str) or isinstance(md.get("warm_sid"), str))
 
 
+def _freestanding(metadata):
+    """A quick worker/helper launched without a program, from stamped metadata alone."""
+    return (metadata.get("quick") is True and metadata.get("kind") in ("seat", "worker", "helper")
+            and metadata.get("program") in (None, ""))
+
+
+# @beacon[
+#   id=opc-pane@opencode_row,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. Display clocks stay separate and busy is the caller's live augmentation.,
+# ]
+def opencode_row(info, by_id) -> dict | None:
+    """Build one display row, without a live-view filter, clock read or busy state.
+
+    Plain children inherit only their parent's program, not its other launch labels.
+    An absent/cyclic ancestor chain is unattributed. A title on a plain child never
+    makes it a parked fork: its existing parent-join attribution takes precedence.
+    """
+    from oc_running import is_manager_session  # the scripts' one Manager authority; title/folder never decides
+    s, seen, inherited, row = info, {info["id"]}, False, None
+    while True:
+        sid = s["id"]
+        md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+        if md.get("kind") == "warm":
+            if not inherited:
+                return None
+            break
+        if is_manager_session(s):
+            row = {"id": sid, "kind": "manager", "role": "Manager", "backend": "opencode", "manager": True}
+            break
+        parent = s.get("parentID") if isinstance(s.get("parentID"), str) and SESSION_ID.fullmatch(s["parentID"]) else None
+        freestanding = _freestanding(md)
+        plain_child = s.get("parentID") and not (parent and md.get("kind") in ("seat", "worker", "helper")
+                                                and (_core(md.get("program")) or freestanding))
+        title = _text(s.get("title")) or ""
+        cond_title, seat_title = (None, None) if freestanding else (CONDUCTOR_TITLE.match(title), SEAT_TITLE.match(title))
+        title_warm = seat_title and seat_title.group(4).lower() == "warm"
+        if not plain_child and not title_warm:
+            core = _core(md.get("program"))
+            kind = md.get("kind") if md.get("kind") in ("conductor", "seat", "worker", "helper") else None
+            if not core and cond_title and not kind:
+                core, kind = cond_title.group(1), "conductor"
+            if not core and seat_title:
+                core = seat_title.group(1)
+            if not kind:
+                word = seat_title.group(4).lower() if seat_title else ""
+                kind = ("conductor" if cond_title and not seat_title else "helper" if word == "helper"
+                        else "worker" if word == "worker" and not seat_title.group(3) else "seat")
+            n, source = _number(md.get("conductor_n")), None
+            if n is None:
+                prefix = cond_title or seat_title
+                if prefix and prefix.group(1) == core and _number(prefix.group(2)):
+                    n, source = _number(prefix.group(2)), "title"
+            row = {"id": sid, "kind": kind, "program": core}
+            if isinstance(md.get("socket"), str) and 0 < len(md["socket"].strip()) <= SOCKET_LIMIT:
+                row["socket"] = md["socket"].strip()
+            if parent:
+                row["parentId"] = parent
+            if n is not None:
+                row["conductorN"] = n
+                if source:
+                    row["numberSource"] = source
+            if kind != "conductor":
+                for key, value in (("conductorId", md.get("conductor_sid")), ("parentSeat", md.get("parent_seat"))):
+                    if _identity(value):
+                        row[key] = value
+                if md.get("seat_role") in ("lead", "worker"):
+                    row["seatRole"] = md["seat_role"]
+                elif md.get("fresh") is True and md.get("kind") in ("seat", "worker"):
+                    row["seatRole"] = "lead" if md["kind"] == "seat" else "worker"
+            for key, label in (("quick", "quick"), ("fresh", "fresh"), ("quickProgram", "quick_program")):
+                if isinstance(md.get(label), bool):
+                    row[key] = md[label]
+            if isinstance(md.get("manager_session"), str) and re.fullmatch(r"[0-9]{1,6}", md["manager_session"]):
+                row["managerSession"] = md["manager_session"]
+            break
+        if title_warm and not plain_child and not parent:
+            if not inherited:
+                return None  # a parked title-only warm fork, not a plain subagent
+            break
+        inherited = True
+        if not parent or parent not in by_id or parent in seen:
+            break
+        seen.add(parent)
+        s = by_id[parent]
+    if inherited:
+        row = {"id": info["id"], "kind": "subagent", "program": row.get("program") if row else None}
+        if isinstance(info.get("parentID"), str):
+            row["parentId"] = info["parentID"]
+    times = info.get("time") if isinstance(info.get("time"), dict) else {}
+    cost = info.get("cost")
+    row.update(title=_text(info.get("title"), 300) or info["id"], agent=_text(info.get("agent"), 80),
+               model=_model(info.get("model")),
+               cost=round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None,
+               createdAt=_ms(times.get("created")), updatedAt=_ms(times.get("updated")), idleAt=_ms(times.get("idle")),
+               outcome=_text(info.get("outcome"), 40) if isinstance(info.get("outcome"), str) else None,
+               directory=_directory(info))
+    return {key: value for key, value in row.items() if value is not None}
+
+
 # @beacon[
 #   id=opc-pane@program_rows,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=OpenCode sessions → the sidebar's tree rows: program sessions (metadata first, the scripts' title prefix only as the fallback for old Conductors), freestanding quick workers/helpers (metadata quick, no program; never a title read), and ordinary genuine Managers (root, actual manager/manager-gpt agent, no seat/quick/program ownership stamp) as kind manager / role Manager / backend opencode / manager true, each with its socket where it has one; subagent children by parentID; warm forks and every other session dropped. Managers bypass the 45-day window, whose saved identity is revalidated separately. Pure and bounded.,
+#   comment=Live OpenCode inclusion over opencode_row's one attribution/display builder: program rows and freestanding quick work plus genuine Managers and their joined subagents, preserving first-pass/join tie order; Managers bypass the unchanged 45-day horizon, busy is added here and the existing sort/MAX_ROWS stay here.,
 # ]
 def program_rows(sessions: list, busy: set, now: float | None = None) -> list[dict]:
-    """OpenCode sessions → the sidebar's tree rows (display only). Metadata decides; the title prefix is only the
-    fallback for program sessions launched before the scripts stamped it. A freestanding quick worker or helper (stamped
-    `quick` with no program) is listed without a program, from its metadata alone. An ordinary genuine Manager is a
-    root session on an actual Manager agent with no ownership stamp (`oc_running.is_manager_session`) and is listed as
-    kind manager, never from its title or folder; it bypasses the 45-day window. Subagent children join through
-    parentID."""
-    from oc_running import is_manager_session  # the scripts' one Manager authority; title/folder never decides
+    """Keep today's live inclusion, stable join order, 45-day window and row bound.
+
+    Attribution and display fields come only from opencode_row; busy is live-only.
+    Managers and their plain children retain their existing program-less rows.
+    """
     now = time.time() if now is None else now
     horizon = now - WINDOW_DAYS * 86400
     by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)
              and SESSION_ID.fullmatch(s["id"])}
+    attributed = {sid: opencode_row(s, by_id) for sid, s in by_id.items()}
     rows: dict[str, dict] = {}
     for sid, s in by_id.items():
+        row = attributed[sid]
         md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
-        if is_manager_session(s):
-            rows[sid] = {"id": sid, "kind": "manager", "role": "Manager",
-                         "backend": "opencode", "manager": True}
-            continue
-        parent = s.get("parentID") if isinstance(s.get("parentID"), str) and SESSION_ID.fullmatch(s["parentID"]) else None
-        # A Manager's quick worker or helper started with no program: listed by its stamped metadata only.
-        freestanding = (md.get("quick") is True and md.get("kind") in ("seat", "worker", "helper")
-                        and md.get("program") in (None, ""))
-        if s.get("parentID") and not (parent and md.get("kind") in ("seat", "worker", "helper")
-                                      and (_core(md.get("program")) or freestanding)):
-            continue                                         # a plain subagent child: joins below, by parentID
-        title = _text(s.get("title")) or ""
-        if md.get("kind") == "warm":
-            continue                                         # a parked warm fork, never a working session
-        core = _core(md.get("program"))
-        cond_title, seat_title = (None, None) if freestanding else (CONDUCTOR_TITLE.match(title), SEAT_TITLE.match(title))
-        if seat_title and seat_title.group(4).lower() == "warm":
-            continue
-        kind = md.get("kind") if md.get("kind") in ("conductor", "seat", "worker", "helper") else None
-        if not core and cond_title and not kind:
-            core, kind = cond_title.group(1), "conductor"
-        if not core and seat_title:
-            core = seat_title.group(1)
-        if not core and not freestanding:
-            continue                                         # neither a program session nor a freestanding quick one
-        if not kind:
-            word = seat_title.group(4).lower() if seat_title else ""
-            kind = ("conductor" if cond_title and not seat_title else "helper" if word == "helper"
-                    else "worker" if word == "worker" and not seat_title.group(3) else "seat")
-        n = _number(md.get("conductor_n"))
-        source = None
-        if n is None:
-            prefix = cond_title or seat_title
-            if prefix and prefix.group(1) == core and _number(prefix.group(2)):
-                n, source = _number(prefix.group(2)), "title"
-        row = {"id": sid, "kind": kind, "program": core}
-        if isinstance(md.get("socket"), str) and 0 < len(md["socket"].strip()) <= SOCKET_LIMIT:
-            row["socket"] = md["socket"].strip()             # the job Anchor Point it works for (display only)
-        if parent:
-            row["parentId"] = parent                         # e.g. a helper `oc_seat spawn --fire` made its lead's child
-        if n is not None:
-            row["conductorN"] = n
-            if source:
-                row["numberSource"] = source
-        if kind != "conductor":
-            for key, value in (("conductorId", md.get("conductor_sid")), ("parentSeat", md.get("parent_seat"))):
-                if _identity(value):
-                    row[key] = value
-            if md.get("seat_role") in ("lead", "worker"):
-                row["seatRole"] = md["seat_role"]
-            elif md.get("fresh") is True and md.get("kind") in ("seat", "worker"):
-                row["seatRole"] = "lead" if md["kind"] == "seat" else "worker"
-        for key, label in (("quick", "quick"), ("fresh", "fresh"), ("quickProgram", "quick_program")):
-            if isinstance(md.get(label), bool):
-                row[key] = md[label]
-        if isinstance(md.get("manager_session"), str) and re.fullmatch(r"[0-9]{1,6}", md["manager_session"]):
-            row["managerSession"] = md["manager_session"]
-        rows[sid] = row
-    # Subagent children (a Conductor's dispatched workers, a seat's own subagents), along the parentID chain.
+        if row is not None and row["kind"] != "subagent" and (
+                row.get("manager") or row.get("program") or _freestanding(md)):
+            rows[sid] = row
+    # Preserve the old seed-then-join order, including stable ties on createdAt.
     grew = True
     while grew:
         grew = False
@@ -240,25 +286,18 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
             parent = s.get("parentID")
             if sid in rows or not isinstance(parent, str) or parent not in rows:
                 continue
-            md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
-            if md.get("kind") == "warm":
+            row = attributed[sid]
+            if row is None:
                 continue
-            rows[sid] = {"id": sid, "kind": "subagent", "program": rows[parent].get("program"), "parentId": parent}
+            rows[sid] = row
             grew = True
     out = []
     for sid, row in rows.items():
-        s = by_id[sid]
-        times = s.get("time") if isinstance(s.get("time"), dict) else {}
-        created = _ms(times.get("created"))
+        created = row.get("createdAt")
         if created is not None and created < horizon and row.get("manager") is not True:
             continue                    # Managers stay listable: a saved identity is revalidated by its own id
-        cost = s.get("cost")
-        row.update(title=_text(s.get("title"), 300) or sid, agent=_text(s.get("agent"), 80), model=_model(s.get("model")),
-                   cost=round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None,
-                   createdAt=created, updatedAt=_ms(times.get("updated")), idleAt=_ms(times.get("idle")),
-                   outcome=_text(s.get("outcome"), 40) if isinstance(s.get("outcome"), str) else None,
-                   directory=_directory(s), busy=sid in busy)
-        out.append({k: v for k, v in row.items() if v is not None})
+        row['busy'] = sid in busy
+        out.append(row)
     out.sort(key=lambda r: r.get("createdAt") or 0, reverse=True)
     return out[:MAX_ROWS]
 
