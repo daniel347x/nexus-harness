@@ -76,6 +76,42 @@ def canonical_uuid(value):
 
 
 # @beacon[
+#   id=opc-pane@host_row_fields,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Pure host-summary display fields shared by live inventory and History: the existing label/title fallback and cwd guard, registry/display roles, lineage, Manager Session, socket and exact execution identity; no refs, live state, capabilities, transcript reads or new validation.,
+# ]
+def host_row_fields(record) -> dict:
+    """Project the existing record-derived sidebar fields from a host list summary.
+
+    Live augmentation belongs to ClaudeFacade. sessionLabel is retained where the
+    inventory summary already sets it; sessions does not add it to its public rows.
+    """
+    execution = record.get('execution_id')
+    fields = {'uuid': record.get('native_uuid', execution[3:] if isinstance(execution, str) else None),
+              'title': ClaudeFacade._label(record), 'cwd': record.get('cwd'),
+              'role': record.get('role', 'unknown'), 'executionId': execution,
+              'generation': record.get('generation')}
+    labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+    fields['displayRole'], fields['roleSource'] = ClaudeFacade._display_role(record), 'host'
+    lineage = ClaudeFacade._lineage(record)
+    if lineage:
+        fields['lineage'] = lineage
+    if isinstance(record.get('socket'), str) and len(record['socket']) <= 128:
+        fields['socket'] = record['socket']
+    if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
+        fields['managerSession'] = labels['manager_session']
+    if isinstance(record.get('label'), str) and record['label'].strip():
+        fields['sessionLabel'] = fields['title']
+    elif (fields['title'] == record.get('native_uuid') and isinstance(labels.get('title'), str)
+            and labels['title'].strip() and len(labels['title'].encode()) <= 4096):
+        fields['title'] = labels['title'].strip()
+    if not isinstance(fields['cwd'], str) or len(fields['cwd'].encode()) > 4096:
+        fields['cwd'] = 'unknown/label-limit'
+    return fields
+
+
+# @beacon[
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
@@ -717,25 +753,10 @@ class ClaudeFacade:
             lineage['title'] = title.strip()
         return lineage
 
-    def _inventory_record(self, record, successor=None):
+    def _inventory_record(self, record, successor=None, fields=None):
+        """Snapshot the shared display fields plus the facade's existing live augmentation."""
         summary = {k: record[k] for k in ('execution_id', 'native_uuid', 'generation', 'role', 'cwd', 'createdAt') if k in record}
-        summary['title'] = self._label(record)
-        labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
-        summary['displayRole'] = self._display_role(record)
-        lineage = self._lineage(record)
-        if lineage:
-            summary['lineage'] = lineage  # the sidebar tree's edges (display only): a program's, or freestanding
-        if isinstance(record.get('socket'), str) and len(record['socket']) <= 128:
-            summary['socket'] = record['socket']  # launch provenance, including non-program sessions
-        if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
-            summary['managerSession'] = labels['manager_session']  # the Manager Session it was started under
-        if isinstance(record.get('label'), str) and record['label'].strip():
-            summary['sessionLabel'] = summary['title']  # the name chosen at launch wins in the sidebar
-        elif (summary['title'] == record.get('native_uuid') and isinstance(labels.get('title'), str)
-                and labels['title'].strip() and len(labels['title'].encode()) <= 4096):
-            summary['title'] = labels['title'].strip()  # a seat's own title beats a bare UUID
-        if not isinstance(summary.get('cwd'), str) or len(summary['cwd'].encode()) > 4096:
-            summary['cwd'] = 'unknown/label-limit'
+        summary.update(host_row_fields(record) if fields is None else fields)
         summary.update(self._live_state(record))
         summary['lifecycle'] = self._lifecycle(record)
         last_context = self._row_context(record)
@@ -764,7 +785,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Snapshot inventory: current work and launch ancestors lead host pages; live mode asks the host for live records (an older host ignores it) and still filters terminal records itself before paging. Host-store/live reads never enter native history or hide an outage. Explicit unfiltered scans retain mirror proofs; Manager mode still filters exact registry roles and all cursor modes stay bound.,
+    #   comment=Snapshot inventory through host_row_fields' one record-display projection plus facade-owned refs/live state/capabilities: current work and launch ancestors lead pages, live mode still re-filters old-host answers, host-only reads never enter native history or hide an outage, and Manager/native cursor semantics remain unchanged.,
     # ]
     @reader_operation
     def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False):
@@ -774,6 +795,8 @@ class ClaudeFacade:
         the selected mode without changing the unfiltered cursor representation. Host-store
         reads stop at host summaries and propagate outages, never falling back to transcripts.
         Live mode excludes terminal records before ordering/paging, not after a history walk.
+        host_row_fields supplies every record-derived display field; refs and live
+        augmentation stay here and in _inventory_record.
         Read health once per fresh host inventory, not per member or continuation. An older
         host, malformed setting or health outage leaves name fading off, never blocks rows.
         """
@@ -830,7 +853,8 @@ class ClaudeFacade:
                                 record['createdAt'] = self._record_created(record)
                             records.sort(key=lambda r: r['createdAt'], reverse=True)
                         successors = self._successors(records)
-                        records = [self._inventory_record(r, successors.get(r.get('execution_id'))) for r in records]
+                        records = [self._inventory_record(r, successors.get(r.get('execution_id')), host_row_fields(r))
+                                   for r in records]
                     except ReaderError as error:
                         if role is not None or storeRef == self.store_ref:
                             raise  # A host outage is not an empty or native Manager list.
@@ -858,27 +882,21 @@ class ClaudeFacade:
                         # Session-only observation authority: parent validation can run
                         # alongside a cold history load, without draining replay first.
                         'targetRef': self._ref('archive' if self._ended(record) else 'target', (execution, generation)),
-                        'uuid': record.get('native_uuid', execution[3:]),
-                        'title': record.get('title') or (str(record.get('role', 'unknown')) + ' · ' + execution),
-                        'cwd': record.get('cwd', 'unknown'), 'status': record.get('state', 'unknown'),
+                        'uuid': record['uuid'], 'title': record['title'],
+                        'cwd': record['cwd'], 'status': record.get('state', 'unknown'),
                         'fileEpoch': idx.epoch if idx else None,
                         'scopes': [{'label': 'main', 'scopeRef': self._ref('scope', (execution, generation, 'main'))}],
-                        'source': 'host', 'role': record.get('role', 'unknown'),
-                        'executionId': execution, 'generation': generation,
+                        'source': 'host', 'role': record['role'],
+                        'executionId': record['executionId'], 'generation': record['generation'],
                         'createdAt': record.get('createdAt') or None,
                         'state': record.get('state', 'unknown'), 'liveState': self._live_state(record),
                         'capabilities': self._capabilities(record),
                         'lifecycle': record.get('lifecycle', self._lifecycle(record)),
                         'historySeam': {'policy': 'independent-provenance',
                             'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
-                    if record.get('displayRole'):
-                        row['displayRole'], row['roleSource'] = record['displayRole'], 'host'
-                    if record.get('managerSession'):
-                        row['managerSession'] = record['managerSession']
-                    if record.get('lineage'):
-                        row['lineage'] = record['lineage']
-                    if 'socket' in record:
-                        row['socket'] = record['socket']
+                    for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket'):
+                        if key in record:
+                            row[key] = record[key]
                     if 'successor' in record:
                         row['successor'] = record['successor']
                     if record.get('reconnectBlocked'):

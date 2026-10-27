@@ -1,11 +1,14 @@
 """The shared pure row builders retain live display fields without live augmentation."""
 import copy
 import sys
+import tempfile
 from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from opencode_programs import opencode_row, program_rows
+from claude_live import ClaudeFacade, host_row_fields
+from claude_reader import ClaudeReader
 
 
 NOW = 1_792_090_000.0
@@ -67,6 +70,57 @@ class OpenCodeRowSeam(unittest.TestCase):
         root = session('ses_program001', title='[ap:5CKYAT]-001 · first', time={})
         rows = program_rows([grandchild, child, second, root], set(), NOW)
         self.assertEqual([r['id'] for r in rows], [second['id'], root['id'], child['id'], grandchild['id']])
+
+
+class HostRowSeam(unittest.TestCase):
+    def record(self, **fields):
+        return {'execution_id': 'cc-01234567-89ab-cdef-0123-456789abcdef',
+                'native_uuid': '01234567-89ab-cdef-0123-456789abcdef', 'generation': 1,
+                'role': 'worker', 'cwd': '/fixture', 'state': 'ready', 'owner': 'owned', **fields}
+
+    def test_host_summary_fields_and_existing_label_fallback_are_pure(self):
+        record = self.record(program='[ap:5CKYAT]', socket='[ap:SOCKET]',
+                             labels={'title': '  own seat title  ', 'kind': 'seat', 'quick': True,
+                                     'manager_session': '222'})
+        original = copy.deepcopy(record)
+        fields = host_row_fields(record)
+        self.assertEqual(fields, {'uuid': record['native_uuid'], 'title': 'own seat title',
+            'cwd': '/fixture', 'role': 'worker', 'executionId': record['execution_id'], 'generation': 1,
+            'displayRole': 'quick-worker', 'roleSource': 'host', 'socket': '[ap:SOCKET]', 'managerSession': '222',
+            'lineage': {'program': '5CKYAT', 'kind': 'seat', 'quick': True,
+                        'managerSession': '222', 'title': 'own seat title'}})
+        self.assertEqual(record, original)
+        self.assertTrue(set(fields).isdisjoint({'liveState', 'capabilities', 'createdAt', 'targetRef', 'fileEpoch'}))
+
+    def test_chosen_label_and_cwd_socket_guards_are_the_existing_rules(self):
+        record = self.record(label=' Chosen label ', title='ignored', cwd=42, socket='s' * 129)
+        fields = host_row_fields(record)
+        self.assertEqual((fields['title'], fields['sessionLabel'], fields['cwd']),
+                         ('Chosen label', 'Chosen label', 'unknown/label-limit'))
+        self.assertNotIn('socket', fields)
+        self.assertNotIn('sessionLabel', host_row_fields(self.record()))
+
+    def test_facade_calls_the_shared_builder_and_retains_only_existing_public_fields(self):
+        record = self.record(label='Chosen label', socket='[ap:SOCKET]')
+
+        class Host:
+            def call(self, method, **params):
+                if method == 'list':
+                    return [copy.deepcopy(record)]
+                if method == 'health':
+                    return {'implemented': []}
+                raise AssertionError(method)
+
+        with tempfile.TemporaryDirectory() as root:
+            facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': root}]), Host())
+            row = facade.sessions(storeRef=facade.store_ref)['sessions'][0]
+            pure = host_row_fields(record)
+            for key, value in pure.items():
+                if key != 'sessionLabel':
+                    self.assertEqual(row[key], value)
+            self.assertEqual(facade._inventory_record(record)['sessionLabel'], 'Chosen label')
+            self.assertNotIn('sessionLabel', row, 'the old API did not expose the summary-only launch-label marker')
+            self.assertTrue({'liveState', 'capabilities', 'createdAt', 'targetRef', 'fileEpoch'} <= set(row))
 
 
 if __name__ == '__main__':
