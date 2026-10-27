@@ -1,6 +1,6 @@
 """Append-only bytes + FULL-synchronous SQLite index/projections, private to the host."""
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -384,3 +384,68 @@ class Store:
         return {'base64': base64.b64encode(data).decode('ascii'), 'start': start,
                 'next_start': start + len(data), 'total': row['length'],
                 'has_more': start + len(data) < row['length']}
+
+    # @beacon[
+    #   id=opc@Store.raw_frames,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Read-only whole-frame batch: one log-head query and one open per stream; at most 4 MiB and 1000 cursors per call, with remaining continuations and explicit skips for the ordinary raw fallback.,
+    # ]
+    def raw_frames(self, cursors, budget=4*1024*1024):
+        """Read one bounded slice of requested frames, never a limit on the caller's history.
+
+        `frames` maps served cursors to exact base64 bytes and total length. `remaining`
+        preserves the unprocessed suffix (byte/cursor budget); `skipped` names cursors
+        needing ordinary paged raw reads. No writes, transaction or intervening await.
+        """
+        if not isinstance(cursors, list):
+            raise ValueError('cursors must be a list')
+        budget = min(max(int(budget), 1), 4*1024*1024)
+        last = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+        frames, skipped, remaining, streams, used = {}, [], cursors[1000:], {}, 0
+        with ExitStack() as opened:
+            for number, cursor in enumerate(cursors[:1000]):
+                try:
+                    identity, seq = cursor.split(':', 1)
+                    if not seq.isdigit():
+                        raise ValueError('invalid sequence')
+                    seq = int(seq)
+                except (AttributeError, ValueError):
+                    skipped.append({'cursor': cursor, 'reason': 'invalid-cursor'})
+                    continue
+                if identity != self.identity:
+                    skipped.append({'cursor': cursor, 'reason': 'foreign-cursor'})
+                    continue
+                if seq > last:
+                    skipped.append({'cursor': cursor, 'reason': 'invalid-cursor'})
+                    continue
+                row = self.db.execute('SELECT sid,generation,stream,offset,length FROM events WHERE seq=?',
+                                      (seq,)).fetchone()
+                if not row or not row['stream']:
+                    skipped.append({'cursor': cursor, 'reason': 'no-raw'})
+                    continue
+                total = row['length']
+                if total > budget:
+                    skipped.append({'cursor': cursor, 'reason': 'oversize'})
+                    continue
+                if used + total > budget:
+                    remaining = cursors[number:]
+                    break
+                path = self.path(row['sid'], row['generation'], row['stream'])
+                if path not in streams:
+                    try:
+                        streams[path] = opened.enter_context(path.open('rb'))
+                    except OSError:
+                        streams[path] = None
+                stream = streams[path]
+                if stream is None:
+                    skipped.append({'cursor': cursor, 'reason': 'raw-unavailable'})
+                    continue
+                stream.seek(row['offset'])
+                data = stream.read(total)
+                used += len(data)  # short reads consume this call's I/O budget too
+                if len(data) != total:
+                    skipped.append({'cursor': cursor, 'reason': 'short-read'})
+                    continue
+                frames[cursor] = {'base64': base64.b64encode(data).decode('ascii'), 'total': total}
+        return {'frames': frames, 'remaining': remaining, 'skipped': skipped}

@@ -565,6 +565,110 @@ def test_multi_megabyte_frames_no_sdk_cap_and_paged_raw(tmp_path, mode, size, ki
     asyncio.run(scenario())
 
 
+@pytest.fixture
+def raw_frames_store(tmp_path):
+    store = Store(tmp_path / 'frames')
+    sid = str(uuid.uuid4())
+    private_dir(store.root / sid / 'g000001')
+    try:
+        yield store, sid
+    finally:
+        store.db.close()
+
+
+def retain_raw_frame(store, sid, data, stream='stdout'):
+    offset = store.append_bytes(sid, 1, stream, data)
+    return store.event(sid, 1, 'unknown_frame', stream=stream, offset=offset, length=len(data))
+
+
+def test_raw_frames_exact_whole_bytes_one_head_query_and_one_open_per_stream(raw_frames_store, monkeypatch):
+    store, sid = raw_frames_store
+    originals = [b'{ "unknown" : "snow\xe9\x9b\xaa" }\r\n', b'malformed\xff\n', b'stderr\x00\r\n']
+    cursors = [retain_raw_frame(store, sid, data, 'stderr' if n == 2 else 'stdout')
+               for n, data in enumerate(originals)]
+    statements, opens = [], []
+    store.db.set_trace_callback(statements.append)
+    original_open = Path.open
+    def counted_open(path, *args, **kwargs):
+        opens.append(path)
+        return original_open(path, *args, **kwargs)
+    with monkeypatch.context() as change:
+        change.setattr(Path, 'open', counted_open)
+        result = store.raw_frames(cursors)
+    store.db.set_trace_callback(None)
+    assert sum('MAX(seq)' in sql for sql in statements) == 1
+    assert len(opens) == len(set(opens)) == 2
+    assert not result['remaining'] and not result['skipped']
+    for cursor, data in zip(cursors, originals):
+        frame = result['frames'][cursor]
+        assert frame['total'] == len(data)
+        assert base64.b64decode(frame['base64'], validate=True) == data
+        assert frame['base64'] == store.raw(cursor)['base64']
+    assert not any(sql.startswith(('INSERT', 'UPDATE', 'DELETE', 'BEGIN')) for sql in statements)
+
+
+def test_raw_frames_budget_remaining_and_cursor_cap_continue_without_loss(raw_frames_store):
+    store, sid = raw_frames_store
+    cursors = [retain_raw_frame(store, sid, data) for data in (b'abc', b'defg', b'hijkl', b'mn')]
+    found, pending = {}, cursors
+    while pending:
+        page = store.raw_frames(pending, budget=7)
+        assert not page['skipped']
+        assert sum(f['total'] for f in page['frames'].values()) <= 7
+        assert len(page['remaining']) < len(pending)
+        found.update(page['frames'])
+        pending = page['remaining']
+    assert list(found) == cursors
+    # The per-call cursor cap also has a continuation, not a first-N history limit.
+    many = [store.event(sid, 1, 'metadata') for _ in range(1002)]
+    first = store.raw_frames(many)
+    assert len(first['skipped']) == 1000 and first['remaining'] == many[1000:]
+    second = store.raw_frames(first['remaining'])
+    assert len(second['skipped']) == 2 and not second['remaining']
+
+
+def test_raw_frames_skips_oversize_invalid_foreign_no_raw_and_short_reads(raw_frames_store):
+    store, sid = raw_frames_store
+    large = retain_raw_frame(store, sid, b'x' * (16*1024*1024))
+    normal = retain_raw_frame(store, sid, b'exact\r\n')
+    short = store.event(sid, 1, 'native_frame', stream='stdout', offset=16*1024*1024+7, length=5)
+    no_raw = store.event(sid, 1, 'metadata')
+    cursors = [large, normal, short, no_raw, 'invalid', 'foreign:1', store.cursor(999999)]
+    page = store.raw_frames(cursors, budget=99*1024*1024)  # max 4 MiB still applies
+    assert set(page['frames']) == {normal} and not page['remaining']
+    assert {s['cursor']: s['reason'] for s in page['skipped']} == {
+        large: 'oversize', short: 'short-read', no_raw: 'no-raw', 'invalid': 'invalid-cursor',
+        'foreign:1': 'foreign-cursor', store.cursor(999999): 'invalid-cursor'}
+    output, start = bytearray(), 0
+    while True:
+        piece = store.raw(large, start=start, length=4*1024*1024)
+        output.extend(base64.b64decode(piece['base64']))
+        if not piece['has_more']:
+            break
+        start = piece['next_start']
+    assert output == b'x' * (16*1024*1024)  # a skipped frame is still fully readable
+    with pytest.raises(OSError, match='missing bytes'):
+        store.raw(short)
+
+
+def test_raw_frames_health_and_dispatch_preserve_unknown_frame_bytes(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            mid, _ = await send(client, row, 'raw')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            assert 'raw_frames' in (await client.acall('health'))['implemented']
+            replay = await client.acall('replay', execution_id=row['execution_id'], limit=500)
+            unknown = next(e for e in replay['events'] if e['kind'] == 'unknown_frame')
+            page = await client.acall('raw_frames', cursors=[unknown['cursor'], 'foreign:1'])
+            raw = await client.acall('raw', cursor=unknown['cursor'])
+            assert page == {'frames': {unknown['cursor']: {'base64': raw['base64'], 'total': raw['total']}},
+                            'remaining': [], 'skipped': [{'cursor': 'foreign:1', 'reason': 'foreign-cursor'}]}
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
 def test_idle_busy_generation_duplicate_owners_and_no_viewer_dependency(tmp_path):
     async def scenario():
         host, serving, client, row, session = await setup(tmp_path)
