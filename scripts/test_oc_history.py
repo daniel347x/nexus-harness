@@ -810,3 +810,78 @@ def test_verified_non_numeric_version_is_unknown(archive_env):
     archive_and_export(e)
     e.con.execute("UPDATE sessions SET archive_version='unrecognized' WHERE key=?", (CC,))
     assert h.verified(CC, con=e.con, sources=e.sources) == (False, 'version-unknown')
+
+
+def test_metadata_only_transcript_uses_file_mtime_and_exports_that_month(archive_env):
+    e = archive_env
+    jsonl(e.path, [{'type': 'mode', 'mode': 'fixture'}, {'type': 'cost-state', 'totalCostUSD': 0}])
+    e.sources.records = []
+    modified_ns = h.stamp_ms('2026-09-05T10:11:12.345Z') * 1_000_000 + 789123
+    os.utime(e.path, ns=(modified_ns, modified_ns))
+    expected = int(e.path.stat().st_mtime_ns // 1_000_000)
+    result = h.archive(e.con, h.Selection(sessions={CC}), sources=e.sources, telemetry=e.telemetry)
+    assert result['archived'] == 1 and result['failed'] == 0
+    row = e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone()
+    published = h.export_archive(e.con)
+    assert [p['period'] for p in published['exported']] == ['2026-09']
+    assert row['created_at'] == row['last_at'] == expected != 0
+    assert row['first_at'] is None and row['turns'] == 0 and body(e.con, CC) == []
+    assert json.loads(row['source_json']) == {'native': True, 'cwd': None}
+    folder = Path(h.oc_history_settings.load().export_dir)
+    assert (folder / 'session-history-2026-09.jsonl.gz').exists()
+    assert not (folder / 'session-history-1970-01.jsonl.gz').exists()
+    assert h.verified(CC, con=e.con, sources=e.sources) == (True, 'ok')
+    changes = e.con.total_changes
+    assert h.archive(e.con, h.Selection(sessions={CC}), sources=e.sources, telemetry=e.telemetry)['unchanged'] == 1
+    assert h.export_archive(e.con)['exported'] == [] and e.con.total_changes == changes
+
+
+@pytest.mark.parametrize('clock', ['record', 'host'])
+def test_record_or_host_clock_is_not_replaced_by_file_mtime(archive_env, clock):
+    e = archive_env
+    if clock == 'host':
+        jsonl(e.path, [{'type': 'mode', 'mode': 'fixture'}])
+    else:
+        e.sources.records = []
+    modified_ns = h.stamp_ms('2026-09-05T10:11:12.345Z') * 1_000_000
+    os.utime(e.path, ns=(modified_ns, modified_ns))
+    result = h.archive(e.con, h.Selection(sessions={CC}), sources=e.sources, telemetry=e.telemetry)
+    assert result['archived'] == 1 and result['failed'] == 0
+    row = e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone()
+    assert row['created_at'] == row['last_at'] == MS
+    assert [p['period'] for p in h.export_archive(e.con)['exported']] == ['2026-10']
+
+
+def test_file_mtime_month_move_republishes_departed_empty_period_after_commit_only(archive_env):
+    e = archive_env
+    jsonl(e.path, [{'type': 'mode', 'mode': 'fixture'}])
+    e.sources.records = []
+    first = h.stamp_ms('2026-09-05T10:11:12.345Z') * 1_000_000
+    os.utime(e.path, ns=(first, first))
+    h.archive(e.con, h.Selection(sessions={CC}), sources=e.sources, telemetry=e.telemetry)
+    h.export_archive(e.con)
+    folder = Path(h.oc_history_settings.load().export_dir)
+    old_image = folder / 'session-history-2026-09.jsonl.gz'
+    assert export_lines(old_image)[0]['sessions'] == 1
+    second = h.stamp_ms('2026-10-02T00:00:00Z') * 1_000_000
+    os.utime(e.path, ns=(second, second))
+    changed = h.archive(e.con, h.Selection(sessions={CC}), sources=e.sources, telemetry=e.telemetry)
+    assert changed['written'] == [CC]
+    # A process can die here, after the month relocation commits but before export.
+    assert export_lines(old_image)[0]['sessions'] == 1
+    unchanged = h.archive(e.con, h.Selection(sessions={CC}), sources=e.sources, telemetry=e.telemetry)
+    assert unchanged['archived'] == 0 and unchanged['unchanged'] == 1
+    exported = h.export_archive(e.con)
+    assert {p['period'] for p in exported['exported']} == {'2026-09', '2026-10'}
+    assert export_lines(old_image)[0]['sessions'] == export_lines(old_image)[0]['units'] == 0
+    assert len(export_lines(old_image)) == 1
+    assert export_lines(folder / 'session-history-2026-10.jsonl.gz')[0]['sessions'] == 1
+    assert h.verified(CC, con=e.con, sources=e.sources) == (True, 'ok')
+    restored = h.rebuild(folder, e.tmp / 'moved-rebuilt.sqlite3')
+    con = h.open_archive(restored['path'])
+    try:
+        assert data_rows(con) == data_rows(e.con)
+        assert {'2026-09', '2026-10'} <= set(json.loads(h.meta_get(con, 'export_periods')))
+        assert h.export_archive(con)['exported'] == []
+    finally:
+        con.close()

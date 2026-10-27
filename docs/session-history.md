@@ -126,6 +126,7 @@ one transaction. Metadata retains names, source records, costs/tokens, models,
 effort, telemetry and seals. Archive columns use epoch milliseconds; the
 live-compatible `turn_facts_json` uses seconds and the existing `TurnLedger`
 summary shape (which excludes a native fork's copied base from its own facts).
+If neither records nor host supply a clock, `created_at` and `last_at` use the source file's `st_mtime_ns // 1_000_000` at archive time, not a zero sentinel; a changed witness republishes both old and new periods, including an old period now empty.
 
 Bodies are dense source-order turns (`seq`, `role`, `ts`, `text`, then optional
 assistant `tools`, `model`, `effort`, or user `origin`). The SHA-256 is of the

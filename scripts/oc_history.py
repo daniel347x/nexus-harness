@@ -665,6 +665,10 @@ def write_session(con, row, reduced, *, ledger, unit_telemetry):
         unit = con.execute('SELECT archived_at FROM units WHERE unit_key=?', (row['unit_key'],)).fetchone()
         row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, unit[0] + 1 if unit else 0)
         row['pruned_at'] = old['pruned_at'] if old else None
+        if old and period_for(old['created_at']) != period_for(row['created_at']):
+            _remember_export_periods(con, [period_for(value, grain)
+                                     for value in (old['created_at'], row['created_at'])
+                                     for grain in ('month', 'year')])
         _upsert(con, 'sessions', SESSION_COLUMNS, row)
         _upsert(con, 'bodies', ('key', 'codec', 'body'), {'key': row['key'], 'codec': 'zlib-json', 'body': compressed})
         refresh_unit(con, row['unit_key'], ledger, unit_telemetry, row['archived_at'])
@@ -702,10 +706,25 @@ class Selection:
 
 
 # @beacon[
+#   id=opc-history@session_times,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The last-resort clock rule: when both record and host clocks are absent use the source file's mtime_ns floored to epoch milliseconds for created_at and last_at; observed source clocks retain their existing precedence and no unknown-date sentinel is invented.,
+# ]
+def session_times(created_at, last_at, source_file):
+    """Keep source clocks; only a wholly clockless source takes its file mtime."""
+    if created_at is None and last_at is None:
+        modified_at = int(os.stat(source_file).st_mtime_ns // 1_000_000)
+        return modified_at, modified_at
+    return (created_at if created_at is not None else 0,
+            last_at if last_at is not None else 0)
+
+
+# @beacon[
 #   id=opc-history@archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Archive selected conversations from transcript census plus host selected LISTs and OpenCode GETs, linking all meta-named children including pending transcripts. Cheap equal-witness skips read no histories/telemetry; changed session/body/unit commit together, host failure never fabricates unmanaged metadata and failures await the next sweep.,
+#   comment=Archive selected conversations from transcripts plus host selected LISTs and OpenCode GETs; preserve source clocks and use file mtime only when record/host clocks are both absent, with all meta-named child links. Equal witnesses read no histories/telemetry; changed session/body/unit commit together and host failure never fabricates unmanaged metadata.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None):
     sources = sources or Sources()
@@ -809,15 +828,17 @@ def archive(con, selection, *, sources=None, telemetry=None):
                     source, role, title = record, record.get('role'), fields.get('title')
                 else:
                     source, role, title = {'native': True, 'cwd': reduced.cwd}, None, t.native_uuid
+                created_at, last_at = session_times(
+                    reduced.created_at if reduced.created_at is not None else stamp_ms((record or {}).get('first_launched_at')),
+                    reduced.last_at if reduced.last_at is not None else stamp_ms(list_recency(record or {})),
+                    t.path)
                 row = {'key': key, 'unit_key': unit_key(key, core, parents, cores), 'backend': 'claude',
                        'id': key.removeprefix('claude:'), 'native_uuid': t.native_uuid, 'program_core': core,
                        'parent_key': t.parent_key, 'kind': 'subagent' if t.parent_key else 'session', 'role': role,
                        'title': title, 'chosen_name': names.get(t.native_uuid) if not t.parent_key else None,
                        'socket': fields.get('socket') if not t.parent_key else None,
                        'manager_session': fields.get('managerSession'), 'cwd': reduced.cwd or fields.get('cwd'),
-                       'created_at': reduced.created_at if reduced.created_at is not None else int(
-                           (record or {}).get('first_launched_at', 0) * 1000),
-                       'last_at': reduced.last_at if reduced.last_at is not None else int((list_recency(record or {}) or 0) * 1000),
+                       'created_at': created_at, 'last_at': last_at,
                        'close_reason': (record or {}).get('close_reason'), 'outcome': (record or {}).get('outcome'),
                        'source_json': compact(source)}
                 if reduced.fork:
@@ -1071,14 +1092,22 @@ def export_header(path):
     return None
 
 
+def _remember_export_periods(con, labels):
+    """Remember departed periods transactionally, including ones now containing no rows."""
+    known = set(json.loads(meta_get(con, 'export_periods') or '[]'))
+    updated = known | set(labels)
+    if updated != known:
+        meta_set(con, 'export_periods', compact(sorted(updated)))
+
+
 # @beacon[
 #   id=opc-history@export_archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=One export writer for month and year grain: each missing or through-stale period is a complete one-read-transaction image of units sessions and decoded turns, gzip to a same-folder temp then fsync and os.replace. Every run heals archive-commit/export crashes and later stale overlapping publications.,
+#   comment=One atomic month/year export writer from one read transaction: missing or stale whole-period images include source-clock relocations and remembered periods now empty. Header counts detect departures as well as through advances; gzip to same-folder temp then fsync/replace heals interrupted and overlapping publications.,
 # ]
 def export_archive(con, settings=None, *, month=None):
-    """Publish missing/stale whole periods, including unit-only seal/metadata changes."""
+    """Publish complete periods, including seals and clock moves out of an old period."""
     settings = settings or oc_history_settings.load()
     folder, exported, failures = Path(settings.export_dir), [], []
     folder.mkdir(parents=True, exist_ok=True)
@@ -1086,17 +1115,21 @@ def export_archive(con, settings=None, *, month=None):
     period_sql = f"strftime('{grain_sql}',s.created_at / 1000.0,'unixepoch')"
     con.execute('BEGIN')
     try:
-        periods = con.execute(f"""SELECT {period_sql} AS period, count(*) AS sessions,
+        periods = {row['period']: dict(row) for row in con.execute(f"""SELECT {period_sql} AS period, count(*) AS sessions,
             count(DISTINCT s.unit_key) AS units,
             max(max(s.archived_at,coalesce(s.pruned_at,0),coalesce(u.archived_at,0))) AS through
-            FROM sessions s LEFT JOIN units u ON u.unit_key=s.unit_key GROUP BY period ORDER BY period""").fetchall()
-        for period in periods:
+            FROM sessions s LEFT JOIN units u ON u.unit_key=s.unit_key GROUP BY period ORDER BY period""")}
+        for label in json.loads(meta_get(con, 'export_periods') or '[]'):
+            if len(label) == (4 if settings.export_grain == 'year' else 7):
+                periods.setdefault(label, {'period': label, 'sessions': 0, 'units': 0, 'through': 0})
+        for period in sorted(periods.values(), key=lambda row: row['period']):
             label = period['period']
             if month and label != (month[:4] if settings.export_grain == 'year' else month):
                 continue
             path = folder / f'session-history-{label}.jsonl.gz'
             old = export_header(path)
-            if old and old['through'] >= period['through']:
+            if old and old['through'] >= period['through'] and (
+                    old.get('sessions'), old.get('units')) == (period['sessions'], period['units']):
                 continue
             try:
                 header = {'type': 'header', 'archive': {'format': 'session-history-archive', 'format_version': 1,
@@ -1277,10 +1310,10 @@ def verify_archive(con, settings, *, sources=None, program=None, keys=None):
 #   id=opc-history@rebuild,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Rebuild an archive from backup files alone: stream every period, verify canonical uncompressed body hashes, recover turn counts from turns arrays and retain the newest session and greatest-archived_at unit image across months/years. Required meta is initialized; a complete temporary database replaces the requested target.,
+#   comment=Rebuild from backups alone: verify canonical body hashes, recover counts from turns arrays and retain newest session/unit images across periods; restore the period inventory including empty images so later exports still heal them. Required meta is initialized and a complete temporary database replaces the target.,
 # ]
 def rebuild(folder, target):
-    """Build from exports only, without any host, API, transcript or telemetry reads."""
+    """Restore rows and period inventory from exports alone, with no live source reads."""
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, temp = tempfile.mkstemp(prefix='.history-rebuild-', suffix='.sqlite3', dir=target.parent)
@@ -1295,6 +1328,7 @@ def rebuild(folder, target):
                     value = json.loads(line)
                     kind = value.pop('type')
                     if kind == 'header':
+                        _remember_export_periods(con, [value['month']])
                         continue
                     if kind == 'unit':
                         previous = con.execute('SELECT archived_at FROM units WHERE unit_key=?',
