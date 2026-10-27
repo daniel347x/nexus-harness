@@ -724,7 +724,7 @@ def session_times(created_at, last_at, source_file):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Archive selected conversations from transcripts plus host selected LISTs and OpenCode GETs; preserve source clocks and use file mtime only when record/host clocks are both absent, with all meta-named child links. Equal witnesses read no histories/telemetry; changed session/body/unit commit together and host failure never fabricates unmanaged metadata.,
+#   comment=Archive selected conversations from transcripts plus host selected LISTs and OpenCode GETs; record-only program launches are written only for new or claude-record rows, preserving stored conversations when transcripts are gone. Preserve source clocks and use file mtime only when record/host clocks are both absent, with all meta-named child links. Equal witnesses read no histories/telemetry; changed session/body/unit commit together and host failure never fabricates unmanaged metadata.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None):
     sources = sources or Sources()
@@ -852,6 +852,17 @@ def archive(con, selection, *, sources=None, telemetry=None):
                 if key in transcripts:
                     continue
                 report['source_counts']['claude'] += 1
+                previous = old.get(key)
+                if previous:
+                    try:
+                        witness = json.loads(previous['witness'])
+                    except (ValueError, TypeError, RecursionError):
+                        witness = None
+                    if not isinstance(witness, dict) or witness.get('kind') != 'claude-record':
+                        # A missing transcript is not evidence of a never-written launch.
+                        report['unchanged'] += 1
+                        report.setdefault('source_gone', []).append(key)
+                        continue
                 try:
                     reduced = Reduced(created_at=int((record.get('first_launched_at') or 0) * 1000),
                                       last_at=int((list_recency(record) or 0) * 1000),
