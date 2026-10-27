@@ -2603,7 +2603,12 @@ in the layout as it is then): the text box's text keeps its width, because outsi
 box's right padding already holds the room the strip takes (the cost: the text wraps a strip's
 width, about 42 px, short of the box's right edge even with the keyboard down), and the box stays
 exactly where it was on the screen. Once the keyboard resizes the frame, the text box and its
-buttons go to the bottom of the screen and stay there as the keyboard settles or the box grows. A
+buttons go to the bottom of the screen and stay there as the keyboard settles or the box grows.
+Through all of it the line you are reading in the conversation stays where it was on the screen,
+many turns up included: the narrower page rewraps every message taller and Safari before 27 has no
+scroll anchoring, so the shell puts that line back after each change it makes (opening, each
+keyboard resize or pan, closing); your own scrolling lets it go, and a conversation following its
+newest message keeps following. A
 finger on one of the text box's buttons (Refine, After ---, ⋯ and its items, Send, maximize) holds the
 frame still until that tap's click: the keyboard resizing or the box losing
 focus waits until the click has landed (or the touch was cancelled, or the next touch lands
@@ -2629,7 +2634,7 @@ has no strip (the keyboard is down there).
 **Strip diagnostics**, for a strip that misbehaves on a real phone: ⋯ → **Strip diagnostics** starts
 recording for this page load (or open `/m?thumbdebug=1`); use the strip; then ⋯ → **Copy strip
 diagnostics** copies the last 10 seconds to paste into the Manager chat: every strip event and drag
-frame, with both scrollers, the window and visual-viewport offsets and the frame's and strip's
+frame and each move that keeps the reading line still (`hold:N`), with both scrollers, the window and visual-viewport offsets and the frame's and strip's
 screen positions. The log is also shown under *Strip diagnostics* below the setup. It sends and
 stores nothing.
 
@@ -2753,7 +2758,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains all thirty `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -2830,6 +2835,14 @@ as on iOS. `?app=`/`?css=` load another `m.js`/`m.css`: the code before this rul
 without shrinking the layout viewport. It checks the compact phone versus growing tablet draft, keyboard-shell
 home and visible conversation room, maximize/restore, layout-free toasts, three-second fading, sticky errors and
 the full-note log, retaining numbered JSON checks. Run just that check with `--suite phone-composer`.
+`phone-keyboard-reading` runs the same way (390×664) with scroll anchoring off on the whole page, as on Safari ≤ 26
+(Chrome's anchoring hid the keyboard shell's jump from every other suite): the actual `/m` page, a 70-turn conversation
+read ten turns up, the line at the top of what is on screen staying within 8 px (the word there within a line) and the
+turn at the top unchanged at the tap, the keyboard in one step and as iOS's three resizes with a pan, 1.5 s of polls and
+the keyboard down; a second tap; Dan's own scroll with the keyboard up kept through a keyboard resize and that line
+staying the top line when the keyboard goes; the same with anchoring on (no double correction); and a conversation
+following its newest message following throughout. `?app=PATH` loads another `m.js`: the code before the hold fails it
+by about 2,800 px.
 `handle-links.html` runs the actual `handle-links.js` on pane markup (prose from the actual message renderer under
 `sessions.css`, a tool-bar `<button>`, a `<summary>`, a `<pre>`, highlight.js tokens, a pressable row, a link, a text box):
 exactly the handles decorated, the rendered DOM unchanged, hits at each handle and none past a line's end, a click/tap
