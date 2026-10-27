@@ -6,8 +6,9 @@ character compact-JSON input preview for each tool call, with its status and any
 child conversation link. It saves **no thinking, tool output or attachments**.
 Native fork transcripts retain their copied base conversation, in file order.
 
-This command does not delete anything from a live store. The pane's History
-reader is separate: no reducer is imported into a request thread.
+Archiving and dry runs delete nothing. Only an explicit `history prune`, or a
+sweep after Dan switches trimming on, removes verified live copies. The pane's
+History reader is separate: no reducer is imported into a request thread.
 
 ## Files
 
@@ -43,6 +44,8 @@ bash scripts/oc.sh history export --month 2026-10
 bash scripts/oc.sh history seals --backfill
 bash scripts/oc.sh history status
 bash scripts/oc.sh history prune --dry-run
+# On Dan's word, the Manager may perform one trim run:
+bash scripts/oc.sh history prune
 ```
 
 `archive` without a selector uses `sweep_idle_hours`. `--session` takes archive
@@ -63,7 +66,7 @@ that never produced a transcript; a conversation archived from its transcript
 keeps its archived body when that transcript is gone. OpenCode history uses only
 `oc_client` GETs, unfiltered and paged oldest first; parked warm forks are archived too.
 
-## Trim plan (dry run)
+## Trimming: archive first, Dan's switch
 
 `history prune --dry-run` prints a grouped account for Dan: the programs and
 conversations that would go, estimated bytes in each store, and the first rule
@@ -84,7 +87,25 @@ only for programs that pass the ledger-age and current-seal checks.
 
 `trim_enabled` stays **false**. Dan sees the dry run and opens a few archived
 programs in 📦 History before he decides whether the Manager switches trimming
-on. This checkpoint supplies the dry run; deletion execution is not yet added.
+on in the committed config, or performs one explicit `history prune`. There is
+no confirmation, force flag, batch cap or cooling-off delay.
+
+The one executor deletes children first through OpenCode's existing API
+deleter (404 means already gone), or uses the host's `forget` verb when health
+advertises it. Older hosts leave Claude conversations **waiting for the host's
+`forget` verb**, not failed. Immediately before each action the same plan reads
+fresh live membership/status, stars, and the full verification gate for every
+conversation that action removes. A changed/unarchived descendant keeps its
+ancestors, with the failing key in the result. The two original Workflowy
+root/seal observations are reused, not a cached verification result.
+
+`pruned_at` is written after an OpenCode DELETE returns. A Claude background
+job is not completion: the executor reads `state` once by id after acceptance
+and records deletion only when `archived` is present and `forget_pending` is
+clear. Otherwise it reports pending; the next run observes the tombstone again.
+No polling wait delays the command. Completed changes republish their months
+through the existing complete, atomic export writer. Database files do not
+shrink; their freed pages are reused, with no VACUUM.
 
 ## Background operation and activation
 
@@ -103,7 +124,9 @@ check, not an immediate retry.
 
 A sweep archives changed sessions idle at least `sweep_idle_hours`, refreshes
 unit seal metadata, publishes every missing/stale export, and records its
-counts and completion time. The first sweep (or full `archive --all`) also runs
+counts and completion time. Only when `trim_enabled` is true does it then call
+the same trim executor; when false it adds no trim plan or host/Workflowy call.
+The first sweep (or full `archive --all`) also runs
 the pre-ledger seal backfill once. It reads each known program root and uses
 `oc_sessions.seal_created_ms` for sealed roots: two Workflowy reads per sealed
 core. Reopened roots receive no ledger line. An unavailable seal creation time
@@ -113,7 +136,8 @@ pending for the next sweep; `seals --backfill` can also run it explicitly.
 The CLI and seal trigger activate when these scripts are merged. The daily
 thread activates at the Manager App's next normal restart; its first production
 backfill waits at least the configured start delay. No service is restarted by
-the archiver. This version performs no trimming (the executor and `junk` are later work).
+the archiver. Trimming scripts activate on merge; `forget` activation is the
+Manager's host restart, never something this command performs. `junk` is separate.
 
 ## Settings
 
@@ -133,7 +157,7 @@ types use their defaults and are listed once by `history status`.
 | `export_grain` | `"month"` (`"year"` is also supported) |
 | `archive_path` / `export_dir` / `seal_ledger_path` | The paths above |
 | `pins_path` | `~/.local/state/opencode-companion/transcription-pane/session-pins.json` |
-| `trim_sealed_days` / `trim_enabled` | 7 / `false` (later trim executor) |
+| `trim_sealed_days` / `trim_enabled` | 7 / `false` (Dan's automatic-trim switch) |
 
 **For tests or measurements, override all four output paths** (`archive_path`,
 `export_dir`, `seal_ledger_path`, `pins_path`) in a scratch config. A fresh HOME
@@ -172,7 +196,7 @@ does not read unchanged histories or telemetry. Ledger-only seal changes are
 separate unit changes and republish all the unit's member months.
 
 `verified(key)` in `oc_history.py` is the single V1–V3 gate for `verify`, dry
-runs and the later trim executor:
+runs and the trim executor:
 
 1. The row/body exist; version/codec, decompression, canonical-body hash, turn
    shape/count and absence of unparsable lines all check.

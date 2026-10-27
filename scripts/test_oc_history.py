@@ -986,6 +986,7 @@ class FakeHost:
     """The trim seam only; listings/witnesses still use the existing FakeSources."""
     def __init__(self, sources, implemented=()):
         self.sources, self.implemented, self.calls = sources, list(implemented), []
+        self.pending, self.refusals = False, {}
 
     def call(self, method, **params):
         self.calls.append((method, params))
@@ -993,6 +994,18 @@ class FakeHost:
             return {'implemented': self.implemented}
         if method == 'state':
             return copy.deepcopy(next(r for r in self.sources.records if r['execution_id'] == params['execution_id']))
+        if method == 'forget':
+            assert 'forget' in self.implemented
+            accepted, skipped = [], []
+            for eid in params['execution_ids']:
+                if eid in self.refusals:
+                    skipped.append({'id': eid, 'reason': self.refusals[eid]})
+                    continue
+                record = next(r for r in self.sources.records if r['execution_id'] == eid)
+                record['archived'] = {'at': MS, 'key': 'claude:' + eid, 'by': 'forget'}
+                record['forget_pending'] = self.pending
+                accepted.append(eid)
+            return {'job': 'fixture-job', 'accepted': accepted, 'skipped': skipped}
         raise AssertionError('unexpected host verb: ' + method)
 
 
@@ -1008,6 +1021,8 @@ def trim_env(archive_env):
     e.pins = SessionPins()
     e.plan = lambda **kw: h.trim_plan(MS, con=e.con, sources=e.sources, host=e.host,
                                     workflowy_factory=lambda: e.wf, pins=e.pins, **kw)
+    e.run = lambda **kw: h.prune(e.con, sources=e.sources, host=e.host,
+                                workflowy_factory=lambda: e.wf, pins=e.pins, print_report=False, **kw)
     return e
 
 
@@ -1206,3 +1221,212 @@ def test_prune_cli_dry_run_uses_the_one_plan(trim_env, monkeypatch, capsys):
     monkeypatch.setattr(h, 'now_ms', lambda: MS)
     assert h.main(['prune', '--dry-run']) == 0
     assert 'nothing deleted' in capsys.readouterr().out
+
+
+def add_oc_family(e):
+    child, grandchild = 'ses_child123456', 'ses_grand123456'
+    e.sources.infos += [oc_info(child, parentID=SID, metadata={}), oc_info(grandchild, parentID=child, metadata={})]
+    e.sources.messages.update({child: [], grandchild: []})
+    archive_and_export(e)
+    return child, grandchild
+
+
+def fake_oc_delete(e, monkeypatch, after=None):
+    import oc_sessions
+    calls = []
+
+    def delete(sids):
+        assert len(sids) == 1
+        sid = sids[0]
+        calls.append(sid)
+        assert e.con.execute('SELECT pruned_at FROM sessions WHERE id=?', (sid,)).fetchone()[0] is None
+        live = {'opencode:' + s['id']: {'key': 'opencode:' + s['id'],
+                'parent_key': 'opencode:' + s['parentID'] if s.get('parentID') else None} for s in e.sources.infos}
+        removed = set(h._trim_descendants(live, 'opencode:' + sid))
+        e.sources.infos = [s for s in e.sources.infos if 'opencode:' + s['id'] not in removed]
+        if after:
+            after(sid)
+        return 1, 0
+
+    monkeypatch.setattr(oc_sessions, '_delete', delete)
+    return calls
+
+
+def test_prune_children_first_marks_only_after_delete_and_republishes_month(trim_env, monkeypatch):
+    e = trim_env
+    child, grandchild = add_oc_family(e)
+    before_body = body(e.con, OC)
+    path = h.export_path(h.oc_history_settings.load(), MS)
+    before = export_lines(path)[0]['through']
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert calls == [grandchild, child, SID]
+    assert set(result['deleted']) == {'opencode:' + sid for sid in calls}
+    assert not result['failures'] and len(result['exports']['exported']) == 1
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (CC,)).fetchone()[0] is None
+    assert export_lines(path)[0]['through'] > before
+    assert all(r['pruned_at'] is not None for r in export_lines(path) if r.get('key', '').startswith('opencode:'))
+    assert body(e.con, OC) == before_body
+
+
+@pytest.mark.parametrize('change', ['witness', 'new-child', 'pin', 'manager'])
+def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatch, change):
+    e = trim_env
+    actual = h.trim_plan
+    changed = False
+
+    def plan(*args, **kw):
+        nonlocal changed
+        if kw.get('recheck_key') == OC and not changed:
+            changed = True
+            if change == 'witness':
+                e.sources.messages[SID].append({'type': 'user', 'text': 'arrived since plan'})
+            elif change == 'new-child':
+                e.sources.infos.append(oc_info('ses_new12345678', parentID=SID, metadata={}))
+                e.sources.messages['ses_new12345678'] = []
+            elif change == 'pin':
+                e.pins.set('session:' + OC)
+            else:
+                e.con.execute("UPDATE sessions SET role='manager' WHERE key=?", (OC,))
+        return actual(*args, **kw)
+
+    monkeypatch.setattr(h, 'trim_plan', plan)
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert changed and calls == [] and result['deleted'] == [] and not result['failures']
+    assert result['skipped'][0]['key'] == OC
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (OC,)).fetchone()[0] is None
+    assert len(e.wf.calls) == 2  # no extra Workflowy pass in last-moment checks
+
+
+def test_prune_failed_descendant_keeps_both_ancestors_with_its_key(trim_env, monkeypatch):
+    e = trim_env
+    child, grandchild = add_oc_family(e)
+    actual = h.trim_plan
+
+    def plan(*args, **kw):
+        if kw.get('recheck_key') == 'opencode:' + grandchild:
+            e.sources.messages[grandchild].append({'type': 'user', 'text': 'changed'})
+        return actual(*args, **kw)
+
+    monkeypatch.setattr(h, 'trim_plan', plan)
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert calls == [] and result['deleted'] == [] and not result['failures']
+    assert {r['key'] for r in result['skipped']} == {OC, 'opencode:' + child, 'opencode:' + grandchild}
+    assert {r['blocked_by'] for r in result['skipped']} == {'opencode:' + grandchild}
+
+
+@pytest.mark.parametrize('change', ['star', 'busy'])
+def test_prune_honours_mid_run_star_or_live_work(trim_env, monkeypatch, change):
+    e = trim_env
+    child, grandchild = add_oc_family(e)
+
+    def after(sid):
+        if change == 'star':
+            e.pins.set('program:ABC123')
+        else:
+            e.sources.records[0]['pending_recovery'] = {'new': True}
+
+    calls = fake_oc_delete(e, monkeypatch, after)
+    result = e.run()
+    assert calls == [grandchild] and result['deleted'] == ['opencode:' + grandchild]
+    assert {r['key'] for r in result['skipped']} == {OC, 'opencode:' + child}
+    assert not result['failures']
+
+
+def test_prune_forget_absent_reports_waiting_without_other_host_verbs(trim_env, monkeypatch):
+    e = trim_env
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert calls == [SID] and result['deleted'] == [OC]
+    assert result['waiting'] == [{'key': CC, 'reason': "waiting for the host's `forget` verb"}]
+    assert not result['failures'] and all(method in ('health', 'list', 'state') for method, _ in e.host.calls)
+
+
+def test_prune_forget_calls_exact_eligible_ids_and_observes_completed_tombstone(trim_env, monkeypatch):
+    e = trim_env
+    e.host.implemented = ['forget']
+    agent = e.path.with_suffix('') / 'subagents/agent-child.jsonl'
+    jsonl(agent, [record('user', 'archived child')])
+    e.sources._transcripts = None
+    archive_and_export(e)
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert calls == [SID]
+    assert [params for method, params in e.host.calls if method == 'forget'] == [{'execution_ids': ['cc-' + UUID]}]
+    assert any(method == 'state' and params == {'execution_id': 'cc-' + UUID} for method, params in e.host.calls)
+    assert set(result['deleted']) == {CC, CC + '/agent-child', OC} and not result['pending'] and not result['failures']
+    assert all(r[0] is not None for r in e.con.execute('SELECT pruned_at FROM sessions'))
+
+
+@pytest.mark.parametrize('reason', ['not-ended', 'unknown', 'already-archived'])
+def test_prune_forget_skipped_is_a_skip_not_a_failure(trim_env, monkeypatch, reason):
+    e = trim_env
+    e.host.implemented = ['forget']
+    e.host.refusals['cc-' + UUID] = reason
+    fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert result['deleted'] == [OC] and not result['failures']
+    assert result['skipped'] == [{'key': CC, 'reason': reason, 'blocked_by': CC}]
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (CC,)).fetchone()[0] is None
+
+
+def test_prune_pruned_at_waits_for_completion_and_next_run_reconciles(trim_env, monkeypatch):
+    e = trim_env
+    e.host.implemented, e.host.pending = ['forget'], True
+    fake_oc_delete(e, monkeypatch)
+    first = e.run()
+    assert first['pending'] == [{'key': CC, 'job': 'fixture-job', 'reason': 'forget accepted; completion not yet observed'}]
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (CC,)).fetchone()[0] is None
+    e.sources.records[0]['forget_pending'] = False
+    e.host.calls.clear()
+    second = e.run()
+    assert second['deleted'] == [CC] and not second['pending'] and not second['failures']
+    assert not any(method == 'forget' for method, _ in e.host.calls)
+    assert any(method == 'state' for method, _ in e.host.calls)
+    exported = next(r for r in export_lines(h.export_path(h.oc_history_settings.load(), MS)) if r.get('key') == CC)
+    assert exported['pruned_at'] == e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (CC,)).fetchone()[0]
+
+
+def test_prune_opencode_404_uses_existing_deleter_and_marks_done(trim_env, monkeypatch):
+    import oc_sessions
+    e, requests = trim_env, []
+
+    def request(method, path):
+        requests.append((method, path))
+        return 404, None
+
+    monkeypatch.setattr(oc_sessions, 'oc_request', request)
+    result = e.run()
+    assert requests == [('DELETE', '/api/session/' + SID)]
+    assert result['deleted'] == [OC] and not result['failures']
+
+
+def test_sweep_trim_disabled_adds_no_plan_or_host_work(trim_env, monkeypatch):
+    e = trim_env
+    h.meta_set(e.con, 'seals_backfilled_at', MS)
+    e.sources.metrics.host_calls.clear()
+    monkeypatch.setattr(h, 'prune', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('trim called while disabled')))
+    result = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry, workflowy_factory=lambda: e.wf, host=e.host)
+    assert 'trim' not in result and not e.host.calls and not e.wf.calls
+    assert e.sources.metrics.host_calls == [{'execution_ids': ['cc-' + UUID]}]
+
+
+def test_sweep_trim_enabled_archives_and_exports_before_same_executor(trim_env, monkeypatch):
+    e = trim_env
+    h.meta_set(e.con, 'seals_backfilled_at', MS)
+    fake_oc_delete(e, monkeypatch)
+    settings = replace(h.oc_history_settings.load(), trim_enabled=True)
+    result = h.sweep(e.con, settings, sources=e.sources, telemetry=e.telemetry,
+                     workflowy_factory=lambda: e.wf, host=e.host, pins=e.pins)
+    assert result['trim']['deleted'] == [OC] and not result['trim']['failures']
+    assert result['trim']['plan']['trim_enabled'] is True
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (CC,)).fetchone()[0] is None
+
+
+def test_prune_cli_explicit_run_has_no_confirmation_or_force_argument(monkeypatch):
+    calls = []
+    monkeypatch.setattr(h, 'prune', lambda **kw: calls.append(kw) or {'failures': []})
+    assert h.main(['prune']) == 0
+    assert calls[0]['dry_run'] is False and h.oc_history_settings.load().trim_enabled is False

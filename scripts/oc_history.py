@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Permanent, reduced Claude/OpenCode history. Run through ``oc.sh history``.
 
-Sources are read-only. This module alone writes the history archive; the pane
+Archiving sources are read-only; the explicit prune executor alone removes
+verified live copies. This module alone writes the history archive; the pane
 does not import it. A session, its body and its unit are committed together.
 There are deliberately no locks outside SQLite, retries, retention limits or
-source caches. Wave 3 adds the prune/junk verbs to this command's verb table.
+source caches. Automatic trimming is Dan's trim_enabled switch; manual prune
+is the Manager's one-run act on Dan's word. The host owns forget and junk.
 """
 from __future__ import annotations
 
@@ -1071,13 +1073,16 @@ def finish_archive_run(con, settings, result, *, sources=None, backfill=False, w
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Daily child-process sweep: archive changed idle sessions, one-time seal backfill through the seals path, refresh ledger-only unit metadata and heal every missing/stale backup; persist last_sweep_at/counts/duration. No live-store deletion; wave 3 adds its trim-enabled executor here.,
+#   comment=Daily child-process sweep: archive changed idle sessions, complete the one-time seal census, refresh ledger metadata and publish backups; only Dan's trim_enabled switch then calls the one prune executor. With the switch off no trim plan or extra host/Workflowy call runs; persist last_sweep counts and duration.,
 # ]
-def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None):
+def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
     start = time.perf_counter()
     result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
     finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
+    if settings.trim_enabled:
+        result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
+                               workflowy_factory=workflowy_factory, print_report=False)
     result['duration_seconds'] = time.perf_counter() - start
     con.execute('BEGIN IMMEDIATE')
     try:
@@ -1589,7 +1594,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                                'unverified_sessions': sum(r.get('verification') != 'ok' for r in eligible)},
                     'excluded_by_rule': dict(reasons)},
                 'host': {'forget': 'forget' in (health.get('implemented') or []), 'state_root': health.get('state_root')},
-                'program_facts': facts, 'source_failures': failures, 'metrics': vars(sources.metrics),
+                'program_facts': facts, 'source_failures': failures, 'metrics': json.loads(compact(vars(sources.metrics))),
                 'duration_seconds': time.perf_counter() - start,
                 'legacy_copies': "not measured by the archiver (OpenCode's database is not read; §5 D9)"}
     finally:
@@ -1642,22 +1647,159 @@ def write_trim_plan(plan, settings):
     return str(path)
 
 
+def _trim_rows(plan):
+    return {r['key']: r for g in plan['programs'] for r in g['sessions']} | {
+        r['key']: r for r in plan['freestanding']}
+
+
+def _mark_pruned(con, keys):
+    """Record an observed completed deletion, advancing the existing export clock."""
+    changed = []
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        latest = con.execute('''SELECT max(max(s.archived_at,coalesce(s.pruned_at,0),coalesce(u.archived_at,0)))
+            FROM sessions s LEFT JOIN units u ON u.unit_key=s.unit_key''').fetchone()[0]
+        at = max(now_ms(), (latest or 0) + 1)
+        for key in keys:
+            if con.execute('UPDATE sessions SET pruned_at=? WHERE key=? AND pruned_at IS NULL', (at, key)).rowcount:
+                changed.append(key)
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return changed
+
+
 # @beacon[
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The trim command's dry-run checkpoint: one trim_plan plus a grouped plain-words report and complete JSON beside the archive; no store write or deletion. The executor extends this same entry point.,
+#   comment=The ONE trim executor for history prune, sweep and sessions --prune: dry run writes only its complete JSON/report; execution is children-first through the existing OpenCode deleter or feature-detected host forget. Before each action trim_plan freshly checks program R3/R4 and the live removal closure R7; skips keep ancestors. pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
-          older_than_days=None, dry_run=True):
-    """Make and publish the one trim plan; this checkpoint implements its dry run."""
+          older_than_days=None, dry_run=False, print_report=True):
+    """Execute the one plan, or write only its dry run. No confirmation, cap or wait.
+
+    Claude completion is observed once through state after forget; an unfinished
+    background job stays pending and the next run observes its tombstone again.
+    Accepting a job is never recorded as a completed deletion (L-04).
+    """
+    from oc_backend import HostConnection, host_socket
+    from oc_sessions import _delete
     settings = settings or oc_history_settings.load()
-    plan = trim_plan(con=con, settings=settings, sources=sources, host=host,
-                     workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days)
-    path = write_trim_plan(plan, settings)
-    print_trim_plan(plan)
-    print('Every conversation and exclusion: ' + path)
-    return {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'failures': []}
+    sources, host = sources or Sources(), host or HostConnection(host_socket())
+    pins = SessionPins(settings.pins_path) if pins is None else pins
+    owned = con is None
+    if owned:
+        con = open_archive(settings.archive_path, readonly=dry_run)
+    try:
+        plan = trim_plan(con=con, settings=settings, sources=sources, host=host,
+                         workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days)
+        path = write_trim_plan(plan, settings)
+        result = {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
+                  'waiting': [], 'failures': [], 'pruned_at_policy': 'OpenCode: DELETE returned; Claude: state by id shows archived and no forget_pending (this run or the next)',
+                  'exports': {'exported': [], 'failures': []}}
+        if print_report:
+            print_trim_plan(plan, dry_run=dry_run)
+            print('Every conversation and exclusion: ' + path)
+        if dry_run:
+            return result
+        rows, blocked = _trim_rows(plan), {}
+
+        def skip(key, reason, failing=None):
+            failing = failing or key
+            result['skipped'].append({'key': key, 'reason': reason, 'blocked_by': failing})
+            current, seen = key, set()
+            while current and current not in seen:
+                seen.add(current)
+                blocked[current] = {'reason': reason, 'blocked_by': failing}
+                current = rows.get(current, {}).get('parent_key')
+
+        def observe(row, removed):
+            record = host.call('state', execution_id=row['id'])
+            if not record.get('archived') or record.get('forget_pending'):
+                return False
+            result['deleted'].extend(_mark_pruned(con, removed))
+            return True
+
+        # A previous run may have returned while forget was still working.
+        # Only a completed tombstone, freshly observed by exact id, closes it.
+        for row in rows.values():
+            if row['backend'] == 'claude' and row['kind'] != 'subagent' and row.get('already_archived') and row.get('pruned_at') is None:
+                try:
+                    removed = _trim_descendants({key: dict(r) for key, r in rows.items() if r['backend'] == 'claude'}, row['key'])
+                    if not observe(row, removed):
+                        result['pending'].append({'key': row['key'], 'reason': 'forget is still pending'})
+                except Exception as error:
+                    result['failures'].append({'key': row['key'], 'reason': str(error)})
+        order, seen = [], set()
+        for key in plan['eligible']:
+            for member in _trim_descendants(rows, key):
+                if member in plan['eligible'] and member not in seen:
+                    seen.add(member)
+                    order.append(member)
+        for key in order:
+            row = rows[key]
+            if row.get('delete_with'):
+                continue
+            if key in blocked:
+                skip(key, **{'reason': blocked[key]['reason'], 'failing': blocked[key]['blocked_by']})
+                continue
+            if row['backend'] == 'claude' and not plan['host']['forget']:
+                result['waiting'].extend({'key': member, 'reason': "waiting for the host's `forget` verb"}
+                    for member in _trim_descendants(rows, key) if member in plan['eligible'])
+                continue
+            fresh = trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins,
+                              older_than_days=older_than_days, program_facts=plan['program_facts'], recheck_key=key)
+            current = _trim_rows(fresh)
+            rows.update(current)
+            decision = current.get(key, {})
+            if not decision.get('eligible'):
+                skip(key, decision.get('reason', 'source-gone'), decision.get('blocked_by'))
+                continue
+            removed = decision['removes']
+            try:
+                if row['backend'] == 'opencode':
+                    done, failed = _delete([row['id']])
+                    if failed or not done:
+                        result['failures'].append({'key': key, 'reason': 'OpenCode DELETE failed'})
+                        skip(key, 'OpenCode DELETE failed')
+                    else:
+                        result['deleted'].extend(_mark_pruned(con, removed))
+                else:
+                    try:
+                        answer = host.call('forget', execution_ids=[row['id']])
+                    except Exception as error:
+                        if 'unknown method' not in str(error).lower():
+                            raise
+                        plan['host']['forget'] = False
+                        result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget` verb"})
+                        continue
+                    refusal = next((r for r in answer.get('skipped', []) if r['id'] == row['id']), None)
+                    if refusal:
+                        skip(key, refusal['reason'])  # not-ended/unknown/already-archived are skips, not failures
+                    elif row['id'] in answer.get('accepted', []):
+                        if not observe(row, removed):
+                            result['pending'].append({'key': key, 'job': answer.get('job'), 'reason': 'forget accepted; completion not yet observed'})
+                    else:
+                        skip(key, 'forget did not accept this id')
+            except Exception as error:
+                result['failures'].append({'key': key, 'reason': str(error)})
+                skip(key, str(error))
+        # The existing publisher also heals an earlier run interrupted after
+        # pruned_at committed. It owns the format and atomic replacement.
+        if con is not None:
+            result['exports'] = export_archive(con, settings)
+            result['failures'].extend({'source': 'export', **failure} for failure in result['exports']['failures'])
+        history_log('prune ' + compact({k: v for k, v in result.items() if k != 'plan'}), settings)
+        if print_report:
+            print(f"Trim result: {len(result['deleted'])} conversations deleted; {len(result['skipped'])} skipped; {len(result['pending'])} pending host completion; {len(result['waiting'])} waiting for forget; {len(result['failures'])} failures.")
+            for item in result['skipped']:
+                print(f"  Kept {item['key']}: {item['reason']} (because of {item['blocked_by']}).")
+        return result
+    finally:
+        if owned and con is not None:
+            con.close()
 
 
 # @beacon[
@@ -1765,8 +1907,8 @@ def parser():
     restore.add_argument('--to', required=True)
     verbs.add_parser('status', help='counts, sizes, last runs and settings problems; no source reads')
     verbs.add_parser('sweep', help='archive changed idle conversations and publish backups in the background')
-    trim = verbs.add_parser('prune', help='show the archive-first R1-R7 trim plan')
-    trim.add_argument('--dry-run', action='store_true', required=True, help='report only; JSON beside the archive')
+    trim = verbs.add_parser('prune', help='trim verified sealed-program history (the Manager acts on Dan\'s word)')
+    trim.add_argument('--dry-run', action='store_true', help='report only; JSON beside the archive')
     seals = verbs.add_parser('seals', help='one-time pre-ledger seal index backfill (Workflowy reads only)')
     seals.add_argument('--backfill', action='store_true', required=True)
     return cli
@@ -1776,13 +1918,12 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status and prune dry-run dispatch; one settings loader, sole V1-V3 verified gate, complete missing/stale backups healed after writer runs and first-backfill seals indexed. Prune prints plain words and writes its complete JSON plan beside the archive.,
+#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status/prune dispatch; one settings loader, sole V1-V3 verified gate and one trim plan/executor. Prune reports in plain words with complete JSON beside the archive; only the configured sweep switch or the Manager's explicit prune executes trimming.,
 # ]
 def main(argv=None):
     args, settings = parser().parse_args(argv), oc_history_settings.load()
     if args.verb == 'prune':
-        prune(settings=settings, dry_run=args.dry_run)
-        return 0
+        return int(bool(prune(settings=settings, dry_run=args.dry_run)['failures']))
     if args.verb == 'status':
         print(compact(status(settings)))
         return 0
@@ -1794,7 +1935,7 @@ def main(argv=None):
         try:
             if args.verb == 'sweep':
                 result = sweep(con, settings)
-                failed = result['failed'] or result['exports']['failures'] or result.get('seals', {}).get('failures')
+                failed = result['failed'] or result['exports']['failures'] or result.get('seals', {}).get('failures') or result.get('trim', {}).get('failures')
             else:
                 result = backfill_seals(con, settings=settings)
                 result['seal_units_updated'] = refresh_seals(con)
