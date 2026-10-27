@@ -615,6 +615,8 @@ it publishes nothing, discards no stored row set and never starts replay from ev
 history stays on screen with the quiet catching-up line; the next poll tries stored rows again.
 Only a genuine rows availability/integrity failure keeps the one replay retry with a renewed
 observer budget. Neither path changes native execution or Refine's frozen-prose checks.
+History and Send/state still share the facade lock: batching shortens a history hold, not a
+separate Send lane. A sufficiently slow/large history read can still delay a queued action.
 The sidebar reads at most 1024 inventory pages per refresh.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
@@ -940,8 +942,8 @@ capabilities**, not a selection-time history leaf. New records and per-block
 partial→final replacements cannot invalidate it; incomplete/bounded history may
 block Refine, not session Send authority. **Selecting a Manager never reads its history:** the
 editor validates the target (and the reconnect, reselect and New Manager adoption paths validate their
-row) through `GET /api/claude/target`, one host `state` read, so Send is ready within a second or two
-even while a slow host is still loading the conversation. Refine's frozen pin is unchanged: its context
+row) through `GET /api/claude/target`, one host `state` read, independent of completing the conversation
+history (a read already holding the shared facade lock can still delay it). Refine's frozen pin is unchanged: its context
 read mints `leafRef`/`fileEpoch`/`contextIdentity`, and its pinned re-checks read the history with them
 (`_frozen_changes` still refuses a rewritten message). After pane reconstruction, handle expiry, transient
 validation errors or a generation change, the same registered execution is automatically

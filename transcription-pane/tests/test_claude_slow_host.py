@@ -387,6 +387,28 @@ class BatchedRawTests(unittest.TestCase):
             next_page = reader.events(targetRef=target)
         self.assertEqual((next_page['rowSource'], len(next_page['events'])), ('host', 100))
 
+    def test_p6_history_lock_hold_measurement_with_and_without_batching(self):
+        """One history read's facade-lock hold is Send/state's queue wait, not lock isolation.
+
+        c39c905 baseline receipt: 62 calls / 16.12 fake seconds, replay fallback with 6 rows.
+        Batching: 7 / 1.82, all 100 rows. Old host + CF-12: 47 / 12.22, honest failure.
+        The two small state/send host calls themselves would add 0.52 seconds after this wait.
+        """
+        measurements = []
+        for batching in (True, False):
+            clock = SlowClock()
+            host = seeded(clock, batching=batching)
+            reader, target = self.facade(host)
+            start = clock.now
+            with patch.object(live, 'time', clock):
+                try:
+                    page = reader.events(targetRef=target)
+                    outcome = (page['rowSource'], len(page['events']))
+                except ReaderError as error:
+                    outcome = (error.status, 0)
+            measurements.append((len(host.calls), round(clock.now-start, 2), outcome))
+        self.assertEqual(measurements, [(7, 1.82, ('host', 100)), (47, 12.22, ('read-failure', 0))])
+
 
 class TargetRouteTests(unittest.TestCase):
     def setUp(self):
