@@ -42,6 +42,20 @@ def test_explicit_levels_replace_discovery_defaults_without_waiving_safety():
         assert rule in section
 
 
+def test_first_message_maps_and_configured_location_fallback_share_the_render_instruction():
+    section = section_three(generator.SOURCE.read_text(encoding="utf-8"))
+    for rule in (
+        "If your first message or prompt hands you a **Project Map**",
+        "render it in full before you act",
+        "render each in full before you act",
+        "system(verb='config.get', params={})",
+        "`project_maps_location`",
+        "No location, no map for it, or no tab to read it: carry on without one",
+        "A quick helper does this only when its task needs orientation",
+    ):
+        assert rule in section
+
+
 def test_committed_manager_agent_contains_the_exact_shared_doctrine():
     source = generator.SOURCE.read_text(encoding="utf-8")
     assert generator.TARGET.read_text(encoding="utf-8") == (

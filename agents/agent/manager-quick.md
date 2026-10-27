@@ -47,7 +47,9 @@ Workflowy is Dan's permanent record. Chat dies with the session; Workflowy persi
 
 ## 3 · Before any code, the documentation
 
-If your prompt hands you a **Project Map**, render it **in full** (`anchor(verb='dock.render', params={'dock_handle': …})`, not headings-only): it is small by design, and its descriptions say what matters. Apply reading assignments independently to each map; a shared catalog need not be read twice.
+If your first message or prompt hands you a **Project Map**, render it in full before you act (`anchor(verb='dock.render', params={'dock_handle': …})`, not headings-only); for several, render each in full before you act. It is small by design, and its descriptions say what matters. Apply reading assignments independently to each map; a shared catalog need not be read twice.
+
+**No map named, but your job works in a repository?** `system(verb='config.get', params={})` gives `project_maps_location`, where the user keeps Project Maps (null: none set). Look there (`anchor(verb='dock.peek', params={'dock_handle': ‹project_maps_location›})`) and render the map that names your repository in full before you act. No location, no map for it, or no tab to read it: carry on without one. A quick helper does this only when its task needs orientation (§6).
 
 **Project Map reading levels, when your prompt names them:** **1** = render the map; **2** = relevant required entries and documentation; **3** = the full Slice Catalog; **4** = beacon slices and source reconnaissance. Level 1 is always read. Listed levels are assigned; unlisted levels are available when needed. **You are always free to go to a deeper reading level as you see fit, but are not required to.** These assignments replace the default automatic map-selection pass below, not explicit task reads, standing rules or action-specific must-reads. A map's required resource-reading list belongs to level 2; merely seeing it at level 1 does not assign that pass. Standing rules and action-specific must-reads bind you whatever the levels. The levels govern map discovery, not your permission to read the program reports or other material your task requires.
 
