@@ -4,7 +4,8 @@
 Sources are read-only. This module alone writes the history archive; the pane
 does not import it. A session, its body and its unit are committed together.
 There are deliberately no locks outside SQLite, retries, retention limits or
-source caches. Wave 3 adds the prune/junk verbs to this command's verb table.
+source caches. ``junk`` asks the host to remove only its empty-sid row residue;
+it never deletes a conversation or decides trim eligibility.
 """
 from __future__ import annotations
 
@@ -1398,6 +1399,42 @@ def status(settings):
             con.close()
 
 
+# @beacon[
+#   id=opc-history@junk,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=oc.sh history junk feature-detects the host forget verb, starts exact empty-sid row cleanup and prints the six health progress fields until complete or interrupted; an older host gets one Manager-restart line, never a restart or a fallback deletion.,
+# ]
+def junk():
+    """Monitor host-owned cleanup; interruption stops this reader, never the job."""
+    from oc_backend import HostConnection, SeatError, host_socket, report
+    needs_restart = "Claude host needs its guarded restart (by the Manager) before history junk."
+    try:
+        host = HostConnection(host_socket())
+        if 'forget' not in host.call('health').get('implemented', []):
+            print(needs_restart, flush=True)
+            return 1
+        try:
+            admission = host.call('forget', empty_sid=True)
+        except SeatError as error:
+            if 'unknown method' not in str(error) or error.lost:
+                raise
+            print(needs_restart, flush=True)
+            return 1
+        print(compact(admission), flush=True)
+        while True:
+            progress = host.call('health')['forget']
+            print(compact({'forget': progress}), flush=True)
+            if progress['status'] in ('complete', 'failed'):
+                return int(progress['status'] == 'failed')
+            time.sleep(.5)  # progress display cadence only; never throttles deletion on the host
+    except KeyboardInterrupt:
+        print('Monitoring interrupted; deletion continues on the host.', flush=True)
+        return 130
+    except SeatError as error:
+        return report(error)
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     verbs = cli.add_subparsers(dest='verb', required=True)
@@ -1422,6 +1459,7 @@ def parser():
     restore.add_argument('--to', required=True)
     verbs.add_parser('status', help='counts, sizes, last runs and settings problems; no source reads')
     verbs.add_parser('sweep', help='archive changed idle conversations and publish backups in the background')
+    verbs.add_parser('junk', help='remove the Claude host empty-sid row residue; monitor background progress')
     seals = verbs.add_parser('seals', help='one-time pre-ledger seal index backfill (Workflowy reads only)')
     seals.add_argument('--backfill', action='store_true', required=True)
     return cli
@@ -1431,10 +1469,12 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status dispatch and JSON receipts; one settings loader, sole V1-V3 verified gate, complete missing/stale backups healed after writer runs and first-backfill seals indexed. Wave 3 extends this verb table with prune and junk.,
+#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status dispatch and JSON receipts; junk monitors the host's feature-detected empty-sid cleanup without opening the archive. One settings loader and sole V1-V3 verified gate; complete missing/stale backups healed after writer runs and first-backfill seals indexed.,
 # ]
 def main(argv=None):
     args, settings = parser().parse_args(argv), oc_history_settings.load()
+    if args.verb == 'junk':
+        return junk()
     if args.verb == 'status':
         print(compact(status(settings)))
         return 0

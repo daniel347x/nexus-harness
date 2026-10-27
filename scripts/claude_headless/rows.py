@@ -306,7 +306,7 @@ class SqliteRows:
 
     @classmethod
     def requeue(cls, store, sid=None):
-        """Seed existing logs and forward-only requeue after an older writer or startup gaps."""
+        """Seed conversation logs and forward-only requeue; host-wide events never have row sets."""
         if not store.depth:
             raise RuntimeError('rows migration requires Store.batch')
         changed = 0
@@ -314,6 +314,8 @@ class SqliteRows:
         if sid is not None:
             sql, args = sql + ' WHERE sid=?', (sid,)
         for found_sid, newest in store.db.execute(sql + ' GROUP BY sid', args).fetchall():
+            if found_sid == '':
+                continue  # the retained host-wide event is not a new empty-sid conversation after junk
             backend = cls(store, found_sid)
             if backend.state() is None or (backend.data['status'] == 'complete' and backend.data['built_through'] < newest):
                 backend.data['status'] = 'queued'

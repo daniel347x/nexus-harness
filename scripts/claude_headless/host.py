@@ -17,7 +17,7 @@ import struct
 import time
 import uuid
 
-from .store import FORGET_TABLES, Store, private_dir, private_file
+from .store import FORGET_TABLES, JUNK_TABLES, Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, user_origin
 from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
@@ -1768,12 +1768,21 @@ class Host:
     #   id=opc@Host.forget,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Admit exact ended conversations using only owner_proved_gone: commit each exited/gone tombstone through Store.batch before queueing the single background deleter; unknown and already-archived ids are reported, never an eligibility policy or a bulk deletion on the request lane.,
+    #   comment=Admit exact ended conversations using only owner_proved_gone: commit each exited/gone tombstone through Store.batch before queueing the single background deleter; empty_sid instead persists its restart marker and queues exactly the six junk row tables. Unknown and already-archived ids are reported, never an eligibility policy or bulk deletion on the request lane.,
     # ]
     async def forget(self, params):
-        """Answer with admissions, not deletion completion; no cap on requested IDs."""
+        """Answer with admissions, not deletion completion; no cap on requested IDs.
+
+        The empty-sid job is represented by '' in accepted/current, never a session
+        ID, tombstone or file path. Its meta marker is committed before admission.
+        """
+        if set(params) == {'empty_sid'} and params['empty_sid'] is True:
+            with self.store.batch():
+                self.store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('forget_empty_sid',
+                    json.dumps({'status': 'started', 'at': int(self.supervisor.clock() * 1000)})))
+            return {'job': self.queue_forget(''), 'accepted': [''], 'skipped': []}
         if set(params) != {'execution_ids'} or not isinstance(params['execution_ids'], list):
-            raise ValueError('forget requires execution_ids (a list of exact IDs)')
+            raise ValueError('forget requires exactly one of execution_ids (a list of exact IDs) or empty_sid: true')
         ids = params['execution_ids']
         if not all(isinstance(eid, str) for eid in ids):
             raise ValueError('execution_ids must be a list of exact IDs')
@@ -1811,7 +1820,7 @@ class Host:
             self.forget_max_transaction_ms = 0
             self.forget_status = 'running'
             self.forget_task = asyncio.create_task(self.run_forgets())
-        if sid not in self.forget_queue and self.forget_current != 'cc-' + sid:
+        if sid not in self.forget_queue and self.forget_current != ('cc-' + sid if sid else ''):
             self.forget_queue.append(sid)
         return self.forget_job
 
@@ -1841,20 +1850,20 @@ class Host:
     #   id=opc@Host.run_forgets,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=The single background forget worker: one measured exact-sid Store.batch then an asyncio yield, at most 2000 rows with an adaptive smaller budget after a slow commit; remove files in the executor only after all thirteen tables, then clear forget_pending in one committed record write. Failures keep the durable pending marker for restart.,
+    #   comment=The single background forget worker: one measured exact-sid Store.batch then an asyncio yield, at most 2000 rows with an adaptive smaller budget after a slow commit; thirteen tables then executor file removal and clear forget_pending for a session, exactly six row tables and complete the meta marker for empty sid. Failures keep the durable pending marker for restart.,
     # ]
     async def run_forgets(self):
-        """No transaction crosses a yield; cancellation leaves restart-safe pending work."""
+        """No transaction crosses a yield; both session and junk markers survive cancellation."""
         try:
             while self.forget_queue or self.forget_admitting:
                 if not self.forget_queue:
                     await asyncio.sleep(0)
                     continue
                 sid = self.forget_queue.popleft()
-                self.forget_current = 'cc-' + sid
+                self.forget_current = 'cc-' + sid if sid else ''
                 try:
                     limit = 2000
-                    for table in FORGET_TABLES:
+                    for table in (FORGET_TABLES if sid else JUNK_TABLES):
                         while True:
                             deleted, elapsed = self.store.forget_batch(table, sid, limit)
                             self.forget_rows_deleted += deleted
@@ -1864,12 +1873,17 @@ class Host:
                             await asyncio.sleep(0)
                             if not deleted:
                                 break
-                    record = self.store.get('sessions', sid)
-                    await asyncio.get_running_loop().run_in_executor(None, self.remove_forget_files, record)
-                    record = self.store.get('sessions', sid)
-                    with self.store.batch():
-                        record.pop('forget_pending', None)
-                        self.store.put('sessions', sid, record)
+                    if sid:
+                        record = self.store.get('sessions', sid)
+                        await asyncio.get_running_loop().run_in_executor(None, self.remove_forget_files, record)
+                        record = self.store.get('sessions', sid)
+                        with self.store.batch():
+                            record.pop('forget_pending', None)
+                            self.store.put('sessions', sid, record)
+                    else:
+                        with self.store.batch():
+                            self.store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('forget_empty_sid',
+                                json.dumps({'status': 'complete', 'at': int(self.supervisor.clock() * 1000)})))
                     self.forget_done += 1
                 except Exception as error:
                     self.forget_failed.append({'id': self.forget_current, 'error': type(error).__name__})
@@ -1882,10 +1896,13 @@ class Host:
             raise
 
     def resume_forgets(self):
-        """Called only after bind: reconstruction itself never probes or writes a tombstone."""
+        """After bind only: pending tombstones and the junk marker resume on the one worker."""
         for sid, record, _ in self.store.cached_sessions():
             if record.get('archived') and record.get('forget_pending'):
                 self.queue_forget(sid)
+        junk = self.store.db.execute("SELECT value FROM meta WHERE key='forget_empty_sid'").fetchone()
+        if junk and json.loads(junk[0]).get('status') == 'started':
+            self.queue_forget('')
 
     # @beacon[
     #   id=opc@Host.backfill_rows,

@@ -152,7 +152,7 @@ def test_forget_not_ended_unknown_and_already_archived(tmp_path, state, owner):
 
 @pytest.mark.parametrize('params', [{}, {'execution_ids': 'cc-x'}, {'execution_ids': [1]},
     {'execution_ids': ['not-an-id']}, {'execution_ids': [], 'yes': True},
-    {'execution_ids': [], 'empty_sid': True}])
+    {'execution_ids': [], 'empty_sid': True}, {'empty_sid': False}, {'empty_sid': 1}])
 def test_forget_validation_is_value_error_before_writes(tmp_path, params):
     async def scenario():
         with offline_host(tmp_path) as host:
@@ -344,4 +344,143 @@ def test_a_pending_recovery_cannot_recreate_forgotten_rows(tmp_path, monkeypatch
             await host.forget_task
             assert host.supervisor.actions == {}
             assert all(counts(host.store)[t].get(record['native_uuid'], 0) == 0 for t in TABLES)
+    asyncio.run(scenario())
+
+
+def test_empty_sid_deletes_exactly_six_tables_and_no_files_or_other_sids(tmp_path, monkeypatch):
+    async def scenario():
+        with offline_host(tmp_path) as host:
+            other = ended(host)
+            seed(host.store, '', 4200)
+            seed(host.store, other['native_uuid'])
+            for table in ('incidents', 'quota_checks', 'observations', 'observer_recoveries'):
+                host.store.put(table, '', {'fixture': True}, 'global')
+            before = counts(host.store)
+
+            def forbidden(*args, **kwargs):
+                pytest.fail('junk may not replay, delete files or replace a session')
+            monkeypatch.setattr(host.store, 'replay', forbidden)
+            monkeypatch.setattr(host, 'remove_forget_files', forbidden)
+            result = await call(host, 'forget', empty_sid=True)
+            assert result['accepted'] == [''] and result['skipped'] == [] and result['job']
+            await host.forget_task
+            after = counts(host.store)
+            for table, sids in before.items():
+                expected = {**sids}
+                if table in ROW_TABLES:
+                    expected.pop('', None)
+                assert after[table] == expected, table
+            assert host.forget_health() == {'status': 'complete', 'queued': 0, 'current': None,
+                'rows_deleted': sum(before[t][''] for t in ROW_TABLES), 'done': 1, 'failed': []}
+            assert json.loads(host.store.db.execute("SELECT value FROM meta WHERE key='forget_empty_sid'").fetchone()[0])['status'] == 'complete'
+    asyncio.run(scenario())
+
+
+def test_junk_restart_marker_resumes_without_a_tombstone(tmp_path):
+    async def scenario():
+        with tempfile.TemporaryDirectory(prefix='u32-junk-') as sockets:
+            path = Path(sockets) / 'h.sock'
+            host = Host(tmp_path / 'state', path, builder, auth)
+            seed(host.store, '', 15000)
+            before = counts(host.store)
+            await call(host, 'forget', empty_sid=True)
+            host.forget_task.cancel()
+            await asyncio.gather(host.forget_task, return_exceptions=True)
+            assert json.loads(host.store.db.execute("SELECT value FROM meta WHERE key='forget_empty_sid'").fetchone()[0])['status'] == 'started'
+            host.store.db.close()
+            os.close(host.host_lock)
+            restarted = Host(tmp_path / 'state', path, builder, auth)
+            assert restarted.forget_task is None
+            serving = asyncio.create_task(restarted.serve())
+            try:
+                await until(lambda: restarted.forget_task is not None)
+                await restarted.forget_task
+                after = counts(restarted.store)
+                assert all(after[t].get('', 0) == 0 for t in ROW_TABLES)
+                assert all(after[t] == before[t] for t in before if t not in ROW_TABLES)
+                assert after['sessions'] == {}
+            finally:
+                serving.cancel()
+                await asyncio.gather(serving, return_exceptions=True)
+                restarted.store.db.close()
+                os.close(restarted.host_lock)
+    asyncio.run(scenario())
+
+
+def test_forget_failure_keeps_pending_and_continues_other_jobs(tmp_path, monkeypatch):
+    async def scenario():
+        with offline_host(tmp_path) as host:
+            a, b = ended(host), ended(host)
+            real = host.remove_forget_files
+
+            def fail_one(record):
+                if record['native_uuid'] == a['native_uuid']:
+                    raise OSError('fixture: files unavailable')
+                real(record)
+            monkeypatch.setattr(host, 'remove_forget_files', fail_one)
+            result = await call(host, 'forget', execution_ids=[a['execution_id'], b['execution_id']])
+            await host.forget_task
+            assert result['accepted'] == [a['execution_id'], b['execution_id']]
+            assert host.forget_health()['failed'] == [{'id': a['execution_id'], 'error': 'OSError'}]
+            assert host.forget_health()['done'] == 1 and host.forget_health()['status'] == 'failed'
+            assert host.store.get('sessions', a['native_uuid'])['forget_pending']
+            assert 'forget_pending' not in host.store.get('sessions', b['native_uuid'])
+    asyncio.run(scenario())
+
+
+def test_completed_junk_stays_empty_after_store_reopen(tmp_path):
+    async def scenario():
+        with offline_host(tmp_path) as host:
+            seed(host.store, '')
+            await call(host, 'forget', empty_sid=True)
+            await host.forget_task
+        store = Store(tmp_path / 'state')
+        try:
+            assert all(counts(store)[t].get('', 0) == 0 for t in ROW_TABLES)
+            assert counts(store)['events'] == {'': 1}  # the genuine host-wide event remains
+        finally:
+            store.db.close()
+    asyncio.run(scenario())
+
+
+def test_an_inflight_resume_rechecks_the_tombstone_after_auth(tmp_path):
+    async def scenario():
+        with offline_host(tmp_path) as host:
+            record = ended(host)
+            waiting, release = asyncio.Event(), asyncio.Event()
+
+            async def paused_auth():
+                waiting.set()
+                await release.wait()
+                return await auth()
+            host.auth_check = paused_auth
+            resume = asyncio.create_task(host.resume_snapshot(record['execution_id']))
+            await waiting.wait()
+            await call(host, 'forget', execution_ids=[record['execution_id']])
+            await host.forget_task
+            release.set()
+            with pytest.raises(ValueError, match='its conversation is in 📦 History'):
+                await resume
+            assert host.sessions == {}
+            assert all(counts(host.store)[t].get(record['native_uuid'], 0) == 0 for t in TABLES)
+    asyncio.run(scenario())
+
+
+def test_native_fixture_send_does_not_wait_for_forget(tmp_path):
+    from test_claude_headless_host import setup, teardown, send
+
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            record = ended(host)
+            seed(host.store, record['native_uuid'], 50000)
+            await client.acall('forget', execution_ids=[record['execution_id']])
+            mid, receipt = await send(client, row, 'control lane remains open')
+            assert receipt['status'] == 'accepted'
+            assert host.forget_health()['status'] == 'running'
+            assert host.forget_health()['done'] == 0
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            await host.forget_task
+        finally:
+            await teardown(host, serving)
     asyncio.run(scenario())

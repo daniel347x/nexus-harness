@@ -6,7 +6,8 @@ character compact-JSON input preview for each tool call, with its status and any
 child conversation link. It saves **no thinking, tool output or attachments**.
 Native fork transcripts retain their copied base conversation, in file order.
 
-This command does not delete anything from a live store. The pane's History
+Archiving reads the live sources without deleting them. `junk` removes only the
+Claude host's empty-sid derived-row residue, not conversations. The pane's History
 reader is separate: no reducer is imported into a request thread.
 
 ## Files
@@ -42,6 +43,7 @@ bash scripts/oc.sh history export --all
 bash scripts/oc.sh history export --month 2026-10
 bash scripts/oc.sh history seals --backfill
 bash scripts/oc.sh history status
+bash scripts/oc.sh history junk
 ```
 
 `archive` without a selector uses `sweep_idle_hours`. `--session` takes archive
@@ -52,6 +54,17 @@ a prerequisite for archive, export or rebuild. A failed session is counted;
 other sessions continue, and a later sweep takes it. The CLI exits nonzero
 when its run has failures. Settings problems are reported by `status`, not
 used to refuse work.
+
+`junk` starts `forget {empty_sid: true}` on the Claude host and prints admission
+and health's `forget` progress until done or interrupted. The host deletes only
+empty-sid `row_sets`, `rows`, `row_parts`, `row_keys`, `row_diagnostics` and
+`row_incidents` in small background batches on its own connection; other sids,
+global event/observation/quota records and files stay untouched. Ctrl-C stops the
+monitor, not deletion; an interrupted host resumes the job after its next bind.
+There is no confirmation or `--yes`. The database file keeps its size (no
+`VACUUM`); SQLite reuses freed pages. On an older host the CLI prints one line
+saying it needs the Manager's guarded restart, and exits without a deletion.
+The Manager performs that restart, then runs `history junk` once.
 
 Claude enumeration reads `~/.claude/projects` once (not its `.claude-work`
 alias), including subagents and their `.meta.json` links. The host sees only
@@ -89,7 +102,8 @@ pending for the next sweep; `seals --backfill` can also run it explicitly.
 The CLI and seal trigger activate when these scripts are merged. The daily
 thread activates at the Manager App's next normal restart; its first production
 backfill waits at least the configured start delay. No service is restarted by
-the archiver. This version performs no trimming (`prune`/`junk` are later work).
+the archiver. Conversation trimming (`prune`) is separate from the explicit
+empty-sid `junk` command.
 
 ## Settings
 
