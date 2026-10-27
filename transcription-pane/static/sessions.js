@@ -2875,7 +2875,8 @@
     //   comment=The viewer's 📦 History conversation object (openCodeSession's counterpart) from an archived row of either backend: backend history with its archived key and the row's own handles and one main scope, no target or Manager claim, so address reads /api/history/events and no live route, Inspect, Send, Refine target or context applies; an OpenCode row keeps its ses_ id, title and tree role word for its outline and header.,
     // ]
     function historySession(row) {
-      const oc=isOpenCode(row),node=oc?state.tree?.byId.get(row.id):null;
+      // Its backend is its archived key's (an OpenCode program row names backend opencode only when it is a Manager).
+      const oc=String(row.archived?.key || '').startsWith('opencode:'),node=oc?state.tree?.byId.get(row.id):null;
       return {...row,backend:'history',storeRef:'history',key:row.archived.key,archivedBackend:oc?'opencode':'claude',id:oc?row.id:null,
         title:oc?row.title || row.id:row.title,ocRole:oc?(node?.backend==='opencode'?nodeRole(node):row.ocRole || null):null,
         targetRef:null,manager:null,managerClaim:null};
