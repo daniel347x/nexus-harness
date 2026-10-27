@@ -23,6 +23,10 @@ import tempfile
 import time
 import zlib
 
+# The archiver's only persistent outputs are its configured data/logs, not
+# import caches beside source files (also when launched outside the test env).
+sys.dont_write_bytecode = True
+
 import oc_client
 import oc_history_settings
 import oc_seal_ledger
@@ -357,7 +361,7 @@ def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
 #   id=opc-history@reduce_opencode,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one archive OpenCode reducer over unfiltered oldest-first API messages: user text shell commands assistant text and compact tool-input previews, live-view subagent metadata links, model/effort costs and token sums; no reasoning outputs files or synthetic/system markers.,
+#   comment=The one archive OpenCode reducer over unfiltered API messages: prompts shell commands answers compact input previews child links model/effort costs and tokens, never reasoning or outputs. Raw-size accounting uses JSON escapes for lone UTF-16 output code units; canonical reduced-body UTF-8 is unchanged.,
 # ]
 def reduce_opencode(info, messages):
     reduced = Reduced(created_at=int((info.get('time') or {}).get('created') or 0),
@@ -365,7 +369,10 @@ def reduce_opencode(info, messages):
     costs, tokens = [], {'input': 0, 'output': 0, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}}
     dropped = {'synthetic', 'system', 'skill', 'compaction', 'idle'}
     for message in messages:
-        reduced.raw_bytes += len(compact(message).encode('utf-8'))
+        # JSON's wire form escapes lone UTF-16 code units in cropped tool output.
+        # Those outputs are discarded below; do not require them to be UTF-8 text
+        # merely to count source bytes. The kept body still uses strict §3.4 UTF-8.
+        reduced.raw_bytes += len(compact(message).encode('utf-8', errors='backslashreplace'))
         if not isinstance(message, dict):
             reduced.notes['unparsable_lines'] += 1
             continue
@@ -447,8 +454,8 @@ class Sources:
         self._transcripts = None
         self._host = None
 
-    def transcripts(self):
-        if self._transcripts is None:
+    def transcripts(self, *, refresh=False):
+        if self._transcripts is None or refresh:
             import uuid
             found = {}
             for path in sorted(self.projects.glob('*/*.jsonl')):
@@ -476,6 +483,22 @@ class Sources:
                 found[key] = Transcript(key, path, native, parent, labels)
             self._transcripts = found
         return self._transcripts
+
+    def child_links(self):
+        """All meta-named tool children, even a launch with no child transcript yet."""
+        links = {}
+        for parent in self.transcripts().values():
+            if parent.parent_key:
+                continue
+            for path in sorted((parent.path.with_suffix('') / 'subagents').glob('agent-*.meta.json')):
+                try:
+                    labels = json.loads(path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(labels, dict) and isinstance(labels.get('toolUseId'), str):
+                    links.setdefault(parent.key, {})[labels['toolUseId']] = (
+                        parent.key + '/' + path.name.removesuffix('.meta.json'))
+        return links
 
     def host_list(self, **selector):
         start = time.perf_counter()
@@ -524,10 +547,13 @@ class Sources:
         if row['backend'] == 'opencode':
             info = self.opencode_session(row['id'])  # clocks BEFORE message read
             return opencode_witness(info, self.opencode_messages(row['id']))
-        transcript = self.transcripts().get(row['key'])
+        kind = json.loads(row['witness']).get('kind')
+        # A no-transcript launch may have produced its first file since this
+        # operation's census. V2 must see it, not reuse an earlier absence.
+        transcript = self.transcripts(refresh=kind == 'claude-record').get(row['key'])
         if transcript:
             return claude_transcript_witness(transcript.path)
-        if json.loads(row['witness']).get('kind') == 'claude-transcript':
+        if kind == 'claude-transcript':
             raise FileNotFoundError(row['key'])
         records = self.host_list(execution_ids=[row['id']])
         record = next((r for r in records if r.get('execution_id') == row['id']), None)
@@ -679,7 +705,7 @@ class Selection:
 #   id=opc-history@archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Archive selected conversations from transcript census plus host LIST ids/programs and OpenCode GETs. Cheap unchanged-witness skips read no histories or telemetry; changed rows/body/unit commit together, host failure never turns managed sessions into unmanaged ones and failures await the next sweep.,
+#   comment=Archive selected conversations from transcript census plus host selected LISTs and OpenCode GETs, linking all meta-named children including pending transcripts. Cheap equal-witness skips read no histories/telemetry; changed session/body/unit commit together, host failure never fabricates unmanaged metadata and failures await the next sweep.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None):
     sources = sources or Sources()
@@ -734,10 +760,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
     from claude_launch import SessionNames
     names = SessionNames().all()  # read only; never set/forget
     from claude_live import host_row_fields
-    child_links = {}
-    for t in transcripts.values():
-        if t.labels and isinstance(t.labels.get('toolUseId'), str):
-            child_links.setdefault(t.parent_key, {})[t.labels['toolUseId']] = t.key
+    child_links = sources.child_links()
 
     def save(row, reduced):
         if cutoff is not None and row['last_at'] > cutoff:
@@ -1186,10 +1209,10 @@ def valid_turns(turns):
 #   id=opc-history@verified,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim gate used by history verify and dry runs: V1 row/body/version/codec/hash/turn-shape/count/parse-completeness, V2 freshly recomputed WHOLE source witness, then V3 current-grain backup entry with equal witness and body hash. Only the fixed §3.9 reasons; no source error can produce ok.,
+#   comment=The ONE trim gate: V1 row/body/known version/codec/hash/turn shape/count and parse completeness (malformed or overdeep body JSON is corrupt), V2 freshly recomputed WHOLE source witness, then V3 current-grain backup witness/hash. Fixed §3.9 reasons only, with no source error producing ok.,
 # ]
 def verified(key, *, con=None, settings=None, sources=None, exports=None):
-    """Return (ok, reason) by MasterSpec §3.9, recomputing the entire live witness."""
+    """The §3.9 (ok, reason) gate: validate the whole body and recompute the whole live witness."""
     settings = settings or oc_history_settings.load()
     owned = con is None
     if owned:
@@ -1201,7 +1224,7 @@ def verified(key, *, con=None, settings=None, sources=None, exports=None):
         stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone()
         if stored is None:
             return False, 'body-missing'
-        if not 1 <= row['archive_version'] <= ARCHIVE_VERSION:
+        if type(row['archive_version']) is not int or not 1 <= row['archive_version'] <= ARCHIVE_VERSION:
             return False, 'version-unknown'
         if stored['codec'] != 'zlib-json':
             return False, 'body-corrupt'
@@ -1215,7 +1238,7 @@ def verified(key, *, con=None, settings=None, sources=None, exports=None):
             notes = json.loads(row['notes_json']) if row['notes_json'] else {}
             if notes.get('unparsable_lines', 0):
                 return False, 'body-incomplete'
-        except (ValueError, zlib.error, TypeError, UnicodeError, AttributeError):
+        except (ValueError, zlib.error, TypeError, UnicodeError, AttributeError, RecursionError):
             return False, 'body-corrupt'
         sources = sources or Sources()
         try:

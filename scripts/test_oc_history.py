@@ -516,7 +516,7 @@ def test_verified_every_fixed_reason(archive_env, reason):
     assert h.verified(key, con=e.con, sources=e.sources) == (reason == 'ok', reason)
 
 
-@pytest.mark.parametrize('fault', ['codec', 'hash', 'count', 'shape', 'bad-json', 'bad-notes'])
+@pytest.mark.parametrize('fault', ['codec', 'hash', 'count', 'shape', 'bad-json', 'bad-notes', 'deep-json'])
 def test_verified_v1_integrity_faults(archive_env, fault):
     e = archive_env
     archive_and_export(e)
@@ -530,7 +530,8 @@ def test_verified_v1_integrity_faults(archive_env, fault):
     elif fault == 'bad-notes':
         e.con.execute("UPDATE sessions SET notes_json='no json' WHERE key=?", (CC,))
     else:
-        raw = b'not-json' if fault == 'bad-json' else b'[{"seq":0,"role":"system","ts":null,"text":"bad"}]'
+        raw = (b'[' * 2000 + b']' * 2000 if fault == 'deep-json' else b'not-json' if fault == 'bad-json'
+               else b'[{"seq":0,"role":"system","ts":null,"text":"bad"}]')
         e.con.execute('UPDATE bodies SET body=? WHERE key=?', (zlib.compress(raw), CC))
         e.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), CC))
     assert h.verified(CC, con=e.con, sources=e.sources) == (False, 'body-corrupt')
@@ -762,3 +763,50 @@ def test_cli_archive_dry_run_uses_shared_verified_and_writes_nothing(archive_env
     assert result['archived'] == 2 and result['verification']['reasons'] == {'not-archived': 2}
     assert e.con.execute('SELECT count(*) FROM sessions').fetchone()[0] == 0
     assert not Path(h.oc_history_settings.load().export_dir).exists()
+
+
+def test_cropped_unicode_tool_outputs_do_not_fail_raw_byte_accounting(archive_env):
+    e = archive_env
+    e.sources.messages[SID][-1]['content'].append({'type': 'tool', 'name': 'read', 'state': {
+        'status': 'completed', 'input': {'file': 'snow-雪'},
+        'content': [{'type': 'text', 'text': 'discarded output ' + chr(0xD83D)}],
+        'metadata': {'output': 'discarded metadata ' + chr(0xDCE6)}}})
+    result = archive_and_export(e)
+    assert not result['failures']
+    row = e.con.execute('SELECT * FROM sessions WHERE key=?', (OC,)).fetchone()
+    assert row['raw_bytes'] == sum(len(h.compact(m).encode('utf-8', 'backslashreplace')) for m in e.sources.messages[SID])
+    kept = h.compact(body(e.con, OC)).encode('utf-8')  # required strict canonical form still succeeds
+    assert '雪'.encode() in kept and b'discarded' not in kept
+    assert h.verified(OC, con=e.con, sources=e.sources) == (True, 'ok')
+
+
+def test_meta_child_link_exists_even_before_a_child_transcript(archive_env):
+    e = archive_env
+    jsonl(e.path, [assistant('spawn', [{'type': 'tool_use', 'id': 'orphan-spawn', 'name': 'Agent', 'input': {}}])])
+    meta = e.path.with_suffix('') / 'subagents/agent-pending.meta.json'
+    meta.parent.mkdir(parents=True)
+    meta.write_text(json.dumps({'toolUseId': 'orphan-spawn', 'agentType': 'Explore'}))
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert body(e.con, CC)[0]['tools'][0]['child'] == CC + '/agent-pending'
+    assert e.con.execute('SELECT count(*) FROM sessions WHERE kind=\'subagent\'').fetchone()[0] == 0
+
+
+def test_verified_sees_first_transcript_after_an_earlier_census(archive_env):
+    e = archive_env
+    native = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    key = 'claude:cc-' + native
+    e.sources.records.append({'execution_id': 'cc-' + native, 'native_uuid': native, 'program': '[ap:ABC123]',
+                              'state': 'launch_failed', 'generation': 0, 'first_launched_at': MS / 1000})
+    h.archive(e.con, h.Selection(program='ABC123'), sources=e.sources, telemetry=e.telemetry)
+    h.export_archive(e.con)
+    assert key not in e.sources.transcripts()
+    assert h.verified(key, con=e.con, sources=e.sources) == (True, 'ok')
+    jsonl(e.path.with_name(native + '.jsonl'), [record('user', 'first actual prompt')])
+    assert h.verified(key, con=e.con, sources=e.sources) == (False, 'witness-changed')
+
+
+def test_verified_non_numeric_version_is_unknown(archive_env):
+    e = archive_env
+    archive_and_export(e)
+    e.con.execute("UPDATE sessions SET archive_version='unrecognized' WHERE key=?", (CC,))
+    assert h.verified(CC, con=e.con, sources=e.sources) == (False, 'version-unknown')
