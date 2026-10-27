@@ -104,7 +104,7 @@ from tool_diff import opencode_diff  # noqa: E402
 from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
 from read_aloud import ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa: E402
-from history_archive import HistoryArchive  # noqa: E402
+from history_archive import HistoryArchive, encode_answer  # noqa: E402
 from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
@@ -2540,15 +2540,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._history_route,
     #   slice_labels=opc-pane,opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/ routes (📦 History) behind the /m origin guard (_claude_origin), GET only (405), answered by HistoryArchive.route, which opens the archive read-only on the first such request; errors keep §3.8's statuses (400 bad-request, 404 missing, 409 stale-epoch, 413 response-limit, 503 unavailable).,
+    #   comment=GET /api/history/ routes (📦 History) behind the /m origin guard (_claude_origin), GET only (405), answered by HistoryArchive.route, which opens the archive read-only on the first such request, and encoded by encode_answer (stored telemetry spliced in undecoded); errors keep §3.8's statuses (400 bad-request, 404 missing, 409 stale-epoch, 413 response-limit, 503 unavailable).,
     # ]
     def _history_route(self, path, query):
         try:
             self._claude_origin()
             if self.command != "GET":
                 raise ReaderError(405, "method", "read-only History route")
-            from opencode_conversation import encoded
-            body = encoded(getattr(self.server, "history_archive", _history_archive).route(path, query))
+            body = encode_answer(getattr(self.server, "history_archive", _history_archive).route(path, query))
             if path == "/api/history/events" and len(body) > TOOL_PART_LIMIT:
                 raise ReaderError(413, "response-limit", "History events exceed 8 MiB; not cropped")
             return self._send(200, body)

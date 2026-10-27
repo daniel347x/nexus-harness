@@ -7,7 +7,8 @@ answer, never an error. One read-only connection serves every pane thread behind
 
 Member rows come out in the two shapes the sidebar already draws: Claude rows through host_row_fields (the live
 inventory's own field builder) plus stored columns, OpenCode rows through opencode_row (the live attribution).
-programs and sessions read stored columns only and never decode a conversation body; glance and events read one
+programs and sessions read stored columns only and never decode a conversation body; their stored telemetry is
+carried into the answer as its stored text (encode_answer), never decoded and re-encoded. glance and events read one
 body and parse only the turns they show. The archive stores epoch milliseconds; answers carry epoch seconds.
 """
 from __future__ import annotations
@@ -20,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import sys
 import threading
@@ -92,11 +94,59 @@ def _seconds(ms):
 
 
 def _json_value(text):
-    """A stored JSON column's value, or None when absent or unreadable (display data never fails a page)."""
+    """A stored JSON column's value, or None when absent or unreadable (display data never fails a page); a stored
+    NaN or Infinity, which no browser parses, reads as null."""
     try:
-        return json.loads(text) if isinstance(text, str) else None
+        return json.loads(text, parse_constant=lambda _: None) if isinstance(text, str) else None
     except ValueError:
         return None
+
+
+class StoredJSON:
+    """A stored JSON object column carried into an answer as its stored text; encode_answer splices it in."""
+    __slots__ = ('text',)
+
+    def __init__(self, text):
+        self.text = text
+
+
+def _stored_object(text):
+    """A stored JSON object column (telemetry_json) for an answer, without decoding it: the archive's one writer
+    (scripts/oc_history.py) stores compact JSON, so its text is carried verbatim. Text that is not an object's (absent,
+    cut, garbage) is null, as an unreadable column always was; text naming NaN or Infinity is decoded instead."""
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if text[:1] != '{' or text[-1:] != '}':
+        return None
+    if 'NaN' in text or 'Infinity' in text:
+        value = _json_value(text)
+        return value if isinstance(value, dict) else None
+    return StoredJSON(text)
+
+
+# @beacon[
+#   id=opc-history@encode_answer,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=One History answer as compact UTF-8 JSON (opencode_conversation.encoded's form) with every StoredJSON value spliced in as its stored text, so a page carrying megabytes of stored telemetry never decodes and re-encodes it; the same JSON value as decoding would give.,
+# ]
+def encode_answer(answer) -> bytes:
+    """Compact UTF-8 JSON of one answer, each StoredJSON value spliced in verbatim behind a per-answer nonce."""
+    stored, nonce = [], secrets.token_hex(8)
+
+    def splice(value):
+        if isinstance(value, StoredJSON):
+            stored.append(value.text)
+            return '\x00' + nonce + str(len(stored) - 1) + '\x00'
+        raise TypeError(f'{type(value).__name__} is not JSON serializable')
+
+    body = json.dumps(answer, ensure_ascii=False, separators=(',', ':'), allow_nan=False,
+                      default=splice).encode('utf-8', 'backslashreplace')
+    if not stored:
+        return body
+    marker = re.compile(rb'"\\u0000' + nonce.encode('ascii') + rb'([0-9]+)\\u0000"')
+    return marker.sub(lambda m: stored[int(m.group(1))].encode('utf-8', 'backslashreplace'), body)
 
 
 def _capabilities(subagents):
@@ -354,10 +404,13 @@ class _Rows:
                 return 'opencode', None
             row['busy'] = False
             row.update(fixed)
+            # The row's own turn times, as the live sidebar reads them per row (/api/opencode/turns): History
+            # carries them on the row so nothing live is read for an archived session.
+            row['turnFacts'] = _json_value(m['turn_facts_json'])
         else:
             row = self._claude(m, fixed)
         row['archived'] = {'key': m['key'], 'archivedAt': _seconds(m['archived_at']), 'prunedAt': _seconds(m['pruned_at'])}
-        row['telemetry'] = _json_value(m['telemetry_json'])
+        row['telemetry'] = _stored_object(m['telemetry_json'])
         return m['backend'], row
 
     @staticmethod
@@ -407,7 +460,7 @@ def _unit(u) -> dict:
     core = u['program_core'] if isinstance(u['program_core'], str) and CORE.fullmatch(u['program_core']) else None
     return {'unit': u['unit_key'], 'kind': u['kind'], 'program': core, 'firstAt': _seconds(u['first_at']),
             'lastAt': _seconds(u['last_at']), 'sessions': u['sessions'], 'sealedAt': _seconds(u['sealed_at']),
-            'costUsd': u['cost_usd'], 'telemetry': _json_value(u['telemetry_json'])}
+            'costUsd': u['cost_usd'], 'telemetry': _stored_object(u['telemetry_json'])}
 
 
 def _members(db, unit_keys):
@@ -599,7 +652,7 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.programs,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/programs: one page of whole units newest first by (last_at DESC, unit_key DESC) through §3.3's index, a keyset nextBefore; every drawn member of each unit in claude/opencode, units holding only parked warm forks skipped while the page still fills; stored columns only, no body; total counts the units and sessions tables.,
+    #   comment=GET /api/history/programs: one page of whole units newest first by (last_at DESC, unit_key DESC) through §3.3's index, a keyset nextBefore; every drawn member of each unit in claude/opencode, units holding only parked warm forks skipped while the page still fills; stored columns only, no body, stored telemetry passed through undecoded (encode_answer); total counts the units and sessions tables.,
     # ]
     def programs(self, after=None, limit=PAGE_UNITS) -> dict:
         """A page of units after the keyset position `after` = (last_at, unit_key)."""
