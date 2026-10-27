@@ -301,9 +301,13 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 
 ### History page and API
 
-`sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
-embedded and standalone views. **Sidebar:** opening reads the whole **host summary** inventory,
-not native transcripts. Busy/waiting sessions and their launch ancestors lead the host pages;
+`sessions.html`/`sessions.js` are same-origin, no-store, shared by the
+embedded and standalone views. Browsing is read-only; stars only change the local pin store.
+**Sidebar:** opening reads the bounded **host summary** inventory, not native transcripts.
+The server's one universe keeps whole programs (both backends) and freestanding sessions with
+their children: live/waiting, starred, active within the view window, or an unsealed program
+not truly idle for `idle_unsealed_days` (90 by default). Managers never enter by that last rule.
+Busy/waiting sessions and their launch ancestors lead the host pages;
 the OpenCode inventory is read alongside it. **Stored native history** is collapsed above the list:
 opening it (or its Load / refresh button) reads unmanaged transcripts once, retaining them through
 later host refreshes. It never starts a repeating history walk. A refresh swaps the finished host
@@ -619,7 +623,7 @@ Only a genuine rows availability/integrity failure keeps the one replay retry wi
 observer budget. Neither path changes native execution or Refine's frozen-prose checks.
 History and Send/state still share the facade lock: batching shortens a history hold, not a
 separate Send lane. A sufficiently slow/large history read can still delay a queued action.
-The sidebar reads at most 1024 inventory pages per refresh.
+The sidebar has no inventory page or row cap; its existing 12-program/30-entry DOM pages bound what is drawn.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
 boundaries are visible and require Reload/reselect, never spliced offsets.
@@ -628,9 +632,12 @@ Endpoints (fixed listener-port loopback/same-origin only; strict query/method
 handling; no cross-origin OPTIONS grant; no-store):
 
 - `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`, optional `native=0` (host only),
-  `details=0` (no host transcript ledger), `live=1` (nonterminal host records only, before paging);
-  the default API retains whole inventory
-  paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff. Rows carry display-only
+  `details=0` (no host transcript ledger), `live=1` (nonterminal host records only, before paging),
+  `view=week|month|all` (default `week`; settings windows 7/30 days, or no rule).
+  `role=Manager` and `live=1` ignore the view. Cursors bind it; `hasMore`/`nextCursor`
+  reaches every member with no first-N cutoff. Week/month read the host window separately
+  from exact-id/program selectors, never `all`. `listWindowDays` is the view's days or null.
+  Rows carry display-only
   `displayRole`/`roleSource`, `managerSession`, `hostTwin` and a chosen name's `nameSource`.
   Program rows also carry `lineage` (program core, kind, `conductorN`, `conductorId`, `parentSeat`,
   `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title); a freestanding quick
@@ -641,13 +648,19 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `GET /api/claude/turns` — one canonical `uuid`, optional `cwd` lookup hint (same contained
   transcript roots as the glance); the visible host row's `turnFacts`, or null when none is recorded.
   This cosmetic read never confers conversation, Send or control authority.
-- `GET /api/opencode/programs` — no query; OpenCode's session list and busy map read server-side
+- `GET /api/opencode/programs` — only optional `view=week|month|all`; **no query means all**
+  for the phone's Manager chip picker. OpenCode's session list and busy map read server-side
   (Basic auth stays in the server), cached 8 s, returned as tree rows (`opencode_programs.program_rows`):
-  program sessions with their `program`, freestanding quick workers and helpers without one, each with its
-  display-only `socket` (the job Anchor Point it works for). Past 8 s the last answer is served at once while one background
+  whole program sessions with their `program`, freestanding sessions and children without one,
+  and display-only `socket` where stamped. No age filter or row cap remains in `program_rows`.
+  Incremental reads stop at a page containing an unchanged `time.updated`; a full uncapped
+  enumeration every `universe_idle_scan_minutes` (10 by default) catches deletions and old members.
+  Universe activity is `max(time.updated, time.idle)` in ms; existing display-row clocks stay seconds.
+  Past 8 s the last answer is served at once while one background
   refresh (up to 120 s) runs; `observedAt` stays the original busy-read timestamp, never the cache's
   delivery time, so stale running state cannot look current. Only the very first read waits
-  (10 s). OpenCode down answers `status:"unavailable"` with the reason.
+  (10 s): it publishes the first source page and catches up old members in the background.
+  Neither backend waits on the other's cold read. OpenCode down answers `status:"unavailable"` with the reason.
 - `GET /api/opencode/activity` — no query; independent fast `active` session IDs, source `observedAt`
   (epoch seconds), and each active session's `runningCalls` plus `toolStatus`. One-second cache, single
   refresh in flight; cached replies disclose `refreshing`/`stale`, never reset the observation clock.
@@ -694,6 +707,11 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `POST /api/claude/rename` — exactly `schemaVersion` 1, `backend:"claude"`, canonical `uuid`,
   `name` (≤80 printable characters; empty forgets the chosen name); same-origin JSON; writes the
   display-only name store, never identity, Send or a process.
+- `GET /api/pins` — `{schemaVersion:1,pins:{key:{pinned_at:<epoch seconds>}}}` from the one
+  `SessionPins` store (settings `pins_path`); a missing file means empty. `POST /api/pins` takes
+  exactly `{schemaVersion:1,key,pinned:<Boolean>}`, same-origin JSON under rename's origin rules,
+  and returns the same envelope. Keys are `program:CORE` or `session:claude:cc-UUID`, its
+  `/agent-ID` subagent, or `session:opencode:ses_…`. A malformed key is 400. No cap or expiry.
 - `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
   control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
   same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a

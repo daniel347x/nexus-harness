@@ -194,7 +194,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(code, 200, result)
         return ack, result
 
-    def test_u10_inventory_carries_current_host_window_without_guessing_or_stale_fallback(self):
+    def test_u22_inventory_window_is_the_selected_view_not_the_hosts_script_default(self):
         original = self.host.call
         window = 14
 
@@ -204,21 +204,19 @@ class LiveTests(unittest.TestCase):
             return original(method, **params)
 
         with patch.object(self.host, 'call', side_effect=call):
-            for value, expected in [(14, 14), (28, 28), (7.5, 7.5), (None, None),
-                                    ('14', None), (True, None), (0, None), (-1, None),
-                                    (float('nan'), None), (float('inf'), None)]:
+            for value in (14, 28, 7.5, None, '14', True, 0, -1, float('nan'), float('inf')):
                 window = value
                 code, _, inventory = self.request('/api/claude/sessions')
                 self.assertEqual(code, 200, inventory)
                 self.assertIn('listWindowDays', inventory)
-                self.assertEqual(inventory['listWindowDays'], expected)
+                self.assertEqual(inventory['listWindowDays'], 7)
                 self.assertEqual(inventory['sessions'][0]['executionId'], EX)
         # An older host can answer health without this optional field.
         with patch.object(self.host, 'call', side_effect=lambda method, **params:
                           {} if method == 'health' else original(method, **params)):
             code, _, inventory = self.request('/api/claude/sessions')
             self.assertEqual(code, 200)
-            self.assertIsNone(inventory['listWindowDays'])
+            self.assertEqual(inventory['listWindowDays'], 7)
 
     def test_u10_health_outage_is_cosmetic_and_does_not_refuse_the_inventory(self):
         original = self.host.call
@@ -232,7 +230,7 @@ class LiveTests(unittest.TestCase):
             code, _, inventory = self.request('/api/claude/sessions')
             self.assertEqual(code, 200, inventory)
             self.assertIn('listWindowDays', inventory)
-            self.assertIsNone(inventory['listWindowDays'])
+            self.assertEqual(inventory['listWindowDays'], 7)
             self.assertEqual(inventory['sessions'][0]['executionId'], EX)
         self.host.offline = True
         code, _, inventory = self.request('/api/claude/sessions')
@@ -279,7 +277,7 @@ class LiveTests(unittest.TestCase):
 
         with patch.object(self.host, 'call', side_effect=call):
             first = self.reader.sessions()
-            self.assertEqual(first.get('listWindowDays'), 14)
+            self.assertEqual(first.get('listWindowDays'), 7)
             self.assertEqual(len(first['sessions']), 64)
             self.assertEqual(len(health_calls), 1)
             second = self.reader.sessions(cursor=first['nextCursor'])

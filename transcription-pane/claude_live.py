@@ -15,6 +15,7 @@ import re
 import secrets
 import socket
 import struct
+import threading
 import time
 import uuid
 from functools import wraps
@@ -35,6 +36,9 @@ from claude_headless.settlement import reconnect_blockers as host_reconnect_bloc
 from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_status,
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
 from claude_headless.context import input_tokens as context_input_tokens, timestamp_seconds  # noqa: E402
+from claude_headless.host import list_program, list_recency  # noqa: E402
+from oc_backend import seat_busy  # noqa: E402
+from universe import UniverseEvidence, session_key  # noqa: E402
 
 from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            HANDLE_LIMIT, INDEX_FILES,
@@ -115,12 +119,12 @@ def host_row_fields(record) -> dict:
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only fixed local host IPC, including bounded whole-frame batches, with a shared observer budget; whitelist forbids execution/control calls and disconnect never changes native work.,
+#   comment=Read-only fixed local host IPC, including bounded whole-frame batches and program_activity evidence, with a shared observer budget; whitelist forbids execution/control calls and disconnect never changes native work.,
 # ]
 class PaneHostClient:
     """Bounded read-only IPC, raw batches included; a deadline disconnects only this reader, never the CLI."""
     METHODS = frozenset(('list', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt', 'incident',
-                         'health', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'))
+                         'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'))
 
     def call(self, method, **params):
         if method not in self.METHODS:
@@ -333,16 +337,27 @@ def reader_operation(fn):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Durable streaming beside independent child transcripts with recorded diff evidence in tool snapshots; exact-generation registered Managers alone Send/control and ended sessions retain archived Refine authority; Manager inventory stays host-only and newest-created.,
+#   comment=Durable streaming beside independent child transcripts and the shared whole-unit universe; inventory source reads and slow idle evidence stay outside the facade lock/control lane. Exact-generation registered Managers alone Send/control, ended sessions retain archived Refine authority, and the Manager picker stays host-only/newest-created.,
 # ]
 class ClaudeFacade:
     def __init__(self, history, host_client=None, *, command_client=None,
-                 summary_limit=INDEX_SUMMARY_BYTES, names=None):
+                 summary_limit=INDEX_SUMMARY_BYTES, names=None, universe_state=None, spawn=None, clock=time.time):
         self.history = history
         # Display-only names chosen at New Manager launch (claude_launch.SessionNames), or None.
         self.names = names
         self.client = host_client or PaneHostClient()
         self.command_client = command_client or host_client or PaneManagerClient()
+        # Inventory and slow evidence use independent transports, never another
+        # reader's deadline or the facade lock that Send/target validation uses.
+        self.inventory_client = PaneHostClient() if isinstance(self.client, PaneHostClient) else self.client
+        self.idle_client = PaneHostClient() if isinstance(self.client, PaneHostClient) else self.client
+        self.universe = universe_state if universe_state is not None else UniverseEvidence()
+        self.clock = clock
+        self.spawn_idle = spawn or (lambda work: threading.Thread(target=work, daemon=True,
+                                                                 name='claude-universe-idle').start())
+        self.idle_lock = threading.Lock()
+        self.idle_scanning, self.idle_scanned_at, self.idle_records = False, None, ()
+        self.activity_unsupported = False
         self.lock = history.lock  # one lock covers original native seams and facade dispatch
         self.handles, self.reverse, self.indexes = OrderedDict(), {}, OrderedDict()
         self.store_ref = secrets.token_urlsafe(24)
@@ -769,26 +784,167 @@ class ClaudeFacade:
             summary['reconnectBlockers'] = blocked  # decided on the full record, not this summary
         return summary
 
-    def _host_list(self, live=False):
-        """The host's records in its summary mode (no launch argv, tool lists or result copies).
+    def _inventory_call(self, method, **params):
+        """Use the same fixed reader transport without holding the control/facade lock."""
+        try:
+            value = self.inventory_client.call(method, **params)
+            if method == 'list':
+                if not isinstance(value, list):
+                    raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
+                if self.names is not None:
+                    self._attach_names(value)
+            return value
+        except ReaderError:
+            raise
+        except (OSError, RuntimeError, ValueError, AttributeError) as error:
+            raise ReaderError(502, 'read-failure', 'host inventory unavailable') from error
 
-        A host that predates the mode ignores the parameter and answers full records; every
-        field the pane reads is in both. `live` asks the host for its nonterminal records only
-        (the 3-second live poll); a host without that mode ignores it and the caller still
-        re-filters terminal records itself."""
-        records = self._call('list', summary=True, **({'live': True} if live else {}))
-        if not isinstance(records, list):
-            raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
-        return records
+    def _universe_rows(self, records):
+        """Only normalize evidence; the existing ended/busy and program rules remain owners."""
+        rows = []
+        for record in records:
+            key = session_key(record.get('execution_id'))
+            if key is None:
+                continue
+            labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+            rows.append({'key': key, 'program': list_program(record),
+                         'parent_key': session_key(record.get('parent') or labels.get('parent_seat')),
+                         'manager': record.get('role') == 'Manager',
+                         'last_at': (list_recency(record) or 0) * 1000,
+                         'live': not self._ended(record) or seat_busy(record)})
+        return rows
+
+    def _start_idle_scan(self, supported):
+        """Refresh rule (c) at its one settings cadence, never in the inventory lock."""
+        now = self.clock()
+        with self.idle_lock:
+            if self.idle_scanning or (self.idle_scanned_at is not None and
+                    now - self.idle_scanned_at < self.universe.settings.universe_idle_scan_minutes * 60):
+                return
+            self.idle_scanning = True
+        self.spawn_idle(lambda: self._scan_idle(supported))
+
+    def _scan_idle(self, supported):
+        """Read cheap program activity, or the pre-wave-1 slow window plus its members."""
+        now_ms = self.clock() * 1000
+        since = now_ms - self.universe.settings.idle_unsealed_days * 86_400_000
+        try:
+            activity = None
+            if supported and not self.activity_unsupported:
+                try:
+                    reply = self.idle_client.call('program_activity', since=since)
+                    activity = {p['core']: p['last_at'] for p in reply['programs']}
+                    now_ms = reply['as_of']
+                except (ValueError, ReaderError) as error:
+                    # A stale advertised method is still an older service, not
+                    # an empty sidebar. Only unknown-method falls back here.
+                    if 'unknown method' not in str(error).lower():
+                        raise
+                    self.activity_unsupported = True
+            if activity is None:
+                records = self.idle_client.call('list', summary=True,
+                    window_days=self.universe.settings.idle_unsealed_days)
+                activity = {}
+                for record in records:
+                    core = list_program(record)
+                    if core and record.get('role') != 'Manager':
+                        activity[core] = max(activity.get(core, 0), (list_recency(record) or 0) * 1000)
+                with self.idle_lock:
+                    self.idle_records = tuple(records)
+            self.universe.publish_idle('claude', activity, now_ms)
+        except (OSError, RuntimeError, ValueError, ReaderError, KeyError, TypeError, AttributeError):
+            pass  # Keep last good evidence; neither absence nor a refresh failure blocks work.
+        finally:
+            with self.idle_lock:
+                self.idle_scanned_at, self.idle_scanning = self.clock(), False
+
+    def _host_list(self, live=False, *, view='week', role=None):
+        """Window and at-any-age selectors are separate calls, merged by execution id.
+
+        Feature detection is program_activity in health. Pre-wave-1 hosts get no
+        programs/live assumptions: the slow 90-day answer supplies whole-unit
+        members, while pinned ids still work. No week/month inventory asks all.
+        Manager picker and live poll preserve their existing source reads.
+        """
+        if live or role == 'Manager':
+            return self._inventory_call('list', summary=True, **({'live': True} if live else {}))
+        if view == 'all':
+            records = self._inventory_call('list', summary=True, all=True)
+            self.universe.publish('claude', self._universe_rows(records))
+            return records
+        settings = self.universe.settings
+        window = settings.view_wide_window_days if view == 'month' else settings.view_window_days
+        records = self._inventory_call('list', summary=True, window_days=window)
+        try:
+            health = self._inventory_call('health')
+            supported = 'program_activity' in health.get('implemented', ()) and not self.activity_unsupported
+        except (ReaderError, AttributeError, TypeError):
+            supported = False
+        self._start_idle_scan(supported)
+        supported = supported and not self.activity_unsupported
+        by_id = {r['execution_id']: r for r in records}
+        pins = self.universe.pins.all()
+        ids = {key[len('session:claude:'):].split('/agent-', 1)[0] for key in pins
+               if key.startswith('session:claude:')}
+        selected, _ = self.universe.project(view, self.clock() * 1000, claude=self._universe_rows(records))
+        cores = {unit[len('program:'):] for unit in selected if unit.startswith('program:')}
+        cores.update(key[len('program:'):] for key in pins if key.startswith('program:'))
+        requested = set()
+        # Pins may reveal another program/root. Follow only those exact edges;
+        # the selectors ignore windows, hence never combine them with window_days.
+        while ids or (supported and cores - requested):
+            params = {}
+            if ids:
+                params['execution_ids'] = sorted(ids)
+            if supported and cores - requested:
+                params['programs'] = sorted(cores - requested)
+                requested.update(cores)
+            extra = self._inventory_call('list', summary=True, **params)
+            by_id.update((r['execution_id'], r) for r in extra)
+            evidence = self._universe_rows(by_id.values())
+            selected, assignment = self.universe.project(view, self.clock() * 1000, claude=evidence)
+            cores.update(unit[len('program:'):] for unit in selected if unit.startswith('program:'))
+            ids = {r['parent_key'].split(':', 1)[1] for r in evidence
+                   if (r.get('parent_key') or '').startswith('claude:') and
+                   r['parent_key'].split(':', 1)[1] not in by_id and
+                   assignment.get(r['key']) in selected}
+            # An absent source ancestor cannot make a selector retry forever.
+            ids.difference_update(params.get('execution_ids', ()))
+        if not supported:
+            with self.idle_lock:
+                cached = self.idle_records
+            by_id.update((r['execution_id'], r) for r in cached if list_program(r) in cores)
+        evidence = self._universe_rows(by_id.values())
+        selected, assignment = self.universe.project(view, self.clock() * 1000, claude=evidence)
+        self.universe.publish('claude', evidence)
+        return [r for r in by_id.values() if assignment.get(session_key(r.get('execution_id'))) in selected]
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Snapshot inventory through host_row_fields' one record-display projection plus facade-owned refs/live state/capabilities: current work and launch ancestors lead pages, live mode still re-filters old-host answers, host-only reads never enter native history or hide an outage, and Manager/native cursor semantics remain unchanged.,
+    #   comment=Page-local week/month/all inventory over the ONE shared whole-unit universe: source reads and slow evidence happen outside the facade/control lock, cursors bind the view, whole-unit selectors never replace the window read, and host_row_fields owns display projection. Manager picker and live poll ignore the view and preserve old-host fallback; native history stays deliberate.,
     # ]
+    def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False, view='week'):
+        """Read inventory sources independently, then issue the existing snapshot handles."""
+        if type(live) is not bool:
+            raise ReaderError(400, 'schema', 'live must be Boolean')
+        if live and storeRef not in (None, self.store_ref):
+            raise ReaderError(400, 'schema', 'live inventory requires the host store')
+        if role not in (None, 'Manager'):
+            raise ReaderError(400, 'schema', 'unsupported inventory role')
+        if not live and role is None and view not in ('week', 'month', 'all'):
+            raise ReaderError(400, 'schema', 'view must be week, month or all')
+        prefetched = None
+        if not cursor:
+            try:
+                prefetched = self._host_list(live=live, view=view, role=role)
+            except ReaderError as error:
+                prefetched = error
+        return self._sessions(cursor, storeRef, workspace, role, live, view, prefetched)
+
     @reader_operation
-    def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False):
+    def _sessions(self, cursor, storeRef, workspace, role, live, view, prefetched):
         """Page current-work-first host/native inventory, or only Managers newest-created first.
 
         Manager mode never scans native rows and propagates host failures. Cursors bind
@@ -811,7 +967,10 @@ class ClaudeFacade:
         filters = (storeRef, workspace) if role is None else (storeRef, workspace, role)
         if live:
             filters += ('live',)
-        list_window_days = None
+        elif role is None:
+            filters += ('view', view)
+        list_window_days = (self.universe.settings.view_window_days if view == 'week' else
+                            self.universe.settings.view_wide_window_days if view == 'month' else None) if not live and role is None else None
         with self.lock:
             if role is not None and cursor and cursor not in self.handles:
                 raise ReaderError(409, 'stale', 'unknown Manager inventory cursor; reload it')
@@ -830,17 +989,20 @@ class ClaudeFacade:
                     # the 10-second sidebar refresh) keeps paging its own. The snapshot LRU in
                     # _inventory_cursor bounds the retained host state.
                     try:
-                        records = self._host_list(live=live)
+                        if isinstance(prefetched, ReaderError):
+                            raise prefetched
+                        records = prefetched
                         if live:
                             # The host's own live mode is a superset of this; the pane's rule decides.
                             records = [r for r in records if not self._ended(r)]
-                        try:
-                            health = self._call('health')
-                            window = health.get('list_window_days') if isinstance(health, dict) else None
-                            if type(window) in (int, float) and math.isfinite(window) and window > 0:
-                                list_window_days = window
-                        except ReaderError:
-                            pass  # Cosmetic metadata must not refuse an otherwise readable list.
+                        if role is not None:
+                            try:
+                                health = self._call('health')
+                                window = health.get('list_window_days') if isinstance(health, dict) else None
+                                if type(window) in (int, float) and math.isfinite(window) and window > 0:
+                                    list_window_days = window
+                            except ReaderError:
+                                pass
                         # Filter exact registry roles before pagination, never display labels.
                         # No record-count cap: the host's own transport bound is the limit.
                         if role is not None:
