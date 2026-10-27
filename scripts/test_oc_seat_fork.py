@@ -149,8 +149,6 @@ def test_dispatch_pre_pass_labels_a_claude_lead_seat(host, monkeypatch):
     assert "pre_pass" not in host.launched["labels"]
     with pytest.raises(SystemExit, match="give --lead too"):
         oc_seat.start_dispatch(agent="opus55", socket="[ap:X]", program="[ap:PROG]", pre_pass=True)
-    with pytest.raises(SystemExit, match="forked natively on Claude"):
-        oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:X]", program="[ap:PROG]", lead=True, pre_pass=True)
     code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", "[ap:B2]", "--program", "[ap:PROG]",
                     "--lead", "--pre-pass", "--no-wait")
     assert code == 0 and host.launched["labels"]["pre_pass"] is True
@@ -167,8 +165,6 @@ def test_resume_refuses_a_pre_pass_unless_extend(host, tmp_path, monkeypatch):
     assert code == 0
     code, out = cli(monkeypatch, "resume", base, "--socket", "[ap:BASE]", "--extend", "--no-wait")
     assert code == 0 and host.sent[-1] == oc_seat.follow_up_prompt(base, "[ap:BASE]")
-    with pytest.raises(SystemExit, match="Claude pre-pass"):
-        cli(monkeypatch, "resume", "ses_abc", "--socket", "[ap:S]", "--extend")
     plain = live(2, labels={"kind": "seat"})
     host.records[plain["execution_id"]] = plain
     done_receipt(host, plain["execution_id"])

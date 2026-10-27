@@ -9,7 +9,7 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
 | Dir | What lives here |
 |---|---|
 | `scripts/` | The **Manager CLI** (`oc_*.py`, all on `oc_client.py`, the one client of the OpenCode server API): the boom `oc_view`, `oc_steer`, `oc_launch`, `oc_preflight`, `oc_peek`, `oc_seal`, `oc_session`, `oc_sessions`, `oc_shelves`, and `oc_quick` (a QUICK PROGRAM in one command: root, job, worker, Board row and Conductor). The **seat machinery** (`oc_seat` on `oc_pack`, `oc_measure`) and the conductor's WSL wrappers (`oc_seat.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`). The **restart and upgrade scripts** (`restart_oc_server.sh` → `opencode_server.py`, `oc_upgrade.sh`). Live checks: `oc_cache_check.py` (the ChatGPT plan's prompt cache hits through OpenCode, in a session and on a fork's first turn) and `oc_mcp_silence_test.py` (a long, silent MCP call survives). The tests (`test_*.py`). |
-| `proxy/` | The **payload proxy** in front of every API-key provider (Anthropic, OpenRouter, xAI, Moonshot): Anthropic prompt-cache TTL, 429/5xx backoff before OpenCode sees it, the request log. The ChatGPT plan (`openai/*`) does not go through it. |
+| `proxy/` | The **payload proxy** in front of API-key providers (Anthropic, OpenRouter, xAI, Moonshot) and the ChatGPT plan's installed OpenAI route: cache/effort handling, 429/5xx backoff before OpenCode sees it, the request log. |
 | `plugins/` | **OpenCode plugins:** the tool-output guard (`tool-output-stub.ts`), `context_status` (`context-status.ts`), the MCP fetch timeout (`mcp-fetch-timeout.ts`), the ChatGPT cache affinity (`chatgpt-cache-affinity.ts`: sends the `session-id` header that OpenAI routes the plan's prompt cache by; keep it while the plan uses the Sign in with ChatGPT login), and the OpenAI usage tap (`openai-usage-tap.ts`: one line per ChatGPT-plan call in `~/.local/state/opencode-companion/openai-usage.jsonl`, with the usage OpenAI reported, cache reads included). |
 | `agents/` | **The cast** (`agents/agent/*.md`, each with `model: provider/model#variant`; the workers are `mode: subagent` and deny only native dispatch, code mode, questions and skills), **the Manager** (`agents/agent/manager.md`, `mode: primary`: its body is the whole Manager system prompt, the default agent in the `manager-sessions` project), and `AGENTS.md`, the worker instructions, installed to `~/AGENTS.md` so it reaches every session in the home folder and never the Manager. File editing and web search/fetch are allowed for every role. |
 | `config/` | `opencode.json`, the master config. |
@@ -40,6 +40,40 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
   compares against, or allowlists, an exact version of an external tool (Claude Code, OpenCode, CodeNomad): a tool
   update must never silently switch a feature off. Check the capability the code relies on instead, failing closed
   per record or process, or keep working with a visible warning.
+
+## Read once, independent seat jobs
+
+Use a real tool-reading pre-pass on the model that will do the jobs (OpenCode `ses_…` or native Claude `cc-…`):
+
+```bash
+bash scripts/oc_seat.sh dispatch --agent sol61-xhigh --lead --pre-pass \
+  --model openai/gpt-6.1-sol-fast#xhigh --socket '[ap:READING]' --program '[ap:PROG]' --no-wait
+bash scripts/oc_seat.sh wait RETURNED_BASE_ID --max 540
+bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB1]' --no-wait
+bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB2]' --variant high --no-wait
+bash scripts/oc_seat.sh resume RETURNED_BASE_ID --extend --socket '[ap:MORE_READING]' --no-wait
+```
+
+Copy every returned id. The reading socket assigns background reading and a stop, not author work. Fork the
+**completed base directly for each independent job**, never the previous author. Each job has its own authoritative
+socket; the inherited conversation, including settled tool results, is already-read background, not permission to
+continue the base's task or write its socket. A job's socket may still require current/additional reads.
+`--extend` deliberately adds reading to the **same base**, preserving its original socket. Wait for that extension
+before another fork: later forks inherit it; earlier jobs do not change. Manifest-built `sb-…` snapshots/helpers
+remain a separate path. One pre-pass serves one model; a fork may change thinking level before its first prompt.
+
+`wait` and `info` show the same first **NEW model call** account (tools allowed), against the last completed call
+in that fork's copied history: raw input/read/write/full-input, **new-input cached %** and **base-input coverage %**.
+Coverage is approximate and can exceed 100%. OpenCode labels ≥90% coverage HIT, <10% MISS, otherwise PARTIAL;
+Claude retains its separate 95% convention. Missing evidence says PENDING/UNAVAILABLE with a reason. A MISS changes
+cost, never permission or inherited reading; recall alone is not a HIT, and a HIT does not prove socket obedience.
+Level/date/runtime/provider retention can make a fork cold; no TTL or universal warmth is promised. Follow-up spend
+and text remain follow-up-only; any displayed fork account is labelled original, not follow-up warmth.
+
+`oc.sh cache_check` keeps its simple-turn diagnostic; its opt-in feature smoke is for explicitly owned scratch
+inputs and real post-merge proof, not something ordinary dispatch/wait runs automatically. Upgrade `--check`
+reports schema/SOURCE compatibility, not provider-cache retention or candidate-binary execution. Script-only seat
+changes need no service restart; installed plugin/config changes still use the existing activation procedure.
 
 ## Mealplan dashboard tunnel (Windows)
 

@@ -70,43 +70,43 @@ class PartitionTests(unittest.TestCase):
 
 
 class WaitTests(unittest.TestCase):
-    def run_wait(self, s, msgs, prefix=None):
+    def run_wait(self, s, msgs):
         out = io.StringIO()
         with patch.object(S, "wait_phase", return_value=("done", msgs, "")), \
              patch.object(S, "oc_request", return_value=(200, s)), patch.object(S.time, "sleep"), \
-             patch.object(S, "prefix_of", return_value=prefix) as pre, contextlib.redirect_stdout(out):
+             patch.object(S, "proxy_retry_state", return_value=None), contextlib.redirect_stdout(out):
             self.assertEqual(S.do_wait(s["id"], 1), 0)
-        return out.getvalue(), pre
+        return out.getvalue()
 
-    def test_forked_helper_reports_own_cost_and_checks_its_first_turn_against_the_parked_prefix(self):
+    def test_forked_helper_reports_own_cost_and_checks_its_first_turn_against_the_copied_call(self):
         warm, work = turn(110, .4, write=100000), turn(210, .01, "done", read=100000)
-        out, pre = self.run_wait(session(warm_sid="ses_warm"), [warm, work], prefix=100000)
+        out = self.run_wait(session(warm_sid="ses_warm"), [warm, work])
         self.assertIn("1 turn(s) · $0.0100", out)
         self.assertIn("excludes $0.4000", out)
         self.assertIn("CACHE HIT", out)
-        pre.assert_called_once_with("ses_warm")
+        self.assertIn("base_input=100000", out)
 
     def test_a_first_turn_that_writes_the_prefix_again_is_a_miss(self):
         warm, work = turn(110, .4, write=100000), turn(210, .5, "done", read=0, write=100000)
-        out, _ = self.run_wait(session(kind="seat", warm_sid="ses_warm"), [warm, work], prefix=100000)
+        out = self.run_wait(session(kind="seat", warm_sid="ses_warm"), [warm, work])
         self.assertIn("CACHE MISS", out)
 
-    def test_no_live_parked_session_says_the_check_is_unavailable(self):
-        out, _ = self.run_wait(session(cost=.01), [turn(210, .01)])
+    def test_missing_copied_call_says_unavailable_without_a_live_source_lookup(self):
+        out = self.run_wait(session(cost=.01, warm_sid="ses_gone"), [turn(210, .01)])
         self.assertIn("1 turn(s) · $0.0100", out)
         self.assertNotIn("excludes", out)
-        self.assertIn("cache check unavailable", out)
+        self.assertIn("UNAVAILABLE: no completed copied assistant call", out)
 
     def test_lead_reports_multiple_own_turns_after_multiple_warm_turns(self):
-        out, _ = self.run_wait(session(kind="seat", cost=.43),
+        out = self.run_wait(session(kind="seat", cost=.43),
                                [turn(100, .1), turn(110, .3), turn(210, .01), turn(220, .02)])
         self.assertIn("2 turn(s) · $0.0300", out)
         self.assertIn("excludes $0.4000", out)
 
-    def test_no_new_turn_is_not_cache_feedback(self):
-        out, pre = self.run_wait(session(warm_sid="ses_warm"), [turn(110, .4)])
+    def test_no_new_turn_is_pending_cache_feedback(self):
+        out = self.run_wait(session(warm_sid="ses_warm"), [turn(110, .4)])
         self.assertIn("0 turn(s) · $0.0000", out)
-        pre.assert_not_called()
+        self.assertIn("PENDING", out)
 
     def test_unavailable_metadata_does_not_claim_cost(self):
         out = io.StringIO()

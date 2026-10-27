@@ -287,12 +287,33 @@ def test_wait_on_a_fresh_opencode_seat_makes_no_cache_claim(monkeypatch):
     monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
     monkeypatch.setattr(oc_seat, "oc_request", lambda method, path, *a: (200, session))
     monkeypatch.setattr(oc_seat, "split_session_turns", lambda s, msgs: (msgs, []))
-    monkeypatch.setattr(oc_seat, "prefix_of", lambda sid: (_ for _ in ()).throw(AssertionError("cache check")))
     code, out = run(oc_seat.do_wait, "ses_f", 5)
     assert code == 0 and "CACHE" not in out and "cache check unavailable" not in out and "SEAT DONE" in out
-    del session["metadata"]["fresh"]                                         # a forked seat still gets its check
-    with pytest.raises(AssertionError, match="cache check"):
-        run(oc_seat.do_wait, "ses_f", 5)
+    session["fork"] = {"sessionID": "ses_base"}             # copied fresh cannot suppress genuine lineage
+    code, out = run(oc_seat.do_wait, "ses_f", 5)
+    assert code == 0 and "UNAVAILABLE" in out and "no completed copied" in out
+
+
+def test_opencode_pre_pass_pins_fast_and_announces_before_send(host, opencode, monkeypatch, capsys):
+    def send(sid, text):
+        announced = capsys.readouterr().out
+        assert sid in announced and "PRE-PASS" in announced and "openai/gpt-6.1-sol-fast" in announced
+        opencode["sent"].append((sid, text))
+    monkeypatch.setattr(oc_seat, "send", send)
+    monkeypatch.setattr(oc_seat, "write_map", lambda *a: pytest.fail("ses pre-pass registered in sb map"))
+    sid = oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:BASE]", program="[ap:PROG]", lead=True,
+                                 pre_pass=True, model="openai/gpt-6.1-sol-fast#xhigh")
+    created, = opencode["created"]
+    assert created["metadata"]["pre_pass"] is True and created["metadata"]["fresh"] is True
+    assert created["metadata"]["seat_role"] == "lead"
+    assert created["model"] == {"providerID": "openai", "id": "gpt-6.1-sol-fast", "variant": "xhigh"}
+    assert opencode["sent"] == [(sid, oc_seat.dispatch_prompt(sid=sid, socket="[ap:BASE]", program="[ap:PROG]", lead=True))]
+    with pytest.raises(SystemExit, match="give --lead too"):
+        oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:W]", program="[ap:PROG]", pre_pass=True)
+    with pytest.raises(SystemExit, match="conflicts"):
+        oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:X]", program="[ap:PROG]", lead=True, pre_pass=True,
+                               model="openai/gpt-6.1-sol-fast#xhigh", variant="high")
+    assert len(opencode["created"]) == 1
 
 
 def test_socket_marks_a_fresh_opencode_session(monkeypatch, host):

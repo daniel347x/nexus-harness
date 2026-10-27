@@ -324,11 +324,12 @@ def create_session(title: str, *, agent: str | None, model: dict, metadata: dict
 #   role=fork_session,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Public native history fork: omitted before copies full settled conversation including tools; exclusive before keeps boundary forks; copied identity metadata is merged with explicit caller restamping.,
 # ]
 def fork_session(source_sid: str, title: str, metadata: dict | None = None, before: str | None = None) -> str:
-    """Fork the parked session: the new session carries [package] + the warm's ACK verbatim, so its prefix is
-    byte-identical to the cached one by construction. A fork is TOP-LEVEL with `fork: {sessionID: source}`, shares its
-    source's prompt-cache key, and copies its agent, model (thinking level included) and metadata; we re-tag it.
+    """Native history fork: omitted `before` copies the full settled conversation, including tool inputs/results.
+    A fork is TOP-LEVEL with `fork: {sessionID: source}`, preserves native agent/model/location/lineage, and copies
+    metadata; caller identity overrides are merged over that copy, so clearing an inherited field must be explicit.
     Its own `cost` starts at 0, but the copied messages keep their costs (split_session_turns separates them).
     `before` (a msg_ id) copies only the messages before it: a quick program's fork of the Manager's conversation."""
     code, f = oc_fork(source_sid, before)
