@@ -148,6 +148,12 @@ def commit_selection(account):
     return {**account, **value}
 
 
+def private_store_name(name):
+    """Account state and local snapshots are not active shared stores."""
+    return (name in PRIVATE or name.startswith(('.credentials.', '.claude.json.', 'policy-limits.', 'remote-settings.'))
+            or name.endswith('~') or re.search(r'\.(?:bak|backup)(?:[.\-]|$)', name) is not None)
+
+
 # @beacon[
 #   id=opc@claude_account_shared_directory,
 #   slice_labels=opc-basic,opc-claude-seats,
@@ -164,8 +170,7 @@ def prepare_shared_directory(directory, *, home=None, check_only=False):
     entries = list(source.iterdir()) if source.exists() else []
     for entry in entries:
         name = entry.name
-        if (name in PRIVATE or name.startswith(('.credentials.', '.claude.json.', 'policy-limits.', 'remote-settings.'))
-                or name.endswith('~') or re.search(r'\.(?:bak|backup)(?:[.\-]|$)', name)):
+        if private_store_name(name):
             private.append(name)
             continue
         target = directory / name

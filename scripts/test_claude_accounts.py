@@ -72,6 +72,10 @@ def test_backup_artifacts_stay_private_and_do_not_block_switch(isolated_home, na
     assert source_backup.read_bytes() == b'older personal settings'
     assert own_backup.read_bytes() == b'newer work settings'
     assert accounts.prepare_shared_directory(second) == result
+    from claude_account_acceptance import shared_folder_failures
+    (home / '.claude/projects').mkdir()
+    accounts.prepare_shared_directory(second)
+    assert shared_folder_failures(home, second) == []
 
 
 def test_shared_directory_check_is_read_only_even_with_missing_destination(isolated_home):
