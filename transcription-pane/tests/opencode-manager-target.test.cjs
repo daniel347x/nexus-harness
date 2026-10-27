@@ -37,7 +37,7 @@ const managerRow=(id,extra={})=>({id,kind:'manager',role:'Manager',backend:'open
 const workerRow=(id,extra={})=>({id,kind:'seat',quick:true,program:null,title:'⚡ quick worker · '+id,agent:'quick-worker',
   model:'openrouter/deepseek/deepseek-v4.1-flash',directory:'/fixture/manager-sessions',createdAt:1792000000000,busy:false,...extra});
 
-function fixture({programs=[],managers={},claude=[],embedded=true}={}) {
+function fixture({programs=[],managers={},claude=[],allPrograms=programs,allClaude=claude,embedded=true,sidebarOnly=false}={}) {
   const elements=new Map(),requests=[],messages=[],bcMessages=[],timers=new Map(),listeners=[];let time=1792000600000,timerId=0;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.offsetTop=0;this.offsetHeight=0;
@@ -61,7 +61,7 @@ function fixture({programs=[],managers={},claude=[],embedded=true}={}) {
   const view=embedded?{frameElement:{id:'claude-sessions-frame'},parent,location:{origin},
     addEventListener:(type,fn)=>{if(type==='message')listeners.push(fn);}}:null;
   const doc={hidden:false,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),
-    addEventListener(){},defaultView:view,body:null};
+    addEventListener(){},defaultView:view,body:sidebarOnly?{dataset:{view:'programs'}}:null};
   const resp=(data,status=200)=>new Response(JSON.stringify(data),{status});
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,URL,Response,Date:class extends Date{static now(){return time;}},
     setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
@@ -69,7 +69,7 @@ function fixture({programs=[],managers={},claude=[],embedded=true}={}) {
       requests.push({url,method:options?.method||'GET'});
       if(!url.startsWith('/'))throw new Error('unexpected offline request '+url);
       const u=new URL(url,'http://pane'),q=Object.fromEntries(u.searchParams);
-      if(u.pathname==='/api/opencode/programs')return resp({schemaVersion:1,backend:'opencode',status:'complete',sessions:programs,observedAt:time/1000});
+      if(u.pathname==='/api/opencode/programs')return resp({schemaVersion:1,backend:'opencode',status:'complete',sessions:q.view?programs:allPrograms,observedAt:time/1000});
       if(u.pathname==='/api/opencode/activity')return resp({schemaVersion:1,backend:'opencode',status:'complete',observedAt:time/1000,active:programs.filter(r=>r.busy).map(r=>r.id),sessions:[]});
       if(u.pathname==='/api/opencode/turns')return resp({schemaVersion:1,backend:'opencode',status:'unavailable',id:q.id,error:'offline'});
       if(u.pathname==='/api/opencode/manager'){
@@ -82,7 +82,7 @@ function fixture({programs=[],managers={},claude=[],embedded=true}={}) {
         if(!record?.page)return resp({schemaVersion:1,backend:'opencode',status:'missing',error:'OpenCode session missing'},404);
         return resp(record.page());
       }
-      if(u.pathname==='/api/claude/sessions')return resp(env({sessions:claude,status:'complete',hasMore:false}));
+      if(u.pathname==='/api/claude/sessions')return resp(env({sessions:q.role==='Manager'?allClaude:claude,status:'complete',hasMore:false}));
       if(u.pathname==='/api/claude/events')return resp(claudePage(claude[0]));
       if(u.pathname==='/api/tool-selection')return resp(box);
       throw new Error('unexpected offline request '+url);
@@ -196,6 +196,51 @@ test('Manager Sessions lists by Manager-Session number, each primary before its 
   // The same names, in that order, are what the editor's ↳ New sub-session reads (opcSidebar.managerNames).
   assert.deepEqual(JSON.parse(JSON.stringify(f.api.state.managerNames.map(n=>n.find(x=>typeof x==='string' && /Manager-Session/.test(x)) || null))),
     names.map(([name])=>/Manager-Session/.test(name)?name:null));
+});
+
+test('clicking any Manager sub-session pins the complete cross-backend family, primary then letters, including closed siblings outside the view window',async()=>{
+  const cc=(n,title)=>({sessionRef:'family-'+n,uuid:CLAUDE_UUID.replace(/^1/,String(n)),executionId:'cc-'+CLAUDE_UUID.replace(/^1/,String(n)),generation:1,
+    source:'host',role:'manager',displayRole:'manager',sessionLabel:title,title,cwd:'/fixture/manager-sessions',
+    scopes:[{scopeRef:'scope',label:'main'}],createdAt:100+n,lifecycle:'sleeping',state:'collected',capabilities:{reconnect:true},liveState:{}});
+  const primary=cc(2,'Manager-Session-226'),b=cc(3,'Manager-Session-226-b'),other=cc(4,'Manager-Session-227');
+  const a=managerRow(SID,{title:'Manager-Session-226-a',createdAt:200}),c=managerRow('ses_family226c',{title:'Manager-Session-226-c',createdAt:300});
+  const impostor=workerRow(WORKER,{title:'Manager-Session-226-d mentioned by a worker'});
+  const f=fixture({programs:[a,impostor],allPrograms:[a,c,impostor],claude:[primary,other],allClaude:[primary,b,other],managers:{
+    [SID]:{page:()=>openCodePage(SID,{title:a.title}),reply:()=>managerState(SID,{title:a.title})},
+    [c.id]:{page:()=>openCodePage(c.id,{title:c.title}),reply:()=>managerState(c.id,{title:c.title})}}});
+  await f.api.list();await f.api.ocList();
+  const names=()=>find(f.el('sessions-pinned'),'session-item').map(item=>find(item,'name-text')[0].textContent);
+  const expected=['Manager-Session-226','Manager-Session-226-a','Manager-Session-226-b','Manager-Session-226-c'];
+  const clickA=find(f.el('sessions-list'),'oc-item').find(item=>item.textContent.includes(a.title));
+  clickA.children[0].onclick();await f.flush();
+  assert.deepEqual(names(),expected,'a click on -a brings primary, closed -b and unwindowed -c along');
+  assert.equal(find(f.el('sessions-pinned'),'selected').length,1,'only the clicked conversation is selected, never the whole family');
+  assert.ok(f.requests.some(r=>r.url.includes('role=Manager')),'closed Claude siblings use the existing unwindowed Manager summary read');
+  assert.ok(f.requests.some(r=>r.url==='/api/opencode/programs'),'closed OpenCode siblings use the cached unwindowed inventory');
+  assert.doesNotMatch(f.el('sessions-pinned').textContent,/227|mentioned by a worker/,'family names never confer Manager membership');
+  const clickC=find(f.el('sessions-pinned'),'oc-item').find(item=>item.textContent.includes(c.title));
+  clickC.children[0].onclick();await f.flush();assert.deepEqual(names(),expected,'clicking a different sub-session never changes family order');
+  const reads=f.requests.length;f.api.inventory();f.api.inventory();assert.equal(f.requests.length,reads,'rendering makes no family reads');
+  f.api.state.session=primary;f.api.inventory();assert.deepEqual(names(),expected,'a primary click uses exactly the same family');
+  f.api.state.session=other;f.api.inventory();assert.deepEqual(names(),['Manager-Session-227'],'another numbered family replaces it');
+  f.api.state.session=null;f.api.inventory();assert.deepEqual(names(),[],'no selection, no selected-family pin');
+  assert.equal(f.requests.filter(r=>r.method==='POST').length,0,'family placement never sends or changes saved choices');
+});
+
+test('phone Programs uses the same family placement from the picker summaries, with no conversation, extra inventory read or target change',async()=>{
+  const primary={source:'host',role:'manager',displayRole:'manager',sessionRef:'family-primary',uuid:CLAUDE_UUID,executionId:'cc-'+CLAUDE_UUID,
+    sessionLabel:'Manager-Session-226',title:'Manager-Session-226',scopes:[{scopeRef:'scope',label:'main'}],createdAt:100,lifecycle:'sleeping',capabilities:{},liveState:{}};
+  const a=managerRow(SID,{title:'Manager-Session-226-a',createdAt:200}),b={...primary,sessionRef:'family-b',uuid:CLAUDE_UUID.replace(/^1/,'2'),executionId:'cc-'+CLAUDE_UUID.replace(/^1/,'2'),sessionLabel:'Manager-Session-226-b',title:'Manager-Session-226-b'};
+  const f=fixture({sidebarOnly:true,claude:[],programs:[a]});await f.api.list();await f.api.ocList();
+  const before=f.requests.length;
+  f.api.selectManagerFamily(a,[b,a,primary]);
+  assert.deepEqual(find(f.el('sessions-pinned'),'session-item').map(item=>find(item,'name-text')[0].textContent),
+    ['Manager-Session-226','Manager-Session-226-a','Manager-Session-226-b']);
+  assert.equal(f.api.state.session,null,'the sidebar does not become a second viewer/Send target');
+  assert.equal(f.requests.length,before,'the phone already read all Manager summaries');
+  f.api.selectManagerFamily(primary,[b,a,primary]);
+  assert.deepEqual(find(f.el('sessions-pinned'),'session-item').map(item=>find(item,'name-text')[0].textContent),
+    ['Manager-Session-226','Manager-Session-226-a','Manager-Session-226-b']);
 });
 
 test('a bare full sid reopens and validates without any inventory; an empty Manager is usable and its measured context is its own',async()=>{

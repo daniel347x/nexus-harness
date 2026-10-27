@@ -342,7 +342,13 @@ time behind a **Show N more** at the bottom of that group. **Manager Sessions** 
 Claude Code and OpenCode together, live or not (liveness never moves a row), each primary followed by its sub-sessions, `a` first
 (`218`, `218-a`, `218-b`, `218-c`). The number is read from the label, else the title, anywhere in the name
 (`Manager Session 157-a Setup` counts); a name without one goes to the bottom, newest first, as do two
-rows with the same name. The name only orders: it never makes a session a Manager. A Claude Manager row carries a small **context gauge** where the green live dot was (`managerGauge`): while live, the status bar's pie in a green ring (a plain green dot until a share is known); once closed, a gray ring, filled gray with its last share when the list row already carries it (`lastContext`: the host record's last completed call of that generation over its window, computed with the list, never a transcript read). In the every-session view, the selected Manager's row and its expanded native subagents are pinned above the scrolling list; selecting a non-Manager session clears the pin. Line 1 of every row starts with the session's real
+rows with the same name. The name only orders: it never makes a session a Manager. A Claude Manager row carries a small **context gauge** where the green live dot was (`managerGauge`): while live, the status bar's pie in a green ring (a plain green dot until a share is known); once closed, a gray ring, filled gray with its last share when the list row already carries it (`lastContext`: the host record's last completed call of that generation over its window, computed with the list, never a transcript read).
+In the every-session view, selecting any Manager pins its **whole numbered family** above the scrolling list:
+the primary first, then `a`, `b`, `c` …, Claude and OpenCode together, every closed sibling included.
+Desktop selection refreshes the existing unwindowed Manager summaries so a sibling outside the view's age window
+is not lost; phone Programs uses `/m`'s already-read full Manager picker. Native subagent expanders stay with their
+rows; only the clicked conversation is selected, and drafts, stars and saved folds are unchanged. Selecting a
+non-Manager conversation on desktop clears this placement. Line 1 of every row starts with the session's real
 **role word** (`displayRole`: Manager · Conductor · Lead seat · Quick worker · Helper · Worker ·
 History), then its name on one line (ellipsis; the whole name, UUID, folder and role source on
 hover); the host registry role, refined by the oc_* seat labels — `labels.quick` → quick worker,
@@ -487,7 +493,7 @@ no restart or page reload is needed for future launches. This is best-effort seq
 not a reservation registry for concurrent forced launches or completely deleted history.
 
 **Programs nested (round 7).** Every program session sits in one tree per program: the program row
-(title from its newest Conductor without the `[ap:CORE]-00N ·` prefix; `[ap:CORE] · from
+(full program-root name, with its newest Conductor's label as fallback; `[ap:CORE] · from
 Manager-Session-NNN · N sessions`; a green dot while any member runs) → its Conductor sessions by
 registry number (`-001`, `-002 · resumed` …) → the seats each one started (workers, lead seats, quick
 workers) → their helpers. Edges come only from the immutable launch labels (`ClaudeFacade._lineage`:
@@ -497,6 +503,17 @@ program core, `conductor_n`/`registry_n`, `conductor_id`, a helper's `parent_sea
 no number (started before its Conductor) belongs to row 001. **A session whose parent is not listed
 sits one level higher with a dim "started by …, not listed" note: never hidden, never under the
 wrong parent.**
+
+**Full program names:** Conductor labels can be cut to 60 characters upstream. `program_titles.ProgramTitles`
+reads the existing program roots in one batched headings-only NEXUS estate, shared by both inventories,
+and carries a display-only `programTitles` map on their existing replies. Missing/stale names fill in the
+background, cached for 15 minutes (failed entries retry after a minute); inventory, activity and Send never
+wait on it. Rendering makes no Workflowy read. A full root name extends its matching Conductor label; a
+different explicit Conductor name stays as chosen. Session titles are never rewritten. Until a name can be
+read, the prior label stays; a failed refresh retains the last full name. Desktop keeps the exact one-line
+layout: the name uses the available width, busy/waiting beside it, existing widgets on the right, ellipsis
+only when space runs out. Phone Programs wraps the whole name onto as many lines as needed. Activate with
+the guarded pane-server restart, then reload desktop and `/m`; no host/OpenCode/daemon restart.
 
 **Freestanding quick workers.** A quick worker a Manager starts outside any program (`oc_seat quick` without
 `--program`), and its helpers, on either backend, sit in **Quick workers and helpers** as one forest built by

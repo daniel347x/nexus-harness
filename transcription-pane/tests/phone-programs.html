@@ -92,7 +92,7 @@
             if(q.cursor!=='phone-programs-2')throw new Error('unexpected inventory cursor '+q.cursor);
             if(fixture.laterPageFails)return new Response('{}',{status:503});
             data=env({sessions:[quietBranch,quietLeaf,freeWorker,freeHelper,twin,history,runningChild],hasMore:false,status:'complete'});
-          }else data=env({sessions:[manager,conductor,worker,helper,...fixture.extra],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
+           }else data=env({sessions:[manager,conductor,worker,helper,...fixture.extra],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[],programTitles:fixture.programTitles || {}});
         }else if(u.pathname==='/api/pins'){
           data={schemaVersion:1,pins:{}};
         }else if(u.pathname==='/api/opencode/programs'){
@@ -816,6 +816,17 @@
     const progHead=[...d.querySelectorAll('.program-head')].find(n=>n.dataset.anchor==='p:TREE02'&&n.classList.contains('reveal-flash'));
     check('reveal of a program row: its head flashed, in view',!!progHead&&progHead.getBoundingClientRect().top>=vb.top&&progHead.getBoundingClientRect().bottom<=vb.bottom);
     check('no error or rejection across the root widget\'s answers and reveals',fx.errors.length===0);
+    // The inventory, not a renderer lookup, supplies the full name beyond the stored 60-character Conductor title.
+    const fullTitle='PROGRAM · Millions of events: keep the Claude host and the Manager App fast as the stores grow — every program name readable on the phone';
+    for(const row of [fx.rows.conductor,resumed])row.title=row.lineage.title='[ap:TREE01]-'+(row===resumed?'002':'001')+' · '+fullTitle.slice(0,60);
+    fx.programTitles={TREE01:fullTitle};await fx.history.list();fx.history.inventory(true);
+    const fullHead=[...d.querySelectorAll('.program-head')].find(n=>n.dataset.anchor==='p:TREE01'),fullName=fullHead.querySelector('.program-title > .name-text');
+    fullHead.scrollIntoView({block:'center'});await sleep(30);
+    const range=d.createRange();range.selectNodeContents(fullName);const rects=[...range.getClientRects()],fullNameBox=fullName.getBoundingClientRect();
+    check('phone full name: the inventory\'s entire program-root name wraps onto every line it needs, never clipped, and stays inside the row at 390px',
+      fullName.textContent===fullTitle&&rects.length>2&&getComputedStyle(fullName).whiteSpace==='normal'&&getComputedStyle(fullName).overflow==='visible'&&
+      fullName.scrollWidth<=fullName.clientWidth+1&&rects.every(r=>r.left>=fullNameBox.left-1&&r.right<=fullNameBox.right+1)&&
+      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
   } catch(e) {
     checks.push({name:e.message,passed:false});
     try{diagnostics={status:d?d.getElementById('sessions-status')?.textContent:null,filter:d?d.getElementById('sessions-filter-status')?.textContent:null,

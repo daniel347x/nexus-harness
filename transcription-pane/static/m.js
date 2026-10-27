@@ -236,7 +236,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRenderList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Draws the /m chip strip in managerOrder from stripRows (the one-week cutoff: open, newest primary and its sub-sessions, and the selected chip always stay), reusing chips by native id; each chip's gauge, name and halt flag come from markManager.,
+  //   comment=Draws the /m chip strip in managerOrder from stripRows (one-week cutoff, open/newest/selected kept), reusing chips by native id; gauges and halt flags stay local. Shares the selected Manager and existing full Manager summaries with Programs so its whole family stays at the top, without targeting or draft changes.,
   // ]
   function renderList() {
     const container=$('managers'), old=new Map([...container.children].filter(n=>n.dataset.executionId).map(n=>[n.dataset.executionId,n]));
@@ -261,6 +261,19 @@ const phoneManager = (() => {
     for (const button of old.values()) button.remove();
     renderViewerChip(container);
     if (state.tune) renderTune();
+    syncProgramManager();
+  }
+  // @beacon[
+  //   id=opc-pane@syncProgramManager,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Shares the phone's existing selected Manager and full picker summaries with the lazy Programs sidebar, on selection/list updates and frame load; no new reads, no frame opened for it, and no target, draft or saved-state mutation.,
+  // ]
+  function syncProgramManager() {
+    const frame=$('programs-frame');
+    if(!state.programManagerWired){frame.addEventListener('load',syncProgramManager);state.programManagerWired=true;}
+    const row=state.managers.find(t=>mid(t) === state.selected) || (mid(state.target) === state.selected ? state.target : null);
+    try { frame.contentWindow?.opcSidebar?.selectManager?.(row,state.managers); } catch (_) { /* frame not ready yet; its load retries */ }
   }
   // A chip's context share, from what the page already holds: the selected Claude Manager's own newest measured
   // figure (its chat pages and the Context view), else the list row's lastContext (the host's last completed call);
@@ -3490,6 +3503,7 @@ const phoneManager = (() => {
     if (view !== 'chat') $('draft').blur();
     if (view === 'programs') {
       const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src='/m-programs.html';
+      syncProgramManager();
     } else if (view === 'glimpse') {
       // The View page loads once, on the first tap, and stays mounted (its document, scroll and choices kept); it reads
       // nothing until Dan chooses, and nothing at all while hidden. Shown again, a maximized View takes the screen again.
