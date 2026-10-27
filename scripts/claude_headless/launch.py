@@ -120,6 +120,21 @@ so a profile that deliberately enables cron or disables the state push keeps its
 :func:`collector_envelope` reports that process ineligible instead of overriding or refusing it.
 """
 
+FORCED_PROFILE_SETTINGS = {
+    "cleanupPeriodDays": 3650,
+}
+"""Top-level settings a fresh launch materializes in the generated profile where the maintained one is silent.
+
+``cleanupPeriodDays`` is Claude Code's transcript retention (default 30 days). In 2.1.300 the sweep that
+deletes older transcripts runs only from the interactive TUI's background housekeeping, never under ``-p``,
+and with ``--setting-sources ""`` it is skipped outright unless an enabled source (``--settings`` is one)
+names the key. 3650 makes sure a headless session never becomes a 30-day sweeper if either rule changes.
+It is materialized here, not in the JSON, so it reaches launches together with its envelope review
+(:data:`ENVELOPE_REVIEWED_PROFILE_KEYS`): the host imports this module once, and a key it has not reviewed
+makes a launch uncollectable. A resume keeps its stored bytes (the host refuses changed snapshot bytes);
+a stored profile without the key is the skipped case above.
+"""
+
 MANAGER_REQUEST_ENV = {
     "CLAUDE_CODE_FORK_SUBAGENT": "0",
 }
@@ -301,6 +316,11 @@ def _load_profile(raw: bytes, where: str | None = None, *, warnings: list | None
     for key in _FORBIDDEN_PROFILE_KEYS:
         if key in profile and key != "apiKeyHelper":
             policy(f"the maintained profile must not carry {key}: {PROFILE_PATH}")
+    retention = profile.get("cleanupPeriodDays", FORCED_PROFILE_SETTINGS["cleanupPeriodDays"])
+    if (not isinstance(retention, int) or isinstance(retention, bool)
+            or retention < FORCED_PROFILE_SETTINGS["cleanupPeriodDays"]):
+        policy("the maintained profile must not shorten transcript retention (cleanupPeriodDays): "
+               f"{PROFILE_PATH}")
     return profile
 
 
@@ -311,6 +331,8 @@ def _load_profile(raw: bytes, where: str | None = None, *, warnings: list | None
 ENVELOPE_REVIEWED_PROFILE_KEYS = frozenset({
     "autoCompactEnabled", "autoMemoryEnabled", "idleCompaction", "fastMode",
     "attribution", "includeGitInstructions", "bashOutputMaxChars", "env",
+    # Transcript retention: governs a startup housekeeping sweep, starts no model or tool work.
+    *FORCED_PROFILE_SETTINGS,
 })
 """Settings keys the feature envelope has reviewed as inert for hidden native work."""
 
@@ -926,11 +948,11 @@ def build_launch(
       values and no secret. A resume or a fork also carries ``workflowy_url_previous`` and
       ``workflowy_url_changed``; a fork also ``forked_from`` and ``fork_snapshot_source``.
     - ``profile``: the applied profile (the exact object written to ``settings.json``): the
-      maintained profile plus the forced collector gates on a fresh launch; the stored profile
-      byte-identical on a resume.
+      maintained profile plus the forced collector gates and retention on a fresh launch; the
+      stored profile byte-identical on a resume.
 
-    A fresh launch materializes :data:`FORCED_LAUNCH_ENV` in the generated profile where the
-    maintained profile is silent. A resume keeps the stored ``prompt.md``/``settings.json`` bytes
+    A fresh launch materializes :data:`FORCED_LAUNCH_ENV` and :data:`FORCED_PROFILE_SETTINGS` in
+    the generated profile where the maintained profile is silent. A resume keeps the stored ``prompt.md``/``settings.json`` bytes
     exactly and writes ``mcp.json`` as the stored bytes with only the
     ``mcpServers.workflowy.url`` span migrated to the endpoint resolved now
     (:func:`migrate_mcp_endpoint`): an explicit resume-time ``workflowy_url`` wins; otherwise an
@@ -1003,7 +1025,7 @@ def build_launch(
         # The generated profile materializes the collector's native gates where the maintained
         # profile is silent; a resume keeps the stored settings bytes and carries the gates in the
         # child environment only, and only where the stored profile is silent.
-        profile = {**profile, "env": {**FORCED_LAUNCH_ENV, **profile["env"]}}
+        profile = {**FORCED_PROFILE_SETTINGS, **profile, "env": {**FORCED_LAUNCH_ENV, **profile["env"]}}
         resolution = resolve_workflowy_endpoint(workflowy_url, base_environ)
         previous_url = None
         mcp_bytes = None  # built from the resolved endpoint below

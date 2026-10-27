@@ -712,9 +712,12 @@ reconnect/readiness is unproved, keep the draft and inspect the stated refusal. 
 fresh Manager launch, not old-UUID resume. Never delete a lock file to manufacture ownership.
 
 **Retention:** collection reclaims only the settled OS process, not host DB/raw generations or native
-JSONL/subagent files. Under empty setting sources and the current profile, the native 30-day
-transcript sweep is skipped; another normal/native-policy launch supplying `cleanupPeriodDays`
-can activate mtime-based deletion across the native tree. Host evidence is not an installed native
+JSONL/subagent files. Claude Code (2.1.300) runs its transcript sweep (default 30 days) only from
+the interactive TUI, never under `-p`, and skips it under empty setting sources unless an enabled
+source names `cleanupPeriodDays`. Fresh launches carry `cleanupPeriodDays: 3650`
+(`launch.FORCED_PROFILE_SETTINGS`); older snapshots resume as stored, without it (the skip case).
+The sweep deletes by mtime across the whole native tree, so the protection that matters is the
+interactive `claude`: `cleanupPeriodDays` in `~/.claude/settings.json`. Host evidence is not an installed native
 transcript backup/importer. No evidence pruning or backup/restore policy is introduced here.
 
 ## Production activation and daily use (U06 prepared, not activated tonight)

@@ -545,9 +545,12 @@ def test_maintained_profile_is_the_hour_profile_without_the_capacity_wait_cap(tm
     assert profile["idleCompaction"] is False
     assert "permissions" not in profile and "apiKeyHelper" not in profile
 
+    assert set(profile) - launch.ENVELOPE_REVIEWED_PROFILE_KEYS == set()
+
     result = build(tmp_path)
-    applied = json.loads(json.dumps(profile))
+    applied = {**launch.FORCED_PROFILE_SETTINGS, **json.loads(json.dumps(profile))}
     applied["env"] = {**profile["env"], **launch.FORCED_LAUNCH_ENV}
+    assert applied["cleanupPeriodDays"] >= 3650   # Claude Code's 30-day transcript sweep never applies
     assert result["profile"] == applied
     assert json.loads((tmp_path / "settings.json").read_text(encoding="utf-8")) == applied
     assert result["safe"]["settings_sha256"] == hashlib.sha256(
@@ -567,6 +570,8 @@ DRIFT_CASES = {
     "auto memory on": lambda profile: profile.update({"autoMemoryEnabled": True}),
     "fast mode on": lambda profile: profile.update({"fastMode": True}),
     "auto compact on": lambda profile: profile.update({"autoCompactEnabled": True}),
+    "transcript retention shortened": lambda profile: profile.update({"cleanupPeriodDays": 30}),
+    "transcript retention not a number": lambda profile: profile.update({"cleanupPeriodDays": "3650"}),
     "allow-list added": lambda profile: profile.update({"permissions": {"allow": ["Bash"]}}),
     "helper added": lambda profile: profile.update({"apiKeyHelper": "/bin/leak"}),
     "sanitized variable in env": lambda profile: profile["env"].update(
@@ -786,7 +791,7 @@ def envelope_inputs(*, tools=("Bash", "Read"), sources="", profile_env=None, inh
     ``inherited_env`` names only the child environment carries, and ``profile_env_removed`` drops
     names from both so a gate can be absent everywhere.
     """
-    profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
+    profile = {**launch.FORCED_PROFILE_SETTINGS, **json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))}
     merged = {**profile["env"], **launch.FORCED_LAUNCH_ENV, **(profile_env or {})}
     for name in profile_env_removed:
         merged.pop(name, None)
@@ -1218,6 +1223,26 @@ def test_resume_injects_the_collector_gates_without_rewriting_stored_settings(
     assert resumed["safe"]["collector_envelope"]["eligible"] is True
     assert resumed["safe"]["settings_sha256"] == hashlib.sha256(
         (new / "settings.json").read_bytes()).hexdigest()
+
+
+def test_resume_keeps_a_stored_profile_without_retention_byte_identical(tmp_path, manager_doctrine):
+    """A pre-retention snapshot resumes as stored, silently: under empty setting sources a profile
+    without cleanupPeriodDays makes Claude Code skip its transcript sweep, and the host refuses
+    changed snapshot bytes, so the resume neither adds the key nor warns."""
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old)
+    assert first["profile"]["cleanupPeriodDays"] == launch.FORCED_PROFILE_SETTINGS["cleanupPeriodDays"]
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    stored = json.loads((old / "settings.json").read_text(encoding="utf-8"))
+    del stored["cleanupPeriodDays"]
+    (old / "settings.json").write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n",
+                                       encoding="utf-8")
+    resumed = build(new, resume=True, snapshot_source=str(old))
+    assert (new / "settings.json").read_bytes() == (old / "settings.json").read_bytes()
+    assert "cleanupPeriodDays" not in resumed["profile"]
+    assert "profile_warnings" not in resumed["safe"]
+    assert resumed["safe"]["collector_envelope"]["eligible"] is True
 
 
 def test_resume_never_shadows_a_stored_deliberate_gate(tmp_path, manager_doctrine):
