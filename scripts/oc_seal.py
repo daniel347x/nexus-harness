@@ -35,12 +35,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import oc_seal_ledger
+import oc_history_settings
 from oc_common import (
     Workflowy,
     ap_core,
@@ -370,12 +373,12 @@ async def strip_board_row(board: str, program: str) -> str:
 
 # @beacon[
 #   id=auto-beacon@run-pve2,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Manager-direct seal with unchanged live quiescence and dry-run refusals; after a successful capture append its local seal-ledger line before the root pointer, reporting an append failure without undoing or blocking the seal.,
+#   comment=Manager-direct seal with unchanged quiescence and dry-run behavior; after capture append the seal-ledger line then start a detached nice-19 history archive child before pointing the root, never waiting or undoing the seal on either local failure.,
 # ]
 async def run(args: argparse.Namespace) -> int:
-    """Capture and point a quiescent program's seal; its ledger index is best-effort."""
+    """Capture and point a seal; ledger append and detached archive start never undo it."""
     program = args.program
     if not re.fullmatch(r"\[ap:[A-Z0-9]+\]", program or ""):
         raise SystemExit(f"give the program ROOT handle, e.g. \"[ap:Y3DWY2]\" (got {program!r})")
@@ -433,6 +436,18 @@ async def run(args: argparse.Namespace) -> int:
     except Exception as error:  # noqa: BLE001 — the seal stands even when its local index cannot be written
         detail = str(error).replace('\n', ' ').replace('\r', ' ')
         print(f"⚠️ seal ledger append failed: {detail}; the seal stands.")
+
+    try:
+        log = Path(oc_history_settings.load().archive_path).parent / 'history.log'
+        log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as output:
+            subprocess.Popen(['nice', '-n', '19', 'bash', str(Path(__file__).with_name('oc.sh')),
+                              'history', 'archive', '--program', ap_core(program) or program],
+                             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                             start_new_session=True, close_fds=True)
+    except Exception as error:  # the seal stands; the next scheduled sweep takes the history
+        detail = str(error).replace('\n', ' ').replace('\r', ' ')
+        print(f"⚠️ history archive not started: {detail}; the next sweep takes it")
 
     try:
         print(f"✅ root pointer: {await point_pointer(program, root_note, seal_handle)}")

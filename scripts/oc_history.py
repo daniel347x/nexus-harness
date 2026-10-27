@@ -9,7 +9,7 @@ source caches. Wave 3 adds the prune/junk verbs to this command's verb table.
 from __future__ import annotations
 
 import argparse
-import contextlib
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import gzip
@@ -861,8 +861,172 @@ def archive(con, selection, *, sources=None, telemetry=None):
         if owned_telemetry:
             telemetry.close()
     report['duration_seconds'] = time.perf_counter() - start
+    programs = {}
+    for record in records.values():
+        core = list_program(record)
+        if core:
+            programs[core] = max(programs.get(core, 0), int((list_recency(record) or 0) * 1000))
+    for sid, info in by_id.items():
+        core = attributed[sid][0]
+        if core:
+            programs[core] = max(programs.get(core, 0), *(int((info.get('time') or {}).get(k) or 0)
+                                                        for k in ('updated', 'idle')))
+    report['programs'] = programs
     report['metrics'] = vars(metrics)
     return report
+
+
+def history_log(message, settings=None):
+    settings = settings or oc_history_settings.load()
+    path = Path(settings.archive_path).parent / 'history.log'
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a', encoding='utf-8') as out:
+            out.write(datetime.now(timezone.utc).isoformat() + ' history: ' + message + '\n')
+    except OSError:
+        pass
+
+
+def source_programs(sources):
+    """Metadata-only census for an explicit seals --backfill (archive already has its census)."""
+    programs, failures = {}, []
+    ids = sorted({'cc-' + t.native_uuid for t in sources.transcripts().values()})
+    for offset in range(0, len(ids), 200):
+        batch = ids[offset:offset + 200]
+        try:
+            for record in sources.host_list(execution_ids=batch):
+                core = list_program(record)
+                if core:
+                    programs[core] = max(programs.get(core, 0), int((list_recency(record) or 0) * 1000))
+        except Exception as error:
+            failures.append({'source': 'claude', 'reason': str(error)})
+    try:
+        by_id = {s['id']: s for s in sources.opencode_sessions()}
+        for info in by_id.values():
+            core, _row = program_for_opencode(info, by_id)
+            if core:
+                programs[core] = max(programs.get(core, 0), *(int((info.get('time') or {}).get(k) or 0)
+                                                            for k in ('updated', 'idle')))
+    except Exception as error:
+        failures.append({'source': 'opencode', 'reason': str(error)})
+    return programs, failures
+
+
+# @beacon[
+#   id=opc-history@backfill_seals,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The one-time seals --backfill path: archive/encountered program cores without a ledger line, root-note registry then oc_sessions.seal_created_ms under its READ_CONCURRENCY; two reads for sealed roots, reopened roots stay unsealed, zero creation time uses logged last activity. Only the existing ledger module writes the index; Workflowy is never mutated.,
+# ]
+def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, settings=None):
+    settings, sources = settings or oc_history_settings.load(), sources or Sources()
+    start, discovered, failures = time.perf_counter(), {}, []
+    if programs is None:
+        discovered, failures = source_programs(sources)
+    else:
+        discovered.update(programs)
+    for row in con.execute('SELECT program_core,max(last_at) FROM sessions WHERE program_core IS NOT NULL GROUP BY program_core'):
+        discovered[row[0]] = max(discovered.get(row[0], 0), row[1])
+    ledger = oc_seal_ledger.read()
+    cores = sorted(set(discovered) - set(ledger))
+    report = {'cores': len(cores), 'sealed': 0, 'workflowy_reads': 0, 'workflowy_seconds': 0.0,
+              'fallbacks': [], 'failures': failures}
+    if cores:
+        from oc_common import Workflowy, registry_from_note
+        from oc_sessions import READ_CONCURRENCY, seal_created_ms
+
+        async def work():
+            sem = asyncio.Semaphore(READ_CONCURRENCY)
+            async with (workflowy_factory or Workflowy)() as wf:
+                async def one(core):
+                    try:
+                        async with sem:
+                            report['workflowy_reads'] += 1
+                            before = time.perf_counter()
+                            try:
+                                _name, note = await wf.read_note(f'[ap:{core}]')
+                            finally:
+                                report['workflowy_seconds'] += time.perf_counter() - before
+                        iface, _registry = registry_from_note(note)
+                        if not iface or not iface.get('seal') or ('state' in iface and iface['state'] != 'sealed'):
+                            return
+                        seal = str(iface['seal'])
+                        async with sem:
+                            report['workflowy_reads'] += 1
+                            before = time.perf_counter()
+                            try:
+                                sealed_at = await seal_created_ms(wf, core, seal)
+                            finally:
+                                report['workflowy_seconds'] += time.perf_counter() - before
+                        if not sealed_at:
+                            sealed_at = discovered[core]
+                            report['fallbacks'].append(core)
+                            history_log(f'seal backfill {core}: creation time unavailable; using last activity {sealed_at}', settings)
+                        oc_seal_ledger.append(core, sealed_at, seal, 'backfill')
+                        report['sealed'] += 1
+                    except Exception as error:
+                        report['failures'].append({'core': core, 'reason': str(error)})
+                await asyncio.gather(*(one(core) for core in cores))
+        try:
+            asyncio.run(work())
+        except Exception as error:
+            report['failures'].append({'source': 'workflowy', 'reason': str(error)})
+    if not report['failures']:
+        meta_set(con, 'seals_backfilled_at', now_ms())
+    report['duration_seconds'] = time.perf_counter() - start
+    history_log('seal backfill ' + compact(report), settings)
+    return report
+
+
+def refresh_seals(con):
+    """Ledger-only unit metadata changes are export changes, never session rewrites."""
+    ledger, changed = oc_seal_ledger.read(), []
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        for row in con.execute('SELECT unit_key,program_core,sealed_at,seal,archived_at FROM units WHERE kind=\'program\''):
+            entry = ledger.get(row['program_core'], {})
+            if (row['sealed_at'], row['seal']) == (entry.get('sealed_at'), entry.get('seal')):
+                continue
+            con.execute('UPDATE units SET sealed_at=?,seal=?,archived_at=? WHERE unit_key=?',
+                        (entry.get('sealed_at'), entry.get('seal'), max(now_ms(), row['archived_at'] + 1), row['unit_key']))
+            changed.append(row['unit_key'])
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return changed
+
+
+def finish_archive_run(con, settings, result, *, sources=None, backfill=False, workflowy_factory=None):
+    if backfill and not meta_get(con, 'seals_backfilled_at'):
+        result['seals'] = backfill_seals(con, programs=result['programs'], sources=sources,
+                                        workflowy_factory=workflowy_factory, settings=settings)
+    result['seal_units_updated'] = refresh_seals(con)
+    result['exports'] = export_archive(con, settings)
+    return result
+
+
+# @beacon[
+#   id=opc-history@sweep,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Daily child-process sweep: archive changed idle sessions, one-time seal backfill through the seals path, refresh ledger-only unit metadata and heal every missing/stale backup; persist last_sweep_at/counts/duration. No live-store deletion; wave 3 adds its trim-enabled executor here.,
+# ]
+def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None):
+    settings, sources = settings or oc_history_settings.load(), sources or Sources()
+    start = time.perf_counter()
+    result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
+    finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
+    result['duration_seconds'] = time.perf_counter() - start
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        meta_set(con, 'last_sweep_at', now_ms())
+        meta_set(con, 'last_sweep', compact({k: result[k] for k in ('archived', 'unchanged', 'failed', 'duration_seconds')}))
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return result
 
 
 def period_for(created_at, grain='month'):
@@ -1159,7 +1323,8 @@ def status(settings):
                 'body_bytes': con.execute('SELECT coalesce(sum(body_bytes),0) FROM sessions').fetchone()[0] if con else 0,
                 'exports': len(files), 'export_bytes': sum(p.stat().st_size for p in files),
                 'last_sweep_at': meta_get(con, 'last_sweep_at'), 'last_sweep': meta_get(con, 'last_sweep'),
-                'last_export_at': meta_get(con, 'last_export_at')}
+                'last_export_at': meta_get(con, 'last_export_at'),
+                'seals_backfilled_at': meta_get(con, 'seals_backfilled_at')}
     finally:
         if con:
             con.close()
@@ -1188,6 +1353,9 @@ def parser():
     restore.add_argument('--from-exports', required=True)
     restore.add_argument('--to', required=True)
     verbs.add_parser('status', help='counts, sizes, last runs and settings problems; no source reads')
+    verbs.add_parser('sweep', help='archive changed idle conversations and publish backups in the background')
+    seals = verbs.add_parser('seals', help='one-time pre-ledger seal index backfill (Workflowy reads only)')
+    seals.add_argument('--backfill', action='store_true', required=True)
     return cli
 
 
@@ -1195,7 +1363,7 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history archive/export/rebuild/verify/status dispatch and JSON receipts; one settings loader and the sole V1-V3 verified gate, complete missing/stale backups healed after archive runs. Wave 3 extends this verb table with prune and junk.,
+#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status dispatch and JSON receipts; one settings loader, sole V1-V3 verified gate, complete missing/stale backups healed after writer runs and first-backfill seals indexed. Wave 3 extends this verb table with prune and junk.,
 # ]
 def main(argv=None):
     args, settings = parser().parse_args(argv), oc_history_settings.load()
@@ -1205,6 +1373,21 @@ def main(argv=None):
     if args.verb == 'rebuild':
         print(compact(rebuild(args.from_exports, args.to)))
         return 0
+    if args.verb in ('sweep', 'seals'):
+        con = open_archive(settings.archive_path)
+        try:
+            if args.verb == 'sweep':
+                result = sweep(con, settings)
+                failed = result['failed'] or result['exports']['failures'] or result.get('seals', {}).get('failures')
+            else:
+                result = backfill_seals(con, settings=settings)
+                result['seal_units_updated'] = refresh_seals(con)
+                result['exports'] = export_archive(con, settings)
+                failed = result['failures'] or result['exports']['failures']
+            print(compact(result))
+            return int(bool(failed))
+        finally:
+            con.close()
     if args.verb == 'verify':
         con = open_archive(settings.archive_path, readonly=True)
         try:
@@ -1241,9 +1424,9 @@ def main(argv=None):
                 keys &= selection.sessions
             result['verification'] = verify_archive(con, settings, sources=sources, keys=sorted(keys))
         else:
-            result['exports'] = export_archive(con, settings)
+            finish_archive_run(con, settings, result, sources=sources, backfill=selection.all)
         print(compact(result))
-        return int(bool(result['failed'] or result.get('exports', {}).get('failures')))
+        return int(bool(result['failed'] or result.get('exports', {}).get('failures') or result.get('seals', {}).get('failures')))
     finally:
         con.close()
 

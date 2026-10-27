@@ -100,6 +100,9 @@ class FakeTelemetry:
         self.programs.append(core)
         return {'program': '[ap:' + core + ']', 'sessions': {}, 'timing_ms': 1}
 
+    def close(self):
+        pass
+
 
 def oc_info(sid=SID, **extra):
     return {'id': sid, 'title': 'fixture', 'time': {'created': MS, 'updated': MS + 1000, 'idle': MS + 2000},
@@ -625,3 +628,137 @@ def test_status_missing_is_empty_and_setting_problems_reported_once(tmp_path, mo
     result = json.loads(output)
     assert result['status'] == 'empty' and result['sessions'] == result['units'] == 0
     assert output.count('wrong type') == 1 and not Path(settings.archive_path).exists()
+
+
+class FakeWorkflowy:
+    def __init__(self, notes, created=None):
+        self.notes, self.created = notes, created or {}
+        self.calls, self.active, self.high_water = [], 0, 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def visit(self, call):
+        self.calls.append(call)
+        self.active += 1
+        self.high_water = max(self.high_water, self.active)
+        await h.asyncio.sleep(0)
+        self.active -= 1
+
+    async def read_note(self, handle):
+        await self.visit(('read_note', handle))
+        value = self.notes[handle[4:-1]]
+        if isinstance(value, Exception):
+            raise value
+        return 'synthetic program', value
+
+    async def call(self, family, verb, params):
+        assert (family, verb) == ('anchor', 'dock.peek')  # no write verb
+        core = params['dock_handle'][4:-1]
+        await self.visit((verb, core))
+        return json.dumps({'rows': [{'ap_id': '[ap:SEALED]', 'created_at': self.created[core]}]
+                           if core in self.created else []})
+
+
+def root_note(seal=None, state=None):
+    return '```yaml\nprogram_interface:\n  seal: ' + ('"' + seal + '"' if seal else 'null') + (
+        '\n  state: ' + state if state else '') + '\n```'
+
+
+def test_backfill_reuses_seal_lookup_two_reads_reopened_and_fallback(archive_env, monkeypatch):
+    e = archive_env
+    archive_and_export(e)
+    import oc_sessions
+    monkeypatch.setattr(oc_sessions, 'READ_CONCURRENCY', 2)
+    h.oc_seal_ledger.append('KNO001', 111, '[ap:SEALED]', 'oc_seal')
+    wf = FakeWorkflowy({'ABC123': root_note('[ap:SEALED]', 'sealed'),
+                       'DEF456': root_note('[ap:SEALED]'),
+                       'REOP01': root_note('[ap:SEALED]', 'reopened'), 'UNSEAL': root_note()},
+                      {'ABC123': 321})
+    programs = {'ABC123': MS, 'DEF456': MS + 50, 'REOP01': MS, 'UNSEAL': MS, 'KNO001': MS}
+    result = h.backfill_seals(e.con, programs=programs, workflowy_factory=lambda: wf)
+    assert result['cores'] == 4 and result['sealed'] == 2 and result['workflowy_reads'] == 6
+    assert result['fallbacks'] == ['DEF456'] and not result['failures'] and wf.high_water <= 2
+    ledger = h.oc_seal_ledger.read()
+    assert ledger['ABC123']['sealed_at'] == 321000 and ledger['ABC123']['by'] == 'backfill'
+    assert ledger['ABC123']['seal'] == '[ap:SEALED]' and ledger['DEF456']['sealed_at'] == MS + 50
+    assert 'REOP01' not in ledger and 'UNSEAL' not in ledger and ledger['KNO001']['by'] == 'oc_seal'
+    assert h.meta_get(e.con, 'seals_backfilled_at') is not None
+    log = (Path(h.oc_history_settings.load().archive_path).parent / 'history.log').read_text()
+    assert 'using last activity' in log and '"workflowy_reads":6' in log
+
+
+def test_backfill_failure_counted_for_next_sweep_not_immediate_retry(archive_env):
+    e = archive_env
+    wf = FakeWorkflowy({'ABC123': OSError('Workflowy down')})
+    result = h.backfill_seals(e.con, programs={'ABC123': MS}, workflowy_factory=lambda: wf)
+    assert result['workflowy_reads'] == 1 and len(result['failures']) == 1 and len(wf.calls) == 1
+    assert h.meta_get(e.con, 'seals_backfilled_at') is None and h.oc_seal_ledger.read() == {}
+
+
+def test_sweep_first_backfill_once_and_records_ms_meta(archive_env):
+    e = archive_env
+    wf = FakeWorkflowy({'ABC123': root_note('[ap:SEALED]', 'sealed')}, {'ABC123': 321})
+    result = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry, workflowy_factory=lambda: wf)
+    assert result['archived'] == 2 and result['seals']['workflowy_reads'] == 2
+    assert e.con.execute('SELECT sealed_at FROM units').fetchone()[0] == 321000
+    before = len(wf.calls)
+    again = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry, workflowy_factory=lambda: wf)
+    assert again['unchanged'] == 2 and again['archived'] == 0 and 'seals' not in again
+    assert len(wf.calls) == before and not again['exports']['exported']
+    assert int(h.meta_get(e.con, 'last_sweep_at')) > 1000000000000
+    summary = json.loads(h.meta_get(e.con, 'last_sweep'))
+    assert summary['archived'] == summary['failed'] == 0 and summary['unchanged'] == 2
+
+
+def test_seal_metadata_change_republishes_all_unit_months_without_rewriting_sessions(archive_env):
+    e = archive_env
+    e.sources.infos[0]['time']['created'] = 1788220800000  # September
+    h.meta_set(e.con, 'seals_backfilled_at', MS)
+    first = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry)
+    assert len(first['exports']['exported']) == 2
+    sessions = [dict(r) for r in e.con.execute('SELECT * FROM sessions ORDER BY key')]
+    h.oc_seal_ledger.append('ABC123', MS + 5000, '[ap:SEALED]', 'oc_seal')
+    second = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry)
+    assert second['archived'] == 0 and second['seal_units_updated'] == ['program:ABC123']
+    assert {e['period'] for e in second['exports']['exported']} == {'2026-09', '2026-10'}
+    assert [dict(r) for r in e.con.execute('SELECT * FROM sessions ORDER BY key')] == sessions
+    for image in second['exports']['exported']:
+        assert export_lines(image['path'])[1]['sealed_at'] == MS + 5000
+
+
+def test_source_program_census_is_metadata_only(archive_env, monkeypatch):
+    e = archive_env
+    monkeypatch.setattr(h, 'reduce_claude', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('body read')))
+    programs, failures = h.source_programs(e.sources)
+    assert programs == {'ABC123': MS + 2000} and failures == []
+    assert e.sources.metrics.host_calls == [{'execution_ids': ['cc-' + UUID]}]
+    assert e.sources.message_reads == []
+
+
+def test_native_fork_copy_is_retained_but_live_facts_exclude_it(tmp_path):
+    prompt = f'You are a FORK (session cc-{UUID}) of cc-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    rows = [{'type': 'queue-operation', 'timestamp': '2026-10-02T00:00:00Z', 'content': prompt},
+            record('user', 'copied base'), assistant('base', [{'type': 'text', 'text': 'copied answer'}], effort='low'),
+            record('user', prompt, timestamp='2026-10-02T00:00:00Z'),
+            assistant('own', [{'type': 'text', 'text': 'own answer'}], effort='high', timestamp='2026-10-02T00:01:00Z')]
+    rows[2]['message']['model'] = 'base-model'
+    path = jsonl(tmp_path / (UUID + '.jsonl'), rows)
+    result = h.reduce_claude(path, native_uuid=UUID)
+    assert result.fork and [t['text'] for t in result.turns] == ['copied base', 'copied answer', prompt, 'own answer']
+    assert result.facts['models'] == ['claude-fixture'] and result.facts['levels'] == ['high']
+    assert result.facts['firstAt'] == h.stamp_ms('2026-10-02T00:00:00Z') / 1000
+
+
+def test_cli_archive_dry_run_uses_shared_verified_and_writes_nothing(archive_env, monkeypatch, capsys):
+    e = archive_env
+    monkeypatch.setattr(h, 'Sources', lambda: e.sources)
+    monkeypatch.setattr(h, 'Telemetry', lambda metrics: e.telemetry)
+    assert h.main(['archive', '--all', '--dry-run']) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['archived'] == 2 and result['verification']['reasons'] == {'not-archived': 2}
+    assert e.con.execute('SELECT count(*) FROM sessions').fetchone()[0] == 0
+    assert not Path(h.oc_history_settings.load().export_dir).exists()

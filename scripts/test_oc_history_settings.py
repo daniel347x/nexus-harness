@@ -21,7 +21,7 @@ def test_defaults_and_repository_file(tmp_path, monkeypatch):
     loaded = asdict(settings.load())
     assert loaded.pop('problems') == ()
     assert loaded == expanded_defaults(tmp_path)
-    assert len(loaded) == 14
+    assert len(loaded) == 15
 
 
 def test_repository_override(tmp_path, monkeypatch):
