@@ -1396,10 +1396,10 @@ def _trim_file_bytes(path):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: live program membership and deletion subtrees join the archive; ledger age precedes the two root/seal reads, program-wide liveness/pins precede Manager/persist/whole verified checks. First exclusions propagate to ancestors; a last-moment projection reuses only seal/root observations and freshly checks R3/R4/R7 for the affected live closure.,
+#   comment=The ONE R1-R7 trim rule: live program membership and deletion subtrees join the archive; ledger age precedes the two root/seal reads, then program liveness/pins and Manager/persist/whole verified checks. First exclusions propagate to ancestors; last-moment R3/R4/R7 reuses only seal/root observations and the existing signature-checked export index, never a verified result.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
-              pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None):
+              pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None):
     """Plan R1..R7 without writes. Times are milliseconds; every verification is fresh.
 
     Cheap excluded programs use the archive/OC census: their Claude members are
@@ -1487,7 +1487,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         live = {key: r for key, r in rows.items() if r['evidence'] == 'live'}
         selected = set(_trim_descendants(live, recheck_key)) if recheck_key else set(rows)
         groups = []
-        exports = ExportIndex(settings)
+        exports = exports or ExportIndex(settings)
 
         def exclude(row, rule, reason, blocked_by=None):
             row.update(eligible=False, rule=rule, reason=reason, blocked_by=blocked_by)
@@ -1674,7 +1674,7 @@ def _mark_pruned(con, keys):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for history prune, sweep and sessions --prune: dry run writes only its complete JSON/report; execution is children-first through the existing OpenCode deleter or feature-detected host forget. Before each action trim_plan freshly checks program R3/R4 and the live removal closure R7; skips keep ancestors. pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
+#   comment=The ONE trim executor for history prune, sweep and sessions --prune: dry run writes only JSON/report; execution is children-first through the existing OpenCode deleter or feature-detected forget. Each action gets fresh trim_plan R3/R4/R7; only the signature-checked V3 index is shared, no cached ok. Skips keep ancestors; pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True):
@@ -1693,8 +1693,9 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     if owned:
         con = open_archive(settings.archive_path, readonly=dry_run)
     try:
+        exports = ExportIndex(settings)  # signatures rechecked by verified; never a cached ok
         plan = trim_plan(con=con, settings=settings, sources=sources, host=host,
-                         workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days)
+                         workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days, exports=exports)
         path = write_trim_plan(plan, settings)
         result = {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
                   'waiting': [], 'failures': [], 'pruned_at_policy': 'OpenCode: DELETE returned; Claude: state by id shows archived and no forget_pending (this run or the next)',
@@ -1750,7 +1751,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                     for member in _trim_descendants(rows, key) if member in plan['eligible'])
                 continue
             fresh = trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins,
-                              older_than_days=older_than_days, program_facts=plan['program_facts'], recheck_key=key)
+                              older_than_days=older_than_days, program_facts=plan['program_facts'], recheck_key=key, exports=exports)
             current = _trim_rows(fresh)
             rows.update(current)
             decision = current.get(key, {})

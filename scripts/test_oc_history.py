@@ -1269,7 +1269,7 @@ def test_prune_children_first_marks_only_after_delete_and_republishes_month(trim
     assert body(e.con, OC) == before_body
 
 
-@pytest.mark.parametrize('change', ['witness', 'new-child', 'pin', 'manager'])
+@pytest.mark.parametrize('change', ['witness', 'new-child', 'pin', 'manager', 'export'])
 def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatch, change):
     e = trim_env
     actual = h.trim_plan
@@ -1286,6 +1286,13 @@ def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatc
                 e.sources.messages['ses_new12345678'] = []
             elif change == 'pin':
                 e.pins.set('session:' + OC)
+            elif change == 'export':
+                path = h.export_path(h.oc_history_settings.load(), MS)
+                lines = export_lines(path)
+                next(r for r in lines if r.get('key') == OC)['witness'] = '{}'
+                temp = path.with_suffix('.replaced')
+                write_export(temp, lines)
+                os.replace(temp, path)
             else:
                 e.con.execute("UPDATE sessions SET role='manager' WHERE key=?", (OC,))
         return actual(*args, **kw)
