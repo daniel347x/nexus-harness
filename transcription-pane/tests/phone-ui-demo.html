@@ -61,7 +61,7 @@
          diff:{files:[{path:'/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/static/m.css',status:'modified',additions:2,deletions:1,
            hunks:[{oldStart:118,oldLines:6,newStart:118,newLines:7,lines:[' .m-user { border-left-color: var(--you-accent); }',' ',' .m-assistant {','-  border-left-color: #c96;',
              '+  border-left-color: var(--final-accent);','+  background: var(--final-bg);',' }',' .m-tool { margin: 3px 0; }']}]}],source:'claude-structured-patch',complete:true}}),
-      tests:call('tests','Bash',[['command','python3 transcription-pane/tests/run_browser_checks.py --receipt-dir tmp/phone'],['description','Run the phone browser suites']],
+      tests:call('tests','Bash',[['command','python3 transcription-pane/tests/run_browser_checks.py --receipt-dir ../oc-scratch/opencode-companion/receipts/phone'],['description','Run the phone browser suites']],
         {outputBytes:180000,output:'{"suite": "phone-manager", "passed": true, "checks": 84}\\n'.repeat(40)}),
       routes:call('routes','Grep',[['pattern','_claude_origin\\\\(\\\\)'],['path','transcription-pane/server.py'],['output_mode','content']],{status:'error',outputBytes:41,output:'Error: path not found in the fixture'}),
       live:call('live','Bash',[['command','git diff --stat'],['description','Review the change']],{status:'pending-or-missing',output:null}),
@@ -105,7 +105,7 @@
       {outputBytes:61,output:'cc-55555555-5555-4555-8555-555555555555 started · socket [ap:K7M2QF]'});
     calls.doorbell=call('doorbell','Bash',[['command','bash scripts/oc_seat.sh wait cc-55555555-5555-4555-8555-555555555555 --max 540'],['description','Wait on the worker']],
       {outputBytes:52,output:'done · result in [ap:K7M2QF] · 21 checks green'});
-    calls.sweep=call('sweep','shell',[['command','ls tmp/phone-shots'],['description','List the screenshots']],{outputBytes:96,output:'phone-viewer-conductor.png\\nphone-viewer-worker.png\\nphone-viewer-opencode.png'});
+    calls.sweep=call('sweep','shell',[['command','ls ../oc-scratch/opencode-companion/receipts/phone-shots'],['description','List the screenshots']],{outputBytes:96,output:'phone-viewer-conductor.png\\nphone-viewer-worker.png\\nphone-viewer-opencode.png'});
     const viewed={
       'session-cond':{role:'conductor',executionId:'cc-44444444-4444-4444-8444-444444444444',events:[
         ev(1,'user','You are the **Conductor** for [ap:UED2ON] (quick program). Read your socket, then dispatch unit 1.'),
@@ -194,7 +194,7 @@
       {role:'assistant',time:now-300,text:'Built the \u2600 switch and the glare layer. The browser suites are running now; next, screenshots at 390 px, before and after.'},
       {role:'assistant',time:now-60,text:'Suites green except one check that already fails on main (\u2912 First). Writing the result into the socket, then the For-the-human note.'}].map(m=>({...m,chars:m.text.length}));
     const glanceCall={name:'Bash',status:'pending-or-missing',open:true,time:now-75,resultTime:null,
-      previewData:preview([['command','python3 transcription-pane/tests/run_browser_checks.py --receipt-dir tmp/glare-receipt'],['description','Run the pane browser suites']])};
+      previewData:preview([['command','python3 transcription-pane/tests/run_browser_checks.py --receipt-dir ../oc-scratch/opencode-companion/receipts/glare-receipt'],['description','Run the pane browser suites']])};
     const oc=[{id:'ses_phonehelp1',program:'UED2ON',kind:'helper',quick:true,parentSeat:'cc-'+id(4),conductorN:3,title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · screenshot sweep',
       busy:true,outcome:null,agent:'build',model:'openrouter/deepseek/flash',cost:0.04,createdAt:now-500,updatedAt:now-5,idleAt:null,directory:'/mnt/e/repos/quick-worker'}];
     window.fetch=async url=>{const u=new URL(String(url),'http://phone.fixture/');let data;

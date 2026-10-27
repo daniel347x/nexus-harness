@@ -12,6 +12,8 @@ import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
+from browser_scratch import scratch_dir
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import server
 from glimpse_client import GlimpseError
@@ -62,10 +64,8 @@ class FakeClient:
 
 class RouteTests(unittest.TestCase):
     def setUp(self):
-        # Scratch belongs to this worktree, not the shared checkout or live config.
-        tmp = pathlib.Path(__file__).resolve().parents[2] / "tmp"
-        tmp.mkdir(exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(dir=tmp)
+        # Unique fixtures outside every checkout and separate from live config.
+        self.temp = tempfile.TemporaryDirectory(dir=scratch_dir('fixtures/glimpse-routes'))
         self.checkout = pathlib.Path(self.temp.name)
         self.assets = self.checkout / "workflowy-glimpse-cache"
         self.assets.mkdir()
@@ -596,8 +596,7 @@ class RouteTests(unittest.TestCase):
 
 class ConfigTests(unittest.TestCase):
     def test_main_starts_with_invalid_glimpse_settings(self):
-        scratch = pathlib.Path(__file__).resolve().parents[2] / "tmp"
-        scratch.mkdir(exist_ok=True)
+        scratch = scratch_dir('fixtures/glimpse-config')
         with tempfile.TemporaryDirectory(dir=scratch) as temp:
             home = pathlib.Path(temp)
             path = home / ".config/opencode-companion/pane-glimpse.json"
@@ -623,8 +622,7 @@ class ConfigTests(unittest.TestCase):
                     self.assertNotIn("PRIVATE-CONTENTS", stderr.getvalue())
 
     def test_missing_valid_and_invalid_settings(self):
-        scratch = pathlib.Path(__file__).resolve().parents[2] / "tmp"
-        scratch.mkdir(exist_ok=True)
+        scratch = scratch_dir('fixtures/glimpse-config')
         with tempfile.TemporaryDirectory(dir=scratch) as temp:
             path = pathlib.Path(temp) / "pane-glimpse.json"
             self.assertEqual(server.load_glimpse_settings(path), server.DEFAULT_NEXUS_CHECKOUT)
