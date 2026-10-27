@@ -77,7 +77,8 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity}
     BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{
       const body=options?.body?JSON.parse(options.body):null;requests.push([url,options?.method || 'GET',body]);
       let data;
-      if(url==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:ocRows};
+      if(url.split('?')[0]==='/api/pins')return new Response(JSON.stringify({schemaVersion:1,pins:{}}));
+      if(url.split('?')[0]==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:ocRows};
       else if(url==='/api/opencode/activity')data=await activity?.() ?? {schemaVersion:1,backend:'opencode',status:'complete',observedAt:time/1000,active:ocRows.filter(r=>r.busy).map(r=>r.id),sessions:[]};
       else if(url.startsWith('/api/opencode/glance?'))data=glance?.(url) ?? {schemaVersion:1,backend:'opencode',status:'complete',id:new URL(url,'http://p').searchParams.get('id'),messages:[]};
       else if(url.startsWith('/api/opencode/'))data=await oc?.handle(url,body);

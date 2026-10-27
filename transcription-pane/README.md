@@ -308,7 +308,17 @@ The server's one universe keeps whole programs (both backends) and freestanding 
 their children: live/waiting, starred, active within the view window, or an unsealed program
 not truly idle for `idle_unsealed_days` (90 by default). Managers never enter by that last rule.
 Busy/waiting sessions and their launch ancestors lead the host pages;
-the OpenCode inventory is read alongside it. **Stored native history** is collapsed above the list:
+the OpenCode inventory is read alongside it.
+**Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
+It is page-local (no URL/storage preference); reloading returns to 7 days. A **☆/★** on every
+row and program header keeps that whole unit in the live universe, without a confirmation,
+limit or expiry; it is distinct from the selected Manager's placement at the top.
+An old pane server's `view` 400 retries the legacy list; its pins 404 simply hides stars.
+Activate with the Manager's guarded host restart (`program_activity` in health `implemented`),
+`transcription-pane/start.sh restart` (view/pins routes and independent caches), then a desktop
+and phone page reload. Before the host restart, a slow settings-window list supplies idle
+program evidence and members; neither the list nor Send waits for a missing new verb.
+**Stored native history** is collapsed above the list:
 opening it (or its Load / refresh button) reads unmanaged transcripts once, retaining them through
 later host refreshes. It never starts a repeating history walk. A refresh swaps the finished host
 list at once; a refused read keeps the last list. Groups are **Manager Sessions** first among the home groups (true Managers only), then

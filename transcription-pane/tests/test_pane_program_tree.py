@@ -367,7 +367,7 @@ class Routes(unittest.TestCase):
 
     def test_same_origin_get_only_with_a_validated_id(self):
         status, reply = self.request('/api/opencode/programs')
-        self.assertEqual((status, reply['backend'], reply['status'], len(reply['sessions'])), (200, 'opencode', 'complete', 5))
+        self.assertEqual((status, reply['backend'], reply['status'], len(reply['sessions'])), (200, 'opencode', 'complete', 7))
         status, reply = self.request('/api/opencode/programs?view=month')
         self.assertEqual((status, reply['backend']), (200, 'opencode'))
         status, reply = self.request('/api/opencode/glance?id=ses_seat0000001')

@@ -953,8 +953,9 @@ class ClaudeFacade:
         Live mode excludes terminal records before ordering/paging, not after a history walk.
         host_row_fields supplies every record-derived display field; refs and live
         augmentation stay here and in _inventory_record.
-        Read health once per fresh host inventory, not per member or continuation. An older
-        host, malformed setting or health outage leaves name fading off, never blocks rows.
+        The public sessions method has already read the bounded inventory outside this lock.
+        View windows come from the one settings loader; the Manager picker's cosmetic host
+        window still tolerates an older host or health outage without blocking rows.
         """
         if type(live) is not bool:
             raise ReaderError(400, 'schema', 'live must be Boolean')
@@ -1149,8 +1150,8 @@ class ClaudeFacade:
         """A continuation over one inventory snapshot, held by token: hashing every record into
         each cursor's identity made a long list quadratic. A few concurrent readers fit.
 
-        Filters keep the legacy (storeRef, workspace) pair, with role appended only for
-        Manager-only scans; a continuation cannot cross from one mode into the other."""
+        Filters bind the page-local view for ordinary inventory, and keep the Manager/live
+        modes separate without making their cursors depend on that selector."""
         self.inventories[snapshot] = records
         self.inventories.move_to_end(snapshot)
         while len(self.inventories) > 8:
@@ -1581,7 +1582,7 @@ class ClaudeFacade:
         if state.get('role') != 'Manager':
             return None
         try:
-            records = self._host_list()
+            records = self._host_list(role='Manager')
         except ReaderError:
             return None
         return self._successors(records).get(state.get('execution_id'))
