@@ -742,12 +742,14 @@ class ClaudeFacade:
             summary['reconnectBlockers'] = blocked  # decided on the full record, not this summary
         return summary
 
-    def _host_list(self):
+    def _host_list(self, live=False):
         """The host's records in its summary mode (no launch argv, tool lists or result copies).
 
         A host that predates the mode ignores the parameter and answers full records; every
-        field the pane reads is in both."""
-        records = self._call('list', summary=True)
+        field the pane reads is in both. `live` asks the host for its nonterminal records only
+        (the 3-second live poll); a host without that mode ignores it and the caller still
+        re-filters terminal records itself."""
+        records = self._call('list', summary=True, **({'live': True} if live else {}))
         if not isinstance(records, list):
             raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
         return records
@@ -756,7 +758,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Snapshot inventory: current work and launch ancestors lead host pages; live mode filters terminal records before paging. Host-store/live reads never enter native history or hide an outage. Explicit unfiltered scans retain mirror proofs; Manager mode still filters exact registry roles and all cursor modes stay bound.,
+    #   comment=Snapshot inventory: current work and launch ancestors lead host pages; live mode asks the host for live records (an older host ignores it) and still filters terminal records itself before paging. Host-store/live reads never enter native history or hide an outage. Explicit unfiltered scans retain mirror proofs; Manager mode still filters exact registry roles and all cursor modes stay bound.,
     # ]
     @reader_operation
     def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False):
@@ -799,8 +801,9 @@ class ClaudeFacade:
                     # the 10-second sidebar refresh) keeps paging its own. The snapshot LRU in
                     # _inventory_cursor bounds the retained host state.
                     try:
-                        records = self._host_list()
+                        records = self._host_list(live=live)
                         if live:
+                            # The host's own live mode is a superset of this; the pane's rule decides.
                             records = [r for r in records if not self._ended(r)]
                         try:
                             health = self._call('health')
