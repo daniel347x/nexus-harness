@@ -595,8 +595,8 @@ extension (`session-focus.js`, 0.1.13) on the page whose workspace tab holds the
 claims it, clicks that tab and the session's row, and reports back. The button reads pending →
 "✓ shown in CodeNomad" or "✗ ‹what was missing›". With no tab for that folder it says "Open the
 CodeNomad tab for ‹folder›", and the request waits up to a minute, completing by itself once the tab
-is open. With no CodeNomad page answering, it says so. Only program sessions and freestanding quick workers and
-helpers created in the last 45 days are listed; warm forks and every other OpenCode session are not. OpenCode is read by the pane server (below), beside the
+is open. With no CodeNomad page answering, it says so. OpenCode uses the same whole-unit universe as Claude;
+Everything live lists every nonparked session without an age or row cap. OpenCode is read by the pane server (below), beside the
 Claude list and never in front of it: OpenCode down or slow leaves the Claude rows as they are,
 with an "OpenCode unavailable" line in the program sections and Quick workers and helpers (and earlier OpenCode rows marked "last known").
 An ended Manager identifies and links the newest ready Manager in the same workspace, and a
@@ -887,8 +887,8 @@ it never sends, resumes or wakes a process, and keeps your draft. A sleeping/end
 Manager with reconnect authority also replaces the previous editor target when selected; only its
 later Send reconnects it. OpenCode Manager identity is its full `ses_` id plus the server-observed
 creation/folder witness. Actual root position, Manager agent and non-seat ownership decide authority,
-never a title or folder name. Managers are not cut off by the ordinary inventory's 45-day window;
-a saved full id can be revalidated directly after reload. Workers, Conductors and subagents remain
+never a title or folder name. The Manager chip picker is unaffected by the sidebar's view selector;
+a saved full id can always be revalidated directly after reload. Workers, Conductors and subagents remain
 read-only in the same viewer (including Programs → Read on the phone).
 
 **Send** goes directly through the guarded pane OpenCode routes. While the Manager is busy it is

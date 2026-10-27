@@ -36,6 +36,7 @@
       window.fetch=async(url,opts)=>{if(String(url).startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]})); // its own channel
       fixture.requests.push([url,opts]);let data;
         if(url.startsWith('/api/claude/sessions'))data=env({sessions:fixture.sessions,hasMore:false,status:'complete'});
+        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/subagents'))data=env({sessions:fixture.children || [],hasMore:false,status:'complete'});
          else if(url.startsWith('/api/claude/events'))data=fixture.eventQueue?.length?fixture.eventQueue.shift():fixture.data;
         else if(url==='/api/tool-selection')data=parent.liveFixture.mail;
@@ -48,9 +49,9 @@
     check('actual scripts initialize without errors',w.fixture.errors.length===0&&liveFixture.errors.length===0);
     check('explicit Manager/Conductor/worker/history roles',/Manager.*Conductor.*Worker.*History/s.test(el('sessions-list').textContent));
     el('sessions-role').value='worker';el('sessions-role').dispatchEvent(new w.Event('change'));
-    check('role filter over the whole list performs no extra reads',el('sessions-list').querySelectorAll('button').length===1&&w.fixture.requests.length===1);
+    check('role filter over the whole list performs no extra reads',el('sessions-list').querySelectorAll('button').length===1&&w.fixture.requests.filter(([url])=>url!=='/api/pins').length===1);
     el('sessions-role').value='all';el('sessions-role').dispatchEvent(new w.Event('change'));el('sessions-list').querySelector('button').click();await sleep(50);
-    check('forty compact bars one event request, no row body storm',el('history-events').querySelectorAll('.tool-bar').length===40&&w.fixture.requests.length===2&&w.fixture.previewCalls===40);
+    check('forty compact bars one event request, no row body storm',el('history-events').querySelectorAll('.tool-bar').length===40&&w.fixture.requests.filter(([url])=>url!=='/api/pins').length===2&&w.fixture.previewCalls===40);
     check('shared long Unicode preview includes exact distinct tail',el('history-events').querySelector('.tool-preview').textContent.includes('TAIL-A'));
     el('history-tools').checked=true;el('history-tools').dispatchEvent(new w.Event('change'));check('messages shown by default; compact tools-only and three-line density when chosen',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='3'&&getComputedStyle(el('history-events').querySelector('.event-prose')).display==='none');
     check('initializing Manager explains automatic readiness observation; no second editor',el('history-capabilities').textContent.includes('readiness is checked automatically')&&

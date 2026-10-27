@@ -72,6 +72,7 @@
           const fresh=fx.reissued?[A,{...Cnow,sessionRef:'session-c2',scopes:[{label:'main',scopeRef:'main-c2'}]},W]:[A,Cnow,W];
           return json(env(q.cursor?{sessions:fresh.slice(2),hasMore:false,status:'complete'}:{sessions:fresh.slice(0,2),hasMore:true,nextCursor:'page-2',status:'complete',listWindowDays:7,diagnostics:[]}));
         }
+        if(u.pathname==='/api/pins')return json({schemaVersion:1,pins:{}});
         if(u.pathname==='/api/claude/subagents')return json(env({sessionRef:q.sessionRef,sessions:q.sessionRef==='session-e'?[S]:[],hasMore:false,status:'complete'}));
         if(u.pathname==='/api/claude/events'){
           const key=q.sessionRef;

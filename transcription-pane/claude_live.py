@@ -815,14 +815,23 @@ class ClaudeFacade:
         return rows
 
     def _start_idle_scan(self, supported):
-        """Refresh rule (c) at its one settings cadence, never in the inventory lock."""
+        """Populate own cold evidence once, then refresh it at the settings cadence.
+
+        Both paths are outside the facade/control lock. A cold old host's slow
+        window must be usable on the first list, not an empty sidebar until the
+        next poll merely because program_activity is absent.
+        """
         now = self.clock()
         with self.idle_lock:
             if self.idle_scanning or (self.idle_scanned_at is not None and
                     now - self.idle_scanned_at < self.universe.settings.universe_idle_scan_minutes * 60):
                 return
             self.idle_scanning = True
-        self.spawn_idle(lambda: self._scan_idle(supported))
+            initial = self.idle_scanned_at is None
+        if initial:
+            self._scan_idle(supported)
+        else:
+            self.spawn_idle(lambda: self._scan_idle(supported))
 
     def _scan_idle(self, supported):
         """Read cheap program activity, or the pre-wave-1 slow window plus its members."""

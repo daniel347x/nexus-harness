@@ -398,7 +398,9 @@ class OpenCodePrograms:
                 sid = info['id']
                 fresh[sid] = info
                 old = previous.get(sid)
-                if old is not None and (old.get('time') or {}).get('updated') == (info.get('time') or {}).get('updated'):
+                before = old.get('time') if old and isinstance(old.get('time'), dict) else {}
+                after = info.get('time') if isinstance(info.get('time'), dict) else {}
+                if old is not None and before.get('updated') == after.get('updated'):
                     unchanged = True
             cursor = ((parsed.get("cursor") or {}).get("next") if isinstance(parsed, dict) else None)
             if not cursor:
@@ -427,14 +429,15 @@ class OpenCodePrograms:
             rows = program_rows(sessions, busy)
             evidence = opencode_evidence(rows)
             self.universe.publish('opencode', evidence)
-            if self._last_list_full:
+            if self._last_list_full or self.last_full_scan is None:
                 activity = {}
                 for row in evidence:
                     if row.get('program') and not row.get('manager'):
                         core = row['program']
                         activity[core] = max(activity.get(core, 0), row['last_at'])
                 self.universe.publish_idle('opencode', activity, self.clock() * 1000)
-                self.last_full_scan = self.clock()
+                if self._last_list_full:
+                    self.last_full_scan = self.clock()
             return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
                     "sessions": rows, "read": len(sessions), "observedAt": self.clock()}
         except Unavailable as e:

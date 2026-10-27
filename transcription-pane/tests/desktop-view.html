@@ -61,6 +61,7 @@
       }
       else if(u.pathname==='/api/claude/account-switch')d=env({operation:fx.accountOperation});
       else if(u.pathname==='/api/claude/sessions')d=env({sessions:[manager,qw],status:'complete',hasMore:false});
+      else if(u.pathname==='/api/pins')d={schemaVersion:1,pins:{}};
       else if(u.pathname==='/api/claude/events'){
         if(q.sessionRef!==t.sessionRef)d=page(0,40,{sessionRef:q.sessionRef,scopeRef:q.scopeRef});
         else if(q.cursor===ref('D'))d=page(N);  // the live tail's delta: nothing new

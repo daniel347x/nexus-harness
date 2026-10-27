@@ -178,6 +178,12 @@ class Inventory(unittest.TestCase):
                 self.assertTrue(any(p.get('window_days') == 90 for m, p in host.calls if m == 'list'))
                 self.assertFalse(any(p.get('all') or 'programs' in p for m, p in host.calls if m == 'list'))
 
+    def test_cold_old_host_does_not_show_an_empty_list_until_a_background_job_runs(self):
+        work = []
+        facade = self.facade(FakeHost([record(1, days=80, core='ABC123')], old=True, advertised=False), spawn=work.append)
+        self.assertEqual(len(self.all_rows(facade)), 1)
+        self.assertEqual(work, [], 'own initial evidence is ready before the first list; later scans are background')
+
     def test_cold_other_backend_never_blocks_and_inventory_source_read_does_not_hold_send_lock(self):
         host = FakeHost([record(1, days=1)])
         facade = self.facade(host, spawn=lambda work: None)
@@ -233,6 +239,25 @@ class Inventory(unittest.TestCase):
         self.assertNotIn(old['id'], {r['id'] for r in reader.programs(view='all')['sessions']})
         self.evidence.pins.set('session:opencode:' + fake.sessions[-1]['id'])
         self.assertIn(fake.sessions[-1]['id'], {r['id'] for r in reader.programs(view='week')['sessions']})
+
+    def test_opencode_optional_time_metadata_never_refuses_a_session(self):
+        rows = [{**session(n), 'time': stamp} for n, stamp in enumerate((None, 'unknown', []))]
+        def request(path, timeout):
+            return {'data': {}} if path == '/api/session/active' else {'data': rows, 'cursor': {}}
+        reader = OpenCodePrograms(request=request, clock=lambda: self.now[0], spawn=lambda work: work(), universe_state=self.evidence)
+        self.assertEqual(len(reader.programs(view='all')['sessions']), 3)
+        self.now[0] += 9
+        reader.programs(view='all')
+        self.assertEqual(len(reader.programs(view='all')['sessions']), 3)
+
+    def test_cold_opencode_first_page_already_supplies_idle_program_evidence(self):
+        work = []
+        reader = OpenCodePrograms(request=FakeOpenCode([session(n, days=80, core='ABC123') for n in range(600)]),
+                                  clock=lambda: self.now[0], spawn=work.append, universe_state=self.evidence)
+        self.assertEqual(len(reader.programs(view='week')['sessions']), 500)
+        self.assertIsNone(reader.last_full_scan, 'a partial first page is not a completed census')
+        work.pop()()
+        self.assertEqual(len(reader.programs(view='week')['sessions']), 600)
 
 
 if __name__ == '__main__':
