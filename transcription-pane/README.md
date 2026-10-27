@@ -314,6 +314,14 @@ It is page-local (no URL/storage preference); reloading returns to 7 days. A **�
 row and program header keeps that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
 An old pane server's `view` 400 retries the legacy list; its pins 404 simply hides stars.
+**📦 History**, the selector's fourth entry, is the permanent log: every archived conversation (the daily sweep's
+archive, below), whole programs newest first, drawn by the same tree, rows and glances. Nothing reads the archive
+until it is picked, and while it is shown no live list, activity, glance, turns or telemetry read runs; each pick
+reads page 1 again, *Show more* loads the next page of whole units until the whole archive is listed, and any other
+entry (or a reload) returns to the live list. An archived conversation opens read-only in the same viewer (desktop)
+or in Chat through Read › (phone): its prompts, answers and a one-line preview of each tool call (no thinking), its
+older turns as Dan scrolls, a call's **↳ Open child conversation** opening the archived child; it is never a Send,
+Refine, Inspect or context target. Before the first sweep the list says the archive is empty.
 Activate with the Manager's guarded host restart (`program_activity` in health `implemented`),
 `transcription-pane/start.sh restart` (view/pins routes and independent caches), then a desktop
 and phone page reload. Before the host restart, a slow settings-window list supplies idle
