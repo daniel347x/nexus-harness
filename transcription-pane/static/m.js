@@ -449,7 +449,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
+  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. A good Claude read's Manager names are kept on the phone for ↳ (rememberClaudeNames). Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -3062,7 +3062,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneOpenNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ↳ New sub-session: names the next sub-session of the newest primary among the chips (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); Send starts it through New Manager's launch with that text as its first message.,
+  //   comment=Phone ↳ New sub-session: names the next sub-session of the newest primary among the chips (manager-order.js nextSub; with the Claude read failing and no Claude chip, also the Claude names this phone last saw) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); Send starts it through New Manager's launch with that text as its first message.,
   // ]
   async function phoneOpenNewSub() {
     setMoreMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
