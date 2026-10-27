@@ -189,7 +189,7 @@ def test_composed_body_preserves_key_doctrine_lines():
     text = composed()["text"]
     for line in (
         "**Never correct Dan or claim he made a mistake**",
-        "This mistake has been made many times — do not repeat it.",
+        "**`cd repo && … grep -r … .` is a root search**",
         "**Complete, don't delete.**",
         "**Pass handles as you have them.**",
         "`map.refresh`: never loop.",

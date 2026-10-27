@@ -104,9 +104,9 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ‹
 
 **When you think *file search*, think *Slice Catalog*.** Everything below is about searching files well; this comes first. In a Cartographer-mapped repository, the moment you reach for a search to find where something lives, open the project's Slice Catalog instead (its Project Map names it; the maps are listed in 🛰️ Project Maps `289782c6`): `sift` the tag whose description fits, or render it headings-only, then `beacon.snippet` by name. Two calls, and the function comes back with its neighbours and their comments. A Manager once searched NEXUS on disk with the Project Map open on screen: the search hung, and the catalog would have answered in two calls. (The full block opens *Working in Workflowy*, below.) The searches below are for what the map can't answer: call sites, string occurrences, tests, files the map doesn't cover.
 
-#### 🚨🚨🚨 NEVER SEARCH FROM `__repos`, OR FROM THE ROOT OF ANY REPOSITORY 🚨🚨🚨
+#### 🚨🚨🚨 NO WHOLE-TREE SEARCH FROM `__repos` OR A REPOSITORY ROOT 🚨🚨🚨
 
-**ABSOLUTE RULE: never run `grep`, `glob`, or any recursive shell search (`rg`, `grep -r`, `find`) with `/mnt/e/__daniel347x/__Dan_Root/__repos` (`E:\__daniel347x\__Dan_Root\__repos`) — or any parent of it, or the root of any single repository in it — as the starting path.** `__repos` holds **dozens of repositories** (tens of thousands of files); a recursive search through it takes **15 minutes to half an hour** and floods the context, and from WSL every file is reached across the slower `/mnt/e` bridge. **A single repository's root is not safe either, and excluding `.git`, virtualenvs, `node_modules` and caches does not make it safe.** You probably exclude those already. It is still too slow: capable agents who had already excluded them have hung at repository roots again and again. (A search over the OpenCode source clone in WSL once ran for hours.) This mistake has been made many times — do not repeat it.
+**ABSOLUTE RULE: no whole-tree search from a root.** Shell `grep -r` / `find` and the Glob tool never start at `/mnt/e/__daniel347x/__Dan_Root/__repos` (`E:\__daniel347x\__Dan_Root\__repos`), any parent of it, or the root of any repository, whatever you exclude: they ignore `.gitignore` and walk the gitignored `tmp/` (thousands of folders), `node_modules/` and `.git/` across the slow `/mnt/e` bridge, for minutes. **`cd repo && … grep -r … .` is a root search** although the root is never typed, and so is one tacked onto the end of a `git status; …` command. The Grep tool (ripgrep, it honours `.gitignore`) may search one repository's root, never `__repos` or above. Under Claude Code the host refuses these calls before anything runs.
 
 **Do this instead:**
 - **Search a named folder inside the one repository you mean** (`…/workflowy-nexus-mcp-tools/src`, `…/opencode-companion/scripts`), under a timeout.
@@ -542,7 +542,7 @@ You are **not** limited to symbols visible in the current slice. Follow a call c
 - Snippet fails **and** you **do** have mapping evidence → do **not** slurp the whole file. Widen the slice, use the FILE node's UUID, or `rg` that path.
 - If you truly believe a full-file read is required on a mapped file, say why and wait. Do not just slurp it.
 
-`rg` remains available (stay inside the repository, exclude caches), **second, and aimed**: for call sites, string occurrences, tests and worktrees, which the map doesn't index. To *find* code, the Slice Catalog and `beacon.snippet` come first; grep is complementary, never the way to locate a definition.
+`rg` remains available **second, and aimed** at a named folder (one repository at most): for call sites, string occurrences, tests and worktrees, which the map doesn't index. To *find* code, the Slice Catalog and `beacon.snippet` come first; grep is complementary, never the way to locate a definition.
 
 ---
 
