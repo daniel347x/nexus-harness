@@ -1,0 +1,220 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>iPhone: the line being read stays put when the keyboard opens and closes — actual modules, scroll anchoring off</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page at the emulated device"></iframe><pre id="results">running…</pre>
+<script>
+// Dan (Manager-Session-220) reads ten turns up a long conversation, taps the text box, and lands five to ten turns away:
+// the keyboard shell narrows the page by the strip's width, every message rewraps taller, the conversation's scrollTop
+// stays the same number, and Safari before 27 has no scroll anchoring to make up for it (the same again in reverse when
+// the keyboard goes). Chrome's anchoring silently corrected it in every other fixture, so here scroll anchoring is OFF
+// on the whole page, as on Safari ≤ 26 (?anchoring=1 leaves it on, as Chrome and Safari 27 have it; one scenario below
+// runs that way too, to show the hold never doubles the browser's own correction). Loads the ACTUAL m.html/m.js/m.css
+// with inert host IO and a 70-turn conversation at 390×664 (Safari's page on a 390×844 iPhone with its bars; the device
+// driver applies it, another driver may already be there). The keyboard is the visualViewport, mocked at the page
+// boundary as Safari reports it: one step, or iOS's three resizes with a pan of the visual viewport. The line being read
+// is the one at the top of what is on screen of the conversation: the block there and how far down it, measured on the
+// screen (minus visualViewport.offsetTop); the word there is measured too. ?app=PATH loads another m.js (a before/after
+// comparison: the code before the hold fails these checks by thousands of pixels).
+(async()=>{
+  const checks=[],steps=[],record=(name,ok)=>checks.push({name,passed:!!ok});
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what,n=400)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw new Error(what+' did not settle');};
+  const Q=new URLSearchParams(location.search),HELD_PX=8;
+  try {
+    // ---- the device: 390×664 through the device driver's handshake (a driver that already set it needs none)
+    const want={width:390,height:664};
+    if(innerWidth!==want.width||innerHeight!==want.height){
+      window.deviceRequest={...want,mobile:true,token:'reading'};
+      for(let i=0;i<80&&window.deviceApplied!=='reading';i++)await sleep(50);
+      await sleep(200);
+    }
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const files=await Promise.all(['m.html','m.css','diff-view.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
+      'refine-defaults.js','refine-core.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','quota-halt.js',
+      'manager-order.js','status-toast.js',Q.get('app')||'m.js'].map(read));
+    const [html,css,diffCss,glareCss,toastCss,...scripts]=files,app=scripts.at(-1);
+    record('the fixture loaded the actual m.html, m.css and '+(Q.get('app')||'m.js')+' at '+innerWidth+'×'+innerHeight,
+      app.length>1000&&html.includes('id="m-conversation"')&&css.includes('--m-shell-right')&&innerWidth===390);
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const uuid='11111111-1111-4111-8111-111111111111';
+    const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
+      scopes:[{label:'main',scopeRef:'main-'+uuid}],title:'Manager-Session-220',createdAt:'2026-10-26T10:00:00Z',lifecycle:'live',
+      capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    // A Manager conversation like Dan's: his dictated paragraphs, the Manager's multi-paragraph replies with a list.
+    const words='the conductor landed the unit and the phone page now keeps the draft at three lines while the keyboard is up so the conversation above stays readable and the strip scrolls it'.split(' ');
+    let rnd=7;const pick=()=>{rnd=(rnd*48271)%2147483647;return words[rnd%words.length];};
+    const para=n=>{const w=[];for(let i=0;i<n;i++)w.push(pick());const s=w.join(' ');return s[0].toUpperCase()+s.slice(1)+'.';};
+    const TURNS=70,events=[];
+    for(let i=0;i<TURNS;i++){
+      const user=i%2===0;
+      const text=user?'TURN-'+i+' '+para(40+(i*13)%50)+'\n\n'+para(30):
+        'TURN-'+i+' '+para(60)+'\n\n- '+para(14)+'\n- '+para(18)+'\n- '+para(10)+'\n\n'+para(50+(i*7)%40);
+      events.push({seq:i,kind:user?'user':'assistant',text,uuid:'event-'+i,recordRef:'record-'+i,scope:'main',calls:[],partial:false});
+    }
+    const fixture=window.reading={errors:[],requests:[]};
+    const mock=`
+      const fixture=parent.reading;
+      addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
+      // Safari under its keyboard: the layout viewport stays; visualViewport.height shrinks and offsetTop pans.
+      let keyboard=0;
+      const vv=new EventTarget();vv.offsetTop=0;vv.offsetLeft=0;vv.pageTop=0;vv.width=innerWidth;vv.height=innerHeight;vv.scale=1;
+      window.__vv=(height,top=0)=>{keyboard=height;vv.width=innerWidth;vv.height=height||innerHeight;const moved=vv.offsetTop!==top;vv.offsetTop=top;vv.pageTop=top;
+        vv.dispatchEvent(new Event('resize'));if(moved)vv.dispatchEvent(new Event('scroll'));};
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
+      addEventListener('resize',()=>window.__vv(keyboard,vv.offsetTop));
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      const identity=()=>({targetRef:'target-${uuid}',executionId:'cc-${uuid}',generation:1,uuid:'${uuid}',source:'host',role:'Manager'});
+      window.fetch=async(url,options={})=>{
+        url=String(url);fixture.requests.push([url,options.method||'GET']);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);
+        let data;
+        if(u.pathname==='/api/claude/sessions')data=env({sessions:[${JSON.stringify(manager)}],hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/claude/events'){
+          const past=q.fromSeq==='9007199254740991';
+          data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:'cc-${uuid}',generation:1,fileEpoch:'epoch',
+            events:q.cursor||past?[]:${JSON.stringify(events)},eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});
+        }else if(u.pathname==='/api/claude/state'){
+          data=env({...identity(),capabilities:${JSON.stringify(manager.capabilities)},lifecycle:'live',
+            liveState:{native_session_state:'idle',primary_turn_open:false,settings_mismatch:false,settings_unverified:false,
+              controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
+        }else if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        else if(u.pathname==='/api/claude/receipt')data=env({...identity(),receipt:null});
+        else if(u.pathname==='/api/claude/control-receipt')data=env({...identity(),controlReceipt:null});
+        else throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };
+    `;
+    const frame=document.getElementById('phone');
+    // One fresh page per scenario, the conversation loaded and following its newest message.
+    async function boot(anchoring){
+      fixture.api=null;
+      const extraCss=anchoring?'':'*,*::before,*::after{overflow-anchor:none !important}';
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>[css,diffCss,glareCss,toastCss,extraCss].map(x=>'<style>'+x+'</style>').join('')+'</head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      await new Promise(r=>frame.onload=r);
+      await until(()=>fixture.api,'the actual page start');
+      const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fixture.api;
+      await until(()=>el('managers')?.children.length>0,'the Manager list');
+      el('managers').children[0].click();
+      await until(()=>el('messages').querySelectorAll('article').length>=TURNS-1,'the conversation');
+      await sleep(400);
+      const p={w,d,el,api,box:el('draft'),conv:el('conversation'),anchoring};
+      p.rows=()=>[...el('messages').querySelectorAll('article')];
+      p.turnOf=row=>+((row?.textContent.match(/TURN-(\d+)/)||[])[1]??-1);
+      // What is on screen of the conversation, in layout coordinates: its box clipped to the visual viewport.
+      p.visible=()=>{const c=p.conv.getBoundingClientRect(),vv=w.visualViewport,top=c.top+p.conv.clientTop;
+        return {top:Math.max(top,vv.offsetTop),bottom:Math.min(top+p.conv.clientHeight,vv.offsetTop+vv.height)};};
+      // The line at the top of that (1 px in): the block it is in, how far down it, its turn and its place on the screen;
+      // and the character there (the word Dan was reading), for a measure that knows nothing of blocks.
+      p.line=()=>{
+        const v=p.visible(),y=v.top+1,row=p.rows().find(r=>r.getBoundingClientRect().bottom>y);
+        let node=row;
+        for(const n of row.querySelectorAll('p,li,pre,table,blockquote,h1,h2,h3,h4,h5,h6,summary,.m-head')){const r=n.getBoundingClientRect();if(r.height>0&&r.top<=y&&r.bottom>y)node=n;}
+        const r=node.getBoundingClientRect(),c=p.conv.getBoundingClientRect();
+        const caret=d.caretRangeFromPoint?.(c.left+40,y+10),text=caret?.startContainer?.nodeType===3&&row.contains(caret.startContainer)?caret:null;
+        return {node,row,turn:p.turnOf(row),fraction:(y-r.top)/r.height,screen:y-w.visualViewport.offsetTop,
+          word:text&&{node:text.startContainer,offset:text.startOffset,screen:charTop(text.startContainer,text.startOffset)-w.visualViewport.offsetTop}};
+      };
+      const charTop=(node,offset)=>{const range=d.createRange();range.setStart(node,offset);range.setEnd(node,Math.min(node.length,offset+1));return range.getBoundingClientRect().top;};
+      // Where that line is on the screen now, and the turn now at the top of what is on screen.
+      p.where=line=>{
+        const r=line.node.getBoundingClientRect(),vvTop=w.visualViewport.offsetTop,v=p.visible(),top=p.rows().find(x=>x.getBoundingClientRect().bottom>v.top+1);
+        return {moved:Math.round(r.top+line.fraction*r.height-vvTop-line.screen),word:line.word?Math.round(charTop(line.word.node,line.word.offset)-vvTop-line.word.screen):null,
+          topTurn:p.turnOf(top),onScreen:r.top+line.fraction*r.height>=v.top-1&&r.top+line.fraction*r.height<=v.bottom+1,
+          convTop:Math.round(p.conv.scrollTop),width:Math.round(p.conv.clientWidth),visible:[Math.round(v.top-vvTop),Math.round(v.bottom-vvTop)],
+          follow:api.state.follow,shell:d.body.dataset.thumb==='on'&&w.getComputedStyle(el('page')).position==='fixed'};
+      };
+      p.lineHeight=parseFloat(w.getComputedStyle(p.rows()[0].querySelector('p')||p.rows()[0]).lineHeight)||22;
+      return p;
+    }
+    // Dan's own scroll on the conversation: a touch that moves it.
+    const touchScroll=async(p,to)=>{
+      p.conv.dispatchEvent(new p.w.Event('touchstart',{bubbles:true}));p.conv.dispatchEvent(new p.w.Event('touchmove',{bubbles:true}));
+      p.conv.scrollTop=to;p.conv.dispatchEvent(new p.w.Event('scroll'));await sleep(250);
+      p.conv.dispatchEvent(new p.w.Event('touchend',{bubbles:true}));await sleep(250);
+    };
+    // Ten turns up (twenty rows, his and the Manager's), 40 px into that turn, as his own touch scroll leaves it.
+    const tenUp=async p=>{
+      const target=p.rows().find(row=>p.turnOf(row)===TURNS-1-20);
+      await touchScroll(p,Math.round(target.getBoundingClientRect().top-p.conv.getBoundingClientRect().top+p.conv.scrollTop-40));
+    };
+    // One step: where the held line is now, recorded, and checked to have stayed within HELD_PX on the screen in the same turn.
+    const held=(p,scenario,label,line,extra=()=>true)=>{
+      const now=p.where(line);steps.push({scenario,label,...now});
+      record(scenario+' · '+label+': the line being read moved '+now.moved+' px on the screen (word '+now.word+' px; ≤ '+HELD_PX+'), the turn at the top '+line.turn+' → '+now.topTurn+
+        ' [scrollTop '+now.convTop+', width '+now.width+', visible '+now.visible.join('–')+']',
+        Math.abs(now.moved)<=HELD_PX&&now.topTurn===line.turn&&now.onScreen&&(now.word===null||Math.abs(now.word)<=p.lineHeight+HELD_PX)&&extra(now));
+      return now;
+    };
+
+    // ---- 1 · scroll anchoring off (Safari ≤ 26): ten turns up, the keyboard in one step, polls, the keyboard down
+    let p=await boot(Q.get('anchoring')==='1');
+    record('scroll anchoring is '+(p.anchoring?'on':'off')+' on the conversation ['+p.w.getComputedStyle(p.conv).overflowAnchor+'], the conversation real and following its newest message',
+      p.w.getComputedStyle(p.conv).overflowAnchor===(p.anchoring?'auto':'none')&&p.conv.scrollHeight>p.conv.clientHeight*20&&p.api.state.follow);
+    await tenUp(p);
+    let line=p.line();
+    record('ten turns up, the conversation no longer follows and the line at the top of the screen is in turn '+line.turn+' (word '+(line.word?'found':'none')+')',
+      !p.api.state.follow&&line.turn>=TURNS-1-21&&line.turn<=TURNS-1-19&&!!line.word);
+    const before=p.where(line);
+    p.box.focus();await sleep(200);
+    held(p,'one step','the tap (the shell on, the page narrower)',line,now=>now.shell&&now.width<before.width);
+    p.w.__vv(380);await sleep(400);
+    held(p,'one step','the keyboard up (380 px visible)',line,now=>now.visible[1]<=380+1);
+    await sleep(1200);
+    held(p,'one step','1.5 s later (the polls ran)',line);
+    p.box.blur();p.w.__vv(0);await sleep(400);
+    held(p,'one step','the keyboard down (the shell off, the page as wide as before)',line,now=>!now.shell&&now.width===before.width);
+    // ---- the same page: tap again, then Dan finds another place with the keyboard up and the keyboard resizes again
+    p.box.focus();await sleep(200);p.w.__vv(380);await sleep(400);
+    held(p,'again','a second tap, nothing scrolled since',line);
+    await touchScroll(p,p.conv.scrollTop-1500);
+    line=p.line();
+    record('again · with the keyboard up Dan scrolls 1,500 px back himself, to turn '+line.turn,line.turn<TURNS-1-21&&!p.api.state.follow);
+    p.w.__vv(360);await sleep(400);
+    held(p,'again','the keyboard\'s bar changes (360 px visible): his own place kept, never pulled back to the old one',line);
+    p.box.blur();p.w.__vv(0);await sleep(400);
+    const found=p.where(line),seen=p.visible(),seenTop=Math.round(seen.top-p.w.visualViewport.offsetTop);
+    steps.push({scenario:'again',label:'the keyboard down',...found});
+    record('again · the keyboard down: the line he found stays the top line of what is on screen, in the same turn ['+
+      [found.moved,found.topTurn,line.turn,seenTop,Math.round(line.screen+found.moved)].join(' / ')+']',
+      found.topTurn===line.turn&&found.onScreen&&Math.abs(line.screen+found.moved-(seenTop+1))<=HELD_PX&&!found.shell);
+
+    // ---- 2 · iOS's three resizes with a pan of the visual viewport, scroll anchoring off
+    p=await boot(false);await tenUp(p);line=p.line();
+    p.box.focus();await sleep(200);
+    held(p,'three resizes','the tap',line);
+    p.w.__vv(560);await sleep(70);held(p,'three resizes','560 px visible',line);
+    p.w.__vv(420,140);await sleep(190);held(p,'three resizes','420 px visible, panned 140 px',line);
+    p.w.__vv(380,60);await sleep(330);held(p,'three resizes','380 px visible, panned 60 px',line);
+    p.w.__vv(380,0);await sleep(300);held(p,'three resizes','the pan back to 0',line);
+    p.box.blur();p.w.__vv(0);await sleep(400);
+    held(p,'three resizes','the keyboard down',line);
+
+    // ---- 3 · scroll anchoring on (Chrome; Safari 27): the browser's own correction is never doubled
+    p=await boot(true);await tenUp(p);line=p.line();
+    p.box.focus();await sleep(200);held(p,'anchoring on','the tap',line);
+    p.w.__vv(380);await sleep(400);held(p,'anchoring on','the keyboard up',line);
+    p.box.blur();p.w.__vv(0);await sleep(400);held(p,'anchoring on','the keyboard down',line);
+
+    // ---- 4 · following the newest message: it stays in view and following throughout, unchanged
+    p=await boot(false);
+    const newest=()=>{const r=p.rows().at(-1).getBoundingClientRect(),v=p.visible();return {bottom:Math.round(r.bottom-v.bottom),follow:p.api.state.follow,atEnd:Math.round(p.conv.scrollHeight-p.conv.clientHeight-p.conv.scrollTop)};};
+    const following=label=>{const n=newest();steps.push({scenario:'following',label,...n});
+      record('following · '+label+': the newest message ends on screen and the conversation still follows ['+[n.bottom,n.atEnd,n.follow].join(' / ')+']',n.follow&&n.atEnd<=1&&n.bottom<=12);};
+    following('before the tap');
+    p.box.focus();await sleep(200);following('the tap');
+    p.w.__vv(420,140);await sleep(200);p.w.__vv(380,0);await sleep(400);following('the keyboard up');
+    await sleep(1200);following('1.5 s later');
+    p.box.blur();p.w.__vv(0);await sleep(400);following('the keyboard down');
+    record('no real transport was attempted and the actual scripts had no uncaught errors ['+fixture.errors.join('; ')+']',fixture.errors.length===0&&
+      fixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/usage')));
+  } catch(e) { checks.push({name:e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,steps},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>
