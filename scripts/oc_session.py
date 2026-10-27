@@ -13,7 +13,8 @@ bookkeeping. The judgment (what to carry, what to let go, what to fold into Resi
     oc.sh session checkpoint 084-b          # a 🔖 subcurated mark inside its sub-Dock
     oc.sh session close 084-b               # 🟢 → 🔚 at its FINAL curation (tail must be empty)
     oc.sh session fold 084-b --merged       # the PRIMARY, after merging: complete the page
-    oc.sh session ledgers                   # every open program Ledger (the primary's default)
+    oc.sh session ledgers                   # curation: open items without a fate + latest holds, every Ledger
+    oc.sh session ledgers --full            # the full Ledger notes, for a deep read
     oc.sh session ledgers --program [ap:X]  # one program's Ledger (a sub-session's way)
 
 How it hangs together (all verified by the 083 tests in SCRATCH `8e46493e`):
@@ -427,12 +428,152 @@ async def cmd_fold(ctx: Ctx, a: argparse.Namespace) -> int:
 
 # Heading ids are SHORT by default ([ap:0M6VP8]): 8-hex, lengthened just
 # enough to be unique; full_uuids renders print the full 36. Accept 8-36.
-_HEAD = re.compile(r"^(#+)\s+\[([0-9a-f-]{8,36})\]\s+(.*?)(?:\s+▸(\d+|\?))?\s*$")
+_HEAD = re.compile(r"^(#+)\s+\[([0-9a-f-]{8,36})\]\s+(.*?)(?:\s+▸(\d+|\?)(?:\s+·.*)?)?\s*$")
 _LEDGER_TAG = re.compile(r"(?:^|\s)#prog-ledger(?=\s|$)")
+_ITEM_ID = re.compile(r"([A-Z][A-Z0-9_-]*?)-(\d+)", re.I)
+_ITEM_REFS = re.compile(r"([A-Z][A-Z0-9_-]*?)-(\d+)"
+                        r"(?:\s*(?:\.\.|[–—-])\s*(?:([A-Z][A-Z0-9_-]*?)-)?(\d+))?", re.I)
+
+
+def _ledger_text(text: str, limit: int = 0) -> str:
+    """One display line; only summaries/titles are cropped, never hold conditions."""
+    text = " ".join(text.replace(r"\|", "|").split())
+    return text if not limit or len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def _ledger_plain(text: str) -> str:
+    return text.strip().strip("*_` ")
+
+
+def _ledger_lines(note: str) -> list[str]:
+    """Ignore fenced examples, not the conductor's actual rows or curation history."""
+    lines, fence = [], None
+    for line in note.splitlines():
+        m = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if m:
+            mark = m.group(1)
+            if fence is None:
+                fence = mark
+            elif mark[0] == fence[0] and len(mark) >= len(fence):
+                fence = None
+        elif fence is None:
+            lines.append(line)
+    return lines
+
+
+def _ledger_rows(lines: list[str]) -> list[dict]:
+    """Read named columns (including escaped pipes), plus the older middle-dot row form."""
+    rows, columns = {}, None
+    for line in lines:
+        if line.lstrip().startswith("|"):
+            cells = [s.strip() for s in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+            names = [_ledger_plain(c).lower() for c in cells]
+            if "id" in names and "status" in names:
+                columns = names
+                continue
+            if columns is None or len(cells) != len(columns):
+                continue
+            row = dict(zip(columns, cells))
+            item_id = _ledger_plain(row["id"]).split()[0] if row["id"] else ""
+            kind = row.get("type", row.get("kind", "?"))
+            summary = row.get("summary", row.get("class", ""))
+            status = row["status"]
+        else:
+            # Before tables, Ledgers used: CF-1 · TYPE · class · ... · status: open.
+            parts = line.split(" · ")
+            if len(parts) < 4 or not parts[-1].lower().startswith("status:"):
+                continue
+            item_id, kind, summary = parts[:3]
+            status = parts[-1].partition(":")[2].strip()
+        if _ITEM_ID.fullmatch(item_id):
+            rows[item_id] = {"id": item_id, "kind": kind, "summary": summary, "status": status}
+    return list(rows.values())
+
+
+def _ledger_references(subject: str, rows: list[dict]) -> set[str]:
+    """Match lists/ranges against actual row identities, retaining their spelling and zero padding."""
+    known = [(row["id"], _ITEM_ID.fullmatch(row["id"])) for row in rows]
+    found = set()
+    for m in _ITEM_REFS.finditer(subject):
+        prefix, start, end_prefix, end = m.groups()
+        lo, hi = int(start), int(end or start)
+        if end_prefix and end_prefix.lower() != prefix.lower():
+            continue
+        for item_id, identity in known:
+            if identity.group(1).lower() == prefix.lower() and lo <= int(identity.group(2)) <= hi:
+                found.add(item_id)
+    return found
+
+
+def _ledger_fates(lines: list[str], rows: list[dict]) -> dict[str, str]:
+    """Last physical disposition wins, including old closures outside a Curation heading."""
+    fates, curation_depth = {}, None
+    for line in lines:
+        heading = re.match(r"^(#{1,6})\s+(.+)", line)
+        if heading:
+            depth, title = len(heading.group(1)), _ledger_plain(heading.group(2))
+            if re.match(r"curation\b", title, re.I):
+                curation_depth = depth
+            elif curation_depth is not None and depth <= curation_depth:
+                curation_depth = None
+            continue
+        text = _ledger_plain(re.sub(r"^\s*[-*+]\s+", "", line))
+        # Old records also used "CF-2 — closed at curation ..." or a single
+        # "closed at curation · actor · date · CF-2, CF-3 ..." below the table.
+        old = re.match(r"^(.*?)\bclosed at curation\b(.*)$", text, re.I)
+        if old and (not old.group(1).strip() or _ITEM_ID.match(old.group(1))):
+            subject = old.group(1).strip() or old.group(2)
+            for item_id in _ledger_references(subject, rows):
+                fates[item_id] = "forgotten"
+            continue
+        if curation_depth is None:
+            continue
+        fields = [s.strip() for s in text.split(" · ", 4)]
+        if len(fields) < 2 or _ledger_plain(fields[1]).lower() not in ("curated", "re-opened", "reopened"):
+            continue
+        fate = fields[4] if len(fields) == 5 else ""
+        for item_id in _ledger_references(fields[0], rows):
+            fates[item_id] = fate
+    return fates
+
+
+# @beacon[
+#   id=oc-session@ledger_curation_items,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Deterministic curation selection from named status columns and append-only fates; multi-item lists/ranges and later re-fates win; holds retain their whole condition.,
+# ]
+def ledger_curation_items(note: str) -> list[dict]:
+    """Open by the conductor's status with no current fate, plus every latest hold.
+
+    Curation history is ordered by position, not by date. A re-open without a
+    replacement fate removes the earlier fate. Closed/discharged table rows can
+    still have a hold: it is the Manager who decides whether its condition is met.
+    """
+    lines = _ledger_lines(note)
+    rows = _ledger_rows(lines)
+    fates = _ledger_fates(lines, rows)
+    out = []
+    for row in rows:
+        fate = fates.get(row["id"], "")
+        if re.match(r"^hold\b", _ledger_plain(fate), re.I):
+            out.append({**row, "curation": _ledger_text(fate)})
+        elif not fate and re.search(r"\b(?:open|re-opened|reopened)\b", row["status"], re.I):
+            out.append({**row, "curation": "needs fate · " + _ledger_text(row["status"])})
+    return out
+
+
+def _ledger_handle(name: str, fallback: str) -> str:
+    m = re.search(r"\[ap:[A-Z0-9]+\]", name)
+    return m.group(0) if m else fallback
+
+
+def _ledger_program(name: str) -> str:
+    return _ledger_text(re.sub(r"\s+#\S+", "", bare(name)), 100)
 
 
 async def _all_ledgers(wf: Workflowy, ctx: Ctx) -> list[dict]:
-    """Every Ledger the #prog-ledger slice finds (deprecated ones drop out): [{uuid, name, program, kids}]."""
+    """Every Ledger the #prog-ledger slice finds, with its parent program name and handle."""
     txt = await wf.call("lightning_rod", "render_tags", {
         "root_handle": ctx.root, "tags": ["prog-ledger"], "postfix_policy": "slice", "match_scope": "name",
         "descend_policy": "all", "headings_only": True})
@@ -442,9 +583,10 @@ async def _all_ledgers(wf: Workflowy, ctx: Ctx) -> list[dict]:
         if not m:
             continue
         depth, uuid, name, kids = len(m.group(1)), m.group(2), m.group(3), m.group(4)
-        stack[depth] = name
+        stack[depth] = (uuid, name)
         if _LEDGER_TAG.search(name):
-            out.append({"uuid": uuid, "name": name, "program": stack.get(depth - 1, "?"),
+            root, program = stack.get(depth - 1, ("?", "?"))
+            out.append({"uuid": uuid, "name": name, "program": program, "root": root,
                         "kids": None if kids in (None, "?") else int(kids)})
     return out
 
@@ -454,10 +596,17 @@ async def _program_ledger(wf: Workflowy, handle: str) -> list[dict]:
     prog, _ = await wf.read_note(handle)
     prog = re.sub(r"^\[name:[^\]]*\]\s*", "", prog)
     rows = [r for r in await rows_of(wf, handle) if "ledger" in bare(r.get("name", "")).lower()]
-    return [{"uuid": r["uuid"], "name": r.get("name", ""), "program": prog, "kids": None} for r in rows] or [
+    return [{"uuid": r["uuid"], "name": r.get("name", ""), "program": prog, "root": handle,
+             "kids": None} for r in rows] or [
         {"uuid": None, "name": None, "program": prog, "root": handle}]
 
 
+# @beacon[
+#   id=oc-session@cmd_ledgers,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Every slice Ledger or --program roots: compact open-without-fate and latest-hold lines by default; --full keeps whole notes and unusual child pointers; always prints Ledger and program handles.,
+# ]
 async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
     async with Workflowy() as wf:
         if a.program:
@@ -468,7 +617,10 @@ async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
             found = await _all_ledgers(wf, ctx)
         scope = "program(s) " + ", ".join(a.program) if a.program else "every open Ledger (#prog-ledger slice)"
         print(f"# Ledgers: {scope} · {len([f for f in found if f['uuid']])} found\n")
-        print("Curate an open item by appending ONE line to the Ledger's `## Curation` list with node.edit "
+        if not a.full:
+            print("Open without a fate + latest holds. Read the Ledger before node.edit; --full prints whole notes.\n")
+        else:
+            print("Curate an open item by appending ONE line to the Ledger's `## Curation` list with node.edit "
               "(read the note first): `- CF-nn · curated · Manager-Session-NNN · <date> · <fate>`, fate = "
               "forgotten · ‹why› | promoted → [ap:X] | hold · until ‹condition›. Never edit a row, a status "
               "or the conductor's text. A Ledger another session is working on may be left; either is fine.\n")
@@ -480,7 +632,20 @@ async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
                 continue
             name, note = await wf.read_note(f["uuid"])
             name = re.sub(r"^\[name:[^\]]*\]\s*", "", name)
-            print(f"## {name}\n\n- node: `{f['uuid']}`\n- program: {f['program']}\n")
+            if not a.full:
+                label = (f"Ledger {_ledger_handle(name, f['uuid'])} · "
+                         f"program {_ledger_handle(f['program'], f['root'])} ({_ledger_program(f['program'])})")
+                items = ledger_curation_items(note)
+                if not items:
+                    print(f"{label}: nothing to curate\n")
+                else:
+                    print(f"## {label}")
+                    for item in items:
+                        print(f"- {item['id']} · {_ledger_text(item['kind'])} · "
+                              f"{_ledger_text(item['summary'], 120)} · {item['curation']}")
+                    print()
+                continue
+            print(f"## {name}\n\n- node: `{f['uuid']}`\n- program: {f['program']} ({f['root']})\n")
             print(note.strip() or "(empty note)")
             kids = f["kids"]
             if kids is None or kids > 0:
@@ -500,7 +665,7 @@ async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc_session.py CLI — SUB-SESSIONS of the Manager Sessions stream (Manager-Session-084; spec [ap:5GCCXZ]): setup · sub · list · resume · tail · checkpoint · close · fold · ledgers (085: print program Ledgers for curation; all by default, --program for one). Mechanics only; the judgment stays with the agents.,
+#   comment=Manager sub-session mechanics and deterministic Ledger curation views: ledgers shows open items without a fate and latest holds; --full prints whole notes; --program scopes roots. Judgment stays with the agents.,
 # ]
 def main() -> int:
     for s in (sys.stdout, sys.stderr):
@@ -544,8 +709,9 @@ def main() -> int:
     f.add_argument("--merged", action="store_true", help="confirms Residue and the Board already carry what it held")
     f.add_argument("--force", action="store_true", help="fold a page that is not 🔚 (an orphan you have curated)")
     f.set_defaults(fn=cmd_fold)
-    lg = sp.add_parser("ledgers", help="print program Ledgers for curation: all by default (the primary's "
-                                         "way), or --program for the ones a sub-session works on")
+    lg = sp.add_parser("ledgers", help="curation view: open items without a fate and latest holds, every Ledger",
+                       description="One line per open item without a fate or latest hold; --full prints whole notes.")
+    lg.add_argument("--full", action="store_true", help="print the full Ledger notes and child pointers")
     lg.add_argument("--program", action="append", metavar="HANDLE",
                     help="a program root ([ap:X] or UUID); repeatable. Omit for every Ledger")
     lg.set_defaults(fn=cmd_ledgers)
