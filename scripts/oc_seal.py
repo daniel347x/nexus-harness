@@ -37,8 +37,10 @@ import asyncio
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
+import oc_seal_ledger
 from oc_common import (
     Workflowy,
     ap_core,
@@ -368,11 +370,12 @@ async def strip_board_row(board: str, program: str) -> str:
 
 # @beacon[
 #   id=auto-beacon@run-pve2,
-#   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Manager-direct seal with unchanged live quiescence and dry-run refusals; after a successful capture append its local seal-ledger line before the root pointer, reporting an append failure without undoing or blocking the seal.,
 # ]
 async def run(args: argparse.Namespace) -> int:
+    """Capture and point a quiescent program's seal; its ledger index is best-effort."""
     program = args.program
     if not re.fullmatch(r"\[ap:[A-Z0-9]+\]", program or ""):
         raise SystemExit(f"give the program ROOT handle, e.g. \"[ap:Y3DWY2]\" (got {program!r})")
@@ -424,6 +427,12 @@ async def run(args: argparse.Namespace) -> int:
         print(f"❌ capture failed: {detail}")
         return 1
     print(f"✅ Program Seal captured at {program} → {seal_handle}")
+
+    try:
+        oc_seal_ledger.append(ap_core(program) or program, int(time.time() * 1000), seal_handle, 'oc_seal')
+    except Exception as error:  # noqa: BLE001 — the seal stands even when its local index cannot be written
+        detail = str(error).replace('\n', ' ').replace('\r', ' ')
+        print(f"⚠️ seal ledger append failed: {detail}; the seal stands.")
 
     try:
         print(f"✅ root pointer: {await point_pointer(program, root_note, seal_handle)}")
