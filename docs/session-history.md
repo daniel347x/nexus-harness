@@ -58,8 +58,9 @@ alias), including subagents and their `.meta.json` links. The host sees only
 `list` with explicit execution-ID batches of at most 200 or a program selector;
 its summary is stored verbatim. An unavailable host never causes a managed
 session to be recorded as unmanaged. A program archive also records launches
-that never produced a transcript. OpenCode history uses only `oc_client` GETs,
-unfiltered and paged oldest first; parked warm forks are archived too.
+that never produced a transcript; a conversation archived from its transcript
+keeps its archived body when that transcript is gone. OpenCode history uses only
+`oc_client` GETs, unfiltered and paged oldest first; parked warm forks are archived too.
 
 ## Background operation and activation
 

@@ -352,6 +352,94 @@ def test_program_selection_filters_old_host_and_includes_empty_launch(archive_en
     assert e.sources.metrics.host_calls == [{'programs': ['ABC123']}]
 
 
+@pytest.mark.parametrize('tombstone', [True, False], ids=['forgotten', 'removed-by-hand'])
+@pytest.mark.parametrize('pruned_at', [None, MS + 5000], ids=['not-pruned', 'pruned'])
+def test_program_rearchive_preserves_gone_transcript(archive_env, monkeypatch, capsys, tombstone, pruned_at):
+    e, settings = archive_env, h.oc_history_settings.load()
+    first = h.archive(e.con, h.Selection(program='ABC123'), sources=e.sources, telemetry=e.telemetry)
+    if pruned_at is not None:
+        e.con.execute('UPDATE sessions SET pruned_at=? WHERE key=?', (pruned_at, CC))
+    h.finish_archive_run(e.con, settings, first, sources=e.sources)
+    row = dict(e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone())
+    turns = body(e.con, CC)
+    assert row['turns'] == 2 and json.loads(row['witness'])['kind'] == 'claude-transcript'
+    assert row['pruned_at'] == pruned_at and [t['text'] for t in turns] == ['prompt', 'answer']
+    path = h.export_path(settings, row['created_at'])
+    exported = next(line for line in export_lines(path) if line.get('key') == CC)
+    assert exported['turns'] == turns and exported['body_sha256'] == row['body_sha256']
+    assert exported['witness'] == row['witness']
+    assert h.verified(CC, con=e.con, sources=e.sources) == (True, 'ok')
+    before, backup, modified = data_rows(e.con), path.read_bytes(), path.stat().st_mtime_ns
+    telemetry_reads = (list(e.telemetry.sessions), list(e.telemetry.programs))
+
+    e.path.unlink()  # our synthetic transcript, never a live source
+    e.sources._transcripts = None
+    if tombstone:
+        e.sources.records[0].update(owner='gone', archived={'at': MS + 5000, 'key': CC, 'by': 'forget'})
+    monkeypatch.setattr(h, 'Sources', lambda: e.sources)
+    monkeypatch.setattr(h, 'Telemetry', lambda metrics: e.telemetry)
+    for run in ('direct', 'cli', 'dry-run', 'cli-again'):
+        if run == 'direct':
+            result = h.archive(e.con, h.Selection(program='ABC123'), sources=e.sources, telemetry=e.telemetry)
+            h.finish_archive_run(e.con, settings, result, sources=e.sources)
+        else:
+            argv = ['archive', '--program', 'ABC123'] + (['--dry-run'] if run == 'dry-run' else [])
+            assert h.main(argv) == 0
+            result = json.loads(capsys.readouterr().out)
+        current = dict(e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone())
+        current_export = next(line for line in export_lines(path) if line.get('key') == CC)
+        verification = h.verified(CC, con=e.con, sources=e.sources)
+        assert data_rows(e.con) == before, h.compact({
+            'run': run, 'turns': current['turns'], 'witness_kind': json.loads(current['witness'])['kind'],
+            'body': [t['text'] for t in body(e.con, CC)], 'export_turns': current_export['turns'],
+            'verified': verification, 'archived': result['archived'], 'failed': result['failed']})
+        assert body(e.con, CC) == turns and current_export == exported
+        assert path.read_bytes() == backup and path.stat().st_mtime_ns == modified
+        assert result['archived'] == result['failed'] == 0 and result['unchanged'] == 2
+        assert result['written'] == result['failures'] == [] and result['source_gone'] == [CC]
+        if run == 'dry-run':
+            assert result['verification']['reasons']['source-gone'] == 1
+        else:
+            assert result['exports'] == {'exported': [], 'failures': []}
+        assert verification == (False, 'source-gone')
+        assert (e.telemetry.sessions, e.telemetry.programs) == telemetry_reads
+
+
+@pytest.mark.parametrize('stored_witness', [None, 'not-json', 'null', '{}', '{"kind":"opencode-session"}',
+                                          '[' * 2000 + ']' * 2000],
+                         ids=['record', 'bad-json', 'non-object', 'no-kind', 'other-kind', 'deep-json'])
+def test_program_record_only_refresh_requires_record_witness(archive_env, stored_witness):
+    e = archive_env
+    transcript = e.path.read_bytes()
+    e.path.unlink()  # a launch that has never written a transcript in this census
+    result = h.archive(e.con, h.Selection(program='ABC123'), sources=e.sources, telemetry=e.telemetry)
+    assert result['failed'] == 0 and CC in result['written']
+    row = e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone()
+    assert row['turns'] == 0 and json.loads(row['witness'])['kind'] == 'claude-record'
+    if stored_witness is not None:
+        e.con.execute('UPDATE sessions SET witness=? WHERE key=?', (stored_witness, CC))
+    before, changes = data_rows(e.con), e.con.total_changes
+    e.sources.records[0]['generation'] += 1
+    result = h.archive(e.con, h.Selection(program='ABC123'), sources=e.sources, telemetry=e.telemetry)
+    assert result['failed'] == 0 and result['failures'] == []
+    if stored_witness is not None:
+        assert data_rows(e.con) == before and e.con.total_changes == changes
+        assert result['written'] == [] and result['unchanged'] == 2 and result['source_gone'] == [CC]
+    else:
+        assert result['written'] == [CC] and body(e.con, CC) == []
+        row = e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone()
+        assert row['witness'] == h.claude_record_witness(e.sources.records[0])
+        e.path.write_bytes(transcript)
+        e.sources._transcripts = None
+        result = h.archive(e.con, h.Selection(program='ABC123'), sources=e.sources, telemetry=e.telemetry)
+        h.finish_archive_run(e.con, h.oc_history_settings.load(), result, sources=e.sources)
+        row = e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone()
+        assert result['written'] == [CC] and result['failed'] == 0
+        assert row['turns'] == 2 and json.loads(row['witness'])['kind'] == 'claude-transcript'
+        assert [t['text'] for t in body(e.con, CC)] == ['prompt', 'answer']
+        assert h.verified(CC, con=e.con, sources=e.sources) == (True, 'ok')
+
+
 def test_parked_warm_and_freestanding_parent_units(archive_env):
     e = archive_env
     warm, plain, child = oc_info('ses_warm123456', metadata={'kind': 'warm', 'program': '[ap:ABC123]'}), oc_info(
