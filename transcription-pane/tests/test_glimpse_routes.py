@@ -401,7 +401,8 @@ class RouteTests(unittest.TestCase):
                         self.assertTrue(result["status"])
                         self.assertIn(reason, result["error"])
                         self.assertIn("fix it and restart the pane", result["error"])
-                        self.assertNotIn("fixture", result["error"])
+                        # The scratch path itself contains "fixtures"; require only the named error, never asset bytes.
+                        self.assertEqual(result["error"], reason + "; fix it and restart the pane")
             self.assertEqual(self.request("/nexus-md/marked.min.js", method="GET",
                                           headers={"Origin": "https://foreign.invalid"})[0], 403)
         self.assertEqual(phone_before[0], 200)
