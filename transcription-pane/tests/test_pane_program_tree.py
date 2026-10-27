@@ -116,10 +116,10 @@ SESSIONS = [
 
 
 class ProgramRows(unittest.TestCase):
-    def test_metadata_first_title_fallback_children_by_parent_and_warm_or_stray_sessions_dropped(self):
+    def test_metadata_first_title_fallback_children_by_parent_only_parked_warm_sessions_dropped(self):
         rows = {r['id']: r for r in program_rows(SESSIONS, {'ses_seat0000001'}, NOW)}
         self.assertEqual(set(rows), {'ses_cond0000001', 'ses_child000001', 'ses_helper00001', 'ses_seat0000001',
-                                     'ses_newcond0001'})
+                                     'ses_newcond0001', 'ses_manager0001', 'ses_old00000001'})
         old = rows['ses_cond0000001']
         self.assertEqual((old['kind'], old['program'], old['conductorN'], old['numberSource']), ('conductor', 'PGBMNF', 21, 'title'))
         self.assertEqual((rows['ses_child000001']['kind'], rows['ses_child000001']['parentId']), ('subagent', 'ses_cond0000001'))
@@ -151,7 +151,8 @@ class ProgramRows(unittest.TestCase):
         ]
         rows = {r['id']: r for r in program_rows(sessions, {'ses_fshelp1xxx'}, NOW)}
         self.assertEqual({sid for sid in rows if sid.startswith('ses_fs')},
-                         {'ses_fswork1xxx', 'ses_fshelp1xxx', 'ses_fsfire1xxx', 'ses_fschild1xx', 'ses_fsfork1xxx'})
+                          {'ses_fswork1xxx', 'ses_fshelp1xxx', 'ses_fsfire1xxx', 'ses_fschild1xx', 'ses_fsfork1xxx',
+                           'ses_fsplain1xx', 'ses_fsbadprog1', 'ses_fstitle1xx'})
         worker = rows['ses_fswork1xxx']
         self.assertEqual({k: worker[k] for k in ('kind', 'quick', 'managerSession', 'socket', 'directory') if k in worker},
                          {'kind': 'seat', 'quick': True, 'managerSession': '193', 'socket': '[ap:SOCKOC]'})
@@ -201,9 +202,9 @@ class Reader(unittest.TestCase):
     def test_programs_are_cached_briefly_and_an_outage_is_unavailable_never_empty(self):
         clock = [NOW]
         fake = FakeOpenCode(SESSIONS)
-        reader = OpenCodePrograms(request=fake, clock=lambda: clock[0])
+        reader = OpenCodePrograms(request=fake, clock=lambda: clock[0], spawn=lambda work: work())
         first = reader.programs()
-        self.assertEqual((first['status'], len(first['sessions'])), ('complete', 5))
+        self.assertEqual((first['status'], len(first['sessions'])), ('complete', 7))
         reader.programs()
         self.assertEqual(len([c for c in fake.calls if c.startswith('/api/session?')]), 1)   # cached
         clock[0] += 9
@@ -366,7 +367,9 @@ class Routes(unittest.TestCase):
 
     def test_same_origin_get_only_with_a_validated_id(self):
         status, reply = self.request('/api/opencode/programs')
-        self.assertEqual((status, reply['backend'], reply['status'], len(reply['sessions'])), (200, 'opencode', 'complete', 5))
+        self.assertEqual((status, reply['backend'], reply['status'], len(reply['sessions'])), (200, 'opencode', 'complete', 7))
+        status, reply = self.request('/api/opencode/programs?view=month')
+        self.assertEqual((status, reply['backend']), (200, 'opencode'))
         status, reply = self.request('/api/opencode/glance?id=ses_seat0000001')
         self.assertEqual((status, reply['id']), (200, 'ses_seat0000001'))
         status, reply = self.request('/api/opencode/turns?id=ses_seat0000001')
@@ -375,6 +378,7 @@ class Routes(unittest.TestCase):
                 ('/api/opencode/programs', 'GET', {'Origin': 'http://evil.example'}, 403),
                 ('/api/opencode/programs', 'POST', {}, 405),
                 ('/api/opencode/programs?x=1', 'GET', {}, 400),
+                ('/api/opencode/programs?view=day', 'GET', {}, 400),
                 ('/api/opencode/glance?id=../credential', 'GET', {}, 400),
                 ('/api/opencode/turns?id=../credential', 'GET', {}, 400),
                 ('/api/opencode/turns', 'GET', {}, 400),

@@ -301,10 +301,24 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 
 ### History page and API
 
-`sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
-embedded and standalone views. **Sidebar:** opening reads the whole **host summary** inventory,
-not native transcripts. Busy/waiting sessions and their launch ancestors lead the host pages;
-the OpenCode inventory is read alongside it. **Stored native history** is collapsed above the list:
+`sessions.html`/`sessions.js` are same-origin, no-store, shared by the
+embedded and standalone views. Browsing is read-only; stars only change the local pin store.
+**Sidebar:** opening reads the bounded **host summary** inventory, not native transcripts.
+The server's one universe keeps whole programs (both backends) and freestanding sessions with
+their children: live/waiting, starred, active within the view window, or an unsealed program
+not truly idle for `idle_unsealed_days` (90 by default). Managers never enter by that last rule.
+Busy/waiting sessions and their launch ancestors lead the host pages;
+the OpenCode inventory is read alongside it.
+**Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
+It is page-local (no URL/storage preference); reloading returns to 7 days. A **☆/★** on every
+row and program header keeps that whole unit in the live universe, without a confirmation,
+limit or expiry; it is distinct from the selected Manager's placement at the top.
+An old pane server's `view` 400 retries the legacy list; its pins 404 simply hides stars.
+Activate with the Manager's guarded host restart (`program_activity` in health `implemented`),
+`transcription-pane/start.sh restart` (view/pins routes and independent caches), then a desktop
+and phone page reload. Before the host restart, a slow settings-window list supplies idle
+program evidence and members; neither the list nor Send waits for a missing new verb.
+**Stored native history** is collapsed above the list:
 opening it (or its Load / refresh button) reads unmanaged transcripts once, retaining them through
 later host refreshes. It never starts a repeating history walk. A refresh swaps the finished host
 list at once; a refused read keeps the last list. Groups are **Manager Sessions** first among the home groups (true Managers only), then
@@ -581,8 +595,8 @@ extension (`session-focus.js`, 0.1.13) on the page whose workspace tab holds the
 claims it, clicks that tab and the session's row, and reports back. The button reads pending →
 "✓ shown in CodeNomad" or "✗ ‹what was missing›". With no tab for that folder it says "Open the
 CodeNomad tab for ‹folder›", and the request waits up to a minute, completing by itself once the tab
-is open. With no CodeNomad page answering, it says so. Only program sessions and freestanding quick workers and
-helpers created in the last 45 days are listed; warm forks and every other OpenCode session are not. OpenCode is read by the pane server (below), beside the
+is open. With no CodeNomad page answering, it says so. OpenCode uses the same whole-unit universe as Claude;
+Everything live lists every nonparked session without an age or row cap. OpenCode is read by the pane server (below), beside the
 Claude list and never in front of it: OpenCode down or slow leaves the Claude rows as they are,
 with an "OpenCode unavailable" line in the program sections and Quick workers and helpers (and earlier OpenCode rows marked "last known").
 An ended Manager identifies and links the newest ready Manager in the same workspace, and a
@@ -619,7 +633,7 @@ Only a genuine rows availability/integrity failure keeps the one replay retry wi
 observer budget. Neither path changes native execution or Refine's frozen-prose checks.
 History and Send/state still share the facade lock: batching shortens a history hold, not a
 separate Send lane. A sufficiently slow/large history read can still delay a queued action.
-The sidebar reads at most 1024 inventory pages per refresh.
+The sidebar has no inventory page or row cap; its existing 12-program/30-entry DOM pages bound what is drawn.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
 boundaries are visible and require Reload/reselect, never spliced offsets.
@@ -628,9 +642,12 @@ Endpoints (fixed listener-port loopback/same-origin only; strict query/method
 handling; no cross-origin OPTIONS grant; no-store):
 
 - `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`, optional `native=0` (host only),
-  `details=0` (no host transcript ledger), `live=1` (nonterminal host records only, before paging);
-  the default API retains whole inventory
-  paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff. Rows carry display-only
+  `details=0` (no host transcript ledger), `live=1` (nonterminal host records only, before paging),
+  `view=week|month|all` (default `week`; settings windows 7/30 days, or no rule).
+  `role=Manager` and `live=1` ignore the view. Cursors bind it; `hasMore`/`nextCursor`
+  reaches every member with no first-N cutoff. Week/month read the host window separately
+  from exact-id/program selectors, never `all`. `listWindowDays` is the view's days or null.
+  Rows carry display-only
   `displayRole`/`roleSource`, `managerSession`, `hostTwin` and a chosen name's `nameSource`.
   Program rows also carry `lineage` (program core, kind, `conductorN`, `conductorId`, `parentSeat`,
   `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title); a freestanding quick
@@ -641,13 +658,20 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `GET /api/claude/turns` — one canonical `uuid`, optional `cwd` lookup hint (same contained
   transcript roots as the glance); the visible host row's `turnFacts`, or null when none is recorded.
   This cosmetic read never confers conversation, Send or control authority.
-- `GET /api/opencode/programs` — no query; OpenCode's session list and busy map read server-side
+- `GET /api/opencode/programs` — only optional `view=week|month|all`; **no query means all**
+  for the phone's Manager chip picker. OpenCode's session list and busy map read server-side
   (Basic auth stays in the server), cached 8 s, returned as tree rows (`opencode_programs.program_rows`):
-  program sessions with their `program`, freestanding quick workers and helpers without one, each with its
-  display-only `socket` (the job Anchor Point it works for). Past 8 s the last answer is served at once while one background
+  whole program sessions with their `program`, freestanding sessions and children without one,
+  and display-only `socket` where stamped. No age filter or row cap remains in `program_rows`;
+  the unpaged inventory response has no conversation-page byte ceiling either.
+  Incremental reads stop at a page containing an unchanged `time.updated`; a full uncapped
+  enumeration every `universe_idle_scan_minutes` (10 by default) catches deletions and old members.
+  Universe activity is `max(time.updated, time.idle)` in ms; existing display-row clocks stay seconds.
+  Past 8 s the last answer is served at once while one background
   refresh (up to 120 s) runs; `observedAt` stays the original busy-read timestamp, never the cache's
   delivery time, so stale running state cannot look current. Only the very first read waits
-  (10 s). OpenCode down answers `status:"unavailable"` with the reason.
+  (10 s): it publishes the first source page and catches up old members in the background.
+  Neither backend waits on the other's cold read. OpenCode down answers `status:"unavailable"` with the reason.
 - `GET /api/opencode/activity` — no query; independent fast `active` session IDs, source `observedAt`
   (epoch seconds), and each active session's `runningCalls` plus `toolStatus`. One-second cache, single
   refresh in flight; cached replies disclose `refreshing`/`stale`, never reset the observation clock.
@@ -694,6 +718,11 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `POST /api/claude/rename` — exactly `schemaVersion` 1, `backend:"claude"`, canonical `uuid`,
   `name` (≤80 printable characters; empty forgets the chosen name); same-origin JSON; writes the
   display-only name store, never identity, Send or a process.
+- `GET /api/pins` — `{schemaVersion:1,pins:{key:{pinned_at:<epoch seconds>}}}` from the one
+  `SessionPins` store (settings `pins_path`); a missing file means empty. `POST /api/pins` takes
+  exactly `{schemaVersion:1,key,pinned:<Boolean>}`, same-origin JSON under rename's origin rules,
+  and returns the same envelope. Keys are `program:CORE` or `session:claude:cc-UUID`, its
+  `/agent-ID` subagent, or `session:opencode:ses_…`. A malformed key is 400. No cap or expiry.
 - `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
   control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
   same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a
@@ -901,8 +930,8 @@ it never sends, resumes or wakes a process, and keeps your draft. A sleeping/end
 Manager with reconnect authority also replaces the previous editor target when selected; only its
 later Send reconnects it. OpenCode Manager identity is its full `ses_` id plus the server-observed
 creation/folder witness. Actual root position, Manager agent and non-seat ownership decide authority,
-never a title or folder name. Managers are not cut off by the ordinary inventory's 45-day window;
-a saved full id can be revalidated directly after reload. Workers, Conductors and subagents remain
+never a title or folder name. The Manager chip picker is unaffected by the sidebar's view selector;
+a saved full id can always be revalidated directly after reload. Workers, Conductors and subagents remain
 read-only in the same viewer (including Programs → Read on the phone).
 
 **Send** goes directly through the guarded pane OpenCode routes. While the Manager is busy it is

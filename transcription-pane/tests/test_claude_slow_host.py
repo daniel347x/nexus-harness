@@ -162,14 +162,15 @@ class LivePollTests(unittest.TestCase):
     def test_live_poll_asks_the_host_for_live_records_and_still_filters_terminal_ones(self):
         host = seeded(SlowClock(), rows=2)
         reader = live.ClaudeFacade(ClaudeReader([]), CheckedClient(host))
-        for flag, sent in ((True, {'summary': True, 'live': True}), (False, {'summary': True})):
+        for flag, sent in ((True, [{'summary': True, 'live': True}]),
+                           (False, [{'summary': True, 'window_days': 7}, {'summary': True, 'window_days': 90}])):
             host.calls.clear()
             reader.sessions(live=flag)
-            self.assertEqual([p for m, p in host.calls if m == 'list'], [sent])
+            self.assertEqual([p for m, p in host.calls if m == 'list'], sent)
         # A host that ignores `live` (today's) answers its ended records too: the pane's rule still drops them.
         host.record.update(state='exited', owner='gone', exit_code=0)
         self.assertEqual(reader.sessions(live=True)['sessions'], [])
-        self.assertEqual(len(reader.sessions()['sessions']), 1)
+        self.assertEqual(len(reader.sessions(view='all')['sessions']), 1)
 
 
 class BatchedRawTests(unittest.TestCase):

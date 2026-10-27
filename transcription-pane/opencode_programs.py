@@ -1,10 +1,10 @@
 """OpenCode sessions for the sidebar's trees, and one session's glance (read-only, bounded).
 
 The pane lists the OpenCode sessions that belong to a program (Conductors, seats, helpers, workers and the subagent
-children under them), so a mixed program reads as one tree beside its Claude Code sessions, the freestanding quick
-workers and helpers a Manager starts with no program (stamped `quick`), which sit in the sidebar's quick-worker section
-beside the Claude ones, and ordinary genuine Managers (a root session on an actual Manager agent, never a title or
-folder). Warm forks and any other session are not listed. This module supplies glances (status, outcome, model, cost and
+children under them), so a mixed program reads as one tree beside its Claude Code sessions, and freestanding sessions
+with their children, including genuine Managers (a root session on an actual Manager agent, never a title or
+folder). The shared universe decides inclusion, without a second age filter or cap; parked warm forks are not working
+sessions and keep their existing exclusion. This module supplies glances (status, outcome, model, cost and
 the last few text messages); opencode_conversation supplies the full conversation rows separately.
 
 Every read goes through the pane server with OpenCode's Basic auth added here (never sent to the browser), with short
@@ -22,14 +22,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from universe import UniverseEvidence, session_key
+
 READ_LIMIT = 16 * 1024 * 1024        # one OpenCode response, bytes
 LIST_TIMEOUT = 10.0                  # seconds for the whole session list while nothing is cached yet
 REFRESH_TIMEOUT = 120.0              # a background refresh behind the served list may take this long
 GLANCE_TIMEOUT = 5.0
 CACHE_SECONDS = 8.0
-MAX_SESSIONS = 6000                  # read at most this many sessions from OpenCode
-MAX_ROWS = 2500                      # list at most this many sessions
-WINDOW_DAYS = 45                     # sessions created within this window
 SOCKET_LIMIT = 128                   # characters of a launch socket handle (display only), as on the Claude rows
 GLANCE_MESSAGES = 5
 GLANCE_TEXT = 1200                   # characters per glance message
@@ -258,25 +257,21 @@ def opencode_row(info, by_id) -> dict | None:
 #   id=opc-pane@program_rows,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Live OpenCode inclusion over opencode_row's one attribution/display builder: program rows and freestanding quick work plus genuine Managers and their joined subagents, preserving first-pass/join tie order; Managers bypass the unchanged 45-day horizon, busy is added here and the existing sort/MAX_ROWS stay here.,
+#   comment=Uncapped OpenCode rows through opencode_row's one attribution/display builder: preserve seed/join tie order, add the existing active-map busy fact and sort by creation; no age filter or universe rule lives here. Every nonparked session can be reached through Everything live.,
 # ]
 def program_rows(sessions: list, busy: set, now: float | None = None) -> list[dict]:
-    """Keep today's live inclusion, stable join order, 45-day window and row bound.
+    """Build every nonparked row with stable join order, busy and creation sort.
 
-    Attribution and display fields come only from opencode_row; busy is live-only.
-    Managers and their plain children retain their existing program-less rows.
+    Attribution/display come only from opencode_row; universe() alone decides the
+    view. ``now`` remains accepted for existing projection callers, not filtering.
     """
-    now = time.time() if now is None else now
-    horizon = now - WINDOW_DAYS * 86400
     by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)
              and SESSION_ID.fullmatch(s["id"])}
     attributed = {sid: opencode_row(s, by_id) for sid, s in by_id.items()}
     rows: dict[str, dict] = {}
     for sid, s in by_id.items():
         row = attributed[sid]
-        md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
-        if row is not None and row["kind"] != "subagent" and (
-                row.get("manager") or row.get("program") or _freestanding(md)):
+        if row is not None and row["kind"] != "subagent":
             rows[sid] = row
     # Preserve the old seed-then-join order, including stable ties on createdAt.
     grew = True
@@ -292,14 +287,26 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
             rows[sid] = row
             grew = True
     out = []
+    # An orphan/unattributed child is still a session, not a reason to hide it.
+    rows.update((sid, row) for sid, row in attributed.items() if row is not None and sid not in rows)
     for sid, row in rows.items():
-        created = row.get("createdAt")
-        if created is not None and created < horizon and row.get("manager") is not True:
-            continue                    # Managers stay listable: a saved identity is revalidated by its own id
         row['busy'] = sid in busy
         out.append(row)
     out.sort(key=lambda r: r.get("createdAt") or 0, reverse=True)
-    return out[:MAX_ROWS]
+    return out
+
+
+def opencode_evidence(rows):
+    """Normalize legacy display seconds to evidence ms; activity is max(updated, idle).
+
+    The raw OpenCode time.* values are ms. opencode_row's existing display fields
+    are seconds (shared with the browser/History); never guess their unit here.
+    """
+    return [{'key': 'opencode:' + row['id'], 'program': row.get('program'),
+             'parent_key': session_key(row.get('parentId') or row.get('parentSeat')),
+             'manager': row.get('manager') is True, 'live': row.get('busy') is True,
+             'last_at': max(row.get('updatedAt', 0), row.get('idleAt', 0)) * 1000}
+            for row in rows]
 
 
 # @beacon[
@@ -342,9 +349,9 @@ def _message_text(m: dict) -> str:
 
 
 class OpenCodePrograms:
-    """The pane server's one OpenCode reader for the sidebar: a short-lived cached list and per-session glances."""
+    """Independent incremental inventory, periodic full catch-up and per-session glances."""
 
-    def __init__(self, request=default_request, clock=time.time, spawn=None):
+    def __init__(self, request=default_request, clock=time.time, spawn=None, *, universe_state=None):
         self.request, self.clock = request, clock
         # Runs one background refresh; tests pass a synchronous one.
         self.spawn = spawn or (lambda work: threading.Thread(target=work, daemon=True,
@@ -352,6 +359,10 @@ class OpenCodePrograms:
         self.lock = threading.Lock()
         self.cached: tuple[float, dict] | None = None
         self.refreshing = False
+        self.universe = universe_state if universe_state is not None else UniverseEvidence()
+        self.sessions_by_id = {}
+        self.last_full_scan = None
+        self._last_list_full = False
         self.turn_cache: dict[str, tuple[float, dict]] = {}
         # The fast busy map lives beside, never inside, the 8 s/120 s inventory.
         self.activity_cond = threading.Condition()
@@ -361,8 +372,16 @@ class OpenCodePrograms:
         self.activity_attempted_at: float | None = None
         self.activity_last_error: str | None = None
 
-    def _list(self, limit: float = LIST_TIMEOUT) -> list:
-        sessions, cursor, deadline = [], None, time.monotonic() + limit
+    def _list(self, limit: float = LIST_TIMEOUT, *, full=False) -> list:
+        """Read newest-updated pages until an unchanged cached member is reached.
+
+        Cold reads publish their first page, then programs() starts uncapped full
+        enumeration in the background. A full read replaces the cache (including
+        deletions); incremental reads merge. No session or page count is a bound.
+        """
+        previous, fresh = self.sessions_by_id, {}
+        cursor, deadline = None, time.monotonic() + limit
+        self._last_list_full = False
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -372,10 +391,25 @@ class OpenCodePrograms:
             page = parsed.get("data") if isinstance(parsed, dict) else parsed
             if not isinstance(page, list):
                 raise Unavailable("OpenCode session list has an unexpected shape")
-            sessions.extend(page)
+            unchanged = False
+            for info in page:
+                if not isinstance(info, dict) or not isinstance(info.get('id'), str):
+                    continue
+                sid = info['id']
+                fresh[sid] = info
+                old = previous.get(sid)
+                before = old.get('time') if old and isinstance(old.get('time'), dict) else {}
+                after = info.get('time') if isinstance(info.get('time'), dict) else {}
+                if old is not None and before.get('updated') == after.get('updated'):
+                    unchanged = True
             cursor = ((parsed.get("cursor") or {}).get("next") if isinstance(parsed, dict) else None)
-            if not cursor or len(page) < 500 or len(sessions) >= MAX_SESSIONS:
-                return sessions[:MAX_SESSIONS]
+            if not cursor:
+                self.sessions_by_id = fresh
+                self._last_list_full = True
+                return list(fresh.values())
+            if not full and (not previous or unchanged):
+                self.sessions_by_id = {**previous, **fresh}
+                return list(self.sessions_by_id.values())
 
     def _active_map(self, timeout) -> dict:
         """OpenCode's busy sessions, strictly shaped: a malformed map is unavailable, never an empty (idle) one."""
@@ -388,19 +422,30 @@ class OpenCodePrograms:
     def _busy(self, timeout) -> set:
         return set(self._active_map(timeout))
 
-    def _read(self, limit: float) -> dict:
+    def _read(self, limit: float, *, full=False) -> dict:
         try:
-            sessions = self._list(limit)
+            sessions = self._list(limit, full=full)
             busy = self._busy(GLANCE_TIMEOUT)
+            rows = program_rows(sessions, busy)
+            evidence = opencode_evidence(rows)
+            self.universe.publish('opencode', evidence)
+            if self._last_list_full or self.last_full_scan is None:
+                activity = {}
+                for row in evidence:
+                    if row.get('program') and not row.get('manager'):
+                        core = row['program']
+                        activity[core] = max(activity.get(core, 0), row['last_at'])
+                self.universe.publish_idle('opencode', activity, self.clock() * 1000)
+                if self._last_list_full:
+                    self.last_full_scan = self.clock()
             return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
-                    "sessions": program_rows(sessions, busy, self.clock()), "read": len(sessions),
-                    "windowDays": WINDOW_DAYS, "observedAt": self.clock()}
+                    "sessions": rows, "read": len(sessions), "observedAt": self.clock()}
         except Unavailable as e:
             return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "error": str(e), "sessions": []}
 
-    def _refresh(self) -> None:
+    def _refresh(self, *, full=False) -> None:
         try:
-            result = self._read(REFRESH_TIMEOUT)
+            result = self._read(REFRESH_TIMEOUT, full=full)
             with self.lock:
                 self.cached = (self.clock(), result)
         finally:
@@ -411,15 +456,17 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/programs: server-side session list and busy map cached 8 s then served while one background refresh runs; observedAt remains the source busy-read time so cached running state cannot look newly current. Failures are unavailable, never empty success; Basic auth stays here.,
+    #   comment=GET /api/opencode/programs: project the ONE shared whole-unit universe over an independent cached inventory; newest-updated incremental refresh stops at unchanged members, uncapped full enumeration catches deletions/old members at the settings cadence, and a cold first page starts that catch-up without waiting. No-view stays all for the Manager picker; observedAt remains the source busy-read time.,
     # ]
-    def programs(self) -> dict:
+    def programs(self, view='all') -> dict:
+        """Read a page-local view; no query preserves the Manager picker's all scope."""
+        if view not in ('week', 'month', 'all'):
+            raise ValueError('view must be week, month or all')
         now = self.clock()
         with self.lock:
-            if self.cached and now - self.cached[0] < CACHE_SECONDS:
-                return self.cached[1]
             first = self.cached is None
-            start = not first and not self.refreshing
+            full = self.last_full_scan is None or now - self.last_full_scan >= self.universe.settings.universe_idle_scan_minutes * 60
+            start = not first and not self.refreshing and (full or now - self.cached[0] >= CACHE_SECONDS)
             if start:
                 self.refreshing = True
         if first:
@@ -427,11 +474,28 @@ class OpenCodePrograms:
             result = self._read(LIST_TIMEOUT)
             with self.lock:
                 self.cached = (self.clock(), result)
-            return result
+            # One page is enough to work. Old members and deletions arrive from
+            # the background enumeration, never from the other backend's read.
+            if self.last_full_scan is None:
+                with self.lock:
+                    start = not self.refreshing
+                    if start:
+                        self.refreshing = True
+                full = True
         if start:
-            self.spawn(self._refresh)
+            self.spawn(lambda: self._refresh(full=full))
         with self.lock:
-            return self.cached[1]
+            result = dict(self.cached[1])
+            result['refreshing'] = self.refreshing
+        window = (self.universe.settings.view_window_days if view == 'week' else
+                  self.universe.settings.view_wide_window_days if view == 'month' else None)
+        result['windowDays'] = window
+        if result.get('status') == 'complete':
+            evidence = opencode_evidence(result['sessions'])
+            units, assignment = self.universe.project(view, now * 1000, opencode=evidence)
+            result['sessions'] = [row for row in result['sessions']
+                                  if assignment['opencode:' + row['id']] in units]
+        return result
 
     # @beacon[
     #   id=opc-pane@OpenCodePrograms.activity,

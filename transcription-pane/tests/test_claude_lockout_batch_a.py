@@ -160,7 +160,8 @@ class FacadeFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.host = FleetHost(self.records())
-        self.facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
+        self.facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host,
+                                   clock=lambda: 5000.0)  # fixture launch stamps are 900–2200, not real 1970 history
 
     def tearDown(self):
         self.temp.cleanup()
@@ -401,7 +402,8 @@ class BatchAWireTests(unittest.TestCase):
                                host_record(LIVE, started_at=2000.0)])
         self.host.user(OLD, 'old human turn', 'old-user-1')
         self.host.assistant(OLD, 'old assistant reply', 'old-assistant-1')
-        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
+        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host,
+                                  clock=lambda: 5000.0)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_reader = self.reader
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)

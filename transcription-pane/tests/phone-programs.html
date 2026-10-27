@@ -93,6 +93,8 @@
             if(fixture.laterPageFails)return new Response('{}',{status:503});
             data=env({sessions:[quietBranch,quietLeaf,freeWorker,freeHelper,twin,history,runningChild],hasMore:false,status:'complete'});
           }else data=env({sessions:[manager,conductor,worker,helper,...fixture.extra],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
+        }else if(u.pathname==='/api/pins'){
+          data={schemaVersion:1,pins:{}};
         }else if(u.pathname==='/api/opencode/programs'){
           fixture.ocReads++;data=ocv({status:'complete',error:null,observedAt:Date.now()/1000,sessions:[ocHelper,ocFreeWorker,ocFreeHelper]});
         }else if(u.pathname==='/api/claude/turns'){
@@ -189,9 +191,10 @@
       !d.getElementById('history-events')&&!d.getElementById('history-target')&&!d.getElementById('subagents-list')&&
       typeof w.opcToolPreview?.preview==='function'&&typeof w.opcToolText?.size==='function');
 
+    const coldClaude=fx.requests.find(([url])=>url.startsWith('/api/claude/sessions'));
     check('the cold read asks for paginated host summaries, never native history, with the OpenCode list beside it and nothing selected',
       await until(()=>$('sessions-status').textContent.includes('host inventory')&&d.querySelector('.oc-item')&&$('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'))&&
-      fx.sessionPages.slice(0,2).join('|')==='|phone-programs-2'&&fx.requests[0][0]==='/api/claude/sessions?details=0&native=0'&&fx.requests[0][1]==='GET'&&fx.ocReads>=1&&
+      fx.sessionPages.slice(0,2).join('|')==='|phone-programs-2'&&coldClaude?.[0]==='/api/claude/sessions?details=0&native=0&view=week'&&coldClaude?.[1]==='GET'&&fx.ocReads>=1&&
       $('sessions-status').textContent.includes('stored native history loads on request (2 server pages)')&&
       $('sessions-filter-status').textContent==='12 shown · 12 listed · 11 in the whole inventory · OpenCode: 3 sessions'&&
       $('sessions-pinned').hidden&&$('sessions-notice').hidden);
@@ -547,7 +550,7 @@
       $('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'));
 
     await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
-    const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance']);
+    const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance','/api/pins']);
     check('every request the phone made was a read-only GET from the seven shared endpoints — no events, context, mailbox, send, rename, control, target or focus work',
       fx.requests.length>=6&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
       !fx.requests.some(([url])=>/events|context|mailbox|tool-selection|inspect|rename|send|control|reconnect|focus|launch/.test(url))&&

@@ -355,6 +355,45 @@ def list_view(records, params, now=None, answer=None):
 
 
 # @beacon[
+#   id=opc@program_activity,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Read-only activity by program core over the records the host already holds: its newest moment (ms) and whole-session count, bounded by since; no SQL, no decode, no copy, nothing capped or refused.,
+# ]
+def program_activity(records, params=None, now=None):
+    """``program_activity``'s answer: which program cores were active at or after ``since``.
+
+    ``records`` is :meth:`Store.cached_sessions` (``(sid, record, committed JSON)``): each record is read as the cache
+    holds it, never decoded or copied, so the answer costs one pass over what the host already has in memory and no
+    SQL. A record's program core is :func:`list_program` (no core: skipped) and its newest moment
+    :func:`list_recency` (epoch seconds, converted to whole milliseconds). A program's ``last_at`` is the newest
+    moment of any of its sessions and ``sessions`` counts every member, whatever its age; the answer holds one row
+    per program whose ``last_at`` is at or after ``since`` (epoch milliseconds), most recent first, ties by core. A
+    program with no known moment supplies no activity evidence and is not answered (liveness is a separate read).
+    ``since`` absent or malformed is ``0`` (every program with a moment);
+    no parameter is ever refused. ``as_of`` is this answer's own moment, in milliseconds."""
+    params = params if isinstance(params, dict) else {}
+    since = params.get('since')
+    if not (type(since) in (int, float) and math.isfinite(since)):
+        since = 0
+    programs = {}
+    for _sid, record, _text in records:
+        core = list_program(record)
+        if core is None:
+            continue
+        row = programs.setdefault(core, {'core': core, 'last_at': None, 'sessions': 0})
+        row['sessions'] += 1
+        stamp = list_recency(record)
+        if stamp is not None:
+            last_at = int(stamp * 1000)
+            if row['last_at'] is None or last_at > row['last_at']:
+                row['last_at'] = last_at
+    kept = [row for row in programs.values() if row['last_at'] is not None and row['last_at'] >= since]
+    kept.sort(key=lambda row: (-row['last_at'], row['core']))
+    return {'programs': kept, 'as_of': int((time.time() if now is None else now) * 1000)}
+
+
+# @beacon[
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
@@ -2844,7 +2883,8 @@ class Host:
             from .collection import NATIVE_PROOF
             return {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
-                     'implemented': ['launch', 'send', 'steer', 'receipt', 'state', 'list', 'replay', 'subscribe',
+                     'implemented': ['launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
+                         'replay', 'subscribe',
                          'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
                          'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
@@ -2955,6 +2995,10 @@ class Host:
                 row = self.store.fresh(*stored[key])
                 return {**row, 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(key, row)}
             return list_view(list(chosen.values()), params, now=self.supervisor.clock(), answer=answer)
+        if method == 'program_activity':
+            # Wave-1 ruling R5, its own branch beside `list`'s: one pass over the records the host already holds
+            # (`Store.cached_sessions`: no SQL, no decode, no copy). Nothing is capped, expired or refused.
+            return program_activity(self.store.cached_sessions(), params, now=self.supervisor.clock())
         if method in ('send', 'steer'):
             session = self.session(params.pop('execution_id'), params.pop('generation'))
             if 'steer' in params:

@@ -23,6 +23,7 @@
       window.fetch=async url=>{if(String(url).startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]})); // its own channel
       fixture.requests.push(url);let data;
         if(url.startsWith('/api/claude/sessions'))data=env({sessions:[fixture.session],hasMore:false,status:'complete'});
+        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/events'))data=fixture.queue?.length?fixture.queue.shift():fixture.data;
         else if(url==='/api/tool-selection')data=env({epoch:'mail',revision:1,selection:null});
         else throw Error('No live IO: '+url);return new Response(JSON.stringify(data));};
@@ -104,7 +105,7 @@
     const big='# Large reply\n\n'+('Long plain Unicode 🌈 café line.\n'.repeat(8000))+'\n\n'+fixture;
     const t=performance.now();api.reconcile([f.event(500,big)],'delta','epoch');timings.largeMessageMs=Math.round(performance.now()-t);
     check('large >200K final body renders table/code and full tail without a crop',big.length>200000&&api.state.rows.get('r500').prose.textContent.includes('LAST-MARKDOWN-TAIL')&&!!api.state.rows.get('r500').prose.querySelector('table'));
-    check('no additional tool/body/send/control requests or script errors',f.errors.length===0&&f.requests.every(u=>u.startsWith('/api/claude/sessions')||u.startsWith('/api/claude/events')||u==='/api/tool-selection')&&!w.bad);
+    check('no additional tool/body/send/control requests or script errors',f.errors.length===0&&f.requests.every(u=>u.startsWith('/api/claude/sessions')||u.startsWith('/api/claude/events')||u==='/api/tool-selection'||u==='/api/pins')&&!w.bad);
   } catch(e){checks.push({name:e.stack||e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,timings},null,2);
   document.body.dataset.testPassed=String(checks.every(x=>x.passed));
