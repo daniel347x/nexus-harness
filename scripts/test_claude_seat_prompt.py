@@ -60,7 +60,7 @@ def test_native_mechanics_replace_the_opencode_ones(compose, agent):
     text = compose(agent, strict=True)["text"]
     for native in ("mcp__workflowy__node", "mcp__context__context_status", "run_in_background: true",
                    "Never `cmd &`", "Grep tool", "Read returns at most 2,000 lines", sp.OC_SEAT,
-                   "WebFetch and WebSearch", "no Agent tool", "`cc-…` id"):
+                   "WebFetch and WebSearch", "no Agent tool", "`cc-…` id", sp.ROOT_SEARCH_ENFORCEMENT):
         assert native in text, native
     for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
                           "plugin-provided", "OpenCode's own", "`read` returns", "`read` tool",
@@ -164,7 +164,7 @@ def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules
                  "a steer reaches a busy Claude\n  session at its next tool step", f"bash {sp.OC_SEAT} dispatch --agent ‹cast agent›",
                  "the same command with `--lead`", "A Claude agent's lead seat is always fresh",
                  f"bash {sp.OC_SEAT} resume ‹id›", "a new flat leg, or the same interrupted piece",
-                 "execution: {backend: claude"):
+                 "execution: {backend: claude", sp.ROOT_SEARCH_ENFORCEMENT):
         assert rule in text, rule
     for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
                           "plugin-provided", "OpenCode's own", "Watch your fill with the context_status tool",

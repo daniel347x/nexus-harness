@@ -59,6 +59,15 @@ instructions below were written for OpenCode; the runtime section at the end of 
 them, and where the two differ, the runtime section wins.
 """
 
+ROOT_SEARCH_ENFORCEMENT = """\
+- **Root searches:** the host refuses a root search it is certain of, before anything runs: a
+  whole-tree walk (`grep -r`, `find`, `ls -R`, `du`, `tree`, `rg -u` …) from a repository root or
+  above, `cd repo && … grep -r … .` included, or a Grep, Glob or `rg` across the repositories under a
+  folder above them (`__repos`, `$HOME`); its message names the subfolders to search instead. What it
+  cannot be sure of passes, so the rule is still yours to keep."""
+"""What the Claude host's root-search guard enforces (docs/root-search-guard.md): one runtime bullet in every
+Claude seat's prompt (manager.py words it for the Manager)."""
+
 _SEAT_TOOLS_BASH_WAIT = """\
 - **Tools:** Bash, Read, Edit, Write, Grep, Glob, WebFetch, WebSearch and TaskStop, plus MCP
   tools. The Workflowy tools your instructions write as `node(…)`, `anchor(…)`, `glimpse(…)`,
@@ -71,6 +80,7 @@ _SEAT_TOOLS_BASH_WAIT = """\
 - **Bash:** paths are WSL paths (`/mnt/e/…`). There is no working-directory parameter: put
   `cd /absolute/path && …` in the same command. Give every command that may run long an explicit
   `timeout`.
+""" + ROOT_SEARCH_ENFORCEMENT + """
 - **Waiting on a script:** one `oc_seat.sh wait … --max 540` fits a foreground Bash call with
   `timeout: 600000`. To wait on several sessions at once, run each `wait` with Bash
   `run_in_background: true`; its completion notification wakes you, with the path of its output.
@@ -285,6 +295,7 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
 - **Bash:** paths are WSL paths (`/mnt/e/…`). There is no working-directory parameter: put
   `cd /absolute/path && …` in the same command. Give every command that may run long an explicit
   `timeout`; one call runs at most an hour (`timeout: 3600000`).
+{ROOT_SEARCH_ENFORCEMENT}
 - **Every worker is started by a script, never a subagent.** No in-harness subagent of any kind is
   ever used inside a program. Wherever anything you read says to dispatch a worker with OpenCode's
   `subagent` tool, or to resume one by passing its session id back to it, that route does not exist

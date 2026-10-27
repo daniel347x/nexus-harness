@@ -19,12 +19,41 @@ from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_p
 from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, user_origin
 from .settlement import RECONNECT_POLICY, native_turn_over
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page
+from .root_search import judge as judge_root_search
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
 KNOWN_TYPES = {'user', 'assistant', 'result', 'system', 'stream_event', 'control_request',
                'control_response', 'control_cancel_request', 'command_lifecycle',
                'rate_limit_event', 'tool_progress', 'tool_use_summary', 'auth_status'}
+ROOT_SEARCH_HOOK = 'root-search-guard'
+INITIALIZE_HOOKS = {'PreToolUse': [{'matcher': 'Bash|Grep|Glob', 'hookCallbackIds': [ROOT_SEARCH_HOOK],
+                                    'timeout': 30}]}
+"""The host's own SDK hook, registered by every launch's initialize: Claude Code then sends every Bash, Grep
+and Glob call (auto-approved ones included) as a hook_callback with the folder its shell stands in, before
+any permission check (NativeSession.hook_callback, docs/root-search-guard.md). A later initialize without
+`hooks` (the collector's readback) keeps it; one with `hooks` replaces it. Callback hooks are not settings:
+the effective-settings readback carries none. The host answers at once, so nothing waits on it; a host that
+stopped answering for `timeout` (30 s) would make each such call fail with Claude Code's "PreToolUse hook did
+not respond before its timeout" error (the call does not run; the turn goes on). Nothing hangs either way.
+NativeSession.root_search_witness checks on every generation that the hook is really called."""
+WITNESSED_TOOLS = ('Bash', 'Grep', 'Glob')
+GLOB_IGNORE_ENV = 'CLAUDE_CODE_GLOB_NO_IGNORE'  # 'false' in a generation's settings env: its Glob honours .gitignore
+ROOT_SEARCH_FLAGS = {
+    'missing_callback': 'the root-search hook was not called on Claude Code {version}: a {tool} call ran unseen by '
+                        'the guard, so searches Claude Code approves itself are unguarded. Nothing was refused; tell Dan',
+    'cwd_missing': 'the root-search hook got no folder (cwd) on Claude Code {version}, so relative searches are not '
+                   'judged. Nothing was refused; tell Dan',
+    'deny_ignored': "the root-search hook's deny was ignored on Claude Code {version}: a refused {tool} call ran "
+                    'anyway. Tell Dan',
+}
+"""What each witness flag tells its reader (incident detail `reason`, which `oc_seat wait` prints)."""
+
+
+def fresh_root_search_witness(generation):
+    """A generation's root-search hook witness before its first Bash/Grep/Glob call (NativeSession.root_search_witness)."""
+    return {'generation': generation, 'seen_answering': False, 'answered': 0, 'denied': 0, 'results_checked': 0,
+            **{name: 0 for name in ROOT_SEARCH_FLAGS}, 'flags': {}}
 
 
 def native_id(value):
@@ -305,6 +334,13 @@ class NativeSession:
         self.tasks = []
         self.pending = set(record.get('pending_message_uuids', []))
         self.background_inputs = {}  # bounded tool-use correlation only; background_tasks owns task membership
+        # Root-search guard: main-thread Bash calls between their tool_use and tool_result (any of them may
+        # still move the shell's folder), the tool uses the PreToolUse hook already answered (deny | no_opinion,
+        # bounded), and for the witness the main-thread Bash/Grep/Glob calls awaiting their tool_result.
+        self.bash_in_flight = set()
+        self.bash_done = set()  # this turn's finished ones, so a late assistant frame never re-opens one
+        self.root_search_hooked = {}
+        self.root_search_calls = {}
         self.infrastructure_error = None
         # While storage fails: bytes read and not retained, inputs never written, and whether the stdout parser
         # lost its place (clear_infrastructure_error journals all three and resyncs the parser).
@@ -691,11 +727,23 @@ class NativeSession:
             self.event('protocol_attention', {'frame_cursor': cursor, 'error': type(error).__name__})
             self.update(protocol_attention=True)
 
+    def track_tool_use(self, block):
+        """One main-thread tool_use (stream start or assistant frame): a Bash may move the shell until its result,
+        and every Bash/Grep/Glob call's result is checked against the root-search hook's answers (bounded)."""
+        tool_id, name = block.get('id'), block.get('name')
+        if not isinstance(tool_id, str) or name not in WITNESSED_TOOLS or tool_id in self.bash_done:
+            return
+        if name == 'Bash':
+            self.bash_in_flight.add(tool_id)
+        self.root_search_calls[tool_id] = name
+        if len(self.root_search_calls) > 256:
+            self.root_search_calls.pop(next(iter(self.root_search_calls)))
+
     # @beacon[
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Projects exact primary turn and task/run lifecycles while isolating Agent scopes; retains observation terminal evidence independently of registry removal, and never equates waiter exit with watched-worker completion.,
+    #   comment=Projects exact primary turn and task/run lifecycles while isolating Agent scopes; retains observation terminal evidence independently of registry removal, and never equates waiter exit with watched-worker completion. Tracks main-thread Bash calls between tool_use and tool_result for the root-search hook, and checks every main-thread Bash/Grep/Glob result against the hook's answers (root_search_witness).,
     # ]
     def project(self, event, text, cursor):
         typ = event.get('type')
@@ -725,6 +773,9 @@ class NativeSession:
             self.update(primary_turn_open=True, primary_turn_cursor=cursor, native_wake_pending=False)
         elif typ == 'result':
             self.update(primary_turn_open=False, primary_turn_cursor=cursor, native_wake_pending=False)
+            self.bash_in_flight.clear()
+            self.bash_done.clear()
+            self.root_search_calls.clear()
         if typ == 'system' and event.get('subtype') == 'session_state_changed':
             state = event.get('state')
             if state not in ('idle', 'running', 'requires_action'):
@@ -746,6 +797,9 @@ class NativeSession:
             self.context_revision += 1
         if typ == 'stream_event' and not event.get('parent_tool_use_id'):
             stream = event.get('event') or {}
+            block = stream.get('content_block') or {}
+            if stream.get('type') == 'content_block_start' and block.get('type') == 'tool_use':
+                self.track_tool_use(block)
             if stream.get('type') == 'message_start':
                 message = stream.get('message') or {}
                 self.context_stream = {'usage': dict(message.get('usage') or {}),
@@ -932,6 +986,7 @@ class NativeSession:
             for block in message.get('content') or []:
                 if not isinstance(block, dict) or block.get('type') != 'tool_use':
                     continue
+                self.track_tool_use(block)
                 tool_input = block.get('input')
                 if not isinstance(tool_input, dict) or tool_input.get('run_in_background') is not True:
                     continue
@@ -1087,6 +1142,20 @@ class NativeSession:
             blocks = event.get('message', {}).get('content', [])
             if isinstance(blocks, list):
                 for block in blocks:
+                     if (isinstance(block, dict) and block.get('type') == 'tool_result'
+                             and block.get('tool_use_id') in self.bash_in_flight):
+                        self.bash_in_flight.discard(block['tool_use_id'])
+                        self.bash_done.add(block['tool_use_id'])
+                     if (isinstance(block, dict) and block.get('type') == 'tool_result'
+                             and block.get('tool_use_id') in self.root_search_calls):
+                        tool = self.root_search_calls.pop(block['tool_use_id'])
+                        answer = self.root_search_hooked.pop(block['tool_use_id'], None)
+                        # Only a call that ran says anything: an error result may be a validation failure
+                        # (no hook runs then), an interrupt, a refusal or the hook's own timeout.
+                        condition = (None if block.get('is_error') else 'missing_callback' if answer is None
+                                     else 'deny_ignored' if answer == 'deny' else None)
+                        self.root_search_witness(cursor, checked=True, condition=condition, tool=tool,
+                                                 tool_use_id=block['tool_use_id'])
                      if isinstance(block, dict) and block.get('type') == 'tool_result' and block.get('is_error'):
                         self.host.supervisor.incident(self.record, 'tool_error_receipt', source_cursor=cursor,
                             mids=sorted(self.pending), detail={'tool_use_id': block.get('tool_use_id'),
@@ -1110,8 +1179,16 @@ class NativeSession:
             self.host.supervisor.incident(self.record, 'execution_model_mismatch', 'escalate', cursor,
                 sorted(self.pending), {'expected_applied_model': expected, 'execution_model': model}, True)
 
+    # @beacon[
+    #   id=opc@NativeSession.permission,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Answers every native can_use_tool at once, journaled in the permissions table: allow with the input's exact lexical JSON, or deny with a message for a root search (root_search.judge, with the folder unknown: a request carries none) the PreToolUse hook did not already judge. Hook callbacks go to hook_callback; duplicate request IDs replay the cached decision; other control requests escalate.,
+    # ]
     def permission(self, event, text, cursor):
         request = event.get('request', {})
+        if request.get('subtype') == 'hook_callback':
+            return self.hook_callback(event, text, cursor)
         rid = event.get('request_id')
         self.reset_settlement()
         pending = dict(self.record.get('pending_native_requests') or {})
@@ -1119,10 +1196,19 @@ class NativeSession:
             # A subagent's own tool permission (native agent_id) is not the Manager's turn.
             **({'agent_id': request['agent_id']} if isinstance(request.get('agent_id'), str) else {})}
         self.update(pending_native_requests=pending)
+        # A root search (docs/root-search-guard.md) is refused; the check allows on any doubt. A call the
+        # PreToolUse hook judged (with the folder Claude Code reported) is not judged again here. A request
+        # carries no folder and the shell may have moved since launch, so the folder is unknown: a relative
+        # or missing Grep/Glob path is never judged against the launch folder.
+        refusal = (judge_root_search(request.get('tool_name'), request.get('input'), None,
+                                     glob_honours_gitignore=self.record.get('glob_honours_gitignore') is True)
+                   if request.get('subtype') == 'can_use_tool'
+                   and request.get('tool_use_id') not in self.root_search_hooked else None)
+        behavior = 'deny' if refusal else 'allow'
         self.host.supervisor.incident(self.record, 'permission_request', source_cursor=cursor,
             mids=sorted(self.pending), detail={'request_id': rid, 'request_raw': member_raw(text, 'request'),
                 'tool_name': request.get('tool_name'), 'tool_use_id': request.get('tool_use_id'),
-                'behavior': 'allow' if request.get('subtype') == 'can_use_tool' else 'not_automatically_answered'})
+                'behavior': behavior if request.get('subtype') == 'can_use_tool' else 'not_automatically_answered'})
         if request.get('subtype') != 'can_use_tool' or not isinstance(rid, str):
             self.event('unsupported_control_request', {'frame_cursor': cursor,
                        'request_id': rid, 'subtype': request.get('subtype')})
@@ -1141,11 +1227,15 @@ class NativeSession:
         # No float roundtrip: input's exact lexical JSON is transplanted into updatedInput.
         input_present = 'input' in request
         input_raw = member_raw(text, 'request', 'input') if input_present else None
-        response_raw = ('{"type":"control_response","response":{"subtype":"success",'
-            '"request_id":' + json.dumps(rid) + ',"response":{"behavior":"allow",'
-            '"updatedInput":' + input_raw + '}}}') if input_present else (
-            '{"type":"control_response","response":{"subtype":"success","request_id":' +
-            json.dumps(rid) + ',"response":{"behavior":"allow"}}}')
+        if refusal:
+            response_raw = ('{"type":"control_response","response":{"subtype":"success","request_id":' +
+                json.dumps(rid) + ',"response":{"behavior":"deny","message":' + json.dumps(refusal.message) + '}}}')
+        else:
+            response_raw = ('{"type":"control_response","response":{"subtype":"success",'
+                '"request_id":' + json.dumps(rid) + ',"response":{"behavior":"allow",'
+                '"updatedInput":' + input_raw + '}}}') if input_present else (
+                '{"type":"control_response","response":{"subtype":"success","request_id":' +
+                json.dumps(rid) + ',"response":{"behavior":"allow"}}}')
         body = {'request_id': rid, 'request_cursor': cursor,
                 'decision_generation': self.generation,
                 'request_raw': member_raw(text, 'request'), 'input_raw': input_raw,
@@ -1155,16 +1245,126 @@ class NativeSession:
                                   if key not in ('input', 'subtype', 'tool_name', 'tool_use_id')},
                 'reason': 'unknown' if not any(key not in ('input', 'subtype', 'tool_name', 'tool_use_id')
                                              for key in request) else 'native fields retained',
-                'behavior': 'allow', 'response_raw': response_raw}
+                'behavior': behavior, 'response_raw': response_raw,
+                **({'root_search': refusal.record()} if refusal else {})}
         self.store.permission(self.sid, self.generation, rid, body)
         if not input_present:
             self.event('permission_input_absent', {'request_id': rid, 'frame_cursor': cursor,
                        'behavior': 'allow', 'updated_input': 'omitted; no original input supplied'})
             self.update(protocol_attention=True)
-        self.event('permission_decision', {'request_id': rid, 'behavior': 'allow',
+        self.event('permission_decision', {'request_id': rid, 'behavior': behavior,
                     'tool_name': body['tool_name'], 'tool_use_id': body['tool_use_id'],
-                    'request_cursor': cursor, 'reason': body['reason']})
+                    'request_cursor': cursor, 'reason': body['reason'],
+                    **({'root_search': refusal.record()} if refusal else {})})
         self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
+
+    # @beacon[
+    #   id=opc@NativeSession.hook_callback,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Answers every native hook_callback at once (the PreToolUse hook the host registers at initialize, so every Bash/Grep/Glob call reaches it, auto-approved ones included): denies a root search with its message, judged from the folder Claude Code reports (unknown while another main-thread Bash runs); anything else gets no opinion. Journaled with the permissions; duplicate request IDs replay. Each answer feeds the generation's witness; a judged callback with no folder is flagged.,
+    # ]
+    def hook_callback(self, event, text, cursor):
+        request = event.get('request', {})
+        rid = event.get('request_id')
+        hook_input = request.get('input') if isinstance(request.get('input'), dict) else {}
+        self.reset_settlement()
+        pending = dict(self.record.get('pending_native_requests') or {})
+        pending[rid or 'unknown'] = {'subtype': 'hook_callback', 'cursor': cursor,
+            **({'agent_id': hook_input['agent_id']} if isinstance(hook_input.get('agent_id'), str) else {})}
+        self.update(pending_native_requests=pending)
+        if not isinstance(rid, str):
+            self.event('unsupported_control_request', {'frame_cursor': cursor, 'request_id': rid,
+                       'subtype': 'hook_callback'})
+            self.update(protocol_attention=True)
+            self.host.supervisor.incident(self.record, 'unsupported_control_request', 'escalate', cursor,
+                sorted(self.pending), {'request_id': rid, 'subtype': 'hook_callback'}, True)
+            return
+        previous = self.store.permission(self.sid, self.generation, rid)
+        if previous:
+            self.event('permission_duplicate', {'request_id': rid, 'frame_cursor': cursor,
+                       'original_cursor': previous['request_cursor'],
+                       'changed_request': previous['request_raw'] != member_raw(text, 'request')})
+            self.enqueue(previous['response_raw'].encode('utf-8') + b'\n', 'permission',
+                         {'request_id': rid, 'duplicate': True})
+            return
+        tool_use_id = request.get('tool_use_id') or hook_input.get('tool_use_id')
+        refusal = cwd = None
+        judged = (request.get('callback_id') == ROOT_SEARCH_HOOK
+                  and hook_input.get('hook_event_name') == 'PreToolUse')
+        others_running = bool(self.bash_in_flight - {tool_use_id})
+        if judged:
+            # Claude Code reports the folder its shell stands in. Another main-thread Bash still running may
+            # move it before this call starts, so the folder is known only while none is (docs/root-search-guard.md).
+            cwd = hook_input.get('cwd') if isinstance(hook_input.get('cwd'), str) else None
+            if others_running:
+                cwd = None
+            refusal = judge_root_search(hook_input.get('tool_name'), hook_input.get('tool_input'), cwd, shell_cwd=cwd,
+                                        glob_honours_gitignore=self.record.get('glob_honours_gitignore') is True)
+        behavior = 'deny' if refusal else 'no_opinion'
+        if judged and isinstance(tool_use_id, str):
+            self.root_search_hooked[tool_use_id] = behavior
+            if len(self.root_search_hooked) > 1024:
+                self.root_search_hooked.pop(next(iter(self.root_search_hooked)))
+        answer = ({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                          'permissionDecisionReason': refusal.message}} if refusal else {})
+        response_raw = ('{"type":"control_response","response":{"subtype":"success","request_id":' +
+                        json.dumps(rid) + ',"response":' + json.dumps(answer) + '}}')
+        body = {'request_id': rid, 'request_cursor': cursor, 'decision_generation': self.generation,
+                'request_raw': member_raw(text, 'request'), 'kind': 'hook_callback',
+                'callback_id': request.get('callback_id'), 'tool_name': hook_input.get('tool_name'),
+                'tool_use_id': tool_use_id, 'hook_cwd': hook_input.get('cwd'), 'cwd_known': cwd is not None,
+                'behavior': behavior, 'response_raw': response_raw,
+                **({'root_search': refusal.record()} if refusal else {})}
+        self.store.permission(self.sid, self.generation, rid, body)
+        self.event('hook_decision', {'request_id': rid, 'behavior': behavior, 'callback_id': body['callback_id'],
+                   'tool_name': body['tool_name'], 'tool_use_id': tool_use_id, 'request_cursor': cursor,
+                   'cwd_known': body['cwd_known'], **({'root_search': refusal.record()} if refusal else {})})
+        if not judged:
+            self.event('hook_callback_unknown', {'request_id': rid, 'frame_cursor': cursor,
+                       'callback_id': request.get('callback_id')})
+        else:
+            self.root_search_witness(cursor, answered=behavior, tool=hook_input.get('tool_name'),
+                                     tool_use_id=tool_use_id, condition='cwd_missing' if (
+                                         not isinstance(hook_input.get('cwd'), str) and not others_running) else None)
+        self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
+
+    # @beacon[
+    #   id=opc@NativeSession.root_search_witness,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=The root-search hook's witness on this generation (record root_search_hook, so state and host health show it): counts hook answers and checked main-thread Bash/Grep/Glob results, and flags a missing callback, a callback with no folder, or an ignored deny once per generation as a root_search_hook escalation naming the Claude Code version. Never refuses or delays anything.,
+    # ]
+    def root_search_witness(self, cursor, *, answered=None, checked=False, condition=None, tool=None,
+                            tool_use_id=None):
+        """Record one hook answer (`answered`: deny | no_opinion) or one checked main-thread result, and flag
+        `condition` (a ROOT_SEARCH_FLAGS key) the first time it occurs on this generation
+        (docs/root-search-guard.md, "Is it still working?")."""
+        witness = dict(self.record.get('root_search_hook') or {})
+        if witness.get('generation') != self.generation:
+            witness = fresh_root_search_witness(self.generation)
+        if answered:
+            witness.update(seen_answering=True, answered=witness['answered'] + 1,
+                           denied=witness['denied'] + (answered == 'deny'))
+        if checked:
+            witness['results_checked'] += 1
+        version = self.record.get('native_cli_version') or 'unknown'
+        witness['claude_code_version'] = version
+        if condition:
+            witness[condition] += 1
+            if condition not in witness['flags']:
+                # Durable and addressed (Dan for a Manager, else the owning Conductor), never a refusal, a Send
+                # hold or a recovery block: no input is named.
+                incident = self.host.supervisor.incident(self.record, 'root_search_hook', 'escalate', cursor,
+                    detail={'condition': condition, 'claude_code_version': version, 'tool_name': tool,
+                            'tool_use_id': tool_use_id,
+                            'reason': ROOT_SEARCH_FLAGS[condition].format(version=version, tool=tool or 'tool'),
+                            'check': 'docs/root-search-guard.md, "Is it still working?"'},
+                    attention=True, key=f'root-search-hook-{self.generation}-{condition}')
+                witness['flags'] = {**witness['flags'], condition: incident['incident_id']}
+                self.event('root_search_hook_flag', {'condition': condition, 'claude_code_version': version,
+                           'tool_name': tool, 'tool_use_id': tool_use_id, 'frame_cursor': cursor})
+        self.update(root_search_hook=witness)
 
     async def stderr(self):
         while True:
@@ -1805,7 +2005,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; one immutable selected account feeds auth preflight and launch and stamps every generation, while resumes/forks preserve stored prompt/config/cwd. fork_self_binding admits a Manager base for its own worker fork (fork_base).,
+    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; one immutable selected account feeds auth preflight and launch and stamps every generation, while resumes/forks preserve stored prompt/config/cwd. fork_self_binding admits a Manager base for its own worker fork (fork_base). Every generation's initialize registers the root-search PreToolUse hook (INITIALIZE_HOOKS) and starts its witness (root_search_hook).,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -1980,7 +2180,12 @@ class Host:
                     'recovery_attempt_failed': (old or {}).get('recovery_attempt_failed', False),
                     'prompt_sha256': hashlib.sha256(system_prompt.encode()).hexdigest(),
                     'native_transcript_path_expected': str(Path.home() / '.claude/projects' /
-                         re.sub(r'[^a-zA-Z0-9]', '-', cwd) / (sid + '.jsonl'))}
+                         re.sub(r'[^a-zA-Z0-9]', '-', cwd) / (sid + '.jsonl')),
+                    # Whether this generation's Glob honours .gitignore (its settings env says
+                    # CLAUDE_CODE_GLOB_NO_IGNORE=false: launch.FORCED_PROFILE_ENV on a fresh launch; a resume
+                    # keeps its stored profile, which may predate it). The root-search guard reads it.
+                    'glob_honours_gitignore': ((spec.get('profile') or {}).get('env') or {}).get(
+                        GLOB_IGNORE_ENV) == 'false'}
                 self.store.put('sessions', sid, record)
                 self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
                 process = await asyncio.create_subprocess_exec(*spec['argv'], cwd=cwd, env=spec['env'],
@@ -1992,7 +2197,8 @@ class Host:
                 session.update()
                 session.event('process_started', {'pid': process.pid, 'process_witness': record['process_witness']})
                 session.start()
-                record['initialize_request_id'] = session.control('initialize', {'hooks': {}})['request_id']
+                record['root_search_hook'] = fresh_root_search_witness(record['generation'])
+                record['initialize_request_id'] = session.control('initialize', {'hooks': INITIALIZE_HOOKS})['request_id']
                 session.update()
                 return record
             except BaseException as error:
@@ -2289,6 +2495,30 @@ class Host:
             raise ValueError('unknown exact execution ID')
         # Readers (the pane) apply exactly this host's reconnect rule, never a guessed one.
         return {**record, 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid)}
+
+    def root_search_health(self):
+        """The root-search hook witness across live generations, by Claude Code version: after an update, one
+        health read answers "is the guard working on this version?" (docs/root-search-guard.md)."""
+        versions, flagged = {}, {}
+        for sid, session in self.sessions.items():
+            witness = session.record.get('root_search_hook') or {}
+            if witness.get('generation') != session.generation:
+                continue
+            row = versions.setdefault(session.record.get('native_cli_version') or 'unknown',
+                                      {'generations': 0, 'seen_answering': 0, 'results_checked': 0, 'flagged': 0})
+            row['generations'] += 1
+            row['seen_answering'] += bool(witness.get('seen_answering'))
+            row['results_checked'] += witness.get('results_checked') or 0
+            if witness.get('flags'):
+                row['flagged'] += 1
+                flagged['cc-' + sid] = sorted(witness['flags'])
+        try:
+            from .root_search import default_env
+            extra_roots = default_env().extra_roots
+        except Exception as error:
+            extra_roots = f'unreadable: {type(error).__name__}'
+        return {'matcher': INITIALIZE_HOOKS['PreToolUse'][0]['matcher'], 'by_claude_code_version': versions,
+                'flagged': flagged, 'extra_roots': extra_roots}
 
     def attention_fields(self, sid):
         """Current supervision and read-only five-hour notice metadata, never session settlement holds."""
@@ -2616,6 +2846,8 @@ class Host:
                     'last_supervision_error': self.last_supervision_error,
                     'supervision_attention': {'cc-' + sid: self.supervisor.attention_for(sid)
                                               for sid in sorted({key for key, _ in self.supervisor.attention})},
+                    # Is the root-search hook really called on the running Claude Code version(s)?
+                    'root_search_hook': self.root_search_health(),
                     'pane_activation': 'operator-only; host health is not whole-result or ergonomic proof',
                     # Dan's ruling D2 ([ap:0OP1FK]): every role measures context as the Manager does
                     # (the previous completed model call, OpenCode's own context_status basis). Exact
