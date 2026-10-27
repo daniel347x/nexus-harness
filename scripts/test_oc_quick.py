@@ -165,13 +165,14 @@ class LaunchOrder(unittest.TestCase):
     CONDUCTOR = "cc-12345678-1234-1234-1234-123456789abc"
     MSGS = [{"type": "user", "id": "u1"}, {"type": "assistant", "id": "a1"}]
 
-    def launch(self, route: str) -> tuple[list[str], str, int]:
+    def launch(self, route: str, title: str = "t") -> tuple[list[str], str, int]:
         events, notes = [], []
 
         async def check(a, job_text):
             return {"parent": {"uuid": "a4601724-2b0f-4806-b976-e36e3580b081"}, "board": None, "maps": []}
 
         async def create_home(a, job_text):
+            self.assertEqual(a.title, title)
             events.append("home")
             return "[ap:ROOT01]", "root-uuid", "[ap:JOB001]"
 
@@ -181,17 +182,19 @@ class LaunchOrder(unittest.TestCase):
             return False
 
         def worker(**kw):
+            self.assertEqual(kw["title"], title)
             events.append("worker")
             return "ses_worker"
 
         def conductor(cmd, **kw):
+            self.assertEqual(cmd[cmd.index("--name") + 1], f"⚡ {title}")
             events.append("conductor")
             return argparse.Namespace(returncode=0, stdout=f"sid: {self.CONDUCTOR}\n", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp) / "job.md"
             job.write_text("## Task\nthree rows instead of two\n", encoding="utf-8")
-            argv = ["oc_quick.py", "--parent", "[ap:DOCK01]", "--title", "t", "--job", str(job), "--route", route,
+            argv = ["oc_quick.py", "--parent", "[ap:DOCK01]", "--title", title, "--job", str(job), "--route", route,
                     "--authority", AUTH, "--board", ""] + (["--fork-from", "ses_mgr"] if route == "fork" else [])
             with patch.object(sys, "argv", argv), patch.object(oc_quick, "check_runtimes"), \
                  patch.object(oc_quick, "check", check), patch.object(oc_quick, "create_home", create_home), \
@@ -222,6 +225,12 @@ class LaunchOrder(unittest.TestCase):
         self.assertEqual(events, ["home", "root_note", "conductor"])
         _, state = oc_common.quick_policy(text)
         self.assertEqual((state["state"], state["worker_sessions"]), ("seeded", []))
+
+    def test_every_route_passes_the_complete_long_title_to_the_conductor(self):
+        title = "Keep the entire program name through fresh, fork and scouted launches without cutting a word"
+        for route in ("fresh", "fork", "scouted"):
+            with self.subTest(route=route):
+                self.assertEqual(self.launch(route, title=title)[2], 0)
 
 
 class Fork(unittest.TestCase):

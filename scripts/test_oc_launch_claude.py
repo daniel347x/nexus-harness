@@ -216,6 +216,15 @@ def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(en
     assert len(env.wf.edits) == 2                                                      # reserve, bind
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_claude_conductor_title_keeps_the_complete_program_label(env, explicit):
+    label = "Millions of events: keep the Claude host and the Manager App fast as the stores grow"
+    env.wf.name = f"[name: not editable] {PROG} 📦 PROGRAM: {label} — implementation details #prog-root"
+    code, out = launch(name=label if explicit else None)
+    assert code == 0, out
+    assert env.host.launched["labels"]["title"] == f"{PROG}-002 · {label}"
+
+
 def test_launched_by_names_whoever_runs_the_launch(env, monkeypatch):
     """A forklift (its oc.sh quick runs oc_launch with the inherited env) is found by this label (UnitSpec P8)."""
     L, cc = oc_launch.launched_by, eid_of(5)
@@ -444,7 +453,9 @@ def test_the_switch_sends_an_anthropic_conductor_to_opencode_deliberately(env, m
 
 # ------------------------------------------------------------------------------------ the OpenCode path, unchanged
 
-def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch):
+@pytest.mark.parametrize("label", ["Claude Conductor test", "Keep every meaningful word in this long program label, including the last word"])
+def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch, label):
+    env.wf.name = f"[name: not editable] {PROG} 🧪 PROGRAM: {label} — scratch #prog-root"
     calls = []
     monkeypatch.setattr(oc_launch, "oc_create_session",
                         lambda **k: (calls.append(k), (200, {"id": "ses_new2", "title": k["title"]}))[1])
@@ -455,6 +466,7 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch):
     monkeypatch.setattr(oc_launch, "confirm_prompt", lambda sid, mid: ("delivered", "in the history"))
     code, out = launch(model="openai/gpt-6.1-sol", variant="high")
     assert code == 0, out
+    assert calls[0]["title"] == f"{PROG}-002 · {label}"
     line = oc_launch.binding_line(env.wf.note, 2)
     assert re.search(r'opencode_session_id: "ses_new2"   # bound by oc_launch\.py \S+ · title and model verified by GET · '
                      r"ignition delivered · model openai/gpt-6\.1-sol variant high$", line)

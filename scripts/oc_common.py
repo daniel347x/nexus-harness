@@ -395,8 +395,14 @@ def pick_workers(parent_sid: str, sessions: list[dict], which: str, status: dict
     return kids[: max(0, n)]
 
 
+# @beacon[
+#   id=opc@program_short_name,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Derive the program label from its root title without a character crop: remove AP-ID/tags/leading decoration and PROGRAM colon prefix, then stop only at a spaced dash boundary. Shared by Conductor launch, steer, seal and snapshot.,
+# ]
 def program_short_name(root_name_line: str, handle: str) -> str:
-    """A short human label from the root's title line, e.g.
+    """The complete human label before a spaced dash, with no character limit, e.g.
     '[ap:Y3DWY2] 🧰 PROGRAM: Manager CLI (boom …) — oc_steer …' → 'Manager CLI (boom …)'."""
     s = root_name_line or ""
     s = re.sub(r"^\[name: not editable\]\s*", "", s)
@@ -407,7 +413,7 @@ def program_short_name(root_name_line: str, handle: str) -> str:
     if m:
         s = m.group(1)
     s = re.split(r"\s+[—–-]{1,2}\s+", s, maxsplit=1)[0].strip()
-    return s[:60] or (ap_core(handle) or handle)
+    return s or (ap_core(handle) or handle)
 
 
 def today() -> str:

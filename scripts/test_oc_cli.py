@@ -466,6 +466,27 @@ class Common(unittest.TestCase):
         self.assertEqual(oc_common.program_short_name(line, "[ap:Y3DWY2]"), "Manager CLI (boom functionality enhancements)")
         self.assertEqual(oc_common.program_short_name("", "[ap:ZZZ]"), "ZZZ")
 
+    def test_program_short_name_keeps_complete_long_label(self):
+        label = "PROGRAM · Millions of events: keep the Claude host and the Manager App fast as the stores grow"
+        self.assertGreater(len(label), 60)
+        line = f"[name: not editable] [ap:5CKYAT] 📦 {label} #prog-root #wfy-ns--local"
+        self.assertEqual(oc_common.program_short_name(line, "[ap:5CKYAT]"), label)
+        # Cleanup still applies before the natural boundary, not an arbitrary word/character budget.
+        long_name = "Keep every meaningful word in this long program label, including its final café"
+        for dash in ("—", "–", "-", "--"):
+            with self.subTest(dash=dash):
+                line = f"[ap:NAME01] 🧰 PROGRAM: {long_name} {dash} implementation details #prog-root"
+                self.assertEqual(oc_common.program_short_name(line, "[ap:NAME01]"), long_name)
+
+    def test_program_short_name_preserves_natural_mci_boundary(self):
+        for dash in ("—", "–"):
+            with self.subTest(dash=dash):
+                line = f"[ap:Z362II] 🧱 MCI · single server {dash} re-specify and build the one-daemon topology"
+                self.assertEqual(oc_common.program_short_name(line, "[ap:Z362II]"), "MCI · single server")
+        self.assertEqual(oc_common.program_short_name("[ap:NAME01] 🧰 word-with-en–dash—inside #prog-root",
+                                                    "[ap:NAME01]"), "word-with-en–dash—inside")
+        self.assertEqual(oc_common.program_short_name("[ap:NAME01] 🧰 #prog-root", "[ap:NAME01]"), "NAME01")
+
     def test_newest_live_row(self):
         rows = [{"number": 1, "opencode_session_id": "a"}, {"number": 2, "opencode_session_id": "b"}, {"number": 3, "opencode_session_id": None}]
         self.assertEqual(oc_common.newest_live_row(rows, {"a": {}, "b": {}})["number"], 2)
