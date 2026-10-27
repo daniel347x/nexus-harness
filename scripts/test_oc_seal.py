@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import subprocess
 import time
 from types import SimpleNamespace
 
@@ -47,7 +48,9 @@ def seal_env(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_seal, 'quiescence', lambda *args: (state['clear'], [], []))
     monkeypatch.setattr(oc_seal, 'capture_seal', capture)
     monkeypatch.setattr(oc_seal, 'point_pointer', pointer)
-    monkeypatch.setattr(oc_seal.subprocess, 'Popen', popen)  # EVERY successful seal test must get this fake
+    # Inject the module seam too, so the same behavioral test can run at the pre-trigger base.
+    monkeypatch.setattr(oc_seal, 'subprocess', SimpleNamespace(Popen=popen, DEVNULL=subprocess.DEVNULL,
+                                                            STDOUT=subprocess.STDOUT), raising=False)
     args = argparse.Namespace(program='[ap:5CKYAT]', session=None, account=None, authority='Dan: seal it',
                               outcome='completed', evidence=[], dry_run=False, board=None)
     return SimpleNamespace(path=path, calls=calls, state=state, args=args, launches=launches)
