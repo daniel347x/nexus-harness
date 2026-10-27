@@ -371,6 +371,38 @@ class PhoneRemoteTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(self.host.writes, [])
 
+    def test_history_routes_have_the_phone_origin_policy(self):
+        calls = []
+
+        class Archive:
+            def route(self, path, query):
+                calls.append((path, query))
+                return {'schemaVersion': 1, 'backend': 'history', 'status': 'empty', 'units': []}
+
+        self.httpd.history_archive = Archive()  # Inert; never opens an archive.
+        routes = ('/api/history/programs', '/api/history/sessions?unit=program:Z362II',
+                  '/api/history/glance?key=claude:cc-0ebf3fde-a626-4829-a2e7-e7bd1029fb19',
+                  '/api/history/events?key=opencode:ses_fixture123')
+        for route in routes:
+            self.assertEqual(self.request(route, self.headers())[0], 403)  # remote access OFF
+        self.assertEqual(calls, [])
+        self.enable()
+        for route in routes:
+            code, headers, data = self.request(route, self.headers())
+            self.assertEqual((code, data['backend']), (200, 'history'), data)
+            self.assertNotIn('Access-Control-Allow-Origin', headers)
+            self.assertEqual(self.request(route, self.headers(), 'POST')[0], 405)
+            self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+        self.assertEqual(len(calls), 4)
+        for route in routes:
+            for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
+                           self.headers(site='same-site'), self.headers(origin='https://foreign.invalid'),
+                           self.headers(host='foreign.example.ts.net'), self.headers() + [('Tailscale-User-Login', LOGIN)]):
+                code, _, data = self.request(route, fields)
+                self.assertEqual((code, data['status']), (403, 'origin'))
+        self.assertEqual(len(calls), 4)  # every refusal stopped before the archive
+        self.assertEqual(self.host.writes, [])
+
     def test_usage_readings_refresh_once_at_a_time_keep_the_last_good_reading_and_respect_the_gap(self):
         now, started, claude_results, gpt_results = [1000.0], [], [], []
         readings = server.UsageReadings(run=lambda: claude_results.pop(0)() if callable(claude_results[0]) else claude_results.pop(0),

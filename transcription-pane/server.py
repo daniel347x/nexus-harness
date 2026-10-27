@@ -100,6 +100,7 @@ from tool_diff import opencode_diff  # noqa: E402
 from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
 from read_aloud import ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa: E402
+from history_archive import HistoryArchive  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -118,6 +119,7 @@ _opencode_managers = OpenCodeManagers()  # lazy durable intents; never opens sto
 _focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane → CodeNomad page request
 _first_messages = claude_launch.FirstMessages()  # Dan's default first messages for New Manager / New sub-session
 _telemetry = PaneTelemetry()  # the program views' per-session oc.sh telemetry numbers, computed in-process
+_history_archive = HistoryArchive()  # 📦 History: opens the archive read-only on the first /api/history/* request
 _read_aloud = ReadAloudStore()  # saved read-aloud results and their ElevenLabs audio; touches disk only when used
 _read_aloud_settings = ReadAloudSettings(config=_read_aloud.config)  # the 🔊 Read Aloud settings section, server side
 FOCUS_BODY_LIMIT = 8 * 1024
@@ -2473,6 +2475,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, {"schemaVersion": 1, "backend": "telemetry", "status": e.status, "error": str(e)})
 
     # @beacon[
+    #   id=opc-pane@Handler._history_route,
+    #   slice_labels=opc-pane,opc-history,
+    #   kind=ast,
+    #   comment=GET /api/history/* (📦 History) behind the /m origin guard (_claude_origin), GET only (405), answered by HistoryArchive.route, which opens the archive read-only on the first such request; errors keep §3.8's statuses (400 bad-request, 404 missing, 409 stale-epoch, 413 response-limit, 503 unavailable).,
+    # ]
+    def _history_route(self, path, query):
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ReaderError(405, "method", "read-only History route")
+            from opencode_conversation import encoded
+            body = encoded(getattr(self.server, "history_archive", _history_archive).route(path, query))
+            if path == "/api/history/events" and len(body) > TOOL_PART_LIMIT:
+                raise ReaderError(413, "response-limit", "History events exceed 8 MiB; not cropped")
+            return self._send(200, body)
+        except ReaderError as e:
+            return self._json(e.code, {"schemaVersion": 1, "backend": "history", "status": e.status, "error": str(e)})
+
+    # @beacon[
     #   id=opc-pane@Handler._focus_route,
     #   slice_labels=opc-pane,opc-codenomad-tools,
     #   kind=ast,
@@ -3049,6 +3070,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._tool_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/opencode/"):
             return self._opencode_route(parsed.path, parsed.query)
+        if parsed.path.startswith("/api/history/"):
+            return self._history_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/chatgpt/"):
             return self._chatgpt_route(parsed.path, parsed.query)
         if parsed.path == "/api/usage":
@@ -3142,6 +3165,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "usage route grants no cross-origin preflight"})
         if urlsplit(self.path).path == "/api/telemetry":
             return self._json(403, {"error": "telemetry route grants no cross-origin preflight"})
+        if path.startswith("/api/history/"):
+            return self._json(403, {"schemaVersion": 1, "backend": "history", "status": "origin",
+                                    "error": "History routes grant no cross-origin preflight"})
         if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._json(403, {"error": "inspector does not grant cross-origin preflight"})
         if urlsplit(self.path).path in FOCUS_PATHS:
