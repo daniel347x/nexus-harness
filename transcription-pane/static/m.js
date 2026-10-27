@@ -58,6 +58,9 @@ const phoneManager = (() => {
       keep:mid(row) === state.selected})),Date.now()/1000).map(item=>item.row);
   }
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
+  // A slow or failed conversation read never blanks the messages on screen: this quiet line says so and clears
+  // itself with the next good read (SLOW_READ_MS: a read still unanswered after this long says it too).
+  const CATCHING_UP = 'Catching up … the messages on screen stay; newer ones follow by themselves.', SLOW_READ_MS = 4000;
   const REFUSED = new Set([400,403,404,405,409,413]);
   const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
@@ -382,7 +385,8 @@ const phoneManager = (() => {
         scopeRef:mainScope(row),
         executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
       // A viewed session owns the panel: the Manager's fresh chat waits underneath, read when it comes back.
-      if (!state.viewing) clearConversation();
+      // A resync keeps the messages on screen until the fresh chat's first page arrives (phoneReadChat swaps).
+      if (!state.viewing) { if (state.keepRows) state.chat.swap=true; else clearConversation(); }
     }
     renderState();
   }
@@ -398,7 +402,7 @@ const phoneManager = (() => {
     if (force || changed || !state.chat || state.chat.reader !== READERS.opencode) {
       state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.opencode,viewer:false,label:'Manager',you:'You',
         sessionRef:sessionId,scopeRef:'main',executionId:null,generation:null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
-      if (!state.viewing) clearConversation();
+      if (!state.viewing) { if (state.keepRows) state.chat.swap=true; else clearConversation(); }
     }
     renderState();
   }
@@ -520,13 +524,18 @@ const phoneManager = (() => {
     } catch (_) { return null; }
   }
   async function resync(reason) {
-    if (!state.viewing) notice('Reconnecting to the same conversation: '+reason,false,'read-status');
-    state.chat=null;
-    await phoneLoadManagers();
-    if (state.target && !state.chat) {
-      if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true);
-      else bindManager(state.target,true);
-    }
+    // The messages on screen stay until the same conversation's fresh first page has arrived: a slow or failed
+    // read (or the server's replay retry answering stale-epoch) never blanks them.
+    const kept=!state.viewing && $('messages')?.childElementCount > 0;
+    if (!state.viewing) notice(kept ? CATCHING_UP : 'Reconnecting to the same conversation: '+reason,false,'read-status');
+    state.chat=null; state.keepRows=kept;
+    try {
+      await phoneLoadManagers();
+      if (state.target && !state.chat) {
+        if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true);
+        else bindManager(state.target,true);
+      }
+    } finally { state.keepRows=false; }
   }
   // The Programs view's open-session message, checked field by field before it addresses anything.
   function viewerSession(d) {
@@ -1420,12 +1429,13 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll, while First reads one opening page (phonePage loads the pages on either side of the window as Dan scrolls); it keeps the window's positions (top/hi), and while Dan reads above the newest the tail's trim holds still. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, a viewed Claude session keeps its live state for its halt banner, and reading never changes Send targeting.,
+  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll; a slow or failed read keeps the messages on screen with a quiet catching-up line, and a resync's kept messages give way only to its fresh first page, while First reads one opening page (phonePage loads the pages on either side of the window as Dan scrolls); it keeps the window's positions (top/hi), and while Dan reads above the newest the tail's trim holds still. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, a viewed Claude session keeps its live state for its halt banner, and reading never changes Send targeting.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
     const chat=shown(); if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef || chat.start && chat.loaded) return;
     chat.busy=true;
+    const slow=setTimeout(()=>{ if (shown() === chat && chat.busy && $('messages')?.childElementCount) notice(CATCHING_UP,false,'read-status'); },SLOW_READ_MS);
     try {
       const params={};
       if (chat.start) params.fromSeq=chat.from ?? 0;  // ⤒ First, or a turn View jumps back to (phoneShowTurn)
@@ -1444,6 +1454,7 @@ const phoneManager = (() => {
       if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { await resyncChat(chat,'conversation epoch changed'); return; }
       if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
       chat.readError=null;
+      if (chat.swap) { chat.swap=false; clearConversation(); } // a resync's kept messages give way only now
       if (chat.viewer) {
         state.viewing.busy=chat.reader.backend === 'opencode' ? (typeof data.busy === 'boolean' ? data.busy : null) : data.liveState ? busy(data.liveState) : null;
         state.viewing.busyAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();
@@ -1486,8 +1497,10 @@ const phoneManager = (() => {
       if (shown() !== chat) return;
       chat.readError=e.message;refreshToolRunning();
       if (RESYNC.has(e.code)) await resyncChat(chat,e.message);
+      // Slow or unanswered (a timeout, a 5xx, the network): the messages on screen stay, quietly; a refusal says why.
+      else if ($('messages')?.childElementCount && !REFUSED.has(e.status)) notice(CATCHING_UP,false,'read-status');
       else notice('Conversation unavailable: '+e.message+' · retrying',true,'read-status');
-    } finally { chat.busy=false; }
+    } finally { clearTimeout(slow); chat.busy=false; }
   }
   function resyncChat(chat, reason) { return chat.viewer ? phoneResyncViewer(reason) : resync(reason); }
 

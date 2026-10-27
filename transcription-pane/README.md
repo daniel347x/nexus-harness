@@ -72,7 +72,14 @@ marked between. A line under the newest message says what is pending: *Loading o
 for an older read, *Loading newer messages …* only for rows ahead (never metadata-only paging),
 or *Still loading. Feel free to send messages while the load completes.* for a writable Manager's first
 page/indexing wait (*Still loading …* for view-only history), with the known MB source progress.
-Transient failures during that wait stay calm, with the actual retry delay. Otherwise it reads
+Transient failures during that wait stay calm, with the actual retry delay. **A slow or failed read never
+blanks the rows on screen (U1.1):** a read still unanswered after 4 s, or one that timed out or failed
+without a refusal (a 5xx, the 12 s observer deadline, the network), reads *Catching up … the rows on screen
+stay; newer messages follow by themselves.* (plus *Feel free to send messages meanwhile.* for a writable
+Manager), retries on the usual backoff and clears itself with the next good read; the detail status line
+keeps its T5.6 wording. The phone's `/m` chat keeps the same rule with *Catching up … the messages on screen
+stay; newer ones follow by themselves.*, and its resync (void handles, `stale-epoch`) keeps the messages on
+screen until the same conversation's fresh first page arrives, instead of clearing them first. Otherwise it reads
 *Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
 reads *Paused · newer below*), *Later history is not indexed* (native transcripts only), or **⚠ Not updating since ‹time›: ‹reason›**
 with Reconnect; a view that stopped updating shows **Not updating** on the toggle (never a lit Following)
@@ -93,7 +100,9 @@ nothing is lost or doubled, Following and the reading position stay as they were
 *Reconnecting … the rows on screen stay.* (the toggle reads *Following · reconnecting*, also while the restarted server rebuilds its index). Rows that do not match
 (new code built them differently) fall back to the full Reconnect reload with a neutral notice. The orange
 **⚠ Not updating …** line appears only when re-acquiring really fails (the conversation is no longer listed,
-or about 30 s of failures); it keeps retrying by itself and clears on success. "Load earlier" reaches back by
+or about 30 s of refused reads); a resync whose reads are only slow or unanswered (a slow host, including the
+server's own replay retry after a deadline answering `stale-epoch`) stays *Reconnecting …* however long it
+takes, never ⚠. It keeps retrying by itself and clears on success. "Load earlier" reaches back by
 position once the old checkpoints are gone.
 Selecting text in the conversation pauses it visibly (**Paused · text selected**); clearing the
 selection or leaving the conversation frame resumes it (a selection used to hold the view

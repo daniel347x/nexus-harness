@@ -30,6 +30,8 @@
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index']);
   // A resync warns only after this long of real failures (or when the conversation is not listed).
   const RESYNC_WARN_MS = 30000;
+  // A history read still unanswered after this long says "Catching up" quietly; the rows on screen stay.
+  const SLOW_READ_MS = 4000;
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
   const bytes = value => new TextEncoder().encode(value).length;
   const id = () => globalThis.crypto?.randomUUID?.() || ('history-' + Date.now() + '-' + Math.random().toString(36).slice(2));
@@ -57,7 +59,7 @@
       pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, rowsAhead:null, indexingContinuation:null, firstCursor:null,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
-      resync:null, resyncBusy:false, resyncWarn:null, readError:null,
+      resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -2601,7 +2603,7 @@
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
       state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
-      state.resync=null;state.resyncWarn=null;
+      state.resync=null;state.resyncWarn=null;state.catchingUp=null;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
@@ -2761,13 +2763,14 @@
     //   id=opc-pane@loadState,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole loading-word predicate for the edge and Follow toggle: stale then resync then first-page/indexing wait then older read then real newer rows or behind then native index limit; metadata-only paging stays quiet.,
+    //   comment=The sole loading-word predicate for the edge and Follow toggle: stale then resync then first-page/indexing wait then catching up (a slow or failed read: the rows on screen stay) then older read then real newer rows or behind then native index limit; metadata-only paging stays quiet.,
     // ]
     function loadState() {
       if(!state.session)return null;
       if(state.blocked || state.resyncWarn)return 'stale';
       if(state.resync)return 'reconnecting';
       if(!state.epoch || state.indexingContinuation)return 'still-loading';
+      if(state.catchingUp)return 'catching-up';
       if(state.loadingMode==='older')return 'older';
       if(state.next && state.rowsAhead!==false)return state.follow?'newer':'behind';
       if(state.indexLimit)return 'limit';
@@ -2777,7 +2780,7 @@
     //   id=opc-pane@historyEdge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The edge line reads loadState only: stopped updating with Reconnect, reconnecting in place, calm first-page/indexing progress, older above, real newer loading or behind with its actions, or native history not indexed; metadata-only paging stays hidden.,
+    //   comment=The edge line reads loadState only: stopped updating with Reconnect, reconnecting in place, calm first-page/indexing progress, a quiet catching-up note after a slow or failed read (rows stay, clears by itself), older above, real newer loading or behind with its actions, or native history not indexed; metadata-only paging stays hidden.,
     // ]
     function edge() {
       const node=$('history-edge');if(!node)return;
@@ -2793,6 +2796,8 @@
         const source=sourceText();if(source)line+=' · '+source;
         break;
       }
+      case 'catching-up':kind='loading';line='Catching up … the rows on screen stay; newer messages follow by themselves.'+
+        (writable(state.session)?' Feel free to send messages meanwhile.':'');break;
       case 'older':kind='loading';line='Loading older messages above …';break;
       case 'newer':kind='loading';line='Loading newer messages …';break;
       case 'behind':kind='behind';line='Newer messages are not loaded below this point.';actions=[['↓ Load them',()=>void navigate(loadNewer)],['Jump to latest',()=>setFollow(true)]];break;
@@ -2911,16 +2916,20 @@
       }
       if(events.length)state.resync.covered=Math.max(state.resync.covered,events.at(-1).seq);
     }
-    function retryResync(job,reason,unlisted=false) {
+    // A read the server refused (identity, schema, a limit), as opposed to one that was slow or went unanswered.
+    function refusedRead(e) { return [400,403,404,409,413].includes(e?.code) || /schema|identity|limit/.test(e?.message || ''); }
+    function retryResync(job,reason,unlisted=false,slow=false) {
       job.failures++;job.reason=reason;
-      // Warn only when re-acquiring really fails: the conversation is gone, or reads keep failing.
-      if(unlisted?job.failures>=2:Date.now()-job.since>=RESYNC_WARN_MS)state.resyncWarn=reason;
+      // Warn only when re-acquiring really fails: the conversation is gone, or reads keep being refused.
+      // A slow or unanswered read is the host catching up: quiet, however long it takes.
+      if(slow)state.catchingUp=state.catchingUp || {since:job.since};
+      else if(unlisted?job.failures>=2:Date.now()-job.since>=RESYNC_WARN_MS)state.resyncWarn=reason;
       job.nextAt=Date.now()+Math.min(15000,1000*2**Math.min(4,job.failures-1));
       edge();ribbon();controls();
     }
     function finishResync(job) {
       if(state.resync!==job)return;
-      state.resync=null;state.resyncWarn=null;state.blocked=false;state.blockedReason=null;state.observationError=null;state.nextPoll=0;
+      state.resync=null;state.resyncWarn=null;state.catchingUp=null;state.blocked=false;state.blockedReason=null;state.observationError=null;state.nextPoll=0;
       message('history-status','Resynced after a pane-server restart: the '+state.order.length+' rows on screen were checked against the server and continue in place (nothing lost or doubled).');
       edge();ribbon();controls();activity();
     }
@@ -2944,7 +2953,7 @@
             const withHistory=!!was && (role(was)==='subagent'?state.childParent?.source:was.source)!=='host';
             const before=state.inventoryAt;await list(withHistory);
             if(state.resync!==job)return;
-            if(state.inventoryAt===before)return retryResync(job,'the session list could not be read');
+            if(state.inventoryAt===before)return retryResync(job,'the session list could not be read',false,true);
             row=await sameSession(was);
           }
           if(state.resync!==job)return;
@@ -2975,7 +2984,7 @@
             await new Promise(resolve=>setTimeout(resolve,0));continue;
           }
           if(error?.resyncMismatch)return void await fallback(error.message);
-          if(error){job.swapped=false;return retryResync(job,error.message);}
+          if(error){job.swapped=false;return retryResync(job,error.message,false,!refusedRead(error));}
           if(job.covered>=job.hi)return finishResync(job);
           if(!state.next)return void await fallback('the server has fewer rows than were on screen');
           job.cursor=state.next;
@@ -3783,6 +3792,8 @@
       if(state.loading)return null;
       const generation=state.generation,readStartedAt=Date.now(),resyncing=mode==='resync';state.loading=true;state.loadingMode=mode;state.abort=new AbortController();controls();
       let added=0;state.readError=null;
+      // A read slow to answer says so quietly ("Catching up"); the rows on screen stay and it clears itself.
+      const slow=setTimeout(()=>{if(generation===state.generation && state.loading && !state.catchingUp){state.catchingUp={since:readStartedAt};edge();ribbon();}},SLOW_READ_MS);
       try {
         const oc=isOpenCode(state.session);
         const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;envelope(data,oc?'opencode':'claude');
@@ -3842,6 +3853,7 @@
           state.delta=data.deltaCursor;state.indexingContinuation=data.indexingContinuation ?? null;
         }
         state.failures=0;state.nextPoll=state.indexingContinuation?0:readStartedAt+pollDelay();
+        if(state.catchingUp){state.catchingUp=null;edge();ribbon();} // caught up: the note clears by itself
         const limit=data.indexLimit;
         const source=sourceText();
         message('history-status',(data.status==='indexing'?`Loading history … ${state.order.length} events${source?' · '+source:''}`:`${data.status} · ${data.change} · ${state.newCount} new events`)+`${data.hasMore && data.rowsAhead!==false?' · Later pages available':''}\n`+
@@ -3859,13 +3871,16 @@
           return 0;
         }
         state.observationError=e.message;activity();
-        if([400,403,404,409,413].includes(e.code) || /schema|identity|limit/.test(e.message)){state.blocked=true;state.blockedReason=e.message;}
+        if(refusedRead(e)){state.blocked=true;state.blockedReason=e.message;}
         const indexing=(!!state.indexingContinuation || (state.session.source==='host'&&!state.epoch))&&!state.blocked;
         const delay=Math.min(indexing?3000:15000,3000*++state.failures);
         state.nextPoll=Date.now()+delay;
         const stillLoading=(!state.epoch || !!state.indexingContinuation)&&!state.blocked;
+        // A slow or unanswered read never blanks the rows on screen: the edge says "Catching up", quietly, and
+        // the read is retried by itself (the detail line below keeps its T5.6 wording).
+        if(!state.blocked){state.catchingUp=state.catchingUp || {since:readStartedAt};edge();ribbon();}
         message('history-status',stillLoading?`Loading history … ${state.order.length} events · Retry in ${delay/1000} s: ${e.message}`:'History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',!stillLoading);
-      }} finally {if(generation===state.generation){state.loading=false;state.loadingMode=null;controls();}}
+      }} finally {clearTimeout(slow);if(generation===state.generation){state.loading=false;state.loadingMode=null;controls();}}
       return added;
     }
     async function latest() {
