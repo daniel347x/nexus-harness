@@ -114,6 +114,11 @@
 :root[data-glare="on"] :is(.g-hcard-sub, .g-hcard-n, #g-hist-count, .g-pos-status, .g-pos-more, .g-pos-hint, .g-pos-here) { color: #e1e9f5; font-size: 14px; }
 :root[data-glare="on"] .g-pos-handle { color: #c9e0ff; font-size: 14.5px; }
 :root[data-glare="on"] #g-hist-list .g-hcard[data-ahead="true"] { opacity: .8; }
+/* Recent roots: the row, the cards' small print and the notes, the maximize button */
+:root[data-glare="on"] :is(#g-roots-open, #g-roots-count, #g-max) { color: #fff; font-size: 15.5px; }
+:root[data-glare="on"] :is(.g-rcard-at, .g-rcard-when, #g-roots-foot, #g-roots-status) { color: #e1e9f5; font-size: 14px; }
+:root[data-glare="on"] .g-rcard-note { color: #ffe6b0; font-size: 15.5px; }
+:root[data-glare="on"] .g-rdepth { color: #fff; font-size: 13.5px; }
 /* The Controls bar: still thin, but readable in the sun. */
 :root[data-glare="on"] #g-ctl-toggle { color: #d3dae5; font-size: 13.5px; }
 :root[data-glare="on"] #g-ctl-toggle::after { background: #8796ad; }

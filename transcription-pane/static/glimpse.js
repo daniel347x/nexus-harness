@@ -69,6 +69,18 @@ const glimpseView = (() => {
     const count = line ? Number(ARCHIVES_LINE.exec(line)[1]) : 0;
     return count > 0 ? count : 0;
   }
+  // ---- Recent roots' store: the pane server's one list for the phone and the desktop (/api/view/roots, view_roots.py),
+  // handed to the history. Every answer is {ok, status, data}: data only when it is the store's own (schemaVersion 1),
+  // so a pane server from before the list (its static 404, a 405 for a POST) reads as missing, never as an error.
+  async function rootsCall(method, body = null, {keepalive = false} = {}) {
+    try {
+      const response = await fetch('/api/view/roots', method === 'GET' ? {} :
+        {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body), ...(keepalive ? {keepalive: true} : {})});
+      const data = await response.json().catch(() => null);
+      return {ok: response.ok, status: response.status, data: data?.schemaVersion === 1 ? data : null, error: data?.error || ''};
+    } catch (e) { return {ok: false, status: 0, data: null, error: e.message}; }
+  }
+  const rootsStore = {read: () => rootsCall('GET'), write: (body, options) => rootsCall('POST', body, options)};
   // A choice from the catalog, the handle presets or the spec box. Its default (compact for broad scopes on a
   // phone, the body for a node or symbols, each parcel's own read for an estate) applies unless Headings only was set
   // by hand; then it renders.
@@ -322,15 +334,16 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseOpenLightbox,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens View's image lightbox (GlimpseLightbox.open, PhotoSwipe) at image index on the document's collected groups as one sequence (from the chip, a tap on an image or tile, or a gallery's automatic opening), sized from /api/files/meta; on /m it asks the page around for the whole screen (opcViewImmersive true, then false), Back closes it (its own history entry) and the last image seen is scrolled into view on the contact sheet; an open lightbox just moves there. Without the library it says so.,
+  //   comment=Opens View's image lightbox (GlimpseLightbox.open, PhotoSwipe) at image index on the document's collected groups as one sequence (from the chip, a tap on an image or tile, or a gallery's automatic opening), sized from /api/files/meta; on /m it asks the page around for the whole screen (opcViewImmersive true, then false; a maximized View then asks for it again, opcViewMaximized), Back closes it (its own history entry) and the last image seen is scrolled into view on the contact sheet; an open lightbox just moves there. Without the library it says so.,
   // ]
   function openLightbox(index = 0) {
     const lb = lightboxApi(), groups = state.images;
     if (!lb || !groups?.length) return false;
     if (state.lightbox?.isOpen()) { state.lightbox.goTo(index); return true; }
-    const immersive = aroundFn('opcViewImmersive');
+    const immersive = aroundFn('opcViewImmersive'), whole = embed === 'phone' ? aroundFn('opcViewMaximized') : null;
+    // Closing gives /m's screen back; a maximized View takes it again at once.
     state.lightbox = lb.open(groups, {start: index, sizes: image => (image.path ? state.imageMeta.get(image.path) : null),
-      onImmersive: on => immersive?.(on), onClose: (_last, image) => revealImage(image)});
+      onImmersive: on => { immersive?.(on); if (!on && maximizedNow()) whole?.(true); }, onClose: (_last, image) => revealImage(image)});
     if (!state.lightbox) note('The image lightbox could not open: its library (/nexus-md/photoswipe/photoswipe.umd.min.js) did not load; the pane server needs its restart once.', true);
     return !!state.lightbox;
   }
@@ -510,6 +523,7 @@ const glimpseView = (() => {
     $('copy').disabled = !held;
     $('refresh').disabled = !state.current;
     paintControls();
+    paintMax();
   }
 
   // ---- Copy MD: the whole held Markdown, exactly as the daemon returned it
@@ -552,6 +566,44 @@ const glimpseView = (() => {
   // A new root chosen in the chooser (a picker row, a pasted handle, a spec): what is rendered was changed by hand, so
   // the bar folds away and the document takes the room (the chooser itself folds after every render, as before).
   function chosenHere(rendering) { if (ctl.open) toggleControls(false); else paintControls(); return rendering; }
+
+  // ---- the three modes: Full (the Controls open), Collapsed (the Controls folded) and Maximized (the document fills View;
+  // only ‹ the current entry › stays, with its restore button). Maximize sits at the right of the ‹ › row in every mode,
+  // kept on this device; it applies while a document is shown (an empty View keeps its chooser in reach). In /m it asks
+  // the page around for the whole screen (opcViewMaximized), as the image lightbox does (opcViewImmersive).
+  const MAX_KEY = 'pane_view_max_v1:' + embed;
+  const MAXIMIZE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const RESTORE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const maxed = {on: (() => { try { return globalThis.localStorage?.getItem(MAX_KEY) === '1'; } catch (_) { return false; } })(), shown: null};
+  const maximizedNow = () => maxed.on && !!state.held;
+  function paintMax() {
+    const now = maximizedNow(), button = $('max'), page = document.documentElement;
+    if (page?.dataset) page.dataset.viewMax = String(now);
+    const label = maxed.on ? 'Restore: the root, Recent roots and the Controls again' : 'Maximize: only the document and ‹ ›';
+    if (button.getAttribute('aria-pressed') !== String(maxed.on)) button.innerHTML = maxed.on ? RESTORE : MAXIMIZE;
+    button.setAttribute('aria-pressed', String(maxed.on)); button.setAttribute('aria-label', label);
+    button.title = label + (maxed.on ? '' : ' (the same button brings everything back)');
+    if (now === maxed.shown) return;
+    maxed.shown = now;
+    if (embed === 'phone') aroundFn('opcViewMaximized')?.(now);
+    history?.paint();  // row 2 names the root itself while the root widget is away
+    applySplits();
+  }
+  // @beacon[
+  //   id=opc-pane@glimpseToggleMaximized,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=View's maximize button (at the right of the ‹ current entry › row, in every mode): Maximized hides the root widget, Recent roots, the Controls, the row list and the status lines (a render error still shows) so the document fills View, the ‹ › row naming the root itself; the same button restores Full or Collapsed as the Controls were. Kept per device (pane_view_max_v1:‹embed›), applied while a document is shown; in /m the page around takes the whole screen (opcViewMaximized: top bar and tabs away), asked again when the View tab is shown (shown) and after the image lightbox gives the screen back.,
+  // ]
+  function toggleMaximized(on = !maxed.on) {
+    maxed.on = !!on;
+    try { globalThis.localStorage?.setItem(MAX_KEY, maxed.on ? '1' : '0'); } catch (_) { /* this page only */ }
+    history?.closeAll();
+    paintMax();
+    return maxed.on;
+  }
+  // /m shows the View tab again (its whole-screen frame may have been given back meanwhile): a maximized View asks again.
+  function shown() { maxed.shown = null; paintMax(); }
 
   // ---- the two dividers: under the open Controls (how tall they may get before scrolling inside themselves) and between
   // the row list and the document. A thumb or a mouse drags each (pointer capture; touch-action none on the handle), the
@@ -813,6 +865,7 @@ const glimpseView = (() => {
   // This View shown again (the desktop's 📄 View switch or link): a history another View of this page context changed
   // since (the desktop pane and its OpenCode-mode sheet share one) is taken up and its current entry rendered.
   function resume() {
+    void history?.readOuter();  // Recent roots again: the other device may have added to them
     const again = history?.sync();
     return again ? renderEntry(again) : Promise.resolve(false);
   }
@@ -1017,13 +1070,17 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers; its two rows always at the top) and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, /api/view/roots, read once at the start and flushed on leaving the page; its three rows always at the top) and the maximize button at the right of its ‹ › row (toggleMaximized: Full, Collapsed or Maximized), and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
     const position = aroundFn('opcProgramPosition'), reveal = aroundFn('opcRevealSession'), showTurn = aroundFn('opcShowTurn');
     history = opcViewHistory.create({doc: document, storageKey: 'pane_view_history_v1:' + embed, render: renderEntry, position, reveal, showTurn,
-      revealPlace: embed === 'desktop' ? 'the sidebar' : 'Programs'});
+      revealPlace: embed === 'desktop' ? 'the sidebar' : 'Programs', roots: rootsStore, device: embed, note});
+    $('max').addEventListener('click', () => toggleMaximized());
+    // Leaving the page (a reload, the tab closed or hidden): the inner history's last change still reaches Recent roots.
+    globalThis.addEventListener?.('pagehide', () => void history.flushOuter(true));
+    document.addEventListener?.('visibilitychange', () => { if (document.hidden) void history.flushOuter(true); });
     // One picker open at a time: the list gets the room.
     for (const [box, other] of [['dock-box', 'group-box'], ['group-box', 'dock-box']])
       $(box).addEventListener('toggle', () => { if ($(box).open) $(other).open = false; });
@@ -1087,9 +1144,10 @@ const glimpseView = (() => {
       try { const turn = JSON.parse(asked.get('turn') || 'null'); if (turn && typeof turn === 'object') origin.turn = turn; } catch (_) { /* no turn */ }
       void openHandle(asked.get('handle'), asked.get('how') || 'node', origin);
     } else { const again = history.restore(); if (again) void renderEntry(again); }
+    void history.startOuter();  // Recent roots, read once: a cold start can go straight back to one
     return readCatalog();
   }
-  return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
+  return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, toggleMaximized, maximized: () => maxed.on, shown, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
     nodeHandle, applySplits, openLightbox, openCompare, toggleEstate, estateLines, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();

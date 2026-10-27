@@ -30,6 +30,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   same origin policy as /m, read-only
   POST /api/pins                  {schemaVersion 1, key, pinned}: set or clear one ★ pin and answer the
                                   store's pins; same origin policy as /m
+  GET  /api/view/roots            View's recent roots (the outer history), shared by the phone and the desktop:
+                                  each root's card, most recently used first; same origin policy as /m
+  POST /api/view/roots            {schemaVersion 1, op visit|open|save|note|remove|limit, …}: one change, answered
+                                  with the list (visit and open also with that root's whole inner history)
   GET  /api/opencode/activity      the sidebar's fast busy map (OpenCode's /api/session/active) and every busy
                                   session's still-open tool calls; same origin policy as /m, read-only, cached ~1 s
   GET|HEAD /files/<absolute path> one local file for View's images (/files/mnt/e/…; E:/… is /mnt/e/…), streamed with
@@ -107,6 +111,7 @@ from read_aloud import ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa
 from history_archive import HistoryArchive, encode_answer  # noqa: E402
 from history_sweep import HistorySweep  # noqa: E402  (the pane's daily history sweep; started in main only)
 from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
+from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots  # noqa: E402
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -132,6 +137,7 @@ _telemetry = PaneTelemetry()  # the program views' per-session oc.sh telemetry n
 _history_archive = HistoryArchive()  # 📦 History: opens the archive read-only on the first /api/history/* request
 _read_aloud = ReadAloudStore()  # saved read-aloud results and their ElevenLabs audio; touches disk only when used
 _read_aloud_settings = ReadAloudSettings(config=_read_aloud.config)  # the 🔊 Read Aloud settings section, server side
+_view_roots = ViewRoots()  # View's recent roots (the outer history), one list for the phone and the desktop
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
 # Requests a pane-server restart would cut off mid-way (start.sh restart waits until none runs).
@@ -1690,7 +1696,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files (the image lightbox and PhotoSwipe included), Dan's local files for View's images (/files/, /api/files/meta) and the one ★ pin store (/api/pins); observation remains separate from the inspector mailbox and Send/control.,
+#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files (the image lightbox and PhotoSwipe included), Dan's local files for View's images (/files/, /api/files/meta), the one ★ pin store (/api/pins) and View's recent roots shared by phone and desktop (/api/view/roots); observation remains separate from the inspector mailbox and Send/control.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -2246,6 +2252,41 @@ class Handler(BaseHTTPRequestHandler):
                                            'error': str(error)})
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'pin store write failed'})
+
+    # @beacon[
+    #   id=opc-pane@Handler._view_roots_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET/POST /api/view/roots: View's recent roots (the outer history) behind the /m origin guard, one list for the phone and the desktop — GET answers every root's card (most recently used first) with the limit; POST applies exactly one same-origin JSON change {schemaVersion 1, op visit|open|save|note|remove|limit, …} through ViewRoots and answers the list (visit and open also with that root's whole inner history); a malformed change is a 400, a root no longer listed a 404 carrying the list, no query.,
+    # ]
+    def _view_roots_route(self, query):
+        """View's recent roots: one shared list for every View page, read whole, changed one op at a time."""
+        store = getattr(self.server, 'view_roots', None) or _view_roots
+        try:
+            self._claude_origin()
+            if query:
+                raise ReaderError(400, 'schema', 'recent roots take no query')
+            if self.command == 'GET':
+                return self._json(200, store.read())
+            if self.command != 'POST':
+                raise ReaderError(405, 'method', 'recent roots are GET or POST only')
+            if self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON change only')
+            args = self._bounded_json(VIEW_ROOTS_BODY_LIMIT)
+            try:
+                return self._json(200, store.apply(args))
+            except ViewRootMissing as error:
+                return self._json(404, {**store.read(), 'status': 'missing', 'error': str(error)})
+            except ValueError as error:
+                raise ReaderError(400, 'schema', str(error)) from error
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1,
+                                           'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
+                                           'error': str(error)})
+        except (OSError, UnicodeError):
+            return self._json(502, {'schemaVersion': 1, 'status': 'write-failure', 'error': 'recent roots could not be saved'})
 
     # @beacon[
     #   id=opc-pane@Handler._claude_accounts_route,
@@ -3128,6 +3169,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._read_aloud_route(parsed.path, parsed.query)
         if parsed.path == "/api/pins":
             return self._pins_route(parsed.query)
+        if parsed.path == "/api/view/roots":
+            return self._view_roots_route(parsed.query)
         if parsed.path.startswith("/api/claude/"):
             return self._claude_route(parsed.path, parsed.query)
         if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
@@ -3235,6 +3278,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pins":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "pins grant no cross-origin preflight"})
+        if path == "/api/view/roots":
+            return self._json(403, {"schemaVersion": 1, "status": "origin",
+                                    "error": "recent roots grant no cross-origin preflight"})
         if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._json(403, {"error": "inspector does not grant cross-origin preflight"})
         if urlsplit(self.path).path in FOCUS_PATHS:

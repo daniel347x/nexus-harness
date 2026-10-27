@@ -32,19 +32,27 @@
 <body>
   <main id="g-page">
     <div id="g-assets" role="alert" hidden></div>
-    <!-- History (view-history.js): the root widget, then ‹ the current entry ›, and ⤢ the whole list. Whole cards are the
-         targets here, never the handles inside them (data-opc-no-handles). Always at the top, never folded. -->
-    <section id="g-hist" aria-label="History" data-opc-no-handles hidden>
-      <div id="g-hist-row">
+    <!-- History (view-history.js), always at the top, never folded. Row 1 the root widget (with where and ⤢ the whole inner
+         history); row 2 ‹ the current entry › with maximize at its right (the one row a maximized View keeps); row 3 Recent
+         roots, the outer history, one tap dropping its list down. Whole cards are the targets here, never the handles
+         inside them (data-opc-no-handles). -->
+    <section id="g-hist" aria-label="Inner history and recent roots" data-opc-no-handles hidden>
+      <div id="g-hist-row" hidden>
         <button id="g-root" type="button" class="g-hcard g-hroot" aria-haspopup="dialog"></button>
         <!-- Where the node on screen lives: its ancestors (node.ancestors), shown while one node is rendered. -->
         <button id="g-where" type="button" aria-haspopup="dialog" aria-label="Where this node lives: its ancestors" title="Where this node lives in Workflowy: its ancestors" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h7M8.5 10.5h7M12 16.5h7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M5.5 4.5v6h3M9 10.5v6h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity=".7"/><circle cx="19.5" cy="16.5" r="2.3" fill="currentColor"/></svg><span>where</span></button>
-        <button id="g-hist-open" type="button" aria-haspopup="dialog" aria-label="The whole history" title="The whole history">⤢<span id="g-hist-count"></span></button>
+        <button id="g-hist-open" type="button" aria-haspopup="dialog" aria-label="This root's whole inner history" title="This root's whole inner history">⤢<span id="g-hist-count"></span></button>
       </div>
       <div id="g-hist-nav" hidden>
         <button id="g-back" type="button" aria-label="Back" title="Back (nothing is dropped)">‹</button>
-        <button id="g-now" type="button" aria-haspopup="dialog" title="The whole history"></button>
+        <button id="g-now" type="button" aria-haspopup="dialog" title="This root's whole inner history"></button>
         <button id="g-fwd" type="button" aria-label="Forward" title="Forward">›</button>
+        <!-- Maximize (glimpse.js toggleMaximized): the document fills View (on the phone the whole screen) and only this row
+             stays; the same button, in the same place, brings everything back. -->
+        <button id="g-max" type="button" aria-pressed="false" aria-label="Maximize: only the document and ‹ ›" title="Maximize: only the document and ‹ › (the same button brings everything back)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </div>
+      <div id="g-roots" hidden>
+        <button id="g-roots-open" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="g-roots-panel"><span class="g-roots-icon" aria-hidden="true">🕘</span><span id="g-roots-label">Recent roots</span><span id="g-roots-count"></span><span class="g-roots-chev" aria-hidden="true">▾</span></button>
       </div>
     </section>
     <!-- Controls: everything else above the document behind one thin bar (open or closed remembered on the device; open by
@@ -150,8 +158,20 @@
     </div>
     <section id="g-hist-sheet" class="g-sheet" role="dialog" aria-modal="true" aria-labelledby="g-hist-title" data-opc-no-handles hidden>
       <div class="g-sheet-panel">
-        <div class="g-sheet-head"><h2 id="g-hist-title">History</h2><button id="g-hist-close" type="button">Close</button></div>
+        <div class="g-sheet-head"><h2 id="g-hist-title">Inner history</h2><button id="g-hist-close" type="button">Close</button></div>
         <div id="g-hist-list"></div>
+      </div>
+    </section>
+    <!-- Recent roots (the outer history), dropped down from its row over the document: one card per root (the root widget's
+         own words, a badge for how deep its inner history goes, where it stands, your note), the root on screen first; a tap
+         goes back to that root where its digging went. Shared by the phone and the desktop (the pane server keeps it). -->
+    <section id="g-roots-panel" class="g-sheet g-drop" role="dialog" aria-modal="true" aria-labelledby="g-roots-title" data-opc-no-handles hidden>
+      <div class="g-sheet-panel">
+        <div class="g-sheet-head"><h2 id="g-roots-title">Recent roots</h2><button id="g-roots-close" type="button">Close</button></div>
+        <input id="g-roots-filter" type="search" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Filter the recent roots by name or note" placeholder="Filter by name or note">
+        <div id="g-roots-status" role="status"></div>
+        <div id="g-roots-list"></div>
+        <div id="g-roots-foot"><label for="g-roots-limit">Keep the last</label><select id="g-roots-limit" title="How many recent roots the list keeps (phone and desktop share it)"></select><span id="g-roots-keep"></span></div>
       </div>
     </section>
     <!-- The root's pop-up: what the root is; for a session's socket, where it sits (a handle here is a new root). -->

@@ -398,6 +398,8 @@ body[data-maximized="draft"] #m-chat, body[data-maximized="chat"] #m-composer { 
 /* View's image lightbox (m.js opcViewImmersive): its frame edge to edge on black, only the notch and home bar kept clear. */
 #m-glimpse.m-maximized-panel { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: #000; }
 #m-glimpse.m-maximized-panel #m-glimpse-frame { border: 0; border-radius: 0; background: #000; }
+/* View maximized by its own button (m.js opcViewMaximized): the same whole-screen frame on View's own background. */
+body[data-maximized="view"] #m-glimpse.m-maximized-panel, body[data-maximized="view"] #m-glimpse.m-maximized-panel #m-glimpse-frame { background: #151922; }
 body[data-keyboard="true"] #m-composer.m-maximized-panel { padding-bottom: 6px; }
 #m-composer.m-maximized-panel #m-draft { flex: 1 1 0; height: auto; max-height: none; min-height: 0; min-width: 0; }
 /* The maximized text box is its own scroll container: its body fills the screen exactly as before, and a

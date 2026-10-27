@@ -2182,20 +2182,49 @@ point, so selection, copying a whole message, streaming repaints and the readers
 
 ### View history and the root widget
 
-View keeps a **history** (`static/view-history.js`), browser-style:
+View keeps its history in two layers (`static/view-history.js`), named on screen **inner history** and **Recent roots**;
+neither is the sidebar's **📦 History** (the archive of ended conversations).
+
+The **inner history**, browser-style:
 - **A fresh root:** any handle opened from **outside** View (a session row's socket in Programs or the sidebar, a handle
   tapped in Chat or a conversation) or chosen in View's own pickers (a favorite Dock, a slice group, a pasted handle, a
-  spec) starts a fresh history, one entry, that root.
+  spec) starts a fresh inner history, one entry, that root.
 - **Entries:** a handle tapped **inside** the rendered document adds an entry, named by the node's full Workflowy name,
   tags and all (the reply's first heading, or the daemon's first row).
-- **Moving around:** ‹ › and the history sheet re-render an earlier entry from the daemon without dropping the later
+- **Moving around:** ‹ › and the inner-history sheet re-render an earlier entry from the daemon without dropping the later
   ones; only a new handle opened from there cuts them. The handle already on screen is never a second entry.
 - **Storage:** up to 50 entries, the root kept, in `localStorage` under `pane_view_history_v1:‹phone|desktop|page|framed›`
   (one per page context). A reload shows the same entry again, with one render.
 
+**Recent roots** (the outer history): the roots View showed lately, each kept with its own inner history and a note.
+- **One list for the phone and the desktop**, on the pane server (`view_roots.py`, `GET|POST /api/view/roots`, the file
+  `~/.local/state/opencode-companion/transcription-pane/view-roots.json`), most recently used first (shown, or dug into):
+  the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); a root with a note stays past that (up to
+  100 more). Each change is one op (visit, open, save, note, remove, limit) answered with the list.
+- **Every fresh root is listed.** Opening a listed root again (a chat link, a pick) shows the root with its earlier digging
+  back **ahead** of it (› walks it); a **card picked from the list** goes back to where that root stood (its whole inner
+  history at its cursor). Each change to the inner history is saved there (after a pause, in order; before a new root and
+  on leaving the page).
+- **A card** is the root widget's own words and colours, a badge for how many entries its inner history holds (brighter
+  from 5, brighter still from 10), *↳ at 3/7 · ‹the entry›* (or, back at the root, what the digging went on to), the note,
+  when and on which device it was last used; the root on screen first. **📝 Note** edits the note in the card (Save,
+  Cancel; Ctrl/Cmd+Enter, Escape), **✕** takes a root off the list (never the node), **Filter** matches names and notes.
+- A pane server from before the list says *Recent roots need the pane server restarted once*; the inner history works as
+  before. A conversation-turn root opened on the other device keeps its card; its *Show in conversation* says so when that
+  page cannot show the turn.
+
 **The strip** sits at the very top of View, above the Controls bar, and never folds:
-- **row 1** is the root widget, with ⤢ (the whole history, near full screen);
-- **row 2** is ‹ the current entry ›, shown once there is more than the root.
+- **row 1** is the root widget, with where and ⤢ (the whole inner history, near full screen);
+- **row 2** is ‹ the current entry › (whenever there is a root), with **maximize** at its right;
+- **row 3** is **🕘 Recent roots · N ▾**: one tap drops the list down over the document. With nothing shown yet it is the
+  strip's only row, so a cold start can go straight back to a root.
+
+**Three modes:** **Full** (the Controls open), **Collapsed** (the Controls folded: the three rows, then the document) and
+**Maximized**: the maximize button keeps only row 2 (naming the root itself while the root is showing) and the document,
+hiding the row list and the status lines too (a render error still shows); in `/m` the View frame takes the whole screen,
+top bar and tabs away (`opcViewMaximized`, as the image lightbox's `opcViewImmersive` does; asked again when the View tab
+is shown or the lightbox closes). The same button, in the same place, restores. Kept per device (`pane_view_max_v1:‹embed›`),
+applied while a document is shown.
 
 Strip and sheet cards are whole targets: handles inside them are not decorated (`[data-opc-no-handles]`).
 
@@ -3008,11 +3037,16 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
 - **the pop-up:** two cards, the tapped one first; a live handle rerooting with its session active; a line asking to be
   shown in Programs; Show;
 - **the turn root:** its card, Show in conversation handing the turn back, and a reload keeping it;
-- **storage and reload:** a reload restoring the same entry; a `?handle=…&from=…&active=…` start; the 50-entry bound;
-  a corrupt store set aside;
-- **layout:** 390 px and glare.
+- **storage and reload:** a reload restoring the same entry; a `?handle=…&from=…&active=…` start (its earlier digging back
+  ahead of it from Recent roots); the 50-entry bound; a corrupt store set aside;
+- **Recent roots and maximize** (over `tests/view-roots-fake.js`, the store in memory): row 3's count, the list dropped down
+  under it, the root on screen first with its badge, a card picked, a note typed and saved, the filter; maximize keeping
+  only ‹ › and the document and asking the page around for the whole screen, and the same button restoring;
+- **layout:** 390 px (three rows, no sideways page) and glare.
 
-`view-history.test.cjs` pins its handle identity, entry names and position cleaning. `phone-programs.html` and
+`view-history.test.cjs` pins its handle identity, entry names, position cleaning, Recent-roots keys, depth badges and
+card times; `glimpse-view.test.cjs` the visits, saves, re-opens, picks, notes, a pane server from before the list and the
+three modes (with `/m`'s whole screen); `test_view_roots.py` the store and its route. `phone-programs.html` and
 `phone-viewer.html` add each row's handle at its left, `programPosition` (two sessions on one socket, a program root,
 the forest), where a tap came from, the reveal (filter reset, ancestors, in view, flash, no glance), and `/m` answering
 both through its Programs frame. `phone-viewer.html` also taps a handle in a Manager's message (its turn travels with

@@ -44,3 +44,26 @@ test('a position from the page around is reduced to what the cards show, bounded
   assert.equal('extra' in pos.cards[0].chain[0],false);
   assert.equal(H.cleanPosition({kind:'program',cards:[{id:'cc-1',chain:[{role:'Conductor'}]}]}).kind,'program');
 });
+
+test('one Recent-roots key per root: how a handle is read and its identity; a Dock picked or pasted is one root; other picks by a short hash',()=>{
+  assert.equal(H.rootKey({handle:'[ap:k7m2qf]',how:'node'}),'node:ap:K7M2QF');
+  assert.equal(H.rootKey({handle:'3F3754E2-1111-4222-8333-444455556666'}),'node:hex:3f3754e2');
+  assert.equal(H.rootKey({handle:'3f3754e2',how:'subtree'}),'subtree:hex:3f3754e2');
+  assert.equal(H.rootKey({pick:'dock',selection:{kind:'parcel',value:{dock:'[ap:DOCK01]'}}}),H.rootKey({handle:'[ap:DOCK01]',how:'dock'}));
+  const group=H.rootKey({pick:'group',selection:{kind:'parcel',value:{group:'grp-1a2b3c4d'}}});
+  assert.match(group,/^pick:group:[0-9a-z]{1,7}$/);
+  assert.equal(group,H.rootKey({pick:'group',selection:{kind:'parcel',value:{group:'grp-1a2b3c4d'}}}),'stable');
+  assert.notEqual(group,H.rootKey({pick:'group',selection:{kind:'parcel',value:{group:'grp-ffff0000'}}}));
+  assert.match(H.rootKey({pick:'estate',selection:{kind:'estate',value:'[ap:ESTAT1]'}}),/^pick:estate:/);
+  for(const no of [null,{},{handle:'not a handle'},{handle:'[ap:]'}])assert.equal(H.rootKey(no),null);
+});
+
+test('a card says how deep the digging went and when the root was last used',()=>{
+  assert.deepEqual([1,2,4,5,9,10,50].map(H.depthOf),[0,1,1,2,2,3,3]);
+  const now=new Date(2026,9,27,15,0).getTime(),at=(d,h)=>new Date(2026,9,27-d,h,5).getTime()/1000;
+  assert.match(H.whenText(at(0,9),now),/^\d{1,2}:05|^0?9:05/);
+  assert.match(H.whenText(at(1,9),now),/^yesterday /);
+  assert.doesNotMatch(H.whenText(at(3,9),now),/yesterday|Oct/);
+  assert.match(H.whenText(at(20,9),now),/Oct|10/);
+  assert.equal(H.whenText(null,now),'');
+});

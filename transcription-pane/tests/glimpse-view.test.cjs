@@ -8,6 +8,7 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const root=path.join(__dirname,'../static');
 const source=fs.readFileSync(path.join(root,'glimpse.js'),'utf8');
 const historySource=fs.readFileSync(path.join(root,'view-history.js'),'utf8');  // loaded before glimpse.js, as on the page
+const viewRootsFake=require('./view-roots-fake.js');  // Recent roots' server store, in memory
 const pickersSource=fs.readFileSync(path.join(root,'view-pickers.js'),'utf8');
 const pageHtml=fs.readFileSync(path.join(root,'glimpse.html'),'utf8');
 // The daemon's real include_rows replies (S1's code), shared with test_glimpse_routes.py.
@@ -38,9 +39,9 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,list}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,list,roots=viewRootsFake(),viewEmbed=null}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
-  el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;
+  el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;el('g-roots-panel').hidden=true;
   const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],meta:[],list:[],lb:[]},pending=[];
   // The Dock list's re-read (the full-screen picker's switches) and the ancestors read: replies the test controls.
   let docksReply=body=>({status:200,body:{schemaVersion:1,...body,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views Dock',favorite:true,local:false,depth:0},
@@ -58,6 +59,8 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     if(url==='/api/glimpse/ancestors'){const body=JSON.parse(options.body);log.ancestors.push(body);const r=await ancestorsReply(body);return respond(r.status,r.body);}
     if(url==='/api/files/meta'){const body=JSON.parse(options.body);log.meta.push(body);const r=meta?meta(body):{status:200,body:{schemaVersion:1,files:body.paths.map(path=>({path,exists:true,width:1500,height:950}))}};return respond(r.status,r.body);}
     if(url==='/api/files/list'){const body=JSON.parse(options.body);log.list.push(body);if(!list)throw new Error('unexpected listing');const r=await list(body);return respond(r.status,r.body);}
+    // Recent roots: the in-memory stand-in for view_roots.py (or a reply the test gives, e.g. a pane server from before it).
+    if(url==='/api/view/roots'){const body=options.body?JSON.parse(options.body):null;const r=typeof roots==='function'?await roots(options.method||'GET',body):roots.handle(options.method||'GET',body);return respond(r.status,r.body);}
     if(String(url).startsWith('/nexus-md/'))return respond(404,{schemaVersion:1,status:'request',error:'Missing NEXUS asset glimpse-md-render.js in checkout /x; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane'});
     throw new Error('unexpected request '+url);
   };
@@ -72,7 +75,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
       rows.forEach((row,i)=>{if(opts.sortBy!=='none'&&i%3===0){const sep=new El(null);sep.daysep=true;container.children.push(sep);}
         const el=new El(null);el.rowIndex=i;el.click=()=>{opts.onClick(i,{type:'click'});container.focus();};row._rowEl=el;container.children.push(el);});}}:{})});
   const document={getElementById:el,createElement:tag=>new El(null,tag),createDocumentFragment:()=>Object.assign(new El(null),{fragment:true}),
-    body:new El('body'),execCommand:()=>false,documentElement:{clientHeight:800,dataset:{}}};
+    body:new El('body'),execCommand:()=>false,documentElement:{clientHeight:800,dataset:viewEmbed?{viewEmbed}:{}}};
   const win={document,fetch,console,setTimeout,clearTimeout,performance,Promise,JSON,Number,Math,Date,Object,String,Array,RegExp,Error,Set,Map,
     navigator:{clipboard:{writeText:t=>{log.clipboard.push(t);return Promise.resolve();}}},
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
@@ -89,9 +92,9 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
 }
 const flush=()=>new Promise(r=>setTimeout(r,5));
 
-test('cold start: one catalog read, nothing rendered, no cache refresh; full names listed',async()=>{
+test('cold start: one Recent roots read and one catalog read, nothing rendered, no cache refresh; full names listed',async()=>{
   const p=page();await flush();
-  assert.deepEqual(p.log.fetches,[['/api/glimpse/catalog','GET']]);
+  assert.deepEqual(p.log.fetches,[['/api/view/roots','GET'],['/api/glimpse/catalog','GET']]);
   assert.deepEqual(p.rows('dock').map(o=>o.textContent),['⭐ Pane Views Dock']);
   assert.deepEqual(p.rows('group').map(o=>o.textContent),['opc pane']);
   assert.equal(p.el('g-dock-count').textContent,'1');assert.equal(p.el('g-group-count').textContent,'1');
@@ -680,7 +683,7 @@ test('include archives on a tapped row: the tap asks for it, and switching it ke
 
 test('the Dock switches: All / Local re-read the Docks alone, mark ⭐ and Ⓛ, are remembered per device; a failure goes back to the list shown',async()=>{
   const s=memory(),p=page({storage:s});await flush();
-  assert.deepEqual(p.log.fetches,[['/api/glimpse/catalog','GET']],'cold start: the catalog only');
+  assert.deepEqual(p.log.fetches,[['/api/view/roots','GET'],['/api/glimpse/catalog','GET']],'cold start: Recent roots and the catalog only');
   p.api.openSheet('dock');
   assert.equal(p.el('g-psheet').hidden,false);assert.equal(p.el('g-psheet-title').textContent,'Favorite Docks');
   p.el('g-docks-all').checked=true;p.el('g-docks-all').fire('change');await flush();
@@ -696,7 +699,7 @@ test('the Dock switches: All / Local re-read the Docks alone, mark ⭐ and Ⓛ, 
   assert.equal(sheetRows()[1].dataset.depth,'1');
   // a new page on this device reads the remembered list after the catalog
   const q=page({storage:s});await flush();await flush();
-  assert.deepEqual(q.log.fetches.map(f=>f[0]),['/api/glimpse/catalog','/api/glimpse/docks']);
+  assert.deepEqual(q.log.fetches.map(f=>f[0]),['/api/view/roots','/api/glimpse/catalog','/api/glimpse/docks']);
   assert.equal(q.el('g-dock-label').textContent,'All + local Docks');
   // a pane server not restarted yet (404): the list shown stays, the switches go back to it, and it says so
   const r=page();await flush();r.api.openSheet('dock');
@@ -1049,4 +1052,146 @@ test('an estate that cannot be rendered at all shows the node itself, the estate
   assert.equal(p.el('g-estate-toggle').textContent,'Show the estate');
   fail=false;p.el('g-estate-toggle').click();await flush();
   assert.deepEqual([p.log.renders.at(-1).kind,p.el('g-error').hidden,p.el('g-estate-toggle').textContent],['estate',true,'Show the node']);
+});
+
+// ---- Recent roots (the outer history) and the three modes (Full, Collapsed, Maximized)
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const plain=v=>JSON.parse(JSON.stringify(v));  // values from the page's realm, compared here
+const ops=roots=>roots.log.slice(1).map(c=>c.op+(c.key?':'+c.key:''));
+
+test('Recent roots: a fresh root is a visit, the inner history is saved there in order, the row counts the list',async()=>{
+  const roots=viewRootsFake(),p=page({roots,narrow:false});await flush();
+  const h=p.api.history();
+  assert.deepEqual(roots.log,[{op:'read'}],'one read at the start, nothing written');
+  assert.equal(p.el('g-roots').hidden,true,'nothing listed and nothing shown: no row');
+  await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside',where:'Chat'});await flush();
+  assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1']);
+  assert.equal(roots.log[1].device,'page');assert.equal(roots.log[1].root.where,'Chat');
+  assert.deepEqual([p.el('g-roots').hidden,p.el('g-roots-count').textContent,p.el('g-hist-nav').hidden],[false,'· 1',false],'row 2 shows at a lone root (maximize lives there)');
+  await p.api.openFromPage('[ap:LINKA1]',{node:null});await flush();
+  assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1'],'a tap is saved after a pause, not at once');
+  await sleep(760);await h.settled();
+  assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1','save:node:ap:ROOTA1']);
+  assert.deepEqual([roots.db.roots[0].entries.map(e=>e.handle),roots.db.roots[0].cursor],[['[ap:ROOTA1]','[ap:LINKA1]'],1]);
+  assert.match(roots.db.roots[0].entries[1].name,/^Doc for /,'named from its reply');
+  // Back, then a new root: the pending save goes first, then the visit
+  p.el('g-back').click();await flush();
+  await p.api.openHandle('3f3754e2-1111-4222-8333-444455556666','node',{from:'outside'});await flush();await h.settled();
+  assert.deepEqual(ops(roots).slice(2),['save:node:ap:ROOTA1','visit:node:hex:3f3754e2']);
+  assert.equal(roots.db.roots.find(r=>r.key==='node:ap:ROOTA1').cursor,0,'where A was left: back at its root');
+  assert.deepEqual(roots.list().roots.map(r=>r.key),['node:hex:3f3754e2','node:ap:ROOTA1'],'most recently used first');
+  assert.equal(p.el('g-roots-count').textContent,'· 2');
+});
+
+test('Recent roots: a root opened again brings its digging back ahead of it; a card picked from the list goes back to where it stood',async()=>{
+  const roots=viewRootsFake(),p=page({roots,narrow:false});await flush();const h=p.api.history();
+  await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await flush();
+  for(const x of ['[ap:LINKA1]','[ap:LINKB2]','[ap:LINKC3]'])await p.api.openFromPage(x,{node:null});
+  p.el('g-back').click();await flush();await h.flushOuter();await h.settled();
+  assert.equal(roots.db.roots[0].cursor,2,'left at 3/4');
+  await p.api.openHandle('[ap:ROOTB2]','node',{from:'outside'});await flush();await h.settled();
+  // A again from outside (another chat link): the root shown, the four entries back, ahead of it
+  await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside',where:'Chat'});await flush();await h.settled();await flush();
+  assert.deepEqual(plain([h.state.entries.map(e=>e.handle),h.state.cursor]),[['[ap:ROOTA1]','[ap:LINKA1]','[ap:LINKB2]','[ap:LINKC3]'],0]);
+  assert.equal(p.el('g-fwd').disabled,false);assert.equal(p.el('g-hist-count').textContent,'4');
+  assert.equal(p.log.renders.at(-1).value.node,'[ap:ROOTA1]');
+  // the cards: the root on screen first, its badge from this page; B with its own
+  const cards=h.cards();
+  assert.deepEqual(plain(cards.map(c=>[c.key,c.count,!!c.here])),[['node:ap:ROOTA1',4,true],['node:ap:ROOTB2',1,false]]);
+  // dug to 3/4 again, then B picked from the list, then A picked back: A lands at 3/4, where it stood, and renders that entry
+  p.el('g-fwd').click();await flush();p.el('g-fwd').click();await flush();
+  await h.selectRoot('node:ap:ROOTB2');await flush();
+  assert.deepEqual(plain([h.state.entries.length,h.root().handle,p.log.renders.at(-1).value.node]),[1,'[ap:ROOTB2]','[ap:ROOTB2]']);
+  await h.selectRoot('node:ap:ROOTA1');await flush();
+  assert.deepEqual(plain([h.state.cursor,h.state.entries.length,p.log.renders.at(-1).value.node]),[2,4,'[ap:LINKB2]']);
+  assert.equal(p.el('g-now').textContent.startsWith('3/4 · '),true);
+  // the card of a root left at its root says where its digging went on to
+  await h.selectRoot('node:ap:ROOTB2');await flush();p.api.history().go(0);
+  await h.selectRoot('node:ap:ROOTA1');await flush();p.el('g-back').click();p.el('g-back').click();await flush();
+  await h.selectRoot('node:ap:ROOTB2');await flush();
+  const left=h.cards().find(c=>c.key==='node:ap:ROOTA1');
+  assert.deepEqual(plain([left.cursor,left.count,left.last.handle]),[0,4,'[ap:LINKC3]']);
+  // a tap meanwhile wins over a visit's late answer: nothing is pushed under it
+  const slow=viewRootsFake(),q=page({roots:(method,body)=>new Promise(r=>setTimeout(()=>r(slow.handle(method,body)),body?.op==='visit'?40:0)),narrow:false});await flush();
+  slow.handle('POST',{schemaVersion:1,op:'save',key:'node:ap:ROOTA1',entries:[{id:1,root:true,handle:'[ap:ROOTA1]',how:'node'},{id:2,handle:'[ap:OLD001]',how:'node'}],cursor:1});
+  await q.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await q.api.openFromPage('[ap:NEW001]',{node:null});await sleep(80);
+  assert.deepEqual(plain(q.api.history().state.entries.map(e=>e.handle)),['[ap:ROOTA1]','[ap:NEW001]']);
+});
+
+test('Recent roots: a cold start with roots listed and nothing shown offers them; the pick renders it with its whole inner history',async()=>{
+  const roots=viewRootsFake();
+  roots.handle('POST',{schemaVersion:1,op:'save',key:'dock:ap:DOCK01',entries:[{id:3,root:true,kind:'pick',pick:'dock',selection:{label:'Dock · ⭐ Pane Views Dock',kind:'parcel',value:{dock:'[ap:DOCK01]'},body:false},label:'Dock · ⭐ Pane Views Dock',from:'view'},{id:4,handle:'[ap:INDOCK]',how:'node',name:'[ap:INDOCK] Inside'}],cursor:1});
+  const p=page({roots,narrow:true});await flush();const h=p.api.history();
+  assert.deepEqual([p.el('g-hist').hidden,p.el('g-hist-row').hidden,p.el('g-hist-nav').hidden,p.el('g-roots').hidden],[false,true,true,false],'row 3 alone');
+  assert.equal(p.el('g-roots-count').textContent,'· 1');
+  p.el('g-roots-open').click();await flush();
+  assert.equal(p.el('g-roots-panel').hidden,false);assert.equal(p.el('g-roots-title').textContent,'Recent roots · 1');
+  const [card]=h.cards();assert.deepEqual(plain([card.key,card.count,card.cursor,card.at.handle]),['dock:ap:DOCK01',2,1,'[ap:INDOCK]']);
+  await h.selectRoot('dock:ap:DOCK01');await flush();
+  assert.equal(p.el('g-roots-panel').hidden,true);
+  assert.deepEqual(plain([h.root().kind,h.state.cursor,p.log.renders.at(-1).value]),['pick',1,{node:'[ap:INDOCK]'}]);
+  assert.deepEqual(ops(roots).slice(-1),['open:dock:ap:DOCK01']);
+  // the same Dock pasted as Dock is the same root
+  const key=p.win.opcViewHistory.rootKey;
+  assert.equal(key({handle:'[ap:dock01]',how:'dock'}),'dock:ap:DOCK01');
+  assert.equal(key({selection:{kind:'parcel',value:{dock:'[ap:DOCK01]'}},pick:'dock'}),'dock:ap:DOCK01');
+  assert.match(key({selection:{kind:'parcel',value:{group:'grp-1'}},pick:'group'}),/^pick:group:[0-9a-z]{1,7}$/);
+});
+
+test('Recent roots: a note on the root on screen lists it first if needed, shows on its card, and travels with the list',async()=>{
+  const roots=viewRootsFake(),p=page({roots:(m,b)=>new Promise(r=>setTimeout(()=>r(roots.handle(m,b)),b?.op==='visit'?30:0)),narrow:false});await flush();const h=p.api.history();
+  void p.api.openHandle('[ap:SHOTS1]','node',{from:'outside'});await flush();
+  h.startNote('node:ap:SHOTS1');h.outer.editing.text='  the grouped screenshots for the bake-off ';
+  assert.equal(await h.saveNote(),true);await h.settled();
+  const listed=roots.db.roots.find(r=>r.key==='node:ap:SHOTS1');
+  assert.equal(listed.note,'the grouped screenshots for the bake-off');
+  assert.equal(h.cards()[0].note,'the grouped screenshots for the bake-off');assert.equal(h.outer.editing,null);
+  // a note on a root no longer listed (removed on the other device): the list comes back with the 404 and says so
+  roots.db.roots=[];h.startNote('node:ap:SHOTS1');h.outer.editing.text='x';h.outer.list=[];
+  roots.handle('POST',{schemaVersion:1,op:'limit',limit:10});
+  assert.equal((await h.saveNote()),true,'the root on screen is listed again first, then noted');
+});
+
+test('Recent roots: a pane server from before the list (its 404, a 405 for a change) says so once; the inner history works as before',async()=>{
+  const calls=[],p=page({narrow:false,roots:(method,body)=>{calls.push(method+(body?':'+body.op:''));return method==='GET'?{status:404,body:{error:'not found'}}:{status:405,body:{error:'method not allowed'}};}});await flush();
+  const h=p.api.history();
+  assert.equal(h.outer.status,'missing');
+  await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await p.api.openFromPage('[ap:LINKA1]',{node:null});await h.flushOuter();await flush();
+  assert.deepEqual(calls,['GET'],'nothing is written to a server that cannot keep it');
+  assert.deepEqual([h.state.entries.length,h.state.cursor],[2,1]);
+  assert.deepEqual([p.el('g-roots').hidden,p.el('g-roots-count').textContent],[false,'need the pane server restarted once']);
+});
+
+test('the three modes: maximize keeps only ‹ › and the document, per device and only while a document is shown; Controls stay Full or Collapsed underneath',async()=>{
+  const s=memory(),p=page({storage:s,narrow:false});await flush();const root=p.win.document.documentElement.dataset;
+  p.el('g-max').click();
+  assert.deepEqual([root.viewMax,p.el('g-max').getAttribute('aria-pressed')],['false','true'],'nothing shown: the chooser stays in reach');
+  assert.deepEqual(s.sets.at(-1),['pane_view_max_v1:page','1']);
+  await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await flush();
+  assert.equal(root.viewMax,'true');
+  assert.match(p.el('g-now').textContent,/^1\/1 · ⌂ \[ap:ROOTA1\] · Doc for /,'row 2 names the root while its widget is away');
+  assert.match(p.el('g-max').getAttribute('aria-label'),/^Restore/);
+  p.el('g-max').click();
+  assert.deepEqual([root.viewMax,p.el('g-now').textContent],['false','1/1 · the root']);
+  // another page on this device starts maximized once something is shown
+  const q=page({storage:s,narrow:false});q.el('g-max').click();await flush();
+  await q.api.openHandle('[ap:ROOTB2]','node',{from:'outside'});await flush();
+  assert.equal(q.win.document.documentElement.dataset.viewMax,'true');
+  // the Controls' own toggle still switches Full and Collapsed
+  q.el('g-max').click();q.el('g-ctl-toggle').click();assert.equal(q.el('g-ctl-body').hidden,false);q.el('g-ctl-toggle').click();assert.equal(q.el('g-ctl-body').hidden,true);
+});
+
+test('maximize in /m: the page around takes the whole screen, asks again when the tab is shown, and after the lightbox gives it back',async()=>{
+  const calls=[],immersive=[],around={opcViewMaximized:on=>calls.push(on),opcViewImmersive:on=>immersive.push(on)};
+  const p=page({embedded:true,viewEmbed:'phone',around,lightbox:lightboxStub(),storage:memory()});await flush();
+  await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await flush();await flush();
+  p.log.controller?.close();calls.length=0;
+  p.el('g-max').click();assert.deepEqual(calls,[true]);
+  p.api.shown();assert.deepEqual(calls,[true,true],'the View tab shown again: asked again');
+  p.log.onOpen(0);p.log.controller.close();
+  assert.deepEqual(calls,[true,true,true],'the lightbox closed: the whole screen asked for again');
+  p.el('g-max').click();assert.deepEqual(calls.at(-1),false);
+  const desk=page({narrow:false,embedded:true,viewEmbed:'desktop',around,storage:memory()});await flush();
+  await desk.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await flush();calls.length=0;
+  desk.el('g-max').click();assert.deepEqual(calls,[],'the desktop pane maximizes inside its own frame');
 });

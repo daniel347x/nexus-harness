@@ -3492,8 +3492,9 @@ const phoneManager = (() => {
       const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src='/m-programs.html';
     } else if (view === 'glimpse') {
       // The View page loads once, on the first tap, and stays mounted (its document, scroll and choices kept); it reads
-      // nothing until Dan chooses, and nothing at all while hidden.
+      // nothing until Dan chooses, and nothing at all while hidden. Shown again, a maximized View takes the screen again.
       const frame=$('glimpse-frame'); if (!frame.getAttribute('src')) frame.src='/glimpse.html';
+      else { try { frame.contentWindow?.opcGlimpseView?.shown?.(); } catch (_) { /* not loaded yet: it asks by itself */ } }
     } else if (view === 'context') {
       state.contextNext.clear(); state.ocContextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false);
       void window.OCChatGPTAccounts?.get($('chatgpt-account'))?.refresh(); void poll();
@@ -3808,7 +3809,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMaximize,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view, its keyboard shell back at home when the text box still has the keyboard. The maximized text box scrolls as a panel (a runway below its buttons) and has a thumb margin beside the editor: a drag there scrolls, a tap blurs the editor (the escape from the iPad's floating keyboard bar). 'glimpse' (no button) is View's frame over the whole screen, edge to edge, while its image lightbox is open (opcViewImmersive).,
+  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view, its keyboard shell back at home when the text box still has the keyboard. The maximized text box scrolls as a panel (a runway below its buttons) and has a thumb margin beside the editor: a drag there scrolls, a tap blurs the editor (the escape from the iPad's floating keyboard bar). 'glimpse' (no button) is View's frame over the whole screen, edge to edge, while its image lightbox is open (opcViewImmersive); 'view' (View's own maximize button, inside its frame) is the same frame over the whole screen on View's own background, the top bar and tabs away until View restores (opcViewMaximized).,
   // ]
   function setMaximized(kind) {
     const previous=state.maximized;
@@ -3820,7 +3821,7 @@ const phoneManager = (() => {
       $(panels[name]).classList.toggle('m-maximized-panel',on); button.innerHTML=on ? RESTORE : MAXIMIZE;
       button.setAttribute('aria-pressed',String(on)); button.setAttribute('aria-label',label); button.title=label;
     }
-    $('glimpse').classList.toggle('m-maximized-panel',kind === 'glimpse');
+    $('glimpse').classList.toggle('m-maximized-panel',kind === 'glimpse' || kind === 'view');
     if (kind !== 'draft') $('composer').scrollTop=0;
     updatePhoneViewport();
     // Maximizing never opens the keyboard by itself; tap into the text to type.
@@ -3838,6 +3839,13 @@ const phoneManager = (() => {
     if (on) { if (state.view === 'glimpse' && state.maximized !== 'glimpse') setMaximized('glimpse'); }
     else if (state.maximized === 'glimpse') setMaximized(null);
     return state.maximized === 'glimpse';
+  }
+  // View maximized by its own button (its frame calls parent.opcViewMaximized): the whole screen too, on View's own
+  // background, until it restores; the lightbox may take it meanwhile, and View asks again when it closes.
+  function phoneViewMaximized(on) {
+    if (on) { if (state.view === 'glimpse' && !state.maximized) setMaximized('view'); }
+    else if (state.maximized === 'view') setMaximized(null);
+    return state.maximized === 'view';
   }
   // @beacon[
   //   id=opc-pane@phonePaste,
@@ -4008,7 +4016,7 @@ const phoneManager = (() => {
     paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
-    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,state,
+    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,state,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
     rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};
 })();
@@ -4020,7 +4028,8 @@ globalThis.opcOpenInView=(handle,origin)=>phoneManager.openInView(handle,origin?
 globalThis.opcProgramPosition=(handle,active)=>phoneManager.programPosition(handle,active);
 globalThis.opcRevealSession=key=>phoneManager.revealSession(key);
 globalThis.opcShowTurn=turn=>phoneManager.showTurn(turn);
-// View's image lightbox (its frame): the whole screen while it is open.
+// View's image lightbox (its frame): the whole screen while it is open; View maximized by its own button, the same.
 globalThis.opcViewImmersive=on=>phoneManager.viewImmersive(!!on);
+globalThis.opcViewMaximized=on=>phoneManager.viewMaximized(!!on);
 
 phoneManager.start();

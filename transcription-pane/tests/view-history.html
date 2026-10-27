@@ -1,6 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>View history and the root widget — actual View page in /m's frame, inert transport, a scripted page around</title>
 <style>body{margin:0}iframe{width:390px;height:844px;border:0;display:block}pre{white-space:pre-wrap}</style>
 <iframe id="m-glimpse-frame" title="Actual View page, framed as /m frames it"></iframe><pre id="results">running…</pre>
+<script src="view-roots-fake.js"></script>
 <script>
 // The actual static/glimpse.html with view-history.js, glimpse.js and handle-links.js, in a frame whose id is /m's (so it
 // keys its history as the phone's). This page plays the page around it (m.js's role): it answers where a socket sits
@@ -17,6 +18,8 @@
   window.opcProgramPosition=async(handle,active)=>{fx.positions.push([handle,active]);const p=typeof fx.position==='function'?fx.position(handle,active):fx.position;if(!p)return null;
     const out=JSON.parse(JSON.stringify(p));out.cards.forEach(c=>c.active=c.id===active);out.cards.sort((a,b)=>Number(b.active)-Number(a.active));return out;};
   window.opcRevealSession=key=>{fx.reveals.push(key);return true;};
+  // Recent roots: the pane server's store in memory; maximize asks the page around (/m) for the whole screen.
+  fx.roots=viewRootsFake();fx.max=[];window.opcViewMaximized=on=>{fx.max.push(on);return on;};
   fx.turns=[];window.opcShowTurn=turn=>{fx.turns.push(turn);return Promise.resolve(true);};
   const line=(id,role,handle,name,status='')=>({id,key:'s:'+id,role,handle,name,status});
   const PROG={key:'p:TREE01',core:'TREE01',title:'MCI · single server',kind:'full',managerSession:'207',count:40,conductors:32};
@@ -43,6 +46,7 @@
       if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'🎙️ TRANSCRIPTION PANE #wfy-ns--fav'}],groups:[{handle:'grp-1a2b3c4d',name:'opc · pane slice group'}],errors:[]});
       if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown=parent.historyFixture.md(body);
         return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-22T15:00:00Z',request:body});}
+      if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(options.method||'GET',options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
       throw new Error('No real transport permitted: '+url);
     };`;
   fx.md=mdFor;
@@ -75,9 +79,9 @@
     check('a socket from Programs: one entry, the root, rendered as Node; its position came with it (no lookup)',hist.state.entries.length===1&&hist.state.cursor===0&&
       JSON.stringify(last())==='{"kind":"parcel","value":{"node":"[ap:SEAT01]"},"options":{"headings_only":false,"include_rows":true}}'&&fx.positions.length===0&&
       hist.root().kind==='socket'&&hist.root().active==='cc-seat-31');
-    check('the root widget: ⌂ handle · role · 2 sessions, the tapped session\'s name below; row 2 hidden at a lone root; ⤢ 1',!g('hist').hidden&&
+    check('the root widget: ⌂ handle · role · 2 sessions, the tapped session\'s name below; row 2 at a lone root says 1/1 (maximize lives there); ⤢ 1',!g('hist').hidden&&
       g('root').querySelector('.g-hcard-title').textContent==='⌂ [ap:SEAT01] · Lead seat · 2 sessions'&&g('root').querySelector('.g-hcard-sub').textContent==='RECON · Pre-pass · Waypoint 2'&&
-      g('hist-nav').hidden&&g('hist-count').textContent==='1'&&g('root').dataset.kind==='socket');
+      !g('hist-nav').hidden&&g('now').textContent==='1/1 · the root'&&g('back').disabled&&g('fwd').disabled&&g('hist-count').textContent==='1'&&g('root').dataset.kind==='socket');
     check('the history is stored under the phone\'s key with the root\'s kind, active session and cards',stored().entries[0].kind==='socket'&&stored().entries[0].active==='cc-seat-31'&&
       stored().entries[0].position.cards.length===2&&stored().cursor===0);
     // --- handles tapped in the document add entries; the entry is named from the reply's first heading
@@ -101,7 +105,7 @@
     const cards=()=>[...g('hist-list').querySelectorAll('.g-hcard')];
     check('⤢ opens the sheet: every entry a card, the root first, the one showing marked, the one ahead dimmed',!g('hist-sheet').hidden&&cards().length===3&&
       cards()[0].classList.contains('g-hroot')&&cards()[1].getAttribute('aria-current')==='true'&&cards()[2].dataset.ahead==='true'&&
-      cards()[1].querySelector('.g-hcard-n').textContent==='2 · showing'&&g('hist-title').textContent==='History · 3');
+      cards()[1].querySelector('.g-hcard-n').textContent==='2 · showing'&&g('hist-title').textContent==='Inner history · 3');
     check('the sheet and the strip are whole-card targets: a handle in them is not a handle (no decoration, no hit)',(()=>{const p=textBox(cards()[1],'[ap:LINKA1]');
       return p&&!w.opcHandleLinks.handleAt(p.x,p.y)&&![...w.CSS.highlights.get('opc-handle')].some(r=>g('hist').contains(r.startContainer)||g('hist-sheet').contains(r.startContainer));})());
     cards()[2].click();await settled();
@@ -199,8 +203,10 @@
       g('root').querySelector('.g-hcard-title').textContent==='⌂ [ap:SEAT01] · Lead seat · 2 sessions'&&g('now').textContent.startsWith('2/3 · [ap:LINKA1]')&&fx.positions.length===0);
     // --- a handle tapped before the View page loaded: ?handle=…&from=…&active=… is a fresh root, its position looked up
     fx.positions.length=0;await load('handle=%5Bap%3ASEAT01%5D&from=programs&active=cc-seat-32');await until(()=>hist.root()?.lookup==='done'&&!api.state.busy,'url root');
-    check('?handle=…&from=programs&active=… starts a fresh root (the stored history replaced), its position looked up with that session active',hist.state.entries.length===1&&
-      JSON.stringify(fx.positions[0])==='["[ap:SEAT01]","cc-seat-32"]'&&hist.root().active==='cc-seat-32'&&hist.root().from==='programs'&&stored().entries.length===1);
+    await hist.settled();await sleep(20);
+    check('?handle=…&from=programs&active=… starts a fresh root (the stored history replaced: the root shown), its position looked up with that session active, its earlier digging back ahead of it from Recent roots',
+      hist.state.cursor===0&&hist.root().handle==='[ap:SEAT01]'&&hist.state.entries.map(e=>e.handle).join()==='[ap:SEAT01],[ap:LINKA1],[ap:LINKB2]'&&
+      JSON.stringify(fx.positions[0])==='["[ap:SEAT01]","cc-seat-32"]'&&hist.root().active==='cc-seat-32'&&hist.root().from==='programs'&&stored().cursor===0&&!g('fwd').disabled);
     // --- the bound: at most 50 entries, the root kept
     for(let i=0;i<60;i++)hist.push('[ap:BULK'+String(i).padStart(2,'0')+']');
     await settled();
@@ -208,14 +214,15 @@
       hist.state.entries[1].handle==='[ap:BULK11]'&&hist.state.cursor===49&&stored().entries.length===50&&fx.store.get(KEY).length<=w.opcViewHistory.STORE_MAX);
     // --- a corrupt store is set aside, never a broken page
     fx.store.set(KEY,'{"v":1,"entries":[{"id":"x"}]');await load();
-    check('an unreadable stored history: no strip, no error, the page works',g('hist').hidden&&!fx.errors.length&&(g('handle').value='[ap:AFTER1]',g('handle-render').click(),true));
+    check('an unreadable stored history: no root rows (Recent roots may still offer the list), no error, the page works',g('hist-row').hidden&&g('hist-nav').hidden&&!fx.errors.length&&(g('handle').value='[ap:AFTER1]',g('handle-render').click(),true));
     await settled();check('… and the next root starts a fresh one',hist.state.entries.length===1&&stored().entries[0].handle==='[ap:AFTER1]');
     // --- 390 px: no sideways page, thumb-sized strip controls; glare lifts the strip's small print
     await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();
     const noSideways=()=>d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&d.body.scrollWidth<=d.body.clientWidth+1;
-    const strip=[g('root'),g('hist-open'),g('back'),g('now'),g('fwd')];
-    check('at 390 px: no sideways page; root card and ⤢ ≥ 44 px, ‹ › and the current entry ≥ 36 px; the strip is two rows ('+Math.round(g('hist').getBoundingClientRect().height)+' px)',
-      noSideways()&&strip.slice(0,2).every(b=>b.getBoundingClientRect().height>=44)&&strip.slice(2).every(b=>b.getBoundingClientRect().height>=36)&&g('hist').getBoundingClientRect().height<=96);
+    const strip=[g('root'),g('hist-open'),g('back'),g('now'),g('fwd'),g('max'),g('roots-open')];
+    check('at 390 px: no sideways page; root card and ⤢ ≥ 44 px, ‹ › the current entry, maximize and Recent roots ≥ 36 px; the strip is three rows ('+Math.round(g('hist').getBoundingClientRect().height)+' px)',
+      noSideways()&&strip.slice(0,2).every(b=>b.getBoundingClientRect().height>=44)&&strip.slice(2).every(b=>b.getBoundingClientRect().height>=36)&&g('hist').getBoundingClientRect().height<=140&&
+      g('max').getBoundingClientRect().right>=g('now').getBoundingClientRect().right&&g('roots').getBoundingClientRect().top>=g('hist-nav').getBoundingClientRect().bottom);
     g('hist-open').click();
     const sheet=g('hist-sheet').querySelector('.g-sheet-panel').getBoundingClientRect();
     check('the sheet is near full screen over View',sheet.height>=w.innerHeight*0.85&&sheet.width>=w.innerWidth*0.9);
@@ -223,6 +230,41 @@
     const normal=cs('.g-hcard-sub','fontSize');w.opcGlare.apply(true);await sleep(10);
     check('glare: the strip\'s small print bright and larger ('+normal+' → '+cs('.g-hcard-sub','fontSize')+')',cs('.g-hcard-sub','fontSize')==='14px'&&cs('.g-hcard-sub','color')==='rgb(225, 233, 245)'&&cs('#g-now','fontSize')==='15.5px');
     w.opcGlare.apply(false);
+    // --- Recent roots (the outer history): row 3 under ‹ ›, its list dropped down over the document, a card back to its root, a note
+    await hist.settled();await sleep(30);
+    const listed=fx.roots.db.roots.length,rcards=()=>[...g('roots-list').querySelectorAll('.g-rcard')];
+    check('row 3: 🕘 Recent roots · '+listed+' (every root this test opened, from the store)',listed>=5&&!g('roots').hidden&&g('roots-count').textContent==='· '+listed);
+    g('roots-open').click();await until(()=>!g('roots-panel').hidden&&rcards().length===listed,'Recent roots dropped down');
+    const panel=g('roots-panel').querySelector('.g-sheet-panel').getBoundingClientRect();
+    const rowBottom=g('roots').getBoundingClientRect().bottom,wide=Math.max(...rcards().map(c=>c.scrollWidth-c.clientWidth));
+    check('the list drops down from row 3 over the document (panel '+Math.round(panel.top)+'–'+Math.round(panel.bottom)+' px, row 3 ends at '+Math.round(rowBottom)+', the frame '+w.innerHeight+'), no sideways page or card ('+wide+')',
+      panel.top>=rowBottom&&panel.bottom<=w.innerHeight+1&&noSideways()&&wide<=1);
+    check('one card per root, the root on screen first and marked, its badge '+rcards()[0].querySelector('.g-rdepth')?.textContent+' = its '+hist.state.entries.length+' entries, a badge on each',
+      rcards()[0].getAttribute('aria-current')==='true'&&rcards()[0].querySelector('.g-rdepth').textContent===String(hist.state.entries.length)&&rcards().every(c=>c.querySelector('.g-rdepth')));
+    const other=rcards()[1],key=other.dataset.key;other.querySelector('.g-hcard-title').click();
+    await until(()=>g('roots-panel').hidden&&w.opcViewHistory.rootKey(hist.root())===key&&!api.state.busy,'a card picked');
+    check('a card goes back to that root: the list folds, the root rendered at where it stood',g('roots-panel').hidden&&w.opcViewHistory.rootKey(hist.root())===key&&
+      fx.roots.log.at(-1).op==='open'&&fx.roots.log.at(-1).key===key);
+    g('roots-open').click();await until(()=>!g('roots-panel').hidden&&rcards().length,'the list again');
+    rcards()[0].querySelector('[data-act="note"]').click();
+    const area=g('roots-list').querySelector('textarea');
+    check('📝 Note opens its box inside the card, focused, at 16 px (no iOS zoom)',!!area&&d.activeElement===area&&cs(area,'fontSize')==='16px');
+    area.value='the grouped screenshots';area.dispatchEvent(new w.Event('input',{bubbles:true}));
+    g('roots-list').querySelector('[data-act="save"]').click();
+    await until(()=>fx.roots.db.roots.find(r=>r.key===key)?.note==='the grouped screenshots'&&!g('roots-list').querySelector('textarea'),'note saved');
+    check('Save keeps the note with the root in the store and shows it on its card',rcards()[0].querySelector('.g-rcard-note')?.textContent==='📝 the grouped screenshots');
+    g('roots-filter').value='grouped';g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
+    check('the filter finds a root by its note',rcards().length===1&&rcards()[0].dataset.key===key);
+    g('roots-close').click();
+    // --- maximize: only ‹ the current entry › and the document; the page around asked for the whole screen; the same button restores
+    const gone=sel=>cs(sel,'display')==='none';
+    g('max').click();await sleep(30);
+    check('maximize: the root widget, Recent roots and the Controls away, ‹ › kept and naming the root at the root, the document right under it; /m asked for the whole screen',
+      d.documentElement.dataset.viewMax==='true'&&gone('#g-hist-row')&&gone('#g-roots')&&gone('#g-ctl')&&!gone('#g-hist-nav')&&fx.max.at(-1)===true&&
+      g('max').getAttribute('aria-pressed')==='true'&&g('scroll').getBoundingClientRect().top-g('hist-nav').getBoundingClientRect().bottom<=12&&noSideways());
+    g('max').click();await sleep(30);
+    check('… and the same button, in the same place, brings everything back',d.documentElement.dataset.viewMax==='false'&&!gone('#g-hist-row')&&!gone('#g-roots')&&
+      fx.max.at(-1)===false&&g('max').getAttribute('aria-pressed')==='false');
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
