@@ -15,6 +15,8 @@ import zlib
 from http.server import ThreadingHTTPServer
 from urllib.parse import quote
 
+from browser_scratch import scratch_dir
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import server
 
@@ -59,10 +61,8 @@ def webp(kind, width, height):
 class FilesHarness(unittest.TestCase):
     """Scratch files and a real Handler on an ephemeral loopback port."""
     def setUp(self):
-        # Scratch on the repository's own drive (/mnt/e/…), so E:/… names the same file.
-        tmp = pathlib.Path(__file__).resolve().parents[2] / "tmp"
-        tmp.mkdir(exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(dir=tmp)
+        # External scratch on the Windows-accessible drive, so E:/… names the same file.
+        self.temp = tempfile.TemporaryDirectory(dir=scratch_dir('fixtures/files-routes'))
         self.dir = pathlib.Path(self.temp.name)
         self.shot = self.dir / "My Shots" / "card dark.png"
         self.shot.parent.mkdir()

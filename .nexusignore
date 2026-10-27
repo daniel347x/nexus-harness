@@ -26,8 +26,9 @@ katex
 .venv-wsl
 .runs
 
-# Agent scratch / temporary files: never mapped (Manager-Session-055).
-# Convention for agents: put throwaway files in tmp/ or scratch/, or prefix them tmp_ / scratch_.
+# Scratch goes in __repos/oc-scratch/opencode-companion/, never inside a repository.
+# Delete your own scratch when done; keep only receipts a record cites. Browser runners delete their Chrome profiles.
+# Old scratch exclusions remain as a fallback; never mapped.
 steer_*.md
 tmp
 tmp_*

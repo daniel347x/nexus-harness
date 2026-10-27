@@ -29,7 +29,9 @@ scripts/.oc_config.json
 # warm-cache base packages + registry (local state, rebuilt from manifests)
 packages/
 
-# Agent scratch / temporary files: never committed (mirrors .nexusignore, Manager-Session-055)
+# Scratch goes in __repos/oc-scratch/opencode-companion/, never inside a repository.
+# Delete your own scratch when done; keep only receipts a record cites. Browser runners delete their Chrome profiles.
+# Old scratch exclusions remain as a fallback; never committed (mirrors .nexusignore).
 steer_*.md
 tmp/
 tmp_*

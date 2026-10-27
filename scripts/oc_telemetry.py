@@ -1059,11 +1059,11 @@ def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[di
 # ---------------------------------------------------------------------------------------------- the rules
 #
 # Path rules: a repository is a folder under REPOS (the quick-worker folder is never a project); its tmp/ and tmp_*
-# files, /tmp, /mnt/c/tmp, tool-output spills, caches and test receipts are scratch; .md/.txt/.rst files and docs/
+# files, the external oc-scratch area, /tmp, /mnt/c/tmp, tool-output spills, caches and test receipts are scratch; .md/.txt/.rst files and docs/
 # folders are docs. Docs and scratch reads are not source reads; a docs edit is an edit.
 
 REPOS = "/mnt/e/__daniel347x/__Dan_Root/__repos/"
-NOT_PROJECT = ("quick-worker",)
+NOT_PROJECT = ("quick-worker", "oc-scratch")
 SCRATCH_RX = re.compile(r"^(/tmp/|/mnt/c/tmp/|/home/[^/]+/\.local/share/opencode/tool-output/|/root/|/home/[^/]+/\.cache/)"
                         r"|/tmp/|/tests/\.runs/|\.last_run\.json$|/\.pytest_cache/|/__pycache__/")
 DOC_RX = re.compile(r"(\.md|\.txt|\.rst)$|/docs?/", re.I)
@@ -1072,7 +1072,7 @@ SRC_EXT = re.compile(r"\.(py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|sh|ps1|sql|json|jsonl
 
 
 def path_kind(path: str) -> str:
-    """repo-src | repo-doc | scratch | other"""
+    """repo-src | repo-doc | scratch | other; oc-scratch and historical repo tmp stay scratch."""
     p = (path or "").replace("\\", "/")
     if re.match(r"^[A-Za-z]:/", p):
         p = "/mnt/" + p[0].lower() + p[2:]

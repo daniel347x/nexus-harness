@@ -7,7 +7,9 @@ import email.message
 import importlib.util
 import io
 import json
+import os
 import pathlib
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -15,6 +17,8 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
+
+import browser_scratch as scratch_paths
 
 spec = importlib.util.spec_from_file_location("tool_inspector_pane", pathlib.Path(__file__).resolve().parents[1] / "server.py")
 pane = importlib.util.module_from_spec(spec)
@@ -49,12 +53,101 @@ def records():
     return session, message
 
 
+class ScratchPathsTests(unittest.TestCase):
+    """The shared fixture/browser scratch contract, without launching Chrome."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=scratch_paths.scratch_dir('fixtures'))
+        self.addCleanup(self.temp.cleanup)
+        self.root = pathlib.Path(self.temp.name) / 'override'
+        env = patch.dict(os.environ, OC_SCRATCH=str(self.root))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_external_default_override_parts_and_receipt_containment(self):
+        self.assertEqual(scratch_paths.DEFAULT_ROOT.parent.name, 'oc-scratch')
+        self.assertEqual(scratch_paths.scratch_root(), self.root)
+        for part in ('profiles', 'receipts', 'fixtures/inspector'):
+            self.assertTrue(scratch_paths.scratch_dir(part).is_dir())
+        receipt = scratch_paths.receipt_dir(self.root / 'receipts' / 'check')
+        self.assertTrue(receipt.is_dir())
+        with self.assertRaises(ValueError):
+            scratch_paths.receipt_dir(pathlib.Path(self.temp.name) / 'outside')
+
+    def test_profile_cleanup_success_and_failure_preserve_receipts(self):
+        receipt = scratch_paths.receipt_dir(self.root / 'receipts' / 'check') / 'result.json'
+        receipt.write_text('{}')
+        with scratch_paths.chrome_profile('chrome-check-') as profile:
+            self.assertEqual(profile.parent, self.root / 'profiles')
+            (profile / 'Chrome state').write_text('disposable')
+        self.assertFalse(profile.exists())
+        with self.assertRaisesRegex(RuntimeError, 'suite failed'):
+            with scratch_paths.chrome_profile('chrome-shot-') as failed:
+                raise RuntimeError('suite failed')
+        self.assertFalse(failed.exists())
+        self.assertEqual(receipt.read_text(), '{}')
+
+    def test_profile_removal_retries_a_windows_lock(self):
+        with patch.object(scratch_paths.shutil, 'rmtree', side_effect=[PermissionError('locked'), None]) as remove, \
+                patch.object(scratch_paths.time, 'sleep') as sleep:
+            self.assertTrue(scratch_paths.remove_profile(self.root / 'profiles' / 'locked'))
+        self.assertEqual(remove.call_count, 2)
+        sleep.assert_called_once_with(0.1)
+
+    def test_locked_profile_is_left_for_next_sweep_without_masking_failure(self):
+        with patch.object(scratch_paths.shutil, 'rmtree', side_effect=PermissionError('locked')) as remove, \
+                patch.object(scratch_paths.time, 'sleep'), patch('sys.stderr', new=io.StringIO()) as stderr:
+            with self.assertRaisesRegex(RuntimeError, 'original failure'):
+                with scratch_paths.chrome_profile('chrome-locked-') as profile:
+                    raise RuntimeError('original failure')
+        self.assertEqual(remove.call_count, 6)
+        self.assertTrue(profile.is_dir())
+        self.assertIn('left for the next sweep', stderr.getvalue())
+
+    def test_startup_sweep_only_removes_old_profiles(self):
+        profiles = scratch_paths.scratch_dir('profiles')
+        stale = profiles / 'chrome-crashed'
+        fresh = profiles / 'chrome-running'
+        stale.mkdir()
+        fresh.mkdir()
+        os.utime(stale, (1, 1))
+        receipt = scratch_paths.receipt_dir(self.root / 'receipts' / 'old') / 'result.json'
+        receipt.write_text('{}')
+        os.utime(receipt.parent, (1, 1))
+        scratch_paths.sweep_profiles()
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.is_dir())
+        self.assertTrue(receipt.is_file())
+
+    def test_all_five_runners_cleanup_profiles_on_browser_timeout(self):
+        import capture_pane_shots
+        import capture_phone_shots
+        import run_browser_checks
+        import run_browser_suite
+        import run_diff_view_browser
+        for runner, args in (
+                (run_browser_checks, ['--receipt-dir', str(self.root / 'receipts/checks'), '--suite', 'tool-inspector']),
+                (run_browser_suite, ['--receipt-dir', str(self.root / 'receipts/suite'), 'tool-inspector']),
+                (capture_phone_shots, ['--out', str(self.root / 'receipts/phone'), '--shots', 'chat']),
+                (capture_pane_shots, ['--out', str(self.root / 'receipts/pane'), '--shots', 'collapsed']),
+                (run_diff_view_browser, [])):
+            with self.subTest(runner=runner.__name__), \
+                    patch('sys.argv', [runner.__name__, *args]), \
+                    patch.object(runner.http.server, 'ThreadingHTTPServer') as server, \
+                    patch.object(runner.threading, 'Thread'), patch.object(runner.time, 'sleep'), \
+                    patch.object(runner.subprocess, 'run', side_effect=subprocess.TimeoutExpired('chrome', 1)):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    runner.main()
+                self.assertEqual(list((self.root / 'profiles').iterdir()), [])
+                server.return_value.shutdown.assert_called_once()
+                server.return_value.server_close.assert_called_once()
+
+
 class ClaudeMailboxTests(unittest.TestCase):
     """Native calls use the real reader, not fake OpenCode parts or a second mailbox."""
     def setUp(self):
         from claude_reader import ClaudeReader
         from test_claude_reader import SESSION, record, uid
-        scratch = pathlib.Path(__file__).resolve().parents[2] / "tmp/u2-sol61"
+        scratch = scratch_paths.scratch_dir('fixtures/tool-inspector')
         self.temp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.temp.cleanup)
         self.path = pathlib.Path(self.temp.name) / (SESSION + ".jsonl")
