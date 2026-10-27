@@ -120,6 +120,16 @@ so a profile that deliberately enables cron or disables the state push keeps its
 :func:`collector_envelope` reports that process ineligible instead of overriding or refusing it.
 """
 
+FORCED_PROFILE_ENV = {
+    "CLAUDE_CODE_GLOB_NO_IGNORE": "false",
+}
+"""Settings env a fresh launch materializes where the maintained profile is silent.
+
+``CLAUDE_CODE_GLOB_NO_IGNORE=false`` makes Claude Code's Glob honour ``.gitignore`` (its default walks
+ignored folders such as a repository's ``tmp/`` for minutes). It lives in code, not in the maintained JSON,
+so it arrives together with its envelope review: a running host keeps an older review list in memory and
+marks a launch carrying an unreviewed name uncollectable."""
+
 FORCED_PROFILE_SETTINGS = {
     "cleanupPeriodDays": 3650,
 }
@@ -1025,7 +1035,8 @@ def build_launch(
         # The generated profile materializes the collector's native gates where the maintained
         # profile is silent; a resume keeps the stored settings bytes and carries the gates in the
         # child environment only, and only where the stored profile is silent.
-        profile = {**FORCED_PROFILE_SETTINGS, **profile, "env": {**FORCED_LAUNCH_ENV, **profile["env"]}}
+        profile = {**FORCED_PROFILE_SETTINGS, **profile,
+                   "env": {**FORCED_LAUNCH_ENV, **FORCED_PROFILE_ENV, **profile["env"]}}
         resolution = resolve_workflowy_endpoint(workflowy_url, base_environ)
         previous_url = None
         mcp_bytes = None  # built from the resolved endpoint below

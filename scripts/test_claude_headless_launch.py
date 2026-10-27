@@ -45,7 +45,7 @@ EXPECTED_PROFILE_ENV = {
     "CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
     "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS",
     "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS",
-    "CLAUDE_CODE_GLOB_TIMEOUT_SECONDS", "CLAUDE_CODE_GLOB_NO_IGNORE", "CLAUDE_CODE_WEBFETCH_DEADLINE_MS",
+    "CLAUDE_CODE_GLOB_TIMEOUT_SECONDS", "CLAUDE_CODE_WEBFETCH_DEADLINE_MS",
     "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS", "CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS",
     "DISABLE_AUTO_COMPACT", "MAX_MCP_OUTPUT_TOKENS", "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
@@ -549,7 +549,7 @@ def test_maintained_profile_is_the_hour_profile_without_the_capacity_wait_cap(tm
 
     result = build(tmp_path)
     applied = {**launch.FORCED_PROFILE_SETTINGS, **json.loads(json.dumps(profile))}
-    applied["env"] = {**profile["env"], **launch.FORCED_LAUNCH_ENV}
+    applied["env"] = {**profile["env"], **launch.FORCED_LAUNCH_ENV, **launch.FORCED_PROFILE_ENV}
     assert applied["cleanupPeriodDays"] >= 3650   # Claude Code's 30-day transcript sweep never applies
     assert result["profile"] == applied
     assert json.loads((tmp_path / "settings.json").read_text(encoding="utf-8")) == applied
@@ -1329,3 +1329,9 @@ def test_a_manager_fork_refuses_changed_agents_or_an_unreviewed_request_env(tmp_
                                       encoding="utf-8")
     with pytest.raises(ValueError, match="unreviewed variable"):
         build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base), role="worker")
+
+
+def test_fresh_launch_materializes_glob_honouring_gitignore(tmp_path):
+    """A fresh launch's generated profile carries CLAUDE_CODE_GLOB_NO_IGNORE=false (from code, not the JSON)."""
+    assert launch.FORCED_PROFILE_ENV == {"CLAUDE_CODE_GLOB_NO_IGNORE": "false"}
+    assert "CLAUDE_CODE_GLOB_NO_IGNORE" in launch.ENVELOPE_REVIEWED_PROFILE_ENV
