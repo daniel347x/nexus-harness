@@ -135,6 +135,10 @@ button:disabled { opacity: .5; cursor: default; }
 #m-sub-send { height: 44px; font-weight: 650; border-color: #3f9e6a; background: #1f4d37; }
 #m-sub-status, #m-first-messages .m-new-hint { font-size: 13px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
 #m-sub-status:empty { display: none; }
+/* Runtime/model/thinking: one block that moves into whichever box is open (＋ or ↳), so it carries its own look. */
+.m-choices-slot:empty { display: none; }
+#m-new-choices { display: flex; flex-direction: column; gap: 6px; }
+#m-new-choices label { font-size: 13px; color: var(--dim); }
 #m-sub-status[data-error="true"] { color: #ffbdad; }
 #m-first-messages summary { padding: 3px 0; font-size: 13.5px; color: var(--dim); cursor: pointer; }
 .m-first-actions { display: flex; gap: 6px; }

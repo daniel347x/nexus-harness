@@ -7,11 +7,12 @@
     until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5)}throw Error('fixture did not settle')};
   try {
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
-    const [html,app,shared,defaults,core,view,sessions,sessionsCss]=await Promise.all(['index.html','app.js','opencode-manager.js','refine-defaults.js','refine-core.js','refine-view.js','sessions.html','sessions.css'].map(read));
+    const [html,app,shared,defaults,core,view,sessions,sessionsCss,managerOrder]=await Promise.all(['index.html','app.js','opencode-manager.js','refine-defaults.js','refine-core.js','refine-view.js','sessions.html','sessions.css','manager-order.js'].map(read));
     const form=sessions.match(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/)[0];
     const env=d=>({schemaVersion:1,backend:'opencode',...d}),a='ses_desktopAAAA',b='ses_desktopBBBB',worker='ses_desktopWORK';
     const model={providerID:'openai',id:'gpt-fixture',variant:'high'},models=[{providerID:'openai',id:'gpt-fixture',name:'GPT fixture',variants:{low:{},high:{},max:{}}},
-      {providerID:'openrouter',id:'other/model',name:'Other real catalog fixture',variants:{medium:{}}}];
+      {providerID:'openrouter',id:'other/model',name:'Other real catalog fixture',variants:{medium:{}}},
+      {providerID:'openai',id:'gpt-6.1-sol-fast',name:'GPT-6.1 Sol Fast',variants:{low:{},medium:{},high:{},xhigh:{}}}];
     const state=(sid,witness)=>env({sessionId:sid,target:{backend:'opencode',sessionId:sid,witness:witness.repeat(64)},title:'OpenCode '+sid,
       agent:'manager',model:{...model},busy:true,capabilities:{send:true,control:true,context:true},
       context:{status:'measured',usedTokens:150000,window:872000,measuredAt:Date.now(),basis:'input + cache read + cache write + output + reasoning'}});
@@ -41,6 +42,9 @@
       }
       if(path==='/api/opencode/receipt')return inert.missing?response({error:'native receipt unreadable'},502):response(inert.records.get(q.get('operationId')));
       if(path==='/api/claude/launch-defaults')return response({schemaVersion:1,backend:'claude',name:'Manager fixture',model:'claude-opus-5-5',effort:'high'});
+      // Pane-served like launch-defaults (no host); the host's own routes answer as a stopped host does.
+      if(path==='/api/claude/first-messages'&&inert.firstMessages)return response({schemaVersion:1,backend:'claude',...inert.firstMessages,defaults:{},custom:{}});
+      if(inert.claudeDown&&path.startsWith('/api/claude/')){inert.claudeHost.push(path);return response({error:'host unavailable; retained history is independent'},502);}
       if(url==='https://api.anthropic.com/v1/messages'){
         inert.providers.push(body);
         return new Response([{type:'message_start',message:{id:'fixture',type:'message',role:'assistant',content:[],stop_reason:null,usage:{input_tokens:10,output_tokens:0}}},
@@ -56,9 +60,9 @@
         Object.defineProperty(window,'localStorage',{value:{get length(){return top.inert.store.size},key:i=>[...top.inert.store.keys()][i],getItem:k=>top.inert.store.get(k)??null,setItem:(k,v)=>top.inert.store.set(k,String(v)),removeItem:k=>top.inert.store.delete(k)}});
         Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}}});window.confirm=()=>{throw Error('OpenCode must not confirm')};
         window.BroadcastChannel=class{postMessage(){}close(){}};`;
-      const exposed=app.replace(/main\(\);\s*$/,'')+`\nfixture.api={state,wire,send,refine,showRefineView,buildContext,freezeRefineTarget,acceptOpenCodeManager,pollOpenCodeManager,controlOpenCodeManager,openCodeManagerApi,saveDraft,draftChanged,newManagerRuntime,launchNewManager};wire();`;
+      const exposed=app.replace(/main\(\);\s*$/,'')+`\nfixture.api={state,wire,send,refine,showRefineView,buildContext,freezeRefineTarget,acceptOpenCodeManager,pollOpenCodeManager,controlOpenCodeManager,openCodeManagerApi,saveDraft,draftChanged,newManagerRuntime,launchNewManager,openNewManager,openNewSub,launchNewSub};wire();`;
       frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}"><style>${sessionsCss}</style>`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-        .replace('<section id="target-row"',form+'<section id="target-row"').replace('</body>',()=>[mock,defaults,core,view,shared,exposed].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('<section id="target-row"',form+'<section id="target-row"').replace('</body>',()=>[mock,defaults,core,view,shared,managerOrder,exposed].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(20);w=frame.contentWindow;d=w.document;api=w.fixture.api;box=d.getElementById('transcript');
     }
     const draft=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));api.saveDraft()},posts=()=>inert.calls.filter(c=>c.path==='/api/opencode/send');
@@ -93,6 +97,42 @@
     await api.launchNewManager();await sleep(10);const launch=[...inert.records.values()].find(r=>r.kind==='launch');
     check('same New Manager form launches catalog model/variant/persona without a turn',launch.intent.model.variant==='max'&&launch.intent.model.providerID==='openai'&&launch.intent.agent==='manager'&&launch.sent===false&&posts().length===count);
     check('created OpenCode Manager selected with draft preserved',api.state.ocManagerTarget.sessionId===launch.nativeId&&box.value==='launch draft');
+    // ↳ Sub-session, the crisis route: Claude host stopped. The box carries New Manager's own runtime/model/thinking
+    // (Native Claude by default, as before); OpenCode · GPT-6.1 Sol Fast · xhigh starts the sub-session and sends its text.
+    api.state.backend='claude';d.getElementById('manager-new-runtime').value='claude';await api.newManagerRuntime();
+    inert.firstMessages={manager:'Hello, Manager-Session-{N}.',subSession:'Sub-session {N}-{letter} of Manager-Session-{N}.\n\nReason for this sub-session: '};
+    inert.claudeDown=true;inert.claudeHost=[];
+    d.getElementById('claude-sessions-frame').contentWindow.opcSidebar={managerNames:()=>[['Manager-Session-226','x'],['Manager-Session-226-a']]};
+    draft('crisis draft');await api.openNewSub();
+    const choices=d.getElementById('manager-new-choices'),shown=id=>{const n=d.getElementById(id);return w.getComputedStyle(n.closest('label')||n).display!=='none'&&n.getBoundingClientRect().width>0};
+    check('↳ opens 226-b with New Manager’s own runtime/model/thinking inside its box, Native Claude by default',
+      !d.getElementById('claude-new-sub-form').hidden&&d.getElementById('claude-new-manager-form').hidden&&d.getElementById('claude-new-sub-choices-slot').contains(choices)&&
+      d.getElementById('manager-new-runtime').value==='claude'&&['manager-new-runtime','claude-new-model','claude-new-effort'].every(shown)&&!shown('opencode-new-settings')&&
+      d.getElementById('claude-new-sub-title').textContent==='Sub-session 226-b of Manager-Session-226'&&
+      d.getElementById('claude-new-sub-text').getBoundingClientRect().bottom<=d.getElementById('manager-new-runtime').getBoundingClientRect().top&&
+      d.getElementById('claude-new-effort').getBoundingClientRect().bottom<=d.getElementById('claude-new-sub-send').getBoundingClientRect().top);
+    const runtime=d.getElementById('manager-new-runtime');runtime.value='opencode';runtime.dispatchEvent(new w.Event('change'));
+    await until(()=>d.getElementById('opencode-new-model').options.length===3&&shown('opencode-new-settings'));
+    check('OpenCode in the sub-session box shows persona, catalog model and thinking and hides the Claude fields',
+      ['opencode-new-agent','opencode-new-model','opencode-new-variant'].every(shown)&&!shown('claude-new-model')&&!shown('claude-new-effort'));
+    d.getElementById('opencode-new-agent').value='manager-gpt';
+    const ocModel=d.getElementById('opencode-new-model');ocModel.value='openai/gpt-6.1-sol-fast';ocModel.dispatchEvent(new w.Event('change'));
+    d.getElementById('opencode-new-variant').value='xhigh';
+    d.getElementById('claude-new-sub-text').value+='Claude host is down';
+    const subText='Sub-session 226-b of Manager-Session-226.\n\nReason for this sub-session: Claude host is down';
+    const sendOf=t=>[...inert.records.values()].find(r=>r.kind==='send'&&r.intent.original===t);
+    await api.launchNewSub();await until(()=>sendOf(subText)&&!api.state.sending);
+    const subLaunch=[...inert.records.values()].find(r=>r.kind==='launch'&&r.intent.name==='Manager-Session-226-b'),opening=sendOf(subText);
+    check('Claude host down: OpenCode · GPT-6.1 Sol Fast · xhigh starts Manager-Session-226-b, selects it and sends the box once as its first message; the draft stays',
+      subLaunch&&subLaunch.intent.agent==='manager-gpt'&&subLaunch.intent.model.providerID==='openai'&&subLaunch.intent.model.id==='gpt-6.1-sol-fast'&&
+      subLaunch.intent.model.variant==='xhigh'&&opening.intent.target.sessionId===subLaunch.nativeId&&api.state.ocManagerTarget.sessionId===subLaunch.nativeId&&
+      [...inert.records.values()].filter(r=>r.kind==='send'&&r.intent.original===subText).length===1&&d.getElementById('claude-new-sub-form').hidden&&box.value==='crisis draft');
+    check('the crisis route never calls a Claude host route ['+inert.claudeHost.join(', ')+']',!inert.claudeHost.some(p=>/launch-manager|\/send$|reconnect/.test(p)));
+    await api.openNewManager();
+    check('＋ New Manager takes the same controls back, still on the choice made in the sub-session box',d.getElementById('claude-new-choices-slot').contains(choices)&&
+      d.getElementById('claude-new-sub-form').hidden&&!d.getElementById('claude-new-manager-form').hidden&&runtime.value==='opencode'&&
+      d.getElementById('opencode-new-agent').value==='manager-gpt'&&ocModel.value==='openai/gpt-6.1-sol-fast');
+    inert.claudeDown=false;
     check('browser fixture has no hidden script errors',inert.errors.length===0);
     document.body.dataset.testPassed='true';
   } catch(e) {checks.push({name:e.stack||String(e),passed:false});document.body.dataset.testPassed='false'}

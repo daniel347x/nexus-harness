@@ -104,6 +104,9 @@
         }
         const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null;
         let data;
+        // A stopped Claude host: its own routes answer as the pane does then (launch defaults and first messages are pane-served).
+        if(fx.claudeDown&&/^\\/api\\/claude\\/(sessions|state|events|receipt|control-receipt|send|control|launch-manager|reconnect|context|target)$/.test(u.pathname)){
+          fx.claudeHost.push(u.pathname);return json(claudeEnv({status:'unavailable',error:'host unavailable; retained history is independent'}),502);}
         if(u.pathname==='/api/claude/sessions'){
           if(fx.failClaudeInventory)return json(claudeEnv({status:'unavailable',error:'fixture Claude host down'}),503);
           data=claudeEnv({sessions:q.role==='Manager'?[fx.C]:[],hasMore:false,status:'complete'});
@@ -215,7 +218,7 @@
       };
     `;
     // The shared model list the iframe's mock needs, exposed on the fixture (a parent object cannot be built inside its own string).
-    const models=[modelFlash,modelSol];
+    const models=[modelFlash,modelSol,{providerID:'openai',id:'gpt-6.1-sol-fast',name:'GPT-6.1 Sol Fast',variants:{low:{},medium:{},high:{},xhigh:{}},limit:{context:872000},enabled:true}];
     fx.models=models;
     let w,d,api,box;
     const frame=document.getElementById('phone');
@@ -480,6 +483,44 @@
       fx.intentPosts.filter(i=>i.kind==='launch').at(-1).name==='Manager-Session-220-a'&&el('sub-form').hidden&&
       sendIntents().at(-1).original==='Sub-session 220-a of Manager-Session-220.\n\nReason for this sub-session: watch the test run'&&
       sendIntents().at(-1).target.sessionId===api.state.selected&&box.value==='My own draft stays.');
+
+    // The crisis route on the phone: a page loaded while the Claude host is stopped lists no Claude chip, yet ↳ still
+    // numbers from the Claude Managers this phone last saw, and its box carries New Manager's own runtime/model/thinking.
+    fx.C.title='Manager-Session-226';await mount();box=el('draft');await until(()=>el('managers').textContent.includes('Manager-Session-226'),'226 listed');
+    check('a good Claude read is remembered on the phone, names only',JSON.parse(fx.store.get('pane_m_v1:claude_manager_names')||'[]').some(n=>n.includes('Manager-Session-226')));
+    fx.claudeDown=true;fx.claudeHost=[];await mount();box=el('draft');
+    await until(()=>/Claude Managers unavailable/.test(el('list-status').textContent),'cold page with the Claude host down');
+    edit('Phone crisis draft.');await api.openNewSub();
+    const rectM=id=>el(id).getBoundingClientRect(),choicesM=el('new-choices');
+    check('cold page, Claude host down: ↳ names 226-a and shows New Manager’s own runtime/model/thinking in its box, Claude by default',
+      !api.state.managers.some(t=>t.backend==='claude')&&el('sub-title').textContent==='Sub-session 226-a of Manager-Session-226'&&
+      el('sub-choices-slot').contains(choicesM)&&el('new-runtime').value==='claude'&&!el('sub-form').hidden&&el('new-form').hidden&&
+      /last saw/.test(el('sub-status').textContent)&&rectM('new-runtime').width>200&&rectM('sub-text').bottom<=rectM('new-runtime').top&&
+      rectM('new-options').bottom<=rectM('sub-send').top);
+    el('new-runtime').value='opencode';el('new-runtime').dispatchEvent(new w.Event('change'));
+    await until(()=>el('new-oc-model').options.length===3&&el('new-agent').options.length>=2,'sub-session catalog');
+    el('new-options').open=true;
+    el('new-agent').value='manager-gpt';el('new-agent').dispatchEvent(new w.Event('change'));
+    el('new-oc-model').value='2';el('new-oc-model').dispatchEvent(new w.Event('change'));
+    el('new-oc-variant').value='xhigh';el('new-oc-variant').dispatchEvent(new w.Event('change'));
+    check('OpenCode in the ↳ box shows persona, catalog model and thinking (the Claude fields hidden) and names the choice',
+      w.getComputedStyle(el('new-oc-fields')).display!=='none'&&w.getComputedStyle(el('new-claude-fields')).display==='none'&&
+      rectM('new-oc-variant').width>0&&/manager-gpt/.test(el('new-choice').textContent));
+    el('sub-text').value+='the Claude host is down';const sendsBeforeCrisis=sendIntents().length;
+    await api.launchNewSub();await until(()=>sendIntents().length===sendsBeforeCrisis+1&&!api.state.sending,'crisis sub-session first message');
+    const crisisLaunch=fx.intentPosts.filter(i=>i.kind==='launch').at(-1);
+    check('Claude host down: OpenCode · GPT-6.1 Sol Fast · xhigh starts Manager-Session-226-a, selects it and sends the box once; the draft stays',
+      crisisLaunch.name==='Manager-Session-226-a'&&crisisLaunch.agent==='manager-gpt'&&crisisLaunch.model.providerID==='openai'&&
+      crisisLaunch.model.id==='gpt-6.1-sol-fast'&&crisisLaunch.model.variant==='xhigh'&&
+      sendIntents().at(-1).original==='Sub-session 226-a of Manager-Session-226.\n\nReason for this sub-session: the Claude host is down'&&
+      sendIntents().at(-1).target.sessionId===api.state.selected&&api.state.selected===fx.ops.get(crisisLaunch.operationId)?.nativeId);
+    check('… with the sub-session box closed, the draft untouched and no Claude host launch or Send ['+fx.claudeHost.join(', ')+']',
+      el('sub-form').hidden&&box.value==='Phone crisis draft.'&&!fx.claudeHost.some(p=>/launch-manager|\/send$|reconnect/.test(p))&&
+      !fx.requests.some(([u])=>u.startsWith('/api/claude/launch-manager')));
+    await api.openNewManager();
+    check('＋ New Manager takes the same controls back, still on the choice made in the ↳ box',el('new-choices-slot').contains(choicesM)&&
+      el('sub-form').hidden&&!el('new-form').hidden&&el('new-runtime').value==='opencode'&&el('new-agent').value==='manager-gpt');
+    fx.claudeDown=false;
 
     check('no fixture/script error escaped during the run',fx.postErrors.length===0);
     const passed=checks.filter(c=>c.passed).length;

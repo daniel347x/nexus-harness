@@ -1109,10 +1109,17 @@ current behavior only.
   letter the one after the highest letter that number already has (`a` when none; a skipped letter
   stays skipped; `static/manager-order.js` `nextSub`). It opens a box with the sub-session default
   filled in (`sub-session 219-b of Manager-Session-219`, the [ap:M8T0EO] instruction and the
-  `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`; Dan adds
-  the reason and presses **Send**, which launches `Manager-Session-219-b` through New Manager's own
-  path (its runtime, model and thinking) and sends that text as its first message. The pane never
-  runs `oc.sh session sub` itself: the new sub-session does, per [ap:M8T0EO].
+  `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`. Under
+  the text sit **New Manager's own runtime, model and thinking controls** (one set of controls that
+  moves into whichever box is open, desktop and phone alike, so the two never differ; Native Claude
+  and Opus 5.5 / high by default, as before). Dan adds the reason, picks the runtime if Claude is
+  not the one that works (OpenCode → persona, catalog model such as `openai/gpt-6.1-sol-fast`,
+  thinking such as `xhigh`), and presses **Send**, which launches `Manager-Session-219-b` through
+  New Manager's own path and sends that text as its first message (an OpenCode sub-session gets
+  the same journaled first-message intent an OpenCode New Manager gets). The OpenCode route never
+  touches the Claude host, so it is the crisis route while that host is down. The pane never runs
+  `oc.sh session sub` itself: the new sub-session does, per [ap:M8T0EO], and stamps
+  `--session 219-b` from then on.
 * **Quota row** (desktop sidebar only, under ＋ New Manager, above the Show filter; `static/sessions-quota.js`,
   never loaded by `/m` or `/m-programs.html`): one small gauge per allotment window the phone's Context
   view shows (Claude five-hour `5h`, `wk`, `Fable`; every ChatGPT window), each a pie, short label and
@@ -2544,7 +2551,10 @@ The new Manager is selected in the chip row as soon as the host lists it, before
 message, and its first message (the desktop's, above) goes out as soon as it is ready; if you chose
 another Manager meanwhile, your choice wins and nothing is sent. **↳** beside ＋ is the desktop's
 ↳ Sub-session: the next letter of the newest primary chip, its first-message box with room for
-the reason, then **Send**. Its state line reads *Getting
+the reason, ＋'s own Runtime and *Model and thinking* under it (Claude by default), then **Send**.
+A page loaded while the Claude host is down lists no Claude chip, so ↳ also counts the Claude
+Managers' names from this phone's last good Claude read (`pane_m_v1:claude_manager_names`, display
+names only) and says so. Its state line reads *Getting
 ready · Send waits for it*. A Send while it is still starting waits until it is ready, as a Send
 to a sleeping Manager waits after its reconnect; editing the text or choosing another Manager
 cancels that Send. A refused launch keeps the form open with the host's reason. A lost reply
