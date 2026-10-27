@@ -616,6 +616,8 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .tool-bar.pending { border-left-color:#e9c479; } .tool-bar.failed { border-color:#ff8080; }
 .tool-bar.running { background:var(--running-bg); border-left-color:var(--running-border); }
 .tool-bar.running .tool-title { color:var(--running-text); }
+/* 📦 An archived call is its one-line preview: it reads as a tool bar but has nothing to inspect. */
+.tool-bar.archived-call { cursor:default; } .tool-bar.archived-call:hover { background:var(--tool-bg); border-color:transparent; border-left-color:var(--tool-accent); }
 .tool-title { grid-column:1; grid-row:1; overflow-wrap:anywhere; font-size:var(--fs-small); color:var(--tool-title); font-weight:600; }
 .tool-preview { grid-column:1 / -1; grid-row:2; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:var(--preview-lines,3); overflow:hidden; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.4 var(--mono); color:var(--tool-preview); }
 .tool-sizes { grid-column:2; grid-row:1; display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; align-items:baseline; }

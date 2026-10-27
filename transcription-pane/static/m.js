@@ -168,7 +168,8 @@ const phoneManager = (() => {
   }
   // Where a conversation's pages and tool bodies are read, and whose pages they must be: the selected
   // Manager (exact execution and generation, unchanged), a viewed Claude session (its host execution,
-  // else the transcript handle it was opened with) or a viewed OpenCode session (its ses_ id).
+  // else the transcript handle it was opened with), a viewed OpenCode session (its ses_ id) or a 📦 History
+  // conversation (its archived key; read-only by nature, its tools a one-line preview with no body to read).
   const claudeEvents=(chat,q)=>'/api/claude/events?'+new URLSearchParams({sessionRef:chat.sessionRef,scopeRef:chat.scopeRef,...q});
   const claudeTool=(chat,callRef,fileEpoch)=>'/api/claude/tool-record?'+new URLSearchParams({callRef,fileEpoch});
   const READERS={
@@ -178,7 +179,10 @@ const phoneManager = (() => {
       same:(chat,data)=>chat.executionId ? data.source === 'host' && data.executionId === chat.executionId : !data.executionId && data.sessionRef === chat.sessionRef},
     opencode:{backend:'opencode',events:(chat,q)=>'/api/opencode/events?'+new URLSearchParams({id:chat.sessionRef,...q}),
       tool:(chat,callRef,fileEpoch)=>'/api/opencode/tool-record?'+new URLSearchParams({id:chat.sessionRef,callRef,fileEpoch}),
-      same:(chat,data)=>data.source === 'opencode' && data.sessionRef === chat.sessionRef}};
+      same:(chat,data)=>data.source === 'opencode' && data.sessionRef === chat.sessionRef},
+    history:{backend:'history',events:(chat,q)=>'/api/history/events?'+new URLSearchParams({key:chat.key,...q}),tool:null,
+      same:(chat,data)=>data.source === 'history' && data.sessionRef === chat.sessionRef}};
+  const HISTORY_KEY=/^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})$/;
   // A chat's resident window, by row position (seq): every position from top to hi that was read is on screen
   // (or invisible: a tool result, a reminder); keep holds the live tail's trim back to that position (phonePage).
   const WINDOW={top:null,hi:null,keep:null,paging:false};
@@ -334,7 +338,7 @@ const phoneManager = (() => {
     const working=viewerActivity().busy;
     $('title').textContent=v.title; $('state').dataset.busy=String(working === true);
     // The chip is narrow on a phone; the state line carries the whole name.
-    $('state').textContent='Read-only · '+v.label+': '+v.title+(working === true ? ' · Working' : working === false ? ' · idle' : ' · activity unknown');
+    $('state').textContent='Read-only · '+v.label+': '+v.title+(v.backend === 'history' ? ' · 📦 archived' : working === true ? ' · Working' : working === false ? ' · idle' : ' · activity unknown');
     renderHalt(haltLine(v,v.label === 'Manager'));
   }
   // A session halted for a usage-limit lockout: the one line quota-halt.js words from its live state (this generation's
@@ -544,6 +548,9 @@ const phoneManager = (() => {
     const title=str(s.title,400) ? s.title : null, label=str(s.label,40) ? s.label : null;
     if (s.backend === 'opencode') return /^ses_[A-Za-z0-9]{8,64}$/.test(s.id || '') ?
       {backend:'opencode',sessionRef:s.id,scopeRef:'main',executionId:null,title:title || s.id,label:label || 'OpenCode'} : null;
+    // 📦 History: an archived conversation by its key and the handles its row carries; never a Manager, never promoted.
+    if (s.backend === 'history') return HISTORY_KEY.test(s.key || '') && str(s.sessionRef) && str(s.scopeRef) ?
+      {backend:'history',key:s.key,sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:null,title:title || s.key,label:label || 'History'} : null;
     if (s.backend !== 'claude' || !str(s.sessionRef) || !str(s.scopeRef)) return null;
     return {backend:'claude',sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:opt('executionId'),uuid:opt('uuid'),source:opt('source'),
       parentUuid:opt('parentUuid'),agentId:opt('agentId'),title:title || 'Session '+String(s.uuid || '').slice(0,8),label:label || 'Session'};
@@ -552,7 +559,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneOpenSession,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Programs' Read › (a Claude row or native subagent) or Read conversation › (an OpenCode glance) opens that session read-only in Chat: a listed Manager opens as itself (Claude by executionId, OpenCode by ses_ id); an OpenCode session not in the inventory is validated through GET /api/opencode/manager and becomes the writable Manager only on a genuine manager/manager-gpt answer, else it stays the viewed session with its own chip and reader (READERS), never through state.selected, so the Manager's draft, Send journals, Refine and Re-check stay untouched; ✕ or any Manager chip leaves it.,
+  //   comment=Programs' Read › (a Claude row or native subagent) or Read conversation › (an OpenCode glance) opens that session read-only in Chat: a listed Manager opens as itself (Claude by executionId, OpenCode by ses_ id); an OpenCode session not in the inventory is validated through GET /api/opencode/manager and becomes the writable Manager only on a genuine manager/manager-gpt answer, else it stays the viewed session with its own chip and reader (READERS), never through state.selected, so the Manager's draft, Send journals, Refine and Re-check stay untouched; a 📦 History row opens read-only by its archived key (READERS.history), never matched to a Manager or validated; ✕ or any Manager chip leaves it.,
   // ]
   function phoneOpenSession(message) {
     const s=viewerSession(message); if (!s) return;
@@ -626,7 +633,7 @@ const phoneManager = (() => {
     const chat=shown(), article=node?.closest?.('article.m-row'); if (!chat || !article) return null;
     const row=[...chat.rows.values()].find(r=>r.node === article); if (!row || !Number.isSafeInteger(row.event?.seq)) return null;
     const v=state.viewing, manager=!v && state.managers.find(t=>mid(t) === state.selected);
-    const session=v ? {kind:'viewer',title:v.title,label:v.label,descriptor:{backend:v.backend,id:v.backend === 'opencode' ? v.sessionRef : undefined,sessionRef:v.sessionRef,scopeRef:v.scopeRef,
+    const session=v ? {kind:'viewer',title:v.title,label:v.label,descriptor:{backend:v.backend,id:v.backend === 'opencode' ? v.sessionRef : undefined,key:v.key,sessionRef:v.sessionRef,scopeRef:v.scopeRef,
       executionId:v.executionId,uuid:v.uuid,source:v.source,parentUuid:v.parentUuid,agentId:v.agentId,title:v.title,label:v.label}} :
       manager ? {kind:'manager',executionId:backendOf(manager) === 'claude' ? manager.executionId : null,
         opencodeSessionId:backendOf(manager) === 'opencode' ? mid(manager) : null,title:manager.title || mid(manager),label:'Manager'} : null;
@@ -675,7 +682,7 @@ const phoneManager = (() => {
   function bindViewer() {
     const v=state.viewing;
     v.chat={revision:(v.chat?.revision || 0)+1,rows:new Map(),reader:READERS[v.backend],viewer:true,label:v.label,you:v.agentId ? 'Prompt' : 'You',
-      sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
+      sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,key:v.key ?? null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
     clearConversation();
   }
   // ✕ on the viewed chip (or the Manager underneath tapped): that Manager comes back as it was left —
@@ -692,12 +699,12 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneResyncViewer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A viewed session whose handles went void (pane restart, rebuilt index): OpenCode rereads the same ses_ tail; Claude scans the whole session list once (no role filter) for the same host execution, else source + UUID, a subagent under its parent by agent id, then reads it fresh; not listed retries every 10 s, never another session.,
+  //   comment=A viewed session whose handles went void (pane restart, rebuilt index): OpenCode rereads the same ses_ tail and 📦 History the same archived key (a re-archived conversation's new epoch); Claude scans the whole session list once (no role filter) for the same host execution, else source + UUID, a subagent under its parent by agent id, then reads it fresh; not listed retries every 10 s, never another session.,
   // ]
   async function phoneResyncViewer(reason='') {
     const v=state.viewing; if (!v || v.finding || Date.now() < (v.retryAt || 0)) return;
     notice('Reconnecting to the same conversation'+(reason ? ': '+reason : '')+' …',false,'read-status');
-    if (v.backend === 'opencode') { bindViewer(); return; }
+    if (v.backend === 'opencode' || v.backend === 'history') { bindViewer(); return; }  // same ses_ id / archived key: no list
     v.chat=null; v.finding=true;
     try {
       const row=await findClaudeSession(v);
@@ -889,6 +896,8 @@ const phoneManager = (() => {
     }
     node.append(summary,body);
     Object.assign(call,{node,name,flag,took,inSize,outSize,preview,status,mark,when,io,diffHost,diffValue:null}); toolStatus(call,'unread','');
+    // 📦 An archived call is its one-line preview: the bar never opens onto an input or output it does not have.
+    if (!chat.reader.tool) { node.classList.add('m-tool-archived'); summary.title='Archived: a one-line preview of this call'; summary.addEventListener('click',e=>e.preventDefault()); }
     node.addEventListener('toggle',()=>{
       if (!node.open) return;
       call.reveal=true; phoneReadTool(chat,call); revealTool(call);
@@ -985,7 +994,7 @@ const phoneManager = (() => {
   //   comment=An opened phone tool bar reads its conversation reader's exact callRef/fileEpoch snapshot (Claude /api/claude/tool-record, OpenCode /api/opencode/tool-record; never the inspector mailbox), computes the desktop's reading views once per snapshot and paints its recorded diff (the same snapshot's normalized diff field, no further fetch) above input and output with copy buttons; its status line is one emoji in a fixed-width slot (toolStatus: 📖 reading, ⏳ pending, ✅ complete …, the word as its title) and the call's Eastern date and time and, when the result's time is stored, how long it took, kept while a read runs so a live call's refresh never re-wraps the line; open live calls refresh until settled and stale replies cannot cross conversations.,
   // ]
   async function phoneReadTool(chat, call) {
-    if (shown() !== chat || !call.node.open) return;
+    if (shown() !== chat || !call.node.open || !chat.reader.tool) return;
     if (call.busy) { call.again=true; return; } // A Refresh tap during a read is never lost.
     const callRef=call.data.callRef, fileEpoch=chat.fileEpoch;
     // The time stays beside the reading mark (before the first read, the time the conversation page gave the call).
@@ -1434,6 +1443,8 @@ const phoneManager = (() => {
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
     const chat=shown(); if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef || chat.start && chat.loaded) return;
+    // An archived conversation never changes: once its newest page is read, only Dan's own paging reads it again.
+    if (chat.reader.backend === 'history' && chat.loaded && !chat.next && !(chat.seek && chat.lo > 0)) return;
     chat.busy=true;
     const slow=setTimeout(()=>{ if (shown() === chat && chat.busy && $('messages')?.childElementCount) notice(CATCHING_UP,false,'read-status'); },SLOW_READ_MS);
     try {
@@ -3969,7 +3980,7 @@ const phoneManager = (() => {
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,state,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
-    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames}};
+    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};
 })();
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame
 // passes its own origin.

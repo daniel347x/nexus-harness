@@ -18,6 +18,8 @@
   // A row's glance (💬, either backend) is read when it opens, then again every GLANCE_POLL_MS while it stays open (at
   // most GLANCE_POLL_MAX open glances, one read at a time); never as part of the list's own reads.
   const GLANCE_POLL_MS = 5000, GLANCE_POLL_MAX = 8, CLAUDE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+  // A 📦 History session key (history_archive.SESSION_KEY): a Claude session or subagent, or an OpenCode ses_ id.
+  const HISTORY_KEY = /^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})$/;
   const SIDEBAR_SECTIONS = 'pane_sidebar_sections';
   // "Open in CodeNomad": the request's state is read every FOCUS_POLL_MS until it is done, failed or expired.
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
@@ -242,6 +244,7 @@
       const known=session && !isOpenCode(state.session) && state.lastContext?.identity===session ? state.lastContext : null;
       const set=(kind,title,fill)=>{if(node.dataset)node.dataset.known=kind;node.title=title;node.setAttribute?.('aria-label',title);
         if(fill==null)node.style?.removeProperty?.('--gauge-fill');else node.style?.setProperty?.('--gauge-fill',fill.toFixed(1));};
+      if(archived(state.session))return set('false','Context: none · an archived conversation has no live context',null);
       if(isOpenCode(state.session)) {
         const manager=state.session?.manager;
         if(!manager)return set('false','Context: unknown · OpenCode conversations report no context figure here',null);
@@ -296,6 +299,11 @@
       haltBanner(now);
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
+      if(archived(row)) {
+        text(banner,'📦 Archived conversation · read-only');banner.dataset.state='archived';banner.dataset.context='none';
+        banner.title='Read from 📦 History: prompts, answers and a one-line preview of each tool call as they were archived. Nothing live is observed for it.';
+        contextGauge();return;
+      }
       if(isOpenCode(row)) {
         const fact=ocEvidence(row),at=fact.at ?? state.ocObservedAt,busy=fact.busy,manager=row?.manager;
         const age=Number.isFinite(at)?Math.max(0,Math.floor((now-at)/1000))+' s ago':'not read yet';
@@ -745,9 +753,10 @@
     }
     // A session's identity that survives a pane-server restart (its handles do not): the host
     // execution, else the transcript (source + UUID), a subagent by its parent and agent. An
-    // OpenCode conversation is its ses_ id, decided before any Claude role logic.
+    // OpenCode conversation is its ses_ id, decided before any Claude role logic; an archived one on screen is its key.
     function identityOf(row) {
       if(!row)return null;
+      if(row.backend==='history')return 'history:'+row.key;
       if(isOpenCode(row))return 'opencode:'+row.id;
       if(role(row)==='subagent')return typeof row.agentId==='string'?'sub:'+row.parentUuid+':'+row.agentId:'ref:'+row.sessionRef;
       return row.source==='host' && typeof row.executionId==='string' ? 'host:'+row.executionId : 'native:'+row.source+':'+row.uuid;
@@ -805,8 +814,8 @@
       if(state.starQueues.get(key)===write)state.starQueues.delete(key);
       inventory();
     }
-    // An OpenCode tree row (an /api/opencode/programs row) is outlined by its own ses_ id.
-    function ocSelected(id) { return isOpenCode(state.session) && state.session.id===id; }
+    // An OpenCode tree row (an /api/opencode/programs row, or its 📦 History copy) is outlined by its own ses_ id.
+    function ocSelected(id) { return (isOpenCode(state.session) || state.session?.archivedBackend==='opencode') && state.session.id===id; }
     // @beacon[
     //   id=opc-pane@placeOf,
     //   slice_labels=opc-pane,
@@ -1415,7 +1424,7 @@
     // a freestanding one opens its lead, in the view (its section or Running now) where its tree is drawn.
     // An OpenCode conversation is found by its ses_ id; an unlisted one reveals nothing (no host execution is invented).
     function reveal(row) {
-      const key=isOpenCode(row)?row.id:row?.executionId;
+      const key=isOpenCode(row) || row?.archivedBackend==='opencode'?row.id:row?.executionId;
       const it=state.tree?.byId.get(key),keys=state.tree?.ancestors.get('s:'+(key || ''));
       const home=it?.home.forest?{groupKey:state.placed.get(keys?.[0] || it.key)==='running'?'programs:running':it.home.groupKey}:it?.home;
       for(const key of keys || [])if(!viewOpen(key,state.treeDefaults.get(key) ?? true,home))setViewOpen(key,true,home);
@@ -2548,7 +2557,26 @@
           ' · read-only')+'; Inspect selects one call in the shared inspector and never changes the target.';
       header();ribbon();controls();activity();
     }
+    // A 📦 History conversation's display facts only (its page's same-id sessionInfo fills an OpenCode one's title and
+    // folder): read-only by nature, so there is no live, host, incident, target or context state to keep.
+    function historyDisclosure(data) {
+      const s=state.session,oc=s.archivedBackend==='opencode',info=data.sessionInfo,name=sessionName(s);
+      if(oc && info && typeof info==='object' && info.id===s.id)for(const key of ['title','agent','model','directory','parentId'])
+        if(typeof info[key]==='string' && info[key] && !(key==='title' && info.title===s.id && s.title))s[key]=info[key];
+      header();
+      const id=oc?s.id:s.uuid,label=oc?ROLE_BADGE[s.ocRole] || 'OpenCode session':roleLabel(s);
+      $('history-title').textContent='📦 '+sessionName(s)+(id && sessionName(s)!==id?' · '+id:'');
+      $('history-source').textContent=`📦 History · ${oc?'OpenCode':'Claude'} · ${label} · ${id || name} · ${(oc?s.directory:s.cwd) || 'folder not recorded'}`+
+        (s.archived?.archivedAt?' · archived '+clock(s.archived.archivedAt):'');
+      $('history-capabilities').textContent='Archived conversation · read-only: its prompts, answers and a one-line preview of each tool call, as archived (no thinking). It is never a Send, Refine or Inspect target and has no context figure.';
+      const link=$('history-successor');if(link){link.hidden=true;link.textContent='';link.onclick=null;}
+      const live='Read from the 📦 History archive: no live, host or OpenCode evidence applies to it.';
+      if($('history-live').textContent!==live)$('history-live').textContent=live;
+      $('history-observation').textContent='📦 History · read-only · nothing live is read for this conversation.';
+      activity();
+    }
     function disclosure(data={}) {
+      if(archived(state.session))return historyDisclosure(data);
       if(isOpenCode(state.session))return ocDisclosure(data);
       header();
       const previousState=state.liveState?.state || state.session?.state;
@@ -2780,11 +2808,12 @@
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens one conversation of either backend in the one viewer: resets the prior generation, target, live, context and child state, selects its scope, renders its header and reads its newest page; a different conversation lands on its newest turn Following, a same-session reload keeps the follow choice. Live or reconnectable main-scope Claude Managers auto-target without waking; a claimed OpenCode Manager is validated by its full sid beside that read and auto-targets only after the server proves it. Every other OpenCode conversation drops the watched Claude parent and keeps the editor's target.,
+    //   comment=Opens one conversation of either backend in the one viewer: resets the prior generation, target, live, context and child state, selects its scope, renders its header and reads its newest page; a different conversation lands on its newest turn Following, a same-session reload keeps the follow choice. Live or reconnectable main-scope Claude Managers auto-target without waking; a claimed OpenCode Manager is validated by its full sid beside that read and auto-targets only after the server proves it. Every other OpenCode conversation drops the watched Claude parent and keeps the editor's target. A 📦 History row opens as its historySession (read-only, /api/history/events), watching no subagents and never a target.,
     // ]
     async function browse(session, scope=null, leaf=null) {
-      if(isOpenCode(session)) {
-        // An OpenCode conversation watches no native subagents: the Claude parent and its in-flight child reads go.
+      if(archived(session) && session.backend!=='history')session=historySession(session);
+      if(isOpenCode(session) || archived(session)) {
+        // An OpenCode or archived conversation watches no native subagents: the Claude parent and its in-flight child reads go.
         if(state.childParent){state.childParent=null;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
           state.parentLive=null;state.parentLiveAt=0;renderChildren();}
       } else if(role(session)!=='subagent' && state.childParent?.sessionRef!==session.sessionRef) {
@@ -2806,7 +2835,7 @@
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
       if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
-      const auto=!isOpenCode(session) && parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session));
+      const auto=!isOpenCode(session) && !archived(session) && parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session));
       // Inventory carries session-only authority, so validation starts alongside
       // the history read, never after a cold replay drain. No text is sent.
       if(auto && ref(session.targetRef))useTarget(session.targetRef,true);
@@ -2838,6 +2867,34 @@
         capabilities:{history:false,nativeInput:false,controls:false,subagents:false,reconnect:false},
         title:fact('title') || id,agent:fact('agent'),model:fact('model'),directory:fact('directory'),parentId:fact('parentId'),busy:busy ?? null,
         manager:null,target:null,managerClaim:claim,managerError:null,managerIdentityChanged:false,ocRole};
+    }
+    // @beacon[
+    //   id=opc-pane@historySession,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=The viewer's 📦 History conversation object (openCodeSession's counterpart) from an archived row of either backend: backend history with its archived key and the row's own handles and one main scope, no target or Manager claim, so address reads /api/history/events and no live route, Inspect, Send, Refine target or context applies; an OpenCode row keeps its ses_ id, title and tree role word for its outline and header.,
+    // ]
+    function historySession(row) {
+      const oc=isOpenCode(row),node=oc?state.tree?.byId.get(row.id):null;
+      return {...row,backend:'history',storeRef:'history',key:row.archived.key,archivedBackend:oc?'opencode':'claude',id:oc?row.id:null,
+        title:oc?row.title || row.id:row.title,ocRole:oc?(node?.backend==='opencode'?nodeRole(node):row.ocRole || null):null,
+        targetRef:null,manager:null,managerClaim:null};
+    }
+    // @beacon[
+    //   id=opc-pane@openArchived,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=An archived tool call's ↳ child link: one GET /api/history/sessions?keys= for that archived key, then the child opens read-only in the same viewer (browse); a key the archive does not hold says so in the notice line, nothing live is read.,
+    // ]
+    async function openArchived(key) {
+      if(sidebarOnly || !HISTORY_KEY.test(key || ''))return;
+      try {
+        const data=await json('/api/history/sessions?'+new URLSearchParams({keys:key}),{},Infinity);
+        if(!data || data.schemaVersion!==1 || data.backend!=='history' || !Array.isArray(data.claude) || !Array.isArray(data.opencode))throw new Error('invalid History answer');
+        const row=[...data.claude,...data.opencode].find(r=>archived(r) && r.archived?.key===key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
+        if(!row){notice('That child conversation is not in 📦 History ('+key.slice(key.indexOf(':')+1)+').',true);return;}
+        showPane('conversation');await browse(historySession(row));
+      } catch(e) {notice('Cannot open that archived conversation: '+e.message,true);}
     }
     // A root-Manager GET is adoption-ready only when it names this exact full sid and witness with Send authority.
     function openCodeManagerData(data,sid) {
@@ -2920,10 +2977,11 @@
     //   id=opc-pane@openOpenCode,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop entry point for an OpenCode conversation: a sidebar row click, a subagent call's child link or the editor's browse-opencode notice (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following. A genuine root Manager is GET-validated by that full sid and auto-targets its parent editor; any other session stays view-only, never a glance, a Send or an Inspect. The phone's sidebar-only page never opens one here.,
+    //   comment=The desktop entry point for an OpenCode conversation: a sidebar row click, a subagent call's child link or the editor's browse-opencode notice (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following. A genuine root Manager is GET-validated by that full sid and auto-targets its parent editor; any other session stays view-only, never a glance, a Send or an Inspect. A 📦 History row opens read-only as its historySession, never validated. The phone's sidebar-only page never opens one here.,
     // ]
     async function openOpenCode(rowOrId) {
       if(sidebarOnly)return;
+      if(archived(rowOrId))return browse(historySession(rowOrId)); // a 📦 History row: read-only, never /api/opencode/manager
       let session;
       try{session=openCodeSession(rowOrId);}catch(e){notice('Cannot open that OpenCode conversation: '+e.message,true);return;}
       await browse(session);
@@ -2987,14 +3045,14 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and reloads newest Following. No selection opens the newest Manager; OpenCode reopens the same ses_ directly without any Claude list or fallback.,
+    //   comment=Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and reloads newest Following. No selection opens the newest Manager; OpenCode reopens the same ses_ and a 📦 History conversation its same key directly, without any Claude list or fallback.,
     // ]
     async function reconnect({afterRestart=null}={}) {
       if(state.reconnecting)return;state.reconnecting=true;ribbon();
       const was=state.session,scopeLabel=state.scope?.label;
       try {
-        if(isOpenCode(was)) {
-          const row=openCodeSession(was);
+        if(isOpenCode(was) || archived(was)) {
+          const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
           state.failed=null;state.pending=null;mark();
           message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
           state.follow=true;state.followPaused=false;state.selectionPause=false;state.newCount=0;
@@ -3109,7 +3167,7 @@
     //   id=opc-pane@resyncHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Resync void handles from fresh host summaries (native history only for the selected stored conversation), match the same identity and verify fromSeq rows from its oldest resident position. Child activity re-delivers, mismatches reload, real failures warn; OpenCode still re-reads that same ses_ by position with no Claude inventory.,
+    //   comment=Resync void handles from fresh host summaries (native history only for the selected stored conversation), match the same identity and verify fromSeq rows from its oldest resident position. Child activity re-delivers, mismatches reload, real failures warn; OpenCode still re-reads that same ses_ and a 📦 History conversation (a 409 stale-epoch: it was archived again) its same key by position with no Claude inventory.,
     // ]
     async function resync() {
       const job=state.resync;
@@ -3120,7 +3178,8 @@
         if(!(job.swapped && state.session===job.row)) {
           const was=state.session,scopeLabel=state.scope?.label;
           let row;
-          if(isOpenCode(was))row=openCodeSession(was); // never the Claude list, a Manager or a subagents read
+          if(archived(was))row=was; // 📦 History: its handles are its key's; re-read by position, never a list
+          else if(isOpenCode(was))row=openCodeSession(was); // never the Claude list, a Manager or a subagents read
           else {
             const withHistory=!!was && (role(was)==='subagent'?state.childParent?.source:was.source)!=='host';
             const before=state.inventoryAt;await list(withHistory);
@@ -3170,9 +3229,16 @@
       if(!row){await list();row=find();}
       if(row && state.session?.sessionRef!==row.sessionRef)await browse(row);
     }
-    // The page URL by backend, decided first: an OpenCode conversation reads /api/opencode/events with its
-    // ses_ id, the current epoch and exactly one of a server cursor or a position (never scope/leaf/target).
+    // The page URL by backend, decided first: an archived conversation reads /api/history/events with its key, an
+    // OpenCode one /api/opencode/events with its ses_ id; each with the current epoch and exactly one of a server
+    // cursor or a position (never scope/leaf/target).
     function address(cursor) {
+      if(archived(state.session)) {
+        const q=new URLSearchParams({key:state.session.key});
+        if(state.epoch)q.set('fileEpoch',state.epoch);
+        if(cursor && typeof cursor==='object')q.set('fromSeq',String(cursor.fromSeq));else if(cursor)q.set('cursor',cursor);
+        return '/api/history/events?'+q;
+      }
       if(isOpenCode(state.session)) {
         const q=new URLSearchParams({id:state.session.id});
         if(state.epoch)q.set('fileEpoch',state.epoch);
@@ -3283,7 +3349,7 @@
       const agents=$('ribbon-subagents');if(agents){agents.setAttribute('aria-pressed',String(!state.activityHidden));
         agents.title=state.activityHidden?'Subagent activity folded: each group shows one header line. Click to show every entry.':'Subagent activity shown (one colored group per subagent between your turns). Click to fold each group to one line.';}
       if($('ribbon-session')){text($('ribbon-session'),state.session?(state.session.manager?'OpenCode Manager · ':'')+sessionName(state.session):'');
-        $('ribbon-session').title=!state.session?'':isOpenCode(state.session)?
+        $('ribbon-session').title=!state.session?'':archived(state.session)?'📦 History · '+state.session.key+' · read-only':isOpenCode(state.session)?
           (state.session.manager?'OpenCode Manager '+state.session.id+' · direct Send/Refine target · validated by full id':'OpenCode session '+state.session.id+' · view only'):'UUID '+(state.session.uuid || 'unknown');}
       for(const id of ['nav-start','nav-user-prev','nav-user-next','nav-final-prev','nav-final-next'])if($(id))$(id).disabled=!state.session;
     }
@@ -3361,7 +3427,7 @@
     function updateRow(row,event,epoch) {
       if(!ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity');
       validateThinking(event);
-      const node=row.node,oc=isOpenCode(state.session),sessionId=oc?state.session.id:null;
+      const node=row.node,oc=isOpenCode(state.session),hist=archived(state.session),sessionId=oc?state.session.id:null;
       // A readable time where the UUID used to be; the UUID stays on hover only.
       const when=fullTime(event.time),odd=event.status && !['stored','metadata'].includes(event.status)?event.status:'';
       text(row.meta,[when || 'time unknown',odd].filter(Boolean).join(' · '));
@@ -3449,25 +3515,33 @@
         // Its stored total time now; markRunning replaces it with a ticking elapsed time while it runs.
         paintCallTime(call);
         for(const [i,name,value] of [[1,'In',c.inputBytes],[2,'Out',c.outputBytes]]) {
-          const caption=button.children[2].children[i],known=count(value,name+' bytes');text(caption,name+' stored: '+opcToolText.size(known));
+          const caption=button.children[2].children[i],known=count(value,name+' bytes');caption.hidden=hist; // the archive keeps a preview, no input or output
+          text(caption,name+' stored: '+opcToolText.size(known));
           caption.title='KiB = 1024 UTF-8 bytes of retained raw Copy, not tokens or lost originals';opcToolText.emphasizeToolSize(caption,known);
           // The shared gradient stays; the top of the scale (100 KiB+, 200 KiB+) is lifted further here.
           const tier=known!=null&&known>=200*1024?'huge':known!=null&&known>=100*1024?'large':'';if((caption.dataset.tier||'')!==tier)caption.dataset.tier=tier;
         }
-        if(!oc)button.onclick=()=>inspect({key,callRef:c.callRef,fileEpoch:epoch});
+        button.classList.toggle('archived-call',hist);
+        if(hist) {
+          // 📦 An archived call is its one-line preview: nothing to inspect, the bar stays as it reads.
+          button.onclick=null;button.setAttribute('aria-disabled','true');button.setAttribute('aria-label',c.name+' · '+status+' · archived preview (no Inspect)');
+          button.title='Archived: a one-line preview of this call (no Inspect)';
+        } else if(!oc)button.onclick=()=>inspect({key,callRef:c.callRef,fileEpoch:epoch});
         else if(typeof c.messageId==='string' && c.messageId && Number.isSafeInteger(c.partIndex) && c.partIndex>=0) {
           // The exact OpenCode part, frozen into the click before any await (backend, session, message, part, epoch).
           call.openCodeIdentity={sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,recordRef:event.recordRef,
             sessionId,messageId:c.messageId,partIndex:c.partIndex,partId:c.id,callRef:c.callRef};
           button.disabled=false;bindOpenCodeCall(call,epoch);
         } else {call.openCodeIdentity=null;button.onclick=null;button.disabled=true;button.setAttribute('aria-label',c.name+' · '+status+' · not inspectable: no complete part identity');}
-        // A subagent call's child session opens as its own conversation, beside (never inside) the Inspect bar.
+        // A subagent call's child session opens as its own conversation, beside (never inside) the Inspect bar; an
+        // archived call's childKey opens the archived child the same way, read-only.
         const child=oc && typeof c.childSessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(c.childSessionId)?c.childSessionId:null;
-        if(child) {
+        const childKey=hist && typeof c.childKey==='string' && HISTORY_KEY.test(c.childKey)?c.childKey:null,childName=child || childKey?.slice(childKey.indexOf(':')+1);
+        if(childName) {
           if(!call.child){call.child=element('button',undefined,'oc-child-link');call.child.type='button';}
-          text(call.child,'↳ Open child conversation · '+child);call.child.setAttribute('aria-label','Open child conversation '+child);
-          call.child.title='Open the session this call started ('+child+') as its own conversation here. It does not inspect this call.';
-          call.child.onclick=event=>{event?.stopPropagation?.();void openOpenCode(child);};
+          text(call.child,'↳ Open child conversation · '+childName);call.child.setAttribute('aria-label','Open child conversation '+childName);
+          call.child.title='Open the session this call started ('+childName+') as its own conversation here'+(childKey?', read-only from 📦 History':'')+'. It does not inspect this call.';
+          call.child.onclick=event=>{event?.stopPropagation?.();void (childKey?openArchived(childKey):openOpenCode(child));};
         } else if(call.child){call.child.remove();call.child=null;}
         calls.push(call);
       }
@@ -3723,7 +3797,7 @@
     //   comment=Display-only turn roles over the resident window: your messages, final answers (assistant prose with no tool call before the next user turn), mid-round prose, tool rows; tool-result carrier records fold away, other empty records become flags. OpenCode blocks read "OpenCode · tools / answer / thinking", unusual rows keep a labelled readable line (synthetic, system, skill, shell, unknown type or part) and empty or encrypted reasoning is one quiet dim line.,
     // ]
     function classify() {
-      const child=role(state.session || {})==='subagent',who=isOpenCode(state.session)?'OpenCode':'Claude';let previousTools=false;
+      const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';let previousTools=false;
       for(const key of state.order){const row=state.rows.get(key),f=row?.facts;if(!f)continue;
         // Claude Code stores every tool result as a user record already shown under its call.
         if(f.empty)row.silent=f.kind==='user' && (f.toolResults!==null ? f.toolResults>0 : previousTools);
@@ -3967,9 +4041,10 @@
       // A read slow to answer says so quietly ("Catching up"); the rows on screen stay and it clears itself.
       const slow=setTimeout(()=>{if(generation===state.generation && state.loading && !state.catchingUp){state.catchingUp={since:readStartedAt};edge();ribbon();}},SLOW_READ_MS);
       try {
-        const oc=isOpenCode(state.session);
-        const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;envelope(data,oc?'opencode':'claude');
-        if(data.sessionRef!==state.session.sessionRef || data.scopeRef!==state.scope.scopeRef || !ref(data.fileEpoch) || (oc && data.source!=='opencode') ||
+        // OpenCode and 📦 History conversations have one linear scope and are never a target: no leaf, branches or child activity.
+        const oc=isOpenCode(state.session),hist=archived(state.session),flat=oc || hist;
+        const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;envelope(data,hist?'history':oc?'opencode':'claude');
+        if(data.sessionRef!==state.session.sessionRef || data.scopeRef!==state.scope.scopeRef || !ref(data.fileEpoch) || (oc && data.source!=='opencode') || (hist && data.source!=='history') ||
           (state.epoch && data.fileEpoch!==state.epoch) || !Array.isArray(data.events) || data.events.length>100 || (data.hasMore&&!ref(data.nextCursor)))throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'),{code:409,status:'stale-epoch'});
         if(resyncing) {
           // The restarted server rebuilds its index from the start: wait (each read drains more of
@@ -3977,14 +4052,13 @@
           if(['indexing','validating'].includes(data.status))throw Object.assign(new Error('the pane server is still loading this conversation'),{resyncWait:true});
           adopt(data.events,cursor);mode='forward';
         }
-        // An OpenCode conversation is never a target and has one linear scope: no target, leaf or child activity.
-        state.epoch=data.fileEpoch;state.leaf=oc?null:data.leafRef;state.target=!oc && state.scope.label==='main'?data.targetRef:null;
+        state.epoch=data.fileEpoch;state.leaf=flat?null:data.leafRef;state.target=!flat && state.scope.label==='main'?data.targetRef:null;
         state.observationError=null;disclosure(data);
         const branches=doc.createDocumentFragment(),choose=element('option','Choose an explicit main leaf','');choose.value='';branches.append(choose);
-        for(const b of oc?[]:listField(data.branches,'branches')) {if(!b || !ref(b.leafRef)){warn('branch label');continue;}const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
-        $('history-leaf').replaceChildren(branches);$('history-leaf').value=oc || data.status==='ambiguous'?'':data.leafRef;
-        $('history-leaf').disabled=oc || state.scope.label!=='main';
-        if(!oc)ingestActivity(data);
+        for(const b of flat?[]:listField(data.branches,'branches')) {if(!b || !ref(b.leafRef)){warn('branch label');continue;}const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
+        $('history-leaf').replaceChildren(branches);$('history-leaf').value=flat || data.status==='ambiguous'?'':data.leafRef;
+        $('history-leaf').disabled=flat || state.scope.label!=='main';
+        if(!flat)ingestActivity(data);
         const checkpoint={cursor,next:data.hasMore?data.nextCursor:null,epoch:data.fileEpoch};
         // Rows remember the page they came from, so "older" can always find the page before them.
         const tag=mode==='delta'?null:bookmark!==null?(state.pages[bookmark] || checkpoint):checkpoint;
@@ -4135,13 +4209,13 @@
     }
     // Reopens the conversation at its first page, paused (the reading position never moves on its own), or at a row
     // position (View's Show in conversation reads the window around a turn this way).
-    // Host and OpenCode histories read position 0 explicitly; an OpenCode null cursor would reopen the tail.
+    // Host, OpenCode and 📦 History conversations read position 0 explicitly; their null cursor would reopen the tail.
     async function fromStart(seq=0) {
       if(!state.session || !state.scope)return 0;
       const session=state.session,scope=state.scope,leaf=state.leaf;
       state.follow=false;state.followPaused=true;state.selectionPause=false;
       reset();state.session=session;state.scope=scope;disclosure();ribbon();
-      state.leaf=leaf;const added=await pageWhenIdle(seq>0 || state.session.source==='host' || isOpenCode(state.session)?{fromSeq:seq}:null,'initial');
+      state.leaf=leaf;const added=await pageWhenIdle(seq>0 || state.session.source==='host' || isOpenCode(state.session) || archived(state.session)?{fromSeq:seq}:null,'initial');
       $('history-viewport').scrollTop=0;return added;
     }
     // @beacon[
@@ -4357,7 +4431,7 @@
           // Paused, they remain an explicit Load later / Jump action.
           if(state.follow && state.next && !state.indexingContinuation)await latest();
           else if(!state.indexingContinuation && state.delta && !state.next)await page(state.delta,'delta');
-          else if(role(state.session || {})==='subagent' && !state.delta && !state.next && !state.loading)await page(null,'initial');
+          else if(role(state.session || {})==='subagent' && !archived(state.session) && !state.delta && !state.next && !state.loading)await page(null,'initial');
           while(state.indexingContinuation && generation===state.generation && !state.loading && !state.blocked &&
             Date.now()>=state.nextPoll && !doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')) {
             const cursor=state.indexingContinuation;await page(cursor,'forward');
