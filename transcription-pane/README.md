@@ -2757,11 +2757,18 @@ Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIO
 
 ## Checks
 
+Scratch goes in `__repos/oc-scratch/opencode-companion/`, never inside a repository.
+Delete your own scratch when the job is done, keeping only receipts a record cites; browser runners delete their own Chrome profiles.
+`tests/browser_scratch.py` creates this shared Windows-accessible root (also from a worktree); `OC_SCRATCH` may override it.
+Its `profiles/` holds disposable Chrome state, `receipts/` holds DOM/PNG/JSON evidence, and `fixtures/` holds temporary test parents.
+Every browser runner cleans its profile in `finally`, retries briefly for Windows locks without failing the run,
+and at startup sweeps profile leftovers older than 24 hours. Receipts are not swept.
+
 Run every retained actual-markup browser suite plus the two-editor target regression
 through an ephemeral HTTP origin (real same-origin WindowProxy/postMessage, inert
 API transport, isolated Chrome profiles, never production 9911):
 
-    python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
+    python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/receipts/pane-browser-receipt
 
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
@@ -2965,7 +2972,7 @@ suites also exercise these controls with inert account/status/usage transports.
 `test_claude_launch.py` does the same for New Manager's routes (the saved first messages included), then reads the new Manager
 back from `/api/claude/sessions?role=Manager` before it has any message.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
---out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, a chess move with its `fen` board, an open tool (an Edit's Diff and
+--out /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/receipts/phone-shots` writes iPhone-sized (390×844) PNGs of chat, a chess move with its `fen` board, an open tool (an Edit's Diff and
 Readable input), its Diff alone (`tool-diff`) and a large one at its first bound (`tool-diff-large`), a Write whose Markdown content renders inside its JSON, a JSON-then-Markdown output, Wrap off, thinking, a
 refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, the ＋ New Manager
 form (folded and open) and the new Manager selected, the model/thinking sheet, Context, Programs before, after one and after
@@ -2990,7 +2997,7 @@ ACK highlighting/Close, absent editor/target ACK and420px layout. Node/actual ep
 HTTP also connect production history → Handler → one mailbox → reader → existing
 inspector with exact raw Copy/counts, plus actual sender/receiver channel owners.
 Named wrong-adapter/guard mutations must fail real assertions, not just import errors.
-Use unique ignored `tmp/chrome-pane-*` profiles, never Dan's profile/live9911/9899.
+Use the runners' unique disposable profiles under `oc-scratch/opencode-companion/profiles/`, never Dan's profile/live9911/9899.
 
 Live-mode checks additionally use `tests/test_claude_live.py`,
 `tests/claude-mode.test.cjs`, `tests/claude-live-sessions.test.cjs`, and the actual
@@ -3017,13 +3024,12 @@ production activation remain unperformed.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
     scratch=$(mktemp -d /tmp/opencode/pane-offline.XXXXXX)   # fresh short isolated HOME for the test run
-    mkdir -p tmp/u2-sol61  # legacy inspector fixture scratch root (ignored)
     HOME="$scratch" python3 -m unittest discover -s transcription-pane/tests -p 'test_*.py' -v
     python3 -m unittest discover -s ../manager-sessions/claude/tests -p 'test_*.py' -v   # independent launcher tests: text/composition only
 
 Use a fresh, short isolated HOME so test writes to private state stay out of a real
-user's paths and cannot overlap anything live. The legacy inspector scratch
-directory above is its fixture's own root, not product state. The launcher suite
+user's paths and cannot overlap anything live; delete that isolated HOME after the run.
+Inspector and route tests create their own parents under external `fixtures/` and clean their temporary children. The launcher suite
 needs no HOME, no native launch and no inference.
 
 First-class OpenCode Manager coverage is in `test_opencode_managers.py`,
@@ -3063,7 +3069,7 @@ wiring with mocked transport and inert Send/Refine spies: use isolated headless 
 shortcuts, collapse/close and terminal polling, and the Diff with the real reader (recorded line numbers and
 colors, Auto split/inline, the layout choice, Input's Wrap, raw Copy/captions unchanged, a selection holding a
 change, replacement, the shell label, Show all, both backends). `diff-view.html` checks the shared reader alone.
-`python3 transcription-pane/tests/run_browser_suite.py --receipt-dir tmp/‹dir› ‹suite›…` runs only the named
+`python3 transcription-pane/tests/run_browser_suite.py --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/receipts/‹dir› ‹suite›…` runs only the named
 `SUITES` with the same runner and pass rule. Real pointer capture is VM-tested; physical drag ergonomics,
 real authenticated association and live remount/virtual-scroll/session-switch behavior still need Dan's check.
 JSON tests also cover exact raw OFF/copy, independent defaults/selection changes, numeric/string lexeme

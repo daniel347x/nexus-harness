@@ -145,7 +145,10 @@ billing74B + SDK identity62B + exact composed Manager75271B, **18 tools** (nine 
 or git-status reminders. Before:180943B/35 tools; after:137366B/18 tools. Real owned full-prompt
 Sonnet5.5/low Max smoke performed Workflowy ping + Grep + background Bash, then received and
 answered its completion notification. Fresh launches pick up this configuration; resumes do not
-retrofit it. Private evidence: `tmp/headless-prompt-capture/u06c-parity/`, `tmp/hc-u06c/`.
+retrofit it. Private evidence: `__repos/oc-scratch/opencode-companion/legacy/headless-prompt-capture/u06c-parity/`, `__repos/oc-scratch/opencode-companion/legacy/hc-u06c/`.
+
+Scratch goes in `__repos/oc-scratch/opencode-companion/`, never inside a repository. Delete your own scratch when the job is done,
+keeping only receipts a record cites; browser runners delete their own Chrome profiles.
 
 ## Commands
 
@@ -403,7 +406,7 @@ Send was replay-acknowledged/replied while the child call was held for six secon
 `background_tasks_changed` replaces the running set. Completion turns have task-notification
 origin and no human message UUID: never attribute them to another human Send. Committed selected
 fixture: `scripts/fixtures/claude-agent-2.1.299.json`; private scratch receipt directory
-`tmp/hc-manager-quick/research/probe-774d607a`. This is protocol proof, **not a real Max socket
+`__repos/oc-scratch/opencode-companion/legacy/hc-manager-quick/research/probe-774d607a`. This is protocol proof, **not a real Max socket
 job or production pane activation**; those are the next fresh-launch acceptance.
 
 Child transcripts are `<native-project>/<parent-uuid>/subagents/agent-<agent-id>.jsonl` with
