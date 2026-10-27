@@ -198,8 +198,10 @@ CAST_OVERRIDES = (
         "note, and time out after 30 seconds. One weakness: `grep` cuts a very long line at 2,000 "
         "characters from its start, so a hit far into a long line (a one-line beacon comment or "
         "docstring) may not show; `rg --column` in the shell finds it.",
-        "Prefer Claude Code's own Grep and Glob tools to `rg` / `grep` / `find` in Bash: built on "
-        "ripgrep, they honour `.gitignore` and return results grouped by file, with line numbers. A "
+        "Prefer Claude Code's own Grep and Glob tools to `rg` / `grep` / `find` in Bash. Grep is built "
+        "on ripgrep: it honours `.gitignore`, returns results grouped by file, with line numbers, and "
+        "may search one repository's root. Glob ignores `.gitignore` and walks every file under its "
+        "`path` whatever the pattern: give it a named subfolder, never a root (the host refuses it). A "
         "hit far into a very long line (a one-line beacon comment or docstring) can be cropped in a "
         "preview; `rg --column` in Bash finds it.",
     ),

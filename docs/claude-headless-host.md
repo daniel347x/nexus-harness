@@ -568,6 +568,11 @@ native output (health `collection_gate: native_capabilities` and `collection_nat
 {"type":"control_response","response":{"subtype":"success","request_id":"<same-id>","response":{"behavior":"allow","updatedInput":"<original input JSON value, not this placeholder>"}}}
 ```
 
+The one exception is a **root search**: a Bash, Grep or Glob call that walks a whole tree from a
+repository root or above is answered `{"behavior":"deny","message":"…"}` instead, its permission
+record carrying `behavior: "deny"` and a `root_search` record
+([root-search guard](root-search-guard.md); any doubt allows).
+
 The real `updatedInput` is the input's **original lexical JSON slice**, avoiding float/Unicode/
 escape roundtrip changes. No `updatedPermissions` is ever emitted. The full input/request and all
 optional fields (workingDir, safetyCheck, consent, matched rules, suggestions, etc.) remain private
