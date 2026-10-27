@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -619,6 +620,8 @@ class RuntimeAdmission(unittest.TestCase):
 
     def test_missing_agent_refuses_but_dry_run_reports_pending_activation(self):
         with patch.object(oc_seat, "oc_models", return_value=[self.model]), \
+             patch.object(oc_seat, "OC_AGENTS_DIR", Path("/nonexistent-oc-agents")), \
+             patch.object(oc_seat.time, "sleep"), \
              patch.object(oc_seat, "oc_get", return_value=[]):
             with self.assertRaisesRegex(SystemExit, "not installed"):
                 oc_seat.validate_quick_runtime(self.ref, agent=oc_quick.DEFAULT_WORKER)
@@ -629,10 +632,34 @@ class RuntimeAdmission(unittest.TestCase):
 
     def test_fresh_start_refuses_before_session_creation_for_unavailable_agent(self):
         with patch.object(oc_seat, "guard_socket"), patch.object(oc_seat, "oc_models", return_value=[self.model]), \
+             patch.object(oc_seat, "OC_AGENTS_DIR", Path("/nonexistent-oc-agents")), patch.object(oc_seat.time, "sleep"), \
              patch.object(oc_seat, "oc_get", return_value=[]), patch.object(oc_seat, "oc_create_session") as create:
             with self.assertRaisesRegex(SystemExit, "not installed"):
                 oc_seat.start_quick(agent=oc_quick.DEFAULT_WORKER, socket="[ap:S]")
             create.assert_not_called()
+
+    def test_agent_installed_survives_a_cold_or_partial_agent_list(self):
+        # The 2026-10-27 04:38 case: an installed agent absent from a cold /api/agent list must not refuse.
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "quick-sol61-fast-max.md"
+            f.write_text("x")
+            os.utime(f, (1_000_000, 1_000_000))
+            reads = iter([[], [], [{"name": "quick-sol61-fast-max"}]])
+            with patch.object(oc_seat, "OC_AGENTS_DIR", Path(d)), patch.object(oc_seat.time, "sleep"), \
+                 patch.object(oc_seat, "oc_get", side_effect=lambda p: next(reads)):
+                self.assertTrue(oc_seat.agent_installed("quick-sol61-fast-max"))   # listed on the third read
+            with patch.object(oc_seat, "OC_AGENTS_DIR", Path(d)), patch.object(oc_seat.time, "sleep"), \
+                 patch.object(oc_seat, "oc_get", return_value=[]), \
+                 patch.object(oc_seat, "_oc_service_started_at", return_value=2_000_000.0), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(oc_seat.agent_installed("quick-sol61-fast-max"))   # never listed, file predates service
+            with patch.object(oc_seat, "OC_AGENTS_DIR", Path(d)), patch.object(oc_seat.time, "sleep"), \
+                 patch.object(oc_seat, "oc_get", return_value=[]), \
+                 patch.object(oc_seat, "_oc_service_started_at", return_value=500_000.0):
+                self.assertFalse(oc_seat.agent_installed("quick-sol61-fast-max"))  # file newer: needs the restart
+            with patch.object(oc_seat, "OC_AGENTS_DIR", Path(d)), patch.object(oc_seat.time, "sleep"), \
+                 patch.object(oc_seat, "oc_get", return_value=[]):
+                self.assertFalse(oc_seat.agent_installed("quick-no-such-agent"))   # no file: really missing
 
     def test_fork_does_not_apply_fresh_default_model_or_thinking(self):
         src = {"agent": "manager", "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}}
