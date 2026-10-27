@@ -236,7 +236,7 @@ class StoredScope:
 
 
 def reader_operation(fn):
-    """Share nested budgets/read-local frames; rows failures/deadlines retry once, then publish by operation."""
+    """Share read-local budgets/frames; only real rows failures retry, deadlines neither discard nor publish."""
     @wraps(fn)
     def bounded(self, *args, **kwargs):
         with self.lock:
@@ -257,20 +257,21 @@ def reader_operation(fn):
                 except (RowsUnavailable, TimeoutError, ReaderError) as error:
                     if depth != 0:
                         raise
-                    if isinstance(error, RowsUnavailable):
-                        executions = (error.execution,)
-                    elif (isinstance(error, TimeoutError) or isinstance(error.__cause__, TimeoutError) or
-                          (isinstance(error, ReaderError) and error.code == 502 and
-                           error.status == 'read-failure' and
-                           str(error) == 'pane host read deadline; native execution untouched')):
-                        # _call preserves its existing envelope and chains TimeoutError as the cause.
-                        executions = tuple(ex for ex, idx in self._row_reads.items() if idx is not None)
-                        if not executions:
-                            raise
-                    else:
+                    cause = error
+                    while cause is not None:
+                        if (isinstance(cause, TimeoutError) or
+                                (isinstance(cause, ReaderError) and cause.code == 502 and
+                                 cause.status == 'read-failure' and
+                                 str(cause) == 'pane host read deadline; native execution untouched')):
+                            # _row_set/_row_reply may wrap _call's chained TimeoutError in
+                            # RowsUnavailable. Time says nothing about projection integrity:
+                            # publish nothing, keep every retained index and try rows next poll.
+                            raise ReaderError(502, 'read-failure',
+                                'pane host read deadline; native execution untouched') from error
+                        cause = cause.__cause__
+                    if not isinstance(error, RowsUnavailable):
                         raise
-                    for execution in executions:
-                        self._discard_rows(execution)
+                    self._discard_rows(error.execution)
                     # Re-arm the existing observer budget for replay, never shorten an
                     # outer budget (the offline comparison tool supplies infinity).
                     self._deadline = max(self._deadline, time.monotonic() + 12)

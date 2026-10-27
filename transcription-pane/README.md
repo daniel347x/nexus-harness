@@ -100,8 +100,8 @@ nothing is lost or doubled, Following and the reading position stay as they were
 *Reconnecting … the rows on screen stay.* (the toggle reads *Following · reconnecting*, also while the restarted server rebuilds its index). Rows that do not match
 (new code built them differently) fall back to the full Reconnect reload with a neutral notice. The orange
 **⚠ Not updating …** line appears only when re-acquiring really fails (the conversation is no longer listed,
-or about 30 s of refused reads); a resync whose reads are only slow or unanswered (a slow host, including the
-server's own replay retry after a deadline answering `stale-epoch`) stays *Reconnecting …* however long it
+or about 30 s of refused reads); a resync whose reads are only slow or unanswered (a slow host's
+read deadline included) stays *Reconnecting …* however long it
 takes, never ⚠. It keeps retrying by itself and clears on success. "Load earlier" reaches back by
 position once the old checkpoints are gone.
 Selecting text in the conversation pauses it visibly (**Paused · text selected**); clearing the
@@ -610,6 +610,11 @@ renderer/parser and exact raw hash witnesses still read every body; nothing is c
 Refine context is unchanged. Bytes live only for this reader operation. An older host is never sent
 the verb; a refusal, skipped large frame or incomplete hint uses the existing paged per-frame `raw`
 path, so the pane works before the host's next guarded restart too.
+A read deadline returns 502 `read-failure` (*pane host read deadline; native execution untouched*):
+it publishes nothing, discards no stored row set and never starts replay from event zero. Last-good
+history stays on screen with the quiet catching-up line; the next poll tries stored rows again.
+Only a genuine rows availability/integrity failure keeps the one replay retry with a renewed
+observer budget. Neither path changes native execution or Refine's frozen-prose checks.
 The sidebar reads at most 1024 inventory pages per refresh.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported

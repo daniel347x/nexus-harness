@@ -109,10 +109,29 @@ class SlowHostSelectionTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in info.items() if k not in history},
                          {k: v for k, v in page['targetInfo'].items() if k not in history})
 
-    def test_the_history_read_it_replaces_cannot_finish_inside_the_12s_budget_on_that_host(self):
-        _, elapsed, calls = self.timed(self.reader.events, targetRef=self.row['targetRef'])
-        self.assertGreater(elapsed, 12)  # the browser's 12 s selection budget was spent on history
-        self.assertGreater(calls.count('raw'), 30)
+    def test_old_host_history_read_deadline_keeps_rows_and_next_poll_uses_rows_not_replay_zero(self):
+        self.reader.events(targetRef=self.row['targetRef'])
+        retained = self.reader.indexes[EX]
+        self.host.calls.clear()
+        start = self.clock.now
+        with patch.object(live, 'time', self.clock), \
+                patch.object(self.reader, '_discard_rows', wraps=self.reader._discard_rows) as discard, \
+                patch.object(self.reader, '_publish_rows', wraps=self.reader._publish_rows) as publish:
+            with self.assertRaises(ReaderError) as error:
+                self.reader.events(targetRef=self.row['targetRef'])
+            self.assertEqual((error.exception.code, error.exception.status), (502, 'read-failure'))
+            self.assertEqual(str(error.exception), 'pane host read deadline; native execution untouched')
+            self.assertEqual((discard.call_count, publish.call_count), (0, 0))
+        self.assertIs(self.reader.indexes[EX], retained)
+        self.assertGreater(self.clock.now-start, 12)
+        self.assertLess(self.clock.now-start, 12 + MONDAY + .001)
+        self.assertFalse(any(m == 'replay' and p.get('cursor') is None for m, p in self.host.calls))
+        self.assertFalse(any(m == 'raw_frames' for m, _ in self.host.calls))
+        self.host.per_call = 0  # the host load subsides: next poll can finish the same stored page
+        page, _, calls = self.timed(self.reader.events, targetRef=self.row['targetRef'])
+        self.assertEqual((page['rowSource'], page['fileEpoch'], len(page['events'])), ('host', retained.epoch, 100))
+        self.assertEqual(calls[:3], ['state', 'health', 'rows'])
+        self.assertEqual(self.reader._frames, {})
 
     def test_session_form_mints_the_authority_kind_fresh_state_proves(self):
         scope = self.row['scopes'][0]['scopeRef']
@@ -350,6 +369,23 @@ class BatchedRawTests(unittest.TestCase):
                          [('answer', 'high', first['events'][-1]['recordRef'])])
         self.assertEqual([m for m, _ in host.calls].count('raw_frames'), 1)
         self.assertFalse(any(m == 'raw' for m, _ in host.calls))
+
+    def test_batch_continuation_deadline_keeps_rows_for_the_next_read(self):
+        clock = SlowClock()
+        host = seeded(clock, batching=True, frame_budget=256)
+        reader, target = self.facade(host)
+        with patch.object(live, 'time', clock), patch.object(reader, '_discard_rows', wraps=reader._discard_rows) as discard:
+            with self.assertRaises(ReaderError) as error:
+                reader.events(targetRef=target)
+        self.assertEqual((error.exception.code, error.exception.status), (502, 'read-failure'))
+        self.assertEqual(discard.call_count, 0)
+        self.assertEqual(reader._frames, {})
+        self.assertFalse(any(m == 'replay' and p.get('cursor') is None for m, p in host.calls))
+        self.assertGreater(sum(m == 'raw_frames' for m, _ in host.calls), 30)
+        host.frame_budget = 4*1024*1024
+        with patch.object(live, 'time', clock):
+            next_page = reader.events(targetRef=target)
+        self.assertEqual((next_page['rowSource'], len(next_page['events'])), ('host', 100))
 
 
 class TargetRouteTests(unittest.TestCase):
