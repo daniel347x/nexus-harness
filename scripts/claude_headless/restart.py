@@ -349,13 +349,13 @@ def _posix_witness(pid):
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Serialize guarded account selection against launches; inventory and durably retire exact observer-only owners before ordinary settlement, retaining partial receipts and one recovery index; cancellation wins before effects and selection follows proved host exit/replacement health.,
+#   comment=Serialize guarded account selection against launches; validate shared stores read-only before any owner close, then retire exact observer-only owners and settle work. Selection follows proved host exit/replacement health; partial stop receipts retain one recovery index.,
 # ]
 def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
                     interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
                     notify_manager=None, control=None, operation_id=None) -> dict:
-    from .accounts import transition_lock, resolve_account
+    from .accounts import transition_lock, resolve_account, prepare_shared_directory
     try:
         if state_root is not None:
             observed = (client.call('health') or {}).get('state_root')
@@ -363,6 +363,10 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                 raise RestartRefused(f'--state-root {state_root} is not the inspected host state-root {observed}')
         with transition_lock(root=state_root):
             selected = resolve_account(account) if account is not None else None
+            if selected is not None and selected.get('config_dir'):
+                # Detect existing store/config conflicts while the old host is still usable.
+                # Apply the same plan only after its owners and the host have proved stopped.
+                prepare_shared_directory(selected['config_dir'], check_only=True)
             return _guarded_restart(client, close_idle=close_idle, timeout=timeout, state_root=state_root,
                 witness_fn=witness_fn, clock=clock, sleep=sleep, interval=interval,
                 kill_fn=kill_fn, starter=starter, account=selected, notify_manager=notify_manager,

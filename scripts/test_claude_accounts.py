@@ -56,6 +56,82 @@ def test_conflicting_history_never_hidden(isolated_home):
     assert not (home / '.claude-work/projects').is_symlink()
 
 
+@pytest.mark.parametrize('name', ['settings.json.bak-222', 'settings.json.bak',
+                                  'settings.json.backup.20261027', 'settings.json~'])
+def test_backup_artifacts_stay_private_and_do_not_block_switch(isolated_home, name):
+    home = isolated_home
+    native(home)
+    second = home / '.claude-work'
+    native(home, second, 'work@example.test')
+    source_backup, own_backup = home / '.claude' / name, second / name
+    source_backup.write_bytes(b'older personal settings')
+    own_backup.write_bytes(b'newer work settings')
+    result = accounts.prepare_shared_directory(second)
+    assert name in result['private'] and name not in result['shared']
+    assert not own_backup.is_symlink()
+    assert source_backup.read_bytes() == b'older personal settings'
+    assert own_backup.read_bytes() == b'newer work settings'
+    assert accounts.prepare_shared_directory(second) == result
+    from claude_account_acceptance import shared_folder_failures
+    (home / '.claude/projects').mkdir()
+    accounts.prepare_shared_directory(second)
+    assert shared_folder_failures(home, second) == []
+
+
+def test_shared_directory_check_is_read_only_even_with_missing_destination(isolated_home):
+    home = isolated_home
+    native(home)
+    (home / '.claude/settings.json').write_text('{}')
+    second = home / '.claude-work'
+    plan = accounts.prepare_shared_directory(second, check_only=True)
+    assert not second.exists()
+    assert 'settings.json' in plan['shared']
+    assert accounts.prepare_shared_directory(second) == plan
+
+
+@pytest.mark.parametrize('conflict', ['projects', 'cache/changelog.md', '.claude.json'])
+def test_shared_store_failure_is_found_before_closing_or_signalling_host(isolated_home, monkeypatch, conflict):
+    home = isolated_home
+    native(home)
+    second = home / '.claude-work'
+    native(home, second, 'work@example.test')
+    (home / '.claude/projects').mkdir()
+    if conflict == 'projects':
+        (second / 'projects').mkdir()
+    elif conflict == 'cache/changelog.md':
+        (home / '.claude/cache').mkdir()
+        (home / '.claude/cache/changelog.md').write_text('notes')
+        (second / conflict).mkdir(parents=True)
+    else:
+        (second / conflict).write_text('malformed json')
+    before = (second / '.claude.json').read_bytes()
+    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {'label': label, 'config_dir': str(second)})
+    h = Harness([rec(10, owner='host', state='ready')])
+    with pytest.raises(restart.RestartRefused):
+        do_restart(h, home / 'state', account='work', close_idle=True)
+    assert not h.kills and not h.starts
+    assert 'close_input' not in h.client.methods
+    assert not (second / 'projects').is_symlink()
+    assert (second / '.claude.json').read_bytes() == before
+
+
+def test_switch_with_distinct_backups_preserves_them_and_starts_replacement(isolated_home, monkeypatch):
+    home = isolated_home
+    native(home)
+    second = home / '.claude-work'
+    native(home, second, 'work@example.test')
+    for folder, value in ((home / '.claude', 'personal'), (second, 'work')):
+        (folder / 'settings.json.bak-222').write_text(value)
+    (home / '.claude/settings.json').write_text('{}')
+    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {'label': label, 'config_dir': str(second)})
+    h = Harness([])
+    report = do_restart(h, home / 'state', account='work')
+    assert h.kills and h.starts == 1 and report['account']['label'] == 'work'
+    assert (second / 'settings.json').is_symlink()
+    assert (home / '.claude/settings.json.bak-222').read_text() == 'personal'
+    assert (second / 'settings.json.bak-222').read_text() == 'work'
+
+
 def test_default_is_unset_and_mapping_tracks_actual_login(isolated_home, monkeypatch):
     home = isolated_home
     native(home)

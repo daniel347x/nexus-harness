@@ -133,9 +133,8 @@ def _read_json(path):
 
 
 def _is_private(name):
-    """Account-owned state: credentials, account metadata and account-bound caches."""
-    return name in accounts.PRIVATE or name.startswith(
-        ('.credentials.', '.claude.json.', 'policy-limits.', 'remote-settings.'))
+    """Use the mapper's account-state/local-backup classification in acceptance too."""
+    return accounts.private_store_name(name)
 
 
 def shared_folder_failures(home, directory):
