@@ -349,7 +349,7 @@
   //   id=opc-pane@callOnce,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared provider call with terminal buffering and measured cache counts; Anthropic uses one-hour system/previous/current history breakpoints and model-specific costs while routers retain string prompts (routerCache, Read Aloud's passes: a Claude model through OpenRouter gets the system/history breakpoints in content parts, and a router's cached-token counts are read); deadlines and thinking remain caller-owned.,
+  //   comment=Shared provider call with terminal buffering and measured cache counts; Anthropic uses one-hour system/previous/current history breakpoints and model-specific costs while routers retain string prompts unless routerCache is set (Refine on desktop and phone, and Read Aloud's passes: a Claude model through OpenRouter gets the system/history breakpoints in content parts, and a router's cached-token counts are read); deadlines and thinking remain caller-owned.,
   // ]
   async function callOnce(options) {
     const { provider: p, model, apiKey, system, user, anthropicUser, cacheKey, thinking: lvl = 'medium', routerCache = false,

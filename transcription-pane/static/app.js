@@ -1052,7 +1052,7 @@ async function readAnthropicStream(resp, ctrl) {
 }
 
 function refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey) {
-  return { provider: p, model, apiKey, system, user, controller: ctrl, anthropicUser, cacheKey,
+  return { provider: p, model, apiKey, system, user, controller: ctrl, anthropicUser, cacheKey, routerCache: true,
     // Preserve the PC's settings read on each existing retry, without page reads inside the core.
     get thinking() { return getThink(); }, get outputTokens() { return getOutputTokens(p, model); },
     deadline: () => state.refineTimeoutEnd };
