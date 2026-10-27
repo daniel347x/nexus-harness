@@ -45,7 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
                         EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatError, backend_for,
                         claude_launch_choice,
-                        connect, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
+                        connect, cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
                         quota_snapshot, report, resolve_claude_id, same_socket, seat_busy, start_lock)
 
 HINT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh claude"
@@ -310,16 +310,21 @@ def _validate_launch(*, model: str, effort: str, role: str, cwd: str, prompt: st
 #   id=oc-claude@wait_ready,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Observes one launch until ready with the initial applied settings read back (an unverifiable readback is ready with a loud warning; a positively different one is attention); a long initialize is reported every 30 s for up to an hour, never killed.,
+#   comment=Observes one launch until ready with initial settings read back (unverifiable warns; a positive mismatch is attention). Only fork_start also waits for native input readiness; a background Manager fork needs its startup result followed by an idle push, not an early initialize readback. Existing observation budget and progress cadence; never kills.,
 # ]
 def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, out: Callable = print,
-               poll: float = 0.5, sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> dict:
+               poll: float = 0.5, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
+               fork_start: bool = False) -> dict:
+    """Host/settings readiness; only a newly created Manager fork also needs its native startup turn finished.
+    The background copy's orphan notice runs a turn before input: its result and subsequent idle PUSH distinguish
+    completion from an initialize readback saying idle before that turn (or before its final state push)."""
     t0 = clock()
     shown = 0
     while True:
         record = host.call("state", execution_id=eid)
         state = record.get("state")
-        if state == "ready" and not record.get("setting_control_pending") and not record.get("settings_mismatch"):
+        if (state == "ready" and not record.get("setting_control_pending") and not record.get("settings_mismatch")
+                and (not fork_start or _fork_input_ready(record))):
             if record.get("settings_unverified"):
                 out(f"⚠️  {eid}: {record.get('settings_unverified_disclosure') or 'settings unverified'} — sending "
                     f"anyway (nothing names a different model or effort); `{HINT} info {eid}` shows it")
@@ -333,6 +338,11 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
                             f"sent. Inspect `{HINT} info {eid}`.", EXIT_ATTENTION)
         waited = clock() - t0
         if waited >= budget:
+            if fork_start:
+                raise SeatError(f"❌ {eid}: its fork startup is not ready for input after {budget:.0f}s of observation "
+                                f"(host state {state}, native state {record.get('native_session_state') or 'unknown'}, "
+                                f"startup turn {'open' if record.get('primary_turn_open') else 'not confirmed finished'}); "
+                                "nothing was delivered")
             raise SeatError(f"❌ {eid} is not ready after {budget:.0f}s of observation (state {state}); nothing was "
                             "sent and nothing was stopped. Inspect `{0} info {1}`; `{0} cancel {1}` closes it once ready."
                             .format(HINT, eid), EXIT_UNKNOWN)
@@ -340,6 +350,24 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
             shown += 30
             out(f"   … {eid} still {state} after {waited:.0f}s (no deadline is applied to the session itself)")
         sleep(poll)
+
+
+def _fork_input_ready(record: dict) -> bool:
+    """A foreground copy has no orphan-notice turn; a background copy needs result -> native idle push."""
+    if record.get("native_session_state") != "idle" or record.get("primary_turn_open") is True:
+        return False
+    if (record.get("labels") or {}).get("fork_mode") != "background":
+        return True
+    result = cursor_seq(record.get("last_result_cursor"))
+    return (record.get("primary_turn_open") is False and result >= 0
+            and cursor_seq(record.get("native_state_push_cursor")) > result)
+
+
+def _fork_input_failure(host: HostConnection, eid: str) -> Path:
+    """Failure-only count-release marker, scoped to this host socket and exact fork id; never a job/context file.
+    Only a definitively unsent Manager-fork start writes it. An accepted/uncertain Send never does; the live count
+    consults it only while last_input_uuid is absent, so an explicit later follow-up counts normally again."""
+    return host.socket_path.parent / (host.socket_path.name + ".failed-fork-inputs") / eid
 
 
 # @beacon[
@@ -665,10 +693,90 @@ def new_execution_id() -> str:
 
 
 # @beacon[
+#   id=oc-claude@_start_manager_fork_input,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=First input of the one call's newly created Manager fork only: wait through native startup within one ready budget; complete one own-turn refusal once after idle only when Send confirmed nothing delivered. Never repeats a possibly accepted Send or a launch; a definite unsent failure releases this exact fork's live-count slot with a failure-only marker and reports its own state, never the Manager's.,
+# ]
+def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, ready_budget: float,
+                              ack_budget: float, out: Callable, poll: float, sleep: Callable,
+                              clock: Callable) -> tuple[dict, dict]:
+    """Scoped startup delivery, not a general Send retry. A lost/uncertain Send keeps deliver's exact receipt rule.
+    Only host-confirmed pre-admission own_turn_busy refusals can be sent once more; no receipt existed for them.
+    Readiness and any post-refusal wait share READY_BUDGET, with no fixed delay. A definite unsent failure writes
+    an exact-id count-release marker before reporting failure: close_input cannot close a still-running startup.
+    The marker contains no prompt/job and is ignored as soon as any input is accepted."""
+    deadline = clock() + ready_budget
+    may_have_delivered = False
+    undelivered = f"\n   ({eid}: nothing was delivered)"
+
+    def ready():
+        return wait_ready(host, eid, budget=max(0.0, deadline - clock()), out=out, poll=poll, sleep=sleep,
+                          clock=clock, fork_start=True)
+
+    def send(record):
+        nonlocal may_have_delivered
+        may_have_delivered = True
+        try:
+            return deliver(host, eid, record["generation"], prompt, budget=ack_budget, out=out, poll=poll,
+                           sleep=sleep, clock=clock)
+        except SeatError as error:
+            # These are pre-admission RuntimeError refusals in NativeSession.send, before a receipt or stdin write.
+            # Other errors (including journal/transport errors after acceptance) do not prove non-delivery.
+            if (not error.lost and str(error).endswith(undelivered)
+                    and str(error).startswith("❌ Claude host send: RuntimeError: ")
+                    and any(str(error).splitlines()[0] == "❌ Claude host send: RuntimeError: " + reason for reason in (
+                        "busy: the Manager is working on its own turn; wait or interrupt",
+                        "busy: the Manager is waiting for a permission answer; wait or interrupt",
+                        "busy: the Manager's current state is not known yet; wait or interrupt",
+                        "native session not initialized and Max-confirmed/ready",
+                        "native stdout EOF; no observed reply channel, input withheld",
+                        "busy: native retry unsettled",
+                        "durability unavailable: Send refused",
+                        "settings pending/unverified or effective choice mismatch; Send withheld "
+                        "(press Re-check settings, or apply the model/thinking again)",
+                    ))):
+                may_have_delivered = False
+            raise
+
+    try:
+        record = ready()
+        try:
+            receipt = send(record)
+        except SeatError as error:
+            own_turn_refusals = (
+                "the Manager is working on its own turn",
+                "the Manager is waiting for a permission answer",
+                "the Manager's current state is not known yet",
+            )
+            if (may_have_delivered or str(error).splitlines()[0] not in {
+                    f"❌ Claude host send: RuntimeError: busy: {reason}; wait or interrupt"
+                    for reason in own_turn_refusals} or clock() >= deadline):
+                raise
+            record = ready()
+            if clock() >= deadline:
+                raise error
+            receipt = send(record)  # exactly one completion of a confirmed-undelivered Send, never a new launch
+        return record, receipt
+    except SeatError as error:
+        if may_have_delivered:
+            raise  # accepted/uncertain outcomes are never resent, closed or relabelled as undelivered
+        reason = str(error).split(undelivered)[0].replace("the Manager", "the fork")
+        marker = _fork_input_failure(host, eid)
+        try:
+            marker.parent.mkdir(mode=0o700, exist_ok=True)
+            marker.touch(mode=0o600, exist_ok=True)
+        except OSError as marker_error:
+            raise SeatError(f"{reason}\n   ({eid}: nothing was delivered; its live-fork slot could not be released: "
+                            f"{marker_error}. Inspect `{HINT} info {eid}`.)", EXIT_ERROR) from None
+        raise SeatError(f"{reason}\n   ({eid}: nothing was delivered; its live-fork slot was released)", EXIT_ERROR) from None
+
+
+# @beacon[
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start one Claude session: validate, quota guard + seat cap under a cross-process lock, host launch with immutable labels (fork_from: a native fork of a base cc-…, on a host with seat_fork; fork_self_binding: a Manager's own worker fork, on a host with manager_fork), print cc- at once, wait ready (settings read back), send, acknowledged. A real five-hour quota refusal records itself once with the host's durable Manager recovery check before the refusal is raised.,
+#   comment=Start one Claude session: validate; under the start lock run precheck then quota/cap and launch; announce at once, wait ready, Send and acknowledge. Only fork_self_binding waits through the Manager fork's native startup, completes one confirmed-undelivered own-turn refusal once and releases a definite unsent failure's live-count slot by exact id. Other starts keep their original path. A real five-hour quota refusal durably records its Manager recovery check.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -677,7 +785,7 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
           enforce_quota: bool = True, on_id: Callable[[str, dict], None] | None = None, out: Callable = print,
           ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
           sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None,
-          fork_self_binding: str | None = None) -> dict:
+          fork_self_binding: str | None = None, precheck: Callable[[HostConnection], None] | None = None) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
     message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
@@ -687,7 +795,12 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     quota guard and the seat cap apply exactly as to any start; a real five-hour quota refusal is recorded with the
     host's durable Manager recovery check (program/socket carried along) before the unchanged refusal is raised.
     `fork_self_binding` (with fork_from = the caller's own Manager id) is its CC_CONTEXT_BINDING: the proof that a
-    Manager forks itself from inside its own turn (oc_seat quick --fork-self); never logged or printed."""
+    Manager forks itself from inside its own turn (oc_seat quick --fork-self); never logged or printed. `precheck`
+    (called with the host inside the start lock, before the quota guard) is the caller's own admission check counted
+    where a burst cannot overrun it (oc_seat's live Manager forks and one fork per call); a precheck that raises
+    leaves nothing launched. Only `fork_self_binding` also waits for native startup completion and may finish one
+    confirmed-undelivered own-turn refusal once within the same ready budget; definite unsent failures release
+    this exact fork's live-count slot. An accepted or uncertain Send never takes that path."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
@@ -707,6 +820,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
     with start_lock(host):
+        if precheck is not None:
+            precheck(host)
         if enforce_quota:
             quota_guard(host, role=role, settings=settings, out=out,
                         actual_launch={"program": program, "socket_handle": socket})
@@ -727,9 +842,13 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     else:
         out(f"🚀 CLAUDE {role.upper()} {eid} · {agent or '—'} ({model} · {effort}) · socket {socket or '—'}"
             + (f" · parent {parent}" if parent else "") + (f" · fork of {fork_from}" if fork_from else ""))
-    ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
-    receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
-                      clock=clock)
+    if fork_self_binding is not None:
+        ready, receipt = _start_manager_fork_input(host, eid, prompt, ready_budget=ready_budget,
+                                                  ack_budget=ack_budget, out=out, poll=poll, sleep=sleep, clock=clock)
+    else:
+        ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
+        receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
+                          clock=clock)
     return {"execution_id": eid, "generation": ready["generation"], "message_uuid": receipt["message_uuid"],
             "acknowledged": bool(receipt.get("acknowledged") or receipt.get("completed")), "receipt": receipt}
 

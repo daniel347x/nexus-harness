@@ -216,6 +216,25 @@ def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(en
     assert len(env.wf.edits) == 2                                                      # reserve, bind
 
 
+def test_launched_by_names_whoever_runs_the_launch(env, monkeypatch):
+    """A forklift (its oc.sh quick runs oc_launch with the inherited env) is found by this label (UnitSpec P8)."""
+    L, cc = oc_launch.launched_by, eid_of(5)
+    assert L({"CC_CONTEXT_EXECUTION_ID": cc, "OPENCODE_SESSION_ID": "ses_x"}) == cc
+    assert L({"CC_CONTEXT_EXECUTION_ID": "cc-1234", "OPENCODE_SESSION_ID": "ses_x"}) == "ses_x"
+    assert L({"OPENCODE_SESSION_ID": "msg_x"}) is None and L({}) is None
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", cc)
+    assert launch()[0] == 0
+    assert env.host.launched["labels"]["launched_by"] == cc
+    assert oc_launch.opencode_conductor_metadata(program=PROG, n=2, quick=True, target=None)["launched_by"] == cc
+    monkeypatch.delenv("CC_CONTEXT_EXECUTION_ID")
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_sol")
+    assert oc_launch.opencode_conductor_metadata(program=PROG, n=2, quick=True, target=None)["launched_by"] == "ses_sol"
+    monkeypatch.delenv("OPENCODE_SESSION_ID")
+    assert oc_launch.claude_conductor_labels(title="t", program=PROG, n=3, entry_action="resume", quick=False,
+                                             choice={"model_ref": "m", "effort": "high"},
+                                             composed={"kind": "k", "prompt_sha256": "0" * 64})["launched_by"] is None
+
+
 def test_quick_program_reservation_is_adopted_and_bound_by_a_claude_conductor(env):
     env.wf.note = oc_quick.root_note_text(
         root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handles=[], worker="quick-opus55-high",

@@ -58,6 +58,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -253,15 +254,36 @@ def claude_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) 
     return busy, unknown
 
 
+_CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+# @beacon[
+#   id=oc-launch@launched_by,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Who runs this launch, for a Conductor's `launched_by` label (Claude) or metadata (OpenCode): CC_CONTEXT_EXECUTION_ID when it is a whole cc- id (a forklift: oc_quick runs oc_launch with the inherited env), else OPENCODE_SESSION_ID when ses_…, else None. Provenance only; a forklift's doorbell finds its Conductor by it (oc_seat launched_conductors).,
+# ]
+def launched_by(environ: dict | None = None) -> str | None:
+    """The session running this launch: a Claude one (`cc-…`, the host's CC_CONTEXT_EXECUTION_ID), else an OpenCode
+    one (`ses_…`), else None (Dan's terminal). Resumes and self-resumes stamp whoever runs them; nothing follows it."""
+    env = os.environ if environ is None else environ
+    eid = str(env.get("CC_CONTEXT_EXECUTION_ID") or "")
+    if _CC_ID.fullmatch(eid):
+        return eid
+    sid = str(env.get("OPENCODE_SESSION_ID") or "")
+    return sid if sid.startswith("ses_") else None
+
+
 def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: str, quick: bool, choice: dict,
                             composed: dict) -> dict:
-    """The immutable host labels of a Claude Conductor (the OpenCode session's title and metadata, in one place)."""
+    """The immutable host labels of a Claude Conductor (the OpenCode session's title and metadata, in one place),
+    `launched_by` included."""
     from claude_headless.seat_prompt import drift_label
     labels = {"title": title, "kind": "conductor", "registry_n": int(n), "program_core": ap_core(program) or "",
               "entry_action": entry_action, "quick_program": bool(quick),
               "manager_session": str(load_config().get("manager_session") or "?"),
               "model_ref": choice["model_ref"], "variant": choice["effort"], "composer": composed["kind"],
-              "prompt_sha256": composed["prompt_sha256"][:16]}
+              "prompt_sha256": composed["prompt_sha256"][:16], "launched_by": launched_by()}
     if drift := drift_label(composed):
         labels["prompt_drift"] = drift   # a doctrine drift skipped these overrides (loud at launch, kept here)
     return labels
@@ -281,9 +303,10 @@ def conductor_like(kind, role=None) -> bool:
 
 def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: float | None) -> dict:
     """An OpenCode Conductor's session metadata, mirroring a Claude Conductor's labels, so readers (the pane's program
-    tree) place it by label rather than by its title prefix: kind, program, number, Manager Session (+ context target)."""
+    tree) place it by label rather than by its title prefix: kind, program, number, Manager Session, launched_by (+
+    context target)."""
     meta = {"kind": "conductor", "program": program, "conductor_n": int(n), "quick_program": bool(quick),
-            "manager_session": str(load_config().get("manager_session") or "?")}
+            "manager_session": str(load_config().get("manager_session") or "?"), "launched_by": launched_by()}
     if target is not None:
         meta["context_target"] = target
     return meta

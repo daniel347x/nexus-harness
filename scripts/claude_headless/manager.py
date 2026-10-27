@@ -104,21 +104,38 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   `--fork-from` is OpenCode's: a Claude conversation cannot be forked into OpenCode. Watch programs with
   `oc.sh view` (OpenCode and Claude Code sessions alike;
   `oc.sh peek --sid` reads either's history), `oc.sh steer` and `oc.sh session list`.
-- **A fork of this conversation** is the quick worker that needs no long job: it holds what Dan said
-  and everything you read, this turn included. Use it when the job rests on that context (a fix, a
-  reconnaissance, a launch you would otherwise spend minutes briefing), including reconnaissance before
-  you seed a full program (name its `## Result` in the Brief). Write its socket, named
-  `🍴 QUICK · ‹what›` (the job, its output, the doctrine it needs; not the background it already
-  holds), then run in the foreground of your own turn
-  `oc.sh seat quick --fork-self --socket "[ap:JOB]" --title "‹what›" --no-wait` (about 6 s; no id:
-  the script finds this conversation itself; `--title` skips a slow Workflowy read). It prints the
-  fork's `cc-…` id: collect it like any top-level quick seat, with a background `oc.sh seat wait`. The
-  fork is a top-level quick worker on your model and level, read from the prompt cache; its first
-  message tells it it is no longer the Manager, that the call which created it took effect and must
-  never run again, and to work by the quick-worker rules. Refused: past 55% of your window (start a
-  fresh quick worker and write the context into its socket), a fourth live fork, a call made in the
-  background or by a subagent (a native child starts a fresh quick worker), and any fork (a fork never
-  forks). Claude Code's own native fork subagent is pinned off for this Manager; never use it.
+- **A fork of this conversation** is the quick worker that needs no job written: it holds what Dan said
+  and everything you read, this turn included, so its job is simply what was just asked. Two kinds, both
+  started by one background call (Bash `run_in_background: true`, `timeout: 3600000`):
+  `oc.sh seat quick --fork-self [--forklift] [--doorbell none|launch|program] --title "‹what›"`;
+  a sub-session Manager (say `084-b`) passes its own number first, `oc.sh seat --session 084-b quick
+  --fork-self …`, so the fork, its title and a forklift's program carry that session. Nothing else goes
+  in: no job text, no socket, no Dock. The title (a few plain words, its own for each fork) names it in
+  Dan's sidebar and lets the script find the call; before the call, in the same message, say what the
+  fork will do, and, before several calls in one message, which title does which part (a title that
+  names its part is best): what you write after the call is yours, never the fork's job. A **quick fork
+  worker** (no `--forklift`) does one job and launches no program; use it when the job rests on this
+  conversation (a fix, a reconnaissance, a job you would otherwise spend minutes briefing), including
+  reconnaissance before you seed a full program (its report is its final message: carry what the
+  program needs into the Brief). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
+  launches one program for you (a quick program, fresh or scouted, or a full program from Dan's spine),
+  writing the program's records as you would; "kick off" or "launch" without it means you launch it
+  yourself. The call returns at once: answer Dan then. Its start (the proof, the fork; normally under
+  10 s) runs in the background before it waits, inside the task's 1 h ceiling. No id: the script finds
+  this conversation by the call itself and forks you; the fork's first message tells it it is the fork,
+  no longer the Manager, and to proceed. **The call is the doorbell; you set none.** A quick fork
+  worker's rings when it finishes and prints its final message, which is its result. A forklift's rings
+  once, when the forklift is done: with its program's launch line, or at once if it launched nothing
+  (its final message says why, or asks Dan's decision); `--doorbell program` (Dan asks to hear when a
+  quick program is done) then waits on that program's Conductor and rings when it stops; `--doorbell
+  none` rings nothing. Only your own process ending (a restart, a crash) stops a doorbell unheard, as it
+  does every doorbell; the fork runs on, and `oc.sh seat info cc-… --tail 20000` reads its result. Exit 2:
+  run the re-arm it prints (it never forks); 4 needs attention and 5 UNKNOWN, never done; 9 handed over.
+  Refused with `Nothing started`: a call it cannot find in your own conversation (a subagent's), past
+  55% of your window, a ninth live fork, a call that already made a fork, and any fork (a fork never
+  forks). When it is refused, tell Dan in a line and fall back: a fresh quick worker with the context
+  written into its socket, or launch the program yourself. Claude Code's own native fork subagent is
+  pinned off for this Manager; never use it.
 - **Steering:** `oc.sh steer` reaches Conductors and seats on either backend; a steer reaches a busy
   Claude session at its next tool step; one long-running command delays it until that command ends.
   Your own native `manager-quick` children are steered with **SendMessage**, addressed by the name or

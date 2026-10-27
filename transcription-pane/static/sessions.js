@@ -388,9 +388,12 @@
     // A row's name without the title prefixes the oc_* scripts write ("[ap:CORE]-001 ▸ ⚡ quick worker ·", a
     // programless quick fork's "Manager-Session-NNN ▸ ⚡ quick fork worker ·"): the tree, the breadcrumb or
     // the row's own line already says all of that. A fork worker keeps one mark, 🍴: it holds the Manager's
-    // conversation, which nothing else on its row says.
+    // conversation, which nothing else on its row says; a forklift (a fork that launches one program) keeps 🚜.
+    // A sub-session's prefix (Manager-Session-084-b) goes too.
     function shortTitle(text) {
-      const tail=String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}\s*(?=▸)/,'').replace(/^\s*▸\s*/,'');
+      const tail=String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}(?:-[A-Za-z])?\s*(?=▸)/,'').replace(/^\s*▸\s*/,'');
+      const forklift=/^🚜\s*forklift\s*·\s*([\s\S]*)$/i.exec(tail);
+      if(forklift)return forklift[1].trim()?'🚜 '+forklift[1].trim():'';
       const name=tail.replace(/^(?:⚡\s*)?(?:quick\s+)?(?:fork worker|worker|helper|seat)\s*·\s*/i,'').trim();
       return name && /^(?:⚡\s*)?(?:quick\s+)?fork worker\s*·/i.test(tail) ? '🍴 '+name : name;
     }
@@ -513,6 +516,9 @@
     // The home section of the freestanding forest (quick workers and helpers outside any program, both backends).
     const QUICK_SECTION=Object.freeze({key:'folder:quick-worker',label:'Quick workers and helpers · quick-worker',
       title:'Quick workers a Manager started outside any program, Claude Code and OpenCode, newest first, each helper under its lead (a helper whose lead is not listed sits at section level, with a note); a transcript with no host record is listed here when its working folder is quick-worker.'});
+    // A Manager's forklifts (oc.sh seat quick --fork-self --forklift): their own home section, right after Quick workers.
+    const FORKLIFT_SECTION=Object.freeze({key:'folder:forklifts',label:'Forklifts',
+      title:'Forks of a Manager that prepare and launch one program (🚜). The program itself is listed under Quick or Full programs, exactly as without a forklift.'});
     const MANAGER_SECTION=Object.freeze({key:'managers',label:'Manager Sessions',
       title:'Manager conversations on Claude Code or OpenCode: by Manager-Session number, highest first, each primary followed by its sub-sessions (a first); names without a number last, newest first. A green dot marks the live ones; it never moves a row. Native registry roles and actual OpenCode root Manager agents decide who is listed; a name only orders, never confers authority.'});
     // Structural home groups: true Managers, quick workers and helpers, the manager-sessions
@@ -533,8 +539,15 @@
       if(leaf==='manager-sessions')return {key:'folder:manager-sessions',label:'manager-sessions folder · not Managers',title:'Sessions in the manager-sessions working folder that are not identified as Managers.'};
       return {key:'other',label:'Other',title:'Every other session outside a program or the recognised Manager/quick-worker groups; each row keeps its working folder on hover.'};
     }
+    // @beacon[
+    //   id=opc-pane@forestSection,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The home section of a freestanding tree, by its root: an OpenCode Manager's subagent tree stays with the Managers; a Claude forklift (title Manager-Session-NNN[-x] ▸ 🚜 forklift ·) gets Forklifts; every other one, Quick workers. The program a forklift launches is placed by its own registry, never under it.,
+    // ]
     function forestSection(it) {
       let root=it;while(root.parent)root=root.parent;
+      if(root.backend==='claude' && /^\s*Manager-Session-\d{1,6}(?:-[A-Za-z])?\s*▸\s*🚜\s*forklift\s*·/.test(String(root.lin.title || '')))return FORKLIFT_SECTION;
       return root.backend==='opencode' && root.lin.kind==='manager'?MANAGER_SECTION:QUICK_SECTION;
     }
     // @beacon[
@@ -1035,7 +1048,8 @@
     // One line under a filtered (flattened) row: where it sits in its program, or in the freestanding forest.
     function breadcrumb(it) {
       const chain=[];for(let at=it.parent;at;at=at.parent)chain.unshift(at);
-      return [it.home.forest?(forestSection(it).key==='managers'?'Manager Sessions':'Quick workers'):'[ap:'+it.home.core+']',...chain.map(a=>a.lin.kind==='conductor'?'-'+String(a.lin.conductorN || '?').padStart(3,'0'):
+      const home=it.home.forest?({managers:'Manager Sessions','folder:forklifts':'Forklifts'}[forestSection(it).key] || 'Quick workers'):'';
+      return [it.home.forest?home:'[ap:'+it.home.core+']',...chain.map(a=>a.lin.kind==='conductor'?'-'+String(a.lin.conductorN || '?').padStart(3,'0'):
         (ROLE_BADGE[nodeRole(a)] || 'Session')+' '+nodeName(a).slice(0,40))].join(' ▸ ')+' ▸';
     }
     // A tree row's own handle: a seat's or helper's socket, a Conductor's program core with its number ([ap:CORE]-NNN:
@@ -2194,7 +2208,7 @@
       if(groups.has(MANAGER_SECTION.key) && ['all','manager'].includes(filter))state.managerNames=groups.get(MANAGER_SECTION.key).entries.map(entry=>managerKey(entry).names);
       // Active work leads in Running now; home sections have the fixed structural order.
       // Inside each program group, live programs still lead (programBlock order below).
-      const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:manager-sessions'?4:5;
+      const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:forklifts'?3.5:g.key==='folder:manager-sessions'?4:5;
       const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b));
       // foldTree's fold-to-active (phone "Show running", desktop ⊟'s second click) opens exactly the
       // sections that draw active work in full (everything else has a stub at home while Running now shows it).

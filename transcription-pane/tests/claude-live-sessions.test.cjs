@@ -2247,6 +2247,26 @@ test('home sections follow the role, the working folder only without one: a quic
   assert.match(find(quick,'oc-item')[0].textContent,/OpenCode unavailable \(last known\)/);
   assert.doesNotMatch(sidebarGroup(f,'Other').textContent,/OpenCode unavailable/);
 });
+test('a forklift sits in its own Forklifts section right after Quick workers, its program placed exactly as without it; a quick fork worker keeps 🍴; sub-session prefixes go',async()=>{
+  const f0=fixture();
+  assert.equal(f0.api.shortTitle('Manager-Session-1 ▸ 🚜 forklift · X'),'🚜 X');
+  assert.equal(f0.api.shortTitle('Manager-Session-084-b ▸ 🚜 forklift · X'),'🚜 X');
+  assert.equal(f0.api.shortTitle('Manager-Session-084-b ▸ ⚡ quick fork worker · Y'),'🍴 Y');
+  const forklift=seat(910,{kind:'seat',quick:true,title:'Manager-Session-084-b ▸ 🚜 forklift · launch X'},{createdAt:8000});
+  const fork=seat(911,{kind:'seat',quick:true,title:'Manager-Session-219 ▸ ⚡ quick fork worker · fix Y'},{createdAt:8100});
+  const conductor=cond(912,'PROGFK',1);   // its host labels carry launched_by = the forklift; the pane never links them
+  const f=fixture(sessionsOf(forklift,fork,conductor));await f.api.list();
+  const headings=f.el('sessions-list').children.map(g=>headingLabel(g.children[0]));
+  assert.equal(headings.indexOf('Forklifts'),headings.indexOf(QUICK_LABEL)+1,headings.join(' | '));
+  assert.equal(sidebarGroup(f,'Forklifts').children[0].title,'Forks of a Manager that prepare and launch one program (🚜). The program itself is listed under Quick or Full programs, exactly as without a forklift.');
+  assert.deepEqual(find(sidebarGroup(f,'Forklifts'),'name-text').map(n=>n.textContent),['🚜 launch X']);
+  assert.deepEqual(find(sidebarGroup(f,QUICK_LABEL),'name-text').map(n=>n.textContent),['🍴 fix Y']);
+  const tree=f.api.state.tree;
+  assert.equal(tree.byId.get(forklift.executionId).children.length,0,'no edge from a forklift to its program');
+  assert.equal(tree.programs.length,1);assert.deepEqual(Array.from(tree.programs[0].top,x=>x.id),[conductor.executionId]);
+  f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();   // flattened: each row under its breadcrumb
+  assert.deepEqual(find(f.el('sessions-list'),'session-crumb').map(n=>n.textContent).sort(),['Forklifts ▸','Quick workers ▸']);
+});
 test('active-only Quick workers hides quiet entries and keeps a once-active freestanding tree until it is turned off',async()=>{
   const r=forestRows();r.ocHelper.busy=true;
   const f=forestFixture(r);await f.api.list();await f.api.ocList();
