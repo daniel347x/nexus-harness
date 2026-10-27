@@ -70,7 +70,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 
 | Method | Exact params / result |
 |---|---|
-| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host) and `unattended_roles_enabled` (true under D2). |
+| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2) and `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots). |
 | `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `launch` with `fork_from` | A **fork** of the base `fork_from` (`cc-` id): a new session holding the base's whole conversation (`--resume BASE --fork-session --session-id NEW`; the base is untouched), built from the base's stored snapshot (prompt, settings and role policy byte-identical, MCP with only the Workflowy URL migrated; a fork of a Manager also carries the base's stored `agents.json` and recorded `request_env` byte-identically), so its first call reads the base from the prompt cache. The base must be host-owned, have a completed turn and its own turn closed now (`fork_blockers`: not starting, no input awaiting its result, no open turn, no pending recovery, ownership known; an idle live base or an ended one is fine) — except a **Manager base**, admitted only by that Manager's own self-fork: `fork_self_binding` is the context binding of the Manager's live generation (which only its own process tree holds), the call must ask for `role: worker` (a fork is never a second Manager), and the Manager's open turn is the conversation being copied, its transcript on disk standing for a completed turn; a self-fork of any other role refuses (`a fork never forks`). The fork has the base's role and cwd (Claude Code finds the base's transcript by cwd); `system_prompt` may be omitted (the base's is used), given it must equal it; model and effort are the caller's (a level change keeps the cache, a model change writes the base again). Records carry `forked_from`, `fork_base_call` (the base's last completed call when forked) and `fork_first_call` (the fork's own first completed call, the evidence for `oc_seat info`'s HIT/MISS line). A fork has no transcript before its first message: resuming one whose process ended first forks it from its base again (`resume_strategy: re-fork`), never an empty `--session-id` history; after its first turn it resumes its own conversation. Health `seat_fork: 1`; a Manager self-fork also needs `manager_fork: 1`. |
@@ -569,9 +569,10 @@ native output (health `collection_gate: native_capabilities` and `collection_nat
 ```
 
 The one exception is a **root search**: a Bash, Grep or Glob call that walks a whole tree from a
-repository root or above is answered `{"behavior":"deny","message":"…"}` instead, its permission
-record carrying `behavior: "deny"` and a `root_search` record
-([root-search guard](root-search-guard.md); any doubt allows).
+repository root or above, or searches across the repositories under a folder above them, is answered
+`{"behavior":"deny","message":"…"}` instead, its permission record carrying `behavior: "deny"` and a
+`root_search` record ([root-search guard](root-search-guard.md); any doubt allows). A permission
+request carries no folder, so it is judged with the folder unknown (never the launch folder).
 
 **The root-search hook.** Every launch's `initialize` registers one SDK hook,
 `{"PreToolUse":[{"matcher":"Bash|Grep|Glob","hookCallbackIds":["root-search-guard"],"timeout":30}]}`
@@ -584,7 +585,21 @@ normal permission path follows, and does not judge that call again). Each answer
 permissions table (`kind: "hook_callback"`, `behavior: "deny"` or `"no_opinion"`, `hook_cwd`,
 `cwd_known`) with a `hook_decision` event; duplicate request IDs replay. Callback hooks are not
 settings: the effective-settings readback carries none, and the collector's readback `initialize`
-(no `hooks` key) keeps them.
+(no `hooks` key) keeps them. Nothing hangs on the hook: a host that stopped answering for its 30 s
+`timeout` would make each Bash, Grep and Glob call fail with Claude Code's "PreToolUse hook did not
+respond before its timeout" error (the call does not run; the turn goes on).
+
+**Its witness.** The hook rests on undocumented Claude Code behaviour, so each generation checks it
+as it runs (`NativeSession.root_search_witness`; record `root_search_hook`, reset at each launch): a
+main-thread Bash/Grep/Glob call whose result is not an error but which the hook never answered
+(`missing_callback`), a hook call with no `cwd` while no other main-thread Bash runs (`cwd_missing`),
+and a denied call that ran anyway (`deny_ignored`). Each is flagged once per generation as a
+`root_search_hook` incident with an escalation naming the Claude Code version (no input named, so no
+recovery waits on it; nothing is refused or delayed). `state` carries the counts; health
+`root_search_hook` sums them by Claude Code version (`generations`, `seen_answering`,
+`results_checked`, `flagged`), names flagged generations and shows the guard's `extra_roots`. After
+a Claude Code update, one health read after any session's first Bash/Grep/Glob call says whether the
+hook works on that version ([root-search guard](root-search-guard.md), "Is it still working?").
 
 The real `updatedInput` is the input's **original lexical JSON slice**, avoiding float/Unicode/
 escape roundtrip changes. No `updatedPermissions` is ever emitted. The full input/request and all

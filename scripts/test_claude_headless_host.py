@@ -257,7 +257,8 @@ def test_hook_judges_a_session_launched_in_a_repository_root(tmp_path):
                                                     'permissionDecisionReason': denied['root_search']['message']}}}
             assert 'Nothing in this command ran.' in denied['root_search']['message']
             assert host.store.permission(session.sid, 1, 'in-sub')['behavior'] == 'no_opinion'
-            assert host.store.permission(session.sid, 1, 'glob-root')['behavior'] == 'deny'
+            # Glob honors .gitignore under the host profile (lever D): one repository root is allowed.
+            assert host.store.permission(session.sid, 1, 'glob-root')['behavior'] == 'no_opinion'
             assert host.store.permission(session.sid, 1, 'not-ours')['behavior'] == 'no_opinion'
             await until(lambda: session.writes.empty())
             written = [json.loads(line) for line in host.store.path(session.sid, 1, 'stdin').read_bytes().splitlines()]
@@ -287,7 +288,7 @@ def test_hook_folder_is_unknown_while_another_main_thread_bash_runs(tmp_path):
         try:
             repo = tmp_path / 'repo'
             (repo / '.git').mkdir(parents=True)
-            session.record['cwd'] = str(repo)  # the permission path's folder for a Glob with no path
+            session.record['cwd'] = str(repo)  # the launch folder; the permission path never judges against it
             feed(host, session, {'type': 'assistant', 'parent_tool_use_id': None, 'message': {'content': [
                 {'type': 'tool_use', 'id': 'running', 'name': 'Bash', 'input': {'command': 'cd sub && make'}}]}})
             feed(host, session, hook_frame('during', 'Bash', {'command': 'grep -rn foo .'}, str(repo)))
@@ -321,6 +322,161 @@ def test_root_search_check_failure_allows(tmp_path, monkeypatch):
             assert host.store.permission(session.sid, 1, 'broken-check')['behavior'] == 'allow'
             feed(host, session, hook_frame('broken-hook', 'Bash', {'command': 'grep -rn foo .'}, '/'))
             assert host.store.permission(session.sid, 1, 'broken-hook')['behavior'] == 'no_opinion'
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_permission_fallback_never_judges_a_tool_path_against_the_launch_folder(tmp_path):
+    """CF-01: a permission request carries no folder and the shell may have moved since launch, so a Glob or Grep
+    the hook did not see is judged with the folder unknown; an absolute path is still judged."""
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            session.record['cwd'] = '/'  # a launch folder that is a root
+            for rid, tool, tool_input in (('no-path', 'Glob', {'pattern': '**/*.py'}),
+                                          ('relative', 'Grep', {'pattern': 'x', 'path': '.'}),
+                                          ('absolute', 'Grep', {'pattern': 'x', 'path': '/'})):
+                feed(host, session, {'type': 'control_request', 'request_id': rid, 'request': {
+                    'subtype': 'can_use_tool', 'tool_name': tool, 'tool_use_id': 'tool-' + rid, 'input': tool_input}})
+            assert host.store.permission(session.sid, 1, 'no-path')['behavior'] == 'allow'
+            assert host.store.permission(session.sid, 1, 'relative')['behavior'] == 'allow'
+            assert host.store.permission(session.sid, 1, 'absolute')['behavior'] == 'deny'
+            await until(lambda: session.writes.empty())
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def main_tool_use(tool_id, tool, tool_input, parent=None):
+    return {'type': 'assistant', 'parent_tool_use_id': parent, 'message': {'content': [
+        {'type': 'tool_use', 'id': tool_id, 'name': tool, 'input': tool_input}]}}
+
+
+def main_tool_result(tool_id, is_error=False, parent=None):
+    return {'type': 'user', 'parent_tool_use_id': parent, 'message': {'role': 'user', 'content': [
+        {'type': 'tool_result', 'tool_use_id': tool_id, 'content': 'out', **({'is_error': True} if is_error else {})}]}}
+
+
+def witness_incidents(host, session):
+    return [body for body in (host.store.get('incidents', session.sid, key)
+                              for key in session.record.get('pending_escalations') or [])
+            if body and body['category'] == 'root_search_hook']
+
+
+def test_root_search_witness_flags_a_call_the_hook_never_saw(tmp_path):
+    """WorkOrder 1: a main-thread Bash/Grep/Glob result with no hook answer flags the generation once, through the
+    incident/escalation path, naming the Claude Code version; nothing is refused and the state stays ready."""
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            session.update(native_cli_version='2.1.999')
+            for n in (1, 2):
+                feed(host, session, main_tool_use(f'unseen-{n}', 'Glob', {'pattern': '*.py'}))
+                feed(host, session, main_tool_result(f'unseen-{n}'))
+            witness = session.record['root_search_hook']
+            assert (witness['missing_callback'], witness['results_checked'], witness['seen_answering']) == (2, 2, False)
+            [incident] = witness_incidents(host, session)
+            assert witness['flags'] == {'missing_callback': incident['incident_id']}
+            assert incident['detail']['claude_code_version'] == '2.1.999' and '2.1.999' in incident['detail']['reason']
+            assert incident['message_uuids'] == [] and incident['escalation']['status'] == 'pending'
+            assert session.record['state'] == 'ready' and not session.record.get('protocol_attention')
+            state = await client.acall('state', execution_id=row['execution_id'])
+            assert state['root_search_hook']['flags'] == witness['flags']
+            health = (await client.acall('health'))['root_search_hook']
+            assert health['by_claude_code_version']['2.1.999'] == {
+                'generations': 1, 'seen_answering': 0, 'results_checked': 2, 'flagged': 1}
+            assert health['flagged'] == {row['execution_id']: ['missing_callback']}
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_root_search_witness_flags_a_callback_without_a_folder(tmp_path):
+    """WorkOrder 2: a judged callback with no string cwd while no other main-thread Bash runs is flagged; with
+    another Bash running, an unknown folder is the host's own rule and nothing is flagged."""
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            frame = hook_frame('no-cwd', 'Bash', {'command': 'ls'}, None)
+            del frame['request']['input']['cwd']
+            during = hook_frame('during', 'Bash', {'command': 'ls'}, None, tool_use_id='other')
+            del during['request']['input']['cwd']
+            feed(host, session, main_tool_use('running', 'Bash', {'command': 'make'}))
+            feed(host, session, hook_frame('running-hook', 'Bash', {'command': 'make'}, str(tmp_path),
+                                           tool_use_id='running'))
+            feed(host, session, during)
+            assert session.record['root_search_hook']['cwd_missing'] == 0
+            feed(host, session, main_tool_result('running'))
+            feed(host, session, frame)
+            witness = session.record['root_search_hook']
+            assert witness['cwd_missing'] == 1 and set(witness['flags']) == {'cwd_missing'}
+            assert host.store.permission(session.sid, 1, 'no-cwd')['behavior'] == 'no_opinion'  # unchanged
+            assert [i['detail']['condition'] for i in witness_incidents(host, session)] == ['cwd_missing']
+            await until(lambda: session.writes.empty())
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_root_search_witness_flags_an_ignored_deny(tmp_path):
+    """WorkOrder 3: a call the hook denied whose result is not an error ran anyway: flagged."""
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            repo = tmp_path / 'repo'
+            (repo / '.git').mkdir(parents=True)
+            feed(host, session, main_tool_use('denied', 'Bash', {'command': 'grep -rn foo .'}))
+            feed(host, session, hook_frame('deny-it', 'Bash', {'command': 'grep -rn foo .'}, str(repo),
+                                           tool_use_id='denied'))
+            assert host.store.permission(session.sid, 1, 'deny-it')['behavior'] == 'deny'
+            feed(host, session, main_tool_result('denied'))
+            witness = session.record['root_search_hook']
+            assert (witness['deny_ignored'], witness['denied'], set(witness['flags'])) == (1, 1, {'deny_ignored'})
+            await until(lambda: session.writes.empty())
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_root_search_witness_stays_quiet_when_the_hook_works(tmp_path):
+    """WorkOrder 1-4 healthy case, and no false flag from a subagent's calls, a background Bash, a refused call or
+    an error result no hook preceded (input validation, an interrupt)."""
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            repo = tmp_path / 'repo'
+            (repo / '.git').mkdir(parents=True)
+            assert session.record['root_search_hook'] == {
+                'generation': 1, 'seen_answering': False, 'answered': 0, 'denied': 0, 'results_checked': 0,
+                'missing_callback': 0, 'cwd_missing': 0, 'deny_ignored': 0, 'flags': {}}
+            # An ordinary call the hook answered.
+            feed(host, session, main_tool_use('ok', 'Grep', {'pattern': 'x'}))
+            feed(host, session, hook_frame('ok-hook', 'Grep', {'pattern': 'x'}, str(repo), tool_use_id='ok'))
+            feed(host, session, main_tool_result('ok'))
+            # A refused call: the deny became the tool's error.
+            feed(host, session, main_tool_use('refused', 'Bash', {'command': 'grep -rn foo .'}))
+            feed(host, session, hook_frame('refused-hook', 'Bash', {'command': 'grep -rn foo .'}, str(repo),
+                                           tool_use_id='refused'))
+            feed(host, session, main_tool_result('refused', is_error=True))
+            # A background Bash: its result ("running in background") arrives at once; its end is a task notice.
+            feed(host, session, main_tool_use('bg', 'Bash', {'command': 'sleep 9', 'run_in_background': True}))
+            feed(host, session, hook_frame('bg-hook', 'Bash', {'command': 'sleep 9'}, str(repo), tool_use_id='bg'))
+            feed(host, session, main_tool_result('bg'))
+            # A subagent's call: its frames carry parent_tool_use_id and are never the main thread's.
+            feed(host, session, main_tool_use('sub', 'Bash', {'command': 'ls'}, parent='agent-1'))
+            feed(host, session, main_tool_result('sub', parent='agent-1'))
+            # A call rejected before any hook (an invalid input): an error result, never a flag.
+            feed(host, session, main_tool_use('invalid', 'Glob', {'pattern': 7}))
+            feed(host, session, main_tool_result('invalid', is_error=True))
+            witness = session.record['root_search_hook']
+            assert witness['flags'] == {} and not witness_incidents(host, session)
+            assert (witness['seen_answering'], witness['answered'], witness['denied'], witness['results_checked']) == (
+                True, 3, 1, 4)
+            health = (await client.acall('health'))['root_search_hook']
+            assert health['flagged'] == {} and health['matcher'] == 'Bash|Grep|Glob'
+            assert health['by_claude_code_version']['unknown']['seen_answering'] == 1
+            await until(lambda: session.writes.empty())
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())

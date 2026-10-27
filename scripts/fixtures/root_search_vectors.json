@@ -1,15 +1,21 @@
 {
- "about": "Shared test vectors for the root-search guard (docs/root-search-guard.md), run by the Python check (scripts/test_root_search_guard.py); the held OpenCode port (branch feat/root-search-guard-2) must pass them before it ships. Replace @REPOS@ and @HOME@ in every string with the environment below; `repos` are the folders that hold a .git entry. `cwd` is the session working directory: what a Grep/Glob call with no path searches, and where an OpenCode `shell` call without `workdir` starts. `shell_cwd` (Claude Code Bash only) is the folder the command starts in, as Claude Code reports it; absent, it is unknown. Tools: Claude Code's Bash, Grep, Glob; OpenCode's shell, grep, glob. expect: refuse | allow; `root` is the root a refusal names; `message`, when present, is the exact refusal text.",
+ "about": "Shared test vectors for the root-search guard (docs/root-search-guard.md), run by the Python check (scripts/test_root_search_guard.py); the held OpenCode port (branch feat/root-search-guard-2) must pass them before it ships. Replace @REPOS@ and @HOME@ in every string with the environment below (a neutral layout, nobody's real one). `extra_roots` is the setting's list of extra root folders (each with every ancestor a root); `repos` are the folders that hold a .git entry; `folders` gives the subfolder names a listing of that folder returns (any other folder lists none); listing a folder in `unreadable` fails (an OSError). `cwd` is the session working directory: what a Grep/Glob call with no path searches, and where an OpenCode `shell` call without `workdir` starts. `shell_cwd` (Claude Code Bash only) is the folder the command starts in, as Claude Code reports it; absent, it is unknown. Tools: Claude Code's Bash, Grep, Glob; OpenCode's shell, grep, glob. expect: refuse | allow; `root` is the root a refusal names; `message`, when present, is the exact refusal text.",
  "environment": {
-  "repos_root": "/mnt/e/__daniel347x/__Dan_Root/__repos",
-  "home": "/home/daniel347x",
+  "repos_root": "/mnt/d/work/repos",
+  "home": "/home/user",
+  "extra_roots": [
+   "@REPOS@"
+  ],
   "repos": [
    "@REPOS@/opencode-companion",
    "@REPOS@/quick-worker",
    "@REPOS@/manager-sessions",
    "@REPOS@/workflowy-nexus-mcp-tools",
    "@REPOS@/oc-worktrees/root-search-guard",
-   "@HOME@/diagnostics/opencode-src/opencode-v2.0.24"
+   "@HOME@/diagnostics/opencode-src/opencode-v2.0.24",
+   "@HOME@/projects/beta",
+   "@HOME@/archive/d-repo",
+   "@HOME@/hidden-first/zeta"
   ],
   "folders": {
    "@REPOS@/opencode-companion": [
@@ -25,8 +31,33 @@
     "scripts",
     "tmp",
     "transcription-pane"
+   ],
+   "@HOME@/projects": [
+    "alpha",
+    "beta",
+    "notes"
+   ],
+   "@HOME@/archive": [
+    "a-notes",
+    "b-notes",
+    "c-notes",
+    "d-repo"
+   ],
+   "@HOME@/hidden-first": [
+    ".a",
+    ".b",
+    ".c",
+    "zeta"
+   ],
+   "@HOME@/documents": [
+    "letters",
+    "photos",
+    "receipts"
    ]
-  }
+  },
+  "unreadable": [
+   "@HOME@/locked"
+  ]
  },
  "vectors": [
   {
@@ -37,9 +68,8 @@
     "pattern": "agents/agent/*astra*",
     "path": "@REPOS@/opencode-companion"
    },
-   "expect": "refuse",
-   "root": "@REPOS@/opencode-companion",
-   "why": "MS186: Glob walks the whole repository whatever the pattern (104 s)"
+   "expect": "allow",
+   "why": "MS186: Glob walks the whole repository whatever the pattern (104 s); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms186-glob-quick",
@@ -49,9 +79,8 @@
     "pattern": "agents/agent/quick-*",
     "path": "@REPOS@/opencode-companion"
    },
-   "expect": "refuse",
-   "root": "@REPOS@/opencode-companion",
-   "why": "MS186: Glob walks the whole repository whatever the pattern (104 s)"
+   "expect": "allow",
+   "why": "MS186: Glob walks the whole repository whatever the pattern (104 s); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms186-subagent-grep-dot",
@@ -94,9 +123,8 @@
     "pattern": "*/",
     "path": "@REPOS@/opencode-companion"
    },
-   "expect": "refuse",
-   "root": "@REPOS@/opencode-companion",
-   "why": "MS204: Glob at the companion root (298 s; quick-worker is a sibling repository)"
+   "expect": "allow",
+   "why": "MS204: Glob at the companion root (298 s; quick-worker is a sibling repository); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms207-glob",
@@ -106,9 +134,8 @@
     "pattern": "**/quick-worker/AGENTS.md",
     "path": "@REPOS@/opencode-companion"
    },
-   "expect": "refuse",
-   "root": "@REPOS@/opencode-companion",
-   "why": "MS207: Glob at the companion root (306 s; quick-worker is a sibling repository)"
+   "expect": "allow",
+   "why": "MS207: Glob at the companion root (306 s; quick-worker is a sibling repository); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms216-glob",
@@ -118,9 +145,8 @@
     "pattern": "quick-worker/**/*.md",
     "path": "@REPOS@/opencode-companion"
    },
-   "expect": "refuse",
-   "root": "@REPOS@/opencode-companion",
-   "why": "MS216: Glob at the companion root (359 s; quick-worker is a sibling repository)"
+   "expect": "allow",
+   "why": "MS216: Glob at the companion root (359 s; quick-worker is a sibling repository); allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "incident-ms220",
@@ -167,7 +193,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@",
-   "why": "the Grep tool at __repos searches every repository"
+   "why": "the Grep tool at a configured extra root (@REPOS@) searches every repository"
   },
   {
    "id": "grep-tool-at-repos-trailing-slash",
@@ -187,11 +213,88 @@
    "cwd": "@REPOS@/manager-sessions",
    "input": {
     "pattern": "foo",
-    "path": "/mnt/e/__daniel347x"
+    "path": "/mnt/d/work"
    },
    "expect": "refuse",
-   "root": "/mnt/e/__daniel347x",
-   "why": "every parent of __repos is a root"
+   "root": "/mnt/d/work",
+   "why": "every ancestor of a configured extra root (@REPOS@) is a root"
+  },
+  {
+   "id": "folder-of-repositories-grep-r",
+   "tool": "Bash",
+   "cwd": "@HOME@",
+   "input": {
+    "command": "grep -rn foo @HOME@/projects"
+   },
+   "expect": "refuse",
+   "root": "@HOME@/projects",
+   "message": "Refused by the Claude host's root-search guard: `grep -rn foo @HOME@/projects` walks the whole tree at @HOME@/projects, a folder above whole repositories and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Name subfolders instead (projects holds: alpha, beta, notes). Nothing in this command ran.",
+   "why": "one of its first three non-hidden subfolders (beta) holds .git: a folder of repositories"
+  },
+  {
+   "id": "folder-of-repositories-grep-tool",
+   "tool": "Grep",
+   "cwd": "@HOME@",
+   "input": {
+    "pattern": "foo",
+    "path": "@HOME@/projects"
+   },
+   "expect": "refuse",
+   "root": "@HOME@/projects",
+   "why": "Grep at a folder of repositories searches every repository in it"
+  },
+  {
+   "id": "folder-of-repositories-glob",
+   "tool": "Glob",
+   "cwd": "@HOME@",
+   "input": {
+    "pattern": "**/*.md",
+    "path": "@HOME@/projects"
+   },
+   "expect": "refuse",
+   "root": "@HOME@/projects",
+   "why": "Glob at a folder of repositories searches every repository in it"
+  },
+  {
+   "id": "folder-of-repositories-hidden-skipped",
+   "tool": "Bash",
+   "cwd": "@HOME@",
+   "input": {
+    "command": "grep -rn foo @HOME@/hidden-first"
+   },
+   "expect": "refuse",
+   "root": "@HOME@/hidden-first",
+   "why": "hidden subfolders are skipped: zeta, the first non-hidden one, holds .git"
+  },
+  {
+   "id": "folder-of-repositories-fourth-only",
+   "tool": "Bash",
+   "cwd": "@HOME@",
+   "input": {
+    "command": "grep -rn foo @HOME@/archive"
+   },
+   "expect": "allow",
+   "why": "only the first three non-hidden subfolders by name are probed; the repository is the fourth"
+  },
+  {
+   "id": "plain-folder",
+   "tool": "Bash",
+   "cwd": "@HOME@",
+   "input": {
+    "command": "grep -rn foo @HOME@/documents"
+   },
+   "expect": "allow",
+   "why": "none of its first subfolders is a repository: not a root"
+  },
+  {
+   "id": "unreadable-folder",
+   "tool": "Bash",
+   "cwd": "@HOME@",
+   "input": {
+    "command": "grep -rn foo @HOME@/locked"
+   },
+   "expect": "allow",
+   "why": "its listing fails: not a root"
   },
   {
    "id": "grep-tool-at-home",
@@ -244,9 +347,8 @@
    "input": {
     "pattern": "**/*.md"
    },
-   "expect": "refuse",
-   "root": "@REPOS@/manager-sessions",
-   "why": "no path = the working directory, a repository root"
+   "expect": "allow",
+   "why": "no path = the working directory, a repository root; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "glob-no-path-at-home",
@@ -257,7 +359,20 @@
    },
    "expect": "refuse",
    "root": "@HOME@",
-   "why": "no path = $HOME"
+   "why": "no path = $HOME, a folder above repositories, where Glob (ignore-aware like Grep) is still refused",
+   "message": "Refused by the Claude host's root-search guard: `Glob \"*.md\" at @HOME@` searches every repository under the home folder @HOME@, which runs until Claude Code's 60 s Glob limit stops it. Give it one repository or one of its subfolders."
+  },
+  {
+   "id": "glob-at-extra-root",
+   "tool": "Glob",
+   "cwd": "@REPOS@/manager-sessions",
+   "input": {
+    "pattern": "*/AGENTS.md",
+    "path": "@REPOS@"
+   },
+   "expect": "refuse",
+   "root": "@REPOS@",
+   "why": "Glob at a configured extra root searches every repository under it"
   },
   {
    "id": "glob-relative-path-to-clone",
@@ -267,9 +382,8 @@
     "pattern": "**/*.ts",
     "path": "diagnostics/opencode-src/opencode-v2.0.24"
    },
-   "expect": "refuse",
-   "root": "@HOME@/diagnostics/opencode-src/opencode-v2.0.24",
-   "why": "a relative path resolves against the working directory: the OpenCode source clone is a git top-level"
+   "expect": "allow",
+   "why": "a relative path resolves against the working directory: the OpenCode source clone is a git top-level; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "glob-subfolder",
@@ -289,9 +403,8 @@
    "input": {
     "pattern": "@REPOS@/opencode-companion/**/*.md"
    },
-   "expect": "refuse",
-   "root": "@REPOS@/opencode-companion",
-   "why": "an absolute pattern starts at its literal prefix, the repository root"
+   "expect": "allow",
+   "why": "an absolute pattern starts at its literal prefix, the repository root; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "glob-absolute-pattern-subfolder",
@@ -309,11 +422,11 @@
    "cwd": "@REPOS@/manager-sessions",
    "input": {
     "pattern": "*.md",
-    "path": "E:\\__daniel347x\\__Dan_Root\\__repos\\opencode-companion"
+    "path": "D:\\work\\repos"
    },
    "expect": "refuse",
-   "root": "@REPOS@/opencode-companion",
-   "why": "E:\\… means /mnt/e/…"
+   "root": "@REPOS@",
+   "why": "D:\\… means /mnt/d/…: here the configured extra root, where Glob searches every repository"
   },
   {
    "id": "glob-worktree-root",
@@ -323,9 +436,8 @@
     "pattern": "*.py",
     "path": "@REPOS@/oc-worktrees/root-search-guard"
    },
-   "expect": "refuse",
-   "root": "@REPOS@/oc-worktrees/root-search-guard",
-   "why": "a worktree (a .git file) is a repository root"
+   "expect": "allow",
+   "why": "a worktree (a .git file) is a repository root; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "other-tool",
@@ -388,7 +500,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@",
-   "why": "__repos"
+   "why": "@REPOS@"
   },
   {
    "id": "bash-root-slash",
@@ -481,8 +593,9 @@
    "input": {
     "command": "cd @REPOS@/opencode-companion && git ls-files | grep -r foo"
    },
-   "expect": "allow",
-   "why": "a grep -r reading a pipe with no path operand"
+   "expect": "refuse",
+   "why": "GNU grep -r with no file operand searches the current folder even when its input is a pipe (the pipe exemption is for rg, ag and ack)",
+   "root": "@REPOS@/opencode-companion"
   },
   {
    "id": "bash-pipe-rg",
@@ -503,6 +616,16 @@
    },
    "expect": "allow",
    "why": "xargs supplies the operands"
+  },
+  {
+   "id": "bash-xargs-grep-r",
+   "tool": "Bash",
+   "cwd": "@REPOS@/manager-sessions",
+   "input": {
+    "command": "cd @REPOS@/opencode-companion && git ls-files scripts | xargs grep -rln foo"
+   },
+   "expect": "allow",
+   "why": "xargs supplies grep -r its file operands"
   },
   {
    "id": "bash-grep-not-recursive",
@@ -639,7 +762,7 @@
     "command": "cd @REPOS@ && find . -maxdepth 1 -type d"
    },
    "expect": "allow",
-   "why": "shallow listing of __repos"
+   "why": "shallow listing of @REPOS@"
   },
   {
    "id": "bash-ls-recursive",
@@ -733,7 +856,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@",
-   "why": "rg at __repos searches every repository"
+   "why": "rg at @REPOS@ searches every repository"
   },
   {
    "id": "bash-rg-repos-cd",
@@ -744,7 +867,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@",
-   "why": "rg at __repos after a cd"
+   "why": "rg at @REPOS@ after a cd"
   },
   {
    "id": "bash-rg-unrestricted",
@@ -913,6 +1036,92 @@
    "expect": "refuse",
    "root": "@REPOS@/opencode-companion",
    "why": "a search inside if"
+  },
+  {
+   "id": "bash-cd-or-fallback",
+   "tool": "Bash",
+   "cwd": "@REPOS@/manager-sessions",
+   "input": {
+    "command": "cd @REPOS@/opencode-companion/scripts 2>/dev/null || cd @REPOS@/opencode-companion; grep -rn foo ."
+   },
+   "expect": "allow",
+   "why": "a cd after || runs only if the first failed: the folder is unknown, refuse only when certain"
+  },
+  {
+   "id": "bash-cd-if-else",
+   "tool": "Bash",
+   "cwd": "@REPOS@/manager-sessions",
+   "input": {
+    "command": "if [ -d @REPOS@/opencode-companion/scripts ]; then cd @REPOS@/opencode-companion/scripts; else cd @REPOS@/opencode-companion; fi; grep -rn foo ."
+   },
+   "expect": "allow",
+   "why": "a cd inside an if branch may not run: the folder is unknown"
+  },
+  {
+   "id": "bash-cd-case",
+   "tool": "Bash",
+   "cwd": "@REPOS@/manager-sessions",
+   "shell_cwd": "@REPOS@/opencode-companion/scripts",
+   "input": {
+    "command": "case \"$MODE\" in full) cd @REPOS@/opencode-companion;; esac; grep -rn foo ."
+   },
+   "expect": "allow",
+   "why": "a cd inside a case branch may not run: the shell may still be in scripts/"
+  },
+  {
+   "id": "bash-cd-background",
+   "tool": "Bash",
+   "cwd": "@REPOS@/manager-sessions",
+   "shell_cwd": "@REPOS@/opencode-companion/scripts",
+   "input": {
+    "command": "cd @REPOS@/opencode-companion & grep -rn foo ."
+   },
+   "expect": "allow",
+   "why": "a backgrounded cd moves only its own subshell: the folder is unknown"
+  },
+  {
+   "id": "bash-cd-background-list",
+   "tool": "Bash",
+   "cwd": "@REPOS@/manager-sessions",
+   "shell_cwd": "@REPOS@/opencode-companion/scripts",
+   "input": {
+    "command": "cd @REPOS@/opencode-companion && make & grep -rn foo ."
+   },
+   "expect": "allow",
+   "why": "an and/or list run with & moves only its background subshell: the folder is unknown"
+  },
+  {
+   "id": "bash-cd-function-body",
+   "tool": "Bash",
+   "cwd": "@REPOS@/manager-sessions",
+   "shell_cwd": "@REPOS@/opencode-companion/scripts",
+   "input": {
+    "command": "f() { cd @REPOS@/opencode-companion; }; grep -rn foo ."
+   },
+   "expect": "allow",
+   "why": "a cd in a function body runs only when the function is called: the folder is unknown"
+  },
+  {
+   "id": "bash-cd-or-exit",
+   "tool": "Bash",
+   "cwd": "@REPOS@/manager-sessions",
+   "input": {
+    "command": "cd @REPOS@/opencode-companion || exit 1; grep -rn foo ."
+   },
+   "expect": "refuse",
+   "root": "@REPOS@/opencode-companion",
+   "why": "the cd before || is certain (if it fails, the command exits)"
+  },
+  {
+   "id": "bash-cd-brace-group",
+   "tool": "Bash",
+   "cwd": "@REPOS@/manager-sessions",
+   "input": {
+    "command": "{ cd @REPOS@/opencode-companion; }; grep -rn foo ."
+   },
+   "expect": "refuse",
+   "root": "@REPOS@/opencode-companion",
+   "why": "a { … } group runs in the current shell: its cd is certain"
   },
   {
    "id": "bash-for-dynamic",
@@ -1203,8 +1412,9 @@
    "input": {
     "command": "git ls-files | grep -r foo"
    },
-   "expect": "allow",
-   "why": "grep reads the pipe"
+   "expect": "refuse",
+   "why": "GNU grep -r with no file operand searches the current folder even when its input is a pipe (the pipe exemption is for rg, ag and ack)",
+   "root": "@REPOS@/opencode-companion"
   },
   {
    "id": "repo-root-session-shallow-find",
@@ -1224,10 +1434,8 @@
    "input": {
     "pattern": "**/*.py"
    },
-   "expect": "refuse",
-   "root": "@REPOS@/opencode-companion",
-   "message": "Refused by the Claude host's root-search guard: Glob with path @REPOS@/opencode-companion walks every file under the root of the repository opencode-companion (@REPOS@/opencode-companion) whatever the pattern, and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Set `path` to the subfolder you mean (opencode-companion holds: agents, chrome-extension, config, docs, packages, plugins, proxy, scripts, transcription-pane), or list files with `rg --files -g '<pattern>' @REPOS@/opencode-companion`, which honors .gitignore.",
-   "why": "Glob with no path walks the folder Claude Code stands in: the repository root"
+   "expect": "allow",
+   "why": "Glob with no path walks the folder Claude Code stands in: the repository root; allowed now: Glob honours .gitignore under the host profile (config/claude-headless-settings.json, CLAUDE_CODE_GLOB_NO_IGNORE=false), like Grep, so one repository root is allowed"
   },
   {
    "id": "repo-root-session-glob-no-path-in-subfolder",
@@ -1294,8 +1502,8 @@
    },
    "expect": "refuse",
    "root": "@HOME@",
-   "message": "Refused by the Claude host's root-search guard: `ls -R` walks the whole tree at the home folder @HOME@ and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Name subfolders instead, or use the Grep tool, which honors .gitignore. Nothing in this command ran.",
-   "why": "ls -R walks $HOME"
+   "message": "Refused by the Claude host's root-search guard: `ls -R` walks the whole tree at the home folder @HOME@ and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Name subfolders instead. Nothing in this command ran.",
+   "why": "ls -R walks $HOME; at a folder above repositories the Grep tool is not offered (it is refused there too)"
   },
   {
    "id": "repos-session-rg-dot",
@@ -1308,7 +1516,40 @@
    "expect": "refuse",
    "root": "@REPOS@",
    "message": "Refused by the Claude host's root-search guard: `rg -n foo .` searches every repository under @REPOS@, a folder above whole repositories, which hangs for minutes. Give it one repository or one of its subfolders. Nothing in this command ran.",
-   "why": "rg at __repos searches every repository"
+   "why": "rg at @REPOS@ searches every repository"
+  },
+  {
+   "id": "home-session-rg-type-list",
+   "tool": "Bash",
+   "cwd": "@HOME@",
+   "shell_cwd": "@HOME@",
+   "input": {
+    "command": "rg --type-list"
+   },
+   "expect": "allow",
+   "why": "prints the type list and exits: no search"
+  },
+  {
+   "id": "home-session-rg-version-short",
+   "tool": "Bash",
+   "cwd": "@HOME@",
+   "shell_cwd": "@HOME@",
+   "input": {
+    "command": "rg -V"
+   },
+   "expect": "allow",
+   "why": "prints its version and exits"
+  },
+  {
+   "id": "home-session-rg-help-short",
+   "tool": "Bash",
+   "cwd": "@HOME@",
+   "shell_cwd": "@HOME@",
+   "input": {
+    "command": "rg -h"
+   },
+   "expect": "allow",
+   "why": "prints its short help and exits"
   },
   {
    "id": "unknown-shell-folder-bare-grep-dot",
@@ -1411,7 +1652,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@",
-   "why": ".. from manager-sessions is __repos"
+   "why": ".. from manager-sessions is @REPOS@"
   },
   {
    "id": "opencode-shell-rg-dot",
@@ -1444,7 +1685,7 @@
    "expect": "refuse",
    "root": "@REPOS@",
    "message": "Refused by OpenCode's root-search guard: `grep \"foo\" at @REPOS@` searches every repository under @REPOS@, a folder above whole repositories, which hangs for minutes. Give it one repository or one of its subfolders.",
-   "why": "OpenCode's grep (ripgrep) at __repos searches every repository"
+   "why": "OpenCode's grep (ripgrep) at @REPOS@ searches every repository"
   },
   {
    "id": "opencode-grep-no-path-repo",
@@ -1466,7 +1707,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@",
-   "why": ".. from a repository is __repos"
+   "why": ".. from a repository is @REPOS@"
   },
   {
    "id": "opencode-glob-no-path-repo",
@@ -1499,7 +1740,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@",
-   "why": "__repos is a fixed root"
+   "why": "@REPOS@ is a fixed root"
   },
   {
    "id": "opencode-read-not-judged",

@@ -3,17 +3,23 @@
 The contract (which paths are roots, which commands walk, the cd tracking and the
 refuse-only-when-certain rule) is docs/root-search-guard.md; scripts/fixtures/root_search_vectors.json
 holds the shared test vectors, which the held OpenCode port (branch feat/root-search-guard-2) must pass
-before it ships. `judge` is pure apart from two probes `Env` makes injectable: a `.git`
-lookup on candidate roots and, only for a refusal's message, the root's top-level folder listing.
-Any doubt returns None, which the caller reads as allow.
+before it ships. `judge` is pure apart from two probes `Env` makes injectable: `.git` lookups and a
+folder listing, made only for a search's starting folder (is it a repository, or a folder of
+repositories?) and for a refusal's message. Any doubt returns None, which the caller reads as allow.
 """
 from dataclasses import asdict, dataclass, field
 import json
 import os
+from pathlib import Path
 import posixpath
 import re
 
-REPOS = '/mnt/e/__daniel347x/__Dan_Root/__repos'
+ROOTS_CONFIG = Path(__file__).resolve().parents[2] / 'config' / 'claude-headless-root-search.json'
+ROOTS_ENV = 'ROOT_SEARCH_GUARD_ROOTS'
+"""The setting: extra root folders (each with every ancestor), `{"extra_roots": [...]}` in ROOTS_CONFIG beside
+the host's other settings, or the environment variable (os.pathsep-separated; set, even empty, it wins). Empty
+by default (docs/root-search-guard.md)."""
+REPOSITORY_PROBES = 3  # a folder of repositories: one of its first three non-hidden subfolders holds .git
 NOT_LISTED = {'tmp', 'node_modules', '__pycache__'}
 LISTED_MAX = 20
 PIECE_MAX = 200
@@ -52,22 +58,40 @@ def default_listdir(path):
 
 
 class Env:
-    """Where roots are. Tests inject `is_repo` and `listdir`; the host uses the real filesystem."""
+    """Where roots are. Tests inject `is_repo` and `listdir`; the host uses the real filesystem and the setting."""
 
-    def __init__(self, home=None, repos=REPOS, is_repo=None, listdir=None):
+    def __init__(self, home=None, extra_roots=(), is_repo=None, listdir=None):
         self.home = normalize(home or os.path.expanduser('~'))
-        self.fixed = set(ancestors(normalize(repos))) | set(ancestors(self.home)) | {
-            '/mnt/' + letter for letter in 'abcdefghijklmnopqrstuvwxyz'}
+        roots = (normalize(self.home + root[1:] if root == '~' or root.startswith('~/') else root)
+                 for root in extra_roots if isinstance(root, str) and root)
+        self.extra_roots = [root for root in roots if root.startswith('/')]  # a relative entry names nothing
+        self.fixed = set(ancestors(self.home))
+        for root in self.extra_roots + ['/mnt/' + letter for letter in 'abcdefghijklmnopqrstuvwxyz']:
+            self.fixed |= set(ancestors(root))
         self.is_repo = is_repo or (lambda path: os.path.lexists(posixpath.join(path, '.git')))
         self.listdir = listdir or default_listdir
 
     def root_kind(self, path):
+        """'fixed' (a configured root, $HOME, a drive root, or an ancestor of one), 'repository' (a git top-level),
+        'repositories' (a folder of repositories), or None. Called only for a search's starting folder."""
         if path in self.fixed:
             return 'fixed'
         try:
-            return 'repository' if self.is_repo(path) else None
+            if self.is_repo(path):
+                return 'repository'
         except OSError:
             return None
+        return 'repositories' if self.holds_repositories(path) else None
+
+    def holds_repositories(self, path):
+        """A folder of repositories: one of its first REPOSITORY_PROBES non-hidden subfolders (by name) holds a
+        .git entry. One listing and at most three lookups; a false positive is accepted (the one rule that does
+        not wait for certainty), any OSError is not a root."""
+        try:
+            names = sorted(name for name in self.listdir(path) if not name.startswith('.'))
+            return any(self.is_repo(posixpath.join(path, name)) for name in names[:REPOSITORY_PROBES])
+        except OSError:
+            return False
 
 
 def normalize(path):
@@ -172,8 +196,9 @@ def close_brace(src, i):
     return j + 1
 
 
-def dollar(src, i, word):
-    """Read one `$…` at i (inside or outside double quotes); returns the index after it."""
+def dollar(src, i, word, chars):
+    """Read one `$…` at i (inside or outside double quotes); a literal `$` goes to `chars`. Returns the
+    index after it."""
     if src.startswith('$((', i):
         word.dynamic = True
         return close_paren(src, i + 2)
@@ -194,12 +219,13 @@ def dollar(src, i, word):
                 j += 1
             return j
         return j + 1
-    word.value += '$'
+    chars.append('$')
     return i + 1
 
 
 def read_word(src, i):
     word = Word(raw_start=i)
+    chars = []  # joined once at the end: appending to word.value per character is quadratic on long words
     n = len(src)
     if src[i] == '~':
         word.tilde = True
@@ -211,7 +237,7 @@ def read_word(src, i):
             if src[i + 1:i + 2] == '\n':
                 i += 2
                 continue
-            word.value += src[i + 1:i + 2]
+            chars.append(src[i + 1:i + 2])
             word.quoted = True
             i += 2
             continue
@@ -219,7 +245,7 @@ def read_word(src, i):
             j = src.find("'", i + 1)
             if j < 0:
                 raise Doubt('unterminated quote')
-            word.value += src[i + 1:j]
+            chars.append(src[i + 1:j])
             word.quoted = True
             i = j + 1
             continue
@@ -229,7 +255,7 @@ def read_word(src, i):
                 j += 2 if src[j] == '\\' else 1
             if j >= n:
                 raise Doubt('unterminated $quote')
-            word.value += src[i + 2:j]
+            chars.append(src[i + 2:j])
             word.quoted = True
             i = j + 1
             continue
@@ -244,21 +270,21 @@ def read_word(src, i):
                     i += 1
                     break
                 if c == '\\' and src[i + 1:i + 2] in ('$', '`', '"', '\\', '\n'):
-                    word.value += src[i + 1] if src[i + 1] != '\n' else ''
+                    chars.append(src[i + 1] if src[i + 1] != '\n' else '')
                     i += 2
                 elif c == '$':
-                    i = dollar(src, i, word)
+                    i = dollar(src, i, word, chars)
                 elif c == '`':
                     end = close_backtick(src, i + 1)
                     word.nested.append(src[i + 1:end - 1])
                     word.dynamic = True
                     i = end
                 else:
-                    word.value += c
+                    chars.append(c)
                     i += 1
             continue
         if c == '$':
-            i = dollar(src, i, word)
+            i = dollar(src, i, word, chars)
             continue
         if c == '`':
             end = close_backtick(src, i + 1)
@@ -268,8 +294,9 @@ def read_word(src, i):
             continue
         if c in '*?[':
             word.glob = True
-        word.value += c
+        chars.append(c)
         i += 1
+    word.value = ''.join(chars)
     word.raw_end = i
     return word, i
 
@@ -346,10 +373,20 @@ def lex(src):
 # ---------------------------------------------------------------- shell walk
 
 KEYWORDS = {'!', '{', '}', 'then', 'do', 'else', 'elif', 'if', 'while', 'until', 'fi', 'done', 'esac'}
+OPENERS = {'if', 'while', 'until', 'for', 'select', 'case'}  # a cd inside may not run, or run more than once
+CLOSERS = {'fi', 'done', 'esac', '}'}
+LIST_STARTS = {None, ';', '\n', '&', ';;', ';&', ';;&', '(', ')'}  # operators after which an and/or list begins
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
+GREPS = {'grep', 'egrep', 'fgrep', 'rgrep'}
 ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=')
 
 
+# @beacon[
+#   id=opc@root_search.judge_shell,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Walks one shell command's pieces in order, tracking the folder through cd/pushd/popd and subshells; a cd whose effect is uncertain (after ||, backgrounded with &, inside an if/case/loop or a function body) makes the folder unknown. Returns the first root-search Refusal.,
+# ]
 def judge_shell(src, cwd, env, depth=0):
     """The first root-search Refusal in a shell command, or None. `cwd` is the folder at its start
     (None: unknown). Raises Doubt when the command cannot be read with certainty."""
@@ -360,25 +397,63 @@ def judge_shell(src, cwd, env, depth=0):
     dirs = []
     piece = []
     piped = False
-    state = {'cwd': cwd}
+    # after: the operator before this piece; compounds: the open if/case/loop ('branch'), function body
+    # ('function') and plain { … } ('brace') around it; list_cwd: the folder where this and/or list began.
+    state = {'cwd': cwd, 'after': None, 'compounds': [], 'function_next': False, 'list_cwd': cwd}
+    previous = None
     for token in tokens + [Op('\n', len(src))]:
         if isinstance(token, Word):
             piece.append(token)
+            previous = token
             continue
         if piece:
+            if state['after'] in LIST_STARTS:
+                state['list_cwd'] = state['cwd']
             refusal = judge_piece(src, piece, state, dirs, piped, env, depth)
             if refusal:
                 return refusal
             piece = []
+            if token.text == '&' and state['cwd'] != state['list_cwd']:
+                state['cwd'] = None  # a list run with & moved only its background subshell; folder unknown
         piped = token.text in ('|', '|&')
         if token.text == '(':
             subshells.append((state['cwd'], list(dirs)))
         elif token.text == ')':
+            if isinstance(previous, Op) and previous.text == '(':
+                state['function_next'] = True  # `name ()`: a function definition, its body the next { … }
             if subshells:
                 state['cwd'], dirs = subshells.pop()
             else:
                 state['cwd'] = None  # a case pattern or something unread: the folder is unknown
+        state['after'] = token.text
+        previous = token
     return None
+
+
+def enter_compounds(words, state):
+    """Consume one piece's leading compound-command keywords, keeping state['compounds'] (the contexts in
+    which a cd is uncertain) current; returns the rest of the piece."""
+    while words and not words[0].quoted and not words[0].dynamic:
+        name = words[0].value
+        if name in OPENERS:
+            state['compounds'].append('branch')
+            if name in ('for', 'select', 'case'):
+                return []  # `for x in …`, `case word in`: a word list, no command
+        elif name in CLOSERS:
+            if state['compounds']:
+                state['compounds'].pop()
+        elif name == '{':
+            # A { … } right after || runs only when the left side failed, like a branch.
+            kind = 'function' if state['function_next'] else 'branch' if state['after'] == '||' else 'brace'
+            state['compounds'].append(kind)
+            state['function_next'] = False
+        elif name == 'function' and len(words) > 1:
+            state['function_next'] = True
+            words = words[1:]
+        elif name not in ('then', 'do', 'else', 'elif', '!'):
+            break
+        words = words[1:]
+    return words
 
 
 def resolve(word, cwd, env):
@@ -475,6 +550,7 @@ def judge_piece(src, words, state, dirs, piped, env, depth):
             refusal = judge_shell(nested, state['cwd'], env, depth + 1)
             if refusal:
                 return refusal
+    words = enter_compounds(words, state)
     outer_cwd = state['cwd']
     words, fed = strip_wrappers(words, state, env)
     inner_cwd = state['cwd']
@@ -483,19 +559,23 @@ def judge_piece(src, words, state, dirs, piped, env, depth):
         return None
     name = posixpath.basename(words[0].value)
     args = words[1:]
-    if name in ('cd', 'pushd'):
-        operands = [a for a in args if not (a.value.startswith('-') and len(a.value) > 1 and not a.quoted)]
-        if name == 'pushd':
-            dirs.append(state['cwd'])
-        if not operands:
-            state['cwd'] = env.home if name == 'cd' else None
-        elif operands[0].value == '-' or operands[0].value.startswith('+'):
-            state['cwd'] = None
+    if name in ('cd', 'pushd', 'popd'):
+        if name == 'popd':
+            state['cwd'] = dirs.pop() if dirs and not args else None
         else:
-            state['cwd'] = resolve(operands[0], state['cwd'], env)
-        return None
-    if name == 'popd':
-        state['cwd'] = dirs.pop() if dirs and not args else None
+            operands = [a for a in args if not (a.value.startswith('-') and len(a.value) > 1 and not a.quoted)]
+            if name == 'pushd':
+                dirs.append(state['cwd'])
+            if not operands:
+                state['cwd'] = env.home if name == 'cd' else None
+            elif operands[0].value == '-' or operands[0].value.startswith('+'):
+                state['cwd'] = None
+            else:
+                state['cwd'] = resolve(operands[0], state['cwd'], env)
+        # Every cd is assumed to succeed, but one that may not run at all leaves the folder unknown (a
+        # backgrounded one: judge_shell). Only removes refusals (docs/root-search-guard.md).
+        if state['after'] == '||' or any(kind != 'brace' for kind in state['compounds']):
+            state['cwd'] = None
         return None
     if name in SHELLS:
         script = shell_command_string(args)
@@ -509,7 +589,9 @@ def judge_piece(src, words, state, dirs, piped, env, depth):
     parsed = SEARCHES.get(name)
     if parsed is None or any(a.value in ('--version', '--help') for a in args):
         return None
-    found = parsed(args, piped or fed)
+    # rg, ag and ack with no path operand read a pipe; GNU grep -r with none searches the current folder
+    # even then. Under xargs, any of them gets its operands from the input.
+    found = parsed(args, fed if name in GREPS else piped or fed)
     if found is None:
         return None
     command, walk, operands = found
@@ -519,7 +601,7 @@ def judge_piece(src, words, state, dirs, piped, env, depth):
         if start is None:
             continue
         kind = env.root_kind(start)
-        if kind and (walk == 'whole-tree' or kind == 'fixed'):
+        if kind and (walk == 'whole-tree' or kind != 'repository'):
             return Refusal('Bash', piece, command, walk, start, kind)
     return None
 
@@ -594,7 +676,7 @@ def depth_at_most(word, limit=2):
         return True
 
 
-def parse_grep(args, piped, always_recursive=False):
+def parse_grep(args, fed, always_recursive=False):
     recursive = always_recursive
     pattern_given = False
     positional = []
@@ -613,7 +695,7 @@ def parse_grep(args, piped, always_recursive=False):
     if not recursive:
         return None
     operands = positional if pattern_given else positional[1:]
-    if not operands and piped:
+    if not operands and fed:
         return None
     return ('grep -r', 'whole-tree', operands)
 
@@ -700,10 +782,12 @@ def parse_rg(args, piped):
             positional.append(value)
         elif name in ('u', 'unrestricted', 'no-ignore', 'no-ignore-vcs'):
             ignore_off = True
-        elif name in ('e', 'f', 'regexp', 'file', 'files', 'type-list'):
+        elif name in ('e', 'f', 'regexp', 'file', 'files'):
             no_pattern = True
         elif name in ('d', 'max-depth', 'maxdepth') and depth_at_most(value):
             return None
+        elif name in ('V', 'h', 'type-list', 'pcre2-version'):
+            return None  # prints its version, help or type list and exits: no search
     operands = positional if no_pattern else positional[1:]
     if not operands and piped:
         return None
@@ -755,7 +839,7 @@ def parse_ag(args, piped):
 
 SEARCHES = {
     'grep': parse_grep, 'egrep': parse_grep, 'fgrep': parse_grep,
-    'rgrep': lambda args, piped: parse_grep(args, piped, always_recursive=True),
+    'rgrep': lambda args, fed: parse_grep(args, fed, always_recursive=True),
     'find': parse_find, 'ls': parse_ls, 'tree': parse_tree, 'du': parse_du, 'ack': parse_ack,
     'rg': parse_rg, 'fd': parse_fd, 'fdfind': parse_fd, 'ag': parse_ag,
 }
@@ -813,23 +897,22 @@ def message(refusal, env):
         folders = []
     listed = ', '.join(folders[:LISTED_MAX]) + (', …' if len(folders) > LISTED_MAX else '')
     folders_line = f' ({name} holds: {listed})' if listed else ''
-    if refusal.tool == 'Glob':
-        what = (f'Glob with path {root} walks every file under {where} whatever the pattern, and '
-                'ignores .gitignore (tmp/, node_modules/, .git/)')
-        instead = (f'Set `path` to the subfolder you mean{folders_line}'
-                   + (f", or list files with `rg --files -g '<pattern>' {root}`, which honors .gitignore"
-                      if refusal.root_kind == 'repository' else ''))
-    elif refusal.walk == 'ignore-aware':
+    # Claude Code's Glob honors .gitignore and stops at 60 s under the host profile
+    # (config/claude-headless-settings.json: CLAUDE_CODE_GLOB_NO_IGNORE=false, CLAUDE_CODE_GLOB_TIMEOUT_SECONDS=60).
+    cost = "which runs until Claude Code's 60 s Glob limit stops it" if refusal.tool == 'Glob' else 'which hangs for minutes'
+    if refusal.walk == 'ignore-aware':
         what = f'`{piece}` searches every repository under {where}'
         instead = f'Give it one repository or one of its subfolders{folders_line}'
     else:
         what = f'`{piece}` walks the whole tree at {where} and ignores .gitignore (tmp/, node_modules/, .git/)'
         grep_tool = 'grep tool' if refusal.tool in OPENCODE_TOOLS else 'Grep tool'
-        instead = (f'Name subfolders instead{folders_line}, or use the {grep_tool}, which honors .gitignore'
-                   + (' and may search this repository' if refusal.root_kind == 'repository' else ''))
+        # The Grep tool may search one repository, never a folder above repositories: offered only for one.
+        instead = (f'Name subfolders instead{folders_line}'
+                   + (f', or use the {grep_tool}, which honors .gitignore and may search this repository'
+                      if refusal.root_kind == 'repository' else ''))
     tail = ' Nothing in this command ran.' if refusal.tool in SHELL_TOOLS else ''
     by = "OpenCode's" if refusal.tool in OPENCODE_TOOLS else "the Claude host's"
-    return f"Refused by {by} root-search guard: {what}, which hangs for minutes. {instead}.{tail}"
+    return f"Refused by {by} root-search guard: {what}, {cost}. {instead}.{tail}"
 
 
 SHELL_TOOLS = ('Bash', 'shell')
@@ -850,7 +933,7 @@ def shell_start(tool_name, tool_input, cwd, shell_cwd, env):
 #   id=opc@root_search.judge,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The root-search guard: refuses a Bash/Grep/Glob (or OpenCode shell/grep/glob) call that walks a whole tree from a repository root or above (docs/root-search-guard.md); chained shell is split quote-aware and walked tracking cd from the known starting folder; any doubt allows.,
+#   comment=The root-search guard: refuses a Bash/Grep/Glob (or OpenCode shell/grep/glob) call that walks a whole tree from a repository root or above, or searches a folder above repositories (configured roots, $HOME, a folder of repositories; docs/root-search-guard.md); chained shell is split quote-aware and walked tracking cd from the known starting folder; any doubt allows.,
 # ]
 def judge(tool_name, tool_input, cwd, env=None, shell_cwd=None):
     """A Refusal when this call is a root search (docs/root-search-guard.md), else None.
@@ -871,15 +954,15 @@ def judge(tool_name, tool_input, cwd, env=None, shell_cwd=None):
                 if refusal:
                     refusal.tool = tool_name
         elif tool_name in ('Glob', 'Grep', 'grep', 'glob'):
-            whole_tree = tool_name == 'Glob'  # OpenCode's glob runs ripgrep: ignore-aware
-            start = (glob_start(tool_input, cwd, env) if whole_tree else
+            # All four honor .gitignore (Claude Code's Glob under the host profile's CLAUDE_CODE_GLOB_NO_IGNORE=false;
+            # OpenCode's grep and glob run ripgrep), so one repository root is allowed, a folder above repositories not.
+            start = (glob_start(tool_input, cwd, env) if tool_name == 'Glob' else
                      tool_path(tool_input.get('path'), cwd, env))
             kind = env.root_kind(start) if start else None
-            if kind and (whole_tree or kind == 'fixed'):
+            if kind and kind != 'repository':
                 pattern = tool_input.get('pattern')
                 piece = f'{tool_name} {json.dumps(pattern if isinstance(pattern, str) else "", ensure_ascii=False)} at {start}'
-                refusal = Refusal(tool_name, piece, tool_name,
-                                  'whole-tree' if whole_tree else 'ignore-aware', start, kind)
+                refusal = Refusal(tool_name, piece, tool_name, 'ignore-aware', start, kind)
         if refusal:
             refusal.message = message(refusal, env)
         return refusal
@@ -890,8 +973,26 @@ def judge(tool_name, tool_input, cwd, env=None, shell_cwd=None):
 _ENV = None
 
 
+# @beacon[
+#   id=opc@root_search.configured_roots,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The root-search guard's one setting: extra root folders from ROOT_SEARCH_GUARD_ROOTS when set, else config/claude-headless-root-search.json, else none; read once per host process by default_env.,
+# ]
+def configured_roots(environ=os.environ, config=ROOTS_CONFIG):
+    """The setting's extra roots: the environment variable when set, else the config file, else none. An
+    unreadable or malformed file gives none (fewer roots only ever means fewer refusals)."""
+    if ROOTS_ENV in environ:
+        return [root for root in environ[ROOTS_ENV].split(os.pathsep) if root]
+    try:
+        roots = json.loads(Path(config).read_text(encoding='utf-8')).get('extra_roots')
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [root for root in roots if isinstance(root, str)] if isinstance(roots, list) else []
+
+
 def default_env():
     global _ENV
     if _ENV is None:
-        _ENV = Env()
+        _ENV = Env(extra_roots=configured_roots())
     return _ENV
