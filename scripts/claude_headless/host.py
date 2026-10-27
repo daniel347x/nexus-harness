@@ -117,7 +117,14 @@ def witness(pid):
         return None
 
 
-def owner_lock(path):
+def owner_lock(path, inherited_fd=None):
+    """The existing singleton/UUID lock, optionally adopting the launcher's same open FD."""
+    if inherited_fd is not None:
+        actual, expected = os.fstat(inherited_fd), Path(path).stat()
+        if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+            raise ValueError('inherited owner FD is not this namespace lock')
+        fcntl.flock(inherited_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return inherited_fd
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1676,12 +1683,13 @@ class NativeSession:
 #   id=opc@ClaudeHost,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent native owner service with durable replay incidents, typed exact-task observation cancellation and single same-UUID recovery; five-hour quota alarms notify only the current Manager through exact receipts, independent of pane and native session lifetime.,
+#   comment=Independent native owner service: adopts existing host.lock before Store/reconstruction and publishes launch/bound receipts; an ordinary-endpoint probe finalizes lifecycle readiness without early bind, semantic replay or independent process recovery.,
 # ]
 class Host:
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
-                 collection_threshold=10800, collection_cadence=180):
+                 collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
+                 operation_id=None, start_token=None, ready_probe=None):
         import math
         if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
                 not math.isfinite(collection_cadence) or collection_cadence <= 0):
@@ -1694,7 +1702,12 @@ class Host:
         self.next_orphan_check = monotonic() + 60
         self.root, self.socket_path = Path(root), Path(socket_path)
         private_dir(self.root)
-        self.host_lock = owner_lock(self.root / 'host.lock')
+        self.host_lock = owner_lock(self.root / 'host.lock', inherited_fd=host_lock_fd)
+        self.start_operation, self.start_token = operation_id, start_token
+        self.ready_probe, self.ready_task = ready_probe, None
+        self.start_receipt = None
+        self.start_receipt_error = None
+        self.publish_start_receipt('initializing')  # BEFORE Store open/reconstruction, never an early endpoint
         self.store = Store(self.root)
         self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
@@ -1725,6 +1738,52 @@ class Host:
             except Exception as error:
                 self.reconstruction_failed(record, error)
         self.observations.recover_frozen_retirements()
+
+    def publish_start_receipt(self, phase):
+        """Optional ownership diagnostics; a failed update never kills a usable host."""
+        from .host_start import write_start_receipt
+        try:
+            self.start_receipt = write_start_receipt(self.root, self.socket_path,
+                operation_id=self.start_operation, start_token=self.start_token, phase=phase,
+                account=(self.start_receipt or {}).get('account'))
+            self.start_receipt_error = None
+        except Exception as error:
+            self.start_receipt_error = type(error).__name__
+
+    async def finalize_start_ready(self):
+        """Probe the EXISTING bound endpoint, then share the coordinator's factual finalizer.
+
+        No selection, stop, native launch or physical-driver ownership here. Readiness can
+        finish after a coordinator dies; optional publication/notice errors stay independent.
+        """
+        from .accounts import selector_snapshot
+        from .restart_state import finalize_service
+        from .client import Client
+        if not self.start_operation:
+            return
+        while True:
+            try:
+                probe = self.ready_probe or Client(self.socket_path).acall
+                health = await probe('health')
+                await probe('list', all=True, summary=True)
+                record = self.observer_recovery.read(self.start_operation)
+                if (not record or not record.get('transition') or
+                        record['transition'].get('start_token') != self.start_token):
+                    return
+                if self.start_receipt is None:
+                    self.publish_start_receipt('bound')
+                if self.start_receipt is None:
+                    raise RuntimeError('host start/selection binding is unconfirmed')
+                self.observer_recovery.transition_update(self.start_operation, fields={
+                    'candidate': {k: self.start_receipt.get(k) for k in (
+                        'host_pid', 'process_witness', 'operation_id', 'start_token', 'account')}})
+                finalize_service(self.store, self.start_operation, health, selector_snapshot(), witness,
+                    source='host_local_endpoint_probe')
+                self.publish_start_receipt('ready')
+                return
+            except Exception as error:
+                self.start_receipt_error = type(error).__name__
+                await asyncio.sleep(.25)  # no expiry/usable-startup-aborting timeout
 
     def append_rows(self, sid, frames=None):
         """Project in the caller's batch; a failure invalidates the cache for sync after rollback."""
@@ -2496,7 +2555,7 @@ class Host:
     def publish_observer_reports(self):
         """Publication is background bookkeeping, never native work or a switch dependency."""
         for record in self.store.records('observer_recoveries'):
-            if record.get('publication', {}).get('status') == 'confirmed':
+            if record.get('publication_enabled') is False or record.get('publication', {}).get('status') == 'confirmed':
                 continue
             operation_id = record['operation_id']
             task = self.observer_publications.get(operation_id)
@@ -3164,12 +3223,16 @@ class Host:
                 probe.close()
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
         self.socket_path.chmod(0o600)
+        self.publish_start_receipt('bound')
+        self.ready_task = asyncio.create_task(self.finalize_start_ready())
         self.supervisor_task = asyncio.create_task(self.supervisor.run())
         self.rows_backfill_task = asyncio.create_task(self.backfill_rows())
         try:
             async with self.server:
                 await self.server.serve_forever()
         finally:
+            self.ready_task.cancel()
+            await asyncio.gather(self.ready_task, return_exceptions=True)
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.

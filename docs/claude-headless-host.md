@@ -19,9 +19,17 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_ho
 printf '{}' | bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.sh call health
 ```
 
-`start` detaches a new service and reports `start_requested`, **not readiness**; `health` verifies
-the actual endpoint and returns the host PID/start witness. Duplicate hosts refuse; none is
-implicitly reused or restarted. For foreground operation use `serve`. Reloading a browser, closing
+`start` acquires the existing root `host.lock` **before Popen** and passes that same open lock FD
+to `serve`; the child adopts it before Store open/reconstruction and holds it for its lifetime.
+The launcher closes its own copy without unlocking the child's. It reports `start_requested`,
+**not readiness**, with operation/start-attempt identity and the private receipt location.
+Before reconstruction the child atomically writes `host-start-receipt.json` (root/socket,
+PID/start/boot witness, selected account observation, initializing); it advances to bound and
+ready, or retains a terminal initialization error when possible. These timestamps are diagnostic,
+never a lease/TTL. A failed optional receipt update never kills usable service. Socket binding
+still follows reconstruction. After binding an asynchronous probe of the **ordinary endpoint**
+health/list calls the same factual ready finalizer as the restart coordinator; merely binding
+is not health confirmation. Duplicate hosts cannot compete. For foreground operation use `serve`. Reloading a browser, closing
 a client or restarting the pane does not close CLI stdin. Nothing starts at boot or on history browsing.
 
 Defaults:

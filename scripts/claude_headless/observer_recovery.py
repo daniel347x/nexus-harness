@@ -206,10 +206,10 @@ def _observation_text(row):
 #   id=opc@ObserverRecovery,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Transactionally stages stable master/per-program recovery identities before stops and serializes offline outcome versus host publication writes; background publication resolves current backend-neutral Conductors with same-AP readback and honest uncertain-create/native verdicts, never holding switching or resuming leaves.,
+#   comment=Owns observer obligations and versioned restart recipes in one writer-serialized row; merges exact action/error evidence with stable publication identities so offline recovery and host readiness/publication cannot overwrite each other or resume leaves.,
 # ]
 class ObserverRecovery:
-    """One durable recovery index per operation, one report per affected program.
+    """One durable lifecycle/observer index per operation, one report per affected program.
 
     Store contract: ``get/put('observer_recoveries', '', operation_id)``. Stage/update are
     synchronous and network-free; all network work belongs to the separately scheduled
@@ -290,6 +290,8 @@ class ObserverRecovery:
                 merged['status'] = previous['status']  # ended identities cannot silently become armed again
             by_id[row['observation_id']] = merged
         record['observations'] = list(by_id.values())
+        if record.get('transition') and observations:
+            record['publication_enabled'] = True
         record['facts'].update(deepcopy(facts))
         for row in record['observations']:
             group, program = _group(row)
@@ -304,6 +306,82 @@ class ObserverRecovery:
         if self.read(operation_id) is None:
             raise ValueError('stage recovery identities before updating operation effects')
         return self.stage(operation_id, observations or [], **facts)
+
+    def admit_transition(self, operation_id, request, recipe):
+        """Commit the complete before-effect recipe; an ID binds immutable request semantics.
+
+        Uses the same writer admission as publication. A lost acknowledgement is reconciled
+        by reading this same row, never by allocating another operation or report identity.
+        """
+        with self._mutation(operation_id):
+            record = self.read(operation_id)
+            if record is not None and record.get('transition') is not None:
+                if record['transition']['request'] != request:
+                    raise ValueError('operation ID is already bound to a different restart request')
+                return record
+            if record is not None:
+                raise ValueError('legacy recovery evidence has no before-stop transition recipe')
+            self._stage(operation_id, [])
+            record = self.read(operation_id)
+            record['publication_enabled'] = False
+            record['transition'] = {
+                'schema': 'claude-transition/1', 'revision': 1, 'operation_id': operation_id,
+                'created_at': self.clock(), 'updated_at': self.clock(),
+                'request': deepcopy(request), 'recipe': deepcopy(recipe),
+                'phase': 'waiting', 'direction': 'normal', 'physical_active': False,
+                'requested_transition': 'pending', 'effects': {}, 'errors': [],
+                'service': {'state': 'unchecked'},
+                'manager': {'policy': request['manager']['policy'], 'state': (
+                    'not_requested' if request['manager']['policy'] == 'none' else 'pending')},
+                'retry': {'classification': 'none', 'safe_pre_stop_retry': False, 'reason': None}}
+            return self._save(record)
+
+    def transition_update(self, operation_id, *, fields=None, action=None, error=None):
+        """Merge named lifecycle facts/action milestones, never an old whole-row snapshot.
+
+        Action events are cumulative; observed completion survives a later uncertain reply.
+        Physical readiness wins over a late coordinator phase write. Manager, episode controls,
+        publication and original observer terminal evidence have independent owners.
+        """
+        from .restart_state import transition_facts
+        with self._mutation(operation_id):
+            record = self.read(operation_id)
+            if record is None or not record.get('transition'):
+                raise ValueError('operation has no durable before-stop recipe')
+            transition = record['transition']
+            for key, value in (fields or {}).items():
+                if key in ('request', 'recipe', 'operation_id', 'schema', 'effects', 'errors'):
+                    raise ValueError('immutable or cumulative transition field: ' + key)
+                if transition.get('service', {}).get('state') == 'ready' and key in (
+                        'phase', 'physical_active', 'service'):
+                    if key == 'phase' and value in ('service_ready', 'followup_pending', 'settled'):
+                        transition[key] = value
+                    continue
+                if isinstance(value, dict) and isinstance(transition.get(key), dict):
+                    transition[key].update(deepcopy(value))
+                else:
+                    transition[key] = deepcopy(value)
+            if action:
+                action = deepcopy(action)
+                key = action.pop('action_id')
+                previous = transition['effects'].get(key)
+                if previous is None:
+                    previous = {k: action[k] for k in ('kind', 'target', 'attempt')}
+                    previous.update(action_id=key, events=[])
+                    transition['effects'][key] = previous
+                elif any(previous[k] != action[k] for k in ('kind', 'target', 'attempt')):
+                    raise ValueError('action identity conflicts with retained target incarnation')
+                event = {k: v for k, v in action.items() if k not in ('kind', 'target', 'attempt')}
+                if event not in previous['events']:
+                    previous['events'].append(event)
+            if error and error not in transition['errors']:
+                transition['errors'].append(deepcopy(error))
+            transition['revision'] += 1
+            transition['updated_at'] = self.clock()
+            record['facts'].update(transition_facts(transition))
+            if (record['observations'] or transition.get('notice_authorized')):
+                record['publication_enabled'] = True
+            return self._save(record)
 
     def _patch_page(self, operation_id, key, **changes):
         with self._mutation(operation_id):
@@ -406,6 +484,8 @@ class ObserverRecovery:
         async with self._locks.setdefault(operation_id, asyncio.Lock()):
             if self.read(operation_id) is None:
                 raise ValueError('stage recovery identities before publication')
+            if self.read(operation_id).get('publication_enabled') is False:
+                return self.read(operation_id)
             try:
                 keys = list(self.read(operation_id)['pages'])
                 for key in keys:
