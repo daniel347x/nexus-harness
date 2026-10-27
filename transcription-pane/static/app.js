@@ -1526,8 +1526,16 @@ function renderNewManager() {
   if (nm('claude-new-sub')) nm('claude-new-sub').disabled = state.claudeLaunch?.phase === 'launching';
   if (nm('claude-new-sub-send')) nm('claude-new-sub-send').disabled = launching || !!state.sending || !!state.refineAbort;
 }
+// ＋ New Manager and ↳ Sub-session share ONE set of runtime/model/thinking controls (#manager-new-choices): it moves
+// into the box being opened, so a sub-session offers exactly New Manager's choices. One box is open at a time.
+function placeManagerChoices(slotId) {
+  const choices = nm('manager-new-choices'), slot = nm(slotId);
+  if (choices && typeof slot?.appendChild === 'function' && choices.parentNode !== slot) slot.appendChild(choices);
+}
 async function openNewManager() {
   const form = nm('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
+  if (nm('claude-new-sub-form')) nm('claude-new-sub-form').hidden = true;
+  placeManagerChoices('claude-new-choices-slot');
   form.hidden = false;
   const busy = isClaudeManager() && state.claudeManager?.liveState ? claudeBusy(state.claudeManager.liveState) : '';
   newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; the new Manager is a separate conversation.' :
@@ -1546,20 +1554,23 @@ async function openNewManager() {
 //   id=opc-pane@newManagerRuntime,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing New Manager form's runtime choice selects native Claude fields or real OpenCode catalog/persona/variant choices; workspace MCP status is informational and changing this form never changes the current Manager.,
+//   comment=The runtime choice shared by ＋ New Manager and ↳ Sub-session selects native Claude fields or real OpenCode catalog/persona/variant choices (a chosen persona, model and level survive a re-read); workspace MCP status is informational and changing it never changes the current Manager. False when the catalog read failed.,
 // ]
 async function newManagerRuntime() {
   const openCode=nm('manager-new-runtime')?.value === 'opencode';
   renderNewManager();
   for (const id of ['claude-new-model','claude-new-effort']) { const label=nm(id)?.closest?.('label'); if (label) label.hidden=openCode; }
   if (nm('opencode-new-settings')) nm('opencode-new-settings').hidden=!openCode;
-  if (!openCode) return;
+  if (!openCode) return true;
   try {
     const data=await openCodeManagerApi().request('launch-defaults'); state.ocLaunchCatalog=data.models;
     fillOpenCodeModels(nm('opencode-new-model'),nm('opencode-new-variant'),data.models);
-    nm('opencode-new-agent')?.replaceChildren(...data.agents.map(a=>new Option(a,a)));
-    newManagerStatus('OpenCode · explicit catalog model, no opening turn · MCP '+(data.mcp ? data.mcp.map(m=>(m.name || m.id)+': '+m.status).join(', ') : 'state unknown (not a launch gate)'));
-  } catch (e) { newManagerStatus('OpenCode catalog: '+e.message,true); }
+    const agent=nm('opencode-new-agent'), previous=agent?.value;
+    agent?.replaceChildren(...data.agents.map(a=>new Option(a,a)));
+    if (agent && data.agents.includes(previous)) agent.value=previous;
+    newManagerStatus('OpenCode · explicit catalog model · MCP '+(data.mcp ? data.mcp.map(m=>(m.name || m.id)+': '+m.status).join(', ') : 'state unknown (not a launch gate)'));
+    return true;
+  } catch (e) { newManagerStatus('OpenCode catalog: '+e.message,true); return false; }
 }
 // @beacon[
 //   id=opc-pane@launchOpenCodeManager,
@@ -1699,13 +1710,15 @@ async function newManagerOpening(name) {
 //   id=opc-pane@openNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason; reopening keeps Dan's text for the same name.,
+//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices.,
 // ]
 async function openNewSub() {
   const form = nm('claude-new-sub-form'); if (!form || state.backend !== 'claude') return;
   let names = [];
   try { names = $('claude-sessions-frame')?.contentWindow?.opcSidebar?.managerNames?.() || []; } catch (_) { /* no list yet */ }
   const next = managerOrder()?.nextSub?.(names);
+  if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
+  placeManagerChoices('claude-new-sub-choices-slot');
   form.hidden = false;
   if (!next) {
     nm('claude-new-sub-title').textContent = 'New sub-session'; form.dataset.name = '';
@@ -1719,8 +1732,10 @@ async function openNewSub() {
     catch (e) { return newManagerStatus('Sub-session first message unavailable: '+e.message, true); }
   }
   form.dataset.name = next.name;
-  newManagerStatus('Add the reason at the end, then Send: it starts '+next.name+' and sends this as its first message.');
   box.focus?.(); try { box.setSelectionRange(box.value.length, box.value.length); } catch (_) { /* focus is enough */ }
+  // OpenCode already chosen (this page load): its catalog is read again; a failed read keeps its own status in view.
+  if (nm('manager-new-runtime')?.value === 'opencode' && !await newManagerRuntime()) return;
+  newManagerStatus('Add the reason at the end, choose the runtime, model and thinking, then Send: it starts '+next.name+' and sends this as its first message.');
 }
 async function launchNewSub() {
   const form = nm('claude-new-sub-form'), name = form?.dataset?.name, text = nm('claude-new-sub-text')?.value || '';

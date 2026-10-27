@@ -3,7 +3,7 @@
 const phoneManager = (() => {
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
-  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:'};
+  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const OC_SID = /^ses_[A-Za-z0-9]{8,64}$/;
   // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
@@ -31,6 +31,20 @@ const phoneManager = (() => {
   // The names a Manager row is known by, as the desktop reads them (sessions.js managerKey): an OpenCode Manager's
   // title; a Claude Manager's label, then its title. They order the chips and name ↳ New sub-session.
   function managerNames(row) { return backendOf(row) === 'opencode' ? [row.title] : [row.sessionLabel,row.title]; }
+  // The Claude Managers' names from the last good Claude read, kept on this phone for ↳ alone: a page loaded while the
+  // Claude host is down lists no Claude chip, yet the newest primary is usually a Claude Manager. Display names only,
+  // never an identity or a target; written only when they change.
+  function rememberClaudeNames(rows) {
+    const value=JSON.stringify(rows.filter(t=>backendOf(t) === 'claude').map(managerNames).slice(0,200));
+    if (value === state.claudeNamesSaved) return;
+    try { write(KEYS.claudeNames,value); state.claudeNamesSaved=value; } catch (_) { /* ↳ then names from the chips alone */ }
+  }
+  function rememberedClaudeNames() {
+    try {
+      const names=JSON.parse(read(KEYS.claudeNames) || '[]');
+      return Array.isArray(names) ? names.filter(n=>Array.isArray(n) && n.every(x=>x == null || typeof x === 'string')) : [];
+    } catch (_) { return []; }
+  }
   // The chip strip's order, the desktop Manager Sessions' own (manager-order.js): by Manager-Session number, highest
   // first, each primary followed by its sub-sessions (so the newest primary is always the leftmost chip), both
   // backends together; liveness never moves a chip. A page without manager-order.js keeps newest created first.
@@ -439,7 +453,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
+  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the sidebar's genuine OpenCode Manager rows (kind manager / manager true, never a title), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. A good Claude read's Manager names are kept on the phone for ↳ (rememberClaudeNames). Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -456,6 +470,8 @@ const phoneManager = (() => {
           if (data.hasMore && !cursor) throw new Error('Manager inventory continuation missing');
         } while (cursor);
       } catch (e) { claudeError=e; }
+      state.claudeListError=claudeError ? claudeError.message : null;
+      if (!claudeError) rememberClaudeNames([...rows.values()]);
       // A Claude inventory failure must never hide first-class OpenCode Managers or drop the native cached/partial
       // rows: keep the last native list and continue with the independent OpenCode read.
       if (claudeError) for (const t of state.managers) if (backendOf(t) === 'claude' && !rows.has(mid(t))) rows.set(mid(t),t);
@@ -2731,7 +2747,14 @@ const phoneManager = (() => {
   // the list carries it, before it has any message; the first Send waits for it to be ready.
   const LAUNCH_MS=150000, LAUNCH_WATCH_MS=10*60*1000;
   const ocLaunch={models:[],agents:[],agent:'manager',mcp:null,loaded:false,reading:false,error:null};
-  function newStatus(value, error=false) { notice(value,error,'new-status'); }
+  // A launch's status line: New Manager's, or ↳'s while its box is the one open (both launch through here).
+  function newStatus(value, error=false) { notice(value,error,$('new-form').hidden && $('sub-form') && !$('sub-form').hidden ? 'sub-status' : 'new-status'); }
+  // ＋ New Manager and ↳ share ONE set of runtime/model/thinking controls (#m-new-choices): it moves into the box
+  // being opened, so a sub-session offers exactly New Manager's choices. One box is open at a time.
+  function placeChoices(slot) {
+    const choices=$('new-choices'), home=$(slot);
+    if (choices && home && choices.parentNode !== home) home.append(choices);
+  }
   function newRuntime() { return $('new-runtime')?.value === 'opencode' ? 'opencode' : 'claude'; }
   function ocLaunchModel() {
     const raw=$('new-oc-model')?.value, i=Number(raw);
@@ -2809,7 +2832,7 @@ const phoneManager = (() => {
     if ($('sub-send')) { $('sub-send').disabled=state.launch?.phase === 'launching'; text($('sub-send'),state.launch?.phase === 'launching' ? 'Starting…' : 'Send'); }
   }
   async function phoneOpenNewManager() {
-    setMoreMenu(false); setSubForm(false); setNewForm(true); showRuntimePanels();
+    setMoreMenu(false); setSubForm(false); placeChoices('new-choices-slot'); setNewForm(true); showRuntimePanels();
     void loadFirstMessages(true).catch(e=>newStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.',true));
     if (state.launch) return; // its own status line is already saying how the launch goes
     newStatus('A fresh conversation with today’s Manager prompt; its first message goes out when it is ready.'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
@@ -3050,11 +3073,13 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneOpenNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ↳ New sub-session: names the next sub-session of the newest primary among the chips (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason; Send starts it through ＋ New Manager's own launch (runtime, model, thinking) with that text as its first message.,
+  //   comment=Phone ↳ New sub-session: names the next sub-session of the newest primary among the chips (manager-order.js nextSub; with the Claude read failing and no Claude chip, also the Claude names this phone last saw) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); Send starts it through New Manager's launch with that text as its first message.,
   // ]
   async function phoneOpenNewSub() {
-    setMoreMenu(false); setNewForm(false); setSubForm(true);
-    const order=globalThis.opcManagerOrder, names=state.managers.map(managerNames), next=order?.nextSub?.(names), form=$('sub-form');
+    setMoreMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
+    // Claude host down and no Claude chip listed: number from the Claude Managers this phone last saw as well.
+    const remembered=state.claudeListError && !state.managers.some(t=>backendOf(t) === 'claude') ? rememberedClaudeNames() : [];
+    const order=globalThis.opcManagerOrder, names=state.managers.map(managerNames).concat(remembered), next=order?.nextSub?.(names), form=$('sub-form');
     if (!next) {
       text($('sub-title'),'New sub-session'); form.dataset.name='';
       return subStatus(names.some(n=>order?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
@@ -3067,16 +3092,21 @@ const phoneManager = (() => {
       catch (e) { return subStatus('Sub-session first message unavailable: '+e.message,true); }
     }
     form.dataset.name=next.name;
-    subStatus('Add the reason at the end, then Send: it starts '+next.name+' and sends this as its first message.');
+    // An OpenCode catalog failure already said so here (newStatus writes this box while it is open): keep it in view.
+    if ($('sub-status').dataset.error !== 'true')
+      subStatus((remembered.length ? 'Claude Managers are unavailable, so the number also counts the ones this phone last saw. ' : '')+
+        'Add the reason at the end, choose the runtime, model and thinking, then Send: it starts '+next.name+' and sends this as its first message.');
     box.focus(); try { box.setSelectionRange(box.value.length,box.value.length); } catch (_) { /* focus is enough */ }
   }
   async function phoneLaunchNewSub() {
     const form=$('sub-form'), name=form.dataset.name, opening=$('sub-text').value;
     if (!name) return subStatus('Open ↳ again: no sub-session is named yet.',true);
     if (!opening.trim()) return subStatus('The first message is empty; nothing was started.',true);
-    $('sub-text').blur();
+    $('sub-text').blur(); subStatus('');
     if (await phoneLaunchManager({name,opening})) { setSubForm(false); $('sub-text').value=''; form.dataset.name=''; }
-    else subStatus($('new-status').textContent || 'Not started.',true);
+    // The launch's own refusal is already in this box (newStatus); one said elsewhere (the page's status) is copied in.
+    else if ($('sub-status').dataset.error !== 'true')
+      subStatus('Not started.'+($('status').dataset.error === 'true' && $('status').textContent ? ' '+$('status').textContent : ''),true);
   }
   // A first message that could not go out: in an empty draft for a deliberate Send; a draft of Dan's is never touched.
   function openingNotSent(id, text, why) {

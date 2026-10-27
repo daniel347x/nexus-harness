@@ -42,10 +42,10 @@
               <button id="m-chat-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize chat" title="Maximize chat"></button>
               <form id="m-new-form" aria-label="New Manager" hidden>
                 <div class="m-new-head"><strong>New Manager</strong><button id="m-new-close" type="button" class="m-small">Close</button></div>
+                <!-- Runtime, model and thinking: one set of controls, shown in whichever box is open (＋ New Manager or ↳). -->
+                <div id="m-new-choices-slot" class="m-choices-slot"><div id="m-new-choices">
                 <label for="m-new-runtime">Runtime</label>
                 <select id="m-new-runtime" title="Claude: the native Claude Code Manager. OpenCode: a first-class Manager on any real catalog model and its thinking levels."><option value="claude">Claude</option><option value="opencode">OpenCode</option></select>
-                <label for="m-new-name">Name</label>
-                <input id="m-new-name" type="text" maxlength="80" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="Manager-Session-NNN">
                 <details id="m-new-options">
                   <summary>Model and thinking · <span id="m-new-choice">claude-opus-5-5 · high</span></summary>
                   <div class="m-new-fields" id="m-new-claude-fields">
@@ -65,6 +65,9 @@
                     <div id="m-new-mcp" class="m-new-hint"></div>
                   </div>
                 </details>
+                </div></div>
+                <label for="m-new-name">Name</label>
+                <input id="m-new-name" type="text" maxlength="80" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="Manager-Session-NNN">
                 <label class="m-check"><input id="m-new-opening" type="checkbox" checked> Send its first message when it is ready</label>
                 <details id="m-first-messages">
                   <summary>Default first messages</summary>
@@ -83,7 +86,8 @@
               <form id="m-sub-form" aria-label="New sub-session" hidden>
                 <div class="m-new-head"><strong id="m-sub-title">New sub-session</strong><button id="m-sub-close" type="button" class="m-small">Close</button></div>
                 <textarea id="m-sub-text" rows="8" spellcheck="true" aria-label="The sub-session's first message: add the reason at the end"></textarea>
-                <button id="m-sub-send" type="submit">Send</button>
+                <div id="m-sub-choices-slot" class="m-choices-slot"></div>
+                <button id="m-sub-send" type="submit" title="Start this sub-session on the runtime, model and thinking chosen here (the same choices as ＋ New Manager) and send this text as its first message">Send</button>
                 <div id="m-sub-status" role="status"></div>
               </form>
             </div>
