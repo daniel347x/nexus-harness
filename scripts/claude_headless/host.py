@@ -2384,13 +2384,14 @@ class Host:
     #   id=opc@Host.recheck_orphans,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks, one record at a time (a bad record is that record's supervision failure, never a host-wide one); only proved absence frees reconnect, a missing session directory included, and prior evidence is retained.,
+    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks, one record at a time (a bad record is that record's supervision failure, never a host-wide one); the orphans are found in the record cache and only they are copied; only proved absence frees reconnect, a missing session directory included, and prior evidence is retained.,
     # ]
     def recheck_orphans(self):
-        for record in self.store.sessions():
+        # Found in the record cache, and each gets its own copy: recheck_orphan updates the record before writing it.
+        orphans = [self.store.fresh(record, text) for _, record, text in self.store.cached_sessions()
+                   if record.get('state') == 'ownership_unknown' and record.get('native_uuid') not in self.sessions]
+        for record in orphans:
             sid = record.get('native_uuid')
-            if record.get('state') != 'ownership_unknown' or sid in self.sessions:
-                continue
             try:
                 self.recheck_orphan(record)
             except Exception as error:
