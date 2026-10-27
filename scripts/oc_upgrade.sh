@@ -13,7 +13,8 @@
 # agent files live in ~/.config/opencode and restart_oc_server.sh re-installs them from this repo. The risk is the
 # CONTRACT our plugins and seat machinery rely on inside OpenCode, so before upgrading this script:
 #   1. makes a blob-filtered, sparse clone of the target tag (~/diagnostics/opencode-src/opencode-vX), the
-#      version-matched source the Manager reads ([ap:JCTC02]);
+#      version-matched source the Manager reads ([ap:JCTC02]); the sparse set includes packages/ai/src, because the
+#      model-effort chain lives there and a core-only clone is not a usable candidate source;
 #   2. checks the loci we depend on (✅/❌; any ❌ refuses the upgrade unless --force):
 #        · the guard (tool-output-stub): tool.ts triggers execute.after and returns the hook's result, and
 #          tool-output.ts leaves a result alone when metadata.truncated is set
@@ -33,6 +34,13 @@
 #          sets it to the session's affinity. The live proof is scripts/oc_cache_check.py (turns after the first, and
 #          every fork's first turn, read from the cache)
 #        · openai-usage-tap: the session hook "http.response" (the tap's view of every plan call)
+#   2b. runs the §9 dependency contract (scripts/oc_upgrade_checks.py) in the SAME contract section: reference-resolved
+#      OpenAPI shape checks for session identity/prompt/model/history/active/inbox/fork and token counters, plus named
+#      SOURCE assertions for the fork boundary, projector copying, instruction inheritance, affinity request path,
+#      plugin hook fields, the ChatGPT route and the whole model-effort chain (core + ai + our proxy fold). SOURCE is
+#      not candidate-runtime execution: the labels and the per-check limit lines say what --check cannot prove; live
+#      proof stays the smoke test, scripts/oc_cache_check.py and scripts/oc_mcp_silence_test.py. Missing or changed
+#      shapes/blocks are review alarms with the existing exit-4/--force policy, never an exact-version gate.
 #   3. shows how much the key files changed since the version we run (when that clone exists);
 # then (not --check) refuses if any session is running, upgrades (`opencode upgrade VERSION --method curl`), restarts
 # through restart_oc_server.sh (whose config check runs on the NEW binary, so a plugin that no longer loads refuses
@@ -48,7 +56,10 @@ SRC_ROOT="$HOME/diagnostics/opencode-src"
 STATE="$HOME/.local/state/opencode-upgrade"
 HISTORY="$STATE/history.tsv"
 UPSTREAM="https://github.com/anomalyco/opencode.git"
-SPARSE="packages/core/src packages/plugin/src packages/server/src packages/cli/src packages/protocol packages/tui/src"
+SPARSE="packages/ai/src packages/core/src packages/plugin/src packages/server/src packages/cli/src packages/protocol packages/tui/src"
+# What the §9 checks need on disk before they can say anything honest. An existing core/src alone is NOT enough:
+# packages/ai/src carries the effort pipeline, and protocol/openapi.json is the schema the contract is checked against.
+REQUIRED_SOURCES="packages/ai/src packages/core/src packages/protocol/openapi.json"
 
 CHECK_ONLY=0; ROLLBACK=0; FORCE=0; TARGET=""
 for a in "$@"; do
@@ -125,15 +136,40 @@ if [ "$TARGET" = "$current" ] && [ "$CHECK_ONLY" = 0 ]; then
 fi
 
 # ───────────────────────────── source clone ─────────────────────────────
+missing_sources() {
+  local dir="$1" f missing=""
+  for f in $REQUIRED_SOURCES; do
+    [ -e "$dir/$f" ] || missing="$missing $f"
+  done
+  printf '%s' "${missing# }"
+}
+
+source_ready() {
+  [ -n "$1" ] && [ -z "$(missing_sources "$1")" ]
+}
+
 ensure_clone() {
   local ver="$1" dir="$SRC_ROOT/opencode-v$1"
-  if [ -d "$dir/packages/core/src" ]; then echo "$dir"; return 0; fi
+  if source_ready "$dir"; then echo "$dir"; return 0; fi
+  if [ -d "$dir/.git" ]; then
+    say "  completing existing clone $dir (missing: $(missing_sources "$dir"))" >&2
+    if git -C "$dir" sparse-checkout add $SPARSE >/dev/null 2>&1 \
+       || git -C "$dir" sparse-checkout set $SPARSE >/dev/null 2>&1; then
+      if source_ready "$dir"; then echo "$dir"; return 0; fi
+    fi
+    say "  ❌ clone of v$ver is still missing $(missing_sources "$dir") — the candidate source is incomplete; not checking a partial tree" >&2
+    return 1
+  fi
   mkdir -p "$SRC_ROOT"
-  say "  cloning v$ver (sparse, blob-filtered) → $dir" >&2
+  say "  cloning v$ver (sparse: ai/core/plugin/server/cli/protocol/tui, blob-filtered) → $dir" >&2
   git clone -q --filter=blob:none --no-checkout --depth 1 --branch "v$ver" "$UPSTREAM" "$dir" >&2 \
     && git -C "$dir" sparse-checkout set $SPARSE >&2 \
     && git -C "$dir" checkout -q >&2 \
     || { say "  ❌ clone of v$ver failed" >&2; return 1; }
+  if ! source_ready "$dir"; then
+    say "  ❌ clone of v$ver is missing $(missing_sources "$dir") — the candidate source is incomplete" >&2
+    return 1
+  fi
   echo "$dir"
 }
 say ""; say "── source clone ──"
@@ -202,15 +238,40 @@ grep -qF '"http.response": SessionHttpResponse' "$SESSION_API" 2>/dev/null \
   && ok 'plugin API: session.hook("http.response") (openai-usage-tap)' \
   || bad 'plugin API: the "http.response" session hook changed (plugin/src/promise/session.ts): openai-usage-tap'
 
+say ""; say "── dependency contract (§9): reference-resolved schema + SOURCE checks (not candidate execution) ──"
+CHECKER="$REPO/scripts/oc_upgrade_checks.py"
+if [ ! -f "$CHECKER" ]; then
+  bad "dependency contract: $CHECKER is missing — the §9 checks cannot run"
+elif ! command -v python3 >/dev/null 2>&1; then
+  bad "dependency contract: python3 not found — the §9 checks cannot run"
+else
+  CHECK_OUT="$(python3 "$CHECKER" --packages "$P" --repo "$REPO" 2>&1)"; CHECK_RC=$?
+  printf '%s\n' "$CHECK_OUT" | grep -v '^__oc_upgrade_fails__=' || true
+  CHECK_FAILS="$(printf '%s\n' "$CHECK_OUT" | sed -n 's/^__oc_upgrade_fails__=//p' | tail -1)"
+  if [ "$CHECK_RC" -ne 0 ] || [ -z "$CHECK_FAILS" ]; then
+    bad "dependency contract: the check helper did not complete (exit $CHECK_RC) — run python3 scripts/oc_upgrade_checks.py --packages \"$P\""
+  else
+    FAILS=$((FAILS + CHECK_FAILS))
+  fi
+fi
+
 if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then
-  say ""; say "── changed since v$current (lines of diff in the files we depend on) ──"
+  say ""; say "── changed since v$current (lines of diff in the files we depend on, §9 loci included) ──"
   for f in core/src/tool.ts core/src/tool-output.ts core/src/tool/plugin/shell.ts core/src/tool/plugin/read.ts \
            core/src/tool/plugin/subagent.ts core/src/session/affinity.ts core/src/model.ts core/src/mcp/client.ts \
            core/src/mcp/oauth.ts core/src/plugin/provider/openai.ts core/src/plugin/provider/chatgpt.ts \
-           plugin/src/promise/tool.ts plugin/src/promise/session.ts plugin/src/promise/mcp.ts; do
-    if [ -f "$OLD/packages/$f" ] || [ -f "$P/$f" ]; then
+           plugin/src/promise/tool.ts plugin/src/promise/session.ts plugin/src/promise/mcp.ts \
+           protocol/openapi.json protocol/src/groups/session.ts core/src/session.ts core/src/session/projector.ts \
+           core/src/session/instruction-state.ts core/src/session/model-request.ts \
+           core/src/session/runner/to-llm-message.ts ai/src/route/client.ts ai/src/effort-updates.ts \
+           ai/src/protocols/openai-responses.ts ai/src/protocols/open-responses.ts; do
+    if [ -f "$OLD/packages/$f" ] && [ -f "$P/$f" ]; then
       n="$(diff -u "$OLD/packages/$f" "$P/$f" 2>/dev/null | grep -cE '^[+-][^+-]')"
-      printf '  %-36s %s\n' "$f" "$([ "$n" = 0 ] && echo unchanged || echo "$n lines changed")"
+      printf '  %-44s %s\n' "$f" "$([ "$n" = 0 ] && echo unchanged || echo "$n lines changed")"
+    elif [ -f "$P/$f" ]; then
+      printf '  %-44s %s\n' "$f" "not in v$current (new locus)"
+    elif [ -f "$OLD/packages/$f" ]; then
+      printf '  %-44s %s\n' "$f" "removed in v$TARGET (relocated-locus review)"
     fi
   done
 fi

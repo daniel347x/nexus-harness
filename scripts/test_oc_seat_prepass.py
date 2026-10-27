@@ -204,6 +204,14 @@ def test_known_fork_id_survives_failure_and_failed_switch_never_sends(native, fa
     assert sum(e[0] == "native_fork" for e in native.events) == 1
 
 
+def test_failed_native_copy_names_exact_source_without_snapshot_recreation_advice(monkeypatch):
+    monkeypatch.setattr(oc_pack, "oc_fork", lambda *a: (404, {"error": "missing"}))
+    monkeypatch.setattr(oc_pack, "oc_update_session", lambda *a, **kw: pytest.fail("no fork id to patch"))
+    with pytest.raises(SystemExit, match=BASE) as error:
+        oc_pack.fork_session(BASE, "job")
+    assert "no new id returned" in str(error.value) and "create a new seat base" not in str(error.value)
+
+
 def test_deliberate_extension_same_base_later_siblings_only_and_ordinary_corrections(native):
     S.cmd_fork(fork_args(socket="[ap:F1]"))
     f1 = native.events[-1][1]
@@ -234,6 +242,21 @@ def test_plain_resume_with_extend_stays_ordinary_and_level_switches_before_send(
     native.sessions[BASE]["metadata"]["pre_pass"] = False
     S.cmd_resume(resume_args(extend=True, variant="high"))
     assert [e[0] for e in native.events] == ["switch", "send"]
+
+
+def test_cache_evidence_absence_never_prevents_a_completed_base_fork(native):
+    for message in native.messages[BASE]:
+        message.pop("tokens", None)
+    assert S.cmd_fork(fork_args()) == 0
+    assert [e[0] for e in native.events] == ["native_fork", "patch", "send"]
+
+
+def test_prepass_without_extend_explains_forks_even_past_target_and_check_only_never_sends(native):
+    native.messages[BASE][-2]["tokens"]["input"] = 800000
+    with pytest.raises(SystemExit, match="author jobs fork it"):
+        S.cmd_resume(resume_args())
+    assert S.cmd_resume(resume_args(check_only=True)) == 3
+    assert native.events == []
 
 
 def accounting_fixture():
@@ -278,7 +301,8 @@ def test_completed_first_call_bad_counter_is_unavailable_never_skip_to_later_goo
 
 @pytest.mark.parametrize("mutation,expected", [("no-own", "PENDING"), ("unfinished", "PENDING"),
     ("no-counters", "UNAVAILABLE"), ("base-zero", "UNAVAILABLE"), ("new-zero", "UNAVAILABLE"),
-    ("no-base", "UNAVAILABLE"), ("session-time", "UNAVAILABLE"), ("assistant-time", "UNAVAILABLE")])
+    ("no-base", "UNAVAILABLE"), ("session-time", "UNAVAILABLE"), ("assistant-time", "UNAVAILABLE"),
+    ("time-type", "UNAVAILABLE")])
 def test_pending_unavailable_and_partition_reasons_are_distinct(mutation, expected):
     s, msgs = accounting_fixture()
     if mutation == "no-own": msgs = msgs[:2]
@@ -289,6 +313,7 @@ def test_pending_unavailable_and_partition_reasons_are_distinct(mutation, expect
     if mutation == "no-base": msgs = msgs[2:]
     if mutation == "session-time": s["time"] = {}
     if mutation == "assistant-time": msgs[0]["time"] = {}
+    if mutation == "time-type": msgs[0]["time"] = "not a time object"
     account = S.fork_cache_account(s, msgs)
     assert account["state"] == expected and account["reason"] and "base_input_coverage" not in account
 

@@ -1,18 +1,30 @@
 #!/usr/bin/env python3
-"""oc_cache_check.py — live check that the ChatGPT plan's prompt cache works through OpenCode.
+"""oc_cache_check.py — live checks that the ChatGPT plan's prompt cache works through OpenCode.
 
     oc.sh cache_check                    (the launcher, scripts/oc.sh; from any folder)
     oc.sh cache_check --model openai/gpt-6-astra#medium --turns 5 --forks 3
+    oc.sh cache_check --feature-smoke --manifest /abs/path/feature-smoke.json
 
-One session of N short turns, then F forks of it with one turn each, on the given model (default
+SIMPLE MODE (default): one session of N short turns, then F forks of it with one turn each, on the given model (default
 openai/gpt-6.1-sol#medium, on Dan's ChatGPT plan). Prints how much of each turn OpenCode recorded as read from the
 prompt cache. Every turn after the first, and every fork's first turn, should hit: a session's turns share one cache
 route, and a fork shares its source's. On the "Sign in with ChatGPT" route that route is the `session-id` header, which
 plugins/chatgpt-cache-affinity.ts sets (OpenAI ignores the body's prompt_cache_key there). A brand-new session's first
 turn may hit too, because OpenCode's system prompt and tools are the same in every session; it is reported, not judged.
+This mode proves an ACK-sized prefix reads back; it is NOT proof that genuine tool reading was inherited.
 
-Exit 0 when every judged turn hit, 1 when any missed, 2 on an error. The test sessions are deleted unless --keep.
-Cost: N + F short turns (~25K input tokens each, nearly all of it cached when the check passes).
+FINISHED-FEATURE SMOKE (`--feature-smoke`): the opt-in journey a real pre-seeded session must survive — one genuine
+multi-step tool-reading pre-pass, same-level fork F1, changed-level fork F2, a completed deliberate `--extend` on the
+base, and later fork F3 — driven through the real `oc_seat.sh dispatch/fork/resume/wait/info` owners from a Conductor-
+supplied manifest of owned scratch sockets and read-only material. It reports both accounts, the recomputed B/N facts,
+copy/identity/recall/obedience evidence, post-proxy effective effort and exact-id cleanup. See `oc_feature_smoke.py`
+for the manifest schema and exit codes (0 pass · 1 required observation failed · 2 incomplete). It never retries a cold
+step into a pass and never creates Workflowy nodes.
+
+Exit 0 when every judged turn hit, 1 when any missed, 2 on an error (simple mode). The test sessions are deleted unless
+--keep.
+Cost: N + F short turns (~25K input tokens each, nearly all of it cached when the check passes); the smoke is a real
+journey and costs what its manifest's reading and jobs cost.
 Per call (the session-id sent, the key OpenAI used): ~/.local/state/opencode-companion/openai-usage.jsonl (WSL).
 """
 import argparse
@@ -35,7 +47,7 @@ def cached(t):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Live check that the ChatGPT plan's prompt cache works through OpenCode: N turns then F forks; every turn after the first and every fork's first turn must read from the cache (exit 0) · the live proof oc_upgrade.sh cites for chatgpt-cache-affinity.,
+#   comment=Live cache checks: the simple N-turns-then-F-forks proof (an ACK-sized prefix, not reading coverage), and the opt-in finished-feature journey through the real oc_seat dispatch/fork/resume/wait/info owners from one owned-input manifest (pre-pass → same-level F1 → changed-level F2 → completed --extend → F3) with both accounts, copy/identity/recall/obedience evidence, post-proxy effort and exact-id cleanup.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live check: does the ChatGPT plan's prompt cache work through OpenCode?")
@@ -43,7 +55,20 @@ def main() -> int:
     ap.add_argument("--turns", type=int, default=3, help="turns in the session (default: %(default)s)")
     ap.add_argument("--forks", type=int, default=2, help="forks of it, one turn each (default: %(default)s)")
     ap.add_argument("--keep", action="store_true", help="keep the test sessions (default: delete them)")
+    ap.add_argument("--feature-smoke", action="store_true",
+                    help="run the opt-in finished-feature journey instead of the simple turn check")
+    ap.add_argument("--manifest", help="with --feature-smoke: the owned-input manifest (see oc_feature_smoke.py)")
+    ap.add_argument("--receipt-dir", help="with --feature-smoke: receipt/log directory (default: the program receipts)")
+    ap.add_argument("--state-dir", help="with --feature-smoke: XDG state dir holding the tap/proxy logs")
+    ap.add_argument("--wait-max", type=float, default=1800,
+                    help="with --feature-smoke: one wait's --max seconds (default: %(default)s)")
     args = ap.parse_args()
+    if args.feature_smoke:
+        if not args.manifest:
+            ap.error("--feature-smoke needs --manifest PATH (the owned-input manifest)")
+        import oc_feature_smoke
+        return oc_feature_smoke.main(manifest=args.manifest, receipt_dir=args.receipt_dir,
+                                     state_dir=args.state_dir, wait_max=args.wait_max)
 
     created: list[str] = []
     judged = hits = 0

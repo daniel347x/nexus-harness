@@ -324,7 +324,7 @@ def create_session(title: str, *, agent: str | None, model: dict, metadata: dict
 #   role=fork_session,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Public native history fork: omitted before copies full settled conversation including tools; exclusive before keeps boundary forks; copied identity metadata is merged with explicit caller restamping.,
+#   comment=Public native history fork: omitted before copies full settled conversation including tools; exclusive before keeps boundary forks; copied identity metadata merges explicit caller restamping; errors retain exact known source/fork ids.,
 # ]
 def fork_session(source_sid: str, title: str, metadata: dict | None = None, before: str | None = None) -> str:
     """Native history fork: omitted `before` copies the full settled conversation, including tool inputs/results.
@@ -334,7 +334,8 @@ def fork_session(source_sid: str, title: str, metadata: dict | None = None, befo
     `before` (a msg_ id) copies only the messages before it: a quick program's fork of the Manager's conversation."""
     code, f = oc_fork(source_sid, before)
     if code != 200 or not isinstance(f, dict) or not f.get("id"):
-        raise SystemExit(f"❌ fork of {source_sid[:12]} → {code}: {str(f)[:300]} — the warm session may be gone; create a new seat base")
+        raise SystemExit(f"❌ native fork of {source_sid} → {code}: {str(f)[:300]} — no new id returned; inspect this "
+                         "source/server before retrying (no replay attempted)")
     sid = f["id"]
     code, r = oc_update_session(sid, title=title, metadata={**(f.get("metadata") or {}), **(metadata or {})})
     if code >= 400:

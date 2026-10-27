@@ -896,7 +896,7 @@ def fork_cache_account(session: dict, messages: list[dict]) -> dict | None:
     account = {"source": source, "state": "UNAVAILABLE", "reason": "", "base": None, "new": None}
     try:
         own, copied = split_session_turns(session, messages)
-    except (ValueError, TypeError, OverflowError) as e:
+    except (ValueError, TypeError, AttributeError, OverflowError) as e:
         account["reason"] = f"partition unavailable: {e}"
         return account
     baseline = next((m for m in reversed(copied) if (m.get("time") or {}).get("completed")), None)
@@ -1027,7 +1027,7 @@ def read_manifest(handle: str) -> dict:
 #   role=cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat create`: the conductor's seat-base node (## Manifest: map · skyview · material) + --role → prints the handle sb-…,
+#   comment=`oc_seat create`: manifest snapshot (map · skyview · material) + --role → sb handle; unchanged flat-map/hash transport, with no provider retention/TTL promise.,
 # ]
 def cmd_create(a) -> int:
     refuse_claude_base(a.agent, a.model, f"a {a.role} seat base")
@@ -1045,8 +1045,8 @@ def cmd_create(a) -> int:
                                 skyview_note=sky_note, lines=lines, label=a.label, conductor=cond,
                                 variant=getattr(a, "variant", None))
     print(f"SEAT BASE READY · {bid} · {a.role} · {a.agent}|{model} · {lvl} · parked session {sid}" + ("" if new else " (reused)"))
-    print(f"   hold this handle: `oc_seat fork --base {bid} --socket …` for each seat. Forks run close together share the "
-          "cache; after ~5 min idle the next fork's first turn pays the cache write again. Nothing is kept warm.")
+    print(f"   hold this handle: `oc_seat fork --base {bid} --socket …` for each seat. Nothing is kept warm; provider "
+          "retention is not promised. Wait/info report measured cache reuse, and a MISS never blocks a fork.")
     return 0
 
 
@@ -1149,6 +1149,9 @@ def cmd_fork(a) -> int:
     refuse_claude_base(agent, model, f"a fork of seat base {base}")
     run_number = SocketRunNumber(a.socket) if role == "lead" else None
     day = parked_day(s)
+    if conversation and day and day.date() != datetime.now().date():
+        print(f"⚠️  pre-pass {base} was created on {day:%Y-%m-%d}; a date/runtime change may make the first call cold. "
+              "The copied reading is still available; wait/info report actual reuse.")
     if not conversation and day and day.date() != datetime.now().date():
         print(f"⚠️  seat base {a.base} was parked on {day:%Y-%m-%d}; OpenCode's system prompt carries today's date, so "
               "this fork's first turn will MISS the cache. For a hit, run `create` again today.")
@@ -2923,7 +2926,7 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
     meta = session.get("metadata") or {}
     try:
         asst, inherited = split_session_turns(session, msgs)
-    except (ValueError, TypeError, OverflowError) as e:
+    except (ValueError, TypeError, AttributeError, OverflowError) as e:
         line = format_fork_cache(fork_cache_account(session, msgs), original=bool(after))
         if line:
             print(line)
