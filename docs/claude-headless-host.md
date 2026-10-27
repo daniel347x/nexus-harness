@@ -849,29 +849,26 @@ occupancy (input + cache read + cache write of the base's last completed call wh
 (cold after an hour, or another model); `not measured yet` before that call. A host without `seat_fork` refuses
 (exit 8) until Dan's guarded host restart.
 
-**A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self --socket "[ap:JOB]"
-[--title T] [--no-wait] [--force]`, run by a Claude Manager (one background call with the job on stdin
-and `--title`/`--parent`, or the two-step `--socket … --no-wait` in the foreground of its own turn),
-forks that Manager's whole conversation — this turn's reading included, no cut, a full prompt-cache hit —
-into a top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and
-level, its stored system prompt and agent definitions) that reads `quick-worker/AGENTS.md`, does the job
-in its socket and writes `## Result` there; `wait`, `info`, `steer` and `resume` apply unchanged. The
+**A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self [--forklift]
+[--doorbell none|launch|program] --title T`, one background call by a Claude Manager, forks that
+Manager's whole conversation — this turn's reading included, no cut, a full prompt-cache hit — into a
+top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level,
+its stored system prompt and agent definitions) with no socket, whose job is the conversation and whose
+result is its final message; `wait`, `info`, `steer` and `oc.sh claude follow-up` apply unchanged. The
 Manager is found from the script's own environment (`CC_CONTEXT_EXECUTION_ID`, on its own host), never
 typed, and its `CC_CONTEXT_BINDING` proves the call to the host (`fork_self_binding`). Refused: a caller
-that is not a Manager (a fork never forks), a call the Manager's own main chain does not hold (one-call
-form: a Bash `tool_use` holding `--fork-self` and the exact job; two-step form: the newest step's
-unanswered call naming the socket; a `manager-quick` or native subagent shares its environment but writes
-its own transcript), a call that already made a fork (`fork_call`), a Manager past 55% of its window
-(`MANAGER_FORK_ROOM`: use a fresh quick worker instead), 8 live forks of that Manager already
-(`MAX_LIVE_MANAGER_FORKS`, counted inside the seat start lock), and a busy socket; then the quota guard
-and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · [ap:JOB] · …` (`--title` supplies the
-detail and skips the ~10 s socket-name read); labels `kind: fork`, `quick: true`, `forked_from`,
-`fork_source: manager`, `fork_point: call`, `manager_session`. A forklift's title is `Manager-Session-NNN
-▸ 🚜 forklift · [ap:JOB] · …` (label `forklift: true`); one-call forks also carry `fork_call` (the
-creating Bash `tool_use` id) and `fork_mode`. Its first message says it is a FORK, no longer the Manager,
-that the call above created it (shown interrupted, or stopped in its copy) and must never run again, and
-that its socket is its job and the quick worker's `AGENTS.md` its rules. A host without `manager_fork`
-refuses (exit 8).
+that is not a Manager (a fork never forks), a call the Manager's own main chain does not hold (a Bash
+`tool_use` holding `--fork-self` and exactly this `--title`; a `manager-quick` or native subagent shares
+its environment but writes its own transcript), a call that already made a fork (`fork_call`), a
+Manager past 55% of its window (`MANAGER_FORK_ROOM`: use a fresh quick worker instead), 8 live forks of
+that Manager already (`MAX_LIVE_MANAGER_FORKS`, counted inside the seat start lock); then the quota
+guard and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · T` (a forklift's
+`Manager-Session-NNN ▸ 🚜 forklift · T`, label `forklift: true`); labels `kind: fork`, `quick: true`,
+`forked_from`, `fork_source: manager`, `fork_point: call`, `manager_session`, `fork_call` (the creating
+Bash `tool_use` id), `fork_mode`. Its first message says it is a FORK, no longer the Manager, that the
+call above created it (shown interrupted, or stopped in its copy) and must never run again, that its
+job is what was asked just before that call, and that the quick worker's `AGENTS.md` is its working
+rules. A host without `manager_fork` refuses (exit 8).
 
 **Fresh seats (`oc_seat dispatch`).** Inside a program every worker is a top-level session started
 by a script, never a subagent (Dan's ruling). `oc_seat dispatch --agent ‹cast agent› --socket

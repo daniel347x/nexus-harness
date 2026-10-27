@@ -362,39 +362,35 @@ as `--parent-seat`. Work that must outlive the conversation goes through the scr
 
 **A job that rests on this conversation: fork it.** For work that must carry the Manager's whole
 conversation so far — its reading this turn included — the Manager forks itself with one background call
-(Bash `run_in_background: true`, `timeout: 3600000`), the job on stdin:
+(Bash `run_in_background: true`, `timeout: 3600000`):
 
 ```sh
-bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift [--doorbell launch]] --title "‹what›" --parent "‹session Dock›" <<'FORK_JOB'
-‹the job›
-FORK_JOB
+bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|launch|program] --title "‹what›"
 ```
 
-The script finds the Manager from its own environment (`CC_CONTEXT_EXECUTION_ID`; its
-`CC_CONTEXT_BINDING` proves the call to the host). It finds the call in the Manager's own main-chain
-transcript by its `--fork-self` and exact job text (`manager_fork_call`), so no id is typed, and a
-`manager-quick` or native subagent, whose calls live in its own sidechain file, is refused. The job is
-the heredoc's whole body: it never holds a line that is exactly `FORK_JOB` (to quote the call form inside
-a job, use another delimiter); such a call is refused, but bash still runs the rest of that job as
-commands. It captures the socket (`🍴 QUICK · ‹what›` or `🚜 FORKLIFT · ‹what›` under `--parent`) and
-forks: an ordinary top-level `cc-…` worker holding the whole conversation (no cut, a full prompt-cache
-hit), role worker in the Manager's cwd at its model and level, with its stored system prompt and agent
-definitions; it reads `quick-worker/AGENTS.md`, does the job in its socket and writes `## Result` there.
-The call is its doorbell. Its start (the proof, the capture, the ready wait, the first message; normally
-about 15 s) runs before it waits, inside the background task's 1 h ceiling, and only the Manager's own
-process ending (a guarded restart, a crash) stops it unheard, as it stops every waiter today; the fork
-still lands its Result. A quick fork worker's rings when it finishes. A forklift's (a fork that prepares
-and launches one program) rings when its quick program's Conductor stops, once when its full program is
-running, or at once if it ends without one; the Conductor is the one whose `launched_by` label names the
-forklift. Exit 2 prints the re-arm (`oc.sh seat wait cc-…` or `--forklift cc-…`). Refused with `Nothing
-started`: a caller that is not a Manager (a fork never forks), a call the transcript does not hold, a
-Manager past 55% of its window, 8 live forks of the same Manager (counted under the seat start lock), a
-call that already made a fork; then the quota guard and seat cap. Run in the foreground by mistake, it
-forks and returns with a warning instead of waiting. The two-step form remains: capture the socket, then
-`oc.sh seat quick --fork-self --socket "[ap:JOB]" --title "‹what›" --no-wait` in the foreground of the
-turn (the newest step's unanswered call is the proof), and a background `oc.sh seat wait cc-… --max 3000`
-(for a forklift's job: `--title "🚜 forklift · ‹what›"`, and `oc.sh seat wait --forklift cc-… --max 3000`
-instead, which watches its program as the one call does). `--fork-from` remains OpenCode-only.
+Nothing else goes in: no job text, no socket, no id. The fork is the conversation, so its job is what
+was asked just before the call; its first message (`manager_fork_prompt`) says it is the fork, no longer
+the Manager, and to proceed. The script finds the Manager from its own environment
+(`CC_CONTEXT_EXECUTION_ID`; its `CC_CONTEXT_BINDING` proves the call to the host), and finds its own call
+in the Manager's main-chain transcript by `--fork-self` and its exact `--title` (`manager_fork_call`), so
+a `manager-quick` or native subagent, whose calls live in its own sidechain file, is refused. The fork
+is an ordinary top-level `cc-…` worker holding the whole conversation (no cut, a full prompt-cache hit),
+role worker in the Manager's cwd at its model and level, with its stored system prompt and agent
+definitions; it works by `quick-worker/AGENTS.md` and ends with its result as its final message. The call
+is its doorbell. Its start (the proof, the ready wait, the first message; normally under 10 s) runs
+before it waits, inside the background task's 1 h ceiling, and only the Manager's own process ending (a
+guarded restart, a crash) stops it unheard, as it stops every waiter today; the fork runs on, and
+`oc.sh seat info cc-… --tail 20000` reads its result. A quick fork worker's rings when it finishes,
+printing its final message whole (up to 20,000 characters). A forklift's (a fork that prepares and
+launches one program) rings once, when it is done: with its program's launch line, or at once (exit 4)
+if it launched nothing; with `--doorbell program` it then waits on its quick program's Conductor, the
+one whose `launched_by` label names the forklift, and rings when it stops. `--doorbell none` rings
+nothing. Exit 2 prints the re-arm (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`). Refused with
+`Nothing started`: a caller that is not a Manager (a fork never forks), a call the transcript does not
+hold, a Manager past 55% of its window, 8 live forks of the same Manager (counted under the seat start
+lock), a call that already made a fork, `--socket` (there is no socket form); then the quota guard and
+seat cap. Run in the foreground by mistake, it forks and returns with a warning instead of waiting.
+`--fork-from` remains OpenCode-only.
 
 Native task completion is the doorbell; then read the socket's `## Result` and judge actual
 postconditions. Do not launch a foreground waiting Agent or poll in a foreground Bash loop just
