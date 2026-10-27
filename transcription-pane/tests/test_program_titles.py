@@ -57,7 +57,7 @@ class Titles(unittest.TestCase):
         release.set(); settled(cache)
         self.assertEqual(len(calls), 1)
         family, verb, params, timeout = calls[0]
-        self.assertEqual((family, verb, timeout), ('glimpse', 'estate', 8))
+        self.assertEqual((family, verb, timeout), ('glimpse', 'estate', 120))
         self.assertEqual(json.loads(params['handle']), [{'node': '[ap:AAAAAA]'}, {'node': '[ap:BBBBBB]'}])
         self.assertTrue(params['headings_only'])
         self.assertEqual(cache.attach(cc)['programTitles'], {'AAAAAA': FULL})

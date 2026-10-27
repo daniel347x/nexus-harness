@@ -87,7 +87,7 @@ class ProgramTitles:
                     return
                 cores, self.pending = self.pending, set()
             try:
-                markdown = self.client_factory(timeout=8).call("glimpse", "estate", {
+                markdown = self.client_factory(timeout=120).call("glimpse", "estate", {
                     "handle": json.dumps([{"node": "[ap:" + core + "]"} for core in sorted(cores)]),
                     "headings_only": True, "as_markdown": True})
                 names = read_titles(markdown, cores)
