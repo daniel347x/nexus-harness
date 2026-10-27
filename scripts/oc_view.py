@@ -121,6 +121,7 @@ from oc_client import (  # noqa: E402  — the one OpenCode client
 from oc_binding import row_session_id  # noqa: E402  — a registry row's binding, OpenCode or Claude (D4)
 from oc_claude_view import is_claude_id, phase_note  # noqa: E402  — Claude Code sessions in OpenCode's shapes
 from oc_claude_view import messages as claude_messages  # noqa: E402
+from oc_ledger import counts as ledger_counts  # noqa: E402  — the one Ledger reader, shared with `session ledgers`
 
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 RULE = "=" * 96
@@ -465,24 +466,6 @@ async def newest_tagged(wf: Workflowy, program: str, tag: str, n: int, want: str
     return [html.unescape(o) for o in out]
 
 
-def ledger_open_count(note: str) -> tuple[int, int]:
-    """(items, still-open items): table rows `| L-n |` (or CF-n) with no line of their own in `## Curation`,
-    the held ones counted as open (a hold is a written fate, but still waiting)."""
-    ids = re.findall(r"^\|\s*((?:L|CF)-\d+)\s*\|", note, flags=re.M)
-    cur = note.split("## Curation", 1)[1] if "## Curation" in note else ""
-    fated: dict[str, str] = {}
-    for m in re.finditer(r"^-\s*((?:L|CF)-\d+.*)$", cur, flags=re.M):
-        head, _, rest = m.group(1).partition("·")
-        rest = rest.lower()
-        # any written fate counts (older Ledgers say 'closed at curation', 'resolved'); one line may name several items
-        # ('CF-01, CF-03 · curated · …'); the LAST line for an item wins
-        fate = "hold" if re.search(r"·\s*hold\b", "·" + rest) else ("re-opened" if "re-opened" in rest else "fated")
-        for item in re.findall(r"(?:L|CF)-\d+", head):
-            fated[item] = fate
-    still = [i for i in dict.fromkeys(ids) if fated.get(i) in (None, "hold", "re-opened")]
-    return len(dict.fromkeys(ids)), len(still)
-
-
 def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[list[str], int]:
     """Recent text-message first lines, oldest first; optional first purpose line stays within n, never duplicated."""
     msgs = history(sid)
@@ -576,9 +559,9 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
                 led = next((k for k in kids if "ledger" in (k.get("name") or "").lower()), None)
                 if led:
                     _, led_note = await wf.read_note(led["uuid"])
-                    total, still = ledger_open_count(led_note)
+                    total, held, need = ledger_counts(led_note)
                     info["pointers"].append(f"Ledger {_handle_of(led['uuid'][:8], led.get('name') or '')}: "
-                                            f"{total} items, {still} still open (no fate yet, or on hold)")
+                                            f"{total} items, {held} held, {need} need a fate")
         except Exception as e:  # noqa: BLE001
             info["state_lines"].append(f"ConductorState: lookup failed ({str(e)[:120]})")
         if compact and pointers:
