@@ -676,7 +676,7 @@ async def guard_sub_sessions(nnn: str, *, wf: Workflowy | None = None) -> None:
 #   id=oc-common@WorkflowyHTTP,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Stdlib Streamable-HTTP MCP client for short Ledger commands: one initialized connection/session, JSON or SSE replies, no SDK/server imports and never a retry of a tool call. Other Workflowy callers retain their existing client.,
+#   comment=Stdlib Streamable-HTTP MCP client for short Ledger commands: one initialized connection/session, JSON or SSE replies, no SDK/server imports and never a retry of a tool call. Cancelled waiters leave in-flight framing owned until it drains. Other Workflowy callers retain their existing client.,
 # ]
 class WorkflowyHTTP(Workflowy):
     """The Workflowy call interface without importing FastMCP's server stack on every short command.
@@ -690,6 +690,7 @@ class WorkflowyHTTP(Workflowy):
         self._headers = {**self._auth_headers, "Content-Type": "application/json",
                          "Accept": "application/json, text/event-stream"}
         self._lock = asyncio.Lock()
+        self._pending = set()
 
     async def __aenter__(self):
         import http.client
@@ -738,12 +739,23 @@ class WorkflowyHTTP(Workflowy):
         raise RuntimeError("Workflowy MCP response ended without the request's reply; not retried")
 
     async def _rpc(self, method, params, notification=False):
-        async with self._lock:
-            body = {"jsonrpc": "2.0", "method": method, "params": params}
-            if not notification:
-                self._request_id += 1
-                body["id"] = self._request_id
-            return await asyncio.to_thread(self._post, body)
+        async def send():
+            async with self._lock:
+                body = {"jsonrpc": "2.0", "method": method, "params": params}
+                if not notification:
+                    self._request_id += 1
+                    body["id"] = self._request_id
+                return await asyncio.to_thread(self._post, body)
+        # wait_for (the 20s stamp check) may cancel its waiter, but cannot stop a socket-reading thread.
+        # Keep that transaction and lock alive so a later append cannot corrupt its response framing.
+        task = asyncio.create_task(send())
+        self._pending.add(task)
+        def done(future):
+            self._pending.discard(future)
+            if not future.cancelled():
+                future.exception()  # retrieve failures even when the original waiter timed out
+        task.add_done_callback(done)
+        return await asyncio.shield(task)
 
     async def call(self, family, verb, params=None):
         self.calls += 1
@@ -754,6 +766,8 @@ class WorkflowyHTTP(Workflowy):
         return "\n".join(c["text"] for c in result.get("content", []) if c.get("type") == "text")
 
     async def __aexit__(self, *exc):
+        if self._pending:
+            await asyncio.gather(*self._pending, return_exceptions=True)
         def close():
             try:
                 if "Mcp-Session-Id" in self._headers:

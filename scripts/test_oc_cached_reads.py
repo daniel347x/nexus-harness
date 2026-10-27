@@ -163,3 +163,36 @@ def test_http_client_never_retries_a_failed_or_lost_write_reply(monkeypatch, rep
         asyncio.run(run())
     assert sum(r[2] is not None and r[2]["method"] == "tools/call" for r in conn.requests) == 1
     assert conn.closed
+
+
+def test_timed_out_read_keeps_framing_owned_until_a_later_write_can_use_the_connection(monkeypatch):
+    import threading
+    reply = lambda n, text: Response(json.dumps({"jsonrpc": "2.0", "id": n,
+                                                "result": {"content": [{"type": "text", "text": text}]}}))
+    wf, conn = http_client(monkeypatch, initialized() + [reply(2, "slow read"), reply(3, "write ack"), Response(status=204)])
+    release = threading.Event()
+    original = wf._post
+
+    async def run():
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        def delayed(body):
+            if body.get("method") == "tools/call" and body["params"]["arguments"]["verb"] == "scry":
+                loop.call_soon_threadsafe(started.set)
+                release.wait(2)
+            return original(body)
+        wf._post = delayed
+        async with wf:
+            read = asyncio.create_task(wf.call("node", "scry"))
+            await started.wait()
+            read.cancel()
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await read
+                assert wf._lock.locked()
+                write = asyncio.create_task(wf.call("node", "append_note"))
+            finally:
+                release.set()
+            assert await write == "write ack"
+    asyncio.run(run())
+    assert len(conn.requests) == 5 and conn.closed
