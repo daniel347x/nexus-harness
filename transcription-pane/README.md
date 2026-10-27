@@ -72,7 +72,14 @@ marked between. A line under the newest message says what is pending: *Loading o
 for an older read, *Loading newer messages …* only for rows ahead (never metadata-only paging),
 or *Still loading. Feel free to send messages while the load completes.* for a writable Manager's first
 page/indexing wait (*Still loading …* for view-only history), with the known MB source progress.
-Transient failures during that wait stay calm, with the actual retry delay. Otherwise it reads
+Transient failures during that wait stay calm, with the actual retry delay. **A slow or failed read never
+blanks the rows on screen (U1.1):** a read still unanswered after 4 s, or one that timed out or failed
+without a refusal (a 5xx, the 12 s observer deadline, the network), reads *Catching up … the rows on screen
+stay; newer messages follow by themselves.* (plus *Feel free to send messages meanwhile.* for a writable
+Manager), retries on the usual backoff and clears itself with the next good read; the detail status line
+keeps its T5.6 wording. The phone's `/m` chat keeps the same rule with *Catching up … the messages on screen
+stay; newer ones follow by themselves.*, and its resync (void handles, `stale-epoch`) keeps the messages on
+screen until the same conversation's fresh first page arrives, instead of clearing them first. Otherwise it reads
 *Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
 reads *Paused · newer below*), *Later history is not indexed* (native transcripts only), or **⚠ Not updating since ‹time›: ‹reason›**
 with Reconnect; a view that stopped updating shows **Not updating** on the toggle (never a lit Following)
@@ -93,7 +100,9 @@ nothing is lost or doubled, Following and the reading position stay as they were
 *Reconnecting … the rows on screen stay.* (the toggle reads *Following · reconnecting*, also while the restarted server rebuilds its index). Rows that do not match
 (new code built them differently) fall back to the full Reconnect reload with a neutral notice. The orange
 **⚠ Not updating …** line appears only when re-acquiring really fails (the conversation is no longer listed,
-or about 30 s of failures); it keeps retrying by itself and clears on success. "Load earlier" reaches back by
+or about 30 s of refused reads); a resync whose reads are only slow or unanswered (a slow host's
+read deadline included) stays *Reconnecting …* however long it
+takes, never ⚠. It keeps retrying by itself and clears on success. "Load earlier" reaches back by
 position once the old checkpoints are gone.
 Selecting text in the conversation pauses it visibly (**Paused · text selected**); clearing the
 selection or leaving the conversation frame resumes it (a selection used to hold the view
@@ -596,6 +605,20 @@ unique append may update earlier tool status/counts through reader-owned
 
 Viewport limits: 200 whole events / 16 MiB view accounting, 256 page checkpoints,
 pages ≤8 MiB/100 events, 12 s read deadline, no overlapping reads, 3–15 s transient backoff.
+When host health advertises `raw_frames`, page bodies, changed/late-label rows, child activity,
+Refine context and selected tool snapshots prefetch whole raw frames in byte-bounded batches
+(≤4 MiB per host call, with continuations until every requested frame is considered). The same
+renderer/parser and exact raw hash witnesses still read every body; nothing is cropped and whole
+Refine context is unchanged. Bytes live only for this reader operation. An older host is never sent
+the verb; a refusal, skipped large frame or incomplete hint uses the existing paged per-frame `raw`
+path, so the pane works before the host's next guarded restart too.
+A read deadline returns 502 `read-failure` (*pane host read deadline; native execution untouched*):
+it publishes nothing, discards no stored row set and never starts replay from event zero. Last-good
+history stays on screen with the quiet catching-up line; the next poll tries stored rows again.
+Only a genuine rows availability/integrity failure keeps the one replay retry with a renewed
+observer budget. Neither path changes native execution or Refine's frozen-prose checks.
+History and Send/state still share the facade lock: batching shortens a history hold, not a
+separate Send lane. A sufficiently slow/large history read can still delay a queued action.
 The sidebar reads at most 1024 inventory pages per refresh.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
@@ -688,6 +711,12 @@ handling; no cross-origin OPTIONS grant; no-store):
   host target reads may additionally pin `leafRef`+`fileEpoch` for frozen Refine context; explicit
   leaves, separate trace labels, chronological supported prose and bounded call
   summaries, with server/reader-owned `targetInfo`.
+- `GET /api/claude/target` — a host target's **authority without its history**: `targetRef`, or
+  `sessionRef`+`scopeRef` (main only; the answer mints the live or archived target ref the fresh state
+  proves). One exact host `state` read, never a page of rows: `status:"authority"` and a `targetInfo`
+  with the same identity, role, capabilities, lifecycle and refs as a history read's, its `leafRef`,
+  `fileEpoch`, `leafUuid` and `contextIdentity` null. A handle the host facade does not own answers 409
+  `history-target`, and the editor validates that native target through `GET /api/claude/events` as before.
 - `GET /api/claude/context` — `targetRef` plus required integer `targetRevision`,
   optional `historyMode=whole|budgeted` and `budgetBytes`. Refine explicitly requests
   `whole` by default: every eligible main-path prose turn, without a byte crop.
@@ -913,7 +942,12 @@ started before the steer refuses it in plain words until its guarded restart. `p
 Host Send binds to the registered **executionId + generation, role and current
 capabilities**, not a selection-time history leaf. New records and per-block
 partial→final replacements cannot invalidate it; incomplete/bounded history may
-block Refine, not session Send authority. After pane reconstruction, handle expiry, transient
+block Refine, not session Send authority. **Selecting a Manager never reads its history:** the
+editor validates the target (and the reconnect, reselect and New Manager adoption paths validate their
+row) through `GET /api/claude/target`, one host `state` read, independent of completing the conversation
+history (a read already holding the shared facade lock can still delay it). Refine's frozen pin is unchanged: its context
+read mints `leafRef`/`fileEpoch`/`contextIdentity`, and its pinned re-checks read the history with them
+(`_frozen_changes` still refuses a rewritten message). After pane reconstruction, handle expiry, transient
 validation errors or a generation change, the same registered execution is automatically
 rediscovered and validated; frozen work is cancelled and drafts/old receipts are retained.
 A selection during initialization is polled until writable. An ended or **sleeping** Manager

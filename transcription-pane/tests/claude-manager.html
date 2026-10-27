@@ -51,7 +51,7 @@
           {label:'five-hour',percent:work?72:41,resets_at:now+3600},{label:'weekly',percent:work?81:45,resets_at:now+172800},
           {label:'Fable weekly',percent:work?63:40,resets_at:now+259200}]}});
       }
-      if(path==='/api/claude/events')return response(env({...t,targetInfo:t,status:'complete',events:[],branches:[],diagnostics:[]}));
+      if(path==='/api/claude/events' || path==='/api/claude/target')return response(env({...t,targetInfo:t,status:'complete',events:[],branches:[],diagnostics:[]}));
       if(path==='/api/claude/context')return response(env({...t,targetRevision:Number(q.get('targetRevision')),text:inert.context,bytes:new TextEncoder().encode(inert.context).length,turns:2,users:1,readAt:Date.now(),status:'stored'}));
       if(path==='/api/claude/state')return response({...identity(t),liveState:live()});
       if(path==='/api/claude/reconnect'){

@@ -6,6 +6,7 @@ an ended registered Manager keeps a read-only archived authority for Refine and 
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ import struct
 import time
 import uuid
 from functools import wraps
+from itertools import islice
 from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -77,11 +79,11 @@ def canonical_uuid(value):
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only fixed local host IPC with a shared observer budget; whitelist forbids execution/control calls and disconnect never changes native work.,
+#   comment=Read-only fixed local host IPC, including bounded whole-frame batches, with a shared observer budget; whitelist forbids execution/control calls and disconnect never changes native work.,
 # ]
 class PaneHostClient:
-    """Bounded *reader* IPC; deadlines disconnect only this reader, never the CLI."""
-    METHODS = frozenset(('list', 'state', 'replay', 'raw', 'receipt', 'control_receipt', 'incident',
+    """Bounded read-only IPC, raw batches included; a deadline disconnects only this reader, never the CLI."""
+    METHODS = frozenset(('list', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt', 'incident',
                          'health', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'))
 
     def call(self, method, **params):
@@ -234,7 +236,7 @@ class StoredScope:
 
 
 def reader_operation(fn):
-    """Share nested budgets; rows failures/deadlines get one replay retry, then publish by operation."""
+    """Share read-local budgets/frames; only real rows failures retry, deadlines neither discard nor publish."""
     @wraps(fn)
     def bounded(self, *args, **kwargs):
         with self.lock:
@@ -244,6 +246,7 @@ def reader_operation(fn):
             if depth == 0:
                 self._row_reads, self._rows_failed = {}, set()
                 self._row_origins = {}
+                self._frames, self._host_methods = {}, None
             if previous is None:
                 self._deadline = time.monotonic() + 12
             try:
@@ -254,20 +257,21 @@ def reader_operation(fn):
                 except (RowsUnavailable, TimeoutError, ReaderError) as error:
                     if depth != 0:
                         raise
-                    if isinstance(error, RowsUnavailable):
-                        executions = (error.execution,)
-                    elif (isinstance(error, TimeoutError) or isinstance(error.__cause__, TimeoutError) or
-                          (isinstance(error, ReaderError) and error.code == 502 and
-                           error.status == 'read-failure' and
-                           str(error) == 'pane host read deadline; native execution untouched')):
-                        # _call preserves its existing envelope and chains TimeoutError as the cause.
-                        executions = tuple(ex for ex, idx in self._row_reads.items() if idx is not None)
-                        if not executions:
-                            raise
-                    else:
+                    cause = error
+                    while cause is not None:
+                        if (isinstance(cause, TimeoutError) or
+                                (isinstance(cause, ReaderError) and cause.code == 502 and
+                                 cause.status == 'read-failure' and
+                                 str(cause) == 'pane host read deadline; native execution untouched')):
+                            # _row_set/_row_reply may wrap _call's chained TimeoutError in
+                            # RowsUnavailable. Time says nothing about projection integrity:
+                            # publish nothing, keep every retained index and try rows next poll.
+                            raise ReaderError(502, 'read-failure',
+                                'pane host read deadline; native execution untouched') from error
+                        cause = cause.__cause__
+                    if not isinstance(error, RowsUnavailable):
                         raise
-                    for execution in executions:
-                        self._discard_rows(execution)
+                    self._discard_rows(error.execution)
                     # Re-arm the existing observer budget for replay, never shorten an
                     # outer budget (the offline comparison tool supplies infinity).
                     self._deadline = max(self._deadline, time.monotonic() + 12)
@@ -282,6 +286,8 @@ def reader_operation(fn):
                     self._row_reads.clear()
                     self._rows_failed.clear()
                     self._row_origins.clear()
+                    self._frames.clear()
+                    self._host_methods = None
                 self._deadline = previous
                 self._read_depth = depth
     return bounded
@@ -742,12 +748,14 @@ class ClaudeFacade:
             summary['reconnectBlockers'] = blocked  # decided on the full record, not this summary
         return summary
 
-    def _host_list(self):
+    def _host_list(self, live=False):
         """The host's records in its summary mode (no launch argv, tool lists or result copies).
 
         A host that predates the mode ignores the parameter and answers full records; every
-        field the pane reads is in both."""
-        records = self._call('list', summary=True)
+        field the pane reads is in both. `live` asks the host for its nonterminal records only
+        (the 3-second live poll); a host without that mode ignores it and the caller still
+        re-filters terminal records itself."""
+        records = self._call('list', summary=True, **({'live': True} if live else {}))
         if not isinstance(records, list):
             raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
         return records
@@ -756,7 +764,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Snapshot inventory: current work and launch ancestors lead host pages; live mode filters terminal records before paging. Host-store/live reads never enter native history or hide an outage. Explicit unfiltered scans retain mirror proofs; Manager mode still filters exact registry roles and all cursor modes stay bound.,
+    #   comment=Snapshot inventory: current work and launch ancestors lead host pages; live mode asks the host for live records (an older host ignores it) and still filters terminal records itself before paging. Host-store/live reads never enter native history or hide an outage. Explicit unfiltered scans retain mirror proofs; Manager mode still filters exact registry roles and all cursor modes stay bound.,
     # ]
     @reader_operation
     def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False):
@@ -799,8 +807,9 @@ class ClaudeFacade:
                     # the 10-second sidebar refresh) keeps paging its own. The snapshot LRU in
                     # _inventory_cursor bounds the retained host state.
                     try:
-                        records = self._host_list()
+                        records = self._host_list(live=live)
                         if live:
+                            # The host's own live mode is a superset of this; the pane's rule decides.
                             records = [r for r in records if not self._ended(r)]
                         try:
                             health = self._call('health')
@@ -1037,18 +1046,20 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._row_set,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Stages fresh complete metadata per execution for this read; only a successful rows-served response may publish its own execution so sibling probes and downstream failures preserve replay progress.,
+    #   comment=One health capability read per outer operation stages fresh complete metadata per execution; only a successful rows-served response may publish its execution so sibling probes and downstream failures preserve replay progress.,
     # ]
     def _row_set(self, execution):
+        """Stage complete row metadata, sharing this operation's one health capability answer."""
         if execution in self._rows_failed:
             return None
         reads = self._row_reads
         if execution not in reads:
             reads[execution] = None
             try:
-                health = self._call('health')
+                if self._host_methods is None:
+                    self._host_methods = frozenset(self._call('health').get('implemented', []))
                 methods = ('rows', 'rows_changed', 'row_witnesses', 'row_diagnostics')
-                if not all(m in health.get('implemented', []) for m in methods):
+                if not all(m in self._host_methods for m in methods):
                     return None
                 head = self._call('rows', execution_id=execution, limit=PAGE_EVENTS)
                 if head.get('status') != 'complete' or not head.get('epoch') or 'agent_info' not in head:
@@ -1458,10 +1469,76 @@ class ClaudeFacade:
         if idx.status == 'indexing':
             raise ReaderError(409, 'indexing', 'host durable index is still catching up; retry in a moment')
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._prefetch,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Optional read-local whole-frame prefetch under the existing deadline: health opts in once per outer read, remaining is drained without a history cutoff, and skips/refusals/incomplete bytes fall back to the same witnessed per-frame reader.,
+    # ]
+    def _prefetch(self, cursors, cache):
+        """Hint the ONE renderer with complete requested bytes; raw/hash witnesses still decide every body."""
+        if 'raw_frames' not in (self.__dict__.get('_host_methods') or ()):
+            return
+        frames = self._frames
+        pending = list(dict.fromkeys(c for c in cursors if c not in cache and c not in frames))
+        while pending:
+            try:
+                page = self._call('raw_frames', cursors=pending, budget=4*1024*1024)
+            except ReaderError as error:
+                if isinstance(error.__cause__, TimeoutError):
+                    raise  # not a capability refusal: the existing observer budget was spent
+                self._host_methods = self._host_methods - {'raw_frames'}
+                return  # an older/refusing host uses exactly the ordinary raw path
+            if not isinstance(page, dict) or not isinstance(page.get('frames'), dict):
+                return
+            for cursor in pending:
+                frame = page['frames'].get(cursor)
+                if not isinstance(frame, dict) or type(frame.get('total')) is not int or not 0 <= frame['total'] <= SOURCE_LIMIT:
+                    continue
+                try:
+                    raw = base64.b64decode(frame['base64'], validate=True)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if len(raw) == frame['total']:
+                    frames[cursor] = raw
+            remaining = page.get('remaining')
+            if not isinstance(remaining, list):
+                return
+            remaining = {c for c in remaining if isinstance(c, str)}
+            rest = [c for c in pending if c in remaining and c not in frames]
+            if len(rest) >= len(pending):
+                return  # a non-progressing hint cannot replace raw's existing gap/error checks
+            pending = rest
+
+    def _prefetched(self, rows, cache, *, thinking=False, eligible=None, row_key=None):
+        """Incremental lookahead for body hints, not another renderer or a limit on rows returned.
+
+        A window is at most the existing page's row count; whole context/changed-row walks
+        keep taking windows. Eligibility affects only the hint, never the yielded rows.
+        """
+        source = iter(rows)
+        while True:
+            if 'raw_frames' not in (self.__dict__.get('_host_methods') or ()):
+                yield from source
+                return
+            batch = list(islice(source, PAGE_EVENTS))
+            if not batch:
+                return
+            selected = map(row_key, batch) if row_key else batch
+            self._prefetch((cursor for row in selected if eligible is None or eligible(row)
+                            for cursor in self._row_frames(row, ownership=False, thinking=thinking)), cache)
+            yield from batch
+
     def _raw(self, cursor, cache):
+        """Parse through read_frame's existing in-hand/raw paths; release hinted bytes after this parse."""
         if cursor in cache:
             return cache[cursor]
-        value = read_frame(cursor, PaneReplaySource(self))
+        frames = self.__dict__.get('_frames')
+        try:
+            value = read_frame(cursor, PaneReplaySource(self), frames)
+        finally:
+            if frames is not None:
+                frames.pop(cursor, None)
         # Request-local only, bounded combined bodies. Repeated 40 blocks reuse one frame.
         total = len(value[0].encode())
         if sum(len(v[0].encode()) for v in cache.values()) + total <= SOURCE_LIMIT:
@@ -1533,12 +1610,38 @@ class ClaudeFacade:
             self.indexes.pop(old)
 
     @staticmethod
-    def _row_frames(row):
-        """Every durable frame cursor a row's content came from (its origin, finals, stream parts)."""
-        frames = {row['origin'], row.get('frame')}
-        frames.update(b.get('frame') for b in row['final_blocks'].values())
-        frames.update(part[0] for part in row['text_parts'])
-        frames.update(c.get('frame') for c in row['calls'])
+    def _row_frames(row, *, ownership=True, thinking=False, call=None):
+        """The one frame lister: ownership witnesses (default), rendered prose/thinking, or one snapshot's call.
+
+        Body hints exclude tool input/result witnesses the event renderer never opens;
+        snapshot hints include only the selected input's final/partial frames and its joined output.
+        """
+        if call is not None:
+            frames = set(call['partial']) if call['input_path'] == 'stream' else {call.get('frame')}
+            _, output = join_status(call)
+            if output:
+                frames.add(output['frame'])
+        elif ownership:
+            frames = {row['origin'], row.get('frame')}
+            frames.update(b.get('frame') for b in row['final_blocks'].values())
+            frames.update(part[0] for part in row['text_parts'])
+            frames.update(c.get('frame') for c in row['calls'])
+        else:
+            frames = set()
+            if row['kind'] in ('task', 'result') or (0 < row['prose_bytes'] <= BODY_LIMIT and row['frame'] and not row['stream_types']):
+                frames.add(row.get('frame'))
+            elif 0 < row['prose_bytes'] <= BODY_LIMIT:
+                frames.update(b['frame'] for b in row['final_blocks'].values() if b['type'] == 'text')
+                frames.update(part[0] for part in row['text_parts'])
+        if thinking:
+            prose_bytes = row['prose_bytes'] if row['prose_bytes'] <= BODY_LIMIT else 0
+            remaining = max(0, BODY_LIMIT - prose_bytes)
+            for number, summary in sorted(row['thinking'].items()):
+                if summary['type'] == 'redacted_thinking' or not 0 < summary['bytes'] <= remaining:
+                    continue
+                final = row['final_blocks'].get(number)
+                frames.update([final['frame']] if final else (part[0] for part in summary['parts']))
+                remaining -= summary['bytes']
         frames.discard(None)
         return frames
 
@@ -1884,11 +1987,12 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Paging plus a session-authority target: only an unpinned stored tail opens newest-first, frozen paths start at zero unless addressed; rowsAhead separates pending rows from metadata and diagnostics gate Refine context never Send.,
+    #   comment=One witnessed renderer with optional raw-frame batches for pages and changed rows; only an unpinned stored tail opens newest-first, frozen paths start at zero unless addressed; rowsAhead separates pending rows from metadata and diagnostics gate Refine context never Send.,
     # ]
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
                targetRef=None, cursor=None, fromSeq=None):
+        """Render the same addressed page/deltas, optionally prefetching their raw body witnesses in batches."""
         ref = targetRef or sessionRef
         if ref not in self.handles:
             return self.history.events(sessionRef=sessionRef, scopeRef=scopeRef, leafRef=leafRef,
@@ -1985,7 +2089,10 @@ class ClaudeFacade:
                 # The live turn may have moved on since Refine read this path; only a message
                 # that read sent being rewritten refuses (its witness, kept by the context read).
                 frozen = (execution, epoch, scope, boundary, revision)
-                self._frozen_changes(changed, stored, boundary, revision, self.context_witness.get(frozen), {})
+                sent, frozen_cache = self.context_witness.get(frozen), {}
+                changed = self._prefetched(changed, frozen_cache, eligible=lambda r:
+                    r['body_changed'] > revision and (not stored or r['seq'] < boundary) and bool(sent and sent.get(r['origin'])))
+                self._frozen_changes(changed, stored, boundary, revision, sent, frozen_cache)
             tail_open = stored and fromSeq is None and not cursor and not leafRef
             if not cursor:
                 start = max(0, len(rows) - PAGE_EVENTS) if tail_open else min(fromSeq or 0, len(rows))
@@ -2002,6 +2109,8 @@ class ClaudeFacade:
             except (ReaderError, OSError):
                 turns = None
             numbers = range(len(rows) - 1, start - 1, -1) if tail_open else range(start, len(rows))
+            self._prefetch((c for n in numbers[:PAGE_EVENTS]
+                            for c in self._row_frames(rows[n], ownership=False, thinking=True)), cache)
             for number in numbers:
                 row = self._event(idx, rows[number], cache, turns)
                 size = len(json.dumps(row, ensure_ascii=False).encode())
@@ -2027,7 +2136,10 @@ class ClaudeFacade:
             if cursor:
                 changed = ((r['seq'], r) for r in self._rows_changes(idx, scope, old_revision)
                            if r['seq'] < min(start, len(rows))) if stored else enumerate(rows[:start])
-                for number, row in sorted(changed, key=lambda pair: pair[0]) if stored else changed:
+                changed = sorted(changed, key=lambda pair: pair[0]) if stored else changed
+                changed = self._prefetched(changed, cache, thinking=True, row_key=lambda pair: pair[1],
+                    eligible=lambda r: r['changed'] > old_revision and r['body_changed'] > old_revision)
+                for number, row in changed:
                     if row['changed'] <= old_revision:
                         continue
                     value = self._event(idx, row, cache, turns) if row['body_changed'] > old_revision else None
@@ -2106,25 +2218,30 @@ class ClaudeFacade:
     def _late_facts(self, idx, rows, start, scope, turns, cache, updates, used):
         """Re-send earlier rows whose transcript record (their thinking level) landed after they were sent.
 
-        A display-only replacement: no row revision moves, so frozen Refine paths are untouched."""
+        A display-only replacement with optional body prefetch: no row revision moves,
+        so frozen Refine paths are untouched."""
         if turns is None or not idx.facts_pending:
             return used
-        sent, positions = {u['recordRef'] for u in updates}, None
-        for origin in list(idx.facts_pending):
-            row = self._row_origin(idx, origin) if isinstance(idx, RowsIndex) else idx.by_origin.get(origin)
-            if row is None or row['scope'] != scope or row['uuid'] not in turns.entries:
-                if row is None or row['scope'] != scope:
+        sent = {u['recordRef'] for u in updates}
+        def candidates():
+            positions = None
+            for origin in list(idx.facts_pending):
+                row = self._row_origin(idx, origin) if isinstance(idx, RowsIndex) else idx.by_origin.get(origin)
+                if row is None or row['scope'] != scope or row['uuid'] not in turns.entries:
+                    if row is None or row['scope'] != scope:
+                        idx.facts_pending.pop(origin, None)
+                    continue
+                if isinstance(idx, RowsIndex):
+                    number = row['seq'] if row['seq'] < len(rows) else None
+                else:
+                    if positions is None:
+                        positions = {id(r): n for n, r in enumerate(rows)}
+                    number = positions.get(id(row))
+                if number is None or number >= start or self._record_ref(idx, row) in sent:
                     idx.facts_pending.pop(origin, None)
-                continue
-            if isinstance(idx, RowsIndex):
-                number = row['seq'] if row['seq'] < len(rows) else None
-            elif positions is None:
-                positions = {id(r): n for n, r in enumerate(rows)}
-            if not isinstance(idx, RowsIndex):
-                number = positions.get(id(row))
-            if number is None or number >= start or self._record_ref(idx, row) in sent:
-                idx.facts_pending.pop(origin, None)
-                continue
+                    continue
+                yield origin, number, row
+        for origin, number, row in self._prefetched(candidates(), cache, thinking=True, row_key=lambda item: item[2]):
             try:
                 value = self._event(idx, row, cache, turns)
             except ReaderError:
@@ -2147,7 +2264,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._subagent_activity,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Display-only child calls/text/tasks anchored within the selected main path; anchors reuse every row already fetched in this read and each missing origin is looked up at most once, including truncated views.,
+    #   comment=Display-only child calls/text/tasks through the same renderer and optional raw-body batches, anchored within the selected main path; anchors reuse fetched rows and each missing origin is looked up at most once, including truncated views.,
     # ]
     def _subagent_activity(self, idx, rows, start, end, mode, old_revision, continued, cache, budget=1024 * 1024):
         """Child rows interleaved with this page's main rows, as compact display entries.
@@ -2158,7 +2275,8 @@ class ClaudeFacade:
         in place. ``after`` names the preceding primary turn (Dan's message or an
         assistant row) so the browser groups per subagent between primary turns.
         Its stored origin is clamped to the latest anchor in this selected main
-        path at or before it; a truncated path never names an anchor outside it."""
+        path at or before it; a truncated path never names an anchor outside it.
+        Eligible child body frames use the same optional prefetch as main rows."""
         stored = isinstance(idx, RowsIndex)
         has_agents = not stored or any(s.startswith('agent:') for s in idx.counts)
         def boundary(number):
@@ -2176,6 +2294,10 @@ class ClaudeFacade:
         anchor_ordinals = [r['ordinal'] for r in anchors]
         entries = []
         children = self._rows_activity(idx, low, high, mode, old_revision, continued) if stored else idx.rows
+        children = self._prefetched(children, cache, eligible=lambda r:
+            r['scope'].startswith('agent:') and r['kind'] in ('task', 'assistant') and
+            (high is None or r['ordinal'] < high) and
+            (r['changed'] > old_revision if mode == 'delta' or (continued and r['ordinal'] <= low) else r['ordinal'] > low))
         for row in children:
             if not row['scope'].startswith('agent:'):
                 continue
@@ -2317,20 +2439,69 @@ class ClaudeFacade:
         if leaf and leaf[0] == 'leaf' and leaf[1][:3] == (execution, idx.epoch, 'main') and leaf[1][3] <= len(rows):
             boundary, revision = leaf[1][3], leaf[1][4]
         rows = rows[:boundary]
+        return envelope(**{**self._target_fields(ref, execution, generation, state, archived),
+            'sessionRef': result['sessionRef'], 'scopeRef': result['scopeRef'], 'leafRef': result['leafRef'],
+            'fileEpoch': idx.epoch, 'leafUuid': canonical_leaf(rows), 'status': idx.status,
+            'contextIdentity': self._ref('context', (execution, generation, idx.epoch, boundary, revision))})
+
+    def _target_fields(self, ref, execution, generation, state, archived):
+        """A host target's session authority, from its registry state alone (no history field)."""
         cwd = state.get('cwd')
         cwd = cwd if isinstance(cwd, str) and len(cwd.encode()) <= 4096 else 'unknown'
-        return envelope(targetRef=ref, storeRef=self.store_ref, sessionRef=result['sessionRef'],
-            scopeRef=result['scopeRef'], leafRef=result['leafRef'], fileEpoch=idx.epoch, scope='main',
-            uuid=execution[3:], leafUuid=canonical_leaf(rows),
-            title=self._label(state, execution), cwd=cwd,
+        return dict(targetRef=ref, storeRef=self.store_ref,
+            sessionRef=self._ref('session', (execution, generation)),
+            scopeRef=self._ref('scope', (execution, generation, 'main')), scope='main',
+            uuid=execution[3:], title=self._label(state, execution), cwd=cwd,
             source='host', role=state.get('role', 'unknown'), executionId=execution,
             generation=generation, state=state.get('state', 'unknown'), liveState=self._live_state(state),
-            capabilities=self._capabilities(state), status=idx.status, bindingRef=None,
+            capabilities=self._capabilities(state), bindingRef=None,
             authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle(state),
             successor=self._successor_for(state) if archived else None,
             reconnectBlocked=((self._reconnect_blockers(state) or [None])[0]
-                              if state.get('role') == 'Manager' and self._ended(state) else None),
-            contextIdentity=self._ref('context', (execution, generation, idx.epoch, boundary, revision)))
+                              if state.get('role') == 'Manager' and self._ended(state) else None))
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.target_authority,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Selection/Send authority from one exact host state read, never a history page: a targetRef keeps its live/archived kind, sessionRef+scopeRef mints the kind fresh state proves; history fields stay null and Refine's pin keeps its own pinned history read.,
+    # ]
+    @reader_operation
+    def target_authority(self, targetRef=None, sessionRef=None, scopeRef=None):
+        """A host target's authority without rendering its history.
+
+        The same exact execution, generation, role, capabilities and lifecycle that a history
+        read's targetInfo carries, from one host `state` read; leafRef, fileEpoch, leafUuid and
+        contextIdentity are null. Send and selection therefore never wait on a page of history,
+        while Refine's frozen pin is still minted and checked by the history reads (context, and
+        events with leafRef+fileEpoch). A handle the facade does not own is a native history
+        target: its own history read validates it, as before."""
+        if targetRef is not None and (sessionRef is not None or scopeRef is not None):
+            raise ReaderError(400, 'schema', 'mixed addressing forms')
+        if targetRef is None and (sessionRef is None or scopeRef is None):
+            raise ReaderError(400, 'schema', 'targetRef, or sessionRef with scopeRef, required')
+        if (targetRef if targetRef is not None else sessionRef) not in self.handles:
+            raise ReaderError(409, 'history-target', 'not a host session handle; its history read validates it')
+        with self.lock:
+            if targetRef is not None:
+                kind, (execution, generation) = self._get_target(targetRef)
+                archived = kind == 'archive'
+                state = self._authority_state(execution, generation, archived)
+            else:
+                execution, generation = self._get_live(sessionRef, 'session')
+                ex, gen, scope = self._get_live(scopeRef, 'scope')
+                if (ex, gen) != (execution, generation):
+                    raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
+                if scope != 'main':
+                    raise ReaderError(400, 'schema', 'only the main conversation can be targeted')
+                state = self._state(execution, generation)
+                archived = self._ended(state)
+                targetRef = self._ref('archive' if archived else 'target', (execution, generation))
+            info = envelope(**self._target_fields(targetRef, execution, generation, state, archived),
+                            leafRef=None, fileEpoch=None, leafUuid=None, contextIdentity=None, status='authority')
+            return envelope(targetRef=targetRef, sessionRef=info['sessionRef'], scopeRef=info['scopeRef'],
+                            status='authority', source='host', role=info['role'], executionId=execution,
+                            generation=generation, liveState=info['liveState'], targetInfo=info)
 
     def _manager_identity(self, targetRef, executionId, generation, *, recovery=False, mutation=False):
         if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
@@ -2608,10 +2779,11 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Exact-generation Refine history over host replay or durable rows: the historical byte-budgeted tail or every eligible main block uncropped, with one UTF-16 end boundary per block; a live turn moving on during the read is tolerated (_frozen_changes) and the prose each row sent is remembered for the pinned re-check; Read Aloud's `before` (a row UUID) keeps only the rows before it; native targets delegate unchanged.,
+    #   comment=Exact-generation Refine history with optional raw-body batches: the historical byte-budgeted tail or every eligible main block uncropped; Read Aloud's before cut precedes prefetch, and _frozen_changes still checks the exact sent prose while tolerating live growth; native targets delegate unchanged.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
+        """Freeze unchanged whole/budgeted prose, batching only eligible witnesses after Read Aloud's cut."""
         mode = check_history_mode(historyMode)
         if targetRef not in self.handles:
             return self.history.context(targetRef, targetRevision, budgetBytes, mode, before=before)
@@ -2640,10 +2812,16 @@ class ClaudeFacade:
             damaged = {d['cursor']: d['status'] for d in diagnostics if d['status'] != RESULT_RECEIPT_DIAGNOSTIC}
             touched = set()
             found = before is None
-            for row in reversed(rows):
-                if not found:  # Read Aloud: everything up to, not including, the clicked row
-                    found = row['uuid'] == before
-                    continue
+            def earlier():
+                nonlocal found
+                for row in reversed(rows):
+                    if not found:  # Read Aloud: cut before any raw-body prefetch
+                        found = row['uuid'] == before
+                        continue
+                    yield row
+            eligible = lambda r: r['genuine'] and r['status'] == 'stored' and r['prose_bytes'] <= BODY_LIMIT and not (
+                damaged and any(c in damaged for c in self._row_frames(r)))
+            for row in self._prefetched(earlier(), cache, eligible=eligible):
                 hit = next((damaged[c] for c in self._row_frames(row) if c in damaged), None) if damaged else None
                 if hit is not None:
                     touched.update(c for c in self._row_frames(row) if c in damaged)
@@ -2674,6 +2852,8 @@ class ClaudeFacade:
                               for cursor, status in damaged.items() if cursor not in touched][:20]
             self._authority_state(execution, generation, archived)
             changed = self._rows_changes(idx, 'main', revision) if stored else rows
+            changed = self._prefetched(changed, cache, eligible=lambda r:
+                r['body_changed'] > revision and (not stored or r['seq'] < boundary) and bool(sent.get(r['origin'])))
             self._frozen_changes(changed, stored, boundary, revision, sent, cache)
             result, boundaries = history.finish()
             frozen = (execution, idx.epoch, 'main', boundary, revision)
@@ -2729,6 +2909,7 @@ class ClaudeFacade:
 
     @reader_operation
     def snapshot(self, callRef, fileEpoch):
+        """Read one selected call's exact input/output through the existing parser, with optional frame hints."""
         if callRef not in self.handles:
             return self.history.snapshot(callRef, fileEpoch)
         with self.lock:
@@ -2737,6 +2918,7 @@ class ClaudeFacade:
                 self._refresh(idx)
                 idx, row, call = self._call_row(callRef, fileEpoch)
             cache = {}
+            self._prefetch(self._row_frames(row, call=call), cache)
             input_value = None
             if call['input_path'] == 'stream':
                 pieces = []

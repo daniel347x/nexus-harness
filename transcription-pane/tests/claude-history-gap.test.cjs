@@ -398,3 +398,36 @@ test('U5 · missing rowsAhead stays compatible; a switched generation owns both 
   assert.equal(f.api.state.rowsAhead,null);assert.equal(f.api.state.loadingMode,null);
   held.resolve();await old;assert.equal(f.api.state.loadingMode,null);assert.equal(f.api.state.rowsAhead,null);
 });
+
+// U1.1 · Monday (2026-10-26): with every host call ~0.26 s the server's 12 s read deadline expired on each
+// read. The rows already drawn must stay, with a quiet note that clears itself; the view never says
+// "Not updating" just because the host is slow, and the new rows follow when it answers again.
+test('U1.1 · a slow or failed history read never blanks the rows on screen: a quiet "Catching up" shows and clears by itself',async()=>{
+  const srv=server();srv.add(120);
+  const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(5);
+  const before=resident(f),handle=srv.handle;assert.equal(before.at(-1),119);
+  const deadline={__status:502,body:env({status:'read-failure',error:'pane host read deadline; native execution untouched'})};
+  srv.handle=url=>url.startsWith('/api/claude/events')?deadline:handle(url);
+  await f.tick(20);
+  assert.deepEqual(resident(f),before,'every row on screen stays');
+  assert.equal(f.api.state.blocked,false);assert.equal(f.el('history-edge').dataset.kind,'loading');
+  assert.match(f.el('history-edge').textContent,/^Catching up … the rows on screen stay; newer messages follow by themselves\. Feel free to send messages meanwhile\./);
+  assert.notEqual(f.el('history-follow-label').textContent,'Not updating');
+  srv.handle=handle;srv.add(2);await f.tick(30);
+  assert.equal(assertContiguous(f,'caught up').at(-1),121);
+  assert.equal(f.api.state.catchingUp,null);assert.equal(f.el('history-edge').hidden,true);
+});
+test('U1.1 · a stale epoch from the server\'s replay retry, then a slow host, resyncs quietly in place: never "Not updating"',async()=>{
+  const srv=server();srv.add(120);
+  const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(5);
+  const before=resident(f),handle=srv.handle;let first=true;
+  srv.handle=url=>{if(!url.startsWith('/api/claude/events'))return handle(url);
+    if(first){first=false;return {__status:409,body:env({status:'stale-epoch',error:'host index evicted; reselect'})};}
+    return {__status:502,body:env({status:'read-failure',error:'host unavailable; retained history is independent'})};};
+  await f.tick(80); // well past the 30 s resync warning
+  assert.deepEqual(resident(f),before,'every row on screen stays');
+  assert.equal(f.api.state.resyncWarn,null,'a slow host is catching up, not a refused view');
+  assert.notEqual(f.el('history-edge').dataset.kind,'stale');assert.notEqual(f.el('history-follow-label').textContent,'Not updating');
+  srv.handle=handle;srv.add(1);await f.tick(40);
+  assert.equal(assertContiguous(f,'resynced').at(-1),120);assert.equal(f.api.state.resync,null);assert.equal(f.api.state.catchingUp,null);
+});

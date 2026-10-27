@@ -59,7 +59,7 @@ function setup({target=sleepingTarget(),manualTimers=true,readyFromStart=false,g
       return response({schemaVersion:1,backend:'claude',targetRef:ref,executionId:EX,uuid,generation:generationFor(ref),
         role:'Manager',lifecycle:r.lifecycle,capabilities:r.capabilities,liveState:r.liveState});
     }
-    if (url.startsWith('/api/claude/events?')) {
+    if (/^\/api\/claude\/(events|target)\?/.test(url)) {
       const q=new URLSearchParams(url.split('?')[1]),ref=requestedRef(q.get('targetRef'));
       if (!ref) throw new Error('events for an unknown target reference');
       const r=record(true);

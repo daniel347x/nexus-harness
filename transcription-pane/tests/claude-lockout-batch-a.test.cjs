@@ -30,7 +30,7 @@ test('Dan: transient target failure retries automatically and initializing selec
 test('automatic row selection retries a transient validation failure neutrally, never sending to the previous Manager while connecting',async()=>{
   const f=pane(),old=target(),fresh=target(b,'N');vm.runInContext('this.receive=handleTargetMessage;',f.ctx);f.api.state.backend='claude';f.api.state.claudeTarget=old;f.api.state.editorId='editor';f.box.value='new dictation';
   const acknowledgements=[],child={postMessage:m=>acknowledgements.push(m)};f.ctx.location={origin:'http://fixture.invalid'};f.el('claude-sessions-frame').contentWindow=child;let fail=true;const calls=[];
-  f.ctx.fetch=async url=>{calls.push(url);if(url.startsWith('/api/claude/events?'))return fail?response({error:'temporary initialization boundary'},409):response(env(fresh));
+  f.ctx.fetch=async url=>{calls.push(url);if(/^\/api\/claude\/(events|target)\?/.test(url))return fail?response({error:'temporary initialization boundary'},409):response(env(fresh));
     if(url.startsWith('/api/claude/state?'))return response({...fresh,liveState:{state:'ready'}});throw new Error('no old-target intent: '+url);};
   await f.ctx.receive({source:child,origin:f.ctx.location.origin,data:{schemaVersion:1,type:'target',clientId:'history',editorId:'editor',actionId:'selection',actionRevision:1,targetRevision:0,targetRef:fresh.targetRef,automatic:true}});
   assert.equal(acknowledgements.at(-1).pending,true);assert.equal(f.el('status').className,'status info');assert.equal(f.el('send-btn').disabled,true);
@@ -74,7 +74,7 @@ test('ended Manager supplies fully witnessed archived Refine context but Send st
   f.api.state.backend='claude';f.api.state.claudeTarget=t;f.box.value='original';const provider=f.ctx.fetch,calls=[];
   f.ctx.fetch=async(url,options)=>{calls.push(url);if(url.startsWith('https://'))return provider(url,options);
     if(url.startsWith('/api/claude/context?'))return response({...t,status:'stored',contextIdentity:ref('C'),targetRevision:0,text:'[ASSISTANT]\narchived prose',bytes:26,turns:1,users:0,readAt:100});
-    if(url.startsWith('/api/claude/events?'))return response(env({...t,contextIdentity:ref('C')}));throw new Error('must not contact native writer: '+url);};
+    if(/^\/api\/claude\/(events|target)\?/.test(url))return response(env({...t,contextIdentity:ref('C')}));throw new Error('must not contact native writer: '+url);};
   await f.api.send();assert.equal(calls.length,0);assert.equal(f.box.value,'original');assert.match(f.el('status').textContent,/This Manager has ended.*live Manager is New Manager.*Send to it reconnects the conversation/);
   await f.api.refine();assert.equal(f.box.value,'cleaned with old context');assert.ok(calls.some(u=>u.startsWith('/api/claude/context?')));assert.ok(calls.every(u=>!u.includes('/send')&&!u.includes('/control')));
 });

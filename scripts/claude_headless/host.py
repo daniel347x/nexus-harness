@@ -2845,7 +2845,7 @@ class Host:
             return {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
                      'implemented': ['launch', 'send', 'steer', 'receipt', 'state', 'list', 'replay', 'subscribe',
-                         'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
+                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
                          'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
@@ -3018,6 +3018,8 @@ class Host:
                 await self.changed.wait()  # pending forever; disconnect never touches native process
         if method == 'raw':
             return self.store.raw(**params)
+        if method == 'raw_frames':
+            return self.store.raw_frames(**params)
         if method in ('rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'):
             return getattr(self, method)(**params)  # no intervening await: one committed state
         if method == 'tool_snapshot':

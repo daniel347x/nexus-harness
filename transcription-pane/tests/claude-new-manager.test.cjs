@@ -58,7 +58,7 @@ function setup({launchError = null, ready = true, managerNames = [], order = tru
         capabilities:{nativeInput:server.ready,controls:server.ready},sessionRef:ref('a'),scopes:[{label:'main',scopeRef:ref('b')}]}] : [];
       return response({schemaVersion:1,backend:'claude',sessions:rows,hasMore:false});
     }
-    if (url.startsWith('/api/claude/events?')) {
+    if (/^\/api\/claude\/(events|target)\?/.test(url)) {
       const t = info();
       return response({schemaVersion:1,backend:'claude',targetRef:t.targetRef,status:'complete',sessionRef:t.sessionRef,
         scopeRef:t.scopeRef,leafRef:t.leafRef,fileEpoch:t.fileEpoch,events:[],targetInfo:t});

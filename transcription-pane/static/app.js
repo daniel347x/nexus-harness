@@ -266,7 +266,7 @@ async function revalidateRefineTarget(frozen, signal, context = null) {
     // A host pin is the server's to judge: its pinned read refuses only a message Refine read being
     // rewritten, so a live turn moving on is fine. leafUuid is not compared: the frozen path's last
     // row may be the reply still in flight, which takes a record UUID as each of its blocks lands.
-    const actual = await fetchClaudeTarget(frozen.target.targetRef, signal, pin);
+    const actual = await fetchClaudeTarget(frozen.target.targetRef, signal, pin, !host);
     if (host ? !['source','executionId','generation','uuid','role','scope'].every(k=>actual[k] === frozen.target[k]) || (pin &&
         !['leafRef','fileEpoch','contextIdentity'].every(k=>actual[k] === pin[k])) :
         !['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>actual[k] === frozen.target[k])) {
@@ -288,16 +288,20 @@ function validatedClaudeTarget(data, ref) {
   const t = data?.targetInfo;
   const refs = ['storeRef', 'sessionRef', 'scopeRef', 'leafRef', 'fileEpoch'];
   const host = t?.source === 'host';
+  // A host target's authority read (GET /api/claude/target) answers from its registry state alone: its
+  // history fields stay null, and Refine's frozen pin is minted and checked by its own history reads.
+  const authority = host && data?.status === 'authority', unread = authority ? ['leafRef','fileEpoch'] : [];
   const fail = reason => { throw new Error('Claude target validation failed: '+reason+'; reselect'); };
   if (data?.schemaVersion !== 1 || data.backend !== 'claude') fail('response schema/backend mismatch');
   if (data.targetRef !== ref) fail('target reference changed');
-  if (!(host ? ['complete','indexing','index-limit'] : ['complete','incomplete-tail']).includes(data.status)) fail('history status '+String(data.status || 'unavailable'));
+  if (!authority && !(host ? ['complete','indexing','index-limit'] : ['complete','incomplete-tail']).includes(data.status)) fail('history status '+String(data.status || 'unavailable'));
   if (!t || t.schemaVersion !== 1 || t.backend !== 'claude') fail('target metadata missing or invalid');
   if (t.targetRef !== ref) fail('metadata target reference changed');
-  for (const k of refs) if (typeof t[k] !== 'string' || !t[k] || t[k].length > 256) fail(k+' missing or invalid');
-  for (const k of ['sessionRef','scopeRef','leafRef','fileEpoch']) if (t[k] !== data[k]) fail(k+' response mismatch');
+  for (const k of refs) if (unread.includes(k) ? t[k] !== null : typeof t[k] !== 'string' || !t[k] || t[k].length > 256) fail(k+' missing or invalid');
+  for (const k of ['sessionRef','scopeRef','leafRef','fileEpoch']) if (!unread.includes(k) && t[k] !== data[k]) fail(k+' response mismatch');
   if (!/^[0-9a-f-]{36}$/i.test(t.uuid)) fail('session UUID invalid');
-  if (!/^[0-9a-f-]{36}$/i.test(t.leafUuid) && !(t.leafUuid === null &&
+  if (authority ? t.leafUuid !== null || t.contextIdentity !== null || t.status !== 'authority' :
+      !/^[0-9a-f-]{36}$/i.test(t.leafUuid) && !(t.leafUuid === null &&
       (host || (t.source === 'native' && data.events?.length === 0 && data.branches?.length <= 1 && data.diagnostics?.length === 0)))) fail('history leaf identity invalid');
   if (t.scope !== 'main') fail('only the main conversation can be targeted');
   if (!['native','windows-history','host'].includes(t.source)) fail('unsupported source '+String(t.source));
@@ -314,7 +318,34 @@ function validatedClaudeTarget(data, ref) {
         ...(host ? {executionId:t.executionId,generation:t.generation,role:t.role,cwd:t.cwd,lifecycle:t.lifecycle,successor:t.successor,contextIdentity:t.contextIdentity,capabilities:{...t.capabilities},
           reconnectBlocked:typeof t.reconnectBlocked === 'string' && t.reconnectBlocked ? t.reconnectBlocked.slice(0,800) : null} : {})};
 }
-async function fetchClaudeTarget(ref, signal, pin = null) {
+// @beacon[
+//   id=opc-pane@claudeTargetAuthority,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=One GET of a host target's or row's authority from its registry state (GET /api/claude/target), never a page of history, so a slow history never decides whether Dan can Send; a native history target or an older pane server answers through the history read as before.,
+// ]
+async function claudeTargetAuthority(params, signal = null, budgetMs = 12000) {
+  // An HTTP observation budget only: aborting it changes nothing on the host.
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), budgetMs), cancel = () => ctrl.abort();
+  signal?.addEventListener('abort', cancel, {once:true});
+  if (signal?.aborted) ctrl.abort();
+  try {
+    for (const route of ['/api/claude/target?', '/api/claude/events?']) {
+      const resp = await fetch(route + new URLSearchParams(params), {signal:ctrl.signal, cache:'no-store'});
+      const text = await resp.text();
+      if (utf8len(text) > 8 * 1024 * 1024) throw new Error('native target response exceeds limit');
+      const data = JSON.parse(text);
+      if (resp.ok) return data; // callers keep the target fields only, never event/prose/tool bodies
+      // A native history target, or a pane server that predates the authority read: its history read.
+      if (route === '/api/claude/target?' && ['history-target','missing'].includes(data?.status)) continue;
+      const error = new Error(data.message || data.error || ('HTTP ' + resp.status)); error.status = resp.status; throw error;
+    }
+  } finally { clearTimeout(timer); signal?.removeEventListener('abort', cancel); }
+}
+async function fetchClaudeTarget(ref, signal, pin = null, history = false) {
+  // Selection and Send authority: the host's registry state alone. Only a Refine pin (or a known native
+  // history target) needs the history read, whose frozen-path checks are exactly as before.
+  if (!pin && !history) return validatedClaudeTarget(await claudeTargetAuthority({targetRef:ref}, signal), ref);
   const query = new URLSearchParams({targetRef:ref,...(pin ? {leafRef:pin.leafRef,fileEpoch:pin.fileEpoch} : {})});
   const resp = await fetch('/api/claude/events?' + query, {signal, cache:'no-store'});
   const text = await resp.text();
@@ -395,7 +426,8 @@ async function recoverClaudeTarget() {
     // rediscover — no repeated replay read and no target churn on the poll cadence.
     if (!state.claudeTargetError && reconnectableManager(state.claudeTarget) &&
         state.claudeTarget.executionId === row.executionId && state.claudeTarget.generation === row.generation) return;
-    const data = await claudeRequest('/api/claude/events?'+new URLSearchParams({sessionRef:row.sessionRef,scopeRef:row.scopes.find(s=>s.label==='main').scopeRef}));
+    // The row's authority from its registry state, never a page of its history.
+    const data = await claudeTargetAuthority({sessionRef:row.sessionRef,scopeRef:row.scopes.find(s=>s.label==='main').scopeRef});
     if (!current()) return;
     const target = validatedClaudeTarget(data,data.targetRef);
     if (target.executionId !== hint.executionId || target.uuid !== hint.uuid || target.generation !== row.generation || target.role !== 'Manager') throw new Error('Manager changed during reconnect');
@@ -419,7 +451,7 @@ async function reselectCurrentManager() {
     if (!current()) return;
     if (!row) throw new Error('the same Manager is no longer ready; select it after explicit launch/resume');
     const scope = row.scopes.find(s=>s.label === 'main');
-    const data = await claudeRequest('/api/claude/events?'+new URLSearchParams({sessionRef:row.sessionRef,scopeRef:scope.scopeRef}));
+    const data = await claudeTargetAuthority({sessionRef:row.sessionRef,scopeRef:scope.scopeRef});
     if (!current()) return;
     const target = validatedClaudeTarget(data,data.targetRef);
     const selectable = isClaudeManager(target) || reconnectableManager(target);
@@ -433,7 +465,7 @@ async function reselectCurrentManager() {
 //   id=opc-pane@acceptClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Validate explicit native host/history authority then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing its drafts or journal, and retains native legacy recovery keys.,
+//   comment=Validate explicit target authority (a host target from its registry state alone, never a history page; a native history target through its history read) then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing its drafts or journal, and retains native legacy recovery keys.,
 // ]
 async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalidate = false) {
   if (!targetRefValid(ref) || expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
@@ -1783,7 +1815,7 @@ async function adoptLaunchedManager() {
     if (row.capabilities?.nativeInput !== true) { newManagerStatus(launch.name+' is starting ('+String(row.state)+') · it is selected automatically when ready.'); return; }
     const scope = row.scopes?.find(s => s.label === 'main');
     if (!targetRefValid(row.sessionRef) || !targetRefValid(scope?.scopeRef)) return;
-    const data = await claudeRequest('/api/claude/events?'+new URLSearchParams({sessionRef:row.sessionRef,scopeRef:scope.scopeRef}));
+    const data = await claudeTargetAuthority({sessionRef:row.sessionRef,scopeRef:scope.scopeRef});
     if (state.claudeLaunch !== launch) return;
     const target = validatedClaudeTarget(data, data.targetRef);
     if (!isClaudeManager(target) || target.uuid !== launch.uuid) return;
