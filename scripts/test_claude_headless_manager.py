@@ -189,7 +189,7 @@ def test_composed_body_preserves_key_doctrine_lines():
     text = composed()["text"]
     for line in (
         "**Never correct Dan or claim he made a mistake**",
-        "This mistake has been made many times — do not repeat it.",
+        "**`cd repo && … grep -r … .` is a root search**",
         "**Complete, don't delete.**",
         "**Pass handles as you have them.**",
         "`map.refresh`: never loop.",
@@ -223,7 +223,7 @@ def test_open_code_only_mechanics_are_replaced_and_native_ones_present():
         "`{verb, params}`",
         "never substitute an OpenCode MCP receipt",
         "Bash, Read, Write, Edit, Grep and Glob",
-        "Claude Code's own **Grep** and **Glob** tools",
+        "Claude Code's own **Grep** tool",
         "Claude Code's Read returns at most 2,000 lines per call",
     ):
         assert native in text

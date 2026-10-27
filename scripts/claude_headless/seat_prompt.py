@@ -153,8 +153,8 @@ QUICK_OVERRIDES = (
         'native-grep-glob',
         "Search a named folder inside the repository, under a timeout, with the `grep` and `glob` "
         "tools (`rg --column` in the shell for a hit far into a very long line).",
-        "Search a named folder inside the repository, under a timeout, with Claude Code's Grep and "
-        "Glob tools (`rg --column` in Bash for a hit far into a very long line).",
+        "Search a named folder inside the repository, under a timeout, with Claude Code's Grep tool, "
+        "or Glob on a named subfolder (`rg --column` in Bash for a hit far into a very long line).",
     ),
     (
         'native-helper-wait',
@@ -198,8 +198,10 @@ CAST_OVERRIDES = (
         "note, and time out after 30 seconds. One weakness: `grep` cuts a very long line at 2,000 "
         "characters from its start, so a hit far into a long line (a one-line beacon comment or "
         "docstring) may not show; `rg --column` in the shell finds it.",
-        "Prefer Claude Code's own Grep and Glob tools to `rg` / `grep` / `find` in Bash: built on "
-        "ripgrep, they honour `.gitignore` and return results grouped by file, with line numbers. A "
+        "Prefer Claude Code's own Grep tool to `rg` / `grep` / `find` in Bash: built on ripgrep, it "
+        "honours `.gitignore`, returns results grouped by file, with line numbers, and may search one "
+        "repository's root, never `__repos` or above. Glob walks every file under its `path` whatever "
+        "the pattern: give it a named subfolder, never a root. A "
         "hit far into a very long line (a one-line beacon comment or docstring) can be cropped in a "
         "preview; `rg --column` in Bash finds it.",
     ),

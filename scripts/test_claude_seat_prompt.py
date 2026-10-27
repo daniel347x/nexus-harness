@@ -59,7 +59,7 @@ def test_cast_doctrine_is_the_source_with_only_the_declared_overrides():
 def test_native_mechanics_replace_the_opencode_ones(compose, agent):
     text = compose(agent, strict=True)["text"]
     for native in ("mcp__workflowy__node", "mcp__context__context_status", "run_in_background: true",
-                   "Never `cmd &`", "Grep and Glob", "Read returns at most 2,000 lines", sp.OC_SEAT,
+                   "Never `cmd &`", "Grep tool", "Read returns at most 2,000 lines", sp.OC_SEAT,
                    "WebFetch and WebSearch", "no Agent tool", "`cc-…` id"):
         assert native in text, native
     for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
