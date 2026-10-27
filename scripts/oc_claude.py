@@ -668,7 +668,7 @@ def new_execution_id() -> str:
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start one Claude session: validate, quota guard + seat cap under a cross-process lock, host launch with immutable labels (fork_from: a native fork of a base cc-…, on a host with seat_fork; fork_self_binding: a Manager's own worker fork, on a host with manager_fork), print cc- at once, wait ready (settings read back), send, acknowledged. A real five-hour quota refusal records itself once with the host's durable Manager recovery check before the refusal is raised.,
+#   comment=Start one Claude session: validate, then under a cross-process lock the caller's precheck (a Manager fork's live-fork count and one-fork-per-call claim), the quota guard + seat cap and the host launch with immutable labels (fork_from: a native fork of a base cc-…, on a host with seat_fork; fork_self_binding: a Manager's own worker fork, on a host with manager_fork), print cc- at once, wait ready (settings read back), send, acknowledged. A real five-hour quota refusal records itself once with the host's durable Manager recovery check before the refusal is raised.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -677,7 +677,7 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
           enforce_quota: bool = True, on_id: Callable[[str, dict], None] | None = None, out: Callable = print,
           ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
           sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None,
-          fork_self_binding: str | None = None) -> dict:
+          fork_self_binding: str | None = None, precheck: Callable[[HostConnection], None] | None = None) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
     message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
@@ -687,7 +687,10 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     quota guard and the seat cap apply exactly as to any start; a real five-hour quota refusal is recorded with the
     host's durable Manager recovery check (program/socket carried along) before the unchanged refusal is raised.
     `fork_self_binding` (with fork_from = the caller's own Manager id) is its CC_CONTEXT_BINDING: the proof that a
-    Manager forks itself from inside its own turn (oc_seat quick --fork-self); never logged or printed."""
+    Manager forks itself from inside its own turn (oc_seat quick --fork-self); never logged or printed. `precheck`
+    (called with the host inside the start lock, before the quota guard) is the caller's own admission check counted
+    where a burst cannot overrun it (oc_seat's live Manager forks and one fork per call); a precheck that raises
+    leaves nothing launched."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
@@ -707,6 +710,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
     with start_lock(host):
+        if precheck is not None:
+            precheck(host)
         if enforce_quota:
             quota_guard(host, role=role, settings=settings, out=out,
                         actual_launch={"program": program, "socket_handle": socket})

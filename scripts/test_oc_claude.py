@@ -5,6 +5,7 @@ import asyncio
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 
 import pytest
 
@@ -309,6 +310,35 @@ def test_start_guards_launches_announces_waits_ready_sends_and_confirms(tmp_path
     lines = []
     start(FakeHost(tmp_path), tmp_path, out=lines.append)
     assert lines[1].startswith("🚀 CLAUDE WORKER cc-") and "quick-opus55-high (claude-opus-5-5 · high)" in lines[1]
+
+
+def test_start_runs_the_precheck_inside_the_start_lock_before_the_quota_guard(tmp_path, monkeypatch):
+    """UnitSpec P4: the caller's admission check is counted where a burst cannot overrun it; a refusal launches
+    nothing."""
+    order = []
+
+    @contextmanager
+    def lock(host, budget=120.0):
+        order.append("lock")
+        try:
+            yield
+        finally:
+            order.append("unlock")
+    guard = oc_claude.quota_guard
+    monkeypatch.setattr(oc_claude, "start_lock", lock)
+    monkeypatch.setattr(oc_claude, "quota_guard", lambda *a, **k: (order.append("quota"), guard(*a, **k))[1])
+    host = FakeHost(tmp_path)
+    start(host, tmp_path, out=lambda _: None, precheck=lambda h: order.append(("precheck", h is host)))
+    assert order == ["lock", ("precheck", True), "quota", "unlock"] and "launch" in host.methods()
+    order.clear()
+    host = FakeHost(tmp_path)
+
+    def refuse(h):
+        order.append("precheck")
+        raise SystemExit("❌ 8 forks of this Manager are still live")
+    with pytest.raises(SystemExit, match="still live"):
+        start(host, tmp_path, out=lambda _: None, precheck=refuse)
+    assert order == ["lock", "precheck", "unlock"] and "launch" not in host.methods()
 
 
 def test_start_with_a_preallocated_id_lets_the_first_message_name_it(tmp_path):
