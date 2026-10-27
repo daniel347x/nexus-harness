@@ -142,7 +142,7 @@ class Shapes(Pane):
         program = page['units'][-1]
         self.assertEqual(program, {'unit': 'program:' + CORE, 'kind': 'program', 'program': CORE, 'firstAt': T0 / 1000,
                                    'lastAt': (T0 + 53_000) / 1000, 'sessions': 6, 'sealedAt': (T0 + 800_000) / 1000,
-                                   'costUsd': 1.5, 'telemetry': {'program': f'[ap:{CORE}]', 'sessions': {}}})
+                                   'costUsd': 1.5, 'telemetry': None}, 'a page unit carries no telemetry ([ap:NF5UM1])')
         rows = {r['archived']['key']: r for r in page['claude'] + page['opencode']}
         self.assertNotIn('opencode:' + WARM, rows, 'a parked warm fork is archived but never drawn (T9)')
         self.assertNotIn('opencode:' + WARM_ALONE, rows)
@@ -559,29 +559,45 @@ class StoredTelemetry(Pane):
     def test_stored_telemetry_is_spliced_verbatim_and_answers_the_decoded_value(self):
         self.build().close()
         db = sqlite3.connect(str(self.path))
-        db.execute('UPDATE units SET telemetry_json = ? WHERE unit_key = ?',
-                   ('{"program":"[ap:%s]","sessions":{"x":{"segments":[{"line":"é ✓ \\\\u0000 \\"q\\""}]}}}' % CORE,
-                    'program:' + CORE))
+        db.execute('UPDATE sessions SET telemetry_json = ? WHERE key = ?',
+                   ('{"sessionId":"x","segments":[{"line":"é ✓ \\\\u0000 \\"q\\""}]}', 'claude:cc-' + COND))
         db.commit()
         db.close()
         with mock.patch.object(history_archive.json, 'loads', wraps=json.loads) as loads:
             answer = self.reader.programs()
-        stored = [answer['units'][-1]['telemetry']] + [r['telemetry'] for r in answer['claude'] + answer['opencode']
-                                                       if r['telemetry'] is not None]
+        stored = [r['telemetry'] for r in answer['claude'] + answer['opencode'] if r['telemetry'] is not None]
         self.assertTrue(stored and all(isinstance(t, history_archive.StoredJSON) for t in stored))
         self.assertFalse(any(call.args and isinstance(call.args[0], str) and '"segments"' in call.args[0]
                              for call in loads.call_args_list), 'stored telemetry is never decoded')
         body = history_archive.encode_answer(answer)
-        self.assertIn(b'"sessions":{"x":{"segments":[{"line":"\xc3\xa9 \xe2\x9c\x93 \\\\u0000 \\"q\\""}]}}}', body,
+        self.assertIn(b'{"sessionId":"x","segments":[{"line":"\xc3\xa9 \xe2\x9c\x93 \\\\u0000 \\"q\\""}]}', body,
                       'the stored text itself, byte for byte')
         decoded = json.loads(body)
-        self.assertEqual(decoded['units'][-1]['telemetry'],
-                         {'program': f'[ap:{CORE}]', 'sessions': {'x': {'segments': [{'line': 'é ✓ \\u0000 "q"'}]}}})
+        cond = next(r for r in decoded['claude'] if r['archived']['key'] == 'claude:cc-' + COND)
+        self.assertEqual(cond['telemetry'], {'sessionId': 'x', 'segments': [{'line': 'é ✓ \\u0000 "q"'}]})
         lead = next(r for r in decoded['claude'] if r['archived']['key'] == 'claude:cc-' + LEAD)
         self.assertEqual(lead['telemetry'], {'runs': [1]})
         self.assertEqual(self.ok('/api/history/programs'), decoded, 'the route answers exactly the spliced bytes')
         unit = self.ok('/api/history/sessions?' + urlencode({'unit': 'program:' + CORE}))
         self.assertEqual(next(r for r in unit['claude'] if r['archived']['key'] == 'claude:cc-' + LEAD)['telemetry'], {'runs': [1]})
+
+    def test_page_units_carry_null_telemetry_while_member_rows_keep_their_own(self):
+        """The page-weight ruling [ap:NF5UM1]: a unit's stored telemetry (a second copy of its members') never rides
+        on a programs page; costUsd stays on the unit and every member row keeps its own telemetry."""
+        self.build().close()
+        db = sqlite3.connect(str(self.path))
+        db.execute('UPDATE units SET telemetry_json = ? WHERE unit_key = ?',
+                   ('{"program":"[ap:%s]","sessions":{"unit-copy-marker":{"segments":[]}}}' % CORE, 'program:' + CORE))
+        db.commit()
+        db.close()
+        body = history_archive.encode_answer(self.reader.programs())
+        self.assertNotIn(b'unit-copy-marker', body, 'the unit column never rides on the page')
+        page = json.loads(body)
+        self.assertEqual(self.ok('/api/history/programs'), page)
+        self.assertEqual([u['telemetry'] for u in page['units']], [None] * len(page['units']))
+        self.assertEqual(next(u for u in page['units'] if u['unit'] == 'program:' + CORE)['costUsd'], 1.5)
+        lead = next(r for r in page['claude'] if r['archived']['key'] == 'claude:cc-' + LEAD)
+        self.assertEqual(lead['telemetry'], {'runs': [1]}, 'member rows keep their own telemetry')
 
     def test_unreadable_or_non_finite_stored_telemetry_reads_as_null_never_a_broken_page(self):
         self.build().close()

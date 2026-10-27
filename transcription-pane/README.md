@@ -816,7 +816,8 @@ most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `b
 - **`programs?before=&limit=`** (`limit` 1–100, default 24): `{units, claude, opencode, hasMore, nextBefore, total,
   archive: {lastSweepAt}}`. Units newest first by `last_at`, ties by unit key descending, whole: every drawn member of
   each unit is in `claude` or `opencode`. A unit holding only parked warm forks is skipped and the page still fills.
-  `nextBefore` is an opaque keyset cursor (`[A-Za-z0-9_-]`); a page followed by more is full. `total` counts the rows
+  Each unit is `{unit, kind, program, firstAt, lastAt, sessions, sealedAt, costUsd, telemetry: null}`: its member rows
+  carry their own telemetry, so the page never carries a second copy. `nextBefore` is an opaque keyset cursor (`[A-Za-z0-9_-]`); a page followed by more is full. `total` counts the rows
   of the `units` and `sessions` tables (warm forks and warm-only units included).
 - **`sessions?unit=` or `?keys=k1,…`** (exactly one; at most 80 distinct keys): `{claude, opencode, missing}`. A key
   read alone keeps the attribution its unit gives it. `missing` lists keys (or the unit) the archive lacks; a parked

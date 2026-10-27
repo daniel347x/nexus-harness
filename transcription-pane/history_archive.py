@@ -8,7 +8,9 @@ answer, never an error. One read-only connection serves every pane thread behind
 Member rows come out in the two shapes the sidebar already draws: Claude rows through host_row_fields (the live
 inventory's own field builder) plus stored columns, OpenCode rows through opencode_row (the live attribution).
 programs and sessions read stored columns only and never decode a conversation body; their stored telemetry is
-carried into the answer as its stored text (encode_answer), never decoded and re-encoded. glance and events read one
+carried into the answer as its stored text (encode_answer), never decoded and re-encoded. A programs page's units
+carry `telemetry: null` (the page-weight ruling, [ap:NF5UM1]): the unit column repeats every member row's entry,
+and each member row carries its own. glance and events read one
 body and parse only the turns they show. The archive stores epoch milliseconds; answers carry epoch seconds.
 """
 from __future__ import annotations
@@ -59,7 +61,7 @@ NUMBER = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
 TOOL_STATUS = {'ok': 'stored', 'error': 'error', 'unknown': 'pending-or-missing'}
 ROUTES = {'/api/history/programs': ('before', 'limit'), '/api/history/sessions': ('unit', 'keys'),
           '/api/history/glance': ('key',), '/api/history/events': ('key', 'fileEpoch', 'fromSeq', 'cursor')}
-UNIT_COLUMNS = 'unit_key, kind, program_core, first_at, last_at, sessions, cost_usd, sealed_at, telemetry_json'
+UNIT_COLUMNS = 'unit_key, kind, program_core, first_at, last_at, sessions, cost_usd, sealed_at'
 SESSION_COLUMNS = ('key, unit_key, backend, id, native_uuid, parent_key, kind, title, chosen_name, cwd, created_at, '
                    'last_at, models_json, turn_facts_json, telemetry_json, source_json, body_sha256, archived_at, pruned_at')
 _DECODER = json.JSONDecoder()
@@ -457,10 +459,11 @@ class _Rows:
 
 
 def _unit(u) -> dict:
+    """One programs-page unit; `telemetry` is always null there ([ap:NF5UM1]: the member rows carry their own)."""
     core = u['program_core'] if isinstance(u['program_core'], str) and CORE.fullmatch(u['program_core']) else None
     return {'unit': u['unit_key'], 'kind': u['kind'], 'program': core, 'firstAt': _seconds(u['first_at']),
             'lastAt': _seconds(u['last_at']), 'sessions': u['sessions'], 'sealedAt': _seconds(u['sealed_at']),
-            'costUsd': u['cost_usd'], 'telemetry': _stored_object(u['telemetry_json'])}
+            'costUsd': u['cost_usd'], 'telemetry': None}
 
 
 def _members(db, unit_keys):
@@ -652,7 +655,7 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.programs,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/programs: one page of whole units newest first by (last_at DESC, unit_key DESC) through §3.3's index, a keyset nextBefore; every drawn member of each unit in claude/opencode, units holding only parked warm forks skipped while the page still fills; stored columns only, no body, stored telemetry passed through undecoded (encode_answer); total counts the units and sessions tables.,
+    #   comment=GET /api/history/programs: one page of whole units newest first by (last_at DESC, unit_key DESC) through §3.3's index, a keyset nextBefore; every drawn member of each unit in claude/opencode, units holding only parked warm forks skipped while the page still fills; stored columns only, no body; each unit's telemetry is null ([ap:NF5UM1]) and each member row's stored telemetry passes through undecoded (encode_answer); total counts the units and sessions tables.,
     # ]
     def programs(self, after=None, limit=PAGE_UNITS) -> dict:
         """A page of units after the keyset position `after` = (last_at, unit_key)."""
