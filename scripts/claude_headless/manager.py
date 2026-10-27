@@ -46,7 +46,11 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
 
 - **Shell and file tools** are Claude Code's Bash, Read, Write, Edit, Grep and Glob. Windows drive
   paths translate to `/mnt/e/…`; use WSL paths for Bash. The root-search rule above applies to these
-  tools as written.
+  tools as written. The host refuses a root search it is certain of, before anything runs: a
+  whole-tree walk (`grep -r`, `find`, `ls -R`, `du`, `tree`, `rg -u` …) from a repository root or
+  above, `cd repo && … grep -r … .` included, or a Grep, Glob or `rg` across the repositories under a
+  folder above them (`__repos`, `$HOME`); its message names the subfolders to search instead. What it
+  cannot be sure of passes, so the rule is still yours to keep.
 - **Native Workflowy names** under the MCP server key `workflowy` are `mcp__workflowy__node`,
   `mcp__workflowy__anchor`, `mcp__workflowy__beacon`, `mcp__workflowy__glimpse`,
   `mcp__workflowy__lightning_rod`, `mcp__workflowy__slice_group`, `mcp__workflowy__tag` and

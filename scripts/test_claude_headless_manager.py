@@ -225,6 +225,8 @@ def test_open_code_only_mechanics_are_replaced_and_native_ones_present():
         "Bash, Read, Write, Edit, Grep and Glob",
         "Claude Code's own **Grep** tool",
         "Claude Code's Read returns at most 2,000 lines per call",
+        "The host refuses a root search it is certain of, before anything runs",
+        "What it\n  cannot be sure of passes, so the rule is still yours to keep.",
     ):
         assert native in text
 
