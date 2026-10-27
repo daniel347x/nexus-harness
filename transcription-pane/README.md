@@ -439,6 +439,13 @@ implementer candidates (parsed messages from the tool's incremental disk cache) 
 only if its own probe moved. A request waits up to 8 s, else answers `computing`. MCI (338 sessions): about 0.6 s the
 first time, 0.15 s after a change, a few milliseconds unchanged. A telemetry rule change in `oc_telemetry.py`
 reaches the pane at its next restart.
+
+**History sweep.** One more background thread (`history_sweep.HistorySweep`, started by `server.main`) runs the
+archiver: it waits `sweep_start_delay_minutes` after a pane start, then every `sweep_check_minutes` runs
+`bash scripts/oc.sh history sweep` as a child at `nice 19` (`ionice -c3` when present) whenever the archive is absent
+or its `meta.last_sweep_at` is older than `sweep_every_hours`; the child's output appends to
+`dirname(archive_path)/history.log`, and no request thread waits on it.
+
 The **Show** filter covers the whole list. `live`/`sleeping
 (reconnects on Send)`/`ended` labels stay. A session is named by its chosen name (New Manager or a
 sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages

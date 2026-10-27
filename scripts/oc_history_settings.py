@@ -20,6 +20,7 @@ DEFAULTS = {
     'sweep_idle_hours': 24,
     'sweep_every_hours': 24,
     'sweep_start_delay_minutes': 10,
+    'sweep_check_minutes': 15,
     'export_grain': 'month',
     'export_dir': '/mnt/e/__daniel347x/__Files/SessionHistoryArchives',
     'archive_path': '~/.local/state/opencode-companion/history/archive.sqlite3',
@@ -43,6 +44,7 @@ class Settings:
     sweep_idle_hours: int | float
     sweep_every_hours: int | float
     sweep_start_delay_minutes: int | float
+    sweep_check_minutes: int | float
     export_grain: str
     export_dir: str
     archive_path: str

@@ -105,6 +105,7 @@ from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
 from read_aloud import ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa: E402
 from history_archive import HistoryArchive, encode_answer  # noqa: E402
+from history_sweep import HistorySweep  # noqa: E402  (the pane's daily history sweep; started in main only)
 from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
@@ -3263,6 +3264,7 @@ def main() -> int:
     httpd.remote_origin_policy = load_remote_policy()
     httpd.nexus_checkout = nexus_checkout
     httpd.nexus_checkout_error = nexus_checkout_error
+    HistorySweep().start()  # the daily history sweep: waits sweep_start_delay_minutes, then checks every sweep_check_minutes
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)
     try:
         httpd.serve_forever()
