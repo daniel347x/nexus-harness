@@ -187,7 +187,7 @@ def service_evidence(transition, health, selector, witness_fn, *, source):
         return None
     if health.get('required_service_error'):
         return None
-    return {'state': 'ready', 'account': selector['account'], 'host_pid': health['host_pid'],
+    return {'state': 'ready', 'account': selector['account'], 'host_pid': health['host_pid'], 'error': None, 'reason': None,
             'process_witness': witness, 'evidence': {'source': source, 'health_confirmed': True,
                 'selector_verified': True, 'namespace_verified': True,
                 'start_binding': 'recorded_attempt' if bound.get('start_token') == transition.get('start_token') else
@@ -201,7 +201,7 @@ def service_evidence(transition, health, selector, witness_fn, *, source):
 def manager_evidence(record, witness_fn):
     """Existing initialized/writable/settings policy, not a stricter applied-settings gate."""
     result = {k: record.get(k) for k in ('execution_id', 'generation', 'process_witness', 'settings_unverified')}
-    result['state'] = 'starting'
+    result.update(state='starting', error=None)
     if (record.get('role') != 'Manager' or record.get('state') in ('launch_blocked', 'launch_failed')
             or record.get('settings_mismatch') or record.get('infrastructure_error')):
         result.update(state='failed', error='Manager auth/snapshot/settings/transport failure; inspect exact host state')
@@ -245,6 +245,12 @@ def finalize_service(store, operation_id, health, selector, witness_fn, *, sourc
             'service': service, 'phase': 'service_ready', 'physical_active': False,
             'requested_transition': outcome, 'notice_authorized': authorized, 'manager': manager,
             'retry': {'classification': 'none', 'safe_pre_stop_retry': False, 'reason': None}})
+        for action in list(record['transition']['effects'].values()):
+            if (action['kind'] == 'start_host' and action['target'].get('token') == transition.get('start_token')
+                    and service['evidence'].get('start_binding') == 'recorded_attempt'):
+                record = owner.transition_update(operation_id, action={
+                    **{key: action[key] for key in ('action_id', 'kind', 'target', 'attempt')},
+                    'status': 'observed_complete', 'receipt': {'service': service}})
         if authorized:
             key = transition['recipe']['episode_id']
             episode = store.get('quota_checks', '', key)

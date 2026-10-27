@@ -156,7 +156,9 @@ def test_partial_close_or_retirement_lost_reply_reconciles_exact_incarnation(rec
         invoke(h, recover=True)
     effects = row(h)['transition']['effects'].values()
     [close] = [effect for effect in effects if effect['kind'] == 'close_native']
-    assert close['target']['generation'] == 2 and close['events'][-1]['status'] == 'uncertain'
+    assert close['target']['generation'] == 2
+    assert any(event['status'] == 'uncertain' for event in close['events'])
+    assert close['events'][-1]['status'] == 'observed_complete'  # exact later native receipt reconciles the gap
     assert len(h.client.params_for('close_input')) == 1 and not h.kills and h.starts == 0
     assert accounts.selected_account()['epoch'] == 7
 

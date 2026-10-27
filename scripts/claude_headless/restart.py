@@ -525,8 +525,40 @@ class RestartLifecycle:
         except BaseException as error:
             self.patch(action={**action, 'status': 'uncertain', 'error': type(error).__name__}, essential=False)
             raise
-        self.patch(action={**action, 'status': 'observed_complete', 'receipt': value}, essential=essential)
+        self.patch(action={**action, 'status': 'issued', 'receipt': value}, essential=essential)
+        if kind in ('apply_target', 'selector_commit') or (
+                kind == 'prepare_observers' and (value or {}).get('outcome') == 'prepared') or (
+                kind == 'settle_native' and (value or {}).get('outcome') == 'settled'):
+            self.patch(action={**action, 'status': 'observed_complete', 'receipt': value}, essential=essential)
         return value
+
+    def observe_effect(self, kind, target, receipt, *, attempt=1):
+        key = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+            [self.operation_id, kind, target, attempt], sort_keys=True)))
+        if key in self.transition['effects']:
+            self.patch(action={'action_id': key, 'kind': kind, 'target': target, 'attempt': attempt,
+                'status': 'observed_complete', 'receipt': receipt}, essential=False)
+
+    def observe_native_exits(self, rows):
+        """Reconcile issued/lost native closes against their exact incarnation, not a later owner."""
+        from .restart_state import lock_free
+        for effect in list(self.transition['effects'].values()):
+            if effect['kind'] not in ('close_native', 'settle_native'):
+                continue
+            target = effect['target']
+            for row in rows:
+                if (row.get('execution_id') != target.get('execution_id') or
+                        row.get('generation') != target.get('generation') or not owner_proved_dead(row)):
+                    continue
+                try:
+                    absent = not target.get('process_witness') or self.witness(target.get('pid')) != target['process_witness']
+                except OSError:
+                    continue
+                native = row.get('native_uuid') or str(row.get('execution_id', '')).removeprefix('cc-')
+                if absent and (not native or lock_free(self.root / native / 'owner.lock')):
+                    self.observe_effect(effect['kind'], target, {'native_exit': {
+                        **native_identity(row), 'state': row.get('state'), 'owner': row.get('owner'),
+                        'witness_absent': True, 'uuid_lock_free': True}}, attempt=effect['attempt'])
 
     def before_effects(self):
         # The recipe is committed before the cancellation decision and before every possible
@@ -714,6 +746,9 @@ class RestartLifecycle:
         if self.witness(old['host_pid']) == old['process_witness']:
             raise RestartError('recorded old host still alive; fresh stop proof is required')
         self.native_absence()
+        self.observe_effect('host_signal', {'host_pid': old['host_pid'], 'process_witness': old['process_witness']},
+            {'old_witness_absent': True, 'process_witness': old['process_witness'],
+             'signal_issuance': 'see retained issued/uncertain events; absence does not prove a syscall'})
         self.report['phases']['host_exit_observed'] = True
         self.patch(fields={'phase': 'old_host_exited', 'old_host_exit_observed': True}, essential=False)
         truth, actual = accounts.selection_truth(recipe['old_selector'], recipe['destination'],
@@ -763,6 +798,9 @@ class RestartLifecycle:
             try:
                 accounts.commit_selection(recipe['destination'], expected_previous=recipe['old_selector'],
                     operation_id=self.operation_id, target_epoch=recipe['target_epoch'])
+                self.patch(fields={'selector_durability': 'confirmed'}, essential=False)
+                self.observe_effect('selector_commit', {**recipe['destination'], 'epoch': recipe['target_epoch'],
+                    'operation_id': self.operation_id}, {'selector': actual, 'durability': 'confirmed'})
             except Exception as error:
                 # A persisted destination with interrupted fsync is NOT old. Keep the
                 # durability uncertainty; do not kill/withhold an otherwise usable service.
@@ -866,6 +904,8 @@ class RestartLifecycle:
                         raise
                 continue
             self.patch(fields={'phase': 'starting', 'service': {'state': 'starting',
+                'account': self.transition['start_account'], 'host_pid': candidate.get('host_pid'),
+                'process_witness': witness, 'error': None,
                 'reason': 'candidate initializing/unbound' if alive else 'host.lock held; ownership unconfirmed'}}, essential=False)
             if self.clock() >= next_diagnostic:
                 print(f'Operation {self.operation_id}: replacement starting, not ready yet '
@@ -930,6 +970,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
         initial = initial or client.call('health')
         if lifecycle.record is None:
             lifecycle.admit(initial, rows)
+        lifecycle.observe_native_exits(rows)
         unsettled, historical = partition_unsettled(rows)
         settled = []
         if unsettled and close_idle and (control is None or all(reasons == [UNKNOWN_LEVEL] for _, reasons in unsettled)):
@@ -970,6 +1011,9 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                     statuses = [client.call('observer_retirement', operation_id=operation_id, **candidate)
                                 for candidate in pending]
                     report['phases']['observer_retirements'] = statuses
+                    for candidate, status in zip(pending, statuses):
+                        if status.get('outcome') == 'ended':
+                            lifecycle.observe_effect('retire_observer', candidate, {'retirement': status})
                     if any(row.get('outcome') == 'uncertain' for row in statuses):
                         raise RestartRefused('observer stop outcome is uncertain; exact receipts retained in recovery index ' + operation_id)
                     return all(row.get('outcome') == 'ended' for row in statuses)
@@ -1054,6 +1098,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
 
         # Final guard: fresh reads immediately before the signal.
         final_rows = list(client.call("list", all=True) or [])
+        lifecycle.observe_native_exits(final_rows)
         late_unsettled, late_historical = partition_unsettled(final_rows)
         if late_unsettled:
             detail = ('work became unsettled during restart; nothing was signalled - ' + '; '.join(
@@ -1131,6 +1176,8 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
             message=(f"host {host_pid} was sent SIGTERM but its PID/start witness was still present "
                      f"after {timeout:g}s; refusing to start a replacement - inspect it"))
         report["phases"]["host_exit_observed"] = True
+        lifecycle.observe_effect('host_signal', {'host_pid': host_pid, 'process_witness': final['process_witness']},
+            {'old_witness_absent': True, 'process_witness': final['process_witness']})
         lifecycle.patch(fields={'phases': report['phases']}, essential=False)
         lifecycle.continue_service()
     except Exception as error:
