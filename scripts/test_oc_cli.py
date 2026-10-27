@@ -1119,28 +1119,14 @@ class SessionsView(unittest.TestCase):
 
     def test_prune_plan_guards(self):
         import oc_sessions as S
-        day = 86400_000
-        now = 100 * day
-        old = self._sealed_prog(S, "POLD01", now - 10 * day, now - 11 * day, n_workers=2)
-        young = self._sealed_prog(S, "PYNG01", now - 2 * day, now - 3 * day)
-        unknown = self._sealed_prog(S, "PUNK01", 0, now - 30 * day)
-        busy = self._sealed_prog(S, "PBSY01", now - 20 * day, now - 20 * day)
-        live = self._sealed_prog(S, "PLIV01", 0, now - 50 * day); live.sealed = False
-        targets, skipped = S.prune_plan([old, young, unknown, busy, live], {"ses_PBSY01_w0": "busy"}, 7 * 86400, now)
-        self.assertEqual([p.core for p, _ in targets], ["POLD01"])
-        ids = [n.sid for n in targets[0][1]]
-        self.assertEqual(ids[-1], "ses_POLD01_c")                          # children first, conductor last
-        self.assertEqual(len(ids), 3)
-        self.assertEqual(sorted(p.core for p, _ in skipped), ["PBSY01", "PUNK01", "PYNG01"])  # live never listed
+        self.assertFalse(hasattr(S, 'prune_plan'))  # the second eligibility rule is retired, not wrapped beside it
+        with patch('oc_history.prune', return_value={'deleted': ['opencode:one'], 'failures': []}) as execute:
+            self.assertEqual(S.run_prune(36 * 3600, True), (1, 0))
+        execute.assert_called_once_with(older_than_days=1.5, dry_run=True)
 
     def test_persisted_never_pruned_and_tag_detected(self):
         import oc_sessions as S
-        day = 86400_000
-        p = self._sealed_prog(S, "PPER01", day, day)
-        p.persisted = True
-        targets, skipped = S.prune_plan([p], {}, 7 * 86400, 100 * day)
-        self.assertEqual(targets, [])
-        self.assertIn("persisted", skipped[0][1])
+        # Actual R6 eligibility is covered on the shared archive fixtures in test_oc_history.
         self.assertTrue(S.PERSIST_RE.search("[ap:Y3DWY2] 🧰 PROGRAM: Manager CLI #prog-root #oc-persist"))
         self.assertTrue(S.PERSIST_RE.search("x #oc-persist #curated--suppress"))
         self.assertFalse(S.PERSIST_RE.search("x #oc-persist--old"))
@@ -1169,19 +1155,24 @@ class SessionsView(unittest.TestCase):
 
     def test_unattributed_plan(self):
         import oc_sessions as S
-        day = 86400_000
-        now = 100 * day
-        prog = self._sealed_prog(S, "PPRG01", now, now)
-        mk = lambda sid, upd, parent=None: {"id": sid, "title": "cache-test-S1", "cost": 0.1,  # noqa: E731
-                                             "time": {"updated": upd}, **({"parentID": parent} if parent else {})}
-        rest = [mk("old_parent", now - 20 * day), mk("old_child", now - 19 * day, "old_parent"),
-                mk("mixed_parent", now - 20 * day), mk("young_child", now - 1 * day, "mixed_parent"),
-                mk("busy_one", now - 30 * day), mk("under_prog", now - 30 * day, "ses_PPRG01_c")]
-        groups, kept = S.unattributed_plan(rest, [prog], {"busy_one": "busy"}, 7 * 86400, now)
-        self.assertEqual([[s["id"] for s in g] for g in groups], [["old_child", "old_parent"]])  # child first
-        self.assertEqual(kept["active within the threshold"], 2)            # a family goes whole or not at all
-        self.assertEqual(kept["busy"], 1)
-        self.assertEqual(kept["hangs under a program's session"], 1)
+        self.assertFalse(hasattr(S, 'unattributed_plan'))
+
+    def test_prune_cli_delegates_before_snapshot_reads_and_keep_unattributed_is_noop(self):
+        import oc_sessions as S
+        for extra in ([], ['--keep-unattributed']):
+            with self.subTest(extra=extra), patch.object(sys, 'argv', ['sessions', '--prune', '--dry-run', *extra]), \
+                    patch.object(S, 'run_prune', return_value=(0, 0)) as execute, \
+                    patch.object(S, 'oc_sessions', side_effect=AssertionError('snapshot read before trim')):
+                self.assertEqual(S.main(), 0)
+                execute.assert_called_once_with(None, True, programs=None)
+
+    def test_prune_cli_older_than_and_program_scope(self):
+        import oc_sessions as S
+        with patch.object(sys, 'argv', ['sessions', '--prune', '--older-than', '36h', '--program', '[ap:ABC123]']), \
+                patch.object(S, 'run_prune', return_value=(0, 0)) as execute, \
+                patch.object(S, 'oc_sessions', side_effect=AssertionError('snapshot read before trim')):
+            self.assertEqual(S.main(), 0)
+            execute.assert_called_once_with(36 * 3600, False, programs=['[ap:ABC123]'])
 
     def test_delete_plan_guards(self):
         import oc_sessions as S

@@ -1396,10 +1396,11 @@ def _trim_file_bytes(path):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: live program membership and deletion subtrees join the archive; ledger age precedes the two root/seal reads, then program liveness/pins and Manager/persist/whole verified checks. First exclusions propagate to ancestors; last-moment R3/R4/R7 reuses only seal/root observations and the existing signature-checked export index, never a verified result.,
+#   comment=The ONE R1-R7 trim rule, optionally scoped to named programs: live membership and deletion subtrees join the archive; ledger age precedes the two root/seal reads, then liveness/pins and Manager/persist/whole verified checks. First exclusions propagate to ancestors; last-moment R3/R4/R7 reuses only root/seal observations and the signature-checked export index, never a verified result.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
-              pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None):
+              pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
+              programs=None):
     """Plan R1..R7 without writes. Times are milliseconds; every verification is fresh.
 
     Cheap excluded programs use the archive/OC census: their Claude members are
@@ -1443,6 +1444,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                          'role': (fields or {}).get('kind'), 'title': info.get('title'),
                          'manager': bool((fields or {}).get('manager')), 'evidence': 'live'}
         all_cores = set(ledger) | {r['program_core'] for r in rows.values() if r.get('program_core')}
+        if programs is not None:
+            all_cores &= {_core(handle) or handle for handle in programs}
         if recheck_key:
             target = rows.get(recheck_key) or archived.get(recheck_key) or {}
             all_cores = {target.get('program_core')} - {None}
@@ -1543,7 +1546,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                         exclude(row, 'R7', reason)
             if recheck_key:
                 group['sessions'] = [r for r in members if r['key'] in selected]
-        freestanding = [r for r in rows.values() if not r.get('program_core')] if not recheck_key else []
+        freestanding = [r for r in rows.values() if not r.get('program_core')] if not recheck_key and programs is None else []
         for row in freestanding:
             exclude(row, 'R1', 'not part of a program; freestanding history stays live')
         for row in live.values():
@@ -1674,10 +1677,10 @@ def _mark_pruned(con, keys):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for history prune, sweep and sessions --prune: dry run writes only JSON/report; execution is children-first through the existing OpenCode deleter or feature-detected forget. Each action gets fresh trim_plan R3/R4/R7; only the signature-checked V3 index is shared, no cached ok. Skips keep ancestors; pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
+#   comment=The ONE trim executor for history prune, sweep and sessions --prune, with an optional explicit program scope: dry run writes only JSON/report; children-first execution uses the existing OpenCode deleter or feature-detected forget. Each action gets fresh trim_plan R3/R4/R7, no cached ok. Skips keep ancestors; pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
-          older_than_days=None, dry_run=False, print_report=True):
+          older_than_days=None, dry_run=False, print_report=True, programs=None):
     """Execute the one plan, or write only its dry run. No confirmation, cap or wait.
 
     Claude completion is observed once through state after forget; an unfinished
@@ -1695,7 +1698,8 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     try:
         exports = ExportIndex(settings)  # signatures rechecked by verified; never a cached ok
         plan = trim_plan(con=con, settings=settings, sources=sources, host=host,
-                         workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days, exports=exports)
+                         workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days,
+                         exports=exports, programs=programs)
         path = write_trim_plan(plan, settings)
         result = {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
                   'waiting': [], 'failures': [], 'pruned_at_policy': 'OpenCode: DELETE returned; Claude: state by id shows archived and no forget_pending (this run or the next)',

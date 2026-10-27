@@ -107,6 +107,14 @@ No polling wait delays the command. Completed changes republish their months
 through the existing complete, atomic export writer. Database files do not
 shrink; their freed pages are reused, with no VACUUM.
 
+`oc.sh sessions --prune [--dry-run]` is a front end on that **same plan and
+executor**, now reporting both Claude and OpenCode. `--older-than 36h` overrides
+`trim_sealed_days` for that run; without it the setting wins. `--program` keeps
+its explicit program scope. Unattributed history always stays;
+`--keep-unattributed` remains accepted but changes nothing. A plain prune does
+not build the snapshot or read its own seal dates first. Dan's explicit
+`oc.sh sessions --delete H` remains separate and unchanged.
+
 ## Background operation and activation
 
 After a successful seal capture and ledger append attempt, `oc_seal.run` starts

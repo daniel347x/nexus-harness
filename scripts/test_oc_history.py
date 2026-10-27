@@ -1437,3 +1437,63 @@ def test_prune_cli_explicit_run_has_no_confirmation_or_force_argument(monkeypatc
     monkeypatch.setattr(h, 'prune', lambda **kw: calls.append(kw) or {'failures': []})
     assert h.main(['prune']) == 0
     assert calls[0]['dry_run'] is False and h.oc_history_settings.load().trim_enabled is False
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_sessions_prune_uses_same_fixtures_plan_and_executor(trim_env, monkeypatch, dry_run):
+    import oc_sessions
+    e = trim_env
+    calls = fake_oc_delete(e, monkeypatch)
+    expected = e.plan()
+    actual, seen = h.prune, []
+
+    def execute(**kwargs):
+        result = actual(**kwargs)
+        seen.append(result)
+        return result
+
+    monkeypatch.setattr(h, 'prune', execute)
+    count, failed = oc_sessions.run_prune(None, dry_run, con=e.con, sources=e.sources, host=e.host,
+        workflowy_factory=lambda: e.wf, pins=e.pins, print_report=False)
+    assert set(seen[0]['plan']['eligible']) == set(expected['eligible']) == {CC, OC}
+    assert failed == 0 and count == (0 if dry_run else 1) and calls == ([] if dry_run else [SID])
+
+
+def test_sessions_prune_never_deletes_unattributed_sessions(trim_env, monkeypatch):
+    import oc_sessions
+    e = trim_env
+    plain = 'ses_plain123456'
+    e.sources.infos.append(oc_info(plain, metadata={}, time={'created': 1, 'updated': 1}))
+    e.sources.messages[plain] = []
+    archive_and_export(e)
+    calls = fake_oc_delete(e, monkeypatch)
+    assert oc_sessions.run_prune(1, False, con=e.con, sources=e.sources, host=e.host,
+        workflowy_factory=lambda: e.wf, pins=e.pins, print_report=False) == (1, 0)
+    assert calls == [SID] and any(info['id'] == plain for info in e.sources.infos)
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE id=?', (plain,)).fetchone()[0] is None
+
+
+def test_sessions_prune_default_uses_setting_and_explicit_override_wins(trim_env, monkeypatch):
+    import oc_sessions
+    e = trim_env
+    settings = replace(h.oc_history_settings.load(), trim_sealed_days=9)
+    monkeypatch.setattr(h.oc_history_settings, 'load', lambda: settings)
+    monkeypatch.setattr(h, 'now_ms', lambda: MS)
+    calls = fake_oc_delete(e, monkeypatch)
+    args = dict(con=e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins, print_report=False)
+    assert oc_sessions.run_prune(None, False, **args) == (0, 0) and calls == []
+    assert oc_sessions.run_prune(86400, False, **args) == (1, 0) and calls == [SID]
+
+
+def test_trim_explicit_program_scope_is_a_selection_not_another_rule(trim_env, monkeypatch):
+    e = trim_env
+    e.sources.infos.append(oc_info('ses_other123456', metadata={'program': '[ap:DEF456]', 'kind': 'worker'}))
+    e.sources.messages['ses_other123456'] = []
+    archive_and_export(e)
+    h.oc_seal_ledger.append('DEF456', MS - 8 * 86400000, '[ap:SEALED]', 'oc_seal')
+    e.wf.notes['DEF456'] = root_note('[ap:SEALED]')
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run(programs=['[ap:ABC123]'])
+    assert calls == [SID] and result['deleted'] == [OC]
+    assert [g['core'] for g in result['plan']['programs']] == ['ABC123']
+    assert not any(handle == '[ap:DEF456]' for _, handle in e.wf.calls)

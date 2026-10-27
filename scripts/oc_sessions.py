@@ -8,19 +8,18 @@
     oc.sh sessions --program "[ap:B6900D]" [--to-dock]
     oc.sh sessions --program "[ap:B6900D],[ap:515SIP]"   # several programs (or repeat --program)
     oc.sh sessions --to-dock --dry-run  # show what would be written/deleted; write nothing
-    oc.sh sessions --prune --dry-run    # which sealed programs' sessions --prune would delete
+    oc.sh sessions --prune --dry-run    # the one archive-first history trim plan, both backends
     oc.sh sessions --prune --to-dock    # delete them, then write a fresh snapshot
 
 Sealed programs (Dan, Manager-Session-056): the --recent-sealed N (default 3) most recently sealed appear in full,
 like live programs; all older ones collapse into ONE table node (seal date, sessions, cost, totals). "Sealed when"
 is the Program Seal node's creation time (last session activity, marked ≈, if the seal node can't be found).
 
---prune deletes (DELETE /api/session/{id}) every OpenCode session of each SEALED program whose seal is at least
---older-than old (default 7d). Never a live program, never a program with any busy session, never one whose seal
-date is unknown, never a PERSISTED program. The Workflowy record is untouched; only the tails go.
-It ALSO deletes unattributed sessions (tests, probes, plain sessions) idle at least --older-than, a whole
-parent/child group at a time, never a busy one, never one hanging under a program's session; --keep-unattributed
-turns that off (Dan, Manager-Session-056).
+--prune is a front end on oc_history.trim_plan/prune, not the snapshot's seal-age rule. It reports and trims
+both backends, archive first: still-sealed programs older than trim_sealed_days (or --older-than), nothing live,
+waiting or starred, no Managers or #oc-persist programs, every removed descendant verified and backed up.
+Unattributed sessions are never trimmed; --keep-unattributed remains accepted and changes nothing.
+The dry run writes its complete plan JSON beside the archive. The Manager executes trimming on Dan's word.
 
 Persist (never pruned): --persist "[ap:X]" or --persist ses_f4c14768 (any session id of the program, prefix ok;
 comma-separated or repeated) tags the program root #oc-persist; --unpersist removes it. Persisted sealed programs
@@ -1236,63 +1235,6 @@ async def set_persist(progs: list[Program], cores: set[str], on: bool) -> int:
     return failed
 
 
-def prune_plan(progs: list[Program], status: dict[str, str], older_than_s: float,
-               now_ms: float) -> tuple[list[tuple[Program, list[Node]]], list[tuple[Program, str]]]:
-    """→ (targets: sealed programs old enough, each with its sessions in delete order · skipped, with why).
-    Live programs are never considered at all."""
-    targets: list[tuple[Program, list[Node]]] = []
-    skipped: list[tuple[Program, str]] = []
-    for p in sorted((p for p in progs if p.sealed), key=lambda p: p.seal_time()):
-        if not p.nodes():
-            continue
-        if p.persisted:
-            skipped.append((p, "📌 persisted"))
-        elif not p.sealed_at:
-            skipped.append((p, "seal date unknown (no Program Seal node found under the root)"))
-        elif now_ms - p.sealed_at < older_than_s * 1000:
-            skipped.append((p, f"sealed {seal_date_txt(p)}: younger than the threshold"))
-        elif p.busy(status):
-            skipped.append((p, f"{p.busy(status)} session(s) busy right now"))
-        else:
-            targets.append((p, [n for top in p.nodes() for n in _postorder(top)]))
-    return targets, skipped
-
-
-def unattributed_plan(rest: list[dict], progs: list[Program], status: dict[str, str], older_than_s: float,
-                      now_ms: float) -> tuple[list[list[dict]], Counter]:
-    """→ (groups to delete, each a parent/child family deepest-first · Counter of kept sessions by reason).
-    A family goes whole or not at all: its NEWEST activity must be ≥ older_than_s old and none of it busy.
-    A session whose parent chain reaches a program's session is never touched."""
-    attributed = {n.sid for p in progs for n in _all_nodes(p)}
-    by_id = {s["id"]: s for s in rest}
-    families: dict[str, list[tuple[int, dict]]] = {}
-    kept: Counter = Counter()
-    for s in rest:
-        cur, depth, root = s, 0, s["id"]
-        while cur.get("parentID") and depth < 50:
-            pid = cur["parentID"]
-            if pid in attributed:
-                root = None
-                break
-            if pid not in by_id:
-                break
-            cur, depth, root = by_id[pid], depth + 1, pid
-        if root is None:
-            kept["hangs under a program's session"] += 1
-            continue
-        families.setdefault(root, []).append((depth, s))
-    groups: list[list[dict]] = []
-    for members in families.values():
-        ss = [s for _, s in sorted(members, key=lambda m: -m[0])]
-        if any(_status(s["id"], status) != "idle" for s in ss):
-            kept["busy"] += len(ss)
-        elif now_ms - max(_t(s, "updated") for s in ss) < older_than_s * 1000:
-            kept["active within the threshold"] += len(ss)
-        else:
-            groups.append(ss)
-    return groups, kept
-
-
 def _delete(sids: list[str]) -> tuple[int, int]:
     """DELETE each session in order. → (deleted, failed). A 404 counts as already gone (a parent's delete took it)."""
     ok = failed = 0
@@ -1310,56 +1252,14 @@ def _delete(sids: list[str]) -> tuple[int, int]:
 #   id=oc_sessions@run_prune,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=--prune: DELETE /api/session/{id} for every session of each SEALED program sealed ≥ --older-than ago (default 7d), plus unattributed families idle that long; never persisted (#oc-persist) or busy programs, unknown seal dates, or sessions under a program.,
+#   comment=--prune front end on oc_history.prune's ONE plan/executor for both OpenCode and Claude: archive-first R1-R7, last-moment descendant checks, optional --older-than override and shared dry-run report/JSON. No snapshot seal-age eligibility or unattributed deletion; --keep-unattributed is a no-op.,
 # ]
-def run_prune(progs: list[Program], rest: list[dict], status: dict[str, str], older_than_s: float, dry_run: bool,
-              prune_unattributed: bool = True) -> tuple[int, int]:
-    """→ (sessions deleted, failures). Prints the plan, then acts on it unless dry_run."""
-    now = time.time() * 1000
-    targets, skipped = prune_plan(progs, status, older_than_s, now)
-    groups, kept = (unattributed_plan(rest, progs, status, older_than_s, now) if prune_unattributed
-                    else ([], Counter()))
-    days = older_than_s / 86400
-    n_sessions = sum(len(ns) for _, ns in targets)
-    print(f"{'DRY RUN — ' if dry_run else ''}prune: sealed programs sealed ≥ {days:g} day(s) ago → "
-          f"{len(targets)} program(s), {n_sessions} session(s), ${sum(p.cost() for p, _ in targets):.2f} of history")
-    for p, ns in targets:
-        print(f"   🗑️ {p.name} [ap:{p.core}] · sealed {seal_date_txt(p)} · {len(ns)} sessions · ${p.cost():.2f}")
-    for p, why in skipped:
-        print(f"   ⏭️ {p.name} [ap:{p.core}] · kept: {why}")
-    if prune_unattributed:
-        doomed = [s for g in groups for s in g]
-        names = Counter(_prefix_key(s.get("title") or "") for s in doomed)
-        listing = ", ".join(f"{k} ×{c}" for k, c in names.most_common(10)) + (" …" if len(names) > 10 else "")
-        print(f"   🗑️ unattributed · {len(doomed)} session(s) idle ≥ {days:g} day(s) · "
-              f"${sum(_cost(s) for s in doomed):.2f}" + (f": {listing}" if doomed else ""))
-        for why, c in kept.items():
-            print(f"   ⏭️ unattributed · {c} kept: {why}")
-    else:
-        print("   ⏭️ unattributed · all kept (--keep-unattributed)")
-    if dry_run or not (targets or groups):
-        return 0, 0
-    deleted = failed = 0
-    for p, ns in targets:
-        _, fresh = oc_status()                       # re-check right before touching this program
-        if p.busy(fresh):
-            print(f"   ⏭️ {p.name}: became busy, skipped")
-            continue
-        here, bad = _delete([n.sid for n in ns])
-        deleted, failed = deleted + here, failed + bad
-        print(f"   ✅ {p.name}: {here}/{len(ns)} sessions deleted")
-    if groups:
-        _, fresh = oc_status()
-        here = 0
-        for g in groups:
-            if any(_status(s["id"], fresh) != "idle" for s in g):
-                continue
-            ok, bad = _delete([s["id"] for s in g])
-            here, failed = here + ok, failed + bad
-        deleted += here
-        print(f"   ✅ unattributed: {here} sessions deleted")
-    print(f"prune done: {deleted} session(s) deleted" + (f", {failed} failed" if failed else ""))
-    return deleted, failed
+def run_prune(older_than_s: float | None = None, dry_run: bool = False, **kwargs) -> tuple[int, int]:
+    """The shared history executor; kwargs are its test-injection and program-scope seam."""
+    from oc_history import prune
+    result = prune(older_than_days=None if older_than_s is None else older_than_s / 86400,
+                   dry_run=dry_run, **kwargs)
+    return len(result['deleted']), len(result['failures'])
 
 
 def delete_plan(handles: list[str], sessions: list[dict], progs: list[Program], status: dict[str, str],
@@ -1635,7 +1535,7 @@ async def write_shelves_snapshot(args: argparse.Namespace) -> int:
 #   id=oc_sessions@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Entry point of the OpenCode snapshot: text view by default; --to-dock writes into the 📸 OpenCode SNAPSHOTS Dock. Program mode (unscoped) ends with the advisory 🌳 Git worktrees section unless --no-worktrees.,
+#   comment=OpenCode snapshot entry point, with --prune delegated directly to the shared history plan/executor before snapshot reads; --older-than overrides the one setting and --keep-unattributed is accepted without effect. --delete remains its separate explicit by-hand path; --to-dock retains snapshots and unscoped worktree advice.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description="OpenCode snapshot: OpenCode sessions grouped by program")
@@ -1667,17 +1567,16 @@ def main() -> int:
                     help="only these programs, e.g. [ap:B6900D] or \"[ap:B6900D],[ap:515SIP]\": comma-separated or "
                          "repeated; shown in full, sealed or not, with no Unattributed group (with --to-dock the "
                          "snapshot is scoped to them and says so in its name)")
-    ap.add_argument("--dry-run", action="store_true", help="with --to-dock / --prune: print what would be written/deleted; change nothing")
+    ap.add_argument("--dry-run", action="store_true", help="with --to-dock: preview only; with --prune: no deletion, complete plan JSON beside the archive")
     ap.add_argument("--quiet", action="store_true", help="with --to-dock: skip the console view")
     ap.add_argument("--sealed-detail", action="store_true", help="expand ALL sealed programs into their full session trees")
     ap.add_argument("--recent-sealed", type=int, default=3, metavar="N",
                     help="show the N most recently sealed programs in full; older ones collapse into one table node (default 3)")
     ap.add_argument("--prune", action="store_true",
-                    help="DELETE the OpenCode sessions of sealed programs sealed at least --older-than ago, and unattributed "
-                         "sessions idle that long (never busy or persisted ones)")
-    ap.add_argument("--older-than", type=parse_age, default=parse_age("7d"), metavar="AGE",
-                    help="with --prune: minimum age (seal date / last activity), e.g. 7d (default), 36h, 2w")
-    ap.add_argument("--keep-unattributed", action="store_true", help="with --prune: leave unattributed sessions alone")
+                    help="the shared archive-first history trim plan/executor (OpenCode and Claude); never unattributed history")
+    ap.add_argument("--older-than", type=parse_age, default=None, metavar="AGE",
+                    help="with --prune: override trim_sealed_days for this run, e.g. 7d, 36h, 2w")
+    ap.add_argument("--keep-unattributed", action="store_true", help="accepted for compatibility; unattributed sessions always stay")
     ap.add_argument("--delete", action="append", metavar="SID",
                     help="delete exactly these sessions (their child sessions first): id or prefix ≥ 8 chars, e.g. "
                          "ses_f4c14768; comma-separated or repeated. Refuses busy ones, a live program's conductor and "
@@ -1709,6 +1608,14 @@ def main() -> int:
             return asyncio.run(shelves_preview(a))
         return asyncio.run(write_shelves_snapshot(a))
 
+    prune_done = False
+    trim_deleted = trim_failed = 0
+    if a.prune and not (a.delete or a.persist or a.unpersist):
+        trim_deleted, trim_failed = run_prune(a.older_than, a.dry_run, programs=a.program)
+        prune_done = True
+        if not a.to_dock:
+            return int(bool(trim_failed))
+
     try:
         sessions = oc_sessions()
     except Exception as e:  # noqa: BLE001
@@ -1732,17 +1639,17 @@ def main() -> int:
     if (a.persist or a.unpersist) and not (a.prune or a.to_dock or a.delete):
         return 1 if persist_failed else 0
 
-    deleted = failed = 0
+    deleted, failed = trim_deleted, trim_failed
     if a.delete:
         d, f = run_delete(split_handles(a.delete), sessions, progs, status, a.dry_run, a.force)
         deleted, failed = deleted + d, failed + f
-    if a.prune:
-        d, f = run_prune(progs, rest, status, a.older_than, a.dry_run, not a.keep_unattributed)
+    if a.prune and not prune_done:
+        d, f = run_prune(a.older_than, a.dry_run, programs=a.program)
         deleted, failed = deleted + d, failed + f
     if a.delete or a.prune:
         if not a.to_dock:
             return 1 if failed else 0
-        if deleted:                                   # the snapshot that follows shows the server as it now is
+        if deleted and not prune_done:                # an early prune already precedes this fresh snapshot read
             sessions = oc_sessions()
             _, status = oc_status()
             progs, rest = asyncio.run(build_view(sessions, a.program))
