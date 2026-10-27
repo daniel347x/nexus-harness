@@ -148,6 +148,18 @@ Running mode cannot be combined with these selectors or detail/modal options. Sc
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
 A named program's compact view ends with its newest implementer telemetry rows (below).
 
+## Manager doorbells
+
+`oc.sh doorbells` lists the calling Claude Manager's live background tasks and the forks,
+forklifts and top-level quick seats it started that are still running, plus programs its
+forklifts launched (both backends). Each start is **watched** or **unwatched**, with an exact
+re-arm command for the latter. Nothing is registered, stopped, sent or re-armed by listing.
+`--manager cc-…` selects another conversation, `--session NNN` a Manager-Session label,
+and `--all` every Manager. Fresh seats carry only that numeric provenance stamp, not an
+exact creating-conversation id; the output says so. Unknown task targets/liveness, queued
+inbox work and unavailable backend reads are explicit. A launch-only forklift bell does not watch its running program,
+and a program bell does not follow a successor Conductor. No restart required.
+
 ## Archive cut at a wave boundary
 
 `bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews an earlier-record cut; `--apply` moves it.
