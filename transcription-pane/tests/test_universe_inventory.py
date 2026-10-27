@@ -15,7 +15,7 @@ from oc_history_settings import load
 from oc_pins import SessionPins
 from claude_headless.host import list_view, program_activity
 from claude_reader import ClaudeReader, ReaderError
-from claude_live import ClaudeFacade
+from claude_live import ClaudeFacade, PaneHostClient
 from opencode_programs import OpenCodePrograms
 
 NOW = 1_800_000_000.0
@@ -205,6 +205,20 @@ class Inventory(unittest.TestCase):
             release.set()
             thread.join(4)
         self.assertFalse(thread.is_alive())
+
+    def test_inventory_preserves_injected_subclasses_and_replaced_read_clients(self):
+        class Client(PaneHostClient):
+            def __init__(self, host):
+                self.host = host
+            def call(self, method, **params):
+                return self.host.call(method, **params)
+        first, second = FakeHost([record(1, days=1)]), FakeHost([record(2, days=1)])
+        facade = self.facade(Client(first))
+        self.assertEqual(self.all_rows(facade)[0]['executionId'], first.records[0]['execution_id'])
+        facade.client = Client(second)
+        self.assertEqual(self.all_rows(facade)[0]['executionId'], second.records[0]['execution_id'])
+        self.assertTrue(any(m == 'list' for m, _ in first.calls))
+        self.assertTrue(any(m == 'list' for m, _ in second.calls))
 
     def test_opencode_cold_first_page_then_uncapped_full_background_and_one_call_steady_refresh(self):
         fake = FakeOpenCode([session(n, days=n / 100) for n in range(6501)])

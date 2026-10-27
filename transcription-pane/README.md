@@ -662,7 +662,8 @@ handling; no cross-origin OPTIONS grant; no-store):
   for the phone's Manager chip picker. OpenCode's session list and busy map read server-side
   (Basic auth stays in the server), cached 8 s, returned as tree rows (`opencode_programs.program_rows`):
   whole program sessions with their `program`, freestanding sessions and children without one,
-  and display-only `socket` where stamped. No age filter or row cap remains in `program_rows`.
+  and display-only `socket` where stamped. No age filter or row cap remains in `program_rows`;
+  the unpaged inventory response has no conversation-page byte ceiling either.
   Incremental reads stop at a page containing an unchanged `time.updated`; a full uncapped
   enumeration every `universe_idle_scan_minutes` (10 by default) catches deletions and old members.
   Universe activity is `max(time.updated, time.idle)` in ms; existing display-row clocks stay seconds.

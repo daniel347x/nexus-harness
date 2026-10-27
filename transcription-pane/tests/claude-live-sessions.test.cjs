@@ -657,6 +657,14 @@ test('U2.2 inventory reaches beyond the former 1024 server-page cap',async()=>{
   await f.api.list();assert.equal(pages,1025);assert.equal(f.api.state.inventory.length,1);assert.doesNotMatch(f.el('sessions-status').textContent,/unavailable|longer than/);
 });
 
+test('U2.2 unpaged OpenCode inventory accepts more than 8 MiB without losing whole units',async()=>{
+  const rows=Array.from({length:6501},(_,n)=>ocRow(String(n),{id:'ses_'+String(n).padStart(12,'0'),program:'LARGE1',
+    title:'t'.repeat(300),model:'m'.repeat(200),directory:'/'+('d'.repeat(1023))}));
+  const data=ocEnv(rows);assert.ok(Buffer.byteLength(JSON.stringify(data))>8*1024*1024);
+  const f=fixture(undefined,{opencode:()=>data});await f.api.setView('all');
+  assert.equal(f.api.state.oc.status,'complete');assert.equal(f.api.state.oc.rows.length,6501);
+});
+
 test('U12.10 roots: the top-painted rectangle follows p.active, collapsed/expanded, busy/waiting and both backends, never mere liveness',async()=>{
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   // DOM activity already existed: the regression is its painter being covered by the head.

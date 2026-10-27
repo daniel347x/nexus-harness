@@ -121,7 +121,7 @@
         return timeOnly?time:`${parts.weekday}, ${parts.month} ${day}${suffix}, ${parts.year} ${time}`;
       } catch(_) {return clock(seconds);}
     }
-    async function json(url, options = {}) {
+    async function json(url, options = {}, responseLimit = PAGE_BYTES) {
       const ctrl = new AbortController(), abort = () => ctrl.abort();
       options.signal?.addEventListener('abort',abort,{once:true});
       if (options.signal?.aborted) ctrl.abort();
@@ -132,10 +132,10 @@
         if (response.body?.getReader) {
           const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true}); let total=0;
           try { while(true) { const part=await reader.read(); if(part.done)break; total+=part.value.byteLength;
-            if(total>PAGE_BYTES)throw new Error('history response limit; not cropped'); text+=decoder.decode(part.value,{stream:true}); }
+            if(total>responseLimit)throw new Error('history response limit; not cropped'); text+=decoder.decode(part.value,{stream:true}); }
             text+=decoder.decode();
           } catch(e) { await reader.cancel().catch(()=>{}); throw e; }
-        } else { text=await response.text(); if(bytes(text)>PAGE_BYTES)throw new Error('history response limit; not cropped'); }
+        } else { text=await response.text(); if(bytes(text)>responseLimit)throw new Error('history response limit; not cropped'); }
         if(ctrl.signal.aborted)throw new Error('history request cancelled or timed out');
         const data=JSON.parse(text);
         if(!response.ok) { const e=new Error(data.error || ('HTTP '+response.status)); e.code=response.status; e.status=data.status; throw e; }
@@ -1408,15 +1408,17 @@
     //   id=opc-pane@listOpenCodePrograms,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View-bound OpenCode tree metadata on its independent 15 s cadence; an older pane's view-query 400 retries without it, and a superseded view cannot publish. Keep the source observedAt and last-known rows on failure; neither inventory nor optional details gate fast activity.,
+    //   comment=View-bound OpenCode tree metadata on its independent 15 s cadence; the unpaged inventory has no conversation-page byte cap. An older pane's view-query 400 retries without it, and a superseded view cannot publish. Keep source observedAt and last-known rows on failure; neither inventory nor optional details gate fast activity.,
     // ]
     async function ocList() {
       if(state.ocBusy)return;state.ocBusy=true;
       const generation=++state.ocGeneration,selectedView=setView();state.ocAbort?.abort();state.ocAbort=new AbortController();
       try {
         let data;
-        try {data=await json('/api/opencode/programs'+(state.viewSupported.opencode?'?view='+selectedView:''),{signal:state.ocAbort.signal});}
-        catch(e) {if(e.code!==400 || !state.viewSupported.opencode)throw e;state.viewSupported.opencode=false;data=await json('/api/opencode/programs',{signal:state.ocAbort.signal});}
+        // This endpoint is deliberately unpaged/uncapped. Conversation and
+        // detail reads still use json's ordinary per-page byte allowance.
+        try {data=await json('/api/opencode/programs'+(state.viewSupported.opencode?'?view='+selectedView:''),{signal:state.ocAbort.signal},Infinity);}
+        catch(e) {if(e.code!==400 || !state.viewSupported.opencode)throw e;state.viewSupported.opencode=false;data=await json('/api/opencode/programs',{signal:state.ocAbort.signal},Infinity);}
         if(generation!==state.ocGeneration)return;
         if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || !Array.isArray(data.sessions))throw new Error('invalid OpenCode program list');
         if(data.status!=='complete')throw new Error(typeof data.error==='string' && data.error?data.error:'status '+data.status);

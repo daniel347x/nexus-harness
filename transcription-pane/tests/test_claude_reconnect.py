@@ -79,7 +79,8 @@ class ReconnectFacadeTests(unittest.TestCase):
             collected_record(SLEEP),
             host_record(LIVE, started_at=2000.0),
         ])
-        self.facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
+        self.facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host,
+                                   clock=lambda: 5000.0)  # the fixture's own epoch, matching its 1000/2000 launch stamps
         self.sleep_row = next(r for r in self.facade.sessions()['sessions'] if r['executionId'] == execution(SLEEP))
         self.sleep_target = self._target(self.sleep_row)
 
@@ -248,7 +249,8 @@ class ReconnectWireTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.host = ReconnectHost([collected_record(SLEEP), host_record(LIVE, started_at=2000.0)])
-        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
+        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host,
+                                  clock=lambda: 5000.0)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_reader = self.reader
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)

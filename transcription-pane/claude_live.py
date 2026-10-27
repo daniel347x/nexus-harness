@@ -349,8 +349,9 @@ class ClaudeFacade:
         self.command_client = command_client or host_client or PaneManagerClient()
         # Inventory and slow evidence use independent transports, never another
         # reader's deadline or the facade lock that Send/target validation uses.
-        self.inventory_client = PaneHostClient() if isinstance(self.client, PaneHostClient) else self.client
-        self.idle_client = PaneHostClient() if isinstance(self.client, PaneHostClient) else self.client
+        self._source_owner = self.client
+        self.inventory_client = PaneHostClient() if host_client is None else self.client
+        self.idle_client = PaneHostClient() if host_client is None else self.client
         self.universe = universe_state if universe_state is not None else UniverseEvidence()
         self.clock = clock
         self.spawn_idle = spawn or (lambda work: threading.Thread(target=work, daemon=True,
@@ -784,10 +785,19 @@ class ClaudeFacade:
             summary['reconnectBlockers'] = blocked  # decided on the full record, not this summary
         return summary
 
+    def _source_client(self, *, idle=False):
+        """Preserve an injected/replaced adapter; only default IPC owns separate transports."""
+        if self.client is not self._source_owner:
+            return self.client
+        return self.idle_client if idle else self.inventory_client
+
     def _inventory_call(self, method, **params):
         """Use the same fixed reader transport without holding the control/facade lock."""
         try:
-            value = self.inventory_client.call(method, **params)
+            client = self._source_client()
+            if isinstance(client, PaneHostClient):
+                client.reader_deadline = time.monotonic() + 12
+            value = client.call(method, **params)
             if method == 'list':
                 if not isinstance(value, list):
                     raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
@@ -797,7 +807,7 @@ class ClaudeFacade:
         except ReaderError:
             raise
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
-            raise ReaderError(502, 'read-failure', 'host inventory unavailable') from error
+            raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
 
     def _universe_rows(self, records):
         """Only normalize evidence; the existing ended/busy and program rules remain owners."""
@@ -838,10 +848,13 @@ class ClaudeFacade:
         now_ms = self.clock() * 1000
         since = now_ms - self.universe.settings.idle_unsealed_days * 86_400_000
         try:
+            client = self._source_client(idle=True)
+            if isinstance(client, PaneHostClient):
+                client.reader_deadline = time.monotonic() + 12
             activity = None
             if supported and not self.activity_unsupported:
                 try:
-                    reply = self.idle_client.call('program_activity', since=since)
+                    reply = client.call('program_activity', since=since)
                     activity = {p['core']: p['last_at'] for p in reply['programs']}
                     now_ms = reply['as_of']
                 except (ValueError, ReaderError) as error:
@@ -851,7 +864,7 @@ class ClaudeFacade:
                         raise
                     self.activity_unsupported = True
             if activity is None:
-                records = self.idle_client.call('list', summary=True,
+                records = client.call('list', summary=True,
                     window_days=self.universe.settings.idle_unsealed_days)
                 activity = {}
                 for record in records:
