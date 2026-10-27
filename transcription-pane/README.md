@@ -765,6 +765,48 @@ labeled **Native history boundary**, not another live target. Native-only prior
 history is not guessed into the host's Refine context; select that history source
 deliberately if needed. No text-only or provider-message-ID-only deduplication.
 
+### 📦 History archive API (`/api/history/*`)
+
+`history_archive.py` (`HistoryArchive`) reads the session archive (MasterSpec §3; written only by
+`scripts/oc_history.py`) behind `server.py`'s `_history_route`: GET only (405), the same origin guard as
+`/api/claude/*` (so the Tailscale Serve policy covers it), no cross-origin preflight (403). The archive path comes
+from `oc_history_settings.load().archive_path` at every request; the file is opened read-only (`mode=ro`, one
+connection behind one lock, one read transaction per answer) by the first `/api/history/*` request and never before.
+An absent file is a 200 with `status: "empty"` and empty lists, checked again by the next request; a file that cannot
+be read or lacks §3.3's tables is 503 `unavailable`. No live route ever reads it. Every answer carries
+`schemaVersion: 1, backend: "history"`; times are epoch seconds (the archive stores milliseconds). Each parameter at
+most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `bad-request`.
+
+- **`programs?before=&limit=`** (`limit` 1–100, default 24): `{units, claude, opencode, hasMore, nextBefore, total,
+  archive: {lastSweepAt}}`. Units newest first by `last_at`, ties by unit key descending, whole: every drawn member of
+  each unit is in `claude` or `opencode`. A unit holding only parked warm forks is skipped and the page still fills.
+  `nextBefore` is an opaque keyset cursor (`[A-Za-z0-9_-]`); a page followed by more is full. `total` counts the rows
+  of the `units` and `sessions` tables (warm forks and warm-only units included).
+- **`sessions?unit=` or `?keys=k1,…`** (exactly one; at most 80 distinct keys): `{claude, opencode, missing}`. A key
+  read alone keeps the attribution its unit gives it. `missing` lists keys (or the unit) the archive lacks; a parked
+  warm fork has no row and is not missing.
+- **`glance?key=`**: `/api/claude/glance`'s shape, `{key, messages, call, lastAt, model, partial: false}`: the newest
+  five turns with text (the live glance rule, 1,200 characters each), the last tool of the newest assistant turn that
+  made calls (`ok → stored`, `error → error`, `unknown → pending-or-missing`). An unknown key is 404 `missing`.
+- **`events?key=[&fileEpoch=][&fromSeq=|&cursor=]`**: a schema-1 page shaped like `/api/opencode/events`
+  (`source: "history"`, `deltaCursor: null`, `busy: false`, `sessionInfo`), one row per turn, dense `seq`, at most 100
+  rows and 8 MiB (a turn too large is 413 `response-limit`, never cropped). No position = the newest page
+  (`hasMore: false`); `fromSeq` reads forward from that row; `cursor` (needs `fileEpoch`, excludes `fromSeq`)
+  continues forward from where the previous page ended. A `fileEpoch` other than the body's is 409 `stale-epoch`.
+  Rows are read-only: `thinking: []`, no Inspect; each call carries `previewData` built from the archived
+  120-character preview (a cut preview shows its whole members and the cut string ending in `…`) and `childKey`, the
+  archived key of the conversation it started.
+
+Member rows keep the live shapes, so the sidebar's renderers draw them unchanged: a host session through
+`host_row_fields` (`/api/claude/sessions`' row), an unmanaged transcript as a native row, a subagent as a
+native-subagent row, an OpenCode session through `opencode_row` with `busy: false`. Every row adds History's fixed
+values: `storeRef: "history"`, `sessionRef: "h_" + b64u(key)`, `scopes: [{label: "main", scopeRef: "h_" +
+b64u(key + ":main")}]`, `fileEpoch: "h_" + body_sha256[:16]`, `targetRef`, `liveState`, `lastContext` and `successor`
+null, `lifecycle: "ended"`, history-only `capabilities` (`subagents` when archived children exist), and
+`archived: {key, archivedAt, prunedAt}` and `telemetry` (stored at archive time). `sessionLabel`/`nameSource` come
+from the stored chosen name, `turnFacts` from `turn_facts_json`. `programs` and `sessions` never decode a
+conversation body; `glance` and `events` parse only the turns they show.
+
 ### Reader and index limits
 
 Read record 16 MiB; combined selected input/output and prose/page bodies 8 MiB;

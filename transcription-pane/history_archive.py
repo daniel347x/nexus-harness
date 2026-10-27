@@ -457,7 +457,7 @@ def _integer(value, name, low, high):
 #   id=opc-history@HistoryArchive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The /api/history/* reader (§3.8): opens the archive read-only on the first request (path from oc_history_settings at every request; absent = empty, never cached; unreadable or tableless = 503), one connection behind one lock, one read transaction per answer; rows from host_row_fields/opencode_row plus stored columns; bodies only for glance/events.,
+#   comment=The /api/history/ reader (§3.8): opens the archive read-only on the first request (path from oc_history_settings at every request; absent = empty, never cached; unreadable or tableless = 503), one connection behind one lock, one read transaction per answer; rows from host_row_fields/opencode_row plus stored columns; bodies only for glance/events.,
 # ]
 class HistoryArchive:
     """The pane's one History reader. Nothing is opened until a /api/history/* request asks."""

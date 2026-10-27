@@ -2478,7 +2478,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._history_route,
     #   slice_labels=opc-pane,opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/* (📦 History) behind the /m origin guard (_claude_origin), GET only (405), answered by HistoryArchive.route, which opens the archive read-only on the first such request; errors keep §3.8's statuses (400 bad-request, 404 missing, 409 stale-epoch, 413 response-limit, 503 unavailable).,
+    #   comment=GET /api/history/ routes (📦 History) behind the /m origin guard (_claude_origin), GET only (405), answered by HistoryArchive.route, which opens the archive read-only on the first such request; errors keep §3.8's statuses (400 bad-request, 404 missing, 409 stale-epoch, 413 response-limit, 503 unavailable).,
     # ]
     def _history_route(self, path, query):
         try:
