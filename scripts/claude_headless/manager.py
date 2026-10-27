@@ -45,8 +45,8 @@ in the loop. Everything above about the Manager role, Workflowy, the Manager Ses
 Toolkit and initiative applies unchanged; this section adapts the harness.
 
 - **Shell and file tools** are Claude Code's Bash, Read, Write, Edit, Grep and Glob. Windows drive
-  paths translate to `/mnt/e/…`; use WSL paths for Bash. The root-search rule above applies to these
-  tools as written, and the host refuses a root search with a message naming what to search instead.
+  paths translate to `/mnt/e/…`; use WSL paths for Bash. Never search `__repos` or a repository root
+  recursively — the rule above applies to these tools exactly as written.
 - **Native Workflowy names** under the MCP server key `workflowy` are `mcp__workflowy__node`,
   `mcp__workflowy__anchor`, `mcp__workflowy__beacon`, `mcp__workflowy__glimpse`,
   `mcp__workflowy__lightning_rod`, `mcp__workflowy__slice_group`, `mcp__workflowy__tag` and
@@ -211,16 +211,15 @@ BODY_OVERRIDES = (
         "\n"
         "- **Searching file contents:** the **Grep** tool (pattern, path, an optional include "
         "glob, case sensitivity, result limit). Built on ripgrep: it honours `.gitignore` and "
-        "returns results grouped by file, with line numbers; one repository's root is fine.\n"
-        "- **Searching file names / paths:** the **Glob** tool, with `path` set to a named "
-        "subfolder only: it ignores `.gitignore` and walks every file under `path` whatever the "
-        "pattern, with no timeout. Names across a whole repository: `rg --files -g '‹glob›' ‹repo›`.\n"
+        "returns results grouped by file, with line numbers.\n"
+        "- **Searching file names / paths:** the **Glob** tool (pattern, path, hidden files, "
+        "result limit).\n"
         "\n"
         "The shell's `rg` remains available when specialized flags are needed (context lines with "
-        "`-C`, columns with `--column`, piping), aimed like the rest, but Grep is the go-to default "
-        "for files the map doesn't cover and for what it can't answer (call sites, string "
-        "occurrences, tests). A hit far into a very long line (a one-line beacon comment or "
-        "docstring) can be cropped in a preview; `rg --column` in the shell finds it.",
+        "`-C`, columns with `--column`, piping), but Grep and Glob are the go-to default for files "
+        "the map doesn't cover and for what it can't answer (call sites, string occurrences, "
+        "tests). A hit far into a very long line (a one-line beacon comment or docstring) can be "
+        "cropped in a preview; `rg --column` in the shell finds it.",
     ),
 )
 """The exact OpenCode-only passages replaced for the native harness: (name, anchor, replacement).
