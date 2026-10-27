@@ -28,21 +28,25 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
   fork    --base cc-… --socket "[ap:S]" [--variant V] [--model anthropic/M] [--target F] [--title T] [--no-wait]
                                                            → a NATIVE CLAUDE FORK of a seat (a pre-pass): CLAUDE SEATS
   quick   --agent quick-… --socket "[ap:S]" [--program "[ap:PROG]"] [--parent-seat ses_…|cc-…] [--variant V] [--target F]
-          [--title T] [--no-wait] [--timeout 540]          → a QUICK worker (with --parent-seat: a quick helper): a fresh
+          [--map HANDLE ... | --no-map] [--title T] [--no-wait] [--timeout 540]
+                                                           → a QUICK worker (with --parent-seat: a quick helper): a fresh
                                                              session in the quick-worker folder, whose AGENTS.md is its whole
                                                              doctrine; no base, no manifest; the socket's note is its prompt.
                                                              A Claude agent (quick-opus55-‹level›, quick-fable51-‹level›)
                                                              starts a Claude Code session on Dan's Max subscription
-                                                             instead: CLAUDE SEATS below
-  quick   --fork-from ses_… [--before msg_…] --socket "[ap:JOB]" [--program "[ap:ROOT]"] [--map "[ap:MAP]" ...]
+                                                              instead: CLAUDE SEATS below. Its first message names every
+                                                              --map (repeatable; several values or comma lists), else the
+                                                              program's maps, else maps inferred from repositories named
+                                                              in the job; --no-map omits them. Helpers get only explicit maps.
+  quick   --fork-from ses_… [--before msg_…] --socket "[ap:JOB]" [--program "[ap:ROOT]"] [--map "[ap:MAP]" ... | --no-map]
           [--model P/M#V] [--title T] [--no-wait]          → a FORK worker: the Manager's conversation forked before a
                                                              message, restamped as a quick worker whose job is the socket's
                                                              note. A QUICK PROGRAM's fork route ([ap:XUWU84]) passes the
                                                              recorded --before and --program; the MANAGER forking itself
                                                              omits both: --before is then derived (the first message after
                                                              its latest user message, only while it is running that turn),
-                                                             and --map names every Project Map the fork cross-checks
-                                                             (repeatable; several values or comma lists also work)
+                                                              and --map names every Project Map the fork cross-checks,
+                                                              else the program's maps (--no-map omits them)
   quick   --fork-self --socket "[ap:JOB]" [--title T] [--no-wait] [--force]
                                                            → a CLAUDE Manager forks ITSELF into a quick fork worker from
                                                              inside its own turn: MANAGER FORKS below
@@ -1120,13 +1124,29 @@ def fork_claude(a) -> int:
 QUICK_DIR = "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker"
 
 
+# @beacon[
+#   id=oc-seat@quick_prompt,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The fresh quick worker/helper first message: identity and socket, plus every supplied Project Map with the full-render instruction; no maps leaves the original message unchanged.,
+# ]
 def quick_prompt(*, sid: str, socket: str, program: str | None, helper: bool,
-                 as_said: str = "as your instructions file says") -> str:
+                 as_said: str = "as your instructions file says", map_handles: list[str] | None = None) -> str:
     """The one message a quick worker or quick helper receives: who it is, its session id, and its socket, whose note is
-    its prompt. A Claude seat's instructions are its system prompt (as_said='as your instructions say')."""
+    its prompt. Supplied maps get the shared §3 full-render instruction. A Claude seat's instructions are its system
+    prompt (as_said='as your instructions say'); without maps the original message is byte-identical."""
     who = "a QUICK HELPER" if helper else "a QUICK WORKER"
-    return (f"You are {who} (session {sid})" + (f" in program {program}" if program else "") + ". "
+    text = (f"You are {who} (session {sid})" + (f" in program {program}" if program else "") + ". "
             f"Your socket is {socket}: its note is your prompt. Read it in full and follow it, {as_said}.")
+    if map_handles:
+        if len(map_handles) == 1:
+            text += (f" Your Project Map is {map_handles[0]}: render it in full before you act, then read it as §3 "
+                     "of your instructions says.")
+        else:
+            maps = ", ".join(map_handles[:-1]) + " and " + map_handles[-1]
+            text += (f" Your Project Maps are {maps}: render each in full before you act, then read them as §3 "
+                     "of your instructions says.")
+    return text
 
 
 def wait_quick_mcp(max_s: int = 90) -> None:
@@ -1211,24 +1231,27 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one QUICK worker or helper: anthropic/* routes to Claude Code on Max, else validate agent/model then create in the quick-worker folder; fresh workers append best-effort per-socket run numbers to their existing titles, helpers unchanged; wait for Workflowy MCP and print id before sending.,
+#   comment=Start one QUICK worker or helper with supplied maps in its first message (no resolution or inference here): anthropic/* routes to Claude Code Max, else validate and create in the quick-worker folder; preserve title numbering, wait for Workflowy MCP and print id before sending.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
                 parent_seat: str | None = None, helper: bool = False, force: bool = False,
-                lookup_conductor: bool = True, conductor_n: int | None = None) -> str:
+                lookup_conductor: bool = True, conductor_n: int | None = None,
+                map_handles: list[str] | None = None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Raises SystemExit, or
     oc_backend.SeatError (with its exit code) on the Claude side. conductor_n numbers a seat started without the
     Conductor lookup (oc_quick's worker, started before its Conductor: row 001). Program workers carry their own
     role/remediation marker after the socket; --title supplies detail. Fresh workers append an optional stored
-    per-socket run number; helpers retain name-only titles. Numbering never holds launch preparation."""
+    per-socket run number; helpers retain name-only titles. Numbering never holds launch preparation. Maps are passed
+    through to the first message, never resolved or inferred by this starter."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
-                                  force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n)
+                                  force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
+                                  map_handles=map_handles)
     helper = bool(parent_seat) or helper
     parent_program = None
     if parent_seat:
@@ -1271,7 +1294,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     sid = s["id"]
     print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(variant, agent)}) · "
           f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
-    send(sid, quick_prompt(sid=sid, socket=socket, program=program, helper=helper))
+    send(sid, quick_prompt(sid=sid, socket=socket, program=program, helper=helper, map_handles=map_handles))
     return sid
 
 
@@ -1319,17 +1342,19 @@ def prompt_labels(composed: dict) -> dict:
 #   id=oc-seat@start_quick_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=A QUICK worker/helper on Claude Code Max: model/level, cross-backend socket guard, composed prompt and immutable labels; fresh workers append best-effort per-socket run numbers to their existing titles, helpers unchanged; oc_claude.start guards quota/cap, launches and acknowledges → cc-….,
+#   comment=A QUICK worker/helper on Claude Code Max: model/level, socket guard, composed system prompt and immutable labels; supplied maps reach its first message without resolution or inference here; preserve title numbering; oc_claude.start guards quota/cap, launches and acknowledges → cc-….,
 # ]
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
                        parent_seat: str | None = None, helper: bool = False, force: bool = False,
-                       lookup_conductor: bool = True, conductor_n: int | None = None) -> str:
+                       lookup_conductor: bool = True, conductor_n: int | None = None,
+                       map_handles: list[str] | None = None) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit. Program titles keep socket then role/context
     before automatic or explicit detail, then a best-effort per-socket run number; helpers retain the old policy.
-    Display failures never refuse, and numbering never waits."""
+    Display failures never refuse, and numbering never waits. Supplied maps pass through to the first message;
+    this starter never resolves or infers them."""
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent or ""):
         raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")
     choice = oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
@@ -1364,7 +1389,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     with claude_hints():
         res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
                               prompt=quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
-                                                  as_said="as your instructions say"),
+                                                  as_said="as your instructions say", map_handles=map_handles),
                               role="helper" if helper else "worker", cwd=QUICK_DIR, socket=socket, program=program,
                               parent=parent_seat, agent=agent, owning_conductor=cond[0] if cond else None,
                               context_target=target, labels=labels, execution_id=eid, on_id=announce)
@@ -1778,8 +1803,127 @@ def resolve_maps(handles: list[str]) -> list[str]:
     return asyncio.run(_resolve())
 
 
+# @beacon[
+#   id=oc-seat@infer_maps,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Best-effort Project Map inference from the user's configured location: find repositories named by absolute job paths, search each direct map once for exact repository roots, retain AP-IDs in job order and print one outcome line; never blocks a start on missing or unreadable map evidence.,
+# ]
+async def infer_maps(job_text: str | None = None, *, socket: str | None = None,
+                     wf: Workflowy | None = None) -> list[str]:
+    """Infer maps for a top-level quick job, using a supplied Workflowy connection or opening one. A socket supplies
+    the job text for a direct seat; oc_quick passes its already-read file. Missing/unreadable evidence returns [] and
+    every invocation prints exactly one line. Explicit --map resolution remains separate and strict."""
+    def reply(text: str) -> dict:
+        obj, _ = json.JSONDecoder().raw_decode((text or "").lstrip())
+        if not isinstance(obj, dict):
+            raise ValueError("unexpected Workflowy reply")
+        if obj.get("success") is False or obj.get("error"):
+            raise ValueError(str(obj.get("error") or "Workflowy read failed"))
+        return obj
+
+    def no_map(reason: str) -> tuple[list[str], str]:
+        return [], f"🗺️ no Project Map added ({reason})"
+
+    def repositories(text: str) -> list[str]:
+        roots = []
+        starts = list(re.finditer(r"(?<![\w])(?:/mnt/[A-Za-z]/|[A-Za-z]:[\\/])", text))
+        for i, start in enumerate(starts):
+            end = starts[i + 1].start() if i + 1 < len(starts) else len(text)
+            raw = re.split(r'''[\r\n`"<>|]''', text[start.start():end], maxsplit=1)[0]
+            raw = raw.strip().rstrip(".,;:!?)]}' ")
+            if re.match(r"^[A-Za-z]:[\\/]", raw):
+                raw = f"/mnt/{raw[0].lower()}/" + raw[3:].replace("\\", "/")
+            while raw:
+                path = Path(raw)
+                # A file, a missing file and a missing subdirectory all start at their nearest existing ancestor.
+                while not path.exists() and path != path.parent:
+                    path = path.parent
+                if not path.is_dir():
+                    path = path.parent
+                while path != path.parent and not (path / ".git").exists():
+                    path = path.parent
+                if (path / ".git").exists():
+                    root = str(path.resolve())
+                    if root not in roots:
+                        roots.append(root)
+                    break
+                # Unquoted prose can follow a path; try its shorter whitespace boundaries without losing spaces
+                # inside a real directory name. This never scans a directory's contents.
+                parts = raw.rsplit(None, 1)
+                raw = parts[0] if len(parts) == 2 else ""
+        return roots
+
+    async def infer(client: Workflowy) -> tuple[list[str], str]:
+        config = reply(await client.call("system", "config.get", {}))
+        location = config.get("project_maps_location")
+        if not isinstance(location, str) or not location.strip():
+            return no_map("no location set")
+        text = job_text
+        if text is None:
+            _, text = await client.read_note(socket)
+        roots = repositories(text)
+        if not roots:
+            return no_map("the job names no repository")
+        alternatives = []
+        for i, root in enumerate(roots):
+            forms = [re.escape(root)]
+            windows = re.fullmatch(r"/mnt/([A-Za-z])(?:/(.*))?", root)
+            if windows:
+                segments = [windows[1] + ":", *(windows[2] or "").split("/")]
+                forms.append(r"[\\/]".join(re.escape(part) for part in segments))
+            alternatives.append(f"(?P<repo_{i}>" + "|".join(forms) + ")")
+        query = "(?:" + "|".join(alternatives) + r")(?![\w\-/\\]|\.\w)"
+        pattern = re.compile(query, re.I)
+        matches, seen = [], set()
+        for child in await client.children(location.strip()):
+            handle = child["uuid"]
+            result = await client.call("node", "search", {"root_handle": handle, "query": query,
+                                      "is_regex": True, "context_lines": 0, "max_matches": 1})
+            # node.search is a compact text report; accept structured fixtures/older replies as well.
+            try:
+                count = reply(result).get("returned_matches", 0)
+            except json.JSONDecodeError:
+                footer = re.search(r"\breturned_matches=(\d+)", result)
+                if not footer:
+                    raise ValueError("unreadable node.search reply")
+                count = int(footer[1])
+            if int(count) < 1:
+                continue
+            identity = reply(await client.call("node", "resolve", {"node_handle": handle}))
+            uuid = identity.get("uuid")
+            if not uuid or not identity.get("match_count"):
+                raise ValueError(f"map {handle} is unreadable")
+            if uuid in seen:
+                continue
+            seen.add(uuid)
+            ap = str(identity.get("ap_id") or "")
+            found = ap if ap_core(ap) else str(uuid)
+            hit = pattern.search(result)
+            order = int(hit.lastgroup.removeprefix("repo_")) if hit else len(roots)
+            matches.append((order, found))
+        if not matches:
+            return no_map("no map under the location names " + ", ".join(roots))
+        matches.sort(key=lambda row: row[0])   # stable: maps of the same repository keep their location order
+        maps = [handle for _, handle in matches]
+        named_roots = [root for i, root in enumerate(roots) if any(order == i for order, _ in matches)] or roots
+        return maps, (f"🗺️ Project Map {', '.join(maps)} added (the job names {', '.join(named_roots)}); "
+                      "--no-map to omit")
+
+    try:
+        if wf is not None:
+            maps, line = await infer(wf)
+        else:
+            async with Workflowy() as client:
+                maps, line = await infer(client)
+    except (Exception, SystemExit) as e:
+        maps, line = no_map("location unreadable: " + (" ".join(str(e).split())[:160] or type(e).__name__))
+    print(line, flush=True)
+    return maps
+
+
 def program_quick_maps(program: str | None) -> list[str]:
-    """The Project Maps a program root's policy names, for a fork worker's restamp; [] when none. A quick
+    """The Project Maps a program root's policy names, for a fresh worker's first message or a fork's restamp; [] when none. A quick
     program's, and still its own after the program is promoted in place to the full procedure ([ap:XUWU84])."""
     if not program:
         return []
@@ -1803,12 +1947,13 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat quick`: start a QUICK worker/helper, --fork-from an OpenCode Manager conversation (resolve every explicit --map before starting, repeatable, multi-value or comma lists, else cross-check every policy.maps entry with legacy policy.map fallback), or --fork-self a Claude Manager (start_manager_fork, socket/title/force only); then wait or return with --no-wait.,
+#   comment=`oc_seat quick`: explicit maps resolve before any start; fresh workers get program maps or best-effort repository inference, helpers only explicit maps, --no-map omits them; OpenCode forks cross-check explicit/program maps; --fork-self keeps the Claude Manager route unchanged; then wait or return with --no-wait.,
 # ]
 def cmd_quick(a) -> int:
     from oc_common import map_arguments
     if getattr(a, "fork_self", False):
         given = [flag for flag, value in (("--fork-from", a.fork_from), ("--before", a.before), ("--map", a.map),
+                                          ("--no-map", getattr(a, "no_map", False)),
                                           ("--agent", a.agent), ("--program", a.program),
                                           ("--parent-seat", a.parent_seat), ("--helper", a.helper),
                                           ("--model", a.model), ("--variant", a.variant),
@@ -1822,9 +1967,8 @@ def cmd_quick(a) -> int:
                   "exits 0; its done line shows the fork's cache HIT/MISS")
             return 0
         return wait_any(sid, a.timeout)
-    if not a.fork_from and (a.before or a.map):
-        raise SystemExit("❌ --before and --map belong to the fork route (--fork-from); a fresh quick worker's Project Map "
-                         "goes in its socket's note")
+    if not a.fork_from and a.before:
+        raise SystemExit("❌ --before belongs to the fork route (--fork-from)")
     if a.fork_from:
         if a.parent_seat or a.helper:
             raise SystemExit("❌ --fork-from starts a fork worker, never a helper")
@@ -1840,14 +1984,33 @@ def cmd_quick(a) -> int:
             raise SystemExit(f"❌ {source}: {e}: nothing started")
         if not a.before:
             print(f"   fork boundary: before {before} (the first message after the latest user message)", flush=True)
-        map_handles = resolve_maps(map_arguments(a.map)) if a.map else program_quick_maps(a.program)
+        if a.map:
+            map_handles = resolve_maps(map_arguments(a.map))
+        elif getattr(a, "no_map", False):
+            map_handles = []
+        else:
+            try:
+                map_handles = program_quick_maps(a.program)
+            except (Exception, SystemExit):
+                map_handles = []
         sid = start_quick_fork(source=source, before=before, socket=a.socket, program=a.program, title=a.title,
                                 model=a.model, map_handles=map_handles, force=a.force)
     else:
         if not a.agent:
             raise SystemExit("❌ --agent is required (a quick-* agent), unless --fork-from starts a fork worker")
+        map_handles = []
+        if a.map:
+            map_handles = resolve_maps(map_arguments(a.map))
+        elif not getattr(a, "no_map", False) and not (a.parent_seat or a.helper):
+            try:
+                map_handles = program_quick_maps(a.program)
+            except (Exception, SystemExit):
+                pass   # an unavailable default map never prevents a start
+            if not map_handles:
+                map_handles = asyncio.run(infer_maps(socket=a.socket))
         sid = start_quick(agent=a.agent, socket=a.socket, program=a.program, title=a.title, model=a.model,
-                          variant=a.variant, target=a.target, parent_seat=a.parent_seat, helper=a.helper, force=a.force)
+                          variant=a.variant, target=a.target, parent_seat=a.parent_seat, helper=a.helper, force=a.force,
+                          map_handles=map_handles)
     if a.no_wait:
         print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
         return 0
@@ -2668,9 +2831,12 @@ def main() -> int:
     q.add_argument("--before", help="with --fork-from: the message the fork stops before (a quick program's "
                    "policy.fork_from.before). Omitted: derived as the first message after the source's latest user "
                    "message, which requires the source to be running that turn (the Manager forking itself)")
-    q.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
-                   help="with --fork-from: Project Maps to cross-check; repeat, pass several handles or comma lists "
-                        "(default: every policy.maps entry, or legacy policy.map, when --program names a root)")
+    maps = q.add_mutually_exclusive_group()
+    maps.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
+                      help="Project Maps in the fresh worker's first message (fork: cross-check each); repeat, pass "
+                           "several handles or comma lists. Default: program policy.maps (legacy policy.map), else "
+                           "infer from repositories named in a fresh job; helpers get only explicit maps")
+    maps.add_argument("--no-map", action="store_true", help="omit Project Maps: no program default or inference")
     q.add_argument("--program", help="the program root (stamped on the session; a helper inherits its lead's)")
     q.add_argument("--parent-seat", help="a quick worker starting a helper: its own session id (ses_… or cc-…)")
     q.add_argument("--helper", action="store_true", help="start a quick HELPER without naming its parent (the Manager's "

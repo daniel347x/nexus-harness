@@ -167,7 +167,7 @@ class LaunchOrder(unittest.TestCase):
     def launch(self, route: str) -> tuple[list[str], str, int]:
         events, notes = [], []
 
-        async def check(a):
+        async def check(a, job_text):
             return {"parent": {"uuid": "a4601724-2b0f-4806-b976-e36e3580b081"}, "board": None, "maps": []}
 
         async def create_home(a, job_text):
@@ -281,13 +281,10 @@ class ManagerFork(unittest.TestCase):
         self.assertNotIn("for program", p)
         self.assertIn("render the current Project Map [ap:K8FSEV] in full", p)
 
-    def test_before_and_map_belong_to_the_fork_route(self):
-        for over in ({"before": "a2"}, {"map": "[ap:K8FSEV]"}):
-            a = argparse.Namespace(fork_from=None, before=None, map=None, agent="quick-sol61-high", socket="[ap:S]")
-            for k, v in over.items():
-                setattr(a, k, v)
-            with self.assertRaises(SystemExit):
-                oc_seat.cmd_quick(a)          # refused before any server or Workflowy call
+    def test_before_belongs_to_the_fork_route(self):
+        a = argparse.Namespace(fork_from=None, before="a2", map=None, agent="quick-sol61-high", socket="[ap:S]")
+        with self.assertRaisesRegex(SystemExit, "--before belongs to the fork route"):
+            oc_seat.cmd_quick(a)          # refused before any server or Workflowy call
 
 
 class Small(unittest.TestCase):

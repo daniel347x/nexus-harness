@@ -3,7 +3,7 @@ r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap
 
     oc.sh quick --parent "‹session Dock›" --title "‹what›" --job FILE --route fork|fresh|scouted \
                 --authority "Dan, Manager-Session-NNN, ‹date› — '‹his words›'" \
-                [--map "[ap:MAP]" ...] [--fork-from ses_…] [--before msg_…] \
+                [--map "[ap:MAP]" ... | --no-map] [--fork-from ses_…] [--before msg_…] \
                 [--worker-speed fast|standard] [--worker-thinking xhigh] [--worker quick-…] \
                 [--conductor-speed fast|standard | --model provider/model] [--variant xhigh] \
                 [--continuations 2] [--board "[ap:QHUADA]"] \
@@ -14,7 +14,9 @@ Everything is checked before the first write:
            the Board and every supplied Project Map resolve · on the fork route the Manager session exists and the fork
            boundary is found: the first message after its latest user message (or --before), so the fork holds Dan's
            request and none of the turn in progress. --map is repeatable, accepts several values or comma lists,
-           and collapses duplicate nodes. policy.maps records every map; policy.map keeps the first (null if omitted).
+           and collapses duplicate nodes. Omitted maps are inferred from repositories named in the job, using
+           system.config.get's project_maps_location; missing/unreadable evidence never stops the launch. --no-map
+           omits them. policy.maps records every map; policy.map keeps the first (null with no maps).
            A Claude worker (--worker quick-opus55-‹level› or quick-fable51-‹level›, medium|high|xhigh|max: Claude Code on
            Dan's Max subscription, id cc-…) is checked against the Claude host instead of OpenCode's catalog: its model and level, its composed
            prompt, a usable host and the Max quota guard and seat cap. A Claude Conductor (--model anthropic/claude-…
@@ -287,8 +289,8 @@ async def resolve(wf: Workflowy, handle: str, what: str) -> dict:
     return j
 
 
-async def check(a) -> dict:
-    """Resolve every supplied handle before writes; collapse map aliases by resolved UUID, keeping their order."""
+async def check(a, job_text: str) -> dict:
+    """Before writes: resolve supplied handles, or infer maps from the job unless --no-map; keep map order and AP-IDs."""
     async with Workflowy() as wf:
         parent = await resolve(wf, a.parent, "--parent")
         board = await resolve(wf, a.board, "--board") if a.board else None
@@ -296,8 +298,11 @@ async def check(a) -> dict:
         for handle in map_arguments(a.map):
             mp = await resolve(wf, handle, "--map")
             if mp["uuid"] not in seen:
-                maps.append(mp)
+                ap = str(mp.get("ap_id") or "")
+                maps.append(ap if ap_core(ap) else mp["uuid"])
                 seen.add(mp["uuid"])
+        if not a.map and not a.no_map:
+            maps = await oc_seat.infer_maps(job_text, wf=wf)
     return {"parent": parent, "board": board, "maps": maps}
 
 
@@ -352,7 +357,7 @@ async def write_root_and_board(root: str, note: str, board: str | None, row: str
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: resolve every repeatable/multi-value/comma-list --map before any write, collapse aliases, persist and print all maps, pass every fork cross-check; independent model/thinking selectors and runtime admission precede root + job + worker + Board + Conductor. A real five-hour quota refusal arms recovery before root creation; forks inherit the Manager.,
+#   comment=`oc.sh quick`: resolve explicit maps or infer them from job repositories under the configured location before any write (--no-map omits); persist/print all maps and pass them to fresh first messages or fork cross-checks; model selectors and runtime admission precede root + job + worker + Board + Conductor; forks inherit the Manager.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -362,9 +367,11 @@ def main() -> int:
                                                   "note, verbatim: the contract and the first worker's prompt")
     ap.add_argument("--route", required=True, choices=ROUTES)
     ap.add_argument("--authority", required=True, help="Dan's words at launch: 'Dan, Manager-Session-NNN, ‹date› — …'")
-    ap.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
-                    help="Project Maps: repeat --map, pass several handles, or use comma lists; duplicates collapse "
-                         "(omitted: policy.maps is [], policy.map is null)")
+    maps = ap.add_mutually_exclusive_group()
+    maps.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
+                      help="Project Maps: repeat --map, pass several handles, or use comma lists; duplicates collapse. "
+                           "Omitted: infer from repositories named in the job via the configured Project Maps location")
+    maps.add_argument("--no-map", action="store_true", help="record no Project Maps; skip inference")
     ap.add_argument("--fork-from", help="fork route: the Manager's own session id (the first line of context_status)")
     ap.add_argument("--before", help="fork route: the message to fork before (default: the first message after the "
                                      "session's latest user message)")
@@ -436,9 +443,9 @@ def main() -> int:
                                  "boundary: run this from inside the Manager's turn, or pass --before msg_…")
 
     # ---- Workflowy checks
-    found = asyncio.run(check(a))
+    found = asyncio.run(check(a, job_text))
     parent = found["parent"]["uuid"]
-    map_handles = [mp["ap_id"] if ap_core(str(mp.get("ap_id") or "")) else mp["uuid"] for mp in found["maps"]]
+    map_handles = found["maps"]
 
     # Resolve all handles first: even quota admission can write a durable recovery check on a real launch.
     check_runtimes(a.worker, a.model, a.variant, dry_run=a.dry_run,
@@ -477,7 +484,7 @@ def main() -> int:
                                                       conductor_n=1)
             else:
                 worker_sid = oc_seat.start_quick(agent=a.worker, socket=job, program=root, title=a.title,
-                                                 lookup_conductor=False, conductor_n=1)
+                                                 lookup_conductor=False, conductor_n=1, map_handles=map_handles)
             state = "running"
         except (SystemExit, oc_backend.SeatError) as e:
             record = f"worker start failed at launch: {str(e)[:300]}"

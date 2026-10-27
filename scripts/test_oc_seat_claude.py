@@ -26,6 +26,9 @@ def socket_names(monkeypatch):
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Implementer · fixture task", raising=False)
     monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (
         "Implementer · fixture task", "session_role: IMPLEMENTER\n", ""))
+    async def no_maps(*args, **kwargs):
+        return []
+    monkeypatch.setattr(oc_seat, "infer_maps", no_maps)   # inference has its own offline Workflowy fixtures
 
 
 @pytest.fixture
@@ -100,6 +103,30 @@ def test_claude_quick_worker_start(host, monkeypatch):
     assert f"⚡ QUICK WORKER {sid} · quick-opus55-high (anthropic/claude-opus-5-5#high · Claude Code on Max)" in out
     assert "acknowledged by Claude" in out and "🔋 Max quota" in out
     assert oc_claude.HINT != oc_seat.SEAT_HINT                                # hints restored after the start
+
+
+@pytest.mark.parametrize("maps,sentence", [
+    (["[ap:MAP001]"], "Your Project Map is [ap:MAP001]: render it in full before you act, then read it as §3 of your instructions says."),
+    (["[ap:MAP001]", "[ap:MAP002]"], "Your Project Maps are [ap:MAP001] and [ap:MAP002]: render each in full before you act, then read them as §3 of your instructions says."),
+    (["[ap:MAP001]", "[ap:MAP002]", "[ap:MAP003]"], "Your Project Maps are [ap:MAP001], [ap:MAP002] and [ap:MAP003]: render each in full before you act, then read them as §3 of your instructions says."),
+])
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_fresh_first_message_names_every_supplied_map(host, monkeypatch, maps, sentence, backend):
+    def never(*args, **kwargs):
+        raise AssertionError("starters must not resolve or infer maps")
+    monkeypatch.setattr(oc_seat, "resolve_maps", never)
+    monkeypatch.setattr(oc_seat, "infer_maps", never)
+    sent = []
+    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
+    monkeypatch.setattr(oc_seat, "oc_create_session", lambda **k: (200, {"id": "ses_maps"}))
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text: sent.append(text))
+    sid, _ = run(oc_seat.start_quick, agent="quick-opus55-high" if backend == "claude" else "quick-ds41-flash",
+                 socket="[ap:JOB]", program="[ap:ROOT]", map_handles=maps)
+    text = host.sent[-1] if backend == "claude" else sent[-1]
+    base = oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False,
+                               as_said="as your instructions say" if backend == "claude" else "as your instructions file says")
+    assert text == base + " " + sentence
 
 
 def test_oc_quick_numbers_its_pre_conductor_worker_001_on_both_backends(host, monkeypatch):

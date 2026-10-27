@@ -814,8 +814,16 @@ the API). A Claude Manager's own fork is `quick --fork-self` (below), which name
 `--map "[ap:A]" "[ap:B]"` or `--map "[ap:A],[ap:B]"` (forms may be mixed). Every handle resolves
 before writes; duplicate nodes collapse in first-seen order. `policy.maps` records the full list;
 `policy.map` keeps the first map, or null. Readers fall back to an old scalar `policy.map` when
-`maps` is absent. The scouted Conductor renders each map; `oc.sh seat quick --fork-from …` cross-checks
-each, using the same `--map` forms or the program policy by default. `--dry-run` prints every map.
+`maps` is absent. Every fresh worker's first message names its maps and tells it to render each in full before
+acting, on both backends; the scouted Conductor also renders each map, and OpenCode fork workers cross-check each.
+`oc.sh seat quick --map …` accepts the same forms without `--fork-from`; with `--program` it defaults to the program's
+maps. Without supplied/program maps, a top-level fresh seat infers them from the repositories named in its socket.
+`oc.sh quick` infers on every route when `--map` is omitted, before writes, and records the result in the policy
+(`--dry-run` shows it). Inference reads `system.config.get` → `project_maps_location`, then searches each direct map
+under that location for the exact repository root path, in WSL or Windows form; paths to files/subdirectories and
+similarly named repositories do not count as a map naming that root. Each inference prints one outcome line;
+missing/unreadable settings, maps or a disconnected tab never prevent a start. `--no-map` (exclusive with `--map`)
+skips defaults/inference and records `maps: []`, `map: null` in a quick program. Helpers get only explicit `--map`.
 
 **Native Claude forks (`oc_seat fork --base cc-…`).** `fork --base cc-… --socket "[ap:S]" [--variant V]
 [--model anthropic/M] [--target F] [--parent-seat …] [--no-wait]` (`fork_claude`) forks a Claude seat through
