@@ -1,0 +1,904 @@
+#!/usr/bin/env python3
+"""Permanent, reduced Claude/OpenCode history. Run through ``oc.sh history``.
+
+Sources are read-only. This module alone writes the history archive; the pane
+does not import it. A session, its body and its unit are committed together.
+There are deliberately no locks outside SQLite, retries, retention limits or
+source caches. Wave 3 adds the prune/junk verbs to this command's verb table.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+import zlib
+
+import oc_client
+import oc_history_settings
+import oc_seal_ledger
+from claude_headless.host import list_program, list_recency
+
+PANE = Path(__file__).resolve().parents[1] / 'transcription-pane'
+if str(PANE) not in sys.path:
+    sys.path.insert(0, str(PANE))
+from claude_reader import TurnLedger
+from opencode_programs import opencode_row, _core, SEAT_TITLE, SESSION_ID
+
+SCHEMA_VERSION = ARCHIVE_VERSION = 1
+SESSION_TYPES = (
+    ('key', 'TEXT PRIMARY KEY NOT NULL'), ('unit_key', 'TEXT NOT NULL'),
+    ('backend', 'TEXT NOT NULL'), ('id', 'TEXT NOT NULL'), ('native_uuid', 'TEXT'),
+    ('program_core', 'TEXT'), ('parent_key', 'TEXT'), ('kind', 'TEXT NOT NULL'),
+    ('role', 'TEXT'), ('title', 'TEXT'), ('chosen_name', 'TEXT'), ('socket', 'TEXT'),
+    ('manager_session', 'TEXT'), ('cwd', 'TEXT'), ('created_at', 'INTEGER NOT NULL'),
+    ('first_at', 'INTEGER'), ('last_at', 'INTEGER NOT NULL'), ('close_reason', 'TEXT'),
+    ('outcome', 'TEXT'), ('cost_usd', 'REAL'), ('tokens_json', 'TEXT'),
+    ('models_json', 'TEXT NOT NULL'), ('levels_json', 'TEXT NOT NULL'),
+    ('turns', 'INTEGER NOT NULL'), ('turn_facts_json', 'TEXT NOT NULL'),
+    ('telemetry_json', 'TEXT'), ('source_json', 'TEXT NOT NULL'), ('notes_json', 'TEXT'),
+    ('raw_bytes', 'INTEGER NOT NULL'), ('witness', 'TEXT NOT NULL'),
+    ('body_sha256', 'TEXT NOT NULL'), ('body_bytes', 'INTEGER NOT NULL'),
+    ('archived_at', 'INTEGER NOT NULL'), ('pruned_at', 'INTEGER'),
+    ('archive_version', 'INTEGER NOT NULL'),
+)
+SESSION_COLUMNS = tuple(name for name, _ in SESSION_TYPES)
+UNIT_COLUMNS = ('unit_key', 'kind', 'program_core', 'first_at', 'last_at', 'sessions',
+                'cost_usd', 'backends_json', 'sealed_at', 'seal', 'telemetry_json', 'archived_at')
+DDL = f"""
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions ({','.join(n + ' ' + t for n, t in SESSION_TYPES)},
+    UNIQUE(backend,id));
+CREATE INDEX IF NOT EXISTS sessions_unit_last ON sessions(unit_key,last_at);
+CREATE INDEX IF NOT EXISTS sessions_program ON sessions(program_core);
+CREATE INDEX IF NOT EXISTS sessions_last ON sessions(last_at);
+CREATE TABLE IF NOT EXISTS bodies (key TEXT PRIMARY KEY REFERENCES sessions(key),
+    codec TEXT NOT NULL CHECK(codec = 'zlib-json'), body BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS units (unit_key TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL,
+    program_core TEXT, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+    sessions INTEGER NOT NULL, cost_usd REAL, backends_json TEXT NOT NULL,
+    sealed_at INTEGER, seal TEXT, telemetry_json TEXT, archived_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS units_last ON units(last_at DESC,unit_key DESC);
+"""
+
+
+def compact(value, *, sort_keys=False):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), sort_keys=sort_keys)
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def stamp_ms(value):
+    """Claude ISO/seconds -> archive milliseconds, never OpenCode's already-ms clock."""
+    if isinstance(value, str):
+        try:
+            return int(datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp() * 1000)
+        except (ValueError, OverflowError):
+            return None
+    if type(value) in (int, float):
+        return int(value * 1000)
+    return None
+
+
+def open_archive(path, *, readonly=False):
+    """Open the sole writer's schema, or an existing archive read-only (absent = None)."""
+    path = Path(path) if str(path) != ':memory:' else ':memory:'
+    if readonly:
+        if not path.exists():
+            return None
+        con = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, isolation_level=None)
+    else:
+        if path != ':memory:':
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(path.parent, 0o700)
+        con = sqlite3.connect(str(path), isolation_level=None, timeout=10)
+        con.execute('PRAGMA busy_timeout=10000')
+        con.execute('PRAGMA journal_mode=WAL')
+        con.execute('PRAGMA synchronous=FULL')
+        con.execute('PRAGMA foreign_keys=ON')
+        try:
+            con.executescript('BEGIN IMMEDIATE;\n' + DDL)
+            for key, value in (('schema_version', SCHEMA_VERSION), ('archive_version', ARCHIVE_VERSION),
+                               ('created_at', now_ms())):
+                con.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', (key, str(value)))
+            con.commit()
+        except BaseException:
+            con.rollback()
+            con.close()
+            raise
+        if path != ':memory:':
+            os.chmod(path, 0o600)
+    con.row_factory = sqlite3.Row
+    con.execute('PRAGMA busy_timeout=10000')
+    return con
+
+
+def meta_get(con, key):
+    row = con.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone() if con else None
+    return row[0] if row else None
+
+
+def meta_set(con, key, value):
+    con.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                (key, str(value)))
+
+
+class IncompleteTranscript(ValueError):
+    """The writer has not finished the last JSONL record; take it on the next run."""
+
+
+def transcript_records(path):
+    """Stream records and parse failures, with no line/size cap or on-disk parse cache."""
+    with Path(path).open('rb') as source:
+        for line in source:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    record = None
+            except (ValueError, UnicodeError, RecursionError):
+                if not line.endswith(b'\n'):
+                    raise IncompleteTranscript('incomplete-last-line') from None
+                record = None
+            yield line, record
+
+
+# @beacon[
+#   id=opc-history@claude_transcript_witness,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The sole transcript witness: inode size mtime_ns and last parseable record UUID in canonical sorted JSON; verification scans the whole file while archiving may pass its same-scan snapshot. An incomplete final JSONL record waits for the next sweep.,
+# ]
+def claude_transcript_witness(path, *, snapshot=None):
+    if snapshot is None:
+        stat = Path(path).stat()
+        last_uuid = None
+        for _line, record in transcript_records(path):
+            if record and isinstance(record.get('uuid'), str):
+                last_uuid = record['uuid']
+    else:
+        stat, last_uuid = snapshot
+    return compact({'ino': stat.st_ino, 'kind': 'claude-transcript', 'last_uuid': last_uuid,
+                    'mtime_ns': stat.st_mtime_ns, 'size': stat.st_size}, sort_keys=True)
+
+
+# @beacon[
+#   id=opc-history@claude_record_witness,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The sole witness for a host launch with no transcript: generation state and the host's own list_recency clock, without copying the host's attribution or recency rules.,
+# ]
+def claude_record_witness(record):
+    return compact({'kind': 'claude-record', 'generation': record.get('generation'),
+                    'last_activity_at': list_recency(record), 'state': record.get('state')}, sort_keys=True)
+
+
+# @beacon[
+#   id=opc-history@opencode_witness,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The sole OpenCode witness: all-message count plus updated and idle clocks from info read BEFORE messages; the idle marker detects assistant rewrites at a turn's end.,
+# ]
+def opencode_witness(info, messages):
+    times = info.get('time') or {}
+    return compact({'kind': 'opencode-session', 'messages': len(messages),
+                    'time_idle': times.get('idle'), 'time_updated': times.get('updated')}, sort_keys=True)
+
+
+@dataclass
+class Reduced:
+    turns: list = field(default_factory=list)
+    created_at: int | None = None
+    last_at: int | None = None
+    cost: float | None = None
+    tokens: dict | None = None
+    cwd: str | None = None
+    facts: dict = field(default_factory=dict)
+    notes: dict = field(default_factory=lambda: {'unparsable_lines': 0, 'unknown_record_types': {}})
+    witness: str = ''
+    raw_bytes: int = 0
+    fork: bool = False
+
+
+def turn(role, ts, text):
+    return {'seq': 0, 'role': role, 'ts': ts, 'text': text}
+
+
+def add_turn(reduced, value):
+    value['seq'] = len(reduced.turns)
+    reduced.turns.append(value)
+
+
+def tool_entry(name, status, value, child=None):
+    return {'name': name, 'status': status, 'preview': compact(value)[:120], 'child': child}
+
+
+def note_unknown(reduced, kind):
+    key = str(kind or '<missing>')
+    counts = reduced.notes['unknown_record_types']
+    counts[key] = counts.get(key, 0) + 1
+
+
+# @beacon[
+#   id=opc-history@reduce_claude,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The one archive Claude reducer: file-order prompts and answers, coalesced split assistant message IDs, ordered input previews with tool-result status and subagent links; no thinking or outputs. Parse failures and unknown types are counted, native fork copies retained, live TurnLedger supplies the facts shape.,
+# ]
+def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
+    """Reduce one JSONL transcript; TurnLedger is used only for its existing display facts."""
+    reduced, children = Reduced(), children or {}
+    stat = Path(path).stat()
+    ledger = TurnLedger(native_uuid if not subagent else None)
+    agent = Path(path).stem.removeprefix('agent-') if subagent else None
+    pending, pending_id, last_uuid = [], None, None
+    results, calls = {}, {}
+
+    def flush():
+        nonlocal pending, pending_id
+        if not pending:
+            return
+        ordered = sorted(pending, key=lambda r: r['apiBlockIndex']) if all(
+            type(r.get('apiBlockIndex')) is int for r in pending) else pending
+        first, text, tools = pending[0], [], []
+        for record in ordered:
+            message = record.get('message') if isinstance(record.get('message'), dict) else {}
+            content = message.get('content') or []
+            if isinstance(content, str):
+                content = [{'type': 'text', 'text': content}]
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get('type') == 'text' and isinstance(block.get('text'), str):
+                    text.append(block['text'])
+                elif block.get('type') == 'tool_use':
+                    ident = block.get('id')
+                    entry = tool_entry(str(block.get('name') or '?'), results.get(ident, 'unknown'),
+                                       block.get('input'), children.get(ident))
+                    tools.append(entry)
+                    if isinstance(ident, str):
+                        calls.setdefault(ident, []).append(entry)
+        if any(text) or tools:
+            value = turn('assistant', stamp_ms(first.get('timestamp')), '\n'.join(text))
+            if tools:
+                value['tools'] = tools
+            model = (first.get('message') or {}).get('model')
+            effort = next((r['effort'] for r in pending if isinstance(r.get('effort'), str)), None)
+            if isinstance(model, str):
+                value['model'] = model
+            if effort is not None:
+                value['effort'] = effort
+            add_turn(reduced, value)
+        pending, pending_id = [], None
+
+    known_drops = {'attachment', 'queue-operation', 'last-prompt', 'atis-latch', 'cost-state', 'mode', 'system'}
+    for line, record in transcript_records(path):
+        ledger.observe(line, agent)
+        if record is None:
+            flush()
+            reduced.notes['unparsable_lines'] += 1
+            continue
+        if isinstance(record.get('uuid'), str):
+            last_uuid = record['uuid']
+        stamp = stamp_ms(record.get('timestamp'))
+        if stamp is not None:
+            if reduced.created_at is None:
+                reduced.created_at = stamp
+            reduced.last_at = stamp
+        if reduced.cwd is None and isinstance(record.get('cwd'), str):
+            reduced.cwd = record['cwd']
+        kind = record.get('type')
+        if record.get('isMeta') is True or (not subagent and record.get('isSidechain') is True):
+            flush()
+            continue
+        message = record.get('message') if isinstance(record.get('message'), dict) else {}
+        ident = message.get('id')
+        if kind == 'assistant':
+            if pending and (ident is None or pending_id != ident):
+                flush()
+            pending_id = ident
+            pending.append(record)
+            continue
+        flush()
+        if kind == 'user':
+            content, text = message.get('content'), []
+            if isinstance(content, str):
+                content = [{'type': 'text', 'text': content}]
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get('type') == 'tool_result':
+                    tool_id = block.get('tool_use_id')
+                    status = 'error' if block.get('is_error') is True else 'ok'
+                    if results.get(tool_id) == 'error':
+                        status = 'error'
+                    results[tool_id] = status
+                    for entry in calls.get(tool_id, []):
+                        entry['status'] = status
+                elif block.get('type') == 'text' and isinstance(block.get('text'), str):
+                    if not block['text'].strip().startswith('<system-reminder>'):
+                        text.append(block['text'])
+            if any(text):
+                value = turn('user', stamp, '\n'.join(text))
+                origin = record.get('origin') if isinstance(record.get('origin'), dict) else {}
+                if record.get('turnOrigin') == 'task_notification' or origin.get('kind') == 'task-notification':
+                    value['origin'] = 'task-notification'
+                elif '[Request interrupted by user]' in value['text']:
+                    value['origin'] = 'interrupt'
+                add_turn(reduced, value)
+        elif kind == 'cost-state':
+            cost = record.get('totalCostUSD')
+            reduced.cost = cost if type(cost) in (int, float) else None
+            reduced.tokens = record.get('modelUsage')
+        elif kind not in known_drops and not (isinstance(kind, str) and kind.startswith('api-request')):
+            note_unknown(reduced, kind)
+    flush()
+    ledger.status = 'complete'
+    ledger.unreadable = max(ledger.unreadable, reduced.notes['unparsable_lines'])
+    reduced.facts, reduced.fork = ledger.summary(), ledger.fork_at is not None
+    reduced.raw_bytes = stat.st_size
+    reduced.witness = claude_transcript_witness(path, snapshot=(stat, last_uuid))
+    return reduced
+
+
+# @beacon[
+#   id=opc-history@reduce_opencode,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The one archive OpenCode reducer over unfiltered oldest-first API messages: user text shell commands assistant text and compact tool-input previews, live-view subagent metadata links, model/effort costs and token sums; no reasoning outputs files or synthetic/system markers.,
+# ]
+def reduce_opencode(info, messages):
+    reduced = Reduced(created_at=int((info.get('time') or {}).get('created') or 0),
+                      last_at=max(int((info.get('time') or {}).get(k) or 0) for k in ('updated', 'idle')))
+    costs, tokens = [], {'input': 0, 'output': 0, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}}
+    dropped = {'synthetic', 'system', 'skill', 'compaction', 'idle'}
+    for message in messages:
+        reduced.raw_bytes += len(compact(message).encode('utf-8'))
+        if not isinstance(message, dict):
+            reduced.notes['unparsable_lines'] += 1
+            continue
+        kind = oc_client.msg_type(message)
+        stamp = oc_client.msg_created(message) or None
+        if kind in ('user', 'shell'):
+            text = message.get('command') if kind == 'shell' else oc_client.msg_text(message)
+            if isinstance(text, str) and text:
+                value = turn('user', stamp, text)
+                if kind == 'shell':
+                    value['origin'] = 'shell'
+                add_turn(reduced, value)
+        elif kind == 'assistant':
+            text = oc_client.msg_text(message)
+            tools = []
+            for tool in oc_client.msg_tools(message):
+                child = tool['metadata'].get('sessionID') if tool['name'] == 'subagent' else None
+                child = 'opencode:' + child if isinstance(child, str) and SESSION_ID.fullmatch(child) else None
+                tools.append(tool_entry(tool['name'], {'completed': 'ok', 'error': 'error'}.get(
+                    tool['status'], 'unknown'), tool['input'], child))
+            if text or tools:
+                value = turn('assistant', stamp, text)
+                if tools:
+                    value['tools'] = tools
+                model = message.get('model') if isinstance(message.get('model'), dict) else {}
+                if isinstance(model.get('id'), str):
+                    value['model'] = model['id']
+                if isinstance(model.get('variant'), str):
+                    value['effort'] = model['variant']
+                add_turn(reduced, value)
+            if type(message.get('cost')) in (int, float):
+                costs.append(message['cost'])
+            counts = oc_client.msg_tokens(message)
+            for key in ('input', 'output', 'reasoning'):
+                tokens[key] += counts[key]
+            for key in ('read', 'write'):
+                tokens['cache'][key] += counts['cache'][key]
+        elif kind not in dropped and not kind.endswith('-switched'):
+            note_unknown(reduced, kind)
+    reduced.cost, reduced.tokens = sum(costs) if costs else None, tokens
+    # Reuse the live facts serializer, rather than defining its public shape twice.
+    ledger = TurnLedger()
+    ledger.status, ledger.records = 'complete', len(reduced.turns)
+    ledger.models = dict.fromkeys(t['model'] for t in reduced.turns if 'model' in t)
+    ledger.levels = dict.fromkeys(t['effort'] for t in reduced.turns if 'effort' in t)
+    stamps = [t['ts'] / 1000 for t in reduced.turns if t['ts'] is not None]
+    ledger.first, ledger.last = (min(stamps), max(stamps)) if stamps else (None, None)
+    ledger.unreadable = reduced.notes['unparsable_lines']
+    reduced.facts = ledger.summary()
+    reduced.witness = opencode_witness(info, messages)
+    return reduced
+
+
+@dataclass
+class Transcript:
+    key: str
+    path: Path
+    native_uuid: str
+    parent_key: str | None = None
+    labels: dict | None = None
+
+
+@dataclass
+class Metrics:
+    host_calls: list = field(default_factory=list)
+    host_seconds: float = 0.0
+    opencode_gets: int = 0
+    opencode_seconds: float = 0.0
+    telemetry_seconds: float = 0.0
+    telemetry_errors: list = field(default_factory=list)
+
+
+class Sources:
+    """Read-only source access, injectable in tests; all host calls are selected lists."""
+
+    def __init__(self, projects=None, *, metrics=None):
+        self.projects = Path(projects) if projects else Path.home() / '.claude/projects'
+        self.metrics = metrics or Metrics()
+        self._transcripts = None
+        self._host = None
+
+    def transcripts(self):
+        if self._transcripts is None:
+            import uuid
+            found = {}
+            for path in sorted(self.projects.glob('*/*.jsonl')):
+                try:
+                    native = str(uuid.UUID(path.stem))
+                except ValueError:
+                    continue
+                key = 'claude:cc-' + native
+                found[key] = Transcript(key, path, native)
+            for path in sorted(self.projects.glob('*/*/subagents/agent-*.jsonl')):
+                try:
+                    native = str(uuid.UUID(path.parent.parent.name))
+                except ValueError:
+                    continue
+                parent = 'claude:cc-' + native
+                agent = path.stem.removeprefix('agent-')
+                try:
+                    labels = json.loads(path.with_suffix('.meta.json').read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    labels = {}
+                labels = labels if isinstance(labels, dict) else {}
+                labels = {**labels, 'parentUuid': native, 'agentId': agent,
+                          'agentType': labels.get('agentType'), 'description': labels.get('description')}
+                key = parent + '/agent-' + agent
+                found[key] = Transcript(key, path, native, parent, labels)
+            self._transcripts = found
+        return self._transcripts
+
+    def host_list(self, **selector):
+        start = time.perf_counter()
+        self.metrics.host_calls.append(selector)
+        try:
+            if self._host is None:
+                from oc_backend import HostConnection, host_socket
+                # connect() additionally calls health. This reader's contract is LIST ONLY.
+                self._host = HostConnection(host_socket())
+            rows = self._host.call('list', summary=True, **selector)
+            if not isinstance(rows, list):
+                raise ValueError('host list did not return rows')
+            return rows
+        finally:
+            self.metrics.host_seconds += time.perf_counter() - start
+
+    def _oc(self, operation, *args):
+        # Count actual GET pages, while keeping oc_client's one paging implementation.
+        original = oc_client.oc_raw
+
+        def measured(method, *a, **kw):
+            assert method == 'GET'
+            start = time.perf_counter()
+            self.metrics.opencode_gets += 1
+            try:
+                return original(method, *a, **kw)
+            finally:
+                self.metrics.opencode_seconds += time.perf_counter() - start
+
+        oc_client.oc_raw = measured
+        try:
+            return operation(*args)
+        finally:
+            oc_client.oc_raw = original
+
+    def opencode_sessions(self):
+        return self._oc(oc_client.oc_sessions)
+
+    def opencode_session(self, sid):
+        return self._oc(oc_client.oc_session, sid)
+
+    def opencode_messages(self, sid):
+        return self._oc(oc_client.oc_messages, sid)
+
+    def live_witness(self, row):
+        if row['backend'] == 'opencode':
+            info = self.opencode_session(row['id'])  # clocks BEFORE message read
+            return opencode_witness(info, self.opencode_messages(row['id']))
+        transcript = self.transcripts().get(row['key'])
+        if transcript:
+            return claude_transcript_witness(transcript.path)
+        if json.loads(row['witness']).get('kind') == 'claude-transcript':
+            raise FileNotFoundError(row['key'])
+        records = self.host_list(execution_ids=[row['id']])
+        record = next((r for r in records if r.get('execution_id') == row['id']), None)
+        if record is None:
+            raise FileNotFoundError(row['key'])
+        return claude_record_witness(record)
+
+
+class Telemetry:
+    """The pane's own answers, with one lazy Inventory and per-run unit memo (no TTL)."""
+
+    def __init__(self, metrics):
+        self.metrics, self.lib, self.inv = metrics, None, None
+        self.programs, self.memo = {}, {}
+
+    def _read(self, fn, name):
+        start = time.perf_counter()
+        try:
+            if self.lib is None:
+                import oc_telemetry
+                self.lib = oc_telemetry
+                self.inv = self.lib.Inventory()
+            return fn()
+        except (Exception, SystemExit) as error:  # telemetry is optional, never a session failure
+            self.metrics.telemetry_errors.append({'key': name, 'error': str(error)})
+            return None
+        finally:
+            self.metrics.telemetry_seconds += time.perf_counter() - start
+
+    def session(self, sid):
+        def read():
+            entry = self.lib.pane_session(self.inv, sid)
+            return self.lib.mark_live(entry, now_ms()) if entry is not None else None
+        return self._read(read, sid)
+
+    def program(self, core):
+        if core not in self.programs:
+            self.programs[core] = self._read(
+                lambda: self.lib.pane_program(self.inv, f'[ap:{core}]', True, self.memo), core)
+        return self.programs[core]
+
+    def close(self):
+        if self.inv is not None and self.inv.con is not None:
+            self.inv.con.close()
+
+
+def program_for_opencode(info, by_id):
+    row = opencode_row(info, by_id)
+    if row is not None:
+        return row.get('program'), row
+    # Parked warm forks are hidden by the row builder, not by the archive (T9).
+    md = info.get('metadata') if isinstance(info.get('metadata'), dict) else {}
+    title = SEAT_TITLE.match(info.get('title') or '')
+    return _core(md.get('program')) or (title.group(1) if title else None), None
+
+
+def unit_key(key, core, parents, cores):
+    current, seen = key, set()
+    while current not in seen:
+        seen.add(current)
+        core = core or cores.get(current)
+        parent = parents.get(current)
+        if not parent:
+            break
+        current = parent
+    return 'program:' + core if core else 'session:' + current
+
+
+def _upsert(con, table, columns, row):
+    key, *rest = columns
+    con.execute(f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
+                f"ON CONFLICT({key}) DO UPDATE SET " + ','.join(f'{n}=excluded.{n}' for n in rest),
+                tuple(row.get(n) for n in columns))
+
+
+def refresh_unit(con, key, ledger, telemetry, at):
+    members = con.execute('SELECT created_at,last_at,cost_usd,backend FROM sessions WHERE unit_key=?', (key,)).fetchall()
+    if not members:
+        return
+    core = key.removeprefix('program:') if key.startswith('program:') else None
+    seal = ledger.get(core, {})
+    costs = [m['cost_usd'] for m in members if m['cost_usd'] is not None]
+    value = {'unit_key': key, 'kind': 'program' if core else 'session', 'program_core': core,
+             'first_at': min(m['created_at'] for m in members), 'last_at': max(m['last_at'] for m in members),
+             'sessions': len(members), 'cost_usd': sum(costs) if costs else None,
+             'backends_json': compact(sorted({m['backend'] for m in members})),
+             'sealed_at': seal.get('sealed_at'), 'seal': seal.get('seal'),
+             'telemetry_json': compact(telemetry) if telemetry is not None else None, 'archived_at': at}
+    _upsert(con, 'units', UNIT_COLUMNS, value)
+
+
+def write_session(con, row, reduced, *, ledger, unit_telemetry):
+    body = compact(reduced.turns).encode('utf-8')
+    compressed = zlib.compress(body, 6)
+    row.update(first_at=next((t['ts'] for t in reduced.turns if t['ts'] is not None), None),
+               cost_usd=reduced.cost, tokens_json=compact(reduced.tokens) if reduced.tokens is not None else None,
+               models_json=compact(list(dict.fromkeys(t['model'] for t in reduced.turns if 'model' in t))),
+               levels_json=compact(list(dict.fromkeys(t['effort'] for t in reduced.turns if 'effort' in t))),
+               turns=len(reduced.turns), turn_facts_json=compact(reduced.facts), notes_json=compact(reduced.notes),
+               raw_bytes=reduced.raw_bytes, witness=reduced.witness, body_sha256=hashlib.sha256(body).hexdigest(),
+               body_bytes=len(compressed), archive_version=ARCHIVE_VERSION)
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        old = con.execute('SELECT * FROM sessions WHERE key=?', (row['key'],)).fetchone()
+        # Recheck under SQLite's transaction: overlapping runs may already have landed it.
+        if old and old['witness'] == row['witness'] and old['archive_version'] == ARCHIVE_VERSION:
+            con.rollback()
+            return False
+        unit = con.execute('SELECT archived_at FROM units WHERE unit_key=?', (row['unit_key'],)).fetchone()
+        row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, unit[0] + 1 if unit else 0)
+        row['pruned_at'] = old['pruned_at'] if old else None
+        _upsert(con, 'sessions', SESSION_COLUMNS, row)
+        _upsert(con, 'bodies', ('key', 'codec', 'body'), {'key': row['key'], 'codec': 'zlib-json', 'body': compressed})
+        refresh_unit(con, row['unit_key'], ledger, unit_telemetry, row['archived_at'])
+        if old and old['unit_key'] != row['unit_key']:
+            previous = con.execute('SELECT telemetry_json FROM units WHERE unit_key=?', (old['unit_key'],)).fetchone()
+            refresh_unit(con, old['unit_key'], ledger, json.loads(previous[0]) if previous and previous[0] else None,
+                         row['archived_at'])
+        con.commit()
+        return True
+    except BaseException:
+        con.rollback()
+        raise
+
+
+def cheap_match(old, *, path=None, info=None):
+    if not old or old['archive_version'] != ARCHIVE_VERSION:
+        return False
+    witness = json.loads(old['witness'])
+    if path is not None:
+        stat = Path(path).stat()
+        return witness.get('kind') == 'claude-transcript' and all(
+            witness.get(k) == v for k, v in (('ino', stat.st_ino), ('size', stat.st_size), ('mtime_ns', stat.st_mtime_ns)))
+    times = info.get('time') or {}
+    return witness.get('kind') == 'opencode-session' and witness.get('time_updated') == times.get('updated') and (
+        witness.get('time_idle') == times.get('idle'))
+
+
+@dataclass
+class Selection:
+    program: str | None = None
+    idle: float | None = None
+    sessions: set | None = None
+    all: bool = False
+    dry_run: bool = False
+
+
+# @beacon[
+#   id=opc-history@archive,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Archive selected conversations from transcript census plus host LIST ids/programs and OpenCode GETs. Cheap unchanged-witness skips read no histories or telemetry; changed rows/body/unit commit together, host failure never turns managed sessions into unmanaged ones and failures await the next sweep.,
+# ]
+def archive(con, selection, *, sources=None, telemetry=None):
+    sources = sources or Sources()
+    metrics, start = sources.metrics, time.perf_counter()
+    owned_telemetry = telemetry is None
+    telemetry = telemetry or Telemetry(metrics)
+    report = {'archived': 0, 'unchanged': 0, 'failed': 0, 'skipped': 0, 'written': [], 'failures': [],
+              'source_counts': {'claude': 0, 'subagents': 0, 'opencode': 0}, 'forks': []}
+    old = {r['key']: dict(r) for r in con.execute('SELECT * FROM sessions')}
+    transcripts, records, unavailable = sources.transcripts(), {}, set()
+    wanted = selection.sessions
+    main_ids = sorted({t.parent_key.removeprefix('claude:') if t.parent_key else t.key.removeprefix('claude:')
+                       for t in transcripts.values() if not wanted or t.key in wanted})
+
+    def failed(key, error):
+        report['failed'] += 1
+        report['failures'].append({'key': key, 'reason': str(error) or type(error).__name__})
+
+    if selection.program:
+        try:
+            records = {r['execution_id']: r for r in sources.host_list(programs=[selection.program])
+                       if list_program(r) == selection.program}
+        except Exception as error:
+            failed('claude:program:' + selection.program, error)
+            unavailable.update(main_ids)
+    else:
+        for offset in range(0, len(main_ids), 200):
+            ids = main_ids[offset:offset + 200]
+            try:
+                records.update({r['execution_id']: r for r in sources.host_list(execution_ids=ids)
+                                if r.get('execution_id') in ids})
+            except Exception as error:
+                unavailable.update(ids)
+                for t in transcripts.values():
+                    if (t.parent_key or t.key).removeprefix('claude:') in ids and (not wanted or t.key in wanted):
+                        failed(t.key, error)
+    try:
+        infos = sources.opencode_sessions()
+    except Exception as error:
+        infos = []
+        failed('opencode:*', error)
+    by_id = {s['id']: s for s in infos}
+    attributed = {sid: program_for_opencode(s, by_id) for sid, s in by_id.items()}
+    parents = {t.key: t.parent_key for t in transcripts.values()}
+    cores = {t.key: list_program(records.get('cc-' + t.native_uuid, {})) for t in transcripts.values()}
+    for sid, info in by_id.items():
+        key = 'opencode:' + sid
+        parents[key] = 'opencode:' + info['parentID'] if info.get('parentID') else None
+        cores[key] = attributed[sid][0]
+    ledger = oc_seal_ledger.read()
+    cutoff = now_ms() - selection.idle * 3600000 if selection.idle is not None else None
+    from claude_launch import SessionNames
+    names = SessionNames().all()  # read only; never set/forget
+    from claude_live import host_row_fields
+    child_links = {}
+    for t in transcripts.values():
+        if t.labels and isinstance(t.labels.get('toolUseId'), str):
+            child_links.setdefault(t.parent_key, {})[t.labels['toolUseId']] = t.key
+
+    def save(row, reduced):
+        if cutoff is not None and row['last_at'] > cutoff:
+            report['skipped'] += 1
+            return
+        previous = old.get(row['key'])
+        if previous and previous['witness'] == reduced.witness and previous['archive_version'] == ARCHIVE_VERSION:
+            report['unchanged'] += 1
+            return
+        if selection.dry_run:
+            report['written'].append(row['key'])
+            report['archived'] += 1
+            return
+        entry = telemetry.session(row['id'])
+        row['telemetry_json'] = compact(entry) if entry is not None else None
+        unit_telemetry = telemetry.program(row['program_core']) if row['program_core'] else None
+        if write_session(con, row, reduced, ledger=ledger, unit_telemetry=unit_telemetry):
+            report['archived'] += 1
+            report['written'].append(row['key'])
+        else:
+            report['unchanged'] += 1
+
+    try:
+        for t in transcripts.values():
+            if wanted and t.key not in wanted:
+                continue
+            eid, key = 'cc-' + t.native_uuid, t.key
+            core = cores[key]
+            if selection.program and core != selection.program:
+                continue
+            report['source_counts']['claude'] += 1
+            report['source_counts']['subagents'] += int(t.parent_key is not None)
+            if eid in unavailable:
+                continue
+            try:
+                if cheap_match(old.get(key), path=t.path):
+                    report['unchanged'] += 1
+                    continue
+                reduced = reduce_claude(t.path, subagent=bool(t.parent_key), children=child_links.get(key),
+                                        native_uuid=t.native_uuid)
+                record = records.get(eid)
+                fields = host_row_fields(record) if record else {}
+                if t.parent_key:
+                    source, role, title = t.labels, 'subagent', t.labels.get('description') or t.path.stem
+                elif record:
+                    source, role, title = record, record.get('role'), fields.get('title')
+                else:
+                    source, role, title = {'native': True, 'cwd': reduced.cwd}, None, t.native_uuid
+                row = {'key': key, 'unit_key': unit_key(key, core, parents, cores), 'backend': 'claude',
+                       'id': key.removeprefix('claude:'), 'native_uuid': t.native_uuid, 'program_core': core,
+                       'parent_key': t.parent_key, 'kind': 'subagent' if t.parent_key else 'session', 'role': role,
+                       'title': title, 'chosen_name': names.get(t.native_uuid) if not t.parent_key else None,
+                       'socket': fields.get('socket') if not t.parent_key else None,
+                       'manager_session': fields.get('managerSession'), 'cwd': reduced.cwd or fields.get('cwd'),
+                       'created_at': reduced.created_at if reduced.created_at is not None else int(
+                           (record or {}).get('first_launched_at', 0) * 1000),
+                       'last_at': reduced.last_at if reduced.last_at is not None else int((list_recency(record or {}) or 0) * 1000),
+                       'close_reason': (record or {}).get('close_reason'), 'outcome': (record or {}).get('outcome'),
+                       'source_json': compact(source)}
+                if reduced.fork:
+                    report['forks'].append(key)
+                save(row, reduced)
+            except Exception as error:
+                failed(key, error)
+        if selection.program:
+            for eid, record in records.items():
+                key = 'claude:' + eid
+                if key in transcripts:
+                    continue
+                report['source_counts']['claude'] += 1
+                try:
+                    reduced = Reduced(created_at=int((record.get('first_launched_at') or 0) * 1000),
+                                      last_at=int((list_recency(record) or 0) * 1000),
+                                      witness=claude_record_witness(record))
+                    ledger_facts = TurnLedger()
+                    ledger_facts.status = 'complete'
+                    reduced.facts = ledger_facts.summary()
+                    fields = host_row_fields(record)
+                    save({'key': key, 'unit_key': 'program:' + selection.program, 'backend': 'claude', 'id': eid,
+                          'native_uuid': record.get('native_uuid') or eid.removeprefix('cc-'),
+                          'program_core': selection.program, 'kind': 'session', 'role': record.get('role'),
+                          'title': fields.get('title'), 'chosen_name': names.get(record.get('native_uuid')),
+                          'socket': fields.get('socket'), 'manager_session': fields.get('managerSession'),
+                          'cwd': fields.get('cwd'), 'created_at': reduced.created_at, 'last_at': reduced.last_at,
+                          'close_reason': record.get('close_reason'), 'outcome': record.get('outcome'),
+                          'source_json': compact(record)}, reduced)
+                except Exception as error:
+                    failed(key, error)
+        for sid, info in by_id.items():
+            key, (core, fields) = 'opencode:' + sid, attributed[sid]
+            if wanted and key not in wanted or selection.program and core != selection.program:
+                continue
+            report['source_counts']['opencode'] += 1
+            try:
+                times = info.get('time') or {}
+                last = max(int(times.get(k) or 0) for k in ('updated', 'idle'))
+                if cutoff is not None and last > cutoff:
+                    report['skipped'] += 1
+                    continue
+                if cheap_match(old.get(key), info=info):
+                    report['unchanged'] += 1
+                    continue
+                # The list is the session-info snapshot BEFORE its messages, as §3.5 requires.
+                reduced = reduce_opencode(info, sources.opencode_messages(sid))
+                fields = fields or {}
+                save({'key': key, 'unit_key': unit_key(key, core, parents, cores), 'backend': 'opencode', 'id': sid,
+                      'program_core': core, 'parent_key': parents[key],
+                      'kind': 'subagent' if info.get('parentID') else 'session', 'role': fields.get('kind'),
+                      'title': info.get('title'), 'socket': fields.get('socket'),
+                      'manager_session': fields.get('managerSession'), 'cwd': fields.get('directory'),
+                      'created_at': reduced.created_at, 'last_at': reduced.last_at,
+                      'close_reason': info.get('close_reason'), 'outcome': info.get('outcome'),
+                      'source_json': compact(info)}, reduced)
+            except Exception as error:
+                failed(key, error)
+        if wanted:
+            found = set(transcripts) | {'opencode:' + sid for sid in by_id}
+            for key in sorted(wanted - found):
+                failed(key, 'source-gone')
+    finally:
+        if owned_telemetry:
+            telemetry.close()
+    report['duration_seconds'] = time.perf_counter() - start
+    report['metrics'] = vars(metrics)
+    return report
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    verbs = cli.add_subparsers(dest='verb', required=True)
+    arch = verbs.add_parser('archive', help='archive selected conversations (sources are read only)')
+    select = arch.add_mutually_exclusive_group()
+    select.add_argument('--program')
+    select.add_argument('--idle', type=float, metavar='HOURS')
+    select.add_argument('--all', action='store_true')
+    select.add_argument('--session', nargs='+', action='extend', dest='sessions')
+    arch.add_argument('--dry-run', action='store_true')
+    return cli
+
+
+# @beacon[
+#   id=opc-history@main,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=oc.sh history verb dispatch and JSON run receipts; one settings loader, one archive writer, source reads only. Wave 3 extends this verb table with prune and junk.,
+# ]
+def main(argv=None):
+    args, settings = parser().parse_args(argv), oc_history_settings.load()
+    selection = Selection(program=_core(args.program) or args.program if args.program else None,
+                          idle=args.idle, all=args.all, sessions=set(args.sessions) if args.sessions else None,
+                          dry_run=args.dry_run)
+    if not selection.all and not selection.program and not selection.sessions and selection.idle is None:
+        selection.idle = settings.sweep_idle_hours
+    con = open_archive(settings.archive_path, readonly=True) if selection.dry_run else open_archive(settings.archive_path)
+    if con is None:
+        con = open_archive(':memory:')
+    try:
+        result = archive(con, selection)
+        print(compact(result))
+        return int(bool(result['failed']))
+    finally:
+        con.close()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
