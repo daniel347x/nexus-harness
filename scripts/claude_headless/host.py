@@ -279,25 +279,61 @@ def list_kept_regardless_of_age(record):
     return bool(not owner_proved_gone(record) or record.get('pending_message_uuids') or record.get('pending_recovery'))
 
 
+LIST_ENDED_STATES = ('exited', 'exited_draining', 'ownership_unknown', 'launch_failed', 'collected')
+"""The states the pane's ClaudeFacade._ended calls ended (beside an owner gone or draining, or an exit code)."""
+
+
+def list_live(record):
+    """``list(live=True)``'s rule: every record the pane does not call ended (ClaudeFacade._ended: an ended state, an
+    owner gone or draining, or an exit code), plus every one :func:`list_kept_regardless_of_age` keeps. A superset of
+    the pane's live rows, never a subset: the pane re-filters, and a subset would hide a row."""
+    ended = (record.get('state') in LIST_ENDED_STATES or record.get('owner') in ('gone', 'draining')
+             or record.get('exit_code') is not None)
+    return not ended or list_kept_regardless_of_age(record)
+
+
+_PROGRAM_HANDLE = re.compile(r'\[ap:([A-Z0-9]{6})\]')
+_PROGRAM_CORE = re.compile(r'[A-Z0-9]{6}')
+
+
+def list_program(record):
+    """The record's program core by the pane's own rule (ClaudeFacade._lineage): ``program`` that is exactly
+    ``[ap:CORE]`` (six capitals or digits), else the launch label ``program_core``; None when neither is a core."""
+    labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+    program = record.get('program') if isinstance(record.get('program'), str) else ''
+    found = _PROGRAM_HANDLE.fullmatch(program.strip())
+    core = found.group(1) if found else labels.get('program_core')
+    return core if isinstance(core, str) and _PROGRAM_CORE.fullmatch(core) else None
+
+
 # @beacon[
 #   id=opc@list_view,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The host list's ONE window and its modes: by default the last two weeks (LIST_WINDOW_DAYS) plus anything live or busy; all or window_days widen it, execution_ids asks by id; summary drops the bulky fields, socket narrows. Unknown parameters are ignored, so every caller still filters what it gets.,
+#   comment=The host list's ONE window and its modes: by default the last two weeks (LIST_WINDOW_DAYS) plus anything live or busy; all or window_days widen it; the selectors execution_ids (by id) and programs (every member of those cores) and live (every record not ended) answer at any age instead; summary drops the bulky fields, socket narrows; the host's answer hook builds only the rows kept. Unknown parameters are ignored, so every caller still filters what it gets.,
 # ]
-def list_view(records, params, now=None):
+def list_view(records, params, now=None, answer=None):
     """``list``'s window and optional modes over the records it would return.
 
     By default only records whose most recent turn (:func:`list_recency`) is within ``LIST_WINDOW_DAYS``, plus every
     live or busy one (:func:`list_kept_regardless_of_age`). ``all: true`` keeps every record; ``window_days`` (a
-    positive number) sets another window; ``execution_ids`` (list of cc-ids) answers exactly those, at any age.
-    ``summary`` (bool) omits LIST_SUMMARY_OMITS and marks the row ``summary: True``; ``socket`` (an AP handle; same
-    AP core, else the same text) narrows the answer. Parameters this host does not know are ignored, and so is a
-    malformed value (the default applies): callers re-filter, and an older host answered every full record."""
+    positive number) sets another window. Three selectors answer at any age instead of a window, together every
+    record any of them names: ``execution_ids`` (list of cc-ids) exactly those; ``programs`` (list of program cores,
+    ``CORE`` or ``[ap:CORE]``) every member of those programs (:func:`list_program`); ``live: true`` every record
+    that is not ended (:func:`list_live`). ``summary`` (bool) omits LIST_SUMMARY_OMITS and marks the row ``summary:
+    True``; ``socket`` (an AP handle; same AP core, else the same text) narrows the answer. Parameters this host does
+    not know are ignored, and so is a malformed value (the default applies): callers re-filter, and an older host
+    answered every full record. ``answer`` (the host's) turns each record kept into the row answered, so a narrow
+    answer builds only its own rows."""
     wanted = params.get('execution_ids')
-    if isinstance(wanted, list):
-        wanted = {w for w in wanted if isinstance(w, str)}
-        records = [r for r in records if r.get('execution_id') in wanted]
+    wanted = {w for w in wanted if isinstance(w, str)} if isinstance(wanted, list) else None
+    programs = params.get('programs')
+    programs = ({found.group(1) if (found := _PROGRAM_HANDLE.fullmatch(p.strip())) else p.strip()
+                 for p in programs if isinstance(p, str)} if isinstance(programs, list) else None)
+    live = params.get('live') is True
+    if wanted is not None or programs is not None or live:
+        records = [r for r in records if (wanted is not None and r.get('execution_id') in wanted)
+                   or (programs is not None and list_program(r) in programs) or (live and list_live(r))]
     elif params.get('all') is not True:
         days = params.get('window_days')
         if not (type(days) in (int, float) and math.isfinite(days) and days > 0):
@@ -311,6 +347,8 @@ def list_view(records, params, now=None):
         key = core.group(1) if core else socket_handle.strip()
         records = [r for r in records if isinstance(r.get('socket'), str) and
                    ((m.group(1) if (m := _AP_CORE.search(r['socket'])) else r['socket'].strip()) == key)]
+    if answer is not None:
+        records = [answer(r) for r in records]
     if params.get('summary') is True:
         records = [{**{k: v for k, v in r.items() if k not in LIST_SUMMARY_OMITS}, 'summary': True} for r in records]
     return records
@@ -1619,6 +1657,7 @@ class Host:
         private_dir(self.root)
         self.host_lock = owner_lock(self.root / 'host.lock')
         self.store = Store(self.root)
+        self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
         self.store.rows_writer = self.append_rows
         self.changed = asyncio.Event()
@@ -2345,13 +2384,14 @@ class Host:
     #   id=opc@Host.recheck_orphans,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks, one record at a time (a bad record is that record's supervision failure, never a host-wide one); only proved absence frees reconnect, a missing session directory included, and prior evidence is retained.,
+    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks, one record at a time (a bad record is that record's supervision failure, never a host-wide one); the orphans are found in the record cache and only they are copied; only proved absence frees reconnect, a missing session directory included, and prior evidence is retained.,
     # ]
     def recheck_orphans(self):
-        for record in self.store.sessions():
+        # Found in the record cache, and each gets its own copy: recheck_orphan updates the record before writing it.
+        orphans = [self.store.fresh(record, text) for _, record, text in self.store.cached_sessions()
+                   if record.get('state') == 'ownership_unknown' and record.get('native_uuid') not in self.sessions]
+        for record in orphans:
             sid = record.get('native_uuid')
-            if record.get('state') != 'ownership_unknown' or sid in self.sessions:
-                continue
             try:
                 self.recheck_orphan(record)
             except Exception as error:
@@ -2489,12 +2529,12 @@ class Host:
                 'collection_threshold_seconds': self.collection_threshold,
                 'collection_eligible': refusal is None, 'collection_refusal': refusal,
                 'collection_check_in_progress': session.collection_in_progress,
-                'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid)}
+                'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid, session.record)}
         record = self.store.get('sessions', sid)
         if record is None:
             raise ValueError('unknown exact execution ID')
         # Readers (the pane) apply exactly this host's reconnect rule, never a guessed one.
-        return {**record, 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid)}
+        return {**record, 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid, record)}
 
     def root_search_health(self):
         """The root-search hook witness across live generations, by Claude Code version: after an update, one
@@ -2520,9 +2560,9 @@ class Host:
         return {'matcher': INITIALIZE_HOOKS['PreToolUse'][0]['matcher'], 'by_claude_code_version': versions,
                 'flagged': flagged, 'extra_roots': extra_roots}
 
-    def attention_fields(self, sid):
-        """Current supervision and read-only five-hour notice metadata, never session settlement holds."""
-        record = self.sessions[sid].record if sid in self.sessions else self.store.get('sessions', sid) or {}
+    def attention_fields(self, sid, record):
+        """Current supervision and read-only five-hour notice metadata of the record in hand (a live session's own
+        record, or the stored one its caller read; never read again), never session settlement holds."""
         return {'supervision_attention': self.supervisor.attention_for(sid) or None,
                 'quota_recovery_check': self.supervisor.quota_wake.for_record(record)}
 
@@ -2902,11 +2942,19 @@ class Host:
             record['last_synthetic_result'] = self.store.last_background_result(record['native_uuid'])
             return record
         if method == 'list':
-            records = {row.get('native_uuid'): {**row, 'reconnect_policy': RECONNECT_POLICY,
-                                                **self.attention_fields(row.get('native_uuid'))}
-                       for row in self.store.sessions()}
-            records.update({sid: self.state(sid) for sid in self.sessions})
-            return list_view(list(records.values()), params, now=self.supervisor.clock())
+            # Chosen on the cached records (a live session on its state, as before); only the rows answered are copied
+            # and completed, so a narrow answer costs what it returns, not the whole store.
+            stored = {record.get('native_uuid'): (record, text) for _, record, text in self.store.cached_sessions()}
+            chosen = {key: record for key, (record, _) in stored.items()}
+            chosen.update({sid: self.state(sid) for sid in self.sessions})
+
+            def answer(record):
+                key = record.get('native_uuid')
+                if key not in stored or stored[key][0] is not record:
+                    return record  # a live session's state is already a fresh row of its own
+                row = self.store.fresh(*stored[key])
+                return {**row, 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(key, row)}
+            return list_view(list(chosen.values()), params, now=self.supervisor.clock(), answer=answer)
         if method in ('send', 'steer'):
             session = self.session(params.pop('execution_id'), params.pop('generation'))
             if 'steer' in params:

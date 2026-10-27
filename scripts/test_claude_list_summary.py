@@ -41,8 +41,9 @@ def test_filters_narrow_by_execution_id_and_by_socket_core():
 
 def test_an_unknown_or_odd_parameter_is_ignored_never_a_refusal():
     rows = [rec(1), rec(2)]
-    assert list_view(rows, {'since': 5, 'live': True}) == rows
-    assert list_view(rows, {'summary': 'yes', 'socket': '', 'execution_ids': 'cc-1'}) == rows
+    assert list_view(rows, {'since': 5, 'mode': 'fast'}) == rows  # `live` is a mode now: test_claude_list_cache.py
+    assert list_view(rows, {'summary': 'yes', 'socket': '', 'execution_ids': 'cc-1', 'live': 'yes',
+                            'programs': 'AAAAAA'}) == rows
 
 
 def test_the_running_host_answers_the_summary_mode(tmp_path):
