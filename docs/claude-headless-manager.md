@@ -251,6 +251,12 @@ symlink; the next check reports a conflict rather than discarding user data (dis
 updater stamps and the changelog cache are simply relinked). Directory links
 (notably projects/file-history/plugins) keep native atomic writes inside the canonical store.
 
+Backup artifacts (`*.bak`, `*.bak-*`, `*.backup.*`, editor `*~`) are not active stores: each
+folder keeps its own untouched copies, even when their contents differ. The restart validates
+the shared-store and preference plan read-only **before closing sessions or stopping the host**,
+then applies it after the old host exits. A pre-existing store conflict therefore leaves the
+working host available rather than stranding the Manager after shutdown.
+
 Separate: `.credentials.json`, native `.claude.json`, account-state `backups/`, telemetry/statsig,
 remote-settings and policy-limits caches. `cache/model-catalog` remains account-local;
 `cache/changelog.md` is shared by link. Default deliberately keeps `CLAUDE_CONFIG_DIR` **unset**:

@@ -10,11 +10,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 
 LABELS = ('personal', 'work')
 # These contain authentication/account policy, identifiers, or account-bound caches.
+# Backup artifacts stay local too: they are snapshots, not active shared stores.
 # All other existing children are shared, including future user-authored stores.
 PRIVATE = {'.credentials.json', '.claude.json', 'backups', 'cache', 'telemetry',
            'statsig', 'remote-settings.json', 'policy-limits.json',
@@ -150,20 +152,20 @@ def commit_selection(account):
 #   id=opc@claude_account_shared_directory,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Link every existing non-account store to canonical ~/.claude without writing its targets; keep native credentials/state/policy caches private and mirror only project trust/tool/MCP preferences into private state.,
+#   comment=Link active non-account stores to canonical ~/.claude; preserve local backup artifacts and account state. check_only validates the same store/preference plan without writes before a restart can close any owner.,
 # ]
-def prepare_shared_directory(directory, *, home=None):
+def prepare_shared_directory(directory, *, home=None, check_only=False):
     home = Path.home() if home is None else Path(home)
     source, directory = home / '.claude', Path(directory)
     if directory.resolve() == source.resolve():
         raise ValueError('the default directory must remain unset, never prepared as an extra login')
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     shared, private = [], []
     # Preflight all conflicts before making a link. Never hide or replace an existing history.
     entries = list(source.iterdir()) if source.exists() else []
     for entry in entries:
         name = entry.name
-        if name in PRIVATE or name.startswith(('.credentials.', '.claude.json.', 'policy-limits.', 'remote-settings.')):
+        if (name in PRIVATE or name.startswith(('.credentials.', '.claude.json.', 'policy-limits.', 'remote-settings.'))
+                or name.endswith('~') or re.search(r'\.(?:bak|backup)(?:[.\-]|$)', name)):
             private.append(name)
             continue
         target = directory / name
@@ -173,25 +175,15 @@ def prepare_shared_directory(directory, *, home=None):
         if (target.exists() or target.is_symlink()) and not (name in RELINKABLE and not target.is_dir()):
             raise ValueError(f'{target}: existing store is not the canonical link; preserve/migrate it first')
         shared.append(name)
-    for name in shared:
-        target = directory / name
-        if name in RELINKABLE and (target.exists() or target.is_symlink()) and not (
-                target.is_symlink() and target.resolve() == (source / name).resolve()):
-            target.unlink()
-        if not target.is_symlink():
-            target.symlink_to(source / name, target_is_directory=(source / name).is_dir())
     # Mixed cache: release notes are installation data, model catalog is account-bound.
     changelog = source / 'cache/changelog.md'
     if changelog.exists():
         cache = directory / 'cache'
-        cache.mkdir(exist_ok=True)
+        if (cache.exists() or cache.is_symlink()) and not cache.is_dir():
+            raise ValueError(f'{cache}: cache must be a directory')
         target = cache / 'changelog.md'
         if target.is_dir():
             raise ValueError(f'{target}: changelog must be a file')
-        if not target.is_symlink() or target.resolve() != changelog.resolve():
-            target.unlink(missing_ok=True)  # disposable release-note cache, never user history/config
-            target.symlink_to(changelog)
-        shared.append('cache/changelog.md')
     original = _read(home / '.claude.json')
     destination = _read(directory / '.claude.json')
     for key in PREFERENCE_KEYS:
@@ -205,8 +197,26 @@ def prepare_shared_directory(directory, *, home=None):
                 own[key] = values[key]
             else:
                 own.pop(key, None)
+    result = {'shared': sorted([*shared, *(['cache/changelog.md'] if changelog.exists() else [])]),
+              'private': sorted(private), 'project_preferences': 'mirrored from default'}
+    if check_only:
+        return result
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name in shared:
+        target = directory / name
+        if name in RELINKABLE and (target.exists() or target.is_symlink()) and not (
+                target.is_symlink() and target.resolve() == (source / name).resolve()):
+            target.unlink()
+        if not target.is_symlink():
+            target.symlink_to(source / name, target_is_directory=(source / name).is_dir())
+    if changelog.exists():
+        cache.mkdir(exist_ok=True)
+        target = cache / 'changelog.md'
+        if not target.is_symlink() or target.resolve() != changelog.resolve():
+            target.unlink(missing_ok=True)  # disposable release-note cache, never user history/config
+            target.symlink_to(changelog)
     _write(directory / '.claude.json', destination)
-    return {'shared': sorted(shared), 'private': sorted(private), 'project_preferences': 'mirrored from default'}
+    return result
 
 
 @contextlib.contextmanager
