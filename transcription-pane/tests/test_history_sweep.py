@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import runpy
 import sqlite3
 import sys
 import tempfile
@@ -112,14 +113,22 @@ class HistorySweepTests(unittest.TestCase):
             return False
 
         sweep = HistorySweep(clock=lambda: self.now, run=self.runner(), wait=wait)
-        thread = None
+        original_thread, created = threading.Thread, []
+
+        def make_thread(*args, **kwargs):
+            thread = original_thread(*args, **kwargs)
+            created.append(thread)
+            return thread
+
         try:
-            self.assertTrue(sweep.start())
-            thread, = [t for t in threading.enumerate() if t.name == "history-sweep"]
+            with patch.object(history_sweep.threading, 'Thread', side_effect=make_thread):
+                self.assertTrue(sweep.start())
+            thread, = created
             self.assertTrue(thread.daemon)
+            self.assertEqual(thread.name, 'history-sweep')
         finally:
             release.set()
-            if thread is not None:
+            for thread in created:
                 thread.join(5)
         self.assertFalse(sweep.start(), "a second start does nothing")
 
@@ -167,8 +176,12 @@ class HistorySweepTests(unittest.TestCase):
 
     # ---- the pane's lifecycle
     def test_importing_server_starts_no_sweep_thread_and_main_starts_it_once(self):
-        self.assertEqual([t for t in threading.enumerate() if t.name == "history-sweep"], [],
-                         "importing server.py starts no sweep thread")
+        # Other lifecycle tests call main() with a fake HTTP server. Their sleeping
+        # daemon threads say nothing about import. Observe a FRESH module execution,
+        # and this test's own start seam, rather than all threads in the test process.
+        with patch.object(HistorySweep, 'start') as start:
+            runpy.run_path(server.__file__, run_name='history_sweep_import_probe')
+        start.assert_not_called()
         self.assertIs(server.HistorySweep, HistorySweep, "server imports the one class")
 
         class FakeHTTP:
