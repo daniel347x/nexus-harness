@@ -12,12 +12,14 @@ import argparse
 import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 import time
 import zlib
 
@@ -863,6 +865,306 @@ def archive(con, selection, *, sources=None, telemetry=None):
     return report
 
 
+def period_for(created_at, grain='month'):
+    return datetime.fromtimestamp(created_at / 1000, timezone.utc).strftime('%Y' if grain == 'year' else '%Y-%m')
+
+
+def export_path(settings, created_at):
+    return Path(settings.export_dir) / f'session-history-{period_for(created_at, settings.export_grain)}.jsonl.gz'
+
+
+def export_header(path):
+    try:
+        with gzip.open(path, 'rt', encoding='utf-8') as source:
+            header = json.loads(source.readline())
+        if header.get('type') == 'header' and type(header.get('through')) is int:
+            return header
+    except (OSError, ValueError, EOFError, UnicodeError, AttributeError):
+        pass
+    return None
+
+
+# @beacon[
+#   id=opc-history@export_archive,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=One export writer for month and year grain: each missing or through-stale period is a complete one-read-transaction image of units sessions and decoded turns, gzip to a same-folder temp then fsync and os.replace. Every run heals archive-commit/export crashes and later stale overlapping publications.,
+# ]
+def export_archive(con, settings=None, *, month=None):
+    """Publish missing/stale whole periods, including unit-only seal/metadata changes."""
+    settings = settings or oc_history_settings.load()
+    folder, exported, failures = Path(settings.export_dir), [], []
+    folder.mkdir(parents=True, exist_ok=True)
+    grain_sql = '%Y' if settings.export_grain == 'year' else '%Y-%m'
+    period_sql = f"strftime('{grain_sql}',s.created_at / 1000.0,'unixepoch')"
+    con.execute('BEGIN')
+    try:
+        periods = con.execute(f"""SELECT {period_sql} AS period, count(*) AS sessions,
+            count(DISTINCT s.unit_key) AS units,
+            max(max(s.archived_at,coalesce(s.pruned_at,0),coalesce(u.archived_at,0))) AS through
+            FROM sessions s LEFT JOIN units u ON u.unit_key=s.unit_key GROUP BY period ORDER BY period""").fetchall()
+        for period in periods:
+            label = period['period']
+            if month and label != (month[:4] if settings.export_grain == 'year' else month):
+                continue
+            path = folder / f'session-history-{label}.jsonl.gz'
+            old = export_header(path)
+            if old and old['through'] >= period['through']:
+                continue
+            try:
+                header = {'type': 'header', 'archive': {'format': 'session-history-archive', 'format_version': 1,
+                          'name': f'Session history {label}',
+                          'exported_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')},
+                          'schema_version': SCHEMA_VERSION, 'archive_version': ARCHIVE_VERSION,
+                          'month': label, 'sessions': period['sessions'], 'units': period['units'],
+                          'through': period['through']}
+                fd, temp = tempfile.mkstemp(prefix=f'.session-history-{label}-', suffix='.tmp', dir=folder)
+                with os.fdopen(fd, 'wb') as raw:
+                    with gzip.GzipFile(fileobj=raw, mode='wb', mtime=0) as output:
+                        def emit(value):
+                            output.write((compact(value) + '\n').encode('utf-8'))
+                        emit(header)
+                        for unit in con.execute(f"""SELECT u.* FROM units u WHERE u.unit_key IN
+                            (SELECT s.unit_key FROM sessions s WHERE {period_sql}=?) ORDER BY u.unit_key""", (label,)):
+                            emit({'type': 'unit', **dict(unit)})
+                        for session in con.execute(f"""SELECT s.*,b.body FROM sessions s JOIN bodies b ON b.key=s.key
+                            WHERE {period_sql}=? ORDER BY s.key""", (label,)):
+                            row = dict(session)
+                            turns = json.loads(zlib.decompress(row.pop('body')))
+                            # L-07: the decoded body is called turns; its row count is recovered by len on rebuild.
+                            row['turns'] = turns
+                            emit({'type': 'session', **row})
+                    raw.flush()
+                    os.fsync(raw.fileno())
+                os.replace(temp, path)
+                exported.append({'period': label, 'path': str(path), 'through': period['through'],
+                                 'sessions': period['sessions'], 'units': period['units'], 'bytes': path.stat().st_size})
+            except Exception as error:
+                # The old image stays in place; no retry and no source/session rollback.
+                failures.append({'period': label, 'reason': str(error)})
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    if exported:
+        meta_set(con, 'last_export_at', now_ms())
+    return {'exported': exported, 'failures': failures}
+
+
+class ExportIndex:
+    """Per-run V3 index; an atomic replacement changes its inode/mtime/size signature.
+
+    The index retains only keys, witnesses and hashes, never decoded conversations.
+    It has no TTL or cap. verified still checks the current file signature each time.
+    """
+
+    def __init__(self, settings):
+        self.settings, self.images = settings, {}
+
+    def session(self, row):
+        path = export_path(self.settings, row['created_at'])
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return 'export-missing', None
+        except OSError:
+            return 'export-stale', None
+        signature = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        hit = self.images.get(path)
+        if hit is None or hit[0] != signature:
+            entries = {}
+            try:
+                with gzip.open(path, 'rt', encoding='utf-8') as source:
+                    for line in source:
+                        value = json.loads(line)
+                        if value.get('type') == 'session':
+                            entries[value['key']] = (value.get('witness'), value.get('body_sha256'))
+            except (OSError, ValueError, KeyError, EOFError, UnicodeError, AttributeError):
+                entries = {}
+            self.images[path] = signature, entries
+        return 'export-stale', self.images[path][1].get(row['key'])
+
+
+def valid_turns(turns):
+    """V1's §3.4 shape, not a second reducer: dense ordered turns and tool entries."""
+    if not isinstance(turns, list):
+        return False
+    for seq, value in enumerate(turns):
+        if not isinstance(value, dict) or list(value)[:4] != ['seq', 'role', 'ts', 'text']:
+            return False
+        if type(value['seq']) is not int or value['seq'] != seq or value['role'] not in ('user', 'assistant'):
+            return False
+        if value['ts'] is not None and type(value['ts']) is not int or not isinstance(value['text'], str):
+            return False
+        optional = ('tools', 'model', 'effort') if value['role'] == 'assistant' else ('origin',)
+        if list(value)[4:] != [key for key in optional if key in value]:
+            return False
+        if 'origin' in value and value['origin'] not in ('task-notification', 'interrupt', 'shell'):
+            return False
+        if any(key in value and not isinstance(value[key], str) for key in ('model', 'effort')):
+            return False
+        if 'tools' in value:
+            if not isinstance(value['tools'], list) or not value['tools']:
+                return False
+            for tool in value['tools']:
+                if not isinstance(tool, dict) or list(tool) != ['name', 'status', 'preview', 'child']:
+                    return False
+                if not isinstance(tool['name'], str) or tool['status'] not in ('ok', 'error', 'unknown'):
+                    return False
+                if not isinstance(tool['preview'], str) or len(tool['preview']) > 120:
+                    return False
+                if tool['child'] is not None and not isinstance(tool['child'], str):
+                    return False
+    return True
+
+
+# @beacon[
+#   id=opc-history@verified,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The ONE trim gate used by history verify and dry runs: V1 row/body/version/codec/hash/turn-shape/count/parse-completeness, V2 freshly recomputed WHOLE source witness, then V3 current-grain backup entry with equal witness and body hash. Only the fixed §3.9 reasons; no source error can produce ok.,
+# ]
+def verified(key, *, con=None, settings=None, sources=None, exports=None):
+    """Return (ok, reason) by MasterSpec §3.9, recomputing the entire live witness."""
+    settings = settings or oc_history_settings.load()
+    owned = con is None
+    if owned:
+        con = open_archive(settings.archive_path, readonly=True)
+    try:
+        row = con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone() if con else None
+        if row is None:
+            return False, 'not-archived'
+        stored = con.execute('SELECT codec,body FROM bodies WHERE key=?', (key,)).fetchone()
+        if stored is None:
+            return False, 'body-missing'
+        if not 1 <= row['archive_version'] <= ARCHIVE_VERSION:
+            return False, 'version-unknown'
+        if stored['codec'] != 'zlib-json':
+            return False, 'body-corrupt'
+        try:
+            raw = zlib.decompress(stored['body'])
+            if hashlib.sha256(raw).hexdigest() != row['body_sha256']:
+                return False, 'body-corrupt'
+            turns = json.loads(raw)
+            if not valid_turns(turns) or len(turns) != row['turns']:
+                return False, 'body-corrupt'
+            notes = json.loads(row['notes_json']) if row['notes_json'] else {}
+            if notes.get('unparsable_lines', 0):
+                return False, 'body-incomplete'
+        except (ValueError, zlib.error, TypeError, UnicodeError, AttributeError):
+            return False, 'body-corrupt'
+        sources = sources or Sources()
+        try:
+            witness = sources.live_witness(row)
+        except FileNotFoundError:
+            return False, 'source-gone'
+        except oc_client.OpenCodeError as error:
+            return False, 'source-gone' if error.status == 404 else 'witness-changed'
+        except Exception:
+            return False, 'witness-changed'
+        if witness != row['witness']:
+            return False, 'witness-changed'
+        reason, exported = (exports or ExportIndex(settings)).session(row)
+        if exported != (row['witness'], row['body_sha256']):
+            return False, reason
+        return True, 'ok'
+    finally:
+        if owned and con is not None:
+            con.close()
+
+
+def verify_archive(con, settings, *, sources=None, program=None, keys=None):
+    sources, exports = sources or Sources(), ExportIndex(settings)
+    selected = list(keys) if keys else [r['key'] for r in con.execute(
+        'SELECT key FROM sessions' + (' WHERE program_core=?' if program else '') + ' ORDER BY key',
+        (program,) if program else ())] if con else []
+    rows, reasons = [], {}
+    for key in selected:
+        ok, reason = verified(key, con=con, settings=settings, sources=sources, exports=exports)
+        rows.append({'key': key, 'ok': ok, 'reason': reason})
+        reasons[reason] = reasons.get(reason, 0) + 1
+    return {'sessions': rows, 'reasons': reasons, 'total': len(rows), 'metrics': vars(sources.metrics)}
+
+
+# @beacon[
+#   id=opc-history@rebuild,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Rebuild an archive from backup files alone: stream every period, verify canonical uncompressed body hashes, recover turn counts from turns arrays and retain the newest session and greatest-archived_at unit image across months/years. Required meta is initialized; a complete temporary database replaces the requested target.,
+# ]
+def rebuild(folder, target):
+    """Build from exports only, without any host, API, transcript or telemetry reads."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temp = tempfile.mkstemp(prefix='.history-rebuild-', suffix='.sqlite3', dir=target.parent)
+    os.close(fd)
+    con, files = open_archive(temp), 0
+    try:
+        con.execute('BEGIN IMMEDIATE')
+        for path in sorted(Path(folder).glob('session-history-*.jsonl.gz')):
+            files += 1
+            with gzip.open(path, 'rt', encoding='utf-8') as source:
+                for line in source:
+                    value = json.loads(line)
+                    kind = value.pop('type')
+                    if kind == 'header':
+                        continue
+                    if kind == 'unit':
+                        previous = con.execute('SELECT archived_at FROM units WHERE unit_key=?',
+                                               (value['unit_key'],)).fetchone()
+                        if previous is None or previous[0] < value['archived_at']:
+                            _upsert(con, 'units', UNIT_COLUMNS, value)
+                    elif kind == 'session':
+                        turns = value['turns']
+                        raw = compact(turns).encode('utf-8')
+                        if not valid_turns(turns) or hashlib.sha256(raw).hexdigest() != value['body_sha256']:
+                            raise ValueError(f"{path.name}: body hash/shape mismatch for {value['key']}")
+                        previous = con.execute('SELECT archived_at,pruned_at FROM sessions WHERE key=?',
+                                               (value['key'],)).fetchone()
+                        incoming = max(value['archived_at'], value.get('pruned_at') or 0)
+                        if previous and max(previous['archived_at'], previous['pruned_at'] or 0) >= incoming:
+                            continue
+                        compressed = zlib.compress(raw, 6)
+                        value['turns'], value['body_bytes'] = len(turns), len(compressed)
+                        _upsert(con, 'sessions', SESSION_COLUMNS, value)
+                        _upsert(con, 'bodies', ('key', 'codec', 'body'),
+                                {'key': value['key'], 'codec': 'zlib-json', 'body': compressed})
+        con.commit()
+        counts = {table: con.execute('SELECT count(*) FROM ' + table).fetchone()[0]
+                  for table in ('sessions', 'units', 'bodies')}
+        con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    except BaseException:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    with open(temp, 'rb') as source:
+        os.fsync(source.fileno())
+    os.replace(temp, target)
+    return {'files': files, **counts, 'path': str(target), 'bytes': target.stat().st_size}
+
+
+def status(settings):
+    con = open_archive(settings.archive_path, readonly=True)
+    try:
+        files = sorted(Path(settings.export_dir).glob('session-history-*.jsonl.gz'))
+        return {'status': 'complete' if con else 'empty',
+                'settings': {k: v for k, v in vars(settings).items() if k != 'problems'},
+                'problems': list(settings.problems), 'archive_path': settings.archive_path,
+                'log': str(Path(settings.archive_path).parent / 'history.log'),
+                'archive_bytes': Path(settings.archive_path).stat().st_size if con else 0,
+                'sessions': con.execute('SELECT count(*) FROM sessions').fetchone()[0] if con else 0,
+                'units': con.execute('SELECT count(*) FROM units').fetchone()[0] if con else 0,
+                'raw_bytes': con.execute('SELECT coalesce(sum(raw_bytes),0) FROM sessions').fetchone()[0] if con else 0,
+                'body_bytes': con.execute('SELECT coalesce(sum(body_bytes),0) FROM sessions').fetchone()[0] if con else 0,
+                'exports': len(files), 'export_bytes': sum(p.stat().st_size for p in files),
+                'last_sweep_at': meta_get(con, 'last_sweep_at'), 'last_sweep': meta_get(con, 'last_sweep'),
+                'last_export_at': meta_get(con, 'last_export_at')}
+    finally:
+        if con:
+            con.close()
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     verbs = cli.add_subparsers(dest='verb', required=True)
@@ -873,6 +1175,19 @@ def parser():
     select.add_argument('--all', action='store_true')
     select.add_argument('--session', nargs='+', action='extend', dest='sessions')
     arch.add_argument('--dry-run', action='store_true')
+    verify = verbs.add_parser('verify', help='the V1-V3 gate, with a reason for every selected session')
+    select = verify.add_mutually_exclusive_group()
+    select.add_argument('--all', action='store_true')
+    select.add_argument('--program')
+    select.add_argument('--session', nargs='+', action='extend', dest='sessions')
+    export = verbs.add_parser('export', help='publish missing or stale complete backup periods')
+    select = export.add_mutually_exclusive_group()
+    select.add_argument('--all', action='store_true')
+    select.add_argument('--month', help='UTC YYYY-MM (the whole year at year grain)')
+    restore = verbs.add_parser('rebuild', help='rebuild from the backup files alone')
+    restore.add_argument('--from-exports', required=True)
+    restore.add_argument('--to', required=True)
+    verbs.add_parser('status', help='counts, sizes, last runs and settings problems; no source reads')
     return cli
 
 
@@ -880,10 +1195,34 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history verb dispatch and JSON run receipts; one settings loader, one archive writer, source reads only. Wave 3 extends this verb table with prune and junk.,
+#   comment=oc.sh history archive/export/rebuild/verify/status dispatch and JSON receipts; one settings loader and the sole V1-V3 verified gate, complete missing/stale backups healed after archive runs. Wave 3 extends this verb table with prune and junk.,
 # ]
 def main(argv=None):
     args, settings = parser().parse_args(argv), oc_history_settings.load()
+    if args.verb == 'status':
+        print(compact(status(settings)))
+        return 0
+    if args.verb == 'rebuild':
+        print(compact(rebuild(args.from_exports, args.to)))
+        return 0
+    if args.verb == 'verify':
+        con = open_archive(settings.archive_path, readonly=True)
+        try:
+            result = verify_archive(con, settings, program=(_core(args.program) or args.program) if args.program else None,
+                                    keys=args.sessions)
+            print(compact(result))
+            return int(any(not r['ok'] for r in result['sessions']))
+        finally:
+            if con:
+                con.close()
+    if args.verb == 'export':
+        con = open_archive(settings.archive_path)
+        try:
+            result = export_archive(con, settings, month=args.month)
+            print(compact(result))
+            return int(bool(result['failures']))
+        finally:
+            con.close()
     selection = Selection(program=_core(args.program) or args.program if args.program else None,
                           idle=args.idle, all=args.all, sessions=set(args.sessions) if args.sessions else None,
                           dry_run=args.dry_run)
@@ -893,9 +1232,18 @@ def main(argv=None):
     if con is None:
         con = open_archive(':memory:')
     try:
-        result = archive(con, selection)
+        sources = Sources()
+        result = archive(con, selection, sources=sources)
+        if selection.dry_run:
+            keys = set(result['written']) | {r['key'] for r in con.execute('SELECT key,program_core FROM sessions')
+                    if not selection.program or r['program_core'] == selection.program}
+            if selection.sessions:
+                keys &= selection.sessions
+            result['verification'] = verify_archive(con, settings, sources=sources, keys=sorted(keys))
+        else:
+            result['exports'] = export_archive(con, settings)
         print(compact(result))
-        return int(bool(result['failed']))
+        return int(bool(result['failed'] or result.get('exports', {}).get('failures')))
     finally:
         con.close()
 

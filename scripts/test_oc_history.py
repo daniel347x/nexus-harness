@@ -1,5 +1,7 @@
 """Synthetic history only: no live transcript, host, API, cache or backup-folder writes."""
 import copy
+from dataclasses import replace
+import gzip
 import hashlib
 import json
 import os
@@ -384,3 +386,242 @@ def test_witness_read_before_opencode_messages(archive_env):
     stored = json.loads(e.con.execute('SELECT witness FROM sessions WHERE key=?', (OC,)).fetchone()[0])
     assert stored['time_idle'] == MS + 2000
     assert json.loads(e.sources.live_witness({'backend': 'opencode', 'id': SID}))['time_idle'] == MS + 2100
+
+
+def export_lines(path):
+    with gzip.open(path, 'rt', encoding='utf-8') as f:
+        return [json.loads(line) for line in f]
+
+
+def write_export(path, lines):
+    with gzip.open(path, 'wt', encoding='utf-8') as f:
+        for line in lines:
+            f.write(h.compact(line) + '\n')
+
+
+def archive_and_export(e, settings=None):
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    return h.export_archive(e.con, settings)
+
+
+def data_rows(con):
+    return {table: [tuple(r) for r in con.execute('SELECT * FROM ' + table + ' ORDER BY 1')]
+            for table in ('sessions', 'units', 'bodies')}
+
+
+def test_export_complete_atomic_and_idempotent(archive_env, monkeypatch):
+    e = archive_env
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    events, replace_file, fsync = [], os.replace, os.fsync
+
+    def sync(fd):
+        events.append('fsync')
+        fsync(fd)
+
+    def publish(source, target):
+        assert Path(source).parent == Path(target).parent
+        assert events[-1] == 'fsync'
+        events.append('replace')
+        replace_file(source, target)
+
+    monkeypatch.setattr(os, 'fsync', sync)
+    monkeypatch.setattr(os, 'replace', publish)
+    result = h.export_archive(e.con)
+    assert not result['failures'] and len(result['exported']) == 1
+    path = Path(result['exported'][0]['path'])
+    lines = export_lines(path)
+    head = lines[0]
+    assert head['archive']['format'] == 'session-history-archive' and head['archive']['format_version'] == 1
+    assert head['archive']['name'] == 'Session history 2026-10' and head['archive']['exported_at'].endswith('Z')
+    assert head['month'] == '2026-10' and head['sessions'] == 2 and head['units'] == 1
+    unit = lines[1]
+    assert set(unit) == {'type', *h.UNIT_COLUMNS}
+    for line in lines[2:]:
+        assert set(line) == {'type', *h.SESSION_COLUMNS}
+        assert isinstance(line['turns'], list)
+        assert hashlib.sha256(h.compact(line['turns']).encode()).hexdigest() == line['body_sha256']
+    assert events == ['fsync', 'replace']
+    changes, before = e.con.total_changes, path.stat().st_mtime_ns
+    assert h.export_archive(e.con) == {'exported': [], 'failures': []}
+    assert e.con.total_changes == changes and path.stat().st_mtime_ns == before
+
+
+def test_export_rebuild_equal_and_uses_exports_alone(archive_env, monkeypatch):
+    e = archive_env
+    archive_and_export(e)
+    expected = data_rows(e.con)
+    settings = h.oc_history_settings.load()
+    monkeypatch.setattr(h, 'Sources', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('source read')))
+    monkeypatch.setattr(h, 'Telemetry', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('telemetry read')))
+    target = e.tmp / 'rebuilt.sqlite3'
+    result = h.rebuild(settings.export_dir, target)
+    assert result['sessions'] == result['bodies'] == 2 and result['units'] == 1
+    rebuilt = h.open_archive(target, readonly=True)
+    try:
+        assert data_rows(rebuilt) == expected
+        assert all(h.meta_get(rebuilt, key) is not None for key in ('schema_version', 'archive_version', 'created_at'))
+    finally:
+        rebuilt.close()
+
+
+def test_rebuild_unit_newest_archived_image_across_months(archive_env):
+    e = archive_env
+    e.sources.infos[0]['time']['created'] = 1788220800000  # September, same unit as October Claude
+    archive_and_export(e)
+    old = dict(e.con.execute('SELECT * FROM units').fetchone())
+    e.con.execute('UPDATE units SET archived_at=?,telemetry_json=?', (old['archived_at'] + 100, '{"newest":true}'))
+    h.export_archive(e.con, month='2026-09')  # newest image in the FIRST file, old image in the later one
+    result = h.rebuild(h.oc_history_settings.load().export_dir, e.tmp / 'rebuilt.sqlite3')
+    rebuilt = h.open_archive(result['path'], readonly=True)
+    try:
+        assert dict(rebuilt.execute('SELECT * FROM units').fetchone()) == dict(e.con.execute('SELECT * FROM units').fetchone())
+        assert json.loads(rebuilt.execute('SELECT telemetry_json FROM units').fetchone()[0]) == {'newest': True}
+    finally:
+        rebuilt.close()
+
+
+@pytest.mark.parametrize('reason', ['ok', 'not-archived', 'body-missing', 'body-corrupt', 'body-incomplete',
+                                  'version-unknown', 'witness-changed', 'source-gone', 'export-missing', 'export-stale'])
+def test_verified_every_fixed_reason(archive_env, reason):
+    e = archive_env
+    archive_and_export(e)
+    settings, key = h.oc_history_settings.load(), CC
+    if reason == 'not-archived':
+        key = 'claude:cc-not-present'
+    elif reason == 'body-missing':
+        e.con.execute('DELETE FROM bodies WHERE key=?', (key,))
+    elif reason == 'body-corrupt':
+        e.con.execute('UPDATE bodies SET body=? WHERE key=?', (b'not zlib', key))
+    elif reason == 'body-incomplete':
+        e.con.execute('UPDATE sessions SET notes_json=? WHERE key=?', ('{"unparsable_lines":1}', key))
+    elif reason == 'version-unknown':
+        e.con.execute('UPDATE sessions SET archive_version=2 WHERE key=?', (key,))
+    elif reason == 'witness-changed':
+        with e.path.open('ab') as f:
+            f.write((json.dumps(record('user', 'changed')) + '\n').encode())
+    elif reason == 'source-gone':
+        e.path.unlink()  # synthetic fixture, never a live source
+    elif reason == 'export-missing':
+        h.export_path(settings, MS).unlink()  # our synthetic backup only
+    elif reason == 'export-stale':
+        path = h.export_path(settings, MS)
+        lines = export_lines(path)
+        for line in lines:
+            if line.get('key') == key:
+                line['witness'] = '{}'
+        write_export(path, lines)
+    assert h.verified(key, con=e.con, sources=e.sources) == (reason == 'ok', reason)
+
+
+@pytest.mark.parametrize('fault', ['codec', 'hash', 'count', 'shape', 'bad-json', 'bad-notes'])
+def test_verified_v1_integrity_faults(archive_env, fault):
+    e = archive_env
+    archive_and_export(e)
+    if fault == 'codec':
+        e.con.execute('PRAGMA ignore_check_constraints=ON')
+        e.con.execute("UPDATE bodies SET codec='other' WHERE key=?", (CC,))
+    elif fault == 'hash':
+        e.con.execute("UPDATE sessions SET body_sha256='wrong' WHERE key=?", (CC,))
+    elif fault == 'count':
+        e.con.execute('UPDATE sessions SET turns=999 WHERE key=?', (CC,))
+    elif fault == 'bad-notes':
+        e.con.execute("UPDATE sessions SET notes_json='no json' WHERE key=?", (CC,))
+    else:
+        raw = b'not-json' if fault == 'bad-json' else b'[{"seq":0,"role":"system","ts":null,"text":"bad"}]'
+        e.con.execute('UPDATE bodies SET body=? WHERE key=?', (zlib.compress(raw), CC))
+        e.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), CC))
+    assert h.verified(CC, con=e.con, sources=e.sources) == (False, 'body-corrupt')
+
+
+def test_verified_scans_whole_witness_even_when_cheap_stat_matches(archive_env):
+    e = archive_env
+    archive_and_export(e)
+    before = e.path.stat()
+    data = e.path.read_bytes().replace(b'record-assistant', b'changed-record-x')
+    assert len(data) == before.st_size
+    e.path.write_bytes(data)
+    os.utime(e.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    row = e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone()
+    assert h.cheap_match(row, path=e.path)
+    assert h.verified(CC, con=e.con, sources=e.sources) == (False, 'witness-changed')
+
+
+def test_verified_source_read_error_is_not_source_gone_or_ok(archive_env, monkeypatch):
+    e = archive_env
+    archive_and_export(e)
+    monkeypatch.setattr(e.sources, 'live_witness', lambda row: (_ for _ in ()).throw(OSError('unavailable')))
+    assert h.verified(CC, con=e.con, sources=e.sources) == (False, 'witness-changed')
+
+
+def test_midturn_opencode_rearchives_after_idle_marker(archive_env):
+    e = archive_env
+    e.sources.infos[0]['time']['idle'] = None
+    e.sources.messages[SID][-1]['content'].append({'type': 'tool', 'name': 'run',
+                                                'state': {'status': 'running', 'input': {}}})
+    archive_and_export(e)
+    assert body(e.con, OC)[-1]['tools'][0]['status'] == 'unknown'
+    e.sources.messages[SID][-1]['content'][-1]['state']['status'] = 'completed'
+    e.sources.messages[SID].append({'type': 'idle', 'time': {'created': MS + 5000}})
+    e.sources.infos[0]['time']['idle'] = MS + 5000  # time.updated deliberately stays unchanged
+    assert h.verified(OC, con=e.con, sources=e.sources) == (False, 'witness-changed')
+    result = h.archive(e.con, h.Selection(idle=24), sources=e.sources, telemetry=e.telemetry)
+    assert result['written'] == [OC]
+    h.export_archive(e.con)
+    assert body(e.con, OC)[-1]['tools'][0]['status'] == 'ok'
+    assert h.verified(OC, con=e.con, sources=e.sources) == (True, 'ok')
+
+
+def test_killed_after_commit_before_export_healed_on_unchanged_run(archive_env):
+    e = archive_env
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    # The process could be killed here. It left durable rows, not an export.
+    assert not Path(h.oc_history_settings.load().export_dir).exists()
+    result = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert result['archived'] == 0
+    assert len(h.export_archive(e.con)['exported']) == 1
+    assert h.verified(CC, con=e.con, sources=e.sources) == (True, 'ok')
+
+
+def test_year_grain_keeps_old_months_and_v3_uses_current_grain(archive_env):
+    e = archive_env
+    archive_and_export(e)
+    month_settings = h.oc_history_settings.load()
+    settings = replace(month_settings, export_grain='year')
+    assert h.verified(CC, con=e.con, sources=e.sources, settings=settings) == (False, 'export-missing')
+    result = h.export_archive(e.con, settings)
+    path = Path(settings.export_dir) / 'session-history-2026.jsonl.gz'
+    assert result['exported'][0]['period'] == '2026' and path.exists()
+    header = export_lines(path)[0]
+    assert header['month'] == '2026' and header['archive']['name'] == 'Session history 2026'
+    assert h.export_path(month_settings, MS).exists()
+    assert h.verified(CC, con=e.con, sources=e.sources, settings=settings) == (True, 'ok')
+    rebuilt = h.rebuild(settings.export_dir, e.tmp / 'year-rebuilt.sqlite3')
+    con = h.open_archive(rebuilt['path'], readonly=True)
+    try:
+        assert data_rows(con) == data_rows(e.con)
+    finally:
+        con.close()
+
+
+def test_export_index_invalidates_on_atomic_replacement(archive_env):
+    e = archive_env
+    archive_and_export(e)
+    settings, exports = h.oc_history_settings.load(), h.ExportIndex(h.oc_history_settings.load())
+    assert h.verified(CC, con=e.con, sources=e.sources, exports=exports) == (True, 'ok')
+    path, temp = h.export_path(settings, MS), e.tmp / 'replacement.gz'
+    write_export(temp, [export_lines(path)[0]])  # same folder publication mechanism, now missing its sessions
+    os.replace(temp, path)
+    assert h.verified(CC, con=e.con, sources=e.sources, exports=exports) == (False, 'export-stale')
+
+
+def test_status_missing_is_empty_and_setting_problems_reported_once(tmp_path, monkeypatch, capsys):
+    config = tmp_path / 'settings.json'
+    settings = h.oc_history_settings.load()
+    config.write_text(json.dumps({**{k: getattr(settings, k) for k in (
+        'archive_path', 'export_dir', 'seal_ledger_path', 'pins_path')}, 'sweep_idle_hours': 'wrong'}))
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    assert h.main(['status']) == 0
+    output = capsys.readouterr().out
+    result = json.loads(output)
+    assert result['status'] == 'empty' and result['sessions'] == result['units'] == 0
+    assert output.count('wrong type') == 1 and not Path(settings.archive_path).exists()
