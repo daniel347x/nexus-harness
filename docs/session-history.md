@@ -42,6 +42,7 @@ bash scripts/oc.sh history export --all
 bash scripts/oc.sh history export --month 2026-10
 bash scripts/oc.sh history seals --backfill
 bash scripts/oc.sh history status
+bash scripts/oc.sh history prune --dry-run
 ```
 
 `archive` without a selector uses `sweep_idle_hours`. `--session` takes archive
@@ -61,6 +62,29 @@ session to be recorded as unmanaged. A program archive also records launches
 that never produced a transcript; a conversation archived from its transcript
 keeps its archived body when that transcript is gone. OpenCode history uses only
 `oc_client` GETs, unfiltered and paged oldest first; parked warm forks are archived too.
+
+## Trim plan (dry run)
+
+`history prune --dry-run` prints a grouped account for Dan: the programs and
+conversations that would go, estimated bytes in each store, and the first rule
+that keeps everything else. Every row is in `prune-plan-<UTC stamp>.json` beside
+the archive. The dry run writes only that plan, never a live store, archive,
+export, seal or pin. OpenCode bytes are the archive's `raw_bytes` (message JSON,
+not measured database pages); Claude estimates count transcripts, subagent and
+run folders. Host database and OpenCode legacy-copy sizes are not measured.
+
+The single `trim_plan` rule requires a program still sealed for at least
+`trim_sealed_days`, nothing live or waiting on either backend, and no star on
+the program or any member. Managers and `#oc-persist` programs stay. Every
+conversation a deletion removes, including recursive OpenCode children and
+Claude subagents, must pass the same archived-witness-and-backup verification.
+The report ends with the explicit Managers / unsealed / pinned / unverified
+check. Cheap exclusions name known archive/OpenCode members; the host is read
+only for programs that pass the ledger-age and current-seal checks.
+
+`trim_enabled` stays **false**. Dan sees the dry run and opens a few archived
+programs in 📦 History before he decides whether the Manager switches trimming
+on. This checkpoint supplies the dry run; deletion execution is not yet added.
 
 ## Background operation and activation
 
@@ -89,7 +113,7 @@ pending for the next sweep; `seals --backfill` can also run it explicitly.
 The CLI and seal trigger activate when these scripts are merged. The daily
 thread activates at the Manager App's next normal restart; its first production
 backfill waits at least the configured start delay. No service is restarted by
-the archiver. This version performs no trimming (`prune`/`junk` are later work).
+the archiver. This version performs no trimming (the executor and `junk` are later work).
 
 ## Settings
 

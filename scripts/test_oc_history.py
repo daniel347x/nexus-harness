@@ -13,6 +13,7 @@ import zlib
 import pytest
 
 import oc_history as h
+from oc_pins import SessionPins
 
 
 UUID = '11111111-2222-4333-8444-555555555555'
@@ -31,6 +32,8 @@ def isolated_settings(tmp_path, monkeypatch):
         ('seal_ledger_path', 'seals.jsonl'), ('pins_path', 'pins.json'))}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     monkeypatch.setenv('OC_TELEMETRY_DIR', str(tmp_path / 'telemetry'))
+    monkeypatch.setenv('OPENCODE_BASE', 'http://127.0.0.1:1')
+    monkeypatch.setenv('OC_CLAUDE_HOST_SOCKET', str(tmp_path / 'host.sock'))
 
 
 def record(kind, content=None, **extra):
@@ -60,6 +63,7 @@ class FakeSources(h.Sources):
         self.records = records or []
         self.message_reads, self.info_reads = [], []
         self.host_error = None
+        self.status, self.status_ok = {}, True
 
     def host_list(self, **selector):
         self.metrics.host_calls.append(selector)
@@ -82,6 +86,9 @@ class FakeSources(h.Sources):
     def opencode_messages(self, sid):
         self.message_reads.append(sid)
         return copy.deepcopy(self.messages[sid])
+
+    def opencode_status(self):
+        return self.status_ok, dict(self.status)
 
 
 def oc_error(status):
@@ -739,10 +746,10 @@ class FakeWorkflowy:
 
     async def read_note(self, handle):
         await self.visit(('read_note', handle))
-        value = self.notes[handle[4:-1]]
+        value = self.notes[handle[4:-1] if handle.startswith('[ap:') else handle]
         if isinstance(value, Exception):
             raise value
-        return 'synthetic program', value
+        return value if isinstance(value, tuple) else ('synthetic program', value)
 
     async def call(self, family, verb, params):
         assert (family, verb) == ('anchor', 'dock.peek')  # no write verb
@@ -973,3 +980,229 @@ def test_file_mtime_month_move_republishes_departed_empty_period_after_commit_on
         assert h.export_archive(con)['exported'] == []
     finally:
         con.close()
+
+
+class FakeHost:
+    """The trim seam only; listings/witnesses still use the existing FakeSources."""
+    def __init__(self, sources, implemented=()):
+        self.sources, self.implemented, self.calls = sources, list(implemented), []
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        if method == 'health':
+            return {'implemented': self.implemented}
+        if method == 'state':
+            return copy.deepcopy(next(r for r in self.sources.records if r['execution_id'] == params['execution_id']))
+        raise AssertionError('unexpected host verb: ' + method)
+
+
+@pytest.fixture
+def trim_env(archive_env):
+    e = archive_env
+    e.sources.records[0].update(owner='gone', native_transcript_path_expected=str(e.path))
+    archive_and_export(e)
+    h.oc_seal_ledger.append('ABC123', MS - 8 * 86400000, '[ap:SEALED]', 'oc_seal')
+    e.wf = FakeWorkflowy({'ABC123': ('[ap:ABC123] PROGRAM: Fixture program', root_note('[ap:SEALED]')),
+                         'SEALED': '```yaml\nprogram_seal:\n  state: sealed\n```'})
+    e.host = FakeHost(e.sources)
+    e.pins = SessionPins()
+    e.plan = lambda **kw: h.trim_plan(MS, con=e.con, sources=e.sources, host=e.host,
+                                    workflowy_factory=lambda: e.wf, pins=e.pins, **kw)
+    return e
+
+
+def trim_rows(plan):
+    return {r['key']: r for g in plan['programs'] for r in g['sessions']} | {
+        r['key']: r for r in plan['freestanding']}
+
+
+@pytest.mark.parametrize('rule', ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7'])
+def test_trim_each_rule_is_the_first_exclusion(trim_env, rule):
+    e = trim_env
+    key = OC
+    if rule == 'R1':
+        e.sources.infos[0]['metadata'] = {}
+    elif rule == 'R2':
+        h.oc_seal_ledger.append('ABC123', MS, '[ap:SEALED]', 'oc_seal')
+    elif rule == 'R3':
+        e.sources.status[SID] = 'busy'
+    elif rule == 'R4':
+        e.pins.set('session:' + OC)
+    elif rule == 'R5':
+        e.sources.records[0]['role'] = 'Manager'
+        key = CC
+    elif rule == 'R6':
+        e.wf.notes['ABC123'] = ('[ap:ABC123] PROGRAM: Fixture #oc-persist', root_note('[ap:SEALED]'))
+    else:
+        e.con.execute('DELETE FROM bodies WHERE key=?', (OC,))
+    plan = e.plan()
+    row = trim_rows(plan)[key]
+    assert not row['eligible'] and row['rule'] == rule
+    if rule in ('R1', 'R2'):
+        assert not e.sources.info_reads and not e.sources.message_reads[1:]
+    if rule == 'R2':
+        assert not e.wf.calls and not e.host.calls
+
+
+def test_trim_plan_eligible_rows_bytes_checks_and_two_workflowy_reads(trim_env):
+    e = trim_env
+    run = e.tmp / 'state' / UUID / 'g000001'
+    run.mkdir(parents=True)
+    (run / 'stdout.bin').write_bytes(b'raw stream')
+    e.sources.records[0]['run_dir'] = str(run)
+    plan = e.plan()
+    assert set(plan['eligible']) == {CC, OC}
+    assert plan['summary']['checks'] == dict.fromkeys(('managers', 'unsealed_programs', 'pinned_units', 'unverified_sessions'), 0)
+    assert plan['summary']['bytes'] == {'opencode': e.con.execute('SELECT raw_bytes FROM sessions WHERE key=?', (OC,)).fetchone()[0],
+        'claude_transcripts': e.path.stat().st_size, 'claude_subagents': 0, 'claude_runs': 10}
+    assert e.wf.calls == [('read_note', '[ap:ABC123]'), ('read_note', '[ap:SEALED]')]
+    assert e.sources.metrics.host_calls[-1] == {'programs': ['ABC123']}
+    assert plan['programs'][0]['name'] == 'Fixture program'
+    assert plan['host']['forget'] is False
+
+
+@pytest.mark.parametrize('pin', ['program:ABC123', 'session:' + CC, 'session:' + OC])
+def test_trim_pin_on_any_member_or_program_keeps_whole_program(trim_env, pin):
+    e = trim_env
+    e.pins.set(pin)
+    plan = e.plan()
+    assert plan['eligible'] == []
+    assert {r['rule'] for r in trim_rows(plan).values()} == {'R4'}
+
+
+@pytest.mark.parametrize('state', ['live', 'pending', 'not-ended', 'unknown-owner'])
+def test_trim_one_live_or_not_ended_member_keeps_program_whole(trim_env, state):
+    e = trim_env
+    if state == 'live':
+        e.sources.status[SID] = 'busy'
+    elif state == 'pending':
+        e.sources.records[0]['pending_recovery'] = {'pending': True}
+    elif state == 'unknown-owner':
+        e.sources.records[0].update(owner='unknown', state='ownership_unknown')
+    else:
+        e.sources.records[0].update(owner='host', state='ready')
+    plan = e.plan()
+    assert not plan['eligible'] and {r['rule'] for r in trim_rows(plan).values()} == {'R3'}
+    if state == 'not-ended':
+        assert 'not ended on the host' in trim_rows(plan)[CC]['reason']
+
+
+@pytest.mark.parametrize('role', ['Manager', 'manager'])
+def test_trim_manager_spellings_in_program_are_never_eligible(trim_env, role):
+    e = trim_env
+    key = CC if role == 'Manager' else OC
+    e.con.execute('UPDATE sessions SET role=? WHERE key=?', (role, key))
+    if role == 'Manager':
+        e.sources.records[0]['role'] = role
+    plan = e.plan()
+    assert key not in plan['eligible'] and trim_rows(plan)[key]['rule'] == 'R5'
+    assert plan['summary']['checks']['managers'] == 0
+
+
+def test_trim_reopened_old_seal_and_missing_ledger_do_no_host_or_verify_work(trim_env):
+    e = trim_env
+    e.wf.notes['SEALED'] = '```yaml\nprogram_seal:\n  state: reopened\n```'
+    plan = e.plan()
+    assert not plan['eligible'] and trim_rows(plan)[CC]['rule'] == 'R2'
+    assert not e.host.calls and not e.sources.info_reads
+    e.wf.calls.clear()
+    assert not e.plan(ledger={})['eligible']
+    assert not e.wf.calls and not e.host.calls
+
+
+def test_trim_ledger_null_seal_uses_root_registry_not_seal_creation_clock(trim_env):
+    e = trim_env
+    h.oc_seal_ledger.append('ABC123', MS - 8 * 86400000, None, 'backfill')
+    assert set(e.plan()['eligible']) == {CC, OC}
+    assert e.wf.calls == [('read_note', '[ap:ABC123]'), ('read_note', '[ap:SEALED]')]
+
+
+@pytest.mark.parametrize('fault', ['unarchived', 'unverified', 'pinned', 'manager'])
+def test_trim_opencode_descendant_keeps_parent_and_grandparent(trim_env, fault):
+    e = trim_env
+    child = 'ses_child123456'
+    grandchild = 'ses_grand123456'
+    e.sources.infos += [oc_info(child, parentID=SID, metadata={}), oc_info(grandchild, parentID=child, metadata={})]
+    e.sources.messages.update({child: [], grandchild: []})
+    archive_and_export(e)
+    key = 'opencode:' + grandchild
+    if fault == 'unarchived':
+        e.con.execute('DELETE FROM bodies WHERE key=?', (key,))
+        e.con.execute('DELETE FROM sessions WHERE key=?', (key,))
+    elif fault == 'unverified':
+        e.sources.messages[grandchild].append({'type': 'user', 'text': 'not archived'})
+    elif fault == 'pinned':
+        e.pins.set('session:' + key)
+    else:
+        e.con.execute("UPDATE sessions SET role='manager' WHERE key=?", (key,))
+    plan = e.plan()
+    rows = trim_rows(plan)
+    assert not set((OC, 'opencode:' + child, key)) & set(plan['eligible'])
+    if fault != 'pinned':
+        assert rows[OC]['rule'] == rows['opencode:' + child]['rule'] == 'R7'
+        assert rows[OC]['blocked_by'] == rows['opencode:' + child]['blocked_by'] == key
+    else:
+        assert rows[OC]['rule'] == 'R4' and plan['eligible'] == []
+
+
+def test_trim_unarchived_incomplete_subagent_keeps_claude_main(trim_env):
+    e = trim_env
+    child = e.path.with_suffix('') / 'subagents/agent-new.jsonl'
+    jsonl(child, [record('user', 'child')], suffix=b'{"type":"assistant"')
+    plan = e.plan()
+    rows, key = trim_rows(plan), CC + '/agent-new'
+    assert rows[key]['reason'] == 'not-archived'
+    assert rows[CC]['rule'] == 'R7' and rows[CC]['blocked_by'] == key and CC not in plan['eligible']
+
+
+@pytest.mark.parametrize('source', ['host', 'opencode', 'workflowy'])
+def test_trim_source_failure_reports_exclusions_and_still_returns_plan(trim_env, monkeypatch, source):
+    e = trim_env
+    if source == 'host':
+        e.sources.host_error = 'offline'
+    elif source == 'opencode':
+        monkeypatch.setattr(e.sources, 'opencode_sessions', lambda: (_ for _ in ()).throw(OSError('offline')))
+    else:
+        e.wf.notes['SEALED'] = OSError('offline')
+    plan = e.plan()
+    assert plan['eligible'] == []
+    assert {r['rule'] for r in trim_rows(plan).values()} == ({'R2'} if source == 'workflowy' else {'R3'})
+
+
+def test_trim_older_than_override_and_first_rule_order(trim_env):
+    e = trim_env
+    e.sources.records[0]['pending_recovery'] = {'pending': True}
+    e.pins.set('program:ABC123')
+    e.wf.notes['ABC123'] = ('Fixture #oc-persist', root_note('[ap:SEALED]'))
+    plan = e.plan(older_than_days=9)
+    assert {r['rule'] for r in trim_rows(plan).values()} == {'R2'} and not e.wf.calls
+    assert {r['rule'] for r in trim_rows(e.plan(older_than_days=1)).values()} == {'R3'}
+
+
+def test_prune_dry_run_prints_for_dan_and_only_writes_plan_json(trim_env, monkeypatch, capsys):
+    e = trim_env
+    monkeypatch.setattr(h, 'now_ms', lambda: MS)
+    settings = h.oc_history_settings.load()
+    before, changes = data_rows(e.con), e.con.total_changes
+    files = {str(p): (p.stat().st_mtime_ns, p.read_bytes()) for p in e.tmp.rglob('*') if p.is_file()}
+    result = h.prune(e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins, dry_run=True)
+    output = capsys.readouterr().out
+    assert 'nothing deleted' in output and 'Fixture program' in output and 'Automatic trimming is OFF' in output
+    assert '0 Managers · 0 unsealed programs · 0 pinned units · 0 unverified sessions' in output
+    assert "not measured by the archiver (OpenCode's database is not read; §5 D9)" in output
+    assert 'archive raw_bytes' in output and 'run-folder bytes' in output
+    assert json.loads(Path(result['plan_path']).read_text()) == result['plan']
+    assert Path(result['plan_path']).parent == Path(settings.archive_path).parent
+    assert data_rows(e.con) == before and e.con.total_changes == changes
+    assert all((Path(p).stat().st_mtime_ns, Path(p).read_bytes()) == old for p, old in files.items())
+    assert {str(p) for p in e.tmp.rglob('*') if p.is_file()} - set(files) == {result['plan_path']}
+    assert all(verb in ('health', 'state') for verb, _ in e.host.calls)
+
+
+def test_prune_cli_dry_run_uses_the_one_plan(trim_env, monkeypatch, capsys):
+    e = trim_env
+    actual = h.prune
+    monkeypatch.setattr(h, 'prune', lambda **kw: actual(sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, **kw))
+    monkeypatch.setattr(h, 'now_ms', lambda: MS)
+    assert h.main(['prune', '--dry-run']) == 0
+    assert 'nothing deleted' in capsys.readouterr().out
