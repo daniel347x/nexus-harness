@@ -17,6 +17,7 @@
     inert.transport=async url=>{
       inert.requests.push(String(url));const t=inert.target;
       if(String(url).startsWith('/api/claude/sessions'))return new Response(JSON.stringify(env({sessions:[inert.row()],diagnostics:[],hasMore:false})));
+      if(String(url)==='/api/pins')return new Response(JSON.stringify({schemaVersion:1,pins:{}}));
       if(/^\/api\/claude\/(events|target)\?/.test(String(url)))return new Response(JSON.stringify(env({...t,targetInfo:t,status:'complete',events:[],branches:[],diagnostics:[],deltaCursor:ref('D'),change:'snapshot',hasMore:false})));
       throw new Error('No native input or live network allowed: '+url);
     };

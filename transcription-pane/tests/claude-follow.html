@@ -26,6 +26,7 @@
       for(const s of fixture.sessions){fixture.events[s.sessionRef]=[];fixture.epoch[s.sessionRef]='epoch-1';for(let i=0;i<12;i++)fixture.events[s.sessionRef].push(fixture.event(i));}
       window.fetch=async(url)=>{let data;
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:fixture.sessions,hasMore:false,status:'complete'});
+        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/events')){const q=new URLSearchParams(url.split('?')[1]),ref=q.get('sessionRef'),scope=q.get('scopeRef');
           data=envelope({sessionRef:ref,scopeRef:scope,fileEpoch:fixture.epoch[ref],leafRef:'leaf',targetRef:'target-'+ref,events:fixture.events[ref].slice(-90),
             branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:false,deltaCursor:'delta',

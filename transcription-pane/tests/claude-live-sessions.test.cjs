@@ -10,8 +10,8 @@ const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
-function fixture(transport,{opencode,telemetry,storage,sidebarOnly=false}={}) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[];let selection=null,clock=null;
+function fixture(transport,{opencode,telemetry,storage,pins,sidebarOnly=false}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[];let selection=null,clock=null;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.content='';this.attributes={};this.dataset={};this.value='';this.scrollTop=0;this.clientHeight=100;this.style={setProperty:(k,v)=>this.attributes[k]=v};const cls=new Set();this.classList={add:x=>cls.add(x),toggle:(x,on)=>on?cls.add(x):cls.delete(x),contains:x=>cls.has(x)};}
     set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
@@ -30,16 +30,17 @@ function fixture(transport,{opencode,telemetry,storage,sidebarOnly=false}={}) {
   let mail=env({epoch:'mail',revision:1,selection:null});
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
     // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
-    if(url.startsWith('/api/opencode/')){ocRequests.push(url);let d=await opencode?.(url);if(url==='/api/opencode/programs' && d?.status==='complete')d={observedAt:(clock ?? Date.now())/1000,...d};return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
+    if(url==='/api/pins'){pinRequests.push([url,opts]);const d=await pins?.(url,opts) ?? {schemaVersion:1,pins:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
+    if(url.startsWith('/api/opencode/')){ocRequests.push(url);const legacy=url.startsWith('/api/opencode/programs?')?'/api/opencode/programs':url;let d=await opencode?.(legacy,url);if(d instanceof Response)return d;if(legacy==='/api/opencode/programs' && d?.status==='complete')d={observedAt:(clock ?? Date.now())/1000,...d};return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
     // Telemetry reads are their own channel too (never counted with the Claude reads): offline unless a test answers.
     if(url.startsWith('/api/telemetry')){teleRequests.push(url);const d=await telemetry?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'telemetry',status:'unavailable',error:'offline fixture',sessions:{}}));}
     requests.push([url,opts]);let data=await transport?.(url,opts);
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/turns'))data=env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
-    return new Response(JSON.stringify(data));
+    return data instanceof Response?data:new Response(JSON.stringify(data));
   }};
   vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
-  return {api,doc,el,requests,ocRequests,teleRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,requests,ocRequests,teleRequests,pinRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('Programs opens host summaries only; native history is one deliberate read and stays through later host refreshes',async()=>{
   const native={...host,source:'linux-history',sessionRef:'native-old',executionId:null,uuid:'native-old',title:'An unmanaged transcript'};
@@ -54,7 +55,7 @@ test('Programs Reconnect refreshes native handles only for the stored conversati
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[{...native,sessionRef:'native-fresh'}],status:'complete',hasMore:false}):url.startsWith('/api/claude/events')?page([],{sessionRef:'native-fresh'}):undefined);
   f.api.state.session=native;await f.api.reconnect();
   assert.equal(f.api.state.session.sessionRef,'native-fresh');
-  assert.ok(f.requests.some(([url])=>url==='/api/claude/sessions?details=0'),'selected stored conversation re-acquires its native row instead of reusing expired cached handles');
+  assert.ok(f.requests.some(([url])=>url==='/api/claude/sessions?details=0&view=week'),'selected stored conversation re-acquires its native row instead of reusing expired cached handles');
 });
 test('Programs cached visible Claude facts reach program aggregates before the tree is rebuilt',()=>{
   const f=fixture(),row=cond(1,'FACTS1',1);f.api.state.inventory=[row];f.api.state.inventoryAt=Date.now();
@@ -575,6 +576,95 @@ const ocEnv=sessions=>({schemaVersion:1,backend:'opencode',status:'complete',ses
 const find=(root,cls)=>{const out=[];const walk=n=>{if(String(n.className).split(' ').includes(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(root);return out;};
 const sessionsOf=(...rows)=>url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined;
 
+test('U2.2 setView owns week/month/all queries, stays page-local, and never filters server rows in the browser',async()=>{
+  const writes=[],storage={getItem:()=>null,setItem:(key,value)=>writes.push([key,value])};
+  const old={...host,sessionRef:'ancient',createdAt:1},f=fixture(sessionsOf(old),{storage,opencode:()=>ocEnv([])});
+  assert.equal(f.api.setView(),'week');await f.api.list();
+  assert.match(f.requests[0][0],/view=week/);assert.equal(f.api.state.inventory[0].sessionRef,'ancient');
+  for(const selected of ['month','all']){
+    await f.api.setView(selected);assert.equal(f.el('sessions-view').value,selected);
+    assert.ok(f.requests.some(([url])=>url.includes('view='+selected)));
+    assert.ok(f.ocRequests.some(url=>url.includes('view='+selected)));
+  }
+  assert.equal(writes.length,0,'the selector is not a stored preference');
+  assert.equal(fixture(undefined,{storage}).api.setView(),'week','a new page resets the view');
+  for(const filename of ['sessions.html','m-programs.html']){
+    const markup=fs.readFileSync(path.join(__dirname,'../static',filename),'utf8');
+    assert.match(markup,/id="sessions-view"[^>]*>.*value="week">Last 7 days.*value="month">30 days.*value="all">Everything live/s);
+  }
+});
+
+test('U2.2 a view switch supersedes both source reads without changing the Send target',async()=>{
+  let releaseClaude,releaseOpenCode;
+  const f=fixture(url=>{
+    if(!url.startsWith('/api/claude/sessions'))return;
+    const selected=new URLSearchParams(url.split('?')[1]).get('view');
+    const data=env({sessions:[{...host,sessionRef:selected}],hasMore:false,status:'complete'});
+    return selected==='month'?new Promise(resolve=>releaseClaude=()=>resolve(data)):data;
+  },{opencode:(_route,url)=>url.includes('view=month')?new Promise(resolve=>releaseOpenCode=()=>resolve(ocEnv([ocRow('oldview',{})]))):ocEnv([ocRow('newview',{})])});
+  f.api.state.target='existing-send-target';const old=f.api.setView('month');
+  await f.flush();await f.api.setView('all');releaseClaude();releaseOpenCode();await old;
+  assert.equal(f.api.state.inventory[0].sessionRef,'all');assert.match(f.api.state.oc.rows[0].id,/newview/);
+  assert.equal(f.api.state.target,'existing-send-target');
+});
+
+test('U2.2 old pane view=400 and pins=404 retry legacy lists and draw no stars, never an empty sidebar',async()=>{
+  const unavailable=new Response(JSON.stringify({error:'unknown parameter'}),{status:400});
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')&&url.includes('view=')?unavailable.clone():undefined,
+    {opencode:(_route,url)=>url.includes('view=')?unavailable.clone():ocEnv([ocRow('legacy',{})]),
+     pins:()=>new Response(JSON.stringify({error:'missing'}),{status:404})});
+  await f.api.setView('week');await f.flush();
+  assert.equal(f.api.state.inventory.length,1);assert.equal(f.api.state.oc.rows.length,1);
+  assert.equal(f.api.state.starsAvailable,false);assert.equal(f.api.starButton('program:ABC123'),null);
+  assert.ok(f.requests.some(([url])=>!url.includes('view=')));
+  const at=f.requests.length,ocAt=f.ocRequests.length;await f.api.setView('month');
+  assert.ok(f.requests.slice(at).every(([url])=>!url.includes('view=')));
+  assert.ok(f.ocRequests.slice(ocAt).every(url=>!url.includes('view=')));
+});
+
+test('U2.2 stars cover program, Claude, native subagent and OpenCode rows on desktop and phone',async()=>{
+  for(const sidebarOnly of [false,true]){
+    let pins={};const c=cond(1,'STARS1',1,{executionId:'cc-'+U(101),capabilities:{subagents:true}}),oc=ocRow('starstask',{program:'STARS1'});
+    const child={...host,source:'native',role:'subagent',parentUuid:c.uuid,agentId:'a1',sessionRef:'star-child',title:'child task'};
+    const f=fixture(sessionsOf(c,child),{sidebarOnly,opencode:()=>ocEnv([oc]),pins:(_url,options)=>{
+      if(options.method==='POST'){const body=JSON.parse(options.body);assert.deepEqual(Object.keys(body).sort(),['key','pinned','schemaVersion']);
+        if(body.pinned)pins[body.key]={pinned_at:123};else delete pins[body.key];}
+      return {schemaVersion:1,pins:{...pins}};
+    }});
+    await f.api.list();await f.api.ocList();await f.flush();
+    f.api.state.lineageOpen.set('p:STARS1',true);f.api.state.expanded.add(c.sessionRef);f.api.inventory();
+    const keys=new Set(find(f.el('sessions-list'),'session-star').map(node=>node.dataset.star));
+    const sessionKey='session:claude:cc-'+c.uuid,childKey=sessionKey+'/agent-a1';
+    for(const key of ['program:STARS1',sessionKey,childKey,'session:opencode:'+oc.id])assert.ok(keys.has(key),key+' has its own star');
+    await f.api.toggleStar(childKey);assert.ok(pins[childKey]);
+    assert.equal(f.api.starButton(childKey).getAttribute('aria-pressed'),'true');
+    await f.api.toggleStar(childKey);assert.equal(pins[childKey],undefined);
+    assert.equal(f.api.state.target,null,'stars never retarget Send');
+  }
+});
+
+test('U2.2 overlapping star toggles preserve the last intent in the one server store',async()=>{
+  let pins={};const actions=[],f=fixture(undefined,{pins:(_url,options)=>{
+    if(options.method==='POST'){const body=JSON.parse(options.body);actions.push(body.pinned);if(body.pinned)pins[body.key]={pinned_at:123};else delete pins[body.key];}
+    return {schemaVersion:1,pins:{...pins}};
+  }});
+  await f.api.loadStars();await Promise.all([f.api.toggleStar('program:STARS1'),f.api.toggleStar('program:STARS1')]);await f.flush();
+  assert.deepEqual(actions,[true,false]);assert.equal(pins['program:STARS1'],undefined);assert.equal(f.api.state.stars['program:STARS1'],undefined);
+});
+
+test('U2.2 inventory reaches beyond the former 1024 server-page cap',async()=>{
+  let pages=0;const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:++pages>1024?[host]:[],hasMore:pages<=1024,nextCursor:pages<=1024?'page-'+pages:null,status:'complete'}):undefined);
+  await f.api.list();assert.equal(pages,1025);assert.equal(f.api.state.inventory.length,1);assert.doesNotMatch(f.el('sessions-status').textContent,/unavailable|longer than/);
+});
+
+test('U2.2 unpaged OpenCode inventory accepts more than 8 MiB without losing whole units',async()=>{
+  const rows=Array.from({length:6501},(_,n)=>ocRow(String(n),{id:'ses_'+String(n).padStart(12,'0'),program:'LARGE1',
+    title:'t'.repeat(300),model:'m'.repeat(200),directory:'/'+('d'.repeat(1023))}));
+  const data=ocEnv(rows);assert.ok(Buffer.byteLength(JSON.stringify(data))>8*1024*1024);
+  const f=fixture(undefined,{opencode:()=>data});await f.api.setView('all');
+  assert.equal(f.api.state.oc.status,'complete');assert.equal(f.api.state.oc.rows.length,6501);
+});
+
 test('U12.10 roots: the top-painted rectangle follows p.active, collapsed/expanded, busy/waiting and both backends, never mere liveness',async()=>{
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   // DOM activity already existed: the regression is its painter being covered by the head.
@@ -970,8 +1060,9 @@ test('Reconnect: with nothing selected it opens the newest live Manager; with a 
   });
   await f.api.reconnect();
   assert.equal(f.api.state.session.sessionLabel,'Manager-Session-184','nothing selected: the newest live Manager, not the newest ended one');
-  // The pane server restarts: the view stops, visibly; one Reconnect finds the same conversation under its new handle.
-  gen=2;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,true);assert.equal(f.el('history-follow').getAttribute('aria-pressed'),'false');
+  // A real 409 starts the existing in-place resync (the fixture used to JSON-encode Response as {},
+  // accidentally testing a schema failure). Manual Reconnect still finds the same new handle.
+  gen=2;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assert.ok(f.api.state.resync);
   await f.api.reconnect();
   assert.equal(f.api.state.session.sessionRef,'s4g2');assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.follow,true);
   assert.equal(f.el('history-follow').getAttribute('aria-pressed'),'true');assert.equal(reads.at(-1),'s4g2');
@@ -1322,7 +1413,7 @@ test('U9.aggregate: the first complete inventories combine both backends once, m
   assert.match(tooltip,/Claude Code: own first\/latest turn ledger/);assert.match(tooltip,/OpenCode: session creation to max\(updated, idle\) stamps — estimates/);assert.match(tooltip,/never the seal or the current time/);
   const reads=[f.requests.length,f.ocRequests.length],oldFacts=p.facts;f.api.state.oc.rows[0]={...oc,createdAt:first-200,updatedAt:last+3600};f.api.inventory();p=f.api.state.tree.programs[0];
   assert.notEqual(p.facts,oldFacts,'not a carried aggregate');assert.equal(p.facts.firstAt,first-200);assert.equal(p.facts.lastAt,last+3600);assert.equal(p.facts.duration,last+3600-(first-200));
-  assert.deepEqual([f.requests.length,f.ocRequests.length],reads);assert.ok(f.ocRequests.every(u=>u==='/api/opencode/programs'));assert.ok(f.requests.every(([u])=>u.startsWith('/api/claude/sessions')));
+  assert.deepEqual([f.requests.length,f.ocRequests.length],reads);assert.ok(f.ocRequests.every(u=>u.startsWith('/api/opencode/programs?view=')));assert.ok(f.requests.every(([u])=>u.startsWith('/api/claude/sessions')));
   f.api.state.oc.stale=true;f.api.inventory();assert.match(find(f.el('sessions-list'),'program-meter-duration')[0].title,/OpenCode unavailable: its stamps are last known/);
 });
 test('U9.unknown: a scanning Claude member never creates a falsely short duration, even beside a complete member; later inventory resolves it',async()=>{

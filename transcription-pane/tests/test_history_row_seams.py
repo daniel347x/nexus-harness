@@ -40,7 +40,7 @@ class OpenCodeRowSeam(unittest.TestCase):
         by_id = {s['id']: s for s in (stray, old)}
         self.assertIsNone(opencode_row(stray, by_id).get('program'))
         self.assertEqual(opencode_row(old, by_id)['program'], '5CKYAT')
-        self.assertEqual(program_rows([stray, old], set(), NOW), [])
+        self.assertEqual({r['id'] for r in program_rows([stray, old], set(), NOW)}, set(by_id))
 
     def test_plain_children_follow_the_chain_and_missing_or_cyclic_chains_are_unattributed(self):
         root = session('ses_program001', title='[ap:5CKYAT]-002 · program')

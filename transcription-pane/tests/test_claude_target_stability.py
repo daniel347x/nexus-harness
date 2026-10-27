@@ -340,6 +340,7 @@ class TargetWireContractTests(unittest.TestCase):
         self.server = server
         self.temp = tempfile.TemporaryDirectory()
         self.host = ManagerHost()
+        self.host.record['last_activity_at'] = cl.time.time()  # state/authority test, not ancient-view exclusion
         self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_reader = self.reader

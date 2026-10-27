@@ -26,6 +26,7 @@
     inert.transport=async(url,opts)=>{
       inert.requests.push([url,opts?.body]);let d;
       if(url.startsWith('/api/claude/sessions'))d=env({sessions:[session],status:'complete',hasMore:false});
+      else if(url==='/api/pins')d={schemaVersion:1,pins:{}};
       else if(url.startsWith('/api/claude/events')||url.startsWith('/api/claude/target'))d=inert.page;
       else if(url==='/api/claude/inspect'){
         const q=JSON.parse(opts.body),n=Number(q.callRef.slice(4)),identity={storeRef:t.storeRef,sessionRef:t.sessionRef,scopeRef:t.scopeRef,leafRef:t.leafRef,recordRef:'r'+n,

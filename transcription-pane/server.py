@@ -26,6 +26,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/telemetry?program=CORE | ?sid=ID[&sid=ID…]
                                   oc.sh telemetry's numbers for the program views' session rows (pane_telemetry.py);
                                   same origin policy as /m, read-only, local records only
+  GET  /api/pins                  every ★ pin in the one SessionPins store (session and program keys);
+                                  same origin policy as /m, read-only
+  POST /api/pins                  {schemaVersion 1, key, pinned}: set or clear one ★ pin and answer the
+                                  store's pins; same origin policy as /m
   GET  /api/opencode/activity      the sidebar's fast busy map (OpenCode's /api/session/active) and every busy
                                   session's still-open tool calls; same origin policy as /m, read-only, cached ~1 s
   GET|HEAD /files/<absolute path> one local file for View's images (/files/mnt/e/…; E:/… is /mnt/e/…), streamed with
@@ -101,6 +105,11 @@ from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
 from read_aloud import ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa: E402
 from history_sweep import HistorySweep  # noqa: E402  (the pane's daily history sweep; started in main only)
+from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
+
+# The ONE live-universe evidence instance: both backends' readers share it, and its
+# `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
+_session_universe = UniverseEvidence()
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -113,7 +122,7 @@ PANE_ORIGINS = ("http://127.0.0.1:9911", "http://localhost:9911")
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
-_opencode_programs = OpenCodePrograms()  # the sidebar's read-only OpenCode program rows and glances
+_opencode_programs = OpenCodePrograms(universe_state=_session_universe)  # the sidebar's read-only OpenCode program rows and glances
 _opencode_conversation = OpenCodeConversation()  # the same viewer's GET-only OpenCode row source
 _opencode_managers = OpenCodeManagers()  # lazy durable intents; never opens storage until requested
 _focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane → CodeNomad page request
@@ -619,7 +628,8 @@ def configured_claude_reader():
     stores = [{"id": "native", "root": os.environ.get("CLAUDE_HISTORY_ROOT", "/home/daniel347x/.claude/projects"), "native": True}]
     if os.environ.get("CLAUDE_WINDOWS_HISTORY_ROOT"):
         stores.append({"id": "windows", "root": os.environ["CLAUDE_WINDOWS_HISTORY_ROOT"], "native": False})
-    return ClaudeFacade(ClaudeReader(stores), names=claude_launch.SessionNames())
+    return ClaudeFacade(ClaudeReader(stores), names=claude_launch.SessionNames(),
+                        universe_state=_session_universe)
 
 
 _claude_reader = configured_claude_reader()
@@ -1678,7 +1688,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files (the image lightbox and PhotoSwipe included) and Dan's local files for View's images (/files/, /api/files/meta); observation remains separate from the inspector mailbox and Send/control.,
+#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files (the image lightbox and PhotoSwipe included), Dan's local files for View's images (/files/, /api/files/meta) and the one ★ pin store (/api/pins); observation remains separate from the inspector mailbox and Send/control.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -1879,7 +1889,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel includes explicit whole/budgeted Refine history; account reads/switch/cancel stay separate, native=0 stops at host summaries, live=1 excludes terminal rows and details=0 skips ledgers. Visible rows alone ask /turns; Send/control and Inspect retain separate authority.,
+    #   comment=Guarded Claude funnel includes explicit whole/budgeted Refine history; account reads/switch/cancel stay separate, native=0 stops at host summaries, live=1 excludes terminal rows and details=0 skips ledgers. The sessions inventory passes the page-local view week|month|all to the facade alone (role=Manager and live=1 stay view-free, a native reader never sees it). Visible rows alone ask /turns; Send/control and Inspect retain separate authority.,
     # ]
     def _claude_route(self, path, query):
         """Route current-work summaries separately from optional transcript history and row facts."""
@@ -1930,7 +1940,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"schemaVersion": 1, "backend": "claude", "uuid": q["uuid"][0],
                                        "turnFacts": ledger.summary() if ledger else None})
             schemas = {
-                "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role", "details", "native", "live"},
+                "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role", "details", "native", "live", "view"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq"},
                 "/api/claude/target": {"targetRef", "sessionRef", "scopeRef"},
@@ -1964,9 +1974,16 @@ class Handler(BaseHTTPRequestHandler):
                         args[key] = int(args[key])
                 if "historyMode" in args and args["historyMode"] not in ("whole", "budgeted"):
                     raise ValueError("historyMode must be whole or budgeted")
+                if "view" in args and args["view"] not in ("week", "month", "all"):
+                    raise ValueError("view must be week, month or all")
             except ValueError as e:
                 raise ReaderError(400, "schema", "invalid Claude query schema") from e
             reader = getattr(self.server, "claude_reader", _claude_reader)
+            if "view" in args and (args.get("role") == "Manager" or args.get("live") is True
+                                   or not isinstance(reader, ClaudeFacade)):
+                # Only the facade's windowed inventory is view-bound: the Manager picker read,
+                # the live poll and a native-only reader keep exactly today's behaviour.
+                args.pop("view")
             if not isinstance(reader, ClaudeFacade) and "live" in args:
                 if args.pop("live"):
                     raise ReaderError(502, "read-failure", "Claude host inventory unavailable")
@@ -2191,6 +2208,44 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, envelope(**result))
 
     # @beacon[
+    #   id=opc-pane@Handler._pins_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET/POST /api/pins: the pane's one ★ pin store behind the /api/claude/rename origin guard — GET answers every pin, POST sets or clears exactly {schemaVersion 1, key, pinned} through SessionPins and answers the store's pins; a malformed key is a 400, no query, no cap and no second store.,
+    # ]
+    def _pins_route(self, query):
+        """The ★ pin store: reads answer every pin; one strict same-origin JSON write sets or clears one."""
+        store = getattr(self.server, 'session_pins', None) or _session_universe.pins
+        try:
+            self._claude_origin()
+            if self.command == 'GET':
+                if query:
+                    raise ReaderError(400, 'schema', 'pins takes no query')
+                return self._json(200, {'schemaVersion': 1, 'pins': store.all()})
+            if self.command != 'POST':
+                raise ReaderError(405, 'method', 'pins is GET or POST only')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON pin request only')
+            args = self._bounded_json(64 * 1024)
+            if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1
+                    or set(args) != {'schemaVersion', 'key', 'pinned'}
+                    or not isinstance(args['key'], str) or type(args['pinned']) is not bool):
+                raise ReaderError(400, 'schema', 'a pin needs exactly schemaVersion 1, key and pinned true|false')
+            try:
+                store.set(args['key'], args['pinned'])
+            except ValueError as error:
+                raise ReaderError(400, 'schema', str(error)) from error
+            return self._json(200, {'schemaVersion': 1, 'pins': store.all()})
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1,
+                                           'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
+                                           'error': str(error)})
+        except (OSError, UnicodeError):
+            return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'pin store write failed'})
+
+    # @beacon[
     #   id=opc-pane@Handler._claude_accounts_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -2289,7 +2344,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The existing /m origin funnel for OpenCode conversation/program reads and finite root-Manager intents: durable launch/Send/control with query-only receipts and genuine paged Refine context. Inspect retains its separate reader witnesses; no generic remote proxy or browser credentials.,
+    #   comment=The existing /m origin funnel for OpenCode conversation/program reads and finite root-Manager intents: durable launch/Send/control with query-only receipts and genuine paged Refine context. The programs inventory takes the one page-local view=week|month|all (no view keeps its all, the unchanged Manager chip picker). Inspect retains its separate reader witnesses; no generic remote proxy or browser credentials.,
     # ]
     def _opencode_route(self, path, query):
         """One guarded OpenCode funnel; Manager operations do not enter the legacy Send bridge."""
@@ -2387,9 +2442,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, body)
             programs = getattr(self.server, "opencode_programs", _opencode_programs)
             if path == "/api/opencode/programs":
-                if query:
-                    raise ReaderError(400, "schema", "programs takes no query")
-                return self._json(200, programs.programs())
+                # The inventory's one selector value. No view (the phone's Manager chip strip,
+                # a Manager picker) keeps the reader's own default, all, so the picker is unchanged.
+                try:
+                    q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=2)
+                    if (set(q) - {"view"} or any(len(v) != 1 or v[0] not in ("week", "month", "all")
+                                                 for v in q.values())):
+                        raise ValueError()
+                except ValueError:
+                    raise ReaderError(400, "schema", "programs takes at most view=week|month|all") from None
+                return self._json(200, programs.programs(**({"view": q["view"][0]} if q else {})))
             if path == "/api/opencode/activity":
                 if query:
                     raise ReaderError(400, "schema", "activity takes no query")
@@ -3044,6 +3106,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._activity_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/read-aloud/"):
             return self._read_aloud_route(parsed.path, parsed.query)
+        if parsed.path == "/api/pins":
+            return self._pins_route(parsed.query)
         if parsed.path.startswith("/api/claude/"):
             return self._claude_route(parsed.path, parsed.query)
         if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
@@ -3143,6 +3207,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "usage route grants no cross-origin preflight"})
         if urlsplit(self.path).path == "/api/telemetry":
             return self._json(403, {"error": "telemetry route grants no cross-origin preflight"})
+        if path == "/api/pins":
+            return self._json(403, {"schemaVersion": 1, "status": "origin",
+                                    "error": "pins grant no cross-origin preflight"})
         if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._json(403, {"error": "inspector does not grant cross-origin preflight"})
         if urlsplit(self.path).path in FOCUS_PATHS:

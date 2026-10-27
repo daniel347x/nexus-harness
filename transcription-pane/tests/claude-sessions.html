@@ -27,6 +27,7 @@
       window.fetch=async(url,opts)=>{if(String(url).startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]})); // its own channel
       fixture.requests.push([url,opts]);let data;
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[fixture.session,fixture.sleeping],hasMore:false,status:'complete'});
+        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/events'))data=fixture.data;
         else if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);fixture.mail={epoch:'mail',revision:fixture.mail.revision+1,selection:{...c}};data=fixture.mail;}
         else if(url==='/api/tool-selection')data=fixture.mail;else throw new Error('No live request: '+url);
@@ -42,7 +43,7 @@
     check('collected Manager row reads sleeping (reconnects on Send) and stays a Send target',
       el('sessions-list').textContent.includes('Collected Manager')&&
       el('sessions-list').textContent.includes('sleeping (reconnects on Send) · Send reconnects it'));
-    check('list does not automatically browse/target/inspect',api.state.session===null&&w.fixture.messages.length===0&&w.fixture.requests.length===1);
+    check('list does not automatically browse/target/inspect',api.state.session===null&&w.fixture.messages.length===0&&w.fixture.requests.filter(([u])=>u!=='/api/pins').length===1);
     [...el('sessions-list').querySelectorAll('.session-open')].find(b=>!b.textContent.includes('Collected Manager')).click();await sleep(50);
     check('full >200K safe prose and physical whitespace',el('history-events').textContent.endsWith('🌈'.repeat(100001))&&el('history-events').querySelector('.event-prose').nextSibling!==null);
     check('HTML-looking prose stays text',!el('history-events').querySelector('img')&&el('history-events').textContent.includes('<img'));
@@ -50,7 +51,7 @@
     check('known empty versus missing stored sizes',el('history-events').textContent.includes('In stored: 0 KiB')&&el('history-events').textContent.includes('Out stored: —'));
     check('three-line default',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='3');
     el('history-density').value='5';el('history-density').dispatchEvent(new w.Event('change'));
-    check('five-line display-only choice',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='5'&&w.fixture.requests.length===2);
+    check('five-line display-only choice',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='5'&&w.fixture.requests.filter(([u])=>u!=='/api/pins').length===2);
     el('history-tools').checked=true;el('history-tools').dispatchEvent(new w.Event('change'));
     check('tools filter retains underlying events/cursor',api.state.order.length===2&&getComputedStyle(el('history-events').children[1]).display==='none');
     el('history-tools').checked=false;el('history-tools').dispatchEvent(new w.Event('change'));

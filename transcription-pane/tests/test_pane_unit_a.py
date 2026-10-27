@@ -44,7 +44,10 @@ class InventoryHasNoRecordCap(unittest.TestCase):
         self.assertEqual(len(host_rows), count)
         self.assertTrue(all(r['targetRef'] for r in host_rows))
         self.assertLessEqual(pages, count // claude_live.HOST_INVENTORY_PAGE + 2)
-        self.assertEqual([p for m, p in host.calls if m == 'list'], [{'summary': True}])
+        lists = [p for m, p in host.calls if m == 'list']
+        self.assertEqual(lists[0], {'summary': True, 'window_days': 7})
+        self.assertTrue(all(p.get('summary') and not p.get('all') and
+                            any(key in p for key in ('window_days', 'execution_ids', 'programs')) for p in lists))
 
     def test_two_readers_page_their_own_inventories_without_knocking_each_other_out(self):
         # Seen live after the restart: the open pane's 10-second refresh made another reader's next page 409.
@@ -152,7 +155,9 @@ class OpenCodeListServedWhileRefreshing(unittest.TestCase):
         clock[0] += 60
         fake.fail = 'OpenCode GET /api/session: timed out'
         served = reader.programs()                       # answered at once from the last list
-        self.assertIs(served, first)
+        self.assertEqual(served['sessions'], first['sessions'])
+        self.assertEqual(served['observedAt'], first['observedAt'])
+        self.assertTrue(served['refreshing'])
         self.assertEqual(len(spawned), 1)
         reader.programs()                                # one refresh at a time
         self.assertEqual(len(spawned), 1)

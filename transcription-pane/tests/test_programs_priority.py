@@ -54,7 +54,8 @@ class ProgramsPriority(unittest.TestCase):
         self.assertNotIn('turnFacts', data['sessions'][0])
         native.assert_not_called()
         ledger.assert_not_called()
-        self.assertEqual([name for name, _ in self.host.calls], ['list', 'health'])
+        self.assertEqual([name for name, _ in self.host.calls], ['list', 'health', 'list'])
+        self.assertEqual([p['window_days'] for name, p in self.host.calls if name == 'list'], [7, 90])
 
     def test_host_outage_does_not_fall_back_to_an_expensive_history_scan(self):
         self.host.offline = True

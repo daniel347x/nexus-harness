@@ -295,6 +295,10 @@ body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.p
 .session-rename { position:absolute; top:4px; right:22px; cursor:pointer; user-select:none; font-size:12px; line-height:18px; width:16px; text-align:center; border-radius:3px; color:var(--side-meta); opacity:0; }
 .session-item:hover .session-rename,.session-item.selected .session-rename,.session-rename:focus-visible { opacity:1; }
 .session-rename:hover { color:var(--text); background:var(--surface-3); }
+.session-star { flex:none; display:inline-block; color:var(--side-meta); font-size:14px; line-height:18px; padding:0 3px; cursor:pointer; user-select:none; border-radius:3px; }
+.session-star.starred { color:#e8bd58; }
+.session-star:hover,.session-star:focus-visible { background:var(--surface-3); outline:1px solid var(--side-selected-outline); }
+.phone-programs .session-star { min-width:28px; min-height:28px; line-height:28px; text-align:center; touch-action:manipulation; }
 .session-rename-input { display:block; width:calc(100% - 44px); margin:3px 0 3px 20px; font:inherit; font-weight:600; background:var(--surface-3); color:var(--text); border:1px solid var(--focus); border-radius:4px; padding:2px 6px; }
 .session-twin { display:block; margin:0 0 3px 20px; width:max-content; max-width:calc(100% - 20px); cursor:pointer; font-size:var(--fs-micro); color:var(--link); opacity:.75; border-radius:3px; padding:0 4px; }
 .session-twin:hover,.session-twin:focus-visible { opacity:1; background:var(--surface-3); }

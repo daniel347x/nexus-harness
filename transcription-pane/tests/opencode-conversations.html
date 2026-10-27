@@ -48,7 +48,8 @@
       }
       window.fetch=async(url,opts)=>{fixture.requests.push(url);let data;const u=new URL(url,'http://pane');
         if(url.startsWith('/api/claude/sessions'))data={schemaVersion:1,backend:'claude',sessions:[],hasMore:false,status:'complete'};
-        else if(url==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:listed};
+        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
+        else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:listed};
         else if(u.pathname==='/api/opencode/events'){await new Promise(r=>setTimeout(r,fixture.latency));data=events(u.searchParams);}
         else if(u.pathname==='/api/opencode/turns')data={schemaVersion:1,backend:'opencode',status:'unavailable',id:u.searchParams.get('id'),error:'fixture'};
         else if(u.pathname==='/api/opencode/glance')data={schemaVersion:1,backend:'opencode',status:'complete',id:u.searchParams.get('id'),busy:true,messages:[{role:'user',time:1,chars:5,text:'hello'}]};

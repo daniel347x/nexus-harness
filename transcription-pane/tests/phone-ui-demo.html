@@ -199,6 +199,7 @@
       busy:true,outcome:null,agent:'build',model:'openrouter/deepseek/flash',cost:0.04,createdAt:now-500,updatedAt:now-5,idleAt:null,directory:'/mnt/e/repos/quick-worker'}];
     window.fetch=async url=>{const u=new URL(String(url),'http://phone.fixture/');let data;
       if(u.pathname==='/api/claude/sessions')data=env({sessions,hasMore:false,status:'complete',listWindowDays:14,diagnostics:[]});
+      else if(u.pathname==='/api/pins')data={schemaVersion:1,pins:{}};
       else if(u.pathname==='/api/opencode/programs')data=ocv({status:'complete',error:null,sessions:oc});
       else if(u.pathname==='/api/claude/glance')data=env({status:'complete',uuid:u.searchParams.get('uuid'),model:'claude-opus-5-5',lastAt:now-60,partial:false,
         messages:glanceMessages,call:glanceCall,read:{mode:'tail',bytes:1048576,window:1000,size:2000000,ms:3}});

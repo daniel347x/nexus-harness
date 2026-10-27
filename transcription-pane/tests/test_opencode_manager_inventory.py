@@ -2,9 +2,8 @@
 
 The one Manager rule is `oc_running.is_manager_session`: a root session on an actual manager/manager-gpt
 agent with no seat/worker/helper/conductor/warm/quick/program/fork ownership stamp. A Manager-Session name
-or a manager-sessions folder alone never makes one. `program_rows` lists genuine Managers as kind
-manager / role Manager / backend opencode / manager true, bypasses the 45-day window for them, and keeps
-every existing program/quick/subagent row exactly as it was.
+or a manager-sessions folder alone never makes one. `program_rows` projects every nonparked session;
+the one shared universe, not a second age filter here, decides which whole units a view lists.
 """
 import sys
 import unittest
@@ -16,7 +15,7 @@ sys.path.insert(0, str(ROOT / "transcription-pane"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oc_running as R
-from opencode_programs import WINDOW_DAYS, program_rows
+from opencode_programs import program_rows
 
 NOW = 1_792_090_000.0
 
@@ -117,13 +116,13 @@ class ManagerRows(unittest.TestCase):
         self.assertEqual(set(rows), {"ses_mgrgpt0001", "ses_mgrkind001"})
         self.assertTrue(all(row["kind"] == "manager" and row["manager"] is True for row in rows.values()))
 
-    def test_managers_bypass_the_45_day_window_while_old_program_rows_still_expire(self):
-        old = NOW - (WINDOW_DAYS + 30) * 86400
+    def test_projection_has_no_second_age_filter_for_managers_or_program_members(self):
+        old = NOW - 200 * 86400
         rows = rows_of([
             session("ses_mgrold0001", title="Manager-Session-101", created=old),
             session("ses_condold001", title="[ap:OLDPRG]-001 · ancient", agent="sol", created=old),
         ])
-        self.assertEqual(set(rows), {"ses_mgrold0001"})
+        self.assertEqual(set(rows), {"ses_mgrold0001", "ses_condold001"})
         self.assertEqual(rows["ses_mgrold0001"]["kind"], "manager")
 
     def test_a_manager_title_or_folder_on_a_worker_is_not_listed_as_a_manager(self):
@@ -134,7 +133,7 @@ class ManagerRows(unittest.TestCase):
             session("ses_plain00001", title="Manager-Session-180", agent="quick-ds41-flash",
                     metadata={"kind": "seat"}),
         ])
-        self.assertEqual(rows, {})
+        self.assertFalse(any(row.get('manager') or row.get('role') == 'Manager' for row in rows.values()))
 
     def test_seats_quick_helpers_children_and_stamped_agents_keep_their_old_rows(self):
         sessions = [
@@ -156,7 +155,7 @@ class ManagerRows(unittest.TestCase):
                           quick.get("manager")), ("seat", True, "193", None))
         self.assertNotIn("program", quick)
         self.assertNotIn("ses_warm0000001", rows)
-        self.assertNotIn("ses_badmd000001", rows)
+        self.assertNotIn("manager", rows["ses_badmd000001"])
         child = rows["ses_child000001"]
         self.assertEqual((child["kind"], child["parentId"], child.get("manager")),
                          ("subagent", "ses_seat000001", None))

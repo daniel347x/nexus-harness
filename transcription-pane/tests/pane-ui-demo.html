@@ -84,6 +84,7 @@
      window.demo={events,live,kids,ev,activity,subagents,programs};
     window.fetch=async(url)=>{let data;
        if(url.startsWith('/api/claude/sessions'))data=env({sessions:[live,sleeping,hist,plain,...programs],listWindowDays:14,hasMore:false,status:'complete'});
+      else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
       else if(url.startsWith('/api/claude/subagents')){const ref=new URLSearchParams(url.split('?')[1]).get('sessionRef');data=env({sessions:kids[ref]||[],hasMore:false,status:'complete'});}
       else if(url.startsWith('/api/claude/events')){const q=new URLSearchParams(url.split('?')[1]),delta=q.get('cursor')==='delta';
         data=env({sessionRef:q.get('sessionRef'),scopeRef:q.get('scopeRef'),fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events:delta?[]:events,branches:[],traces:[],diagnostics:[],
