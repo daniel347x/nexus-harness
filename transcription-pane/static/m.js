@@ -1497,8 +1497,10 @@ const phoneManager = (() => {
       if (shown() !== chat) return;
       chat.readError=e.message;refreshToolRunning();
       if (RESYNC.has(e.code)) await resyncChat(chat,e.message);
-      // Slow or unanswered (a timeout, a 5xx, the network): the messages on screen stay, quietly; a refusal says why.
-      else if ($('messages')?.childElementCount && !REFUSED.has(e.status)) notice(CATCHING_UP,false,'read-status');
+      // Slow or unanswered (a 5xx, a timed-out request, the network): the messages on screen stay, quietly. A refusal
+      // or a page that failed its checks (another execution, missing rows) says why, as before.
+      else if ($('messages')?.childElementCount && ((Number.isInteger(e.status) && e.status >= 500) || ['AbortError','TypeError'].includes(e.name)))
+        notice(CATCHING_UP,false,'read-status');
       else notice('Conversation unavailable: '+e.message+' · retrying',true,'read-status');
     } finally { clearTimeout(slow); chat.busy=false; }
   }

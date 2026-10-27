@@ -2918,6 +2918,9 @@
     }
     // A read the server refused (identity, schema, a limit), as opposed to one that was slow or went unanswered.
     function refusedRead(e) { return [400,403,404,409,413].includes(e?.code) || /schema|identity|limit/.test(e?.message || ''); }
+    // A read that was slow or went unanswered (a 5xx: the server's own deadline or the host unavailable; a timed-out
+    // or cancelled request; the network). Only these are "catching up"; any other failure keeps its own wording.
+    function slowRead(e) { return (Number.isInteger(e?.code) && e.code >= 500) || ['AbortError','TypeError'].includes(e?.name) || /timed out/.test(e?.message || ''); }
     function retryResync(job,reason,unlisted=false,slow=false) {
       job.failures++;job.reason=reason;
       // Warn only when re-acquiring really fails: the conversation is gone, or reads keep being refused.
@@ -2984,7 +2987,7 @@
             await new Promise(resolve=>setTimeout(resolve,0));continue;
           }
           if(error?.resyncMismatch)return void await fallback(error.message);
-          if(error){job.swapped=false;return retryResync(job,error.message,false,!refusedRead(error));}
+          if(error){job.swapped=false;return retryResync(job,error.message,false,slowRead(error));}
           if(job.covered>=job.hi)return finishResync(job);
           if(!state.next)return void await fallback('the server has fewer rows than were on screen');
           job.cursor=state.next;
@@ -3878,7 +3881,7 @@
         const stillLoading=(!state.epoch || !!state.indexingContinuation)&&!state.blocked;
         // A slow or unanswered read never blanks the rows on screen: the edge says "Catching up", quietly, and
         // the read is retried by itself (the detail line below keeps its T5.6 wording).
-        if(!state.blocked){state.catchingUp=state.catchingUp || {since:readStartedAt};edge();ribbon();}
+        if(!state.blocked && slowRead(e)){state.catchingUp=state.catchingUp || {since:readStartedAt};edge();ribbon();}
         message('history-status',stillLoading?`Loading history … ${state.order.length} events · Retry in ${delay/1000} s: ${e.message}`:'History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',!stillLoading);
       }} finally {clearTimeout(slow);if(generation===state.generation){state.loading=false;state.loadingMode=null;controls();}}
       return added;
