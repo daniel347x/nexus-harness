@@ -1932,7 +1932,7 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The only Manager fork path (oc_claude.start with fork_self_binding): self from the Manager's own environment, role check, title/kind call proof, room check, then the in-lock live-fork count (including unsent starts) and one-fork-per-call claim before quota/cap. No Workflowy, stdin, socket or job; socket=None at launch. Title Manager-Session-NNN ▸ ⚡ quick fork worker · T or ▸ 🚜 forklift · T; fork_call/fork_mode labels. P7's note names the conversation as the job and the final message as the result, with the chosen bell. Returns ManagerFork.,
+#   comment=The only Manager fork path (oc_claude.start with fork_self_binding): self from the Manager's own environment, role check, title/kind call proof, room check, then the in-lock live-fork count (including unsent starts) and one-fork-per-call claim before quota/cap. No Workflowy, stdin, socket or job; socket=None at launch. Title Manager-Session-NNN ▸ ⚡ quick fork worker · T or ▸ 🚜 forklift · T; fork_call/fork_mode labels. P7's note names the conversation as the job and the final message as the result, with the chosen bell. Before the id announcement, exit 5 says the launch outcome is unknown and names the allocated id to inspect; other refusals say Nothing started. Returns ManagerFork.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        environ: dict | None = None) -> "ManagerFork":
@@ -1941,7 +1941,9 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
     the host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host
     that the call comes from inside it. Prove this title/kind call, check room, and pass the live-count/claim precheck
     into oc_claude.start's lock. No socket or job text, no Workflowy call; P7's note uses the conversation as the job.
-    Returns ManagerFork. Raises SystemExit, or oc_backend.SeatError (6 quota, 7 seat cap, 8 no usable host)."""
+    Returns ManagerFork. Raises SystemExit, or oc_backend.SeatError (5 unknown launch outcome, 6 quota, 7 seat cap,
+    8 no usable host). A pre-announcement exit 5 names the allocated id to inspect, never claims Nothing started;
+    other pre-announcement refusals keep that line. No retry or existence lookup."""
     env = os.environ if environ is None else environ
     me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
     if not me or not binding:
@@ -2023,8 +2025,12 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
                                   on_id=announce, fork_from=me, fork_self_binding=binding, host=host,
                                   precheck=precheck)
     except (SystemExit, oc_backend.SeatError) as e:
-        if not started and "Nothing started" not in str(e):
-            print("   Nothing started.", flush=True)
+        if not started:
+            exit_code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code
+            if exit_code == oc_backend.EXIT_UNKNOWN:
+                print(f"   ⚠️ the launch outcome is unknown: check oc.sh seat info {eid} before calling again.", flush=True)
+            elif "Nothing started" not in str(e):
+                print("   Nothing started.", flush=True)
         raise
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),

@@ -1,5 +1,6 @@
 """Socketless Manager forks, offline: title/kind proof, claim/age/settle, subagent guard and tripwire, room and
 in-lock admission, exact P7 notes, grammar and bells. Fixtures/fakes only: no host, Workflowy, stdin or network."""
+import inspect
 import json
 import sys
 import uuid
@@ -151,6 +152,9 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
     assert text.startswith(f"You are a FORK (session {NEW}) of {MGR}, ")
     for forbidden in ("{socket}", "[ap:JOB]", "Your job is the note of", "## Result", "## PARTIAL"):
         assert forbidden not in text
+    source = inspect.getsource(oc_seat.manager_fork_prompt)
+    for forbidden in ('Your job is the note of', 'mode="socket"'):
+        assert forbidden not in source and forbidden not in text  # DoD 9 scoped by [ap:6VFMYB]
 
 
 # ------------------------------------------------------------------------------------ proof
@@ -507,6 +511,29 @@ def test_a_subagent_caller_is_refused(forking):
     with pytest.raises(SystemExit, match="works only from a Claude Manager.*fork never forks.*Nothing started"):
         oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
     assert forking["started"] == []
+
+
+@pytest.mark.parametrize("code", [1, 5, 6, 7, 8])
+def test_a_pre_announcement_unknown_start_names_its_id_without_claiming_nothing_started(
+        forking, monkeypatch, capsys, code):
+    seen = []
+
+    def fail(**kw):
+        seen.append(kw["execution_id"])
+        raise oc_backend.SeatError("fixture start error", code)
+    monkeypatch.setattr(oc_claude, "new_execution_id", lambda: NEW)
+    monkeypatch.setattr(oc_claude, "start", fail)
+    monkeypatch.setattr(sys, "argv", quick_argv())
+    assert oc_seat.main() == code
+    assert seen == [NEW] and forking["started"] == []
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    if code == oc_backend.EXIT_UNKNOWN:
+        assert f"⚠️ the launch outcome is unknown: check oc.sh seat info {NEW} before calling again." in captured.out
+        assert "Nothing started" not in output
+    else:
+        assert "   Nothing started.\n" in captured.out
+        assert "the launch outcome is unknown" not in output
 
 
 def test_what_a_manager_fork_refuses(forking, capsys):
