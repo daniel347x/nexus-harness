@@ -60,7 +60,7 @@
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null,
-      inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true},
+      inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -146,6 +146,8 @@
     // thing that can make it a Send/control target; otherwise it is view-only. A name or inventory row
     // never grants that by itself.
     function isOpenCode(row) { return row?.backend==='opencode'; }
+    // A 📦 History row (/api/history/*): an ended conversation as archived; no live evidence ever applies to it.
+    function archived(row) { return row?.storeRef==='history'; }
     // A row or session that claims to be a genuine root Manager: the server's program rows mark one with
     // manager:true/kind:manager; a bare ses_ id is checked by its full id instead.
     function openCodeManagerClaim(row) {
@@ -544,7 +546,7 @@
       return listed;
     }
     function hostActivityFailure(row) {
-      const failed=state.hostActivityFailure;if(row?.source!=='host')return null;
+      const failed=state.hostActivityFailure;if(row?.source!=='host' || archived(row))return null;
       const selected=state.session?.sessionRef===row.sessionRef?state.liveStateAt || 0:0;
       const parent=identityOf(state.childParent)===identityOf(row)?state.parentLiveAt || 0:0;
       const observed=state.hostActivity.get(row.executionId),same=observed?.row?.generation===row.generation?observed:null;
@@ -647,6 +649,7 @@
     // Newer evidence wins, never the completion time of the slow inventory request. Unknown is
     // not idle: keep the last observation available on hover, but don't spin it forever.
     function ocEvidence(row) {
+      if(archived(row))return {busy:false,calls:[],at:null,error:null,stale:false}; // as archived: idle, nothing to observe
       const a=state.ocActivity,now=Date.now();let fact=null;
       if(a){const detail=a.sessions.get(row.id);fact={busy:a.active.has(row.id),at:a.observedAt,error:a.error,calls:detail?.toolStatus==='unavailable'?null:detail?.runningCalls || [],toolStatus:detail?.toolStatus};}
       if(ocSelected(row.id) && Number.isFinite(state.ocObservedAt) && (!fact || state.ocObservedAt>=fact.at))
@@ -850,7 +853,7 @@
     // in its Chat (m.js accepts it only from this frame and origin). The desktop sidebar never shows it.
     function readChip(session,label='Read ›',cls='session-read') {
       const chip=element('span',label,cls);chip.title='Read this conversation in Chat (read-only)';chip.setAttribute('aria-label',chip.title);
-      pressable(chip,()=>{if(view?.parent && view.parent!==view)view.parent.postMessage({type:'open-session',schemaVersion:1,session},origin);});
+      pressable(chip,()=>{if(view?.parent && view.parent!==view)view.parent.postMessage({type:'open-session',schemaVersion:1,session:historyOpen(session) || session},origin);});
       return chip;
     }
     function claudeOpen(row,title) {
@@ -858,6 +861,18 @@
       return {backend:'claude',sessionRef:row.sessionRef,scopeRef:(row.scopes.find(s=>s.label==='main') || row.scopes[0]).scopeRef,
         executionId:typeof row.executionId==='string'?row.executionId:null,uuid:row.uuid || null,source:row.source || null,
         parentUuid:sub?row.parentUuid || null:null,agentId:sub && typeof row.agentId==='string'?row.agentId:null,title,label:ROLE_BADGE[realRole(row)] || 'Session'};
+    }
+    // The 📦 History row a sidebar descriptor or a glance id names (a Claude sessionRef or uuid, an OpenCode ses_ id) while
+    // History is the list's source; null otherwise.
+    function historyRow(id) {
+      if(!state.archive || typeof id!=='string' || !id)return null;
+      return (id.startsWith('ses_')?state.oc.rows.find(r=>r.id===id):state.inventory.find(r=>r.sessionRef===id || (r.uuid===id && role(r)!=='subagent'))) || null;
+    }
+    // Phone Read ›: an archived row opens read-only through the History reader (m.js READERS.history), never a live one.
+    function historyOpen(session) {
+      const row=historyRow(session?.backend==='opencode'?session.id:session?.sessionRef),key=row?.archived?.key;
+      if(!archived(row) || typeof key!=='string' || !ref(row.sessionRef) || !ref(row.scopes?.[0]?.scopeRef))return null;
+      return {backend:'history',key,sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,title:session.title || displayName(row),label:session.label || 'History'};
     }
     function readable(row) { return sidebarOnly && ref(row?.sessionRef) && Array.isArray(row.scopes) && !!row.scopes[0]?.scopeRef; }
     function pressable(node,action) {
@@ -873,6 +888,7 @@
     // Subagents of sessions other than the watched parent: one read of the existing
     // parent-scoped endpoint per deliberate expand; never polled, never a target.
     async function peekChildren(row) {
+      if(archived(row))return; // its archived children are already on its page, nested under it by parentUuid
       const key=row.sessionRef,prior=state.childCache.get(key);state.childCache.set(key,{rows:prior?.rows || [],loading:true});inventory();
       try {
         const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:key}));envelope(data);
@@ -1411,7 +1427,8 @@
     //   comment=View-bound OpenCode tree metadata on its independent 15 s cadence; the unpaged inventory has no conversation-page byte cap. An older pane's view-query 400 retries without it, and a superseded view cannot publish. Keep source observedAt and last-known rows on failure; neither inventory nor optional details gate fast activity.,
     // ]
     async function ocList() {
-      if(state.ocBusy)return;state.ocBusy=true;
+      if(state.ocBusy || state.archive)return;state.ocBusy=true; // never while 📦 History is the list's source
+
       const generation=++state.ocGeneration,selectedView=setView();state.ocAbort?.abort();state.ocAbort=new AbortController();
       try {
         let data;
@@ -1438,9 +1455,10 @@
       if(state.ocActivityBusy){if(force)state.ocActivityAgain=true;return;}
       state.ocActivityBusy=true;
       const signature=()=>JSON.stringify(state.oc.rows.map(r=>{const f=ocEvidence(r);return [r.id,f.busy,f.calls,f.toolStatus,f.error || null];}));
-      const before=state.ocActivityShown ?? signature();
+      const before=state.ocActivityShown ?? signature(),source=state.sourceGeneration;
       try {
         const data=await json('/api/opencode/activity');
+        if(source!==state.sourceGeneration)return; // the list's source changed (📦 History): this observation is superseded
         if(data?.schemaVersion!==1 || data.backend!=='opencode' || data.status!=='complete' || !Array.isArray(data.active) ||
             !Array.isArray(data.sessions) || !Number.isFinite(data.observedAt))throw new Error(data?.error || 'OpenCode activity unavailable');
         const at=data.observedAt*1000;
@@ -1468,12 +1486,13 @@
     // hint). quiet (the open glances' refresh): no loading state, and a redraw only when what the glance shows changed.
     async function loadGlance(id,quiet=false) {
       const prior=state.glances.get(id);if(!prior || state.glanceBusy.has(id))return;
-      const claude=!id.startsWith('ses_'),backend=claude?'claude':'opencode';let next;
+      // 📦 History: the archived row's glance, by its archive key (/api/history/glance answers key, not uuid/id).
+      const claude=!id.startsWith('ses_'),key=historyRow(id)?.archived?.key,backend=key?'history':claude?'claude':'opencode';let next;
       state.glanceBusy.add(id);
       if(!quiet){state.glances.set(id,{...prior,loading:true});inventory();}
       try {
-        const data=await json(claude?'/api/claude/glance?'+new URLSearchParams({uuid:id,...(prior.cwd?{cwd:prior.cwd}:{})}):'/api/opencode/glance?'+new URLSearchParams({id}));
-        if(!data || data.schemaVersion!==1 || data.backend!==backend || (claude?data.uuid:data.id)!==id || (data.status==='complete' && !Array.isArray(data.messages)))throw new Error('invalid '+(claude?'Claude':'OpenCode')+' glance');
+        const data=await json(key?'/api/history/glance?'+new URLSearchParams({key}):claude?'/api/claude/glance?'+new URLSearchParams({uuid:id,...(prior.cwd?{cwd:prior.cwd}:{})}):'/api/opencode/glance?'+new URLSearchParams({id}));
+        if(!data || data.schemaVersion!==1 || data.backend!==backend || (key?data.key!==key:(claude?data.uuid:data.id)!==id) || (data.status==='complete' && !Array.isArray(data.messages)))throw new Error('invalid '+(key?'History':claude?'Claude':'OpenCode')+' glance');
         next=data.status==='complete'?{data,readAt:Date.now()}:{data:prior.data,readAt:prior.readAt,error:data.error || 'unavailable'};
       } catch(e) {next={data:prior.data,readAt:prior.readAt,error:e.message};}
       finally {state.glanceBusy.delete(id);}
@@ -1725,7 +1744,8 @@
     //   comment=Two optional sidebar detail reads at most; only viewport rows qualify, active work and newest activity lead, and a redraw discards queued collapsed/offscreen work. Inventory and activity never join this queue or wait for telemetry.,
     // ]
     function detailFlush() {
-      if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
+      // Every queued read here is live (turns, telemetry); 📦 History rows bring their own facts.
+      if(state.archive || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
       const onScreen=node=>{
         if(!node || node.isConnected===false)return false;
         if(typeof node.getBoundingClientRect!=='function')return true;
@@ -1753,6 +1773,16 @@
     }
     function sidebarFreshness() {
       const node=$('sessions-freshness');if(!node)return;
+      const h=state.archive;
+      if(h) {
+        // 📦 History's own quiet line (an empty archive says so here): what is loaded, never live activity.
+        const total=h.total?.units,swept=h.lastSweepAt?clock(h.lastSweepAt):null;
+        node.textContent=h.error?'📦 History unavailable: '+h.error+' · ⟳ reads it again':h.status==='empty'?'📦 History is empty: nothing has been archived yet':
+          !h.status?'📦 History · loading…':'📦 History · '+h.units.length+(Number.isSafeInteger(total)?' of '+total:'')+' units, newest first'+
+          (h.more?' · Show more loads older ones':' · the whole archive')+(swept?' · last archived '+swept:'');
+        node.title='📦 History: every archived conversation, read from the archive only; nothing live is read while it is shown. Another view returns to the live list.';
+        return;
+      }
       const oc=state.ocActivity,host=state.hostActivityAt;
       const ocFresh=!!oc && !oc.error && Date.now()-oc.observedAt<=OC_EVIDENCE_MS;
       const hostFresh=!!host && !state.hostActivityFailure && Date.now()-host<=OC_EVIDENCE_MS;
@@ -2337,10 +2367,12 @@
       const selectedIn=p=>revealing(p.key) || p.members.some(it=>memberSelected(it) || revealing(it.key));
       const entrySelected=entry=>entry.row?isSelected(entry.row):(entry.crumb?[entry.node]:subtree(entry.node)).some(it=>memberSelected(it) || revealing(it.key));
       function foot(group,total,limit,page,unit) {
-        if(!(total>limit || limit>page))return null;
+        // 📦 History: the archive's next page loads behind this same foot once the loaded entries run out.
+        const older=!!state.archive?.more && !state.archive.error;
+        if(!(total>limit || limit>page || older))return null;
         const node=element('div',undefined,'group-foot'),hidden=Math.max(0,total-limit);node.dataset.anchor='foot:'+group.key;
-        if(hidden){const more=element('button','Show '+Math.min(page,hidden)+' more of '+hidden+' older '+(unit?unit+' ':'')+'in this group','link');more.type='button';
-          more.onclick=()=>{state.groupShown.set(group.key,limit+page);inventory();};node.append(more);}
+        if(hidden || older){const more=element('button',hidden?'Show '+Math.min(page,hidden)+' more of '+hidden+' older '+(unit?unit+' ':'')+'in this group':'Show more · older '+(unit || 'sessions')+' from 📦 History','link');more.type='button';
+          more.onclick=()=>{state.groupShown.set(group.key,limit+page);if(older && limit+page>=total)void historyPage();inventory();};node.append(more);}
         if(limit>page){const fewer=element('button','Show only the newest '+page,'link');fewer.type='button';
           fewer.onclick=()=>{state.groupShown.delete(group.key);inventory();};node.append(fewer);}
         return node;
@@ -2581,6 +2613,7 @@
     //   comment=Page host summaries with native=0/details=0 and the page-local view, with no inventory page cap; an older pane's view-query 400 retries the legacy request. Stars load independently. Only deliberate Stored native history walks transcripts; pages/new work publish early, superseded views cannot publish, and failures retain the last list.,
     // ]
     async function list(withHistory=false) {
+      if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
       state.inventoryBusy=true;
       void loadStars();const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
@@ -2639,10 +2672,11 @@
       const store=state.hostStoreRef || state.inventory.find(row=>row.source==='host')?.storeRef;
       if(!ref(store) || state.hostActivityBusy)return;
       state.hostActivityBusy=true;
-      const rows=[],seen=new Set(),at=Date.now();let cursor=null,pages=0;
+      const rows=[],seen=new Set(),at=Date.now(),source=state.sourceGeneration;let cursor=null,pages=0;
       try {
         do {
           const data=await json('/api/claude/sessions?details=0&live=1&storeRef='+encodeURIComponent(store)+(cursor?'&cursor='+encodeURIComponent(cursor):''));envelope(data);
+          if(source!==state.sourceGeneration)return; // the list's source changed (📦 History): never merge live rows into it
           if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
           if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance');
           for(const row of data.sessions)if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
@@ -2669,16 +2703,65 @@
     //   id=opc-pane@setView,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole page-local live-view setter/readback for both list sources: week/month/all, reload defaults to week, no URL/storage/server preference. A switch supersedes old reads and starts the two inventories independently; the conversation and Send target never change. History can add its one branch here.,
+    //   comment=The sole page-local view setter/readback: week/month/all, or 📦 History (its one branch, first: the archive becomes the list's source through useSource and page 1 is read again); reload defaults to week, no URL/storage/server preference. A switch supersedes old reads and starts the two live inventories independently (leaving History empties the archive's rows first); the conversation and Send target never change.,
     // ]
     function setView(next) {
       if(next===undefined)return state.view;
+      if(next==='history'){state.view=next;if($('sessions-view'))$('sessions-view').value=next;useSource(true);return historyPage();}
       if(!['week','month','all'].includes(next))return Promise.resolve(false);
+      if(state.archive)useSource(false); // back from 📦 History: the live list fills as its first pages arrive
       state.view=next;if($('sessions-view'))$('sessions-view').value=next;
       state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;
       state.ocAbort?.abort();state.ocGeneration++;state.ocBusy=false;
       state.groupShown.clear();state.inventoryNextPoll=0;state.ocNextPoll=0;
       return Promise.all([list(),ocList()]);
+    }
+    // @beacon[
+    //   id=opc-pane@useSource,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=The ONE data-source switch of the sidebar (live ↔ 📦 History): supersedes every live read, empties the rows, evidence and detail caches inventory() draws from, and sets state.archive, the one flag poll(), list(), ocList(), detailFlush and the Show more foot consult; History's pages then fill the same inventory/oc fields the live readers fill, so every renderer draws them unchanged.,
+    // ]
+    function useSource(history) {
+      state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;
+      state.ocAbort?.abort();state.ocGeneration++;state.ocBusy=false;
+      state.archive?.abort.abort();state.sourceGeneration++;
+      Object.assign(state,{inventory:[],nativeHistory:[],nativeHistoryLoaded:false,listWindowDays:null,inventoryAt:0,listPartial:false,
+        oc:{rows:[],status:'loading',error:null,stale:false},hostActivity:new Map(),hostActivityAt:0,hostActivityFailure:null,ocActivity:null,ocActivityShown:null});
+      for(const cache of [state.glances,state.claudeTurns,state.ocTurns,state.tele,state.teleReads,state.groupShown])cache.clear();
+      if(state.glanceLarge)closeLargeGlance();
+      state.archive=history?{units:[],seen:new Set(),next:null,more:false,busy:false,error:null,total:null,status:null,lastSweepAt:null,abort:new AbortController()}:null;
+      const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
+      inventory();sidebarFreshness();
+    }
+    // @beacon[
+    //   id=opc-pane@historyPage,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=Reads the next /api/history/programs page (before = the last nextBefore) while 📦 History is the source: whole units newest first, each unit exactly once, no byte cap (a unit is never split); its rows join state.inventory/state.oc, their stored telemetry and OpenCode turn facts fill the renderers' detail caches, so nothing live is read; a stale answer after a switch is dropped.,
+    // ]
+    async function historyPage() {
+      const h=state.archive;if(!h || h.busy || (h.status && !h.more))return false;
+      h.busy=true;h.error=null;sidebarFreshness();
+      try {
+        const data=await json('/api/history/programs'+(h.next?'?'+new URLSearchParams({before:h.next}):''),{signal:h.abort.signal},Infinity);
+        if(state.archive!==h)return false;
+        if(!data || data.schemaVersion!==1 || data.backend!=='history' || !['complete','empty'].includes(data.status) || !Array.isArray(data.units) ||
+          !Array.isArray(data.claude) || !Array.isArray(data.opencode) || (data.hasMore && !ref(data.nextBefore)))throw new Error('invalid History page');
+        const now=Date.now(),have=new Set([...state.inventory,...state.oc.rows].map(r=>r.archived?.key));
+        const fresh=data.units.filter(u=>typeof u?.unit==='string' && !h.seen.has(u.unit));for(const u of fresh)h.seen.add(u.unit);
+        const claude=data.claude.filter(r=>archived(r) && ref(r.sessionRef) && Array.isArray(r.scopes) && !have.has(r.archived?.key));
+        const opencode=data.opencode.filter(r=>archived(r) && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id || '') && !have.has(r.archived?.key));
+        for(const r of [...claude,...opencode]){const sid=r.executionId || r.id;if(typeof sid==='string' && Array.isArray(r.telemetry?.segments))state.tele.set(sid,r.telemetry);}
+        for(const r of opencode){const f=r.turnFacts;if(f?.status==='complete')state.ocTurns.set(r.id,{data:{firstAt:f.firstAt,lastAt:f.lastAt},sig:ocTurnSig(r),at:now});}
+        h.units.push(...fresh);state.inventory=[...state.inventory,...claude];
+        state.oc={rows:[...state.oc.rows,...opencode],status:'complete',error:null,stale:false,observedAt:now};
+        Object.assign(h,{next:data.hasMore?data.nextBefore:null,more:!!data.hasMore,status:data.status,total:data.total || null,lastSweepAt:data.archive?.lastSweepAt ?? null});
+        state.inventoryAt=now;state.listWindowDays=null;
+        message('sessions-status','📦 History · '+data.status+' · '+h.units.length+' of '+(data.total?.units ?? '?')+' units loaded · '+(data.total?.sessions ?? '?')+' sessions archived · newest first');
+        return true;
+      } catch(e) {if(state.archive===h)h.error=String(e.message || e).slice(0,200);return false;}
+      finally {if(state.archive===h){h.busy=false;inventory();sidebarFreshness();}}
     }
     function reset() {
       clearTimeout(state.targetAction?.timer);state.targetAction=null;
@@ -4246,16 +4329,18 @@
       if(!sidebarOnly)flushRepaints();
       if(state.pollBusy || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;state.pollBusy=true;
       try {
+        // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).
+        const live=!state.archive;
         // The whole-list refresh runs beside the conversation poll, never in front of it.
-        if(!state.inventoryBusy && !state.renaming && Date.now()>=state.inventoryNextPoll)void list();
-        if(!state.hostActivityBusy && Date.now()>=state.hostActivityNextPoll)void pollHostActivity();
+        if(live && !state.inventoryBusy && !state.renaming && Date.now()>=state.inventoryNextPoll)void list();
+        if(live && !state.hostActivityBusy && Date.now()>=state.hostActivityNextPoll)void pollHostActivity();
         // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
-         if(!state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
-         if(!state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
+         if(live && !state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
+         if(live && !state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
          // The selected Manager's model/context/busy readback: its own GET lane, never a Claude read.
-         if(state.session?.manager && !state.ocManagerBusy && Date.now()>=state.ocManagerNextPoll)void pollOpenCodeManager();
+         if(live && state.session?.manager && !state.ocManagerBusy && Date.now()>=state.ocManagerNextPoll)void pollOpenCodeManager();
         // Open glances on their own modest cadence, only while open: never part of the reads above.
-        if(state.glances.size && !state.glancePolling && Date.now()>=state.glanceNextPoll)void pollGlances();
+        if(live && state.glances.size && !state.glancePolling && Date.now()>=state.glanceNextPoll)void pollGlances();
         detailFlush();
         sidebarFreshness();
         if(sidebarOnly)return;
@@ -4360,7 +4445,8 @@
         setTimeout(()=>{state.listHint=null;if(state.inventoryDirty && !state.renaming)inventory(true);},0);},true);
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
-      $('sessions-refresh').onclick=()=>{void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
+      // ⟳ reads the list's own source again: 📦 History from its first page, the live list as before.
+      $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
@@ -4450,7 +4536,7 @@
       },2000);
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
-      inventory,detailFlush,sidebarFreshness,startRename,setView,starKey,starButton,loadStars,toggleStar,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn};
   }
