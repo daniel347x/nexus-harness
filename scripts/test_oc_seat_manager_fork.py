@@ -536,6 +536,30 @@ def test_a_pre_announcement_unknown_start_names_its_id_without_claiming_nothing_
         assert "the launch outcome is unknown" not in output
 
 
+def test_a_failed_first_input_names_the_fork_and_releases_only_its_live_slot(forking, tmp_path, monkeypatch, capsys):
+    from test_oc_claude import ForkStartClock, ForkStartHost
+    host = ForkStartHost(tmp_path, races=2)
+    host.records = {MGR: forking["host"].record}
+    host.context = {"ok": True, "fraction_used": 0.30}
+    forking["host"] = host
+    timer = ForkStartClock()
+
+    def start(**kw):
+        return REAL_START(**kw, ready_budget=4, poll=0.25, clock=timer, sleep=timer.sleep)
+    monkeypatch.setattr(oc_claude, "start", start)
+    monkeypatch.setattr(oc_claude, "new_execution_id", lambda: NEW)
+    monkeypatch.setattr(sys, "argv", quick_argv())
+    assert oc_seat.main() == 1
+    captured = capsys.readouterr()
+    assert f"🍴 QUICK FORK WORKER {NEW}" in captured.out
+    assert "the Manager is working" not in captured.err and "the fork is working on its own turn" in captured.err
+    assert NEW in captured.err and "nothing was delivered; its live-fork slot was released" in captured.err
+    assert "Nothing started" not in captured.out + captured.err
+    assert host.sent == [] and host.methods().count("send") == 2 and host.methods().count("launch") == 1
+    assert oc_seat.live_manager_forks(host, MGR) == []
+    assert oc_seat.claimed_fork_calls(host) == {"toolu_1"}  # release is not permission to repeat this launch
+
+
 def test_what_a_manager_fork_refuses(forking, capsys):
     def refused(match, env=None, error=SystemExit):
         with pytest.raises(error, match=match) as e:

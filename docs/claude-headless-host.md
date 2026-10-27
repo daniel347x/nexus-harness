@@ -868,7 +868,16 @@ guard and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · T` (
 Bash `tool_use` id), `fork_mode`. Its first message says it is a FORK, no longer the Manager, that the
 call above created it (shown interrupted, or stopped in its copy) and must never run again, that its
 job is what was asked just before that call, and that the quick worker's `AGENTS.md` is its working
-rules. A host without `manager_fork` refuses (exit 8).
+rules. A host without `manager_fork` refuses (exit 8). Only this Manager-fork start also waits for
+native input readiness: a background copy's orphan-notice startup result must be followed by an idle
+state push (an initialize readback saying idle is not that witness). Within the same `READY_BUDGET`,
+one own-turn refusal explicitly confirmed undelivered may be completed once after idle; an accepted
+or uncertain Send is never repeated. A definite unsent failure names the fork's own state and releases
+its live-fork slot before returning exit 1. The failure-only, empty exact-id marker is beside this
+host's socket, in `‹socket filename›.failed-fork-inputs/`; it holds no job/context, is not read by the
+fork, and is ignored once any input is accepted. The host record and its one-fork-per-call claim stay
+intact. This releases the count rather than closing a possibly still-running startup turn (the host
+refuses that close); ordinary seats, base forks and follow-ups retain their existing behavior.
 
 **Fresh seats (`oc_seat dispatch`).** Inside a program every worker is a top-level session started
 by a script, never a subagent (Dan's ruling). `oc_seat dispatch --agent ‹cast agent› --socket

@@ -1906,7 +1906,8 @@ def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = Fa
 
 def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> list[dict]:
     """The Manager's busy forks, plus unsent starts within oc_claude.UNSENT_GRACE. Summary rows retain the input and
-    launch fields; if either is absent, read state for this Manager's forks only (`rows`: already listed)."""
+    launch fields; if either is absent, read state for this Manager's forks only (`rows`: already listed).
+    A definite unsent failure's exact-id marker releases its slot; accepted input overrides that marker."""
     if rows is None:
         rows = host.call("list", summary=True) or []
     live, now = [], time.time()
@@ -1915,6 +1916,11 @@ def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> li
             continue
         if not oc_backend.seat_busy(r) and ("last_input_uuid" not in r or "first_launched_at" not in r):
             r = {**r, **(host.call("state", execution_id=r["execution_id"]) or {})}
+        if not r.get("last_input_uuid") and oc_claude._fork_input_failure(host, r["execution_id"]).is_file():
+            if "last_input_uuid" not in r:
+                r = {**r, **(host.call("state", execution_id=r["execution_id"]) or {})}
+            if not r.get("last_input_uuid"):
+                continue
         launched = r.get("first_launched_at")
         if oc_backend.seat_busy(r) or (not r.get("last_input_uuid") and isinstance(launched, (int, float))
                                        and now - launched < oc_claude.UNSENT_GRACE):

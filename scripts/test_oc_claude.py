@@ -449,6 +449,222 @@ def test_lost_send_reads_the_same_receipt_and_never_resends(tmp_path):
     assert not res["acknowledged"] and any("not yet acknowledged" in line for line in lines)
 
 
+# ------------------------------------------------------------------------------------ Manager-fork first input (D1)
+
+class ForkStartClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+class ForkStartHost(FakeHost):
+    """The recorded background startup: ready can precede init/result/idle. Send uses the REAL own-turn gate.
+
+    Cursors model the host's existing projection, not a timer heuristic. An initialize readback can say idle
+    without witnessing the idle PUSH after the startup result. ``races`` opens a turn between state and Send.
+    """
+    manager = eid_of(99)
+
+    def __init__(self, tmp_path, *, early_idle=False, races=0, failure=None, background=True):
+        super().__init__(tmp_path, live(99, role="Manager"))
+        self.health.update(seat_fork=1, manager_fork=1)
+        self.early_idle, self.races, self.failure, self.background = early_idle, races, failure, background
+        self.send_states = []
+
+    @staticmethod
+    def startup():
+        # cc-1164de7c: task_notification -> running -> controls -> init -> result(turns=0) -> idle.
+        return [
+            {"state": "ready", "setting_control_pending": False, "native_session_state": "running",
+             "native_state_push_cursor": "h:2"},
+            {"primary_turn_open": True, "primary_turn_cursor": "h:5"},
+            {"primary_turn_open": False, "primary_turn_cursor": "h:6", "last_result_cursor": "h:6"},
+            {"native_session_state": "idle", "native_state_cursor": "h:7", "native_state_push_cursor": "h:7"},
+        ]
+
+    def m_launch(self, native_uuid, **p):
+        rec = super().m_launch(native_uuid, **p)
+        eid = rec["execution_id"]
+        self.records[eid].update(forked_from=p.get("fork_from"), native_state_required=True,
+                                 native_session_state="unknown", last_input_uuid=None)
+        if self.background:
+            self.sequence[eid] = self.startup()
+            if self.early_idle:
+                self.sequence[eid].insert(0, {"state": "ready", "setting_control_pending": False,
+                                               "native_session_state": "idle", "native_state_cursor": "h:1"})
+                # A readback is not an idle push, even if it arrives just after the startup result.
+                self.sequence[eid].insert(-1, {"native_session_state": "idle", "native_state_cursor": "h:6"})
+        else:
+            self.sequence[eid] = [{"state": "ready", "setting_control_pending": False,
+                                   "native_session_state": "idle", "native_state_cursor": "h:1"}]
+        return dict(self.records[eid])
+
+    def m_send(self, execution_id, **p):
+        from claude_headless.host import own_turn_busy
+        rec = self.records[execution_id]
+        if self.races:
+            self.races -= 1
+            rec.update(native_session_state="running", primary_turn_open=True)
+            self.sequence[execution_id] = self.startup()[1:]
+        self.send_states.append(dict(rec))
+        if busy := own_turn_busy(rec):
+            raise SeatError(f"❌ Claude host send: RuntimeError: busy: {busy}; wait or interrupt")
+        if self.failure:
+            raise self.failure
+        return super().m_send(execution_id=execution_id, **p)
+
+def fork_start(host, tmp_path, **kw):
+    timer = ForkStartClock()
+    return start(host, tmp_path, fork_from=host.manager, fork_self_binding="private-binding", socket=None,
+                 system_prompt=None, labels={"kind": "fork", "fork_mode": "background" if host.background else
+                                            "foreground"}, poll=0.25, clock=timer, sleep=timer.sleep,
+                 **kw), timer
+
+
+@pytest.mark.parametrize("early_idle", [False, True])
+def test_manager_fork_first_input_waits_past_the_native_startup_turn(tmp_path, early_idle):
+    host = ForkStartHost(tmp_path, early_idle=early_idle)
+    res, timer = fork_start(host, tmp_path, out=lambda _: None)
+    assert res["acknowledged"] and host.sent == ["go"]
+    assert host.methods().count("launch") == host.methods().count("send") == 1
+    assert host.send_states[0]["native_state_push_cursor"] == "h:7"
+    assert host.send_states[0]["primary_turn_open"] is False
+    assert timer.t == (1.5 if early_idle else 1.0)  # pending native frames + the existing acknowledgement poll
+
+
+def test_manager_fork_first_input_resends_once_only_after_a_confirmed_busy_refusal(tmp_path):
+    host = ForkStartHost(tmp_path, races=1)
+    res, _ = fork_start(host, tmp_path, out=lambda _: None, ready_budget=3)
+    assert res["acknowledged"] and host.sent == ["go"]
+    assert host.methods().count("launch") == 1 and host.methods().count("send") == 2
+    assert host.send_states[0]["native_session_state"] == "running"
+    assert host.send_states[1]["native_session_state"] == "idle"
+    assert len(host.receipts) == 1 and "close_input" not in host.methods()
+
+
+def test_manager_fork_first_input_second_refusal_tells_the_truth_and_releases_its_fork(tmp_path):
+    import oc_seat
+    host = ForkStartHost(tmp_path, races=2)
+    with pytest.raises(SeatError) as error:
+        fork_start(host, tmp_path, out=lambda _: None, ready_budget=4)
+    assert error.value.exit_code == 1
+    text = str(error.value)
+    assert "the Manager" not in text and "fork" in text and "own turn" in text
+    assert "nothing was delivered" in text and "live-fork slot was released" in text
+    assert host.methods().count("send") == 2 and host.methods().count("launch") == 1
+    fork = next(r for r in host.records.values() if r.get("forked_from"))
+    assert "close_input" not in host.methods()
+    assert oc_claude._fork_input_failure(host, fork["execution_id"]).is_file()
+    assert fork["last_input_uuid"] is None and host.sent == []
+    assert oc_seat.live_manager_forks(host, host.manager) == []  # not held for UNSENT_GRACE after failure
+    fresh = FakeHost(tmp_path, *host.records.values())  # the marker survives a new client, not just this object
+    assert oc_seat.live_manager_forks(fresh, host.manager) == []
+    fresh.socket_path = tmp_path / "other-host.sock"
+    assert oc_seat.live_manager_forks(fresh, host.manager) == [fork]  # never releases another host's same id
+    # A deliberate later follow-up is live work again; the failure never erases its admission claim.
+    fork.update(last_input_uuid="later-follow-up", pending_message_uuids=["later-follow-up"])
+    assert oc_seat.live_manager_forks(host, host.manager) == [fork]
+    summary = {key: value for key, value in fork.items() if key != "last_input_uuid"}
+    assert oc_seat.live_manager_forks(host, host.manager, [summary]) == [fork]
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_manager_fork_first_input_never_resends_a_send_with_an_uncertain_outcome(tmp_path, lost):
+    host = ForkStartHost(tmp_path)
+    original = host.m_send
+
+    def uncertain(**p):
+        if not lost:
+            original(**p)
+            host.receipts[p["mid"]].update(status="uncertain")
+            host.auto_ack = False
+        raise SeatError("❌ Claude host send: IPC response lost", lost=True)
+    host.m_send = uncertain
+    with pytest.raises(SeatError) as error:
+        fork_start(host, tmp_path, out=lambda _: None)
+    assert error.value.exit_code == (oc_backend.EXIT_UNKNOWN if lost else oc_backend.EXIT_ATTENTION)
+    assert host.methods().count("send") == 1 and "close_input" not in host.methods()
+    assert not oc_claude._fork_input_failure(host, next(r["execution_id"] for r in host.records.values()
+                                                      if r.get("forked_from"))).exists()
+
+
+def test_manager_fork_first_input_non_busy_refusal_is_not_retried_and_releases_its_fork(tmp_path):
+    host = ForkStartHost(tmp_path, failure=SeatError(
+        "❌ Claude host send: RuntimeError: native stdout EOF; no observed reply channel, input withheld"))
+    with pytest.raises(SeatError, match="native stdout EOF") as error:
+        fork_start(host, tmp_path, out=lambda _: None)
+    assert error.value.exit_code == 1
+    assert host.methods().count("send") == 1 and "close_input" not in host.methods()
+    fork = next(r for r in host.records.values() if r.get("forked_from"))
+    assert oc_claude._fork_input_failure(host, fork["execution_id"]).is_file()
+
+
+def test_manager_fork_first_input_lost_reply_with_a_receipt_keeps_exactly_one_send(tmp_path):
+    host = ForkStartHost(tmp_path)
+    original = host.m_send
+
+    def accepted_then_lost(**p):
+        original(**p)
+        raise SeatError("❌ Claude host send: IPC response lost", lost=True)
+    host.m_send = accepted_then_lost
+    res, _ = fork_start(host, tmp_path, out=lambda _: None)
+    assert res["acknowledged"] and host.sent == ["go"] and host.methods().count("send") == 1
+    assert not oc_claude._fork_input_failure(host, res["execution_id"]).exists()
+
+
+def test_manager_fork_first_input_one_ready_budget_includes_the_post_refusal_wait(tmp_path):
+    import oc_seat
+    host = ForkStartHost(tmp_path, races=1)
+    timer = ForkStartClock()
+    with pytest.raises(SeatError, match="native state running") as error:
+        start(host, tmp_path, fork_from=host.manager, fork_self_binding="private-binding", socket=None,
+              system_prompt=None, labels={"kind": "fork", "fork_mode": "background"},
+              poll=0.25, clock=timer, sleep=timer.sleep, ready_budget=1, out=lambda _: None)
+    assert error.value.exit_code == 1 and timer.t == 1  # not a fresh full budget after the refusal
+    assert host.methods().count("send") == 1 and host.sent == []
+    assert oc_seat.live_manager_forks(host, host.manager) == []
+
+
+def test_manager_fork_first_input_stuck_startup_releases_without_trying_to_close_running_work(tmp_path):
+    import oc_seat
+    from claude_headless.settlement import settlement_blockers
+    host = ForkStartHost(tmp_path)
+    original = host.m_launch
+
+    def stuck(**p):
+        rec = original(**p)
+        host.sequence[rec["execution_id"]] = host.startup()[:2]  # no startup result or idle will arrive
+        return rec
+    host.m_launch = stuck
+    with pytest.raises(SeatError, match="startup turn open") as error:
+        fork_start(host, tmp_path, out=lambda _: None, ready_budget=1)
+    assert error.value.exit_code == 1 and "nothing was delivered" in str(error.value)
+    fork = next(r for r in host.records.values() if r.get("forked_from"))
+    assert "native turn or required action in progress" in settlement_blockers(fork, automatic=False)
+    assert "send" not in host.methods() and "close_input" not in host.methods()
+    assert oc_seat.live_manager_forks(host, host.manager) == []
+
+
+def test_manager_fork_first_input_foreground_needs_no_background_startup_result(tmp_path):
+    host = ForkStartHost(tmp_path, background=False)
+    res, timer = fork_start(host, tmp_path, out=lambda _: None)
+    assert res["acknowledged"] and host.sent == ["go"] and timer.t == 0.25  # acknowledgement poll only
+
+
+def test_other_starts_keep_their_original_ready_gate_and_do_not_resend_or_close(tmp_path):
+    # Ordinary starts, pre-pass/base forks included, still Send at host ready even while native is running.
+    for base_fork in (False, True):
+        host = ForkStartHost(tmp_path)
+        with pytest.raises(SeatError, match="the Manager is working on its own turn"):
+            start(host, tmp_path, out=lambda _: None, **({"fork_from": host.manager} if base_fork else {}))
+        assert host.methods().count("send") == 1 and "close_input" not in host.methods()
+
+
 # ------------------------------------------------------------------------------------ follow-up
 
 def test_follow_up_refusals(tmp_path):
