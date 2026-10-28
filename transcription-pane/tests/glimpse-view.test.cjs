@@ -1234,10 +1234,9 @@ test('Recent roots: Dock and slice-group picks reuse their real full name and de
   const p=page({roots,catalog:[200,{docks:[{handle:'[ap:DOCK01]',name:'The actual Dock #tag',description:'Dock description\nSecond line'}],
     groups:[{handle:'grp-1',name:'Work | The actual group',description:'Group description'}]}]});await flush();
   for(const [kind,name,description] of [['dock','The actual Dock #tag','Dock description'],['group','Work | The actual group','Group description']]){
-    if(kind==='group'){const section=p.rows('group').find(b=>b.className.includes('g-psection'));section?.click();}
-    // The real picker passes this same selection; reroot directly for a nested group in the VM's tiny fake DOM.
+    if(kind==='group')p.rows('group')[0].click();  // expand Work, then use the actual group picker
     const row=p.api.state.catalog[kind==='dock'?'docks':'groups'][0];
-    if(kind==='dock')p.pick(kind,0);else await p.api.history().reroot({pick:kind,selection:{label:'Group · The actual group',name:row.name,description:row.description,metadataVersion:1,kind:'parcel',value:{group:row.handle},body:false}});
+    p.pick(kind,0);
     await flush();await p.api.history().settled();p.api.history().openRoots();await flush();
     const key=p.win.opcViewHistory.rootKey(p.api.history().root()),words=cardText(p,key);
     assert.equal(words[0],name);assert.equal(words[1],description);assert.match(words[2],/picked in View/);

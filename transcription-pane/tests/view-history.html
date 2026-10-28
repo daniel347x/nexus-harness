@@ -228,7 +228,8 @@
     check('the sheet is near full screen over View',sheet.height>=w.innerHeight*0.85&&sheet.width>=w.innerWidth*0.9);
     g('hist-close').click();
     const normal=cs('.g-hcard-sub','fontSize');w.opcGlare.apply(true);await sleep(10);
-    check('glare: the strip\'s small print bright and larger ('+normal+' → '+cs('.g-hcard-sub','fontSize')+')',cs('.g-hcard-sub','fontSize')==='14px'&&cs('.g-hcard-sub','color')==='rgb(225, 233, 245)'&&cs('#g-now','fontSize')==='15.5px');
+    check('glare: the strip\'s small print and the cards\' source line bright and larger ('+normal+' → '+cs('.g-hcard-sub','fontSize')+')',cs('.g-hcard-sub','fontSize')==='14px'&&cs('.g-hcard-sub','color')==='rgb(225, 233, 245)'&&
+      cs('.g-hcard-source','fontSize')==='14px'&&cs('.g-hcard-source','color')==='rgb(225, 233, 245)'&&cs('#g-now','fontSize')==='15.5px');
     w.opcGlare.apply(false);
     // --- Recent roots (the outer history): row 3 under ‹ ›, its list dropped down over the document, a card back to its root, a note
     await hist.settled();await sleep(30);
