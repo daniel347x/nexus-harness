@@ -442,13 +442,14 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the program flock find-or-create its one plain tagged card, live-read before replacing supplied parts, move it to top, then publish the exact acknowledged text and Workflowy modifiedAt locally; never retry writes.,
+    #   comment=Under the program flock find-or-create its one plain tagged card, live-read and retain unchanged parts' precise clocks before replacing supplied parts, move it to top, then publish acknowledged text and Workflowy modifiedAt locally; never retry writes.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, result=None, owed=None, state=None, why='revised', kind=None):
         """Plumbing for oc.sh card and births; errors leave the last local card.
 
         A failure after a Workflowy acknowledgement is healed by sync, never by
-        blindly repeating create. Owed can be updated alone by the Manager.
+        blindly repeating create. Untouched parts retain their precise local
+        clocks. Owed can be updated alone by the Manager.
         Birth may pass kind='quick' before oc_quick has written the root policy.
         """
         # Validate supplied text before ANY mutation (even lock-file creation).
@@ -460,11 +461,13 @@ class ProgramCards:
         core = await _root_core(wf, root)
         async with self._async_locked(core):
             identity, children = await _terrain(wf, f'[ap:{core}]')
+            previous = self.load(core)
             found = find_card(children, warn=self.warn)
             parts = {'purpose': None, 'result': None, 'owed': None}
             if found:
                 _, note = await wf.read_note(found['id'])
-                parts = parse_note(note)
+                parts = _retain_precision(parse_note(note), previous,
+                                          found.get('modifiedAt', found.get('modified')))
             _, seen = _state(identity)
             updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, result=result,
                                     owed=owed, state=state, state_seen=seen, why=why,
@@ -489,7 +492,6 @@ class ProgramCards:
             record = next((n for n in reply.get('nodes', []) if n['id'] == found['id']), None)
             if record is None:
                 raise RuntimeError('written card snapshot unavailable; sync will heal it')
-            previous = self.load(core)
             if record.get('note', '') != note:
                 # A later hand edit can win after our acknowledgement; project it,
                 # not the older text we wrote. No confirmation/gate on showing it.

@@ -276,6 +276,22 @@ def test_purpose_revision_then_result_keeps_reason_out_of_json(tmp_path):
     assert 'rev 2 · steered' in wf.children[0]['note']
 
 
+def test_replacing_one_part_retains_other_parts_precise_times(tmp_path):
+    wf = Workflowy()
+    clock = [AT + 121.25]
+    cards = store(tmp_path, clock=lambda: clock[0])
+    first = run(cards.write(wf, ROOT, by='M', purpose='First', owed='Dan: review'))
+    wf.root['note'] = quick_note('done')
+    cards.resume(ROOT, at=AT + 120.5)
+    done = run(cards.write(wf, ROOT, by='C', result='Done'))
+    assert done['purpose'] == first['purpose'] and done['owed'] == first['owed']
+    clock[0] = wf.now = AT + 140
+    revised = run(cards.write(wf, ROOT, by='C', purpose='A discovery', why='discovery', owed='none'))
+    assert revised['result'] == done['result']  # not rounded to 19:32:00, before resume
+    assert revised['purpose']['at'] == AT + 140
+    assert pc.group(revised, live=True, quiet_since=None, sealed=False, mark=None)[0] == 'forgettable'
+
+
 def test_parallel_async_writers_serialize_create_and_merge_parts(tmp_path):
     wf = Workflowy()
     first, second = store(tmp_path), store(tmp_path)
