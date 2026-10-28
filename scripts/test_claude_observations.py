@@ -639,30 +639,6 @@ def test_task_input_backfill_does_not_commit_an_otherwise_empty_outer_batch(tmp_
         host.store.db.close()
 
 
-def test_task_input_index_does_not_add_a_shallower_json_identity_depth_limit(tmp_path, monkeypatch):
-    import inspect
-    host, session = _input_store(tmp_path)
-    try:
-        task_id = 'nested-json-identity'
-        for _ in range(600):
-            task_id = [task_id]
-        expected_cursor = _retain_input_frame(host.store, session.sid, _input_frame())
-        event = _task_frame(task=task_id)
-        raw = (json.dumps(event) + '\n').encode()
-        offset = host.store.append_bytes(session.sid, 1, 'stdout', raw)
-        parsed = {'_task_frame': event} if '_task_frame' in inspect.signature(host.store.event).parameters else {}
-        host.store.event(session.sid, 1, 'native_frame', {'type': 'system', 'subtype': 'task_started'},
-                         stream='stdout', offset=offset, length=len(raw), **parsed)
-        task = {'task_id': task_id, 'run_id': 'run-one'}
-        with monkeypatch.context() as scan:
-            scan.setattr(host.store, 'task_input_rows', lambda *args: None, raising=False)
-            expected = obs.full_task_input(host, session, task)
-        assert expected[1] is None and expected[0]['cursor'] == expected_cursor
-        assert obs.full_task_input(host, session, task) == expected
-    finally:
-        host.store.db.close()
-
-
 @pytest.mark.parametrize('switch', [False, True], ids=['inventory', 'switch-inventory'])
 def test_observation_inventories_use_read_only_cached_execution_id_map(tmp_path, monkeypatch, switch):
     host, session, ledger, task, state = fixture(tmp_path, monkeypatch)

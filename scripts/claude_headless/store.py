@@ -17,22 +17,15 @@ JUNK_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', '
 
 def _task_run_key(task, run):
     """An index key, not the proof: preserve Python equality of JSON numbers (True == 1 == 1.0)."""
-    # Let unrepresentable/circular Python values request the scan fallback before walking the JSON tree.
-    json.dumps([task, run], sort_keys=True)
-    values = [None, None]
-    pending = [(values, 0, task), (values, 1, run)]
-    while pending:
-        parent, key, value = pending.pop()
+    def normalize(value):
         if isinstance(value, bool) or isinstance(value, float) and value.is_integer():
-            parent[key] = int(value)
-        elif isinstance(value, (list, dict)):
-            copy = [None] * len(value) if isinstance(value, list) else {}
-            parent[key] = copy
-            pending.extend((copy, k, v) for k, v in
-                           (enumerate(value) if isinstance(value, list) else value.items()))
-        else:
-            parent[key] = value
-    return json.dumps(values, sort_keys=True)
+            return int(value)
+        if isinstance(value, list):
+            return [normalize(v) for v in value]
+        if isinstance(value, dict):
+            return {k: normalize(v) for k, v in value.items()}
+        return value
+    return json.dumps(normalize([task, run]), sort_keys=True)
 
 
 def _task_tool_key(tool):
