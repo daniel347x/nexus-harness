@@ -1,0 +1,200 @@
+# Program cards: v1 shared contract
+
+`scripts/program_cards.py` owns the note grammar, local projection and grouping
+rule. `scripts/oc_pins.py` remains the **one** star store. The CLI and pane consume
+these owners; neither implements a second parser, group rule or pin store.
+
+## Card and ownership
+
+One **plain node**, no AP-ID, is the program root's first child. Its title is
+`📇 Card · ‹root title without ⚡ QUICK PROGRAM · or PROGRAM ·›`, with `prog-card`
+passed through the **tags parameter**. Discovery checks exact trailing tags on
+all direct children, including completed/suppressed children. With duplicates,
+the first in document order wins and a warning names it; no duplicate is created.
+New cards are born first or moved to `top`.
+
+All scripted text writes go through `oc.sh card`. The launcher writes Purpose at
+birth. Afterwards the **Manager or Conductor**, with very high confidence that
+the purpose changed (a steer/discovery), may rewrite it through that same door.
+Rewrites increment `rev N · ‹why›`. No owner/role gate is imposed in the module:
+high confidence is a judgement the role makes. Result and Owed belong to the
+Conductor at every stop, or the Manager on Dan's word.
+
+The note's exact order and grammar (Result/Owed absent until first written):
+
+```markdown
+**Purpose** · YYYY-MM-DD HH:MM · writer[ · rev N · why]
+
+One paragraph, two at most.
+
+**Result** · YYYY-MM-DD HH:MM · writer · done|halted
+
+What came out and what it means for Dan.
+
+**Owed** · YYYY-MM-DD HH:MM · writer
+
+none
+
+Kept by oc.sh card · a hand edit shows the next time the card is opened.
+```
+
+Instead of `none`, Owed contains `- Dan: …` / `- Manager: …` lines. A writer warns
+above **700** characters and refuses above **1,400**, per supplied part. Reading
+never rejects a long/informal hand edit for that reason. Short paragraphs are
+the writing instruction, not a new paragraph-count gate. Stamps are **Eastern**.
+
+## Module usage
+
+```python
+from program_cards import ProgramCards, group, GROUPS, GROUP_TITLES
+
+cards = ProgramCards()  # uses oc_history_settings.load().pins_path's parent
+# Optional pins_path names the existing pins FILE; clock/warn are injectable.
+card = await cards.write(wf, '[ap:ABC123]', by='forklift of Manager-Session-232',
+                         purpose='…', owed=['Dan: try the result.'], kind='quick')
+card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001', result='…', owed='none')
+card = await cards.write(wf, '[ap:ABC123]', by='Conductor -002',
+                         purpose='…', why='discovery')
+card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001',
+                         result='…', state='halted', owed=['Dan: choose …'])  # full program
+
+cached = cards.load('ABC123')  # local only, deep copy or None
+selected = cards.all(['ABC123', 'DEF456'])  # core -> card; local only
+card = await cards.sync(wf, '[ap:ABC123]', source='fresh')  # a single open
+card = await cards.sync(wf, '[ap:ABC123]')  # starred --sync
+cards.resume('ABC123')  # accepted resume/relaunch; local only, absent card: no-op
+key, reason = group(card, live=True, quiet_since=None, sealed=False, mark=None)
+```
+
+`wf` is the existing async Workflowy client (`call`, `read_note`), not a second
+transport. `write`/`sync` accept root UUIDs too; local-only operations take a CORE
+or `[ap:CORE]`. Public pure helpers: `parse_note`, `render_note`, `replace_parts`,
+`find_card`, `core_of`, `program_title`. `parse_note` internally retains
+`purpose.why` so changing another part preserves the revision reason; it is
+prose-only and is deliberately not added to the locked local schema.
+
+**Omission choices:** `None` means leave a part alone. `owed='none'` or `[]`
+explicitly clears it. A Result uses quick_state's `done|halted`; full programs
+provide `state`. A halt with a quick_state question pre-fills
+`Dan: answer — ‹question›` unless Owed was supplied. Otherwise Result preserves
+seeded Owed, or writes `none` if Owed has never existed. A new card needs Purpose.
+The reason defaults to `revised` when the caller has no more specific word;
+this keeps `oc.sh card ROOT --purpose T` sufficient, as approved. A birth can
+pass `kind='quick'` before oc_quick writes the root policy. Subsequent sync reads
+policy through the existing `oc_common.quick_policy`; promotion changes kind to
+full without moving/replacing the card.
+
+## Local projection
+
+`‹pins folder›/program-cards/‹CORE›.json`, exactly:
+
+```text
+{schemaVersion: 1, core, root, card, title, kind: quick|full,
+ purpose: {text, at, by, rev},
+ result: {text, at, by, state: done|halted} | null,
+ owed: {items, at, by} | null,
+ state_seen: {value, question, at} | null,
+ resumed_at, workflowy_modified, written_at, source: write|sync|fresh}
+```
+
+`root` is `[ap:CORE]`; `card` is its full UUID. `title` is the whole unprefixed
+program title, not cropped. All JSON times are **epoch seconds** (`at` preserves
+sub-second precision on scripted writes); unknown/absent times are null. The
+first Purpose has rev 1. `items: []` is Owed none. `state_seen` is an observation
+of quick_state, not another owner of its state or a second Owed record.
+
+Writes hold `program-cards/CORE.lock` (fcntl flock; separate stable file, never
+the replaced JSON inode), read the live note before editing, then write the
+local file **only after Workflowy succeeds**. Replacement is atomic, 0600, in a
+0700 directory. A crash between Workflowy and local storage is healable, not a
+reason to repeat a create blindly. Resume is the specified local-only lifecycle
+exception; it preserves text/provenance and never writes Workflowy or stars.
+
+`sync` re-reads the daemon cache and saves the healed projection under the same
+lock. Older Workflowy versions never overwrite a newer file; equal modifiedAt
+also heals, because Workflowy stamps can share a second. Unchanged part headers
+keep their precise local `at` rather than being rounded to display minutes.
+Changed parts in the node's modification minute use that same-snapshot clock
+to recover ordering after an acknowledged write whose local save failed.
+Otherwise a completely absent local copy has only the note's recorded minute.
+`sync` also updates observed quick_state/kind when the card itself did not change.
+A missing card or failed fresh read does not erase the last usable local file.
+Readers cache by mtime/size/inode, never age-expire or hide an older card.
+The pane/CLI owns observer deadlines and fail-soft presentation; the store adds
+no polling, process management, liveness probe or independent timeout.
+
+## One group rule
+
+`group(card, *, live, quiet_since, sealed, mark) -> (group, reason)`.
+Stable keys, in display order: **needs_you · running · forgettable · unjudged**.
+Titles: **Needs you · Running · Finished and forgettable · Not yet judged**.
+
+The explicit unjudged cases are no card and a synced quick `done` without a
+Result (unless resumed after that done observation). Otherwise, in order:
+
+1. No Result, or Result older than `resumed_at`: running while live or during
+   the quiet grace; **needs_you / stuck** after **600 seconds** known not live.
+   `quiet_since` is epoch seconds from the caller's evidence; None/unknown is
+   not evidence of a death. A superseded Result never supplies the old question.
+2. Current Result halted: needs_you (with the observed halt question, if any).
+3. Owed has items: needs_you, even after a seal.
+4. Mark keep: needs_you / kept.
+5. Done with explicit Owed none, or a completed seal: forgettable.
+6. Otherwise unjudged.
+
+Liveness cannot overrule a current done/halted Result. `sealed` means a
+**completed** seal read from the existing local seal ledger. A seal does not
+short-circuit the no-current-Result/resume rule, Owed, halt or Keep.
+
+## Star store
+
+Every mutation in `SessionPins` uses its in-process lock **and** an fcntl sidecar
+file lock, with a fresh read inside. `set` merges an existing entry and retains
+its `pinned_at`, mark and other fields. `mark(key, 'keep'|None)` changes/removes
+only the mark, and does not create a missing star. Unstar removes the whole
+entry (and its mark). Missing-star mark returns False; otherwise True.
+
+`remove_many(keys)` atomically removes those keys and returns their full
+entries keyed by pin key. `restore(entries)` atomically restores them, keeping
+original timestamps/fields. If a star already exists (a deliberate new action
+after Clear), its current fields win. These are storage helpers, not a second
+user-facing clearing policy; the pane/CLI selects with the shared group rule.
+
+## Locked pane API (implemented by piece C)
+
+Use the existing `/m` same-origin policy; no new authentication, rate limit,
+confirmation dialog or stale-cache refusal.
+
+- `GET /api/program-cards`:
+  `{schemaVersion, as_of, groups: [{key, programs: [{core, title, kind, group,
+  reason, live, sealed, mark, purpose, result, owed, card, root,
+  from_workflowy_at}]}]}`. All favorites, including tucked-away ones; local-only.
+- `GET /api/program-cards?core=CORE[&fresh=1]`: one program, starred or not;
+  single fresh daemon re-read/heal. Never refresh every favorite from Workflowy
+  on the sidebar cycle. `from_workflowy_at` projects `workflowy_modified`.
+- `POST /api/program-cards/clear`:
+  `{schemaVersion: 1, group: "forgettable"}` or `{schemaVersion: 1, cores: […]}`;
+  returns `{cleared: [{core, pinned_at}]}`.
+- `POST /api/program-cards/restore`: takes that same cleared list back, restoring
+  the original `pinned_at` (not now).
+- `POST /api/pins`: retain existing set/unset shape; add
+  `{schemaVersion: 1, key, mark: "keep"|null}`.
+
+Keep/Clear/Clear all have no confirmation; Undo is the safety. Clearing never
+seals. The popup reads on the existing sidebar's ten-second cycle.
+
+## Locked CLI (implemented by piece B)
+
+```text
+oc.sh card "[ap:ROOT]" [--purpose T | --result T [--owed T…|none] [--done|--halted]] [--show] [--json]
+oc.sh starred [--clear [CORE…]] [--keep CORE… | --unkeep CORE…] [--sync] [--json]
+```
+
+Births require inline `--purpose` before any write; optional `--owed` seeds the
+same card. The Manager may update Owed on Dan's word through this same door.
+Quick Result state is inferred; full Result uses `--done|--halted`.
+Resume/steer lifecycle hooks call `resume`; no Workflowy write is needed.
+`starred` asks the pane for groups when available, otherwise uses the existing
+running inventory as liveness input. `--clear` with no cores selects only
+forgettable; explicit cores clear those stars. `--sync` heals all favorites in
+the caller's bounded throwaway process. Neither CLI duplicates this rule.

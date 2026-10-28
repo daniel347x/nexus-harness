@@ -1,0 +1,544 @@
+"""The shared v1 program-card contract (CLI and pane; no runtime/liveness reads).
+
+Workflowy owns the text. ProgramCards.write is the text-writing door's plumbing;
+sync heals the local projection, and resume changes only its local resume stamp.
+All times in JSON are epoch seconds; note stamps are Eastern, to the minute.
+See docs/program-cards.md for the locked wire contract and consumer recipe.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
+from copy import deepcopy
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+import time
+import warnings
+from zoneinfo import ZoneInfo
+
+import oc_history_settings
+
+
+SCHEMA_VERSION = 1
+CARD_TAG = 'prog-card'
+FOOTER = 'Kept by oc.sh card · a hand edit shows the next time the card is opened.'
+GROUPS = ('needs_you', 'running', 'forgettable', 'unjudged')
+GROUP_TITLES = ('Needs you', 'Running', 'Finished and forgettable', 'Not yet judged')
+WARN_CHARS, MAX_CHARS = 700, 1400
+QUIET_GRACE = 600
+EASTERN = ZoneInfo('America/New_York')
+_CORE = re.compile(r'(?:\[ap:([A-Z0-9]{6})\]|([A-Z0-9]{6}))\Z')
+_AP = re.compile(r'\[ap:([A-Z0-9]{6})\]')
+_TAGS = re.compile(r'(?:\s+#[\w-]+)+\s*\Z')
+_HEADER = re.compile(r'^\*\*(Purpose|Result|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$', re.M)
+
+
+def core_of(handle: str) -> str:
+    """Local-file key; write/sync also accept UUIDs, resolving through their read."""
+    match = _CORE.fullmatch(handle) if isinstance(handle, str) else None
+    if not match:
+        raise ValueError('a program CORE or [ap:CORE] is required')
+    return match.group(1) or match.group(2)
+
+
+def program_title(name: str) -> str:
+    """The whole root title, minus AP-ID, trailing tags and program prefix."""
+    name = re.sub(r'^\[ap:[A-Z0-9]{6}\]\s*', '', name.strip())
+    name = _TAGS.sub('', name).strip()
+    return re.sub(r'^(?:⚡\s*QUICK PROGRAM|PROGRAM)\s*(?:·|:)\s*', '', name).strip()
+
+
+def _stamp(at):
+    return datetime.fromtimestamp(at, EASTERN).strftime('%Y-%m-%d %H:%M')
+
+
+def _at(stamp):
+    return datetime.strptime(stamp, '%Y-%m-%d %H:%M').replace(tzinfo=EASTERN).timestamp()
+
+
+def _text(value, part, warn):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{part} needs non-empty text')
+    value = value.strip()
+    if len(value) > MAX_CHARS:
+        raise ValueError(f'{part} is {len(value)} characters; maximum {MAX_CHARS}')
+    if len(value) > WARN_CHARS:
+        warn(f'{part} is {len(value)} characters (aim for {WARN_CHARS} or fewer)')
+    return value
+
+
+def _warn(message):
+    warnings.warn(message, UserWarning, stacklevel=3)
+
+
+def _owed(value):
+    """Accept CLI repeatable strings or note-style lines; []/none means none."""
+    lines = value.splitlines() if isinstance(value, str) else list(value)
+    items = [re.sub(r'^\s*-\s*', '', line).strip() for line in lines if line.strip()]
+    if len(items) == 1 and items[0].lower() == 'none':
+        return []
+    if any(not re.match(r'^(Dan|Manager):\s*\S', item) for item in items):
+        raise ValueError('Owed is none, or items starting Dan: or Manager:')
+    return items
+
+
+# @beacon[
+#   id=program-cards@parse_note,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Parse the one stamped Purpose/Result/Owed grammar without length gates on hand edits; keeps Purpose revision reasons internally for lossless part replacement.,
+# ]
+def parse_note(note: str) -> dict:
+    """Return purpose/result/owed (None when absent), including purpose.why.
+
+    Empty notes are useful before birth. Read-side parsing does not enforce the
+    writer's length advice/refusal: a long hand edit is still Dan's readable text.
+    """
+    parts = {'purpose': None, 'result': None, 'owed': None}
+    body = note.strip()
+    if body.endswith(FOOTER):
+        body = body[:-len(FOOTER)].rstrip()
+    matches = list(_HEADER.finditer(body))
+    for index, match in enumerate(matches):
+        key = match.group(1).lower()
+        text = body[match.end():matches[index + 1].start() if index + 1 < len(matches) else len(body)].strip()
+        by, extra = match.group(3), {}
+        if key == 'purpose':
+            rev = re.fullmatch(r'(.+?) · rev (\d+) · (.+)', by)
+            by, extra = (rev.group(1), {'rev': int(rev.group(2)), 'why': rev.group(3)}) if rev else (by, {'rev': 1})
+        elif key == 'result':
+            by, sep, state = by.rpartition(' · ')
+            if not sep or state not in ('done', 'halted'):
+                raise ValueError('Result stamp needs done or halted')
+            extra = {'state': state}
+        part = {'at': _at(match.group(2)), 'by': by, **extra}
+        if key == 'owed':
+            # Keep informal hand-edited items visible, rather than rejecting a card.
+            lines = [re.sub(r'^\s*-\s*', '', line).strip() for line in text.splitlines() if line.strip()]
+            part['items'] = [] if text.lower() == 'none' else lines
+        else:
+            part['text'] = text
+        parts[key] = part
+    return parts
+
+
+# @beacon[
+#   id=program-cards@render_note,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Render the locked short card note in Purpose/Result/Owed order with Eastern minute stamps and its one closing line; absent Result/Owed remain absent.,
+# ]
+def render_note(parts: dict) -> str:
+    """Render only the three parts, not local projection/state fields."""
+    blocks = []
+    for key in ('purpose', 'result', 'owed'):
+        part = parts.get(key)
+        if part is None:
+            continue
+        heading = f'**{key.title()}** · {_stamp(part["at"])} · {part["by"]}'
+        if key == 'purpose' and part.get('rev', 1) > 1:
+            heading += f' · rev {part["rev"]} · {part.get("why") or "revised"}'
+        elif key == 'result':
+            heading += f' · {part["state"]}'
+        text = ('\n'.join(f'- {item}' for item in part['items']) or 'none') if key == 'owed' else part['text']
+        blocks.append(f'{heading}\n\n{text}')
+    return '\n\n'.join([*blocks, FOOTER])
+
+
+# @beacon[
+#   id=program-cards@replace_parts,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Replace only supplied card parts; revise Purpose for Manager or Conductor, infer quick Result state and halt question, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
+# ]
+def replace_parts(parts: dict, *, by: str, at: float, purpose=None, result=None,
+                  owed=None, state=None, state_seen=None, why='revised', warn=_warn) -> dict:
+    """Pure edit. None means omitted; owed='none' or [] explicitly clears Owed.
+
+    Ownership/high-confidence judgement belongs to the calling role, not a gate
+    here. Full-program Result writes supply state; quick ones use state_seen.
+    """
+    updated = deepcopy(parts)
+    if not isinstance(by, str) or not by.strip() or '\n' in by:
+        raise ValueError('writer must be one non-empty line')
+    if purpose is not None:
+        prior = parts.get('purpose')
+        rev = prior.get('rev', 1) + 1 if prior else 1
+        updated['purpose'] = {'text': _text(purpose, 'Purpose', warn), 'at': at, 'by': by, 'rev': rev}
+        if rev > 1:
+            updated['purpose']['why'] = ' '.join((why or 'revised').splitlines()).strip() or 'revised'
+    if result is not None:
+        inferred = (state_seen or {}).get('value')
+        state = state or inferred
+        if state not in ('done', 'halted'):
+            raise ValueError('Result needs quick_state done/halted, or explicit done/halted for a full program')
+        updated['result'] = {'text': _text(result, 'Result', warn), 'at': at, 'by': by, 'state': state}
+        if owed is None:
+            question = (state_seen or {}).get('question')
+            if state == 'halted' and question:
+                owed = [f'Dan: answer — {question}']
+            elif updated.get('owed') is None:
+                owed = []
+    if owed is not None:
+        items = _owed(owed)
+        _text('\n'.join(items) or 'none', 'Owed', warn)
+        updated['owed'] = {'items': items, 'at': at, 'by': by}
+    if not updated.get('purpose'):
+        raise ValueError('a new card needs Purpose')
+    return updated
+
+
+# @beacon[
+#   id=program-cards@find_card,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Find the first exact trailing prog-card tag among direct children in document order; report duplicates but never create a second card or match a note mention/postfix tag.,
+# ]
+def find_card(children: list[dict], *, warn=_warn) -> dict | None:
+    """The first wins, as the design specifies; completed children also count."""
+    cards = []
+    for child in children:
+        tags = _TAGS.search(child.get('name') or '')
+        if tags and f'#{CARD_TAG}' in tags.group().split():
+            cards.append(child)
+    if len(cards) > 1:
+        warn(f'{len(cards)} prog-card children; using the first ({cards[0]["id"]})')
+    return cards[0] if cards else None
+
+
+# @beacon[
+#   id=program-cards@group,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=The sole four-group rule: missing/unjudged and resumed Results, ten-minute quiet grace, stamped halt then Owed then Keep then done/completed seal; liveness is input only and cannot override a current verdict.,
+# ]
+def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
+    """Return (stable group key, reason); quiet_since is epoch seconds or None.
+
+    No card and quick done-without-Result are the explicit unjudged exceptions
+    to the no-current-Result running/stuck rule. Unknown liveness never proves
+    a death. A seal is a completed seal, not merely a root-note seal pointer.
+    """
+    if not card or not card.get('purpose'):
+        return 'unjudged', 'no card'
+    result = card.get('result')
+    resumed = card.get('resumed_at')
+    seen = card.get('state_seen') or {}
+    if (result is None and card.get('kind') == 'quick' and seen.get('value') == 'done'
+            and not (resumed and resumed > (seen.get('at') or 0))):
+        return 'unjudged', 'done without a Result'
+    if result is None or (resumed is not None and result['at'] < resumed):
+        if live is False and quiet_since is not None and time.time() - quiet_since >= QUIET_GRACE:
+            return 'needs_you', 'stuck'
+        return 'running', 'resumed; previous Result superseded' if result else 'no result yet'
+    if result.get('state') == 'halted':
+        question = seen.get('question') if seen.get('value') == 'halted' else None
+        return 'needs_you', f'halted · {question}' if question else 'halted'
+    owed = card.get('owed')
+    if owed and owed.get('items'):
+        return 'needs_you', 'owed'
+    if mark == 'keep':
+        return 'needs_you', 'kept'
+    if result.get('state') == 'done' and owed is not None and not owed.get('items'):
+        return 'forgettable', 'done; nothing owed'
+    if sealed:
+        return 'forgettable', 'sealed completed'
+    return 'unjudged', 'not yet judged'
+
+
+async def _call(wf, family, verb, params):
+    """No retries of a write; accept the shared client's JSON text replies."""
+    answer = await wf.call(family, verb, params)
+    if isinstance(answer, str):
+        from oc_common import note_json
+        answer = note_json(answer)
+    if not isinstance(answer, dict) or answer.get('error') or answer.get('success') is False:
+        raise RuntimeError(f'{family}.{verb} failed: {answer}')
+    return answer
+
+
+async def _terrain(wf, root):
+    # scry's cap is exported nodes, not bytes. Request all DIRECT children,
+    # including completed/suppressed ones; never export grandchildren or use a
+    # live Dock-vocabulary/metrics render. Root.note is exact semantic text.
+    answer = await _call(wf, 'node', 'scry', {'root_handle': root, 'depth': 1,
+                        'size_limit': 2**63 - 1, 'allow_anchor_dock': True})
+    if not isinstance(answer.get('root'), dict) or not answer['root'].get('id'):
+        raise RuntimeError('program root unavailable')
+    if answer.get('export_root_children_status', 'complete') != 'complete':
+        raise RuntimeError('program child inventory incomplete')
+    return answer['root'], answer.get('children') or []
+
+
+def _state(root):
+    from oc_common import quick_policy
+    quick = quick_policy(root.get('note') or '')
+    if quick is None:
+        return 'full', None
+    _, state = quick
+    at = state.get('updated')
+    if isinstance(at, str):
+        try:
+            at = _at(at)
+        except ValueError:
+            at = None
+    return 'quick', {'value': state.get('state'), 'question': state.get('question'), 'at': at}
+
+
+def _identity(root):
+    match = _AP.search(root.get('name') or '')
+    if not match:
+        raise ValueError('program root needs its existing AP-ID')
+    return match.group(1)
+
+
+async def _root_core(wf, root):
+    # Ordinary AP/core callers already know the lock key. UUID callers learn it
+    # from their necessary read, never from an extra resolver call.
+    if isinstance(root, str) and _CORE.fullmatch(root):
+        return core_of(root)
+    identity, _ = await _terrain(wf, root)
+    return _identity(identity)
+
+
+def _public_parts(parts):
+    """The local schema deliberately omits the prose-only revision reason."""
+    result = deepcopy(parts)
+    if result.get('purpose'):
+        result['purpose'].pop('why', None)
+    return result
+
+
+def _retain_precision(parts, previous, modified=None):
+    # Normal sync must not round a script-written Result down to its display
+    # minute and spuriously supersede it with a same-minute resume stamp.
+    for key in ('purpose', 'result', 'owed'):
+        old, new = (previous or {}).get(key), parts.get(key)
+        if old and new and _stamp(old['at']) == _stamp(new['at']):
+            comparable = ('by', 'rev', 'text') if key == 'purpose' else ('by', 'state', 'text') if key == 'result' else ('by', 'items')
+            if all(old.get(k) == new.get(k) for k in comparable):
+                new['at'] = old['at']
+                continue
+        # When a changed part was written in the node's modification minute,
+        # that same-snapshot clock recovers the sub-minute ordering (including
+        # a Result acknowledged after resume but not yet published locally).
+        if new and modified is not None and _stamp(modified) == _stamp(new['at']):
+            new['at'] = modified
+    return parts
+
+
+# @beacon[
+#   id=program-cards@ProgramCards,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=One private atomic per-program projection beside SessionPins: process-locked Workflowy-first text writes, cache-only single-card healing without older overwrite, exact local resume stamps and cheap mtime-cached reads; no polling or liveness fetching.,
+# ]
+class ProgramCards:
+    """Shared store. wf has the existing async call/read_note client interface.
+
+    Local methods use CORE/[ap:CORE]; write/sync also accept a root UUID. The
+    pins_path argument names the SAME pins file as SessionPins, not a new home.
+    """
+
+    def __init__(self, pins_path=None, *, clock=time.time, warn=_warn):
+        pins = Path(pins_path if pins_path is not None else oc_history_settings.load().pins_path)
+        self.folder = pins.parent / 'program-cards'
+        self.clock, self.warn = clock, warn
+        self._cache = {}
+        self._cache_lock = threading.Lock()
+
+    def _path(self, core):
+        return self.folder / f'{core_of(core)}.json'
+
+    def _lock_fd(self, core):
+        self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.folder.chmod(0o700)
+        fd = os.open(self.folder / f'{core_of(core)}.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        return fd
+
+    @contextmanager
+    def _locked(self, core):
+        fd = self._lock_fd(core)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    @asynccontextmanager
+    async def _async_locked(self, core):
+        fd = self._lock_fd(core)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(.01)
+            yield
+        finally:
+            os.close(fd)
+
+    def load(self, root):
+        """Local only, returns a deep copy; missing/unreadable is no card."""
+        path = self._path(root)
+        with self._cache_lock:
+            try:
+                stat = path.stat()
+                stamp = stat.st_mtime_ns, stat.st_size, stat.st_ino
+                cached = self._cache.get(path)
+                if cached is None or cached[0] != stamp:
+                    card = json.loads(path.read_text(encoding='utf-8'))
+                    if not isinstance(card, dict):
+                        return None
+                    self._cache[path] = stamp, card
+                return deepcopy(self._cache[path][1])
+            except (OSError, ValueError):
+                self._cache.pop(path, None)
+                return None
+
+    def all(self, cores=None):
+        """Local only; callers normally select their program stars first."""
+        if cores is None:
+            cores = [p.stem for p in self.folder.glob('*.json') if _CORE.fullmatch(p.stem)]
+        return {core_of(core): card for core in cores if (card := self.load(core)) is not None}
+
+    def _save(self, card):
+        path = self._path(card['core'])
+        fd, temp = tempfile.mkstemp(prefix=f'.{card["core"]}-', dir=self.folder)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as target:
+                os.fchmod(target.fileno(), 0o600)
+                json.dump(card, target, ensure_ascii=False, indent=1)
+                target.write('\n')
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temp, path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        with self._cache_lock:
+            self._cache.pop(path, None)
+        return deepcopy(card)
+
+    def _project(self, root, card, parts, previous, source, kind=None):
+        core = _identity(root)
+        observed_kind, state = _state(root)
+        return {'schemaVersion': SCHEMA_VERSION, 'core': core, 'root': f'[ap:{core}]',
+                'card': card['id'], 'title': program_title(root['name']), 'kind': kind or observed_kind,
+                **_public_parts(parts), 'state_seen': state,
+                'resumed_at': (previous or {}).get('resumed_at'),
+                'workflowy_modified': card.get('modifiedAt', card.get('modified')),
+                'written_at': self.clock(), 'source': source}
+
+    # @beacon[
+    #   id=program-cards@ProgramCards.write,
+    #   slice_labels=opc-basic,opc-pane,
+    #   kind=ast,
+    #   comment=Under the program flock find-or-create its one plain tagged card, live-read before replacing supplied parts, move it to top, then publish the exact acknowledged text and Workflowy modifiedAt locally; never retry writes.,
+    # ]
+    async def write(self, wf, root, *, by, purpose=None, result=None, owed=None, state=None, why='revised', kind=None):
+        """Plumbing for oc.sh card and births; errors leave the last local card.
+
+        A failure after a Workflowy acknowledgement is healed by sync, never by
+        blindly repeating create. Owed can be updated alone by the Manager.
+        Birth may pass kind='quick' before oc_quick has written the root policy.
+        """
+        # Validate supplied text before ANY mutation (even lock-file creation).
+        for label, value in (('Purpose', purpose), ('Result', result)):
+            if value is not None:
+                _text(value, label, self.warn)
+        if owed is not None:
+            _text('\n'.join(_owed(owed)) or 'none', 'Owed', self.warn)
+        core = await _root_core(wf, root)
+        async with self._async_locked(core):
+            identity, children = await _terrain(wf, f'[ap:{core}]')
+            found = find_card(children, warn=self.warn)
+            parts = {'purpose': None, 'result': None, 'owed': None}
+            if found:
+                _, note = await wf.read_note(found['id'])
+                parts = parse_note(note)
+            _, seen = _state(identity)
+            updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, result=result,
+                                    owed=owed, state=state, state_seen=seen, why=why,
+                                    warn=lambda _: None)  # advice was already emitted once above
+            note = render_note(updated)
+            if found:
+                await _call(wf, 'node', 'edit', {'node_handle': found['id'], 'note': note, 'diff': 'none'})
+            else:
+                reply = await _call(wf, 'anchor', 'point.capture', {'parent_handle': identity['id'],
+                                    'name': f'📇 Card · {program_title(identity["name"])}',
+                                    'content': note, 'tags': [CARD_TAG]})  # NO ap_id
+                ids = (reply.get('detail') or {}).get('root_node_ids') or []
+                if not ids:
+                    raise RuntimeError('card capture acknowledged without its node id')
+                found = {'id': ids[0]}
+            if children and children[0]['id'] != found['id']:
+                await _call(wf, 'node', 'move', {'node_handle': found['id'],
+                            'parent_handle': identity['id'], 'position': 'top'})
+            # Export only the card (normally a leaf), for same-snapshot exact
+            # note+modifiedAt. This never exports the program's records/history.
+            reply = await _call(wf, 'node', 'export', {'node_handle': found['id']})
+            record = next((n for n in reply.get('nodes', []) if n['id'] == found['id']), None)
+            if record is None:
+                raise RuntimeError('written card snapshot unavailable; sync will heal it')
+            previous = self.load(core)
+            if record.get('note', '') != note:
+                # A later hand edit can win after our acknowledgement; project it,
+                # not the older text we wrote. No confirmation/gate on showing it.
+                updated = _retain_precision(parse_note(record.get('note') or ''), previous,
+                                            record.get('modifiedAt', record.get('modified')))
+            return self._save(self._project(identity, record, updated, previous, 'write', kind))
+
+    # @beacon[
+    #   id=program-cards@ProgramCards.sync,
+    #   slice_labels=opc-basic,opc-pane,
+    #   kind=ast,
+    #   comment=Heal one program from a fresh daemon-cache snapshot, discovering its tagged card and preserving resume stamps and precise part times; an older snapshot never replaces a newer local copy, but updated quick state/promotion still projects.,
+    # ]
+    async def sync(self, wf, root, *, source='sync'):
+        """No Workflowy writes. source='fresh' for a single-card popup read.
+
+        The pane/CLI owns the read's observer deadline/fail-soft presentation.
+        This module does not hide the last local card on a failed fresh read.
+        """
+        if source not in ('sync', 'fresh'):
+            raise ValueError('sync source must be sync or fresh')
+        core = await _root_core(wf, root)
+        async with self._async_locked(core):
+            identity, children = await _terrain(wf, f'[ap:{core}]')
+            previous = self.load(core)
+            found = find_card(children, warn=self.warn)
+            if found is None:
+                return previous
+            modified = found.get('modifiedAt', found.get('modified'))
+            old_modified = (previous or {}).get('workflowy_modified')
+            if previous and old_modified is not None and (modified is None or modified < old_modified):
+                return previous
+            parts = _retain_precision(parse_note(found.get('note') or ''), previous, modified)
+            return self._save(self._project(identity, found, parts, previous, source))
+
+    # @beacon[
+    #   id=program-cards@ProgramCards.resume,
+    #   slice_labels=opc-basic,opc-pane,
+    #   kind=ast,
+    #   comment=Stamp only the existing local card at an accepted resume/relaunch, under the same program flock; retain text/state/cache provenance, never create a Workflowy write or re-star the program.,
+    # ]
+    def resume(self, root, *, at=None):
+        """Local lifecycle exception to Workflowy-first; absent card is a no-op."""
+        core = core_of(root)
+        with self._locked(core):
+            card = self.load(core)
+            if card is None:
+                return None
+            at = self.clock() if at is None else at
+            card['resumed_at'] = max(card.get('resumed_at') or at, at)
+            card['written_at'] = self.clock()
+            return self._save(card)

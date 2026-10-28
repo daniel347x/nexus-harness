@@ -1,0 +1,479 @@
+"""Offline contract tests: no daemon, host, browser or live program mutations."""
+import asyncio
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+from unittest.mock import patch
+
+import pytest
+
+import program_cards as pc
+
+
+CORE = 'ABC123'
+ROOT = '[ap:ABC123]'
+UUID = '01234567-89ab-cdef-0123-456789abcdef'
+CARD = '11111111-89ab-cdef-0123-456789abcdef'
+AT = pc._at('2026-10-28 19:30')
+
+
+def parts(*, result=None, state='done', owed=None):
+    out = pc.replace_parts({}, by='forklift of Manager-Session-232', at=AT, purpose='A clear purpose.')
+    if result is not None:
+        out = pc.replace_parts(out, by='Conductor -001', at=AT + 60, result=result, state=state, owed=owed)
+    return out
+
+
+def quick_note(state='running', question=None):
+    return ('```yaml\npolicy:\n  profile: quick\nquick_state:\n'
+            f'  state: {state}\n  question: {json.dumps(question)}\n  updated: "2026-10-28 19:31"\n```')
+
+
+class Workflowy:
+    """Real MCP response shapes, in memory, with explicit failure injection."""
+
+    def __init__(self, *, quick=True, existing=None):
+        self.root = {'id': UUID, 'name': f'{ROOT} ⚡ QUICK PROGRAM · Title: long — not cropped #prog-root',
+                     'note': quick_note() if quick else '```yaml\nprogram_interface:\n  schema_version: 1\n```'}
+        self.children = deepcopy(existing or [])
+        self.calls = []
+        self.fail = None
+        self.now = AT + 121
+        self.before_read = None
+
+    async def read_note(self, handle):
+        self.calls.append(('live', 'read', handle))
+        if self.before_read:
+            self.before_read(self)
+            self.before_read = None
+        record = next(c for c in self.children if c['id'] == handle)
+        return record['name'], record['note']
+
+    async def call(self, family, verb, params):
+        self.calls.append((family, verb, deepcopy(params)))
+        if self.fail == (family, verb):
+            return json.dumps({'success': False, 'error': {'code': 'injected'}})
+        await asyncio.sleep(0)  # concurrent same-loop writers must not block their owner
+        if (family, verb) == ('node', 'scry'):
+            assert params['depth'] == 1 and params['allow_anchor_dock']
+            return json.dumps({'success': True, 'root': self.root, 'children': self.children,
+                               'export_root_children_status': 'complete'})
+        if (family, verb) == ('anchor', 'point.capture'):
+            assert 'ap_id' not in params and params['tags'] == ['prog-card']
+            assert params['parent_handle'] == UUID
+            assert not any('#prog-card' in c['name'] for c in self.children), 'duplicate create'
+            self.children.append({'id': CARD, 'name': params['name'] + ' #prog-card', 'note': params['content'],
+                                  'modifiedAt': self.now, 'parent_id': UUID})
+            return json.dumps({'success': True, 'detail': {'root_node_ids': [CARD]}})
+        if (family, verb) == ('node', 'edit'):
+            record = next(c for c in self.children if c['id'] == params['node_handle'])
+            record.update(note=params['note'], modifiedAt=self.now)
+        elif (family, verb) == ('node', 'move'):
+            assert params['position'] == 'top' and params['parent_handle'] == UUID
+            record = next(c for c in self.children if c['id'] == params['node_handle'])
+            self.children.remove(record)
+            self.children.insert(0, record)
+        elif (family, verb) == ('node', 'export'):
+            return json.dumps({'nodes': [c for c in self.children if c['id'] == params['node_handle']]})
+        else:
+            raise AssertionError((family, verb, params))
+        return json.dumps({'success': True, 'changed': True})
+
+
+def record(note=None, **extra):
+    return {'id': CARD, 'name': '📇 Card · Title #prog-card', 'note': note or pc.render_note(parts()),
+            'modifiedAt': AT, 'parent_id': UUID, **extra}
+
+
+def store(tmp_path, *, clock=None):
+    return pc.ProgramCards(tmp_path / 'private' / 'pins.json', clock=clock or (lambda: AT + 120))
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_grammar_exact_and_round_trip():
+    initial = parts()
+    assert pc.render_note(initial) == ('**Purpose** · 2026-10-28 19:30 · forklift of Manager-Session-232\n\n'
+                                       'A clear purpose.\n\n' + pc.FOOTER)
+    complete = parts(result='What landed.\n\nWhat it means.', owed=['Dan: try it.', 'Manager: bring it back.'])
+    note = pc.render_note(complete)
+    assert note.index('**Purpose**') < note.index('**Result**') < note.index('**Owed**')
+    assert 'Conductor -001 · done' in note and '- Dan: try it.\n- Manager: bring it back.' in note
+    assert pc.parse_note(note) == complete
+    assert pc.parse_note('') == {'purpose': None, 'result': None, 'owed': None}
+
+
+def test_purpose_revision_preserves_other_parts_and_reason():
+    original = parts(result='Landed', owed='Dan: inspect')
+    revised = pc.replace_parts(original, purpose='New direction.', by='Conductor -002', at=AT + 120, why='discovery')
+    assert original['purpose']['rev'] == 1
+    assert revised['purpose']['rev'] == 2
+    assert revised['result'] == original['result'] and revised['owed'] == original['owed']
+    assert 'rev 2 · discovery' in pc.render_note(revised)
+    parsed = pc.parse_note(pc.render_note(revised))
+    replaced = pc.replace_parts(parsed, result='Second result', state='done', by='Conductor -002', at=AT + 180)
+    assert replaced['purpose'] == revised['purpose']
+    assert 'rev 2 · discovery' in pc.render_note(replaced)
+
+
+def test_halt_prefills_owed_and_done_retains_seeded_owed():
+    halted = pc.replace_parts(parts(), result='Decision needed.', by='Conductor -001', at=AT,
+                             state_seen={'value': 'halted', 'question': 'Which route?'})
+    assert halted['result']['state'] == 'halted'
+    assert halted['owed']['items'] == ['Dan: answer — Which route?']
+    explicit = pc.replace_parts(parts(), result='Waiting', owed='Manager: obtain the file', by='C', at=AT,
+                               state_seen={'value': 'halted', 'question': 'Which route?'})
+    assert explicit['owed']['items'] == ['Manager: obtain the file']
+    done = pc.replace_parts(halted, result='Done', state='done', by='C', at=AT)
+    assert done['owed'] == halted['owed']
+    cleared = pc.replace_parts(done, owed='none', by='Manager', at=AT)
+    assert cleared['owed']['items'] == []
+    assert pc.parse_note(pc.render_note(cleared))['owed']['items'] == []
+
+
+def test_done_defaults_owed_none_and_full_requires_state():
+    assert parts(result='Done')['owed']['items'] == []
+    with pytest.raises(ValueError, match='Result needs'):
+        pc.replace_parts(parts(), result='Not yet stopped', by='C', at=AT, state_seen={'value': 'running'})
+
+
+@pytest.mark.parametrize('key', ['purpose', 'result', 'owed'])
+def test_limits_per_part(key):
+    def change(n):
+        value = 'Dan: ' + 'x' * (n - 5) if key == 'owed' else 'x' * n
+        return pc.replace_parts(parts(), by='C', at=AT, state='done', **{key: value})
+    change(700)
+    with pytest.warns(UserWarning, match='701 characters'):
+        change(701)
+    with pytest.warns(UserWarning):
+        change(1400)
+    with pytest.raises(ValueError, match='maximum 1400'):
+        change(1401)
+
+
+def test_read_side_does_not_refuse_long_or_informal_hand_edits():
+    note = pc.render_note(parts()).replace('A clear purpose.', 'x' * 3000)
+    note += '\n\n**Owed** · 2026-10-28 19:30 · Dan\n\nAn informal reminder.'
+    parsed = pc.parse_note(note)
+    assert parsed['purpose']['text'].startswith('x' * 3000)
+    assert parsed['owed']['items'] == ['An informal reminder.']
+
+
+@pytest.mark.parametrize('title,expected', [
+    ('[ap:ABC123] ⚡ QUICK PROGRAM · Our title: whole — tail #prog-root #other', 'Our title: whole — tail'),
+    ('[ap:ABC123] PROGRAM · Full title #prog-root', 'Full title'),
+    ('PROGRAM: Full title', 'Full title'),
+    ('A #tag mention in the middle is prose', 'A #tag mention in the middle is prose'),
+])
+def test_title_without_cropping(title, expected):
+    assert pc.program_title(title) == expected
+
+
+def test_find_exact_direct_tag_first_and_completed():
+    rows = [{'id': 'no', 'name': 'has #prog-card in the middle'},
+            {'id': 'postfix', 'name': 'Card #prog-card--expand'},
+            record(completedAt=AT), record(id='second')]
+    messages = []
+    assert pc.find_card(rows, warn=messages.append)['id'] == CARD
+    assert messages == [f'2 prog-card children; using the first ({CARD})']
+    assert pc.find_card(rows[:2]) is None
+
+
+def card_for_group(**updates):
+    return {'kind': 'quick', **parts(result='Landed'), 'resumed_at': None, 'state_seen': None, **updates}
+
+
+@pytest.mark.parametrize('live', [True, False, None])
+def test_done_and_halted_outrank_liveness(live):
+    kwargs = {'live': live, 'quiet_since': 0, 'sealed': False, 'mark': None}
+    assert pc.group(card_for_group(), **kwargs)[0] == 'forgettable'
+    assert pc.group(card_for_group(**parts(result='Ask', state='halted')), **kwargs) == ('needs_you', 'halted')
+
+
+def test_group_precedence_seal_owed_keep_question_and_no_card():
+    kwargs = {'live': True, 'quiet_since': None, 'sealed': True, 'mark': 'keep'}
+    assert pc.group(None, **kwargs) == ('unjudged', 'no card')
+    assert pc.group(card_for_group(**parts(result='Done', owed='Dan: review')), **kwargs) == ('needs_you', 'owed')
+    assert pc.group(card_for_group(), **kwargs) == ('needs_you', 'kept')
+    halt = card_for_group(**parts(result='Ask', state='halted'),
+                          state_seen={'value': 'halted', 'question': 'Which?', 'at': AT})
+    assert pc.group(halt, **kwargs) == ('needs_you', 'halted · Which?')
+    # A completed seal cannot beat halt/Owed/Keep; it can finish a card lacking
+    # the older legacy Owed part once those explicit claims have been checked.
+    assert pc.group(card_for_group(owed=None), **{**kwargs, 'mark': None}) == ('forgettable', 'sealed completed')
+
+
+@pytest.mark.parametrize('age,expected', [(0, 'running'), (599, 'running'), (600, 'needs_you'), (601, 'needs_you')])
+def test_quiet_grace_and_resumed_result(age, expected):
+    with patch('program_cards.time.time', return_value=AT + 1000):
+        for card in (card_for_group(result=None), card_for_group(resumed_at=AT + 61)):
+            assert pc.group(card, live=False, quiet_since=AT + 1000 - age, sealed=True, mark='keep')[0] == expected
+        assert pc.group(card_for_group(result=None), live=None, quiet_since=0, sealed=False, mark=None)[0] == 'running'
+
+
+def test_quick_done_without_result_and_full_promotion():
+    done = card_for_group(result=None, state_seen={'value': 'done', 'at': AT})
+    kwargs = {'live': True, 'quiet_since': None, 'sealed': False, 'mark': None}
+    assert pc.group(done, **kwargs) == ('unjudged', 'done without a Result')
+    assert pc.group({**done, 'resumed_at': AT + 1}, **kwargs)[0] == 'running'
+    assert pc.group({**done, 'kind': 'full'}, **kwargs)[0] == 'running'
+    assert pc.group(card_for_group(resumed_at=AT + 60), **kwargs)[0] == 'forgettable'  # equal isn't older
+
+
+def test_birth_creates_plain_tagged_top_card_and_exact_local_schema(tmp_path):
+    wf = Workflowy(existing=[{'id': 'job', 'name': 'Job', 'note': 'unchanged'}])
+    cards = store(tmp_path)
+    result = run(cards.write(wf, ROOT, by='forklift', purpose='For Dan.'))
+    assert wf.children[0]['id'] == CARD and wf.children[1]['note'] == 'unchanged'
+    assert wf.children[0]['name'] == '📇 Card · Title: long — not cropped #prog-card'
+    assert result == cards.load(ROOT)
+    assert result['root'] == ROOT and result['kind'] == 'quick' and result['result'] is result['owed'] is None
+    assert result['state_seen'] == {'value': 'running', 'question': None, 'at': AT + 60}
+    assert result['workflowy_modified'] == wf.now and result['source'] == 'write'
+    assert set(result) == {'schemaVersion', 'core', 'root', 'card', 'title', 'kind', 'purpose', 'result',
+                           'owed', 'state_seen', 'resumed_at', 'workflowy_modified', 'written_at', 'source'}
+    assert set(result['purpose']) == {'text', 'at', 'by', 'rev'}
+    assert stat.S_IMODE(cards.folder.stat().st_mode) == 0o700
+    for path in cards.folder.iterdir():
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert not any(c[0] == 'live' for c in wf.calls)
+    assert sum(c[:2] == ('node', 'scry') for c in wf.calls) == 1  # AP already names its lock
+
+
+def test_birth_before_root_note_written_can_supply_quick_kind(tmp_path):
+    wf = Workflowy(quick=False)
+    wf.root['note'] = ''
+    result = run(store(tmp_path).write(wf, ROOT, by='forklift', purpose='For Dan.', kind='quick'))
+    assert result['kind'] == 'quick' and result['state_seen'] is None
+
+
+def test_repeat_writes_reuse_card_and_live_read_preserves_hand_edit(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='forklift', purpose='First'))
+    wf.root['note'] = quick_note('done')
+    wf.before_read = lambda wf: wf.children[0].update(note=wf.children[0]['note'].replace('First', 'Dan changed this'))
+    final = run(cards.write(wf, UUID, by='Conductor', result='Done'))
+    assert final['purpose']['text'] == 'Dan changed this'
+    assert final['result']['state'] == 'done' and final['owed']['items'] == []
+    assert len(wf.children) == 1
+    assert sum((c[0], c[1]) == ('anchor', 'point.capture') for c in wf.calls) == 1
+    assert any((c[0], c[1]) == ('live', 'read') for c in wf.calls)
+
+
+def test_purpose_revision_then_result_keeps_reason_out_of_json(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='forklift', purpose='First'))
+    revised = run(cards.write(wf, ROOT, by='Conductor', purpose='Steered', why='steered'))
+    assert revised['purpose']['rev'] == 2 and 'why' not in revised['purpose']
+    wf.root['note'] = quick_note('done')
+    run(cards.write(wf, ROOT, by='Conductor', result='Done'))
+    assert 'rev 2 · steered' in wf.children[0]['note']
+
+
+def test_parallel_async_writers_serialize_create_and_merge_parts(tmp_path):
+    wf = Workflowy()
+    first, second = store(tmp_path), store(tmp_path)
+
+    async def exercise():
+        await asyncio.gather(first.write(wf, ROOT, by='M', purpose='First'),
+                             second.write(wf, ROOT, by='M', purpose='Second'))
+        wf.root['note'] = quick_note('done')
+        await asyncio.gather(first.write(wf, ROOT, by='C', result='Done'),
+                             second.write(wf, ROOT, by='M', purpose='New purpose'))
+
+    run(exercise())
+    final = first.load(ROOT)
+    assert len(wf.children) == 1 and final['result']['text'] == 'Done'
+    assert final['purpose']['text'] == 'New purpose' and final['purpose']['rev'] == 3
+
+
+@pytest.mark.parametrize('failure', [('anchor', 'point.capture'), ('node', 'move'), ('node', 'edit'), ('node', 'export')])
+def test_workflowy_failure_never_publishes_new_local_text(tmp_path, failure):
+    wf, cards = Workflowy(), store(tmp_path)
+    if failure == ('anchor', 'point.capture'):
+        wf.fail = failure
+        with pytest.raises(RuntimeError):
+            run(cards.write(wf, ROOT, by='M', purpose='Never cached'))
+        assert cards.load(ROOT) is None
+    else:
+        run(cards.write(wf, ROOT, by='M', purpose='Original'))
+        if failure == ('node', 'move'):
+            wf.children.insert(0, {'id': 'job', 'name': 'Job', 'note': ''})
+        before = cards._path(CORE).read_bytes()
+        wf.fail = failure
+        with pytest.raises(RuntimeError):
+            run(cards.write(wf, ROOT, by='M', purpose='Not cached'))
+        assert cards._path(CORE).read_bytes() == before
+
+
+def test_crash_after_workflowy_before_local_is_healed_without_duplicate(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    with patch.object(cards, '_save', side_effect=OSError('disk')):
+        with pytest.raises(OSError):
+            run(cards.write(wf, ROOT, by='M', purpose='Committed to Workflowy'))
+    assert cards.load(ROOT) is None and len(wf.children) == 1
+    healed = run(cards.sync(wf, ROOT))
+    assert healed['purpose']['text'] == 'Committed to Workflowy'
+    assert healed['source'] == 'sync' and len(wf.children) == 1
+
+
+def test_length_refusal_before_any_write_and_one_warning(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    with pytest.raises(ValueError):
+        run(cards.write(wf, ROOT, by='M', purpose='x' * 1401))
+    assert wf.calls == [] and not cards.folder.exists()
+    with pytest.warns(UserWarning) as caught:
+        run(cards.write(wf, ROOT, by='M', purpose='x' * 701))
+    assert len(caught) == 1
+
+
+def test_sync_newer_equal_and_older_and_precision_resume(tmp_path):
+    wf = Workflowy()
+    cards = store(tmp_path, clock=lambda: AT + 121.25)
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    wf.root['note'] = quick_note('done')
+    run(cards.write(wf, ROOT, by='C', result='Done'))
+    resumed = cards.resume(ROOT, at=AT + 120.5)
+    assert pc.group(resumed, live=True, quiet_since=None, sealed=False, mark=None)[0] == 'forgettable'
+    wf.children[0]['note'] = wf.children[0]['note'].replace('Original', 'Hand edit')
+    fresh = run(cards.sync(wf, ROOT, source='fresh'))
+    assert fresh['purpose']['text'] == 'Hand edit' and fresh['source'] == 'fresh'
+    assert fresh['result']['at'] == AT + 121.25 and fresh['resumed_at'] == AT + 120.5
+    assert cards.load(ROOT) == fresh
+    wf.children[0].update(note=wf.children[0]['note'].replace('Hand edit', 'Old data'), modifiedAt=AT - 1)
+    assert run(cards.sync(wf, ROOT)) == fresh
+    wf.children[0].update(note=wf.children[0]['note'].replace('Old data', 'Newer data'), modifiedAt=AT + 500)
+    assert run(cards.sync(wf, ROOT))['purpose']['text'] == 'Newer data'
+
+
+def test_sync_state_seen_and_promotion_even_if_card_not_modified(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    wf.root['note'] = quick_note('done')
+    seen = run(cards.sync(wf, ROOT))
+    assert pc.group(seen, live=True, quiet_since=None, sealed=False, mark=None)[0] == 'unjudged'
+    wf.root['note'] = 'Full procedure, root note replaced'
+    promoted = run(cards.sync(wf, ROOT))
+    assert promoted['kind'] == 'full' and promoted['state_seen'] is None
+    assert promoted['card'] == CARD and len(wf.children) == 1
+
+
+def test_same_minute_resume_then_crashed_result_write_heals_current_verdict(tmp_path):
+    wf = Workflowy()
+    clock = [AT + 121.25]
+    cards = store(tmp_path, clock=lambda: clock[0])
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    wf.root['note'] = quick_note('done')
+    run(cards.write(wf, ROOT, by='C', result='First result'))
+    cards.resume(ROOT, at=AT + 130)
+    clock[0] = wf.now = AT + 140
+    with patch.object(cards, '_save', side_effect=OSError('crashed before projection')):
+        with pytest.raises(OSError):
+            run(cards.write(wf, ROOT, by='C', result='New result'))
+    healed = run(cards.sync(wf, ROOT, source='fresh'))
+    assert healed['result']['at'] == AT + 140
+    assert healed['result']['text'] == 'New result'
+    assert pc.group(healed, live=True, quiet_since=None, sealed=False, mark=None)[0] == 'forgettable'
+
+
+def test_resume_no_workflowy_calls_retains_provenance_and_no_card_is_noop(tmp_path):
+    cards, wf = store(tmp_path), Workflowy()
+    assert cards.resume(ROOT) is None
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    before, count = cards.load(ROOT), len(wf.calls)
+    resumed = cards.resume(ROOT, at=AT + 1000)
+    assert resumed['resumed_at'] == AT + 1000 and len(wf.calls) == count
+    for key in before:
+        if key not in ('resumed_at', 'written_at'):
+            assert resumed[key] == before[key]
+    assert cards.resume(ROOT, at=AT + 500)['resumed_at'] == AT + 1000
+
+
+def test_completed_card_found_and_missing_card_never_created_by_sync(tmp_path):
+    wf = Workflowy(existing=[record(completedAt=AT)])
+    cards = store(tmp_path)
+    run(cards.write(wf, ROOT, by='M', purpose='Revision'))
+    assert len(wf.children) == 1
+    assert not any(c[:2] == ('anchor', 'point.capture') for c in wf.calls)
+    empty = Workflowy()
+    assert run(cards.sync(empty, ROOT)) is not None  # last local card stays available
+    assert empty.children == []
+    assert run(store(tmp_path / 'empty').sync(empty, ROOT)) is None
+
+
+def test_file_cache_is_copying_atomic_and_observes_other_instances(tmp_path):
+    cards, wf = store(tmp_path), Workflowy()
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    copied = cards.load(ROOT)
+    copied['purpose']['text'] = 'Not persisted'
+    with patch.object(Path, 'read_text', side_effect=AssertionError('reread unchanged')):
+        assert cards.load(CORE)['purpose']['text'] == 'Original'
+    other = store(tmp_path)
+    other.resume(CORE, at=AT + 1000)
+    assert cards.load(ROOT)['resumed_at'] == AT + 1000
+    assert cards.all()[CORE] == cards.load(ROOT)
+    assert cards.all([ROOT, 'DEF456']) == {CORE: cards.load(ROOT)}
+    path = cards._path(CORE)
+    original = path.read_bytes()
+    with patch('program_cards.os.replace', side_effect=OSError('injected')):
+        with pytest.raises(OSError):
+            cards.resume(CORE, at=AT + 2000)
+    assert path.read_bytes() == original and not [p for p in cards.folder.iterdir() if p.name.startswith('.')]
+
+
+def test_program_lock_shared_with_another_process_and_survives_replace(tmp_path):
+    import fcntl
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    fd = cards._lock_fd(CORE)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    # Replacing JSON cannot replace/release its independent lock inode.
+    cards._save(cards.load(CORE))
+    child = '''
+import fcntl, sys
+sys.path.insert(0, sys.argv[1])
+from program_cards import ProgramCards
+cards = ProgramCards(sys.argv[2])
+fd = cards._lock_fd('ABC123')
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print('blocked', flush=True)
+else:
+    print('not blocked', flush=True)
+import os
+os.close(fd)
+cards.resume('ABC123', at=9999999999)
+'''
+    proc = subprocess.Popen([sys.executable, '-c', child, str(Path(pc.__file__).parent),
+                             str(tmp_path / 'private' / 'pins.json')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline().strip() == 'blocked'
+        assert cards.load(CORE)['resumed_at'] is None
+    finally:
+        os.close(fd)
+        stdout, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == 0, (stdout, stderr)
+    assert cards.load(CORE)['resumed_at'] == 9999999999
+
+
+def test_settings_path_and_bad_files(tmp_path, monkeypatch):
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps({'pins_path': str(tmp_path / 'custom' / 'stars.json')}))
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    cards = pc.ProgramCards()
+    assert cards.folder == tmp_path / 'custom' / 'program-cards'
+    assert cards.load(ROOT) is None and cards.all() == {}
+    cards.folder.mkdir(parents=True)
+    cards._path(CORE).write_text('not JSON')
+    assert cards.load(ROOT) is None
+    for bad in ('../../escape', 'program:ABC123', 'abc123'):
+        with pytest.raises(ValueError):
+            cards.load(bad)

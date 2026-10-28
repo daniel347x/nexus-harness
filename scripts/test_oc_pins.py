@@ -1,14 +1,43 @@
 """Pins retain every key, use the settings path and replace atomically/private."""
+import fcntl
 import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 import oc_pins
 from oc_pins import SessionPins, star_new_program
+
+
+SCRIPTS = Path(__file__).resolve().parent
+_CHILD = '''\
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import oc_pins
+
+store = oc_pins.SessionPins(sys.argv[2])
+original = oc_pins.SessionPins._write
+
+def waiting_write(self, pins):
+    open(sys.argv[3], 'w').close()
+    deadline = time.time() + 30
+    while not os.path.exists(sys.argv[4]):
+        if time.time() > deadline:
+            raise SystemExit(3)
+        time.sleep(0.01)
+    original(self, pins)
+
+oc_pins.SessionPins._write = waiting_write
+store.set(sys.argv[5])
+'''
 
 
 SESSION = 'session:claude:cc-01234567-89ab-cdef-0123-456789abcdef'
@@ -64,7 +93,8 @@ def test_atomic_owner_only_replace(tmp_path):
         pins.set('program:5CKYAT')
     assert fsync.call_count == 1 and observations[0]['schemaVersion'] == 1
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert list(path.parent.iterdir()) == [path]
+    # The JSON file is replaced; its fcntl sidecar is a separate, surviving file.
+    assert sorted(item.name for item in path.parent.iterdir()) == ['pins.json', 'pins.json.lock']
 
 
 def test_missing_malformed_and_unreadable_are_empty(tmp_path):
@@ -152,3 +182,163 @@ def test_birth_helper_never_creates_other_pin_kinds(tmp_path, monkeypatch, capsy
     star_new_program(program)
     assert 'was not starred' in capsys.readouterr().out
     assert not pins.path.exists()
+
+
+def test_sidecar_lock_is_separate_private_and_survives_replace(tmp_path):
+    path = tmp_path / 'private' / 'pins.json'
+    pins = SessionPins(path)
+    pins.set('program:5CKYAT')
+    lock = pins.lock_path
+    assert lock == path.with_name('pins.json.lock') and lock != path
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    inode, before = lock.stat().st_ino, path.read_bytes()
+    pins.set(SESSION)
+    assert path.read_bytes() != before and lock.stat().st_ino == inode
+    assert sorted(item.name for item in path.parent.iterdir()) == ['pins.json', 'pins.json.lock']
+
+
+def test_every_mutation_holds_the_sidecar_lock(tmp_path, monkeypatch):
+    pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 1)
+    pins.set('program:5CKYAT')
+    calls, real_flock = [], fcntl.flock
+
+    def observed(fd, operation):
+        calls.append(operation)
+        return real_flock(fd, operation)
+
+    monkeypatch.setattr(oc_pins, 'fcntl', SimpleNamespace(
+        flock=observed, LOCK_EX=fcntl.LOCK_EX, LOCK_UN=fcntl.LOCK_UN))
+    pins.set('program:AAAAAA')
+    pins.mark('program:AAAAAA', 'keep')
+    pins.remove_many(['program:AAAAAA'])
+    pins.restore({'program:AAAAAA': {'pinned_at': 1, 'mark': 'keep'}})
+    assert calls == [fcntl.LOCK_EX, fcntl.LOCK_UN] * 4
+
+
+def test_interprocess_lost_update_is_impossible(tmp_path, monkeypatch):
+    path = tmp_path / 'pins.json'
+    ready, go = tmp_path / 'child-ready', tmp_path / 'child-go'
+    script = tmp_path / 'child.py'
+    script.write_text(_CHILD)
+    child = subprocess.Popen([sys.executable, str(script), str(SCRIPTS), str(path),
+                              str(ready), str(go), 'program:BBBBBB'],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 30
+        while not ready.exists():
+            assert child.poll() is None, child.communicate()
+            assert time.time() < deadline, 'the first writer never reached its write'
+            time.sleep(0.01)
+        attempted = threading.Event()
+        real_flock = fcntl.flock
+
+        def observed(fd, operation):
+            attempted.set()
+            return real_flock(fd, operation)
+
+        monkeypatch.setattr(oc_pins, 'fcntl', SimpleNamespace(
+            flock=observed, LOCK_EX=fcntl.LOCK_EX, LOCK_UN=fcntl.LOCK_UN))
+        written = []
+
+        def write():
+            written.append(SessionPins(path).set('program:CCCCCC'))
+
+        writer = threading.Thread(target=write)
+        writer.start()
+        assert attempted.wait(30), 'the second writer never reached the sidecar lock'
+        writer.join(0.5)
+        assert writer.is_alive(), 'the second writer was not serialised behind the first'
+        go.write_text('go')
+        writer.join(30)
+        assert not writer.is_alive() and written == [True]
+        assert child.wait(timeout=30) == 0, child.communicate()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    assert set(SessionPins(path).all()) == {'program:BBBBBB', 'program:CCCCCC'}
+
+
+def test_set_merges_and_mark_removal_with_unstar(tmp_path):
+    pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 5)
+    assert pins.set('program:5CKYAT') is True
+    assert pins.mark('program:5CKYAT', 'keep') is True
+    assert pins.get('program:5CKYAT') == {'pinned_at': 5, 'mark': 'keep'}
+    pins.clock = lambda: 99
+    assert pins.set('program:5CKYAT') is True  # A repeated star keeps the exact entry.
+    assert pins.get('program:5CKYAT') == {'pinned_at': 5, 'mark': 'keep'}
+    assert pins.mark('program:5CKYAT', None) is True
+    assert pins.get('program:5CKYAT') == {'pinned_at': 5}
+    pins.mark('program:5CKYAT', 'keep')
+    assert pins.set('program:5CKYAT', False) is False
+    assert pins.get('program:5CKYAT') is None and pins.all() == {}
+
+
+def test_mark_never_creates_a_star_and_validates_before_writing(tmp_path):
+    pins = SessionPins(tmp_path / 'pins.json')
+    assert pins.mark('program:5CKYAT', 'keep') is False
+    assert pins.mark('program:5CKYAT', None) is False
+    assert pins.get('program:5CKYAT') is None and not pins.path.exists()
+    with pytest.raises(ValueError):
+        pins.mark('program:5CKYAT', 'maybe')
+    with pytest.raises(ValueError):
+        pins.mark('not a key', 'keep')
+    assert not pins.path.exists()
+
+
+def test_set_and_mark_retain_unknown_entry_fields(tmp_path):
+    path = tmp_path / 'pins.json'
+    path.write_text(json.dumps({'schemaVersion': 1, 'pins': {
+        SESSION: {'pinned_at': 4, 'mark': 'keep', 'note': 'hand-added'}}}))
+    pins = SessionPins(path, clock=lambda: 9)
+    assert pins.set(SESSION) is True
+    assert pins.mark(SESSION, 'keep') is True
+    assert pins.get(SESSION) == {'pinned_at': 4, 'mark': 'keep', 'note': 'hand-added'}
+    pins.mark(SESSION, None)
+    assert pins.get(SESSION) == {'pinned_at': 4, 'note': 'hand-added'}
+
+
+def test_remove_many_and_restore_round_trip(tmp_path):
+    pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 10)
+    pins.set(SESSION)
+    pins.mark(SESSION, 'keep')
+    pins.set('program:5CKYAT')
+    pins.set('program:000000')
+    original = pins.all()
+    removed = pins.remove_many([SESSION, 'program:5CKYAT', 'program:ZZZZZZ'])
+    assert removed == {SESSION: {'pinned_at': 10, 'mark': 'keep'},
+                       'program:5CKYAT': {'pinned_at': 10}}
+    assert pins.all() == {'program:000000': {'pinned_at': 10}}
+    assert pins.restore(removed) == removed
+    assert pins.all() == original
+
+
+def test_restore_never_overwrites_a_newer_pin(tmp_path):
+    pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 10)
+    pins.set(SESSION)
+    pins.set('program:5CKYAT')
+    removed = pins.remove_many([SESSION, 'program:5CKYAT'])
+    pins.clock = lambda: 99
+    pins.set(SESSION)  # Re-starred and marked before the undo arrives.
+    pins.mark(SESSION, 'keep')
+    assert pins.restore(removed) == {'program:5CKYAT': {'pinned_at': 10}}
+    assert pins.get(SESSION) == {'pinned_at': 99, 'mark': 'keep'}
+    assert pins.get('program:5CKYAT') == {'pinned_at': 10}
+
+
+def test_bulk_operations_validate_and_only_write_when_changed(tmp_path):
+    pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 3)
+    pins.set(SESSION)
+    before = pins.path.read_bytes()
+    with pytest.raises(ValueError):
+        pins.remove_many(['program:5CKYAT', 'not a key'])
+    assert pins.path.read_bytes() == before
+    for entries in ({'program:5CKYAT': {}}, {'program:5CKYAT': {'pinned_at': True}},
+                    {'not a key': {'pinned_at': 1}}, []):
+        with pytest.raises(ValueError):
+            pins.restore(entries)
+    assert pins.all() == {SESSION: {'pinned_at': 3}}
+    assert pins.remove_many(['program:5CKYAT']) == {}
+    assert pins.restore({}) == {}
+    assert pins.path.read_bytes() == before
