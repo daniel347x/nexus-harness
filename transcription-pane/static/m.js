@@ -2137,7 +2137,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request. mode 'break' (the After --- button) takes breakPassage instead; that button shows Cancel while it runs and either button cancels.,
+  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels.,
   // ]
   async function phoneRefine(mode) {
     if (state.viewing) return; // Refine reads a Manager's context; a viewed session has no composer
@@ -2170,7 +2170,11 @@ const phoneManager = (() => {
       }
       const cleaned=result.text.replace(/\s+$/,'');
       box.value=original.slice(0,start)+cleaned+original.slice(end); changedDraft();
-      box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined');
+      // After --- is the trailing block too: its parser leaves surrounding blank space outside the replacement.
+      if (end === original.length || passage.sinceBreak) {
+        box.setSelectionRange(box.value.length,box.value.length);
+        box.scrollTop=box.scrollHeight;  // no focus(): Refine must not open the keyboard just to show the end
+      } else { box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined'); }
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
       recordLastRefine(cache,result);
       notice((passage.sinceBreak ? 'Refined the part after the last ---.' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
@@ -3553,7 +3557,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The combined view's keyboard shell and thumb strip. While the text box has focus (the keyboard is up) the document never scrolls: #m-page is a fixed frame over exactly the visible screen (visualViewport, like the maximized panels) and #m-scroll scrolls inside it, the chat one screen tall; the strip is part of that frame on its right edge, so nothing a drag scrolls can move it (round 1's fixed strip chased the viewport while the document scrolled under the iOS keyboard, and shook). A drag is one continuous scroll through the view read as one document (stripScroll): toward the top the frame brings the chat to fill the screen, then the conversation scrolls up to its oldest message, then the rows above it come into view; toward the bottom the reverse, down to the text box, its buttons and the setup, a flick coming to rest with the buttons in view. The shell moves nothing under a tap's finger, whenever the browser places its caret (on iOS after the focus event, against the layout as it is then): the box's text keeps its width (m.css: its right padding holds the strip's room until the shell takes it, so nothing rewraps) and, opened by the box's own focus, the box keeps its place on the screen; home (the text box and its buttons at the bottom of the screen) follows once the frame resizes (the keyboard arriving) and is kept as the keyboard, the box or its status change, until a drag or a touch moves away. The line at the top of what Dan sees of the conversation stays the top line as the keyboard comes and as it goes, the same line every cycle, touched or not (hold: taken afresh at every opening and closing, put back after each change that follows, sync/off/fit, each viewport resize or pan with the shell on or off and the page's own scroll as iOS scrolls it back, measured fresh each time against the screen in client coordinates, visualViewport.pageTop less window.scrollY, since iOS WebKit measures those from the visual viewport and Chrome from the layout viewport): the shell narrows the content by the strip's width, every row rewraps, and uncorrected the same scrollTop would point turns away (no scroll anchoring acted on an iPhone with iOS 27 either); his own press, touch or wheel anywhere lets it go, and a conversation following its newest message keeps following instead. A finger on one of the text box's buttons holds the shell still until that tap's click (no home keeping, no shell-off on a blur; the click, a cancelled touch or a touch elsewhere lets go), so iOS's click lands on the button touched instead of the keyboard going away (the action row itself acts on the lift, wireTapOnLift, whose click lets go at once); a conversation following its newest message keeps following when its box resizes, and while the strip drives it only its very end counts as following, so a poll never pulls it back (the scroll event its own write raises, arriving after the lift, is not judged again by the looser rule). A tap blurs the editor (hides the keyboard); a press keeps the editor's focus and range. The maximized text box keeps its own margin instead.,
+  //   comment=Phone keyboard shell: while the draft has focus, #m-page is fixed over visualViewport and #m-scroll scrolls inside it, the chat one screen tall, its right-edge strip immovable. stripScroll joins frame, conversation history and rows above into one continuous scroll; a downward flick rests at home with the draft and buttons visible. Nothing moves under the caret-placing focus tap, even when iOS places it later: m.css reserves the strip's room so draft text never rewraps, and opening on focus keeps the box's screen position until a viewport resize brings it home. Home follows layout changes until a drag/touch moves away. A draft showing its end before focus keeps its INNER scroll at the end after viewport size/pan or box-height changes and subsequent fits, normal or maximized; no focus-time scroll, caret write, timer or scroll-event correction. A compact box keeps the opening tap's last-line caret; a tall/maximized editor leaves a caret before nonblank trailing text to native scrolling instead of pinning it off screen. A pre-scrolled-up draft is untouched; its own touchmove/wheel/navigation, second tap, range selection, mid-text input or blur releases the end pin. Independently, the conversation's top visible reading line is taken afresh on each shell opening/closing and restored after sync/off/fit, viewport resize/pan and iOS page scroll-back, using visualViewport.pageTop less window.scrollY for iOS WebKit and Chrome client coordinates. This corrects the shell's conversation rewrap without scroll anchoring; Dan's press/touch/wheel releases that line, and Following keeps following instead. A composer-button press holds frame height/home/blur-shell-off until its click, cancellation or next touch elsewhere; wireTapOnLift acts the action row on lift and its click releases the hold, so iOS cannot move the button away before hit-testing. Only the exact conversation end counts as Following while the strip drives, never rejudged by its delayed scroll event. A strip tap blurs, a drag keeps focus/range; the maximized draft has its own thumb margin.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -3570,6 +3574,24 @@ const phoneManager = (() => {
     // keyboard); press: a finger on one of the text box's buttons, holding the shell still (below); hold: the line at the
     // top of what Dan sees of the conversation, kept the top line as the keyboard comes and goes (below).
     let shell=false, home=true, drag=null, glide=0, glideRun=0, carry=0, pageScroll=0, settle=null, press=null, hold=null;
+    // The draft's INNER scroll, independent of shell home and the conversation's reading line. Remember the end before
+    // focus can scroll it; re-pin only after the viewport/box changes size, never under the caret-placing focus tap.
+    // No scroll-event correction (which would fight native scrolling), focus, caret write or timed retry.
+    let draftEnd=false, draftTap=null, draftOpening=null;
+    const draftAtEnd=()=>room(box)-box.scrollTop <= 1;
+    const draftViewport=()=>window.visualViewport?.height || window.innerHeight;
+    const releaseDraftEnd=()=>{ draftEnd=false; draftTap=null; };
+    box.addEventListener('pointerdown',event=>{
+      releaseDraftEnd();
+      if (document.activeElement !== box && event.isPrimary && event.button === 0) draftTap=draftAtEnd();
+    },{passive:true});
+    for (const kind of ['touchmove','wheel','pointercancel']) box.addEventListener(kind,releaseDraftEnd,{passive:true});
+    box.addEventListener('keydown',event=>{ if (/^(Arrow|Page|Home|End)/.test(event.key)) releaseDraftEnd(); });
+    // The opening tap may land a few characters short on the last line: that collapsed caret must not cancel its pin.
+    // A range, a second tap, navigation or typing elsewhere is deliberate. Input capture precedes changedDraft's fit.
+    const draftSelection=()=>{ if (document.activeElement === box && box.selectionStart !== box.selectionEnd) releaseDraftEnd(); };
+    box.addEventListener('select',draftSelection); document.addEventListener('selectionchange',draftSelection);
+    box.addEventListener('input',()=>{ if (box.selectionEnd !== box.value.length) releaseDraftEnd(); },{capture:true});
     function goHome() { view.scrollTop=homeAt(); home=true; }
     function stop() {
       glideRun++; cancelAnimationFrame(glide); glide=0; carry=0; drag=null; settle=null; delete strip.dataset.pressed; state.stripDriving=false;
@@ -3649,8 +3671,12 @@ const phoneManager = (() => {
     // on iOS can be after this handler and after the next task. So the shell moves nothing under the finger: the box's
     // text keeps its width (m.css: its right padding holds the strip's room until the shell takes it) and the box keeps
     // its place on the screen; home comes when the keyboard resizes the frame.
-    box.addEventListener('focus',()=>{ if (!shell) pageScroll=window.scrollY; sync(true,true); });
-    box.addEventListener('blur',()=>{ if (press) press.blurred=true; else off(); });
+    box.addEventListener('focus',()=>{
+      draftEnd=draftTap ?? draftAtEnd(); draftTap=null;
+      draftOpening={viewport:draftViewport(),top:window.visualViewport?.offsetTop || 0,height:box.clientHeight,resized:false};
+      if (!shell) pageScroll=window.scrollY; sync(true,true);
+    });
+    box.addEventListener('blur',()=>{ releaseDraftEnd(); draftOpening=null; if (press) press.blurred=true; else off(); });
     // A finger on one of the text box's buttons (or its release link) holds the shell still until that tap's click: no
     // home keeping (the status line changing size), no new frame height (the keyboard resizing; updatePhoneViewport) and
     // no shell going off on a blur moves the button between the touch and the click, which iOS hit-tests again where the
@@ -3753,8 +3779,19 @@ const phoneManager = (() => {
       if (shell && settle !== null && Math.abs(view.clientHeight-settle) > .5) { settle=null; home=true; }
       if (shell && home && !drag && !glide) { const at=homeAt(); if (Math.abs(view.scrollTop-at) > .5) view.scrollTop=at; }
       if (!drag && !glide) keepReading();
+      if (draftEnd && draftOpening && document.activeElement === box && box.clientHeight > 0) {
+        const viewport=draftViewport(), top=window.visualViewport?.offsetTop || 0, height=box.clientHeight;
+        draftOpening.resized ||= viewport !== draftOpening.viewport || top !== draftOpening.top || height !== draftOpening.height;
+        Object.assign(draftOpening,{viewport,top,height});
+        // A compact box shows only the last three lines. In a tall editor a tap can choose text far above the end:
+        // leave its native caret scroll alone rather than pin that caret off screen when the keyboard shrinks it.
+        if (draftOpening.resized && !draftAtEnd() && (compactDraft.matches && state.maximized !== 'draft' || !box.value.slice(box.selectionEnd).trim())) {
+          const was=box.scrollTop; box.scrollTop=box.scrollHeight;
+          stripLog?.record('draft-pin:'+Math.round(box.scrollTop-was));
+        }
+      }
     }
-    if (typeof ResizeObserver === 'function') { const keep=new ResizeObserver(fit); keep.observe(view); keep.observe($('composer')); keep.observe(conv); }
+    if (typeof ResizeObserver === 'function') { const keep=new ResizeObserver(fit); keep.observe(view); keep.observe($('composer')); keep.observe(conv); keep.observe(box); }
     // The page scrolling under the conversation moves what is on screen of it (iOS scrolls the page back as the keyboard
     // leaves, after the shell has gone): the held line goes back to the top.
     window.addEventListener('scroll',()=>{ if (hold && !press && !drag && !glide) keepReading(); },{passive:true});
@@ -3793,17 +3830,18 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStripLog,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=On-device diagnostics for the thumb strip, off until ⋯ → Strip diagnostics is tapped (or the page opens with ?thumbdebug=1), for this page load: each strip pointer event, glide step, focus/blur and shell change, each move of the reading-line hold (hold:N px), visualViewport resize/scroll, window and scroller scroll, and every frame while a drag or glide runs, each with the finger, both scrollers, window.scrollY, visualViewport offsetTop/height/pageTop and the shell's and strip's screen boxes; the last 10 s are kept, and the same item then copies them (also shown under Strip diagnostics below the setup) to paste into the Manager chat. Browser-only: no request, nothing stored.,
+  //   comment=On-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1, for this page load: strip pointer/glide, focus/blur/shell, reading-line hold:N and inner-draft draft-pin:N corrections, viewport/window/scroller events and frames during a drag/glide. Each row carries the finger, view/conversation/draft scroll positions and maxima, caret range, windowY, visualViewport offsets/height/pageTop and shell/strip screen boxes. Copy retains the last 10 s, also shown below setup; browser-only, no request or stored log.,
   // ]
   function phoneStripLog() {
     const rows=[], t0=performance.now(), KEEP_MS=10000, n=v=>Number.isFinite(v) ? String(Math.round(v*10)/10) : '-';
     let frames=0, until=0;
     const record=(kind, finger)=>{
-      const now=performance.now(), vv=window.visualViewport, view=$('scroll'), conv=$('conversation');
+      const now=performance.now(), vv=window.visualViewport, view=$('scroll'), conv=$('conversation'), box=$('draft');
       const shellBox=$('page').getBoundingClientRect(), stripBox=$('thumb').getBoundingClientRect();
       rows.push([now,[n(now-t0),kind,n(finger),n(view.scrollTop),n(view.scrollHeight-view.clientHeight),n(conv.scrollTop),n(conv.scrollHeight-conv.clientHeight),
         n(window.scrollY),n(vv?.offsetTop),n(vv?.height),n(vv?.pageTop),n(window.innerHeight),n(shellBox.top),n(shellBox.height),n(stripBox.top),n(stripBox.height),
-        state.follow ? 'follow' : '-',document.body.dataset.thumb === 'on' ? (state.maximized ? 'maximized' : 'shell') : '-'].join(' ')]);
+        state.follow ? 'follow' : '-',document.body.dataset.thumb === 'on' ? (state.maximized ? 'maximized' : 'shell') : '-',
+        n(box.scrollTop),n(box.scrollHeight-box.clientHeight),n(box.selectionStart),n(box.selectionEnd)].join(' ')]);
       while (rows.length > 4000 || now-rows[0][0] > KEEP_MS) rows.shift();
     };
     // Every frame while a drag or glide runs, and a little after it: what the screen did between the events.
@@ -3812,6 +3850,7 @@ const phoneManager = (() => {
     window.addEventListener('scroll',()=>record('window-scroll'),{passive:true});
     $('scroll').addEventListener('scroll',()=>record('view-scroll'),{passive:true});
     $('conversation').addEventListener('scroll',()=>record('conv-scroll'),{passive:true});
+    $('draft').addEventListener('scroll',()=>record('draft-scroll'),{passive:true});
     $('draft').addEventListener('focus',()=>record('focus')); $('draft').addEventListener('blur',()=>record('blur'));
     record('start');
     return {
@@ -3822,7 +3861,7 @@ const phoneManager = (() => {
       text:()=>['Thumb strip diagnostics · '+new Date(Date.now()).toISOString()+' · '+rows.length+' rows, the last '+KEEP_MS/1000+' s',navigator.userAgent,
         'screen '+screen.width+'x'+screen.height+' @'+devicePixelRatio+' · window '+innerWidth+'x'+innerHeight+' · standalone '+(navigator.standalone === true)+
           ' · visualViewport '+!!window.visualViewport,
-        'columns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight vvPageTop innerHeight shellTop shellHeight stripTop stripHeight follow mode',
+        'columns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight vvPageTop innerHeight shellTop shellHeight stripTop stripHeight follow mode draftTop draftMax caretStart caretEnd',
         ...rows.map(row=>row[1])].join('\n')};
   }
   function startStripLog() {

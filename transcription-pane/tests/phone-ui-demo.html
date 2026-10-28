@@ -267,7 +267,7 @@
   if(shot==='thinking'){const t=d.querySelector('.m-thinking');t.querySelector('summary').click();await sleep(30);reveal(t);}
   if(shot==='refined'||shot==='draft-max'){
     box.value='Dictated earlier and already clean.\n\nplease also show the running programs on the phone read only as a second view';box.dispatchEvent(new w.Event('input',{bubbles:true}));
-    box.focus();box.setSelectionRange(36,box.value.length);await api.refine();check('refined',box.classList.contains('m-refined'));
+    box.focus();box.setSelectionRange(36,box.value.length);await api.refine();check('refined tail, ready to keep typing',!box.classList.contains('m-refined')&&box.selectionStart===box.value.length&&box.selectionEnd===box.value.length);
   }
   if(shot==='draft-max'){el('draft-max').click();await sleep(30);}
   if(shot==='chat-max'){el('chat-max').click();await sleep(30);}
