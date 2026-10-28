@@ -75,6 +75,10 @@ const phoneManager = (() => {
   // A slow or failed conversation read never blanks the messages on screen: this quiet line says so and clears
   // itself with the next good read (SLOW_READ_MS: a read still unanswered after this long says it too).
   const CATCHING_UP = 'Catching up … the messages on screen stay; newer ones follow by themselves.', SLOW_READ_MS = 4000;
+  // The facade's per-read damage witness (a top-level Boolean on the events page): this conversation's stored rows
+  // could not be read, so the page shows what the raw log still yields. It is a quiet line of its own beside
+  // "Catching up", never a warning, and never a reason to blank rows, disable a button or change Send/Refine.
+  const DAMAGED_ROWS = 'stored rows for this conversation are damaged; showing what the raw log allows';
   const REFUSED = new Set([400,403,404,405,409,413]);
   const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
@@ -202,6 +206,22 @@ const phoneManager = (() => {
   const WINDOW={top:null,hi:null,keep:null,paging:false};
   // The conversation on screen: the viewed session's while one is open, else the Manager's.
   function shown() { return state.viewing ? state.viewing.chat : state.chat; }
+  // The damaged-rows note gets one quiet line of its own beside the read status (.m-lines hides an empty one), made
+  // on first use: no markup or CSS of its own, and it can never overwrite what "Catching up" says.
+  let damagedNode=null;
+  function damagedLine() {
+    if (damagedNode) return damagedNode;
+    const read=$('read-status'), host=read?.parentNode; if (!host) return null;
+    damagedNode=document.createElement('span'); damagedNode.id='m-damaged-status'; damagedNode.setAttribute('role','status');
+    host.insertBefore(damagedNode,read.nextSibling);
+    return damagedNode;
+  }
+  // The shown conversation's own read observation: the note stands until a successful page of the same conversation
+  // says the rows are readable (or another conversation is shown); a failed read leaves it, and the rows, alone.
+  function paintDamaged() {
+    const node=damagedLine(); if (!node) return;
+    text(node,shown()?.damaged ? DAMAGED_ROWS : '');
+  }
   function frozenIntent() { return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId:state.selected}; }
   function unchanged(witness, text) {
     return witness.page === state.page && witness.selectionRevision === state.selectionRevision &&
@@ -439,7 +459,7 @@ const phoneManager = (() => {
   }
   function mainScope(row) { return (row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef; }
   function clearConversation() {
-    state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); sweepDiffs(); notice('Loading recent messages…',false,'read-status');
+    state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); sweepDiffs(); notice('Loading recent messages…',false,'read-status'); paintDamaged();
   }
   // @beacon[
   //   id=opc-pane@phoneSelectManager,
@@ -1359,6 +1379,7 @@ const phoneManager = (() => {
     if (!chat.reader.same(chat,data)) throw new Error('Conversation '+(chat.viewer ? '' : 'Manager ')+'identity mismatch');
     if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { const e=new Error('conversation epoch changed'); e.code='stale-epoch'; throw e; }
     if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
+    chat.damaged=data.rowsUnreadable===true; paintDamaged(); // the same per-read witness, on a paging read
     return data;
   }
   const PAGE_ROWS=100;  // the readers' page bound
@@ -1467,7 +1488,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll; a slow or failed read keeps the messages on screen with a quiet catching-up line, and a resync's kept messages give way only to its fresh first page, while First reads one opening page (phonePage loads the pages on either side of the window as Dan scrolls); it keeps the window's positions (top/hi), and while Dan reads above the newest the tail's trim holds still. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, a viewed Claude session keeps its live state for its halt banner, and reading never changes Send targeting.,
+  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll; a slow or failed read keeps the messages on screen with a quiet catching-up line, and a resync's kept messages give way only to its fresh first page, while First reads one opening page (phonePage loads the pages on either side of the window as Dan scrolls); a page's rowsUnreadable witness adds its own quiet damaged-rows line beside that one (an ordinary page or an old host clears it, a failed read keeps it, a conversation switch drops it); it keeps the window's positions (top/hi), and while Dan reads above the newest the tail's trim holds still. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, a viewed Claude session keeps its live state for its halt banner, and reading never changes Send targeting.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -1495,6 +1516,8 @@ const phoneManager = (() => {
       if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
       chat.readError=null;
       if (chat.swap) { chat.swap=false; clearConversation(); } // a resync's kept messages give way only now
+      // This read's own damage witness: an ordinary page or an old host clears the note, a failed read leaves it.
+      chat.damaged=data.rowsUnreadable===true; paintDamaged();
       if (chat.viewer) {
         state.viewing.busy=chat.reader.backend === 'opencode' ? (typeof data.busy === 'boolean' ? data.busy : null) : data.liveState ? busy(data.liveState) : null;
         state.viewing.busyAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();

@@ -63,6 +63,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 import datetime
 from email.header import decode_header, make_header
 from email.utils import formatdate, parsedate_to_datetime
@@ -74,6 +75,8 @@ import mimetypes
 import os
 import pathlib
 import re
+import select
+import socket
 import sqlite3
 import stat
 import sqlite3
@@ -95,7 +98,7 @@ from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
-from claude_live import ClaudeFacade  # noqa: E402
+from claude_live import ClaudeFacade, HistoryRequestGone  # noqa: E402
 from claude_glance import ClaudeGlance  # noqa: E402
 import claude_accounts  # noqa: E402  (the one durable account-switch operation)
 import chatgpt_accounts  # noqa: E402  (public native inventory and optional quota bindings)
@@ -1893,14 +1896,47 @@ class Handler(BaseHTTPRequestHandler):
             reader._stable(index)
             result["summaryUpdates"] = updates
 
+    def _history_connected(self):
+        """Nonblocking viewer-only EOF check; never consumes bytes or cancels native work."""
+        try:
+            readable, _, failed = select.select([self.connection], [], [self.connection], 0)
+            if failed:
+                return False
+            return not readable or self.connection.recv(1, socket.MSG_PEEK) != b''
+        except (OSError, ValueError):
+            return False
+
+    # @beacon[
+    #   id=opc-pane@Handler._claude_history_read,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The one HTTP start boundary for Claude history and Read Aloud context: a queued read rechecks its connected viewer after the history lock, shared pages retain live waiters, and Manager selection/Send/control never enter this path.,
+    # ]
+    def _claude_history_read(self, reader, method, *args, **kwargs):
+        """The one HTTP start boundary for Claude history, including Read Aloud's context."""
+        if not self._history_connected():
+            raise HistoryRequestGone()
+        if isinstance(reader, ClaudeFacade):
+            # Rechecked after the history-lock wait; a shared page may still have a live waiter.
+            with reader.history_request(self._history_connected):
+                result = method(*args, **kwargs)
+        else:
+            with getattr(reader, 'lock', None) or nullcontext():
+                if not self._history_connected():
+                    raise HistoryRequestGone()
+                result = method(*args, **kwargs)
+        if not self._history_connected():
+            raise HistoryRequestGone()
+        return result
+
     # @beacon[
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel keeps whole/budgeted Refine, Send/control and Inspect separate; native=0 is host summaries, live=1 terminal-free activity, details=0 no ledgers. Windowed inventory alone gets view week/month/all; program names come from stored Conductor labels without Workflowy reads. Manager pickers stay view-free and visible rows alone ask /turns.,
+    #   comment=Guarded Claude funnel keeps Send/control and target authority independent of viewer reads; a disconnected queued viewer is skipped at its history start, never by cancelling native work. Inventory view/live/detail rules and each caller's own page metadata stay unchanged.,
     # ]
     def _claude_route(self, path, query):
-        """Route stored-label summaries without Workflowy reads, separately from optional history and row facts."""
+        """Route independent Manager controls and viewer reads; skip departed observation before its start."""
         try:
             self._claude_origin()
             if path in ('/api/claude/accounts', '/api/claude/account-switch', '/api/claude/account-switch/cancel'):
@@ -1920,6 +1956,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {**envelope(), "ok": True, **_tools.accept_claude(d, reader)})
             if self.command != "GET":
                 raise ReaderError(405, "method", "read-only Claude history route")
+            if path != '/api/claude/target' and not self._history_connected():
+                raise HistoryRequestGone()
             if path == "/api/claude/glance":
                 # An expanded sidebar row's glance (ClaudeGlance): one exact session UUID, its folder only as a lookup hint.
                 try:
@@ -2012,7 +2050,7 @@ class Handler(BaseHTTPRequestHandler):
                       "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact,
                       "/api/claude/tool-record": reader.snapshot}[path]
             try:
-                result = method(**args)
+                result = self._claude_history_read(reader, method, **args)
                 if path in ("/api/claude/sessions", "/api/claude/subagents") and isinstance(result.get("sessions"), list):
                     # Display-only sidebar names (Manager-Session-NNN) and the models/thinking
                     # levels each session's turns recorded; never fails the page.
@@ -2072,6 +2110,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(413, "response-limit", "native selected response exceeds 16 MiB; not cropped")
                 raise ReaderError(413, "response-limit", "Claude response exceeds 8 MiB; not cropped")
             return self._send(200, body)
+        except HistoryRequestGone:
+            self.close_connection = True
+            return  # No answer is needed, and no host/history work was started for this viewer.
         except ReaderError as e:
             return self._json(e.code, envelope(status=e.status, error=str(e)))
         except ToolError as e:
@@ -2703,7 +2744,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._read_aloud_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read Aloud behind the /m origin guard: GET context (a conversation's prose before one message, through Refine's own context readers with a `before` cut, any Claude main path or OpenCode session), GET/POST item (a saved rewrite and the voice settings, never the key; a long rewrite POSTed pass by pass with run/segment/done), POST audio (one chunk's MP3, synthesized once then cached), GET/POST settings (+ /test, /catalog: the 🔊 Read Aloud settings section; the key is write-only).,
+    #   comment=Read Aloud behind the /m origin guard: GET context uses Refine's before-cut readers (queued Claude reads skip a departed viewer); GET/POST item saves pass-by-pass rewrites, POST audio synthesizes/caches one chunk, and settings/test/catalog keep the ElevenLabs key write-only. No native Send or control is cancelled.,
     # ]
     def _read_aloud_route(self, path, query):
         def fail(code, status, error):
@@ -2736,7 +2777,8 @@ class Handler(BaseHTTPRequestHandler):
                 if q.get("backend") == "claude" and set(q) <= {"backend", "targetRef", "before", "historyMode", "budgetBytes"} and \
                         {"targetRef", "before"} <= set(q):
                     reader = getattr(self.server, "claude_reader", _claude_reader)
-                    ctx = reader.context(q["targetRef"], 0, budget, mode, before=q["before"])
+                    ctx = self._claude_history_read(reader, reader.context,
+                        q["targetRef"], 0, budget, mode, before=q["before"])
                     text, boundaries, users = ctx["text"], ctx["historyBoundaries"], ctx["users"]
                     excluded = len(ctx.get("exclusions") or [])
                 elif q.get("backend") == "opencode" and set(q) <= {"backend", "id", "before", "historyMode", "budgetBytes"} and \
@@ -2792,6 +2834,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Read-Aloud-Seconds", str(seconds))
             self.end_headers()
             self.wfile.write(data)
+        except HistoryRequestGone:
+            self.close_connection = True
+            return
         except ReadAloudError as e:
             return fail(e.code, e.status, str(e))
         except ReaderError as e:
