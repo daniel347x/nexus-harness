@@ -864,7 +864,7 @@ typed, and its `CC_CONTEXT_BINDING` proves the call to the host (`fork_self_bind
 that is not a Manager (a fork never forks), a call the Manager's own main chain does not hold (a Bash
 `tool_use` holding `--fork-self` and exactly this `--title`; a `manager-quick` or native subagent shares
 its environment but writes its own transcript), a call that already made a fork (`fork_call`), a
-Manager past 55% of its window (`MANAGER_FORK_ROOM`: use a fresh quick worker instead), 8 live forks of
+Manager past 55% of its window (`MANAGER_FORK_ROOM`: use a fresh quick worker instead), 12 live forks of
 that Manager already (`MAX_LIVE_MANAGER_FORKS`, counted inside the seat start lock); then the quota
 guard and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · T` (a forklift's
 `Manager-Session-NNN ▸ 🚜 forklift · T`, label `forklift: true`); labels `kind: fork`, `quick: true`,
@@ -874,13 +874,24 @@ call above created it (shown interrupted, or stopped in its copy) and must never
 job is what was asked just before that call, and that the quick worker's `AGENTS.md` is its working
 rules. A forklift is the Manager for its one job: quickly check both providers' quota (`oc.sh usage`),
 network / modem trouble, Claude host and OpenCode health, running programs touching the same repository
-or files, Project Maps, Residue and Board for conflicts or anything urgent, then launch. These are
+or files, Project Maps, Residue and Board for conflicts or anything urgent, then route and launch when called for. These are
 reads in its background time, not a new scripted gate: real blockers mean no launch and an immediate
 final message; minor issues are mentioned there. It writes only its own program records and one Board-row
 insert, edits no other existing AP and never Residue. Useful new local APs in the session Dock are allowed,
 slightly discouraged but encouraged when of clear value, each opening with `Created by forklift "‹title›"
-(cc-…).` and all listed in its final message. Residue, curation, steering other programs and the rest
-of the Board remain the primary Manager's. On "forklift X", that Manager does zero preparation: one
+(cc-…).` and all listed in its final message. Both fork kinds read PARALLEL PROGRAMS [ap:8TRTVQ]
+before launching or editing code/shared documentation, running `oc.sh view --running`,
+`oc.sh view --recent 30` and the clause's git overview fresh, not reusing conversation copies.
+Small independent overlaps usually proceed; small requests prefer piggybacking into an already-launched,
+unmerged small quick job in the same repository/area, with one writer for a sentence or passage.
+The narrow steering exception is one recorded relay of this request to a running program's Conductor
+that already owns its subject, instead of launching, and a few minutes' wait for its answer. The clause's
+ordinary handover gives that Conductor ownership of a declined request's fresh quick launch, even late;
+its separate piggyback offer leaves decline/timeout fallback with the fork, not both. No other program
+management, HALT answer or restart is granted. Residue, curation, other steering and the rest
+of the Board remain the primary Manager's. The final message has a ROUTE line and one-sentence comparison
+after its first line; a forklift's STEERED, WAITING or ASK DAN exit-4 ring is normal, relayed by the
+Manager in one line without its own reconnaissance. On "forklift X", that Manager does zero preparation: one
 background call titled for its part, a one-line "which title does what" for several, and back to Dan
 in under 15 s; any check the forklift can do, the Manager does not.
 A host without `manager_fork` refuses (exit 8). Only this Manager-fork start also waits for

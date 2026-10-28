@@ -126,12 +126,23 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   back to Dan in under 15 s; any check the forklift can do, you do not. It is the Manager for that one
   job: quick reads of both providers' quota (`oc.sh usage`), network / modem trouble, Claude host and
   OpenCode health, running programs touching the same repository or files, Project Maps, Residue and
-  Board for conflicts or anything urgent, then launch. A real blocker rings at once without launching;
+  Board for conflicts or anything urgent, then route and launch when called for. A real blocker rings at once without launching;
   minor issues go in its final message, not a launch gate. Its writes stay its own program's records
   and one Board-row insert; no other existing AP, no Residue. Useful new local APs in the session Dock
   are allowed, slightly discouraged but encouraged when of clear value; each opens with its forklift
   title and `cc-…` id as creator, and its final message lists every AP it created. Residue, curation,
-  steering other programs and the rest of the Board remain yours. Its start (the proof, the fork; normally under
+  other steering and the rest of the Board remain yours. Both fork kinds read 🚦 PARALLEL PROGRAMS
+  [ap:8TRTVQ] and route by it before launching or editing code/shared documentation: fresh
+  `oc.sh view --running`, `oc.sh view --recent 30` and git, not copied observations. Small independent
+  overlaps usually PROCEED; small requests prefer piggyback STEER into an already-launched, unmerged
+  small quick job in the same repository/area, with one writer for a sentence or passage. The clause
+  separates that offer's fork-owned decline/timeout fallback from an ordinary handover's
+  Conductor-owned declined launch. The one exception to their no-steering rule is to relay this
+  request once and recorded to the Conductor of a running program that owns its subject, instead
+  of launching, and wait a few minutes for its answer; no other management or HALT/restart authority.
+  Their final message puts ROUTE and one sentence of comparison after its first line. A forklift's
+  STEERED, WAITING or ASK DAN exit-4 ring is normal: relay it in one line, without your own reconnaissance.
+  Its start (the proof, the fork; normally under
   10 s) runs in the background before it waits, inside the task's 1 h ceiling. No id: the script finds
   this conversation by the call itself and forks you; the first message says it is a fork doing one
   job for you: a quick fork worker, or the Manager for its one forklift job. **The call is the doorbell;
@@ -144,7 +155,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   does every doorbell; the fork runs on, and `oc.sh seat info cc-… --tail 20000` reads its result. Exit 2:
   run the re-arm it prints (it never forks); 4 needs attention and 5 UNKNOWN, never done; 9 handed over.
   Refused with `Nothing started`: a call it cannot find in your own conversation (a subagent's), past
-  55% of your window, a ninth live fork, a call that already made a fork, and any fork (a fork never
+  55% of your window, a thirteenth live fork (12 already live), a call that already made a fork, and any fork (a fork never
   forks). When it is refused, tell Dan in a line and fall back: a fresh quick worker with the context
   written into its socket, or launch the program yourself. Claude Code's own native fork subagent is
   pinned off for this Manager; never use it.

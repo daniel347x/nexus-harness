@@ -118,6 +118,18 @@ def test_current_prompt_residual_scan_is_clean_and_runtime_is_excluded():
     assert '--fork-from' in manager.NATIVE_RUNTIME
 
 
+def test_native_fork_guidance_routes_fresh_and_treats_no_launch_routes_as_normal():
+    text = ' '.join(manager.NATIVE_RUNTIME.split())
+    for words in ('[ap:8TRTVQ]', 'oc.sh view --running', 'oc.sh view --recent 30', 'not copied observations',
+                  'Small independent', 'piggyback STEER', 'one writer for a sentence or passage',
+                  "fork-owned decline/timeout fallback", 'Conductor-owned declined launch',
+                  'relay this request once and recorded', 'no other management or HALT/restart authority',
+                  'ROUTE', 'STEERED, WAITING or ASK DAN exit-4 ring is normal',
+                  'relay it in one line', 'a thirteenth live fork (12 already live)', '55% of your window'):
+        assert words in text
+    assert 'a ninth live fork' not in text
+
+
 @pytest.mark.parametrize('added', [
     "Use OpenCode's own tools.", 'This is an OpenCode gotcha.',
     'Call the `subagent` tool.', 'Start manager-quick.', 'Use --fork-from to launch.',

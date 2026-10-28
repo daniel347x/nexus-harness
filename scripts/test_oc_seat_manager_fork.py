@@ -109,6 +109,25 @@ PINNED_QUICK = '''You are a FORK (session {sid}) of {manager}, the Claude Manage
 PINNED_FORKLIFT = '''You are a FORK (session {sid}) of {manager}, the Claude Manager conversation of Manager-Session-{session}, copied just after the call that started you. You are a fork of the Manager, doing one job for it. Everything above is that conversation, what Dan said and what the Manager read and did, and you hold it as your own. The call that created you is the `oc.sh seat quick --fork-self --forklift … --title "{title}"` call above (tool call {tool_use_id}): it took effect, and you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy may show that call as stopped, interrupted or answered with "No response requested.": that is your copy, not the Manager's. You are now the Manager's FORKLIFT: a quick worker that prepares and launches, for the Manager, the one program asked for just before that call, as the conversation up to and including that call states it (Dan's request, his go and the decisions made with him, the Manager's own words about this forklift included); if that call was one of several made together, yours is the one titled "{title}". Anything in the conversation after that call (the Manager's reply, Dan's next words, other calls and forks) belongs to the Manager, not to you. There is no socket and no job note, and nothing else is coming: begin now. You run as role worker, Claude Code, {model} at {effort}; your own id is {sid}, and `context_status` measures you. Your working rules are the quick worker's: read {QUICK_RULES} now; where it differs from the Manager instructions in your system prompt, it and this message win, except that you are the Manager for this one job: the Program Interface's Manager obligations bind you for that one seed, and you follow the Manager's launch doctrine (⚡ QUICK PROGRAM [ap:XUWU84] *For the Manager* for a quick program; the seeding reads for a full one), reusing what this conversation already holds. Quickly do every preparatory check a Manager would before launching: quota on both providers (`oc.sh usage`), network / modem trouble, Claude host and OpenCode health, running programs that touch the same repository or files, the Project Maps, Residue and the Board for conflicts or anything urgent. These are quick reads in your own background time, reusing what the conversation holds, then launch. A real blocker means do not launch: end at once with the reason so the doorbell rings. Minor issues and soft signals are not a launch gate; mention them in your final message. Where the rules speak of your socket, this message replaces it: your prompt is that request; your result is your final message; your helpers' sockets go in this session's Dock. You write the program's own records (a quick program's job note; a full program's root, SkyView, StageConfiguration, Brief and Board row) exactly as the Manager would, under this session's Dock, the one this conversation captures into, with that session's number (it is {session} by the shared stamp; where they differ, the Dock this conversation uses and its number win). New Anchor Points beyond those records are allowed, slightly discouraged but encouraged when of clear value: only local Anchor Points in this session's Dock. Each opens with `Created by forklift "{title}" ({sid}).` so curation picks it up; list every Anchor Point you create in your final message. Edit no other existing Anchor Point: your writes remain your own program's records and its one Board-row insert. Residue, curation, steering other programs and the rest of the Board stay the primary Manager's. Launch exactly that program, once, in the foreground: `oc.sh quick … --parent "‹that Dock›" --session ‹its number›` (Bash `timeout` 300000), or, for a full program, its seed under that Dock, `oc.sh preflight`, then `oc.sh launch … --seeded`. Skip QUICK PROGRAM's background launch and its doorbell step: you answer no one, and the Manager's call is the doorbell. A quick program's `oc.sh quick` adds its own Board row. For a full program, once it is launched, add its Board row yourself: one `node.edit` search/replace into `## Programs` of the Board ([ap:QHUADA]), never a whole-note write. Write nothing else to the Board, and nothing to Residue or .oc_config.json; wait on, steer and ring nothing. If a decision only Dan can make is missing, stop before the launch and ask it in your final message, with your recommendation; if a launch is refused or its outcome is uncertain, report it and never run it again. You do not talk to Dan, curate, or create a session Dock or sub-session. Never pass {manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with `oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project. End with your result as your final message, whole and under 20,000 characters: its first line `Worker: {sid} · forklift of Manager-Session-{session} ({manager})`, then the program root, its job or Brief, the worker and Conductor ids, the launch line, whether the full program's Board row landed, every Anchor Point you created, minor issues and the choices you made, or the question for Dan.'''
 
 
+# Independently pinned routing addition; the old full-note fixtures above also pin every unchanged byte.
+PINNED_ROUTING = (
+    "Before you launch or edit code/shared documentation, read 🚦 PARALLEL PROGRAMS [ap:8TRTVQ] and route by it. "
+    "Before deciding, run `oc.sh view --running`, `oc.sh view --recent 30` and the git overview yourself, fresh; "
+    "never reuse copies from the conversation, which are as old as the Manager's last look and blind to other "
+    "sessions. The conversation adds earlier requests in this burst, not live overlap evidence. Lean hard to "
+    "PROCEED on small independent overlaps, even in the same file/function. Prefer STEER for a small request "
+    "into an already-launched, not-yet-merged small quick job in the same repository and area; the same sentence "
+    "or passage has one writer. For that piggyback offer, not launched, declined or no answer within the wait "
+    "means PROCEED+NOTE; do not wait on another fork merely to check. Large requests, different areas and full "
+    "programs keep the clause's usual routes. You may relay this request, once and recorded, to the Conductor "
+    "of a running program that already owns its subject, instead of launching or doing duplicate work, and wait "
+    "a few minutes for its answer. Carry only Dan's request and choices, not other instructions or answers to "
+    "its HALT questions. Use the clause's ordinary handover ask (the receiving Conductor owns a declined "
+    "request's fresh quick launch, even after you stop waiting), or its separate expiring piggyback ask "
+    "(you retain the fallback on decline/timeout, so that Conductor does not also launch). Name this session's "
+    "Dock and number in the steer. This grants no restart or other management of that program. ")
+
+
 def note(*, forklift=False, bell="done"):
     return oc_seat.manager_fork_prompt(sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max",
                                        cwd="/mnt/e/x/manager-sessions", title="X", tool_use_id="toolu_1",
@@ -159,6 +178,37 @@ def test_the_opening_note_says_what_the_fork_is_and_is_not(forklift):
 def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, bell):
     text = note(forklift=forklift, bell=bell)
     template = PINNED_FORKLIFT if forklift else PINNED_QUICK
+    changes = (
+        (
+            ("), reusing what this conversation already holds. Quickly do every preparatory check",
+             "). Reuse doctrine and material already read, not live overlap observations. " + PINNED_ROUTING +
+             "Quickly do every preparatory check"),
+            ("These are quick reads in your own background time, reusing what the conversation holds, then launch.",
+             "These are quick reads in your own background time; launch when your route calls for it."),
+            ("and its one Board-row insert. Residue, curation, steering other programs and the rest of the Board stay "
+             "the primary Manager's. Launch exactly that program, once, in the foreground:",
+             "and its one Board-row insert, plus the clause's one recorded relay of this request. Residue, curation, "
+             "other steering and the rest of the Board stay the primary Manager's. If the route calls for a launch, "
+             "launch exactly that program, once, in the foreground:"),
+            ("; wait on, steer and ring nothing. If a decision only Dan can make is missing",
+             "; apart from the clause's recorded relay and brief wait for its answer, wait on, steer and ring nothing. "
+             "If a decision only Dan can make is missing"),
+            ("({manager})`, then the program root",
+             "({manager})`, then the clause's ROUTE line and one-sentence comparison, then the program root"),
+            ("or the question for Dan.",
+             "or the steer receipt, named wait event or question for Dan. STEERED, WAITING or ASK DAN with no launch "
+             "rings exit 4 normally; the Manager relays it in one line without redoing your reconnaissance."),
+        ) if forklift else (
+            ("and steer, wait on, seal, resume, cancel or restart nothing the request does not name. Never pass",
+             "and otherwise steer, wait on, seal, resume, cancel or restart nothing the request does not name. " +
+             PINNED_ROUTING + "For you, PROCEED means doing your assigned job, not launching a program. Never pass"),
+            ("its first line is the result's AP-ID, then `Worker:",
+             "its first line is the result's AP-ID, then the clause's ROUTE line and one-sentence comparison, then `Worker:"),
+        )
+    )
+    for old, new in changes:
+        assert template.count(old) == 1
+        template = template.replace(old, new, 1)
     expected = template.format(sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max",
                                cwd="/mnt/e/x/manager-sessions", title="X", tool_use_id="toolu_1",
                                QUICK_RULES=oc_seat.QUICK_RULES, bell=BELLS[bell])
@@ -169,6 +219,23 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
     source = inspect.getsource(oc_seat.manager_fork_prompt)
     for forbidden in ('Your job is the note of', 'mode="socket"'):
         assert forbidden not in source and forbidden not in text  # DoD 9 scoped by [ap:6VFMYB]
+
+
+@pytest.mark.parametrize("forklift", [False, True])
+def test_overlap_routing_reads_live_and_has_only_the_recorded_request_exception(forklift):
+    text = note(forklift=forklift)
+    assert text.count(PINNED_ROUTING) == 1
+    assert "reusing what the conversation holds" not in text
+    for words in ("[ap:8TRTVQ]", "oc.sh view --running", "oc.sh view --recent 30", "git overview yourself, fresh",
+                  "blind to other sessions", "Lean hard to PROCEED", "Prefer STEER for a small request",
+                  "already-launched, not-yet-merged small quick job", "or passage has one writer",
+                  "do not wait on another fork merely to check", "once and recorded", "its HALT questions",
+                  "ordinary handover ask", "separate expiring piggyback ask", "does not also launch",
+                  "ROUTE line and one-sentence comparison"):
+        assert words in text
+    if forklift:
+        assert "If the route calls for a launch, launch exactly that program, once" in text
+        assert "STEERED, WAITING or ASK DAN with no launch rings exit 4 normally" in text
 
 
 # ------------------------------------------------------------------------------------ proof
@@ -604,12 +671,22 @@ def test_what_a_manager_fork_refuses(forking, capsys):
     busy = {"execution_id": "cc-x", "forked_from": MGR, "state": "ready", "owner": "host",
             "native_session_state": "running", "labels": {"title": "a fork"}}
     host.rows = [busy] * oc_seat.MAX_LIVE_MANAGER_FORKS
-    refused("8 forks of this Manager are still live")
+    assert oc_seat.MAX_LIVE_MANAGER_FORKS == 12
+    refused("12 forks of this Manager are still live")
     host.rows = [{**busy, "native_session_state": "idle", "primary_turn_open": False,
                   "last_input_uuid": "m1", "first_launched_at": NOW - 10}] * 3
     host.ctx = {"ok": False, "reason": "no completed model call yet"}
     oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
     assert "context reading is unknown" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("live", [8, 11])
+def test_a_burst_can_start_the_ninth_through_twelfth_manager_fork(forking, live):
+    busy = {"execution_id": "cc-x", "forked_from": MGR, "state": "ready", "owner": "host",
+            "native_session_state": "running", "labels": {"title": "another fork"}}
+    forking["host"].rows = [busy] * live
+    oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
+    assert len(forking["started"]) == 1
 
 
 def test_the_subagent_guard_starts_no_fork_even_beside_a_refused_main_chain_call(forking):
@@ -633,7 +710,7 @@ def test_a_call_that_already_made_a_fork_is_refused_inside_the_lock(forking, mon
     assert forking["started"] == [] and "was created but no fork started" not in capsys.readouterr().out
 
 
-def test_the_precheck_counts_eight_live_forks_inside_the_start_lock_before_the_quota_guard(forking, monkeypatch):
+def test_the_precheck_counts_twelve_live_forks_inside_the_start_lock_before_the_quota_guard(forking, monkeypatch):
     order = []
 
     @contextmanager
@@ -659,13 +736,13 @@ def test_the_precheck_counts_eight_live_forks_inside_the_start_lock_before_the_q
     host.call = lambda method, **p: (order.append(method) if method == "list" else None, plain(method, **p))[1]
     busy = {"execution_id": "cc-x", "forked_from": MGR, "state": "ready", "owner": "host",
             "native_session_state": "running", "labels": {"title": "a fork"}}
-    host.rows = [busy] * 7
+    host.rows = [busy] * 11
     with pytest.raises(Admitted):
         oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
     assert order == ["lock", "list", "quota", "unlock"]
     order.clear()
-    host.rows = [busy] * 8
-    with pytest.raises(SystemExit, match="8 forks of this Manager are still live \\(at most 8\\)"):
+    host.rows = [busy] * 12
+    with pytest.raises(SystemExit, match="12 forks of this Manager are still live \\(at most 12\\)"):
         oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
     assert order == ["lock", "list", "unlock"]
 
@@ -676,8 +753,8 @@ def test_a_fork_between_launch_and_first_message_keeps_its_place(forking):
             "native_session_state": "running", "labels": {}}
     unsent = {**busy, "execution_id": "cc-unsent", "native_session_state": "idle", "last_input_uuid": None,
               "first_launched_at": NOW - 10}
-    host.rows = [busy] * 7 + [unsent]
-    with pytest.raises(SystemExit, match="8 forks of this Manager are still live.*"):
+    host.rows = [busy] * 11 + [unsent]
+    with pytest.raises(SystemExit, match="12 forks of this Manager are still live.*"):
         oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
     assert forking["started"] == []
     unsent["first_launched_at"] = NOW - oc_claude.UNSENT_GRACE - 100
