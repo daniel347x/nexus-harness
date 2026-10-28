@@ -409,6 +409,16 @@
       runningCall.dataset.state==='running'&&/^1m 0[4-7]s so far$/.test(runningCall.querySelector('.glance-call-time').textContent)&&
       runningCall.querySelector('.glance-call-preview').textContent.includes('pytest -q')&&/^busy/.test(conductorItem().querySelector('.claude-glance .glance-head').textContent)&&
       conductorItem().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&!!itemOf('a nested worker')&&fx.claudeGlanceReads.length===2);
+    // An entry's own lines on the phone: only the name line starts at the row's text edge; its status line, telemetry, glance,
+    // "waits on" link and native-transcript twin all start --row-cont-indent further right, one edge (desktop shares the rule).
+    {
+      const at=n=>n?Math.round(n.getBoundingClientRect().left*10)/10:null,cont=parseFloat(w.getComputedStyle(d.body).getPropertyValue('--row-cont-indent'));
+      const nameAt=row=>at(row.querySelector('.session-open > .session-name')),c=conductorItem(),waiter=itemOf('waits on its Conductor'),free=itemOf('freestanding, outside any program');
+      const edges=[[c,'.session-open > .session-meta'],[c,'.session-open > .session-tele'],[c,':scope > .claude-glance'],[waiter,':scope > .session-waits > .wait-target'],[free,':scope > .session-twin']]
+        .map(([row,sel])=>[nameAt(row),at(row.querySelector(sel))]);
+      check('entry indent: under the name line, the status line, telemetry, glance, waits-on link and twin each start --row-cont-indent right of it · '+JSON.stringify([cont,edges]),
+        cont===16&&edges.every(([name,line])=>name!==null&&line!==null&&Math.abs(line-name-cont)<0.6)&&nameAt(c)===at(c.querySelector('.session-open .role-word')));
+    }
     // ⤢ Large: the open glance as a sheet over the whole frame, large and bright, every message whole; it reads nothing itself.
     const glanceStyle=n=>w.getComputedStyle(n),readsBeforeLarge=fx.claudeGlanceReads.length,bigChip=conductorItem().querySelector('.claude-glance > .glance-large-open');
     check('an open glance offers ⤢ Large at its top right, beside its head line (whose text is unchanged)',!!bigChip&&bigChip.getAttribute('role')==='button'&&

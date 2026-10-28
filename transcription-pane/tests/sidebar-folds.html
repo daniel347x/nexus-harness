@@ -99,6 +99,14 @@
       [...program().querySelectorAll('.quiet-fold')].some(n=>n.textContent==='▸ 2 inactive helpers'));
     check('outdent, first level: the open Conductor bar is one level out from its first Conductor, whose row stays at the first-level edge · '+JSON.stringify([left(bar()),textLeft(rowOf('-001')),textLeft(rowOf('-030'))]),
       near(textLeft(rowOf('-001'))-left(bar()),4+step)&&near(textLeft(rowOf('-001')),textLeft(rowOf('-030')))&&bar().textContent.startsWith('▾ Conductors -001'));
+    // An entry's own lines: only its name line starts at the row's text edge; every line under it (here the status line)
+    // starts --row-cont-indent further right, past where a child session's name starts. A bar still starts left of its rows.
+    const cont=parseFloat(style(d.documentElement).getPropertyValue('--row-cont-indent')),line2=row=>left(row.querySelector('.session-open > .session-meta'));
+    const entries=[rowOf('-030'),rowOf('recon card 3'),rowOf('sweep 3')];
+    check('entry indent: a Conductor\'s, a worker\'s and a helper\'s second line starts --row-cont-indent right of its name line, past its child\'s name; the bar still starts left of its rows · '+
+      JSON.stringify([cont,entries.map(r=>r&&[textLeft(r),line2(r)]),left(bar()),textLeft(rowOf('-001'))]),
+      cont===16&&entries.every(r=>r&&near(line2(r)-textLeft(r),cont))&&line2(rowOf('-030'))>textLeft(rowOf('recon card 3'))&&line2(rowOf('recon card 3'))>textLeft(rowOf('sweep 3'))&&
+      left(bar())<textLeft(rowOf('-001'))-4&&left(bar())<line2(rowOf('-001')));
     fold().click();await sleep(10);
     check('◉ folds every bar again and closes what holds nothing busy; the busy workers stay in view · '+JSON.stringify([ribbons(),level()]),
       JSON.stringify(ribbons())==='["▸ Conductors -001 – -025","▸ Conductors -026 – -029"]'&&!visible().some(t=>t.includes('sweep'))&&!visible().some(t=>t.includes('recon card 5'))&&
@@ -142,6 +150,12 @@
     auto().click();await sleep(10);rows.workers[4].busy=false;await fresh();
     check('auto off: unlit, and a row whose work goes quiet stays as it is · '+JSON.stringify([auto().getAttribute('aria-pressed'),open('-030')]),
       auto().getAttribute('aria-pressed')==='false'&&open('-030')==='true'&&parseFloat(as().opacity)<1);
+    // The 💬 glance opens under its row at that same edge as the lines above it (its name line stays where it was).
+    const chip=()=>rowOf('-030').querySelector('.session-glance-chip'),glance=()=>rowOf('-030').querySelector(':scope > .claude-glance'),nameBefore=textLeft(rowOf('-030'));
+    chip().click();await sleep(30);
+    check('entry indent: the 💬 glance opens --row-cont-indent right of the name line, at the edge of the lines above it · '+JSON.stringify([glance()&&left(glance()),line2(rowOf('-030')),textLeft(rowOf('-030'))]),
+      !!glance()&&near(left(glance()),line2(rowOf('-030')))&&near(left(glance())-textLeft(rowOf('-030')),cont)&&near(textLeft(rowOf('-030')),nameBefore));
+    chip().click();await sleep(10);
     check('all fixture operations were reads; no source errors · '+JSON.stringify(errors),calls.every(([,method])=>method==='GET')&&errors.length===0);
     document.body.dataset.testPassed='true';
   }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}

@@ -65,6 +65,9 @@
      point above the shared micro size, a little brighter, and its action band one fixed target per control. */
   --row-gutter:var(--tree-gutter); --side-meta-fs:calc(var(--fs-micro) + 1pt); --side-meta-color:#aeb6c3;
   --row-open-pad:4px; --row-action-w:30px; --row-action-fs:19px;
+  /* every line of an entry below its name line (status, telemetry, note, waits, twin, glance) starts this much right
+     of the name, so an entry's details read as its own: a little past where a child session's name starts (one tree level). */
+  --row-cont-indent:16px;
   /* a tree row's ▸ children/descendants at the right of its name line: a muted yellow arrow, quiet numbers */
   --kids-arrow:#d1ad55; --kids-text:#a3aab6; --kids-fs:10.5px;
   /* a folded run of quiet sessions in the tree (▸ Conductors -001 – -025): bright and plainly a button */
@@ -222,12 +225,15 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-item:has(> .session-actions > :nth-child(4)) { --row-action-count:4; }
 .session-item:hover { background:var(--side-item-hover); }
 .session-item.selected { background:var(--side-item-selected); border-left-color:var(--side-selected-border); }
-/* Text starts at --row-gutter: the row's 2px selection border sits inside that figure, and the gutter is
+/* The name line starts at --row-gutter: the row's 2px selection border sits inside that figure, and the gutter is
    reserved whether an expander is present or not, so every row (flat, tree, either backend) aligns. */
 .session-item > .session-open { grid-column:1 / -1; grid-row:1; display:block; width:100%; text-align:left; background:transparent; border:0; padding:var(--row-open-pad) 4px var(--row-open-pad) calc(var(--row-gutter) - 2px); border-radius:4px; }
 /* Reserve the action rail beside the first two text lines only. Telemetry and other real lines below them
    retain the row's full width instead of being squeezed by large targets (especially on narrow phones). */
 .session-open > .session-name,.session-open > .session-meta { margin-right:calc(var(--row-action-count) * var(--row-action-w) + 3px + var(--row-read-space)); }
+/* Only the name line starts at the gutter; every line under it sits --row-cont-indent further in: here in the open button,
+   and below it (waits, twin, telemetry account, glance) at gutter - 2px + --row-cont-indent inside the row's 2px border, one edge. */
+.session-item > .session-open > :not(.session-name) { margin-left:var(--row-cont-indent); }
 .session-item > .session-open[hidden] { display:none; }
 /* Everything that is not the open button or its band spans the row under the text lines. */
 .session-item > :not(.session-open,.session-actions,.session-toggle,.session-copy,.session-rename,.session-glance-chip,.oc-glance-chip,.session-read,.session-rename-input) { grid-column:1 / -1; }
@@ -334,7 +340,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .oc-unavailable { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--error-text); opacity:.85; }
 /* A session row's inline glance, either backend: 💬 opens it, never the conversation view. */
 .session-item.glancing { background:var(--side-item-hover); }
-.oc-glance,.claude-glance { margin:0 4px 5px var(--row-gutter); padding:4px 6px; border:1px solid var(--glance-border); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-micro); color:var(--text-2); }
+.oc-glance,.claude-glance { margin:0 4px 5px calc(var(--row-gutter) - 2px + var(--row-cont-indent)); padding:4px 6px; border:1px solid var(--glance-border); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-micro); color:var(--text-2); }
 .glance-head { color:var(--side-meta); margin-bottom:3px; overflow-wrap:anywhere; }
 .glance-error { color:var(--error-text); margin-right:6px; }
 .glance-msg { margin:3px 0; padding-left:6px; border-left:2px solid var(--line); }
@@ -374,7 +380,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-star:hover,.session-star:focus-visible { background:var(--surface-3); outline:1px solid var(--side-selected-outline); }
 .phone-programs .session-star { min-width:28px; min-height:28px; line-height:28px; text-align:center; touch-action:manipulation; }
 .session-rename-input { display:block; grid-column:1; grid-row:1; width:auto; margin:3px 4px 3px var(--row-gutter); font:inherit; font-weight:600; background:var(--surface-3); color:var(--text); border:1px solid var(--focus); border-radius:4px; padding:2px 6px; }
-.session-twin { display:block; margin:0 0 3px var(--row-gutter); width:max-content; max-width:calc(100% - var(--row-gutter)); cursor:pointer; font-size:var(--fs-micro); color:var(--link); opacity:.75; border-radius:3px; padding:0 4px; }
+.session-twin { display:block; margin:0 0 3px calc(var(--row-gutter) - 2px + var(--row-cont-indent)); width:max-content; max-width:calc(100% - var(--row-gutter) + 2px - var(--row-cont-indent)); cursor:pointer; font-size:var(--fs-micro); color:var(--link); opacity:.75; border-radius:3px; padding:0 4px; }
 .session-twin:hover,.session-twin:focus-visible { opacity:1; background:var(--surface-3); }
 .session-twin[aria-pressed=true] { opacity:1; outline:1px solid var(--side-selected-outline); }
 .session-item .session-name { color:var(--side-label); font-weight:600; }
@@ -416,7 +422,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-tele .tele-phases { grid-column:2 / -1; white-space:normal; }
 .session-tele .tele-phase { white-space:nowrap; }
 .session-tele.tele-wrap .tele-phases { display:block; }
-.tele-detail { margin:0 6px 4px var(--row-gutter); padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
+.tele-detail { margin:0 6px 4px calc(var(--row-gutter) - 2px + var(--row-cont-indent)); padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-item.active { background:var(--running-bg); }
 .session-item.active .session-name::before,.child-list > button.active .child-title::before { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }
 /* Activity stays visible after the name, rather than pushing only a busy row's role word to the right. */
@@ -424,7 +430,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .child-list > button.active { background:var(--running-bg); }
 @keyframes pane-spin { to { transform:rotate(360deg); } }
 .session-item .session-bg { display:block; color:var(--running-text); font-size:var(--fs-micro); opacity:.8; }
-.session-waits { display:flex; flex-direction:column; gap:3px; padding:0 6px 5px var(--row-gutter); font-size:var(--fs-micro); }
+.session-waits { display:flex; flex-direction:column; gap:3px; padding:0 6px 5px calc(var(--row-gutter) - 2px + var(--row-cont-indent)); font-size:var(--fs-micro); }
 .session-waits .wait-target { color:var(--running-text); overflow-wrap:anywhere; }
 .session-waits .wait-target[role=button] { cursor:pointer; text-decoration:underline; text-underline-offset:2px; }
 .session-item.live .session-name::after { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-left:6px; border-radius:50%; background:var(--side-live); vertical-align:1px; }

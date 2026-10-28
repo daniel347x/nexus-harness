@@ -525,8 +525,10 @@ sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first
 otherwise its recorded or seat title, otherwise a short UUID; the full UUID is on hover and behind a
 small copy button (desktop: its ID, name, status/models/times and displayed telemetry; phone: the ID alone). **✎ Rename** (on hover and on the selected row) turns the name into an input:
 Enter or leaving it saves, Escape cancels, an empty name restores the automatic one; it writes the
-same display-only `session-names.json` as New Manager. The role word and metadata share one left edge for Claude
-and OpenCode rows, with a common left gutter. The second line is one point larger and a little brighter
+same display-only `session-names.json` as New Manager. Every row's name line (its role word) starts at one left edge for
+Claude and OpenCode rows, with a common left gutter; every line of the entry under it (metadata, telemetry, note, waits,
+twin, glance) starts `--row-cont-indent` (16px) further right, just past a child session's name, so an entry's details
+read as its own. The second line is one point larger and a little brighter
 (phone Programs and glare follow). **✎ · ⧉ · 💬 · ▤** sit side by side at the right on desktop, larger targets spanning the first two
 text lines without adding a control-only third line; ✎ remains Claude-only, ⧉ and 💬 are on both backends.
 On desktop **clicking a session row toggles its immediate children**, never its conversation;
