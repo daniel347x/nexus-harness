@@ -22,7 +22,14 @@ its own full-height column right of the transcription column, present from page 
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
 and the call's own date and time (the record time the conversation shows); clicking it unfolds
 the source details, the read status and **refresh**. A read error always shows. There is no
-Close or Collapse: the pane cannot be hidden. Above the edit area only the backend, the session
+Close or Collapse: the pane cannot be hidden. It holds the call you last inspected only while
+its conversation is on screen: opening a different conversation clears it by itself (re-opening,
+reloading or reconnecting the same one does not), and **✕ clear** at the right end of its head
+row empties it at once; both compare-and-clear the call on the pane server (its epoch and
+revision), so the pane empties in every tab and a newer click is never cleared. A call held from
+elsewhere (CodeNomad, another tab) clears on a switch when it is OpenCode and its session is not
+the one showing, and a Claude one only against an OpenCode or History conversation. A pane-server
+restart keeps the last snapshot, labelled, until the next click. Above the edit area only the backend, the session
 badge (on the backend row: role and name only, two points smaller, its status text only while
 not plain "Ready", UUID/source on hover), model/thinking pill, Manager model/thinking/Apply and
 the context line stay visible, in smaller type; the OpenCode session dropdown is hidden; receipts,
@@ -1450,8 +1457,8 @@ raw stored snapshot sizes for unselected rows.
 The pane shows the latest deliberately selected call while CodeNomad's live history stays visible. Full
 available stored input is above output, with two independent scrollers and a movable internal divider.
 Drag the separators, or focus one and use Up/Down (5% steps), Home/End. The outer separator shares height with
-dictation. The inspector appears with the first deliberate click and is never closed or collapsed (round 9a):
-the next click replaces the call. Its thin head row names the tool and the call's start time in Eastern time,
+dictation. The inspector appears with the first deliberate click and is never collapsed (round 9a):
+the next click replaces the call; **✕ clear**, or opening a different conversation, empties it (Claude mode keeps the empty column). Its thin head row names the tool and the call's start time in Eastern time,
 `2026-10-18 23:52:07 ET` (OpenCode `state.time.start`, Claude record time), then `· took 1m 23s` when the
 stored records carry its end too (OpenCode `state.time.end`; Claude: its result's record time, on the host
 feed the arrival of the frame carrying its result, so measured from the call's shown time, which on the host is
