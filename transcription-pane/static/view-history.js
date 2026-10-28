@@ -12,7 +12,9 @@
 // the pane server (view_roots.py, through the store glimpse.js hands in), so the phone and the desktop share one list.
 // Opening a root that is already listed brings its digging back; picking one from the list goes back to where it stood.
 const opcViewHistory = (() => {
-  const VERSION = 1, MAX_ENTRIES = 50, NAME_MAX = 2048, TITLE_MAX = 512, DESC_MAX = 320, LINE_MAX = 300, CARDS_MAX = 12, STORE_MAX = 96 * 1024;
+  const VERSION = 1, MAX_ENTRIES = 50, NAME_MAX = 2048, TITLE_MAX = 256, DESC_MAX = 256, LINE_MAX = 300, CARDS_MAX = 12, STORE_MAX = 96 * 1024;
+  // Presentation is shorter than stored metadata: filtering still sees the whole available name/description.
+  const METADATA_DESC_MAX = 320;
   const OUTER_BYTES = 120 * 1024, NOTE_MAX = 4000, SAVE_MS = 700;
   const AP = /^\[ap:([A-Za-z0-9]{3,16})\]$/, HEX = /^([0-9a-f]{8})(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
   const PICK = Object.freeze({dock: 'Dock', group: 'Slice group', parcel: 'Parcel', estate: 'Estate'});
@@ -50,15 +52,23 @@ const opcViewHistory = (() => {
     if (!name) { const m = /^#[ \t]+(.+)$/m.exec(String(held?.markdown || '')); name = m ? m[1] : null; }
     return name ? middle(name.trim(), NAME_MAX) : null;
   }
-  // Character bounds keep both ends (including a title's trailing tags); never split an emoji's surrogate pair.
+  // Keep both ends (including trailing AP-IDs/tags), with a nearby word boundary when it costs at most 24 characters
+  // per edge. Unbroken text uses the exact character budget; never split an emoji's surrogate pair.
   function middle(value, max = TITLE_MAX) {
     const chars = Array.from(String(value || '').replace(/\s+/g, ' ').trim());
     if (chars.length <= max) return chars.join('');
-    const left = Math.ceil((max - 1) / 2), right = Math.floor((max - 1) / 2);
-    return chars.slice(0, left).join('') + '…' + chars.slice(-right).join('');
+    let left = Math.ceil((max - 1) / 2), start = chars.length - Math.floor((max - 1) / 2);
+    if (chars[left - 1] !== ' ' && chars[left] !== ' ') {
+      for (let i = left - 1; i >= Math.max(1, left - 24); i--) if (chars[i] === ' ') { left = i; break; }
+    }
+    if (chars[start - 1] !== ' ' && chars[start] !== ' ') {
+      for (let i = start; i < Math.min(chars.length - 1, start + 24); i++) if (chars[i] === ' ') { start = i + 1; break; }
+    }
+    return chars.slice(0, left).join('').trimEnd() + '…' + chars.slice(start).join('').trimStart();
   }
+  // Metadata keeps the existing 320-character preview for Filter; only rootText/innerText shorten the displayed copy.
   // A note's first useful line, not a blank, provenance trail, divider, fence or hidden comment. A heading is useful.
-  function descriptionLine(note) {
+  function descriptionLine(note, max = METADATA_DESC_MAX) {
     let comment = false;
     for (let line of String(note || '').split(/\r?\n/)) {
       line = line.trim();
@@ -66,7 +76,7 @@ const opcViewHistory = (() => {
       if (line.startsWith('<!--')) { comment = !line.includes('-->'); continue; }
       if (!line || /^(?:↩|```|~~~|[-*_]{3,}\s*$)/.test(line)) continue;
       if (/^#{1,6}\s+(?:Task|Purpose|Result|Overview|Description|Contents|Summary|Context|Background|Introduction)\s*$/i.test(line)) continue;
-      return middle(line.replace(/^#{1,6}\s+/, '').replace(/^>\s?/, ''), DESC_MAX);
+      return middle(line.replace(/^#{1,6}\s+/, '').replace(/^>\s?/, ''), max);
     }
     return '';
   }
@@ -78,7 +88,7 @@ const opcViewHistory = (() => {
       const next = held.rows[1], lines = body.split('\n'), end = lines.findIndex(l => /^#{1,6}\s+/.test(l) && l.includes(next.name));
       if (end >= 0) body = lines.slice(0, end).join('\n');
     }
-    return descriptionLine(body);
+    return descriptionLine(body, METADATA_DESC_MAX);
   }
   // For a lens/parcel without one node or group name, its actual selection tells more than the word "Parcel".
   function parcelName(value) {
@@ -138,7 +148,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns View's inner history and shared Recent roots: name first (512-character middle ellipsis), then the note's description and the retained conversation/pick/program source, in outer and inner cards and the fixed-height strip. Names/descriptions reuse render replies and picker metadata; old cards are enriched in bounded asynchronous cache-only batches through the pane store without touching notes or digging. Inner navigation, root pop-up (Show, program positions, Show in conversation), depth badges, notes, filtering, ordered saves and restored digging remain shared by desktop and phone.,
+  //   comment=Owns View's inner history and shared Recent roots: name and one-line description each use a smart 256-character middle cut; outer cards keep source/digging/time on one truncated action-row line and grow around names and Dan's notes. Inner cards share the caps and the strip stays fixed-height. Full available metadata remains searchable; render/picker facts and asynchronous cache-only enrichment never change notes or digging. Navigation, root pop-up, depth badges, note buttons and ordered saves remain shared by desktop and phone.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null}) {
     const $ = id => doc.getElementById('g-' + id);
@@ -160,7 +170,7 @@ const opcViewHistory = (() => {
     }
     function cleanEntry(e, first) {
       if (!e || typeof e !== 'object' || !Number.isSafeInteger(e.id)) return null;
-      const metadata = {name: middle(e.name || e.selection?.name, NAME_MAX) || null, description: str(e.description ?? e.selection?.description, DESC_MAX), metadataVersion: e.metadataVersion === 1 ? 1 : null};
+      const metadata = {name: middle(e.name || e.selection?.name, NAME_MAX) || null, description: str(e.description ?? e.selection?.description, METADATA_DESC_MAX), metadataVersion: e.metadataVersion === 1 ? 1 : null};
       if (first && e.selection && typeof e.selection === 'object' && PICK[e.pick] && typeof e.selection.label === 'string')
         return {id: e.id, root: true, kind: 'pick', pick: e.pick, selection: e.selection, label: str(e.selection.label, NAME_MAX), from: 'view', ...metadata};
       if (typeof e.handle !== 'string' || !e.handle.trim() || e.handle.length > 200) return null;
@@ -205,7 +215,7 @@ const opcViewHistory = (() => {
       const origin = spec.origin || {};
       const entry = spec.selection
         ? {id: ++state.n, root: true, kind: 'pick', pick: PICK[spec.pick] ? spec.pick : 'parcel', selection: clone(spec.selection), label: spec.selection.label, from: 'view',
-          name: middle(spec.selection.name, NAME_MAX) || null, description: descriptionLine(spec.selection.description), metadataVersion: spec.selection.metadataVersion === 1 ? 1 : null}
+          name: middle(spec.selection.name, NAME_MAX) || null, description: descriptionLine(spec.selection.description, METADATA_DESC_MAX), metadataVersion: spec.selection.metadataVersion === 1 ? 1 : null}
         : {id: ++state.n, root: true, kind: 'node', handle: String(spec.handle || '').trim(), how: HOW[spec.how] ? spec.how : 'node', name: null,
           from: str(origin.from, 20) || 'outside', where: str(origin.where, 40), active: str(origin.active, 120), position: null, lookup: null, turn: cleanTurn(origin.turn)};
       if (entry.turn) entry.kind = 'turn';
@@ -313,7 +323,7 @@ const opcViewHistory = (() => {
     function mergeMetadata(target, fresh) {
       if (!target || target.metadataVersion === 1 || fresh?.metadataVersion !== 1) return false;
       if (fresh.name) target.name = middle(fresh.name, NAME_MAX);
-      target.description = str(fresh.description, DESC_MAX) || ''; target.metadataVersion = 1;
+      target.description = str(fresh.description, METADATA_DESC_MAX) || ''; target.metadataVersion = 1;
       return true;
     }
     // Metadata is independent of the ordered visit/save chain: a slow daemon never holds up a View render or a note.
@@ -533,13 +543,15 @@ const opcViewHistory = (() => {
         b.append(el('span', 'g-hcard-title', t.title));
         if (t.sub) b.append(el('span', 'g-hcard-sub', t.sub));
         b.append(el('span', 'g-hcard-source', t.source));
+        b.title = [t.title, t.sub, t.source].filter(Boolean).join('\n');
         if (index === state.cursor) b.setAttribute('aria-current', 'true');
         if (index > state.cursor) b.dataset.ahead = 'true';
         list.append(b);
       });
     }
     // ---- Recent roots, dropped down from row 3 over the document: one card per root, the root widget's own words, a
-    // badge for how deep its inner history goes, where it stands, the note (and its editor), when and where it was used
+    // badge for digging depth and Dan's note/editor. Source, digging and when/device share ONE truncated line beside
+    // the action buttons; its complete text stays in the DOM and on hover, not several competing fine-print rows.
     function depthBadge(count) {
       const b = el('span', 'g-rdepth', String(count));
       b.dataset.depth = String(depthOf(count));
@@ -566,14 +578,13 @@ const opcViewHistory = (() => {
       head.append(el('span', 'g-hcard-title', t.title), depthBadge(card.count));
       box.append(head);
       if (t.sub) box.append(el('span', 'g-hcard-sub', t.sub));
-      if (t.source) box.append(el('span', 'g-hcard-source', t.source));
-      const dig = digText(card); if (dig) box.append(el('span', 'g-rcard-at', dig));
       const editing = outer.editing?.key === card.key;
       if (editing) box.append(noteEditor());
       else if (card.note) box.append(el('span', 'g-rcard-note', '📝 ' + card.note));
       const foot = el('div', 'g-rcard-foot');
-      foot.append(el('span', 'g-rcard-when', [card.here ? 'showing now' : outer.opening === card.key ? 'opening…' : null, DEVICE[card.device] || null,
-        card.here ? null : whenText(Math.max(card.visited || 0, card.saved || 0))].filter(Boolean).join(' · ')));
+      const meta = [t.source, digText(card), card.here ? 'showing now' : outer.opening === card.key ? 'opening…' : null, DEVICE[card.device] || null,
+        card.here ? null : whenText(Math.max(card.visited || 0, card.saved || 0))].filter(Boolean).join(' · ');
+      const source = el('span', 'g-hcard-source', meta); source.title = meta; foot.append(source);
       if (!editing) {
         const edit = el('button', 'g-rcard-act', card.note ? '📝 Edit note' : '📝 Note'); edit.type = 'button'; edit.dataset.act = 'note';
         edit.title = 'A note on why this root matters; a root with a note stays in the list'; foot.append(edit);

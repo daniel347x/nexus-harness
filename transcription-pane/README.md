@@ -2296,15 +2296,17 @@ The **inner history**, browser-style:
   history at its cursor). Each change to the inner history is saved there (after a pause, in order; before a new root and
   on leaving the page).
 - **A card** leads with the root's real node/Dock name, full slice-group name, or named estate's node name (other parcels
-  show the telling spec). Names keep up to **512 characters**, with an ellipsis in the middle. A smaller gray second line
-  gives the first meaningful line of its note, or the group's description (up to 320 characters, the same middle ellipsis).
-  The third line keeps the source: conversation/session/turn, pick kind, program position, handle. The badge still shows
-  how many entries its inner history holds (brighter from 5, brighter still from 10), then *↳ at 3/7 · ‹the entry›*
-  (or, back at the root, what the digging went on to), the note,
-  when and on which device it was last used; the root on screen first. **📝 Note** edits the note in the card (Save,
+  show the telling spec). Names and descriptions display up to **256 Unicode characters each**, with a middle ellipsis
+  keeping both ends and cutting at a nearby word boundary where possible. The name may wrap; the smaller gray description
+  (the first meaningful note line, or the group's description) is **one line**. Cards grow to contain their text and your
+  whole 📝 note, never shrink to fit the list; scroll for the rest. The badge still shows how many entries its inner history
+  holds (brighter from 5, brighter still from 10). Source (conversation/session/turn, pick kind, program position, handle),
+  *↳ at 3/7 · ‹the entry›* (or where the digging went on to), when and device share **one truncated line beside the buttons**,
+  with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card (Save,
   Cancel; Ctrl/Cmd+Enter, Escape), **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
-  sources and notes. Cards in the inner-history sheet use the same order and can wrap; strip rows stay their old height,
-  name first, with description/source secondary and the full displayed details on hover.
+  sources and notes, including the stored text omitted by the display cut (stored names remain 2,048 characters and
+  description metadata 320; no migration). Inner-history sheet cards share the caps, wrapping names and one-line
+  description/source; strip rows stay their old height, name first, with description/source secondary and details on hover.
 - **Metadata costs:** reuse the render reply and picker catalog; no extra read when those already supply the facts.
   Old entries are backfilled without opening them, in asynchronous batches of at most 12 (`op: describe`); the route reads
   only the root from the daemon's in-memory cache (`node.scry`, depth 0, size_limit 1, allow_anchor_dock), or the slice-group

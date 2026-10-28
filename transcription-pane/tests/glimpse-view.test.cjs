@@ -1264,6 +1264,24 @@ test('Recent roots: estate handles backfill their node name; other parcels show 
   }
 });
 
+test('256-character display caps never shorten the names/descriptions searched by Filter, including old stored descriptions',async()=>{
+  const roots=viewRootsFake(),name='START '+ 'x'.repeat(150)+' NAME-NEEDLE '+ 'y'.repeat(150)+' [ap:CAP256] #tag',
+    description='ABOUT '+ 'a'.repeat(135)+' DESC-NEEDLE '+ 'b'.repeat(135)+' THE END';
+  roots.handle('POST',{op:'visit',key:'node:ap:CAP256',root:{id:1,root:true,handle:'[ap:CAP256]',how:'node',name,description,metadataVersion:1},device:'phone'});
+  const p=page({roots});await flush();const h=p.api.history();h.openRoots();await flush();
+  const words=cardText(p,'node:ap:CAP256');
+  for(const text of words.slice(0,2)){assert.ok(Array.from(text).length<=256);assert.ok(text.includes('…'));}
+  assert.ok(words[0].startsWith('START ')&&words[0].endsWith('[ap:CAP256] #tag'));
+  assert.ok(words[1].startsWith('ABOUT ')&&words[1].endsWith('THE END'));
+  assert.ok(!words[0].includes('NAME-NEEDLE')&&!words[1].includes('DESC-NEEDLE'));
+  for(const query of ['NAME-NEEDLE','DESC-NEEDLE']){
+    p.el('g-roots-filter').value=query;p.el('g-roots-filter').fire('input');
+    assert.equal(p.el('g-roots-list').children.length,1);assert.equal(p.el('g-roots-list').children[0].dataset.key,'node:ap:CAP256');
+  }
+  assert.equal(h.outer.list[0].root.description,description,'not prefix-cut at the new display limit');
+  assert.equal(roots.db.roots[0].entries[0].description,description,'no production/store migration required');
+});
+
 test('Recent roots: backfill old nameless entries once, in batches, persist it, and never wait for it to render a new root',async()=>{
   const roots=viewRootsFake({metadata:(e,key)=>({name:'Backfilled '+key,description:'Cached note line'})});
   for(let i=0;i<14;i++)roots.handle('POST',{op:'visit',key:'node:ap:OLD'+String(i).padStart(3,'0'),root:{id:1,handle:'[ap:OLD'+String(i).padStart(3,'0')+']',how:'node',root:true},device:'desktop'});

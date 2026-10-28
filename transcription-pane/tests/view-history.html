@@ -62,6 +62,15 @@
       return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');};
     const frame=document.getElementById('m-glimpse-frame');
     const g=id=>d.getElementById('g-'+id),cs=(n,p)=>w.getComputedStyle(typeof n==='string'?d.querySelector(n):n)[p];
+    // Check every rendered descendant, not just scrollWidth: a shrunken grid row can overlap the next card vertically.
+    const containment=nodes=>nodes.flatMap((card,i)=>{
+      const b=card.getBoundingClientRect(),bad=[];
+      for(const child of card.querySelectorAll('*'))for(const c of child.getClientRects())if(c.width&&c.height&&
+        (c.top<b.top-1||c.bottom>b.bottom+1||c.left<b.left-1||c.right>b.right+1))
+        bad.push({card:i,child:child.className,box:[b.top,b.bottom],content:[c.top,c.bottom]});
+      if(i+1<nodes.length&&b.bottom>nodes[i+1].getBoundingClientRect().top+1)bad.push({card:i,overlapsNext:true});
+      return bad;
+    });
     const load=async(search='')=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page(search);await loaded;w=frame.contentWindow;d=w.document;
       api=w.opcGlimpseView;await until(()=>api&&api.history()&&api.state.catalog,'View page');hist=api.history();};
     const settled=()=>until(()=>!api.state.busy,'render');
@@ -242,6 +251,7 @@
       panel.top>=rowBottom&&panel.bottom<=w.innerHeight+1&&noSideways()&&wide<=1);
     check('one card per root, the root on screen first and marked, its badge '+rcards()[0].querySelector('.g-rdepth')?.textContent+' = its '+hist.state.entries.length+' entries, a badge on each',
       rcards()[0].getAttribute('aria-current')==='true'&&rcards()[0].querySelector('.g-rdepth').textContent===String(hist.state.entries.length)&&rcards().every(c=>c.querySelector('.g-rdepth')));
+    check('every Recent roots card contains all its children, with no overlap onto the next: '+JSON.stringify(containment(rcards())),!containment(rcards()).length);
     const other=rcards()[1],key=other.dataset.key;other.querySelector('.g-hcard-title').click();
     await until(()=>g('roots-panel').hidden&&w.opcViewHistory.rootKey(hist.root())===key&&!api.state.busy,'a card picked');
     check('a card goes back to that root: the list folds, the root rendered at where it stood',g('roots-panel').hidden&&w.opcViewHistory.rootKey(hist.root())===key&&
@@ -250,6 +260,7 @@
     rcards()[0].querySelector('[data-act="note"]').click();
     const area=g('roots-list').querySelector('textarea');
     check('📝 Note opens its box inside the card, focused, at 16 px (no iOS zoom)',!!area&&d.activeElement===area&&cs(area,'fontSize')==='16px');
+    check('the note editor and its Save/Cancel buttons stay inside their card',!containment(rcards()).length);
     area.value='the grouped screenshots';area.dispatchEvent(new w.Event('input',{bubbles:true}));
     g('roots-list').querySelector('[data-act="save"]').click();
     await until(()=>fx.roots.db.roots.find(r=>r.key===key)?.note==='the grouped screenshots'&&!g('roots-list').querySelector('textarea'),'note saved');
@@ -266,27 +277,73 @@
     g('max').click();await sleep(30);
     check('… and the same button, in the same place, brings everything back',d.documentElement.dataset.viewMax==='false'&&!gone('#g-hist-row')&&!gone('#g-roots')&&
       fx.max.at(-1)===false&&g('max').getAttribute('aria-pressed')==='false');
-    // --- names/descriptions are useful at a glance, not hidden by the old 60-character or one-line cutoff
+    // --- concise cards: a wrapping name, one description line and one source/action line, at most 256 characters each
     const stripHeight=g('hist-row').getBoundingClientRect().height,longName='START '+ 'long root name '.repeat(60)+' END #tag';
     fx.md=()=> '# '+longName+'\n\nDescription first '+ 'about this report '.repeat(40)+' LAST DESCRIPTION\n';
     await api.openHandle('[ap:LONG01]','node',{from:'outside',where:'Chat',turn:TURN});await settled();await hist.settled();
     g('roots-open').click();await sleep(20);
     const named=rcards()[0],title=named.querySelector('.g-hcard-title'),desc=named.querySelector('.g-hcard-sub'),source=named.querySelector('.g-hcard-source');
-    check('Recent roots at 390 px: a 512-character name with a middle ellipsis keeps both ends, wraps without clipping; description then conversation source',
-      Array.from(title.textContent).length===512&&title.textContent.startsWith('START ')&&title.textContent.endsWith(' END #tag')&&title.textContent.includes('…')&&
+    check('Recent roots at 390×844: name and description ≤256 characters, smart middle ellipsis keeps both ends; description then conversation source',
+      w.innerWidth===390&&w.innerHeight===844&&Array.from(title.textContent).length<=256&&title.textContent.startsWith('START ')&&title.textContent.endsWith(' END #tag')&&title.textContent.includes('…')&&
       title.scrollHeight<=title.clientHeight+1&&desc.textContent.startsWith('Description first')&&desc.textContent.endsWith('LAST DESCRIPTION')&&
+      Array.from(desc.textContent).length<=256&&desc.textContent.includes('…')&&cs(desc,'whiteSpace')==='nowrap'&&desc.getBoundingClientRect().height<=parseFloat(cs(desc,'lineHeight'))+1&&
       source.textContent.includes('Manager-Session-208')&&source.textContent.includes('[ap:LONG01]')&&title.getBoundingClientRect().top<desc.getBoundingClientRect().top&&
       desc.getBoundingClientRect().top<source.getBoundingClientRect().top&&parseFloat(cs(desc,'fontSize'))<parseFloat(cs(title,'fontSize'))&&noSideways());
+    check('source, digging, when/device share one truncated line beside Note/✕, full text retained on hover',
+      !named.querySelector('.g-rcard-at,.g-rcard-when')&&source.parentElement.classList.contains('g-rcard-foot')&&cs(source,'whiteSpace')==='nowrap'&&
+      source.title===source.textContent&&source.title.includes('phone')&&source.getBoundingClientRect().height<=parseFloat(cs(source,'lineHeight'))+1);
     check('the strip has not grown taller for the long name and description',g('hist-row').getBoundingClientRect().height===stripHeight);
     g('roots-close').click();g('hist-open').click();
     const inner=cards()[0];check('inner-history root card: the same name, description, source order, wrapping allowed',
-      inner.querySelector('.g-hcard-title').textContent===title.textContent&&inner.querySelector('.g-hcard-sub').textContent===desc.textContent&&inner.querySelector('.g-hcard-source').textContent===source.textContent);
+      inner.querySelector('.g-hcard-title').textContent===title.textContent&&inner.querySelector('.g-hcard-sub').textContent===desc.textContent&&source.textContent.startsWith(inner.querySelector('.g-hcard-source').textContent));
     g('hist-close').click();
     fx.roots.handle('POST',{op:'visit',key:'node:ap:OLDONE',root:{id:1,handle:'[ap:OLDONE]',how:'node',root:true},device:'desktop'});
     await hist.readOuter();await hist.metadataSettled();g('roots-open').click();await sleep(20);
     g('roots-filter').value='Backfilled description';g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
     check('an old nameless card is backfilled and persisted without opening it; the filter matches its description',rcards().length===1&&
       rcards()[0].querySelector('.g-hcard-title').textContent==='Previously nameless report'&&fx.roots.db.roots.find(r=>r.key==='node:ap:OLDONE').entries[0].metadataVersion===1);
+    // Stress the scrollers, not just one card: lots of long names, unbroken text, descriptions, sources, digging and a
+    // full saved note. The old grid rows fit the viewport by shrinking below their contents (reproduced in Chrome too).
+    g('roots-close').click();
+    for(let i=0;i<12;i++){
+      const handle='[ap:FIT'+String(i).padStart(3,'0')+']',root={id:1,root:true,handle,how:'node',metadataVersion:1,from:'outside',where:'a very long conversation source',
+        name:'START '+(i%2?'unbroken'.repeat(90):'recognizable root words '.repeat(35))+' END '+handle+' #root-tag',
+        description:'ABOUT '+ 'long description words '.repeat(12)+' DESCRIPTION END',turn:{...TURN,session:{...TURN.session,title:'Manager-Session-228 '+ 'long source words '.repeat(15)}}};
+      fx.roots.handle('POST',{op:'save',key:'node:ap:FIT'+String(i).padStart(3,'0'),entries:[root,{id:2,handle:'[ap:DIG001]',name:'digging '.repeat(80)},{id:3,handle:'[ap:DIG002]',name:'last '.repeat(120)}],cursor:2,device:'desktop'});
+      if(i===0)fx.roots.handle('POST',{op:'note',key:'node:ap:FIT000',note:'Your full note\n'+ 'unbroken-note'.repeat(140)+'\nLast line of the note'});
+    }
+    await hist.readOuter();hist.openRoots();await sleep(20);
+    const clearFilter=()=>{g('roots-filter').value='';g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));};clearFilter();
+    const caps=nodes=>nodes.every(c=>['.g-hcard-title','.g-hcard-sub'].every(sel=>!c.querySelector(sel)||Array.from(c.querySelector(sel).textContent).length<=256));
+    const oneLine=nodes=>nodes.every(c=>[...c.querySelectorAll('.g-hcard-sub,.g-hcard-source')].every(n=>cs(n,'whiteSpace')==='nowrap'&&n.getBoundingClientRect().height<=parseFloat(cs(n,'lineHeight'))+1));
+    for(const glare of [false,true]){
+      w.opcGlare.apply(glare);await sleep(20);
+      const bad=containment(rcards());
+      check('390×844 '+(glare?'glare':'normal')+': every child inside every long Recent roots card, none overlaps the next ('+rcards().length+' cards): '+JSON.stringify(bad),
+        rcards().length>=12&&!bad.length&&caps(rcards())&&oneLine(rcards())&&noSideways());
+    }
+    const noted=rcards().find(c=>c.dataset.key==='node:ap:FIT000');
+    check('saved notes are whole, can make a card taller than the viewport, and scroll with the list (never clipped)',
+      noted.querySelector('.g-rcard-note').textContent.endsWith('Last line of the note')&&noted.getBoundingClientRect().height>w.innerHeight&&g('roots-list').scrollHeight>g('roots-list').clientHeight);
+    hist.startNote('node:ap:FIT001');await sleep(20);
+    check('long-card note editor and its action buttons contained too',!containment(rcards()).length);g('roots-list').querySelector('[data-act="cancel"]').click();
+    hist.closeRoots();w.opcGlare.apply(false);
+    for(let i=0;i<6;i++){await api.openFromPage('[ap:INNER'+i+']',{node:g('doc')});await settled();}
+    hist.openSheet();await sleep(20);
+    for(const glare of [false,true]){
+      w.opcGlare.apply(glare);await sleep(20);const bad=containment(cards());
+      check('390×844 '+(glare?'glare':'normal')+': inner-history root and entries have natural containing boxes, 256 caps and one-line descriptions/sources: '+JSON.stringify(bad),
+        cards().length>=7&&!bad.length&&caps(cards())&&oneLine(cards())&&noSideways());
+    }
+    g('hist-close').click();w.opcGlare.apply(false);
+    // Same production rules at desktop width, with the actual desktop density overrides; desktop-view.html also
+    // exercises the real Manager App embed. Both strip rows must stay exactly their short-name height.
+    frame.style.width='900px';d.documentElement.dataset.viewEmbed='desktop';await sleep(20);hist.openRoots();await sleep(20);
+    check('desktop: every long Recent roots card contains its descendants, with 256 caps and single-line secondary text',!containment(rcards()).length&&caps(rcards())&&oneLine(rcards())&&noSideways());
+    hist.closeRoots();hist.openSheet();await sleep(20);
+    check('desktop: inner-history cards contain every child too',!containment(cards()).length&&caps(cards())&&oneLine(cards()));
+    g('hist-close').click();frame.style.width='390px';d.documentElement.dataset.viewEmbed='phone';await sleep(20);
+    check('both strip rows stay their short-name height after long names, descriptions, sources and many entries',g('hist-row').getBoundingClientRect().height===stripHeight&&g('hist-nav').getBoundingClientRect().height===36);
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

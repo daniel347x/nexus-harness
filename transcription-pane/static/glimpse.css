@@ -182,14 +182,15 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
    outer history), one button dropping its list down, alone when nothing is shown yet. */
 #g-hist { flex: 0 0 auto; display: grid; gap: 4px; min-width: 0; }
 #g-hist-row, #g-hist-nav, #g-roots { display: flex; align-items: stretch; gap: 4px; min-width: 0; }
-.g-hcard { display: grid; gap: 1px; min-width: 0; min-height: 44px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: #1b212c;
+.g-hcard { display: flex; flex-direction: column; gap: 1px; min-width: 0; min-height: 44px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: #1b212c;
   text-align: left; white-space: normal; color: inherit; font-size: 14px; line-height: 1.3; }
+.g-hcard > * { flex-shrink: 0; min-width: 0; }
 .g-hroot { flex: 1 1 auto; border-color: #4f6b96; background: #1c2535; }
 .g-hroot[data-kind="socket"], .g-hroot[data-kind="program"] { border-color: #8a72c8; background: #221d33; }
 .g-hroot[aria-current="true"] { box-shadow: inset 3px 0 0 #9ac3ff; }
 .g-hcard-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .g-hcard-sub { color: var(--dim); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.g-hcard-source { color: var(--faint); font-size: 12px; }
+.g-hcard-source { color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .g-hcard-wrap { white-space: normal; overflow-wrap: anywhere; color: inherit; font-size: 14px; }
 .g-hcard-n { color: var(--faint); font-size: 12px; }
 #g-hist-open { flex: 0 0 52px; padding: 0 6px; border-radius: 12px; font-size: 18px; display: grid; place-items: center; line-height: 1; }
@@ -217,34 +218,36 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 /* Recent roots dropped down: a sheet whose panel starts just under row 3 (--g-roots-top) and runs to the foot. */
 .g-sheet.g-drop { align-items: flex-start; padding-top: var(--g-roots-top, 120px); background: rgba(6, 8, 12, .45); }
 .g-drop .g-sheet-panel { width: min(1100px, 100%); max-height: 100%; }
-#g-roots-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: grid; align-content: start; gap: 8px; }
+/* Grid's auto rows shrank toward the cards' explicit min-height when this flex scroller ran out of room, leaving
+   their wrapped contents outside the boxes. Non-shrinking flex items keep their natural height on WebKit too. */
+#g-roots-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
+#g-roots-list > *, #g-hist-list > *, #g-pos-body > * { flex: 0 0 auto; }
 #g-roots-status { font-size: 13px; color: var(--running-text); overflow-wrap: anywhere; }
 #g-roots-status:empty { display: none; }
 #g-roots-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--dim); }
 #g-roots-limit { width: auto; padding: 4px 8px; }
-/* A card: the root widget's own look and words, a badge for how deep its inner history goes (brighter the deeper),
-   where its digging stands, Dan's note, when and where it was used, its two small buttons. */
-.g-rcard { display: grid; gap: 2px; cursor: pointer; }
+/* A card grows around its wrapped name and Dan's note. Description is one line; source/digging/time share one
+   truncated line beside the two buttons, never several tall fine-print rows. */
+.g-rcard { gap: 2px; cursor: pointer; }
 .g-rcard[data-busy="true"] { opacity: .6; }
 .g-rcard-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .g-rcard-head .g-hcard-title { flex: 1 1 auto; min-width: 0; }
-/* Sheets have room for name, description, then origin. Only the strip keeps its two fixed single-line cells. */
-:is(.g-rcard, #g-hist-list .g-hcard) :is(.g-hcard-title, .g-hcard-sub, .g-hcard-source) { white-space: normal; overflow-wrap: anywhere; }
+/* Only names wrap in the sheets. Description/source and the strip's cells remain single-line ellipses. */
+:is(.g-rcard, #g-hist-list .g-hcard) .g-hcard-title { white-space: normal; overflow-wrap: anywhere; }
 .g-rcard-head { align-items: flex-start; }
 .g-rdepth { flex: 0 0 auto; min-width: 26px; padding: 0 7px; border: 1px solid rgba(154,195,255,.3); border-radius: 999px; background: rgba(154,195,255,.1);
   color: #c9d6ea; font-size: 12px; font-weight: 700; line-height: 18px; text-align: center; }
 .g-rdepth[data-depth="0"] { opacity: .55; font-weight: 600; }
 .g-rdepth[data-depth="2"] { background: rgba(154,195,255,.26); color: #fff; }
 .g-rdepth[data-depth="3"] { border-color: #9ac3ff; background: #3d6db3; color: #fff; }
-.g-rcard-at { color: var(--dim); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .g-rcard-note { color: #f0d39a; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .g-rcard-foot { display: flex; align-items: center; gap: 6px; min-width: 0; margin-top: 2px; }
-.g-rcard-when { flex: 1 1 auto; min-width: 0; color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-rcard-foot .g-hcard-source { flex: 1 1 0; min-width: 0; }
 .g-rcard-act { flex: 0 0 auto; min-height: 34px; padding: 2px 10px; font-size: 13px; }
 .g-rcard-x { min-width: 40px; color: var(--dim); }
 .g-rnote { display: grid; gap: 6px; cursor: auto; }
 .g-rnote-text { font-family: inherit; }
-.g-rnote-row { display: flex; gap: 6px; }
+.g-rnote-row { display: flex; flex-wrap: wrap; gap: 6px; }
 /* Maximized (glimpse.js toggleMaximized): the document fills View and only row 2 stays (‹ the current entry ›, its
    restore button); a render error still shows. */
 html[data-view-max="true"] :is(#g-hist-row, #g-roots, #g-ctl, #g-rows-box, #g-rows-split) { display: none !important; }
@@ -257,7 +260,7 @@ html[data-view-max="true"] #g-status:not(:has(> #g-error:not([hidden]))) { displ
   background: #171c26; box-shadow: 0 12px 40px rgba(0,0,0,.55); }
 .g-sheet-head { display: flex; align-items: center; gap: 8px; }
 .g-sheet-head h2 { flex: 1; min-width: 0; margin: 0; font-size: 17px; overflow-wrap: anywhere; }
-#g-hist-list, #g-pos-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: grid; align-content: start; gap: 8px; }
+#g-hist-list, #g-pos-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
 #g-hist-list .g-hcard { width: 100%; }
 #g-hist-list .g-hcard[aria-current="true"] { border-color: #9ac3ff; box-shadow: inset 3px 0 0 #9ac3ff; }
 #g-hist-list .g-hcard[data-ahead="true"] { opacity: .62; }

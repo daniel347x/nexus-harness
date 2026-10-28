@@ -232,6 +232,9 @@
       rt.textContent.startsWith('[ap:TURN31] 📋')&&rd.textContent.startsWith('Body of [ap:TURN31]')&&rs.textContent.includes('💬 Manager-Session-185')&&rs.textContent.includes('[ap:TURN31]')&&
       rt.getBoundingClientRect().top<rd.getBoundingClientRect().top&&rd.getBoundingClientRect().top<rs.getBoundingClientRect().top&&
       parseFloat(gw.getComputedStyle(rd).fontSize)<parseFloat(gw.getComputedStyle(rt).fontSize));
+    check('desktop Recent roots: card contains every child; description and source are single lines, source shares the action row',
+      [...recent.querySelectorAll('*')].every(n=>!n.getClientRects().length||inside(box(n),box(recent)))&&
+      gw.getComputedStyle(rd).whiteSpace==='nowrap'&&gw.getComputedStyle(rs).whiteSpace==='nowrap'&&rs.parentElement.classList.contains('g-rcard-foot'));
     hist.closeRoots();
     const bar=box(g('ctl-toggle')),strip=box(g('hist')),shown=()=>!g('ctl-body').hidden;
     check('the desktop layout: the history rows at the top, one thin Controls bar ('+Math.round(bar.height)+' px) under them, folded (a root from outside never opens it), then the document',

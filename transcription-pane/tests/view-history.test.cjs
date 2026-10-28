@@ -68,12 +68,23 @@ test('a card says how deep the digging went and when the root was last used',()=
   assert.equal(H.whenText(null,now),'');
 });
 
-test('names have a long 512-character middle ellipsis, preserving both ends and whole emoji',()=>{
+test('names have a 256-character middle ellipsis, preserving both ends and whole emoji',()=>{
   const text='FIRST '+ '😀'.repeat(600)+' LAST #tag',shown=H.middle(text);
-  assert.equal(Array.from(shown).length,512);
+  assert.equal(H.TITLE_MAX,256);assert.equal(H.DESC_MAX,256);
+  assert.equal(Array.from(shown).length,256);
   assert.ok(shown.startsWith('FIRST '));assert.ok(shown.endsWith(' LAST #tag'));
   assert.equal(shown.split('…').length,2);assert.doesNotMatch(shown,/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
   assert.equal(H.middle('  short  name  '),'short name');
+});
+
+test('middle cuts prefer nearby whole words, keep trailing AP-IDs/tags, and fall back for unbroken text',()=>{
+  const text='INFORMATIVE START '+Array.from({length:100},(_,i)=>'word'+i).join(' ')+' [ap:ABC123] #root-tag';
+  const shown=H.middle(text),edges=shown.split('…');
+  assert.ok(Array.from(shown).length<=256&&Array.from(shown).length>=206);
+  assert.match(edges[0],/^INFORMATIVE START (?:word\d+ ?)+$/);
+  assert.match(edges[1],/^word\d+(?: word\d+)* \[ap:ABC123\] #root-tag$/);
+  assert.equal(H.middle('a'.repeat(600)),'a'.repeat(128)+'…'+'a'.repeat(127));
+  assert.equal(H.middle('x'.repeat(256)),'x'.repeat(256));
 });
 
 test('description is the first meaningful note line, not provenance/fences/dividers or another rendered node',()=>{
@@ -83,7 +94,8 @@ test('description is the first meaningful note line, not provenance/fences/divid
   const held={markdown:'# Root name\n\nRoot description\n\n## Child name\n\nChild description',rows:[{name:'Root name'},{name:'Child name'}]};
   assert.equal(H.descriptionFrom(held),'Root description');
   held.markdown='# Root name\n\n## Child name\n\nChild description';assert.equal(H.descriptionFrom(held),'');
-  const long=H.descriptionLine('START '+'x'.repeat(1000)+' END');assert.equal(long.length,320);assert.ok(long.endsWith(' END'));assert.ok(long.includes('…'));
+  const long=H.descriptionLine('START '+'x'.repeat(1000)+' END');assert.equal(long.length,320,'metadata stays searchable at its existing bound');assert.ok(long.endsWith(' END'));assert.ok(long.includes('…'));
+  assert.ok(Array.from(H.middle(long,H.DESC_MAX)).length<=256,'the displayed copy is shorter');
 });
 
 test('other parcels offer their actual tags or symbols rather than the word Parcel',()=>{
