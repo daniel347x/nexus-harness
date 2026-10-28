@@ -294,7 +294,7 @@ def test_wait_forklift_is_the_re_arm(world, monkeypatch, doorbell):
     assert seen == [(FORK, {"doorbell": doorbell, "max_s": 60, "caller": CALLER, "keep_others": False,
                             "force": False})]
     for argv, match in ((["wait", FORK, "--doorbell", doorbell], "belongs to --forklift"),
-                        (["wait", "--forklift", "ses_abc"], "--forklift takes the forklift's own id")):
+                        (["wait", "--forklift", "not-a-session"], "--forklift takes the forklift's own id")):
         monkeypatch.setattr(sys, "argv", ["oc_seat.py", *argv])
         with pytest.raises(SystemExit, match=match):
             oc_seat.main()
@@ -310,15 +310,16 @@ def test_wait_passes_its_tail_to_claude_only(world, monkeypatch, extra, tail):
     assert calls == [(FORK, {"max_s": 540, "superseded": None, "tail": tail})]
 
 
-def test_wait_any_only_passes_an_explicit_tail_to_claude(world, monkeypatch):
+def test_wait_any_passes_an_explicit_tail_to_either_backend(world, monkeypatch):
     calls = []
     monkeypatch.setattr(oc_claude, "wait", lambda sid, **kw: (calls.append((sid, kw)), 0)[1])
     assert oc_seat.wait_any(FORK, 60) == 0
     assert oc_seat.wait_any(FORK, 60, tail=20000) == 0
     assert calls == [(FORK, {"max_s": 60, "superseded": None}),
                      (FORK, {"max_s": 60, "superseded": None, "tail": 20000})]
-    monkeypatch.setattr(oc_seat, "do_wait", lambda sid, max_s, superseded=None: 2)
-    assert oc_seat.wait_any("ses_sol", 60, tail=20000) == 2  # OpenCode's signature/output unchanged
+    monkeypatch.setattr(oc_seat, "do_wait", lambda sid, max_s, **kw: (calls.append((sid, kw)), 2)[1])
+    assert oc_seat.wait_any("ses_sol", 60, tail=20000) == 2
+    assert calls[-1] == ("ses_sol", {"superseded": None, "tail": 20000})
 
 
 @pytest.mark.parametrize("doorbell,quick,phase1", [(None, True, 0), (None, False, 0), ("program", True, 0),

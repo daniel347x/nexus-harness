@@ -154,13 +154,45 @@ Running mode cannot be combined with these selectors or detail/modal options. Sc
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
 A named program's compact view ends with its newest implementer telemetry rows (below).
 
+## Manager forks and forklifts
+
+A Manager on **any OpenCode model**, or on Claude Code, forks its own conversation in one call:
+
+```bash
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --fork-self --title "fix X"
+# A sub-session's stamp goes before quick:
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat --session 227-a quick --fork-self --forklift --title "build X"
+```
+
+Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `run_in_background: true`,
+`timeout: 3600000`). No socket, job file or copied session id: the fork's job is the conversation up to this call,
+including this turn's reading. It retains the native agent, model, thinking level and cache affinity;
+`--variant V` changes only the fork's level. A quick fork worker writes a result AP in the session Dock;
+`--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads.
+The call is its doorbell: worker completion or forklift launch/no-launch, with the final message printed.
+`--doorbell program` follows a quick program's Conductor to its first stop; `--doorbell none` rings nothing.
+Re-arm a forklift with `oc.sh seat wait --forklift ses_… --max 3000` (`cc-…` on Claude).
+Codes: 0 done/launch, 2 still running, 4 needs attention/no launch, 5 UNKNOWN, 9 handed over.
+
+OpenCode already sets `OPENCODE_SESSION_ID` on its shell tool. The script joins its native shell's kernel pid
+to this process tree and its `shellID` to the exact history tool call (title and forklift kind included).
+It waits for that background call's assistant step to settle, then uses OpenCode's own exclusive `before`
+boundary at the next message: no lost current-turn reads, no copied later Manager step, no source-history edits.
+An accidental foreground call copies the completed current-turn history before its still-running step and returns
+the ordinary manual re-arm warning; use background for the through-call snapshot and automatic bell.
+The Manager-only test, 55% context limit and 12-live-fork cap apply; a per-call receipt under
+`~/.local/state/opencode-companion/manager-forks/` prevents replay even if the native fork reply is lost.
+Claude's Max quota/seat guard stays on Claude launches; an OpenCode fork never requires a working Claude host.
+The older `--fork-from ses_… --socket "[ap:JOB]"` route remains for quick programs and manual boundary forks.
+Scripts and Workflowy instructions apply immediately; edited agent prompts activate at the next idle OpenCode restart.
+
 ## Manager doorbells
 
-`oc.sh doorbells` lists the calling Claude Manager's live background tasks and the forks,
+`oc.sh doorbells` lists the calling Manager's live background tasks and the forks,
 forklifts and top-level quick seats it started that are still running, plus programs its
 forklifts launched (both backends). Each start is **watched** or **unwatched**, with an exact
 re-arm command for the latter. Nothing is registered, stopped, sent or re-armed by listing.
-`--manager cc-…` selects another conversation, `--session NNN` a Manager-Session label,
+`--manager ses_…` or `--manager cc-…` selects another conversation, `--session NNN` (or `NNN-x`) a Manager-Session label,
 and `--all` every Manager. Fresh seats carry only that numeric provenance stamp, not an
 exact creating-conversation id; the output says so. Unknown task targets/liveness, queued
 inbox work and unavailable backend reads are explicit. A launch-only forklift bell does not watch its running program,

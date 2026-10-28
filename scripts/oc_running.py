@@ -27,7 +27,7 @@ WORKFLOWY_SECONDS = 2.5
 VERIFY_PROCESS_SECONDS = 3.5
 CONDUCTOR_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])-(\d{3})\b(?!\s*▸)", re.I)
 SEAT_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])(?:-\d{3})?\s*▸", re.I)
-MANAGER_RE = re.compile(r"^\s*Manager-Session-(\d+)\b", re.I)
+MANAGER_RE = re.compile(r"^\s*Manager-Session-(\d+(?:-[a-z])?)\b", re.I)
 MANAGER_AGENTS = ("manager", "manager-gpt")  # the primary agents a Manager conversation runs as
 
 # @beacon[
@@ -102,7 +102,7 @@ class Owner:
 #   id=oc-running@RunningOwners,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve program or Manager ownership from registry, metadata and native/helper links; never from directories or arbitrary socket handles.,
+#   comment=Resolve program or Manager ownership from registry, metadata and native/helper links; preserve Manager sub-session suffixes in labels and source-less provenance; never derive ownership from directories or arbitrary socket handles.,
 # ]
 class RunningOwners:
     def __init__(self, sessions, roots=None):
@@ -186,7 +186,7 @@ class RunningOwners:
                     source = self.owner(md["forked_from"], (*path, sid))
                     if source.kind == "manager":
                         result = Owner("manager", source.identity, "fork source")
-                if result.kind == "unknown" and re.fullmatch(r"\d+", str(md.get("manager_session") or "")):
+                if result.kind == "unknown" and re.fullmatch(r"\d+(?:-[a-z])?", str(md.get("manager_session") or "")):
                     result = Owner("manager-label", str(md["manager_session"]).zfill(3), "metadata stamp")
             if hint and result.kind == "program" and hint != result.identity:
                 problems.append("title/program conflict")
@@ -224,7 +224,8 @@ class RunningOwners:
     def label(self, owner):
         """The one shared program header: `Program|Group <handle> · <name> (<evidence>)` at 110 columns.
 
-        Running, recent and named views all render through this, and the evidence suffix never claims
+        Running, recent and named views all render through this, retaining Manager sub-session suffixes;
+        the evidence suffix never claims
         more than it has: registry verified · metadata ownership; name unverified · title-derived, unverified.
         """
         if owner.kind == "program":

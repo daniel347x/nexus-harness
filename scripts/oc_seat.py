@@ -11,7 +11,7 @@ r"""oc_seat.py — SEAT BASES and FORKS: many seats share one warm prompt cache 
              (its role, task, role manual, worker clauses, a helper handle) is in that socket's dispatch and prose. A
              lead seat and a helper are forked the same way; they differ only in which base and which socket.
 
-STATE OUTSIDE WORKFLOWY: exactly two things (listed on the package-manager page [ap:MCC7MG]):
+SNAPSHOT STATE OUTSIDE WORKFLOWY (listed on the package-manager page [ap:MCC7MG]):
   packages/seatbases.json   handle → parked session id, nothing else. Deleting it only makes the handles unknown.
   session metadata          the parked session: kind=warm, role, agent, model, variant, program, maps, skyview, seat_base,
                             conductor_sid/_n. A fork: kind (seat | helper), seat_base, warm_sid, program, socket,
@@ -48,7 +48,7 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                               and --map names every Project Map the fork cross-checks,
                                                               else the program's maps (--no-map omits them)
   quick   --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title T [--max 3000]
-                                                           → a CLAUDE Manager forks ITSELF with ONE background call:
+                                                           → a Manager on either runtime forks ITSELF with ONE background call:
                                                              no socket, no job text; its job is the conversation and its
                                                              result a local AP named first in its final message.
                                                              The call is its doorbell
@@ -69,7 +69,7 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              Session's waiter on the same target, which exits 9 HANDED OVER
                                                              (--keep-others: leave it); an earlier Manager is refused, 9
                                                              (--force: arm anyway). Every other caller: unchanged
-  wait    --forklift cc-… [--doorbell program] [--max 3000] → a forklift's doorbell (never forks): the fork's launch by
+  wait    --forklift SID [--doorbell program] [--max 3000] → a forklift's doorbell (never forks): the fork's launch by
                                                              default; with program, its quick program's one Conductor's
                                                              first stop; the one call's own codes (MANAGER FORKS)
   wait    --socket "[ap:JOB]" [--max 540] [--keep-others] [--force]
@@ -151,7 +151,14 @@ occupancy, else MISS. `dispatch --lead --pre-pass` labels a Claude lead seat a p
 (`fork --base cc-…`), and `resume` refuses it without `--extend`. A fork that ended before its first message is forked
 again by `resume`.
 
-MANAGER FORKS. A Claude Manager forks its own whole conversation (this turn's reading included, no cut, a full cache
+MANAGER FORKS. Either runtime's Manager uses the same socketless --fork-self call and doorbells. OpenCode's native
+shell exports OPENCODE_SESSION_ID; the public shell pid/process-tree and history shellID prove the exact title/kind
+call. Its background step settles before the script forks natively before the next message, so this turn's reads and
+the creating call are copied, not the next Manager step. Native agent/model/location/cache affinity are preserved;
+the in-lock cap and durable per-call receipt prevent burst over-admission and replay. An accidental foreground call
+copies completed history before its still-running step and prints a re-arm warning; background gives the through-call
+snapshot and automatic bell. No Claude host is needed for an OpenCode fork. The older --fork-from socket route stays.
+A Claude Manager forks its own whole conversation (this turn's reading included, no cut, a full cache
 hit) into a top-level quick fork worker: role worker in the Manager's cwd, its model and level (unless --variant), its stored system prompt
 and agent definitions. The Manager is found from the script's own environment (CC_CONTEXT_EXECUTION_ID, on its own
 host), never typed; its CC_CONTEXT_BINDING proves the call to the host.
@@ -1638,7 +1645,7 @@ def refuse_claude_fork(source: str) -> None:
                          "with the context written into the job.")
 
 
-# ------------------------------------------------------------------------------------ a Claude Manager forks itself
+# ------------------------------------------------------------------------------------ a Manager forks itself (either runtime)
 
 MANAGER_FORK_ROOM = 0.55
 """D4: --fork-self refuses once the Manager's previous completed call is past this share of its window. The fork
@@ -1681,14 +1688,25 @@ FORK_RESULT_TAIL = 20000
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The opening note of a Manager's socketless fork: preserves the FORK prefix and creating-call boundary; routes by PARALLEL PROGRAMS with fresh running/recent record pointers and git, reads related purpose/contracts when doubtful, and grants one recorded-steer exception. Quick forks report to a local AP; forklifts launch only when the route calls for it and report ROUTE after their identity. Quick rules replace socket clauses; five bell sentences unchanged.,
+#   comment=The shared opening doctrine of either runtime's socketless Manager fork: FORK prefix and creating-call boundary; fresh PARALLEL PROGRAMS routing and one recorded steer; result AP or one program launch and Board row. OpenCode substitutes its shell and Workflowy tool names; the default Claude text and five bell sentences stay unchanged.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
-                        title: str, tool_use_id: str, forklift: bool, bell: str) -> str:
-    """Two socketless opening notes with fresh record-pointer overlap routing and the same five bell sentences.
+                        title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude") -> str:
+    """Shared socketless opening notes with runtime tool spelling, routing and the same five bell sentences.
     No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
     and tool_use id. Quick results live in a local AP; a forklift prepares one launch or records its routing outcome.
     This note overrides the quick rules' socket clauses; the reader-keyed FORK prefix stays unchanged."""
+    def native(text: str) -> str:
+        if runtime != "opencode":
+            return text
+        return (text.replace("the Claude Manager conversation", "the OpenCode Manager conversation")
+                .replace("role worker, Claude Code", "role worker, OpenCode")
+                .replace("Leave the Agent and SendMessage tools unused", "Leave the `subagent` tool unused (never for program work)")
+                .replace("(Bash `timeout` 300000)", "(the `shell` tool, `timeout: 300000`)")
+                .replace("one `node.edit` search/replace", "one `workflowy_node` (`verb: edit`) search/replace")
+                + " Use the tools you actually have: `workflowy_node` (`verb: read`/`edit`) and `workflowy_anchor` "
+                  "(`verb: point.capture`, with `ap_id: auto`). Long waits use `shell` with `background: true`; "
+                  "the completion notification is the doorbell, never a native subagent for program work.")
     bell = {
         "done": "It runs on in the Manager's background as its doorbell on you: when you finish, it rings the Manager and prints your final message.",
         "launch": "It runs on in the Manager's background as its doorbell: when you finish, it rings the Manager and prints your final message, with your program's launch line if you launched one.",
@@ -1724,7 +1742,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             f"you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy may show that call as "
             "stopped, interrupted or answered with \"No response requested.\": that is your copy, not the Manager's. ")
     if not forklift:
-        return head + (
+        return native(head + (
             "Your job is what was asked for just before that call: Dan's request as the conversation up to and including "
             "that call states it, the Manager's own words about this fork included; if that call was one of several "
             f"made together, yours is the part titled \"{title}\", and only that. Anything in the conversation after "
@@ -1752,8 +1770,8 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "End with a short final message, under 20,000 characters: its first line is the result's AP-ID, then "
             "the clause's ROUTE line and one-sentence comparison, then "
             f"`Worker: {sid} · fork of Manager-Session-{session} ({manager})` and the outcome. "
-            "The doorbell prints that message; the Manager reads the Anchor Point and reports it to Dan.")
-    return head + (
+            "The doorbell prints that message; the Manager reads the Anchor Point and reports it to Dan."))
+    return native(head + (
         "You are now the Manager's FORKLIFT: a quick worker that prepares and launches, for the Manager, the one "
         "program asked for just before that call, as the conversation up to and including that call states it "
         "(Dan's request, his go and the decisions made with him, the Manager's own words about this forklift included); "
@@ -1803,7 +1821,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "program root, its job or Brief, the worker and Conductor ids, the launch line, whether the full program's "
         "Board row landed, every Anchor Point you created, minor issues and the choices you made, or the steer receipt, "
         "named wait event or question for Dan. STEERED, WAITING or ASK DAN with no launch rings exit 4 normally; "
-        "the Manager relays it in one line without redoing your reconnaissance.")
+        "the Manager relays it in one line without redoing your reconnaissance."))
 
 
 def fork_call_refusal(why: str, *, forklift: bool = False) -> SystemExit:
@@ -1951,7 +1969,11 @@ def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = Fa
 def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> list[dict]:
     """The Manager's busy forks, plus unsent starts within oc_claude.UNSENT_GRACE. Summary rows retain the input and
     launch fields; if either is absent, read state for this Manager's forks only (`rows`: already listed).
-    A definite unsent failure's exact-id marker releases its slot; accepted input overrides that marker."""
+    A definite unsent failure's exact-id marker releases its slot; accepted input overrides that marker.
+    Native OpenCode forks use their active/inbox/allocated-start facts, including the older socket route."""
+    if manager.startswith("ses_"):
+        from oc_manager_fork import live_forks
+        return live_forks(manager, rows)
     if rows is None:
         rows = host.call("list", summary=True) or []
     live, now = [], time.time()
@@ -1973,7 +1995,10 @@ def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> li
 
 
 def claimed_fork_calls(host) -> set:
-    """The tool_use ids that already made a fork (each one-call fork's `fork_call` label), from one host list."""
+    """The tool ids that already made a fork, from native metadata or the Claude host's labels."""
+    if host is None:
+        return {str(s["metadata"]["fork_call"]) for s in oc_sessions()
+                if (s.get("metadata") or {}).get("fork_call")}
     return {str(r["labels"]["fork_call"]) for r in host.call("list", summary=True) or []
             if isinstance(r, dict) and isinstance(r.get("labels"), dict) and r["labels"].get("fork_call")}
 
@@ -1982,11 +2007,11 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The only Manager fork path (oc_claude.start with fork_self_binding): self from its environment, role/title/kind call proof, room check, then in-lock live-fork count and one-fork-per-call claim before quota/cap. No Workflowy, stdin, socket or job; socket=None. Manager model and level unless --variant changes effort on the fork's launch line (cache kept). Titles and labels unchanged; Unit 2's opening note and chosen bell. Pre-announcement exit 5 names the allocated id to inspect; other refusals say Nothing started. Returns ManagerFork.,
+#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start; Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof and in-lock cap/claim before Max quota. No Workflowy, stdin, socket or job. Each inherits model and level unless --variant; the shared opening doctrine and existing doorbells serve both.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None) -> "ManagerFork":
-    """Fork the calling Claude Manager into a quick fork worker (or, `forklift`, a forklift), printed as soon as the
+    """Fork the calling Manager into a quick fork worker (or, `forklift`, a forklift), printed as soon as the
     host has registered it. The Manager is found from this process's own environment (CC_CONTEXT_EXECUTION_ID, set by
     the host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host
     that the call comes from inside it. Prove this title/kind call, check room, and pass the live-count/claim precheck
@@ -1996,11 +2021,16 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
     8 no usable host). A pre-announcement exit 5 names the allocated id to inspect, never claims Nothing started;
     other pre-announcement refusals keep that line. No retry or existence lookup."""
     env = os.environ if environ is None else environ
+    if env.get("OPENCODE_SESSION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or
+                                          oc_doorbell.nearest_runtime(env) == "opencode"):
+        from oc_manager_fork import start
+        return start(title=title, forklift=forklift, doorbell=doorbell, variant=variant, environ=env,
+                     seat=sys.modules[__name__])
     me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
     if not me or not binding:
-        raise SystemExit("❌ --fork-self runs only inside a Claude Code Manager's own turn (this process has no "
-                         "CC_CONTEXT_EXECUTION_ID). An OpenCode Manager forks itself with --fork-from ses_…; anyone "
-                         "else starts a fresh quick worker (--agent quick-…). Nothing started.")
+        raise SystemExit("❌ --fork-self runs only inside a Claude Code Manager's own turn or an OpenCode Manager's "
+                         "own shell (no native calling-session environment). Anyone else starts a fresh quick worker "
+                         "(--agent quick-…). Nothing started.")
     try:
         host = oc_claude.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None)   # the host that owns this conversation
         if not oc_claude.host_manager_forks(host):
@@ -2280,7 +2310,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh workers/helpers and OpenCode forks unchanged. --fork-self is one socketless call (--title, --forklift, --doorbell none|launch|program, --max, optional --variant), no stdin or Workflowy client; retired --socket form teaches the one call and fresh-Manager prompt, other seat flags refused. start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own bell (fork_doorbell or forklift_wait).,
+#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant. No stdin or Workflowy client. start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own shared fork_doorbell or forklift_wait.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -2717,14 +2747,15 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat wait ses_…`: poll to idle (0) · 2 still running · 5 UNKNOWN when the server cannot be read at --max (never done) · 1 the session is gone · 9 a Manager's doorbell handed over · reports the payload proxy's 429 backoff while busy and the APIError a seat ended on · new turns and cost (copied history excluded) · cache HIT/MISS of the first turn vs the parked prefix.,
+#   comment=`oc_seat wait ses_…`: poll to idle (0), 2 running, 5 UNKNOWN, 1 gone, 9 handed over; Manager forks also 4 on failure. New turns/cost exclude copied history, parked cache and proxy backoff retained; explicit tail supports the same 20000-character fork bells as Claude.,
 # ]
-def do_wait(sid: str, max_s: int, after: int = 0, superseded=None) -> int:
+def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
     `after` own turns, so only the follow-up's turns and cost are reported, and the fork cache check is not repeated.
     While busy, prints the proxy's retry state whenever it changes (a seat in 429 backoff is not hung). The exit codes
     are the Claude wait's where they mean the same: a server that cannot be read is UNKNOWN (5 at --max, observed
-    again until then: a restarting server comes back), never "still running"; `superseded` as in oc_claude.wait."""
+    again until then: a restarting server comes back), never "still running"; `superseded` as in oc_claude.wait.
+    `tail` is the result budget on either runtime; Manager forks signal failed/interrupted work with exit 4."""
     t0 = time.time()
     time.sleep(3)
     seen, said = None, None
@@ -2788,7 +2819,9 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None) -> int:
     final = msg_text(asst[-1]).strip() if asst else ""
     if final:
         print("-" * 96)
-        print(final[-1500:])
+        print(final[-tail:])
+    if meta.get("fork_source") == "manager" and (api_err or outcome_of(msgs) in ("failed", "interrupted")):
+        return oc_backend.EXIT_ATTENTION
     return 0
 
 
@@ -2796,14 +2829,14 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None) -> int:
 #   id=oc-seat@wait_any,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One wait for either backend: a cc- id → oc_claude.wait (0 done · 2 running · 4 needs attention · 5 UNKNOWN, never done), passing tail only when specified (fork bells: 20000; other callers keep its 1500 default); anything else → OpenCode do_wait unchanged.,
+#   comment=One wait for either backend: Claude wait or OpenCode do_wait with the same optional result tail (fork bells 20000, ordinary waits 1500), handover and backend outcome codes.,
 # ]
 def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None) -> int:
-    """Wait on either backend. An explicit tail goes only to oc_claude.wait; omitted keeps its own default."""
+    """Wait on either backend; an explicit tail overrides either waiter's ordinary 1500 default."""
     if oc_backend.is_claude_handle(sid):
         with claude_hints():
             return oc_claude.wait(sid, max_s=max_s, superseded=superseded, **({"tail": tail} if tail is not None else {}))
-    return do_wait(sid, max_s, superseded=superseded)
+    return do_wait(sid, max_s, superseded=superseded, **({"tail": tail} if tail is not None else {}))
 
 
 def _ring_on(target: str, caller, *, keep_others: bool = False, force: bool = False):
@@ -2836,16 +2869,25 @@ def fork_doorbell(fork: str, *, max_s: int, caller) -> int:
 #   id=oc-seat@launched_conductors,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Conductors a forklift launched, found only by their immutable `launched_by` = the forklift's id (never a registry, registry_n or a successor): Claude host `list` rows whose role or labels.kind is conductor, ignited once their host `state` carries last_input_uuid; OpenCode sessions whose metadata says kind conductor and launched_by, ignited once a user message is in the history or inbox. Both backends are read (one Claude and one Sol Conductor count as two); an unreadable OpenCode is reported, not guessed.,
+#   comment=Find a forklift's Conductors only by launched_by: Claude role/labels and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; an unavailable Claude host does not disable an OpenCode forklift, with missing backend evidence reported.,
 # ]
 def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None]:
     """The Conductors whose `launched_by` names `fork` → ([{id, backend, root, quick, ignited}], why OpenCode could not
-    be read, or None). A record counts as ignited once an input was sent to it (Claude: its host `state` carries
+    be read, or None). A native OpenCode forklift also tolerates an unavailable Claude host, reporting it.
+    A record counts as ignited once an input was sent to it (Claude: its host `state` carries
     last_input_uuid; OpenCode: a user message in its history or inbox); one that never was is a launch that failed
     after its record existed. Reads no registry."""
-    host = host or oc_claude.connect(require_seats=False)
     found = []
-    for r in host.call("list", summary=True) or []:
+    claude_unknown = None
+    try:
+        host = host or oc_claude.connect(require_seats=False)
+        records = host.call("list", summary=True) or []
+    except oc_backend.SeatError as e:
+        if not fork.startswith("ses_"):
+            raise
+        records = []
+        claude_unknown = "Claude host unavailable: " + str(e).splitlines()[0][:160]
+    for r in records:
         labels = r.get("labels") if isinstance(r, dict) and isinstance(r.get("labels"), dict) else {}
         if labels.get("launched_by") != fork or "conductor" not in (r.get("role"), labels.get("kind")):
             continue
@@ -2864,14 +2906,14 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
                           "quick": bool(md.get("quick_program")), "ignited": ignited})
     except Exception as e:  # noqa: BLE001 — unreachable, timed out, refused: a Sol Conductor cannot be ruled out
         return found, (str(e).splitlines()[0][:160] if str(e) else type(e).__name__)
-    return found, None
+    return found, claude_unknown
 
 
 # @beacon[
 #   id=oc-seat@forklift_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A forklift's socketless doorbell: phase 1 waits on the fork under its Bell, printing the final message up to 20000 characters; 2/5 print the exact re-arm and any ignited Conductor's own re-arm. After each launched_conductors lookup re-check handover (9) before announcing anything. None, multiple, never-ignited or unreadable OpenCode → 4 pointing at the final message; one → launched, exit 0 by default. Only --doorbell program on a quick program moves to the Conductor's own Bell, waiting with the remaining budget and 20000 tail; a full program rings at launch only. Both Bells disarm in finally; never a registry or successor.,
+#   comment=Either runtime's forklift doorbell: wait under its Bell with 20000-character final output; 2/5 print exact rearm, recheck handover after every launch lookup. No or multiple ignited Conductors → 4; one → launched, 0. Missing backend evidence names the correct backend; an OpenCode forklift still works without Claude. Program mode moves to the quick Conductor's own Bell with remaining budget, full programs ring only at launch; no registry or successor.,
 # ]
 def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                   keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic) -> int:
@@ -2932,8 +2974,10 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                 print(f"🚜 forklift {fork} ended; its Conductor {', '.join(c['id'] for c in never)} was created but "
                       f"never ignited: {where}", flush=True)
             elif opencode_unknown:
-                print(f"🚜 forklift {fork} ended: could not check OpenCode for a Sol Conductor ({opencode_unknown}): "
-                      f"{where}", flush=True)
+                missing = ("could not check the Claude host for a Conductor" if
+                           opencode_unknown.startswith("Claude host unavailable:") else
+                           "could not check OpenCode for a Sol Conductor")
+                print(f"🚜 forklift {fork} ended: {missing} ({opencode_unknown}): {where}", flush=True)
             else:
                 print(f"🚜 forklift {fork} ended without a running Conductor: {where}", flush=True)
             return oc_backend.EXIT_ATTENTION
@@ -2941,8 +2985,11 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
         for c in never:
             print(f"   ⚠️ also created by this forklift but never ignited: {c['id']} · {c['root']}", flush=True)
         if opencode_unknown:
-            print(f"   (OpenCode could not be read ({opencode_unknown}): a second, Sol Conductor is not ruled out)",
-                  flush=True)
+            if opencode_unknown.startswith("Claude host unavailable:"):
+                print(f"   ({opencode_unknown}: a second, Claude Conductor is not ruled out)", flush=True)
+            else:
+                print(f"   (OpenCode could not be read ({opencode_unknown}): a second, Sol Conductor is not ruled out)",
+                      flush=True)
         cid = conductor["id"]
         print(f"🚀 launched: {cid} · {conductor['root']} · {'quick' if conductor['quick'] else 'full'}",
               flush=True)
@@ -2975,20 +3022,20 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat wait SID | --socket "[ap:JOB]" | --forklift cc-… [--doorbell launch|program] [--max] [--tail N] [--keep-others] [--force]`: one doorbell for either backend/socket, or the forklift's launch (default) / quick-Conductor stop (program); never forks. tail goes only to Claude wait (default 1500; forklift bells use 20000). Manager callers register the same target as the printed re-arm, closing earlier Managers' waiters, refusing (9) under a newer claim and exiting 9 on handover; others wait unregistered.,
+#   comment=`oc_seat wait SID | --socket | --forklift SID`: same doorbells for both runtimes, launch or quick-Conductor stop; never forks. Tail on either backend defaults 1500, fork bells 20000. Manager waiters retain handover/claim semantics and exact rearm targets; ordinary callers wait unregistered.,
 # ]
 def cmd_wait(a) -> int:
-    """Re-arm a session/socket bell, or a forklift's launch/program bell without forking. --tail goes only to Claude
-    waits (default 1500); forklift_wait owns its two Bells and uses the full fork-result tail."""
+    """Re-arm either runtime's session/socket/forklift bell. --tail applies to either backend;
+    forklift_wait owns its two Bells and uses the full fork-result tail."""
     if bool(a.sid) == bool(a.socket):
         raise SystemExit("❌ wait takes one target: a session id (ses_… or cc-…) or --socket \"[ap:JOB]\""
                          + (", not both" if a.sid else ""))
     forklift = getattr(a, "forklift", False)
     if getattr(a, "doorbell", None) and not forklift:
-        raise SystemExit("❌ --doorbell launch|program belongs to --forklift (`wait --forklift cc-… "
+        raise SystemExit("❌ --doorbell launch|program belongs to --forklift (`wait --forklift SID "
                          "[--doorbell program]`)")
-    if forklift and not (a.sid and oc_backend.is_claude_handle(a.sid)):
-        raise SystemExit("❌ --forklift takes the forklift's own id: `wait --forklift cc-… [--doorbell program] "
+    if forklift and not (a.sid and (oc_backend.is_claude_handle(a.sid) or a.sid.startswith("ses_"))):
+        raise SystemExit("❌ --forklift takes the forklift's own id: `wait --forklift ses_…|cc-… [--doorbell program] "
                          "--max 3000`")
     claude = bool(a.sid) and oc_backend.is_claude_handle(a.sid)
     sid = None if a.socket else a.sid if claude else resolve_sid(a.sid)
@@ -2996,7 +3043,7 @@ def cmd_wait(a) -> int:
     if note:
         print(note, flush=True)
     if forklift:
-        return forklift_wait(oc_claude.exact_id(sid), doorbell=a.doorbell, max_s=a.max, caller=caller,
+        return forklift_wait(oc_claude.exact_id(sid) if claude else sid, doorbell=a.doorbell, max_s=a.max, caller=caller,
                              keep_others=a.keep_others, force=a.force)
     bell = None
     if caller:
@@ -3013,7 +3060,7 @@ def cmd_wait(a) -> int:
             with claude_hints():
                 return oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None,
                                       tail=getattr(a, "tail", 1500))
-        return do_wait(sid, a.max, superseded=bell.handed_over if bell else None)
+        return do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=getattr(a, "tail", 1500))
     finally:
         if bell:
             bell.disarm()
@@ -3374,15 +3421,15 @@ def main() -> int:
     f.set_defaults(fn=cmd_fork)
     q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
-                       "worker (a quick program's fork route [ap:XUWU84], or an OpenCode Manager forking itself); with "
-                       "--fork-self: a Claude Manager forking itself")
+                       "worker (a quick program's socket route [ap:XUWU84]); with "
+                       "--fork-self: either runtime's Manager forking itself")
     q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · quick-ds41-flash on OpenCode; "
                    "quick-opus55-‹level› · quick-fable51-‹level› (medium|high|xhigh|max) on Claude Code, Dan's Max subscription); "
                    "required unless "
                    "--fork-from")
     q.add_argument("--socket", help="the socket whose note holds this worker's prompt (required except with "
                    "--fork-self, which refuses it: a Manager fork has no socket)")
-    q.add_argument("--fork-self", action="store_true", help="a CLAUDE Manager forks itself: its whole conversation, "
+    q.add_argument("--fork-self", action="store_true", help="a Manager on either runtime forks itself: its whole conversation, "
                    "model and level (no id: the script finds the Manager from its own environment). ONE background "
                    "call with --title (no job text, no stdin, no socket): its job is the conversation and its result "
                    "its final message; the call is its doorbell")
@@ -3458,8 +3505,8 @@ def main() -> int:
                    "forks: the re-arm of a forklift's doorbell")
     w.add_argument("--doorbell", choices=("launch", "program"), help="with --forklift: launch (default), or program "
                    "for a quick program's one Conductor's first stop (a full program still rings at launch)")
-    w.add_argument("--tail", type=int, default=1500, help="Claude final-message characters (default 1500; a quick fork "
-                   "worker's re-arm uses 20000); OpenCode ignores it, --forklift always uses 20000")
+    w.add_argument("--tail", type=int, default=1500, help="Final-message characters (default 1500; a quick fork "
+                    "worker's re-arm uses 20000); applies to either backend, --forklift always uses 20000")
     w.set_defaults(fn=cmd_wait)
     i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, last words); "
                        "use instead of raw curl on /api/session/…")
