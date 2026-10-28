@@ -106,6 +106,8 @@ button:disabled { opacity: .5; cursor: default; }
    drops down over the conversation, so nothing below it moves. */
 #m-chat > .m-bar { position: relative; }
 /* ⤒ First, just left of ＋: the desktop's ⤒ First (the conversation's opening page). */
+#m-thinking-mode { flex: 0 0 34px; height: 34px; padding: 0; border-radius: 9px; font-size: 18px; line-height: 1; color: var(--dim); }
+#m-thinking-mode[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
 #m-first { flex: 0 0 auto; width: 38px; height: 34px; padding: 0; border-radius: 9px; font-size: 19px; line-height: 1; color: var(--dim); }
 #m-first[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
 #m-new { flex: 0 0 auto; width: 38px; height: 34px; padding: 0; display: grid; place-items: center; border-radius: 9px;

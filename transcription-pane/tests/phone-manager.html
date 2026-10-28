@@ -249,8 +249,8 @@
     check('cold without key completes Manager pagination newest first, no workers/history ['+el('managers').textContent+'; '+el('list-status').textContent+'; '+phoneFixture.errors.join('; ')+']',el('managers').children.length===2&&el('managers').children[0].textContent.includes('Newest Manager')&&
       !el('managers').textContent.includes('Not a Manager')&&!el('managers').textContent.includes('Native history')&&!phoneFixture.store.has('refine_openrouter_api_key'));
     el('managers').children[0].click();await until(()=>el('messages').querySelector('table'));
-    check('one tap renders real Markdown/table with tools/thinking collapsed, no task/result duplication',el('messages').querySelector('strong')&&el('messages').querySelector('table')&&
-      el('messages').querySelector('.m-tool')&&!el('messages').querySelector('.m-tool').open&&!el('messages').querySelector('.m-thinking').open&&
+    check('one tap renders real Markdown/table with tools collapsed and current-round thinking open, no task/result duplication',el('messages').querySelector('strong')&&el('messages').querySelector('table')&&
+      el('messages').querySelector('.m-tool')&&!el('messages').querySelector('.m-tool').open&&el('messages').querySelector('.m-thinking').open&&
       !/TASK_SECRET|RESULT_SECRET/.test(el('messages').textContent)&&!el('messages').querySelector('script')&&phoneFixture.toolReads.length===0);
     const mixed=[...el('messages').querySelectorAll('article')].find(n=>n.textContent.includes('Manager prose'));
     record('mixed assistant prose remains separate from its compact shared tool preview',mixed?.querySelector('strong')?.textContent==='Manager prose'&&
@@ -295,6 +295,8 @@
     phoneFixture.toolTimes={time:1792008603};refreshTool(tool);await until(()=>st(tool).state==='stored'&&!st(tool).when.includes('took'));
     check('no result time stored: the date and time alone, no duration',st(tool).when==='2026-10-14 16:10:03 ET');
     phoneFixture.toolTimes=null;refreshTool(tool);await until(()=>st(tool).state==='stored'&&st(tool).when==='');
+    thinking.querySelector('summary').click();await api.readChat();
+    check('a hand collapse of current-round thinking survives polling',!thinking.open);
     thinking.querySelector('summary').click();check('thinking expands safe stored summary text, never markup',thinking.open&&thinking.querySelector('pre').textContent.includes('THINKING_SECRET')&&!thinking.querySelector('script'));
     const reads=phoneFixture.toolReads.length;await api.readChat();
     check('unchanged polling retains disclosures and does not refetch settled tools',tool.open&&thinking.open&&phoneFixture.toolReads.length===reads);

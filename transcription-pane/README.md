@@ -2659,8 +2659,17 @@ selection defers a repaint until it ends. Its status line is the call's state as
 then the call's date and time and, when stored, how long it took, exactly as the desktop inspector does
 (`✅ 2026-10-18 23:52:07 ET · took 1m 23s`). A live call's view rereads about once a second and its emoji flips
 📖 ↔ ⏳ while the time beside it stays, so the line never rewraps and the panes under it never jump.
-**Refresh** rereads the call; an open live call updates until settled; closing it stops reads. Thinking summaries with stored text are quiet, collapsed
-**Thinking** disclosures; blocks with no stored text are not shown. Each message shows its time
+**Refresh** rereads the call; an open live call updates until settled; closing it stops reads. Thinking summaries with stored text are quiet
+**Thinking** disclosures; blocks with no stored text are not shown. **🧠**, beside ⤒ First in the chat's chip row,
+switches between **current round** (lit, ON by default) and **keep open** (OFF), saved per device.
+A round runs from your message through every assistant/tool step and the final answer, until your next message.
+Current round opens all its thinking, streaming or finished, and folds all earlier rounds when your next message appears.
+You can open or close any block; those hand choices last until the next round. Keep open starts every block expanded,
+never folds it automatically, and remembers your hand collapses across updates, row re-creation and ⤒ First / ↓ Latest.
+Both modes retain choices while this conversation is open (including same-conversation reconnects); another conversation
+or a page reload starts fresh. Switching modes reapplies its defaults. Paging back keeps the newest known round boundary,
+so earlier history does not reopen itself. The rule is shared by Manager chats and viewed sessions on both backends.
+This browser-only change activates with a `/m` reload, no server restart. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to
 the newest message, and is offered only while every part of the last item (message, thinking or
 tool call) is off screen. It also says whether anything below is **new**: a row counts as seen once
@@ -3127,7 +3136,11 @@ read-only (their readers and role labels, tool bodies from each backend's tool-r
 ↓ Latest, a refused other-execution page, the resync after re-issued handles, a message from anywhere
 else ignored; a Claude Write's and an OpenCode multi-file patch's Diff, an OpenCode write's label), while the Manager's draft, selection and Send stay untouched until its chip brings it back; a handle tapped in Chat
 and one opened from the Programs frame open the View tab (first load by `?handle=`, a loading or loaded View page asked to render it).
-`phone-paging.html` loads the actual `/m` page against a positional reader (a 450-row conversation, ≤100-row pages, deltas):
+`phone-thinking.html` uses the actual `/m` page with inert Claude/OpenCode readers and real phone device metrics
+(`run_phone_device_browser.cjs`): default current-round expansion, every assistant/tool/final block, streaming and
+hand collapses, folding prior rounds on the next user message, First/Latest and same-conversation resync, keep-open
+memory across repaint and re-created disclosures/rows, conversation isolation, saved mode after reload, paused anchors
+and Following at the end. `phone-paging.html` loads the actual `/m` page against a positional reader (a 450-row conversation, ≤100-row pages, deltas):
 the cold tail; a scroll the page made itself reading nothing; a touch near the top reading the 100 rows above, the row being
 read kept in place; pushing on to the very first message with every row on screen and nothing read past it; a live row
 arriving meanwhile (earlier pages kept, the badge new); ↓ Latest letting them go and scrolling up reading them again; a

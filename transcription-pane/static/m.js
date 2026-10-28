@@ -3,7 +3,7 @@
 const phoneManager = (() => {
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
-  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names'};
+  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const OC_SID = /^ses_[A-Za-z0-9]{8,64}$/;
   // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
@@ -459,6 +459,7 @@ const phoneManager = (() => {
   }
   function mainScope(row) { return (row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef; }
   function clearConversation() {
+    if (shown()) thinkingMemory(shown()); // same-conversation paging/resync keeps choices; another conversation starts fresh
     state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); sweepDiffs(); notice('Loading recent messages…',false,'read-status'); paintDamaged();
   }
   // @beacon[
@@ -1188,15 +1189,72 @@ const phoneManager = (() => {
     finally {state.ocActivityBusy=false;state.ocActivityNext=Date.now()+2000;
       if((v && state.viewing===v) || (!v && backendOf(state.target) === 'opencode' && state.target.sessionId === sid)) { refreshToolRunning(); renderState(); }}
   }
-  // Thinking summaries Dan can open; blocks with no stored text stay out of the way.
-  function thinkingViews(row, event) {
+  function currentRoundThinking() { return setting(KEYS.thinkingRound,'true') !== 'false'; }
+  // One shown conversation's disclosure memory, outside its disposable chat/rows. Stable identities survive fresh
+  // server handles, First/Latest and row eviction; changing conversations (or reloading the page) forgets it.
+  function thinkingMemory(chat) {
+    const v=chat.viewer ? state.viewing : null;
+    const conversation=JSON.stringify([chat.reader.backend,chat.executionId || v?.uuid || chat.key || chat.sessionRef,v?.agentId || null]);
+    if (state.thinkingMemory?.conversation !== conversation)
+      state.thinkingMemory={conversation,latestUser:null,choices:new Map()};
+    return state.thinkingMemory;
+  }
+  function thinkingButton() {
+    const button=$('thinking-mode'), on=currentRoundThinking();
+    button.setAttribute('aria-pressed',String(on));
+    button.title=on ? 'Thinking: current round (ON). Opens this round and folds earlier rounds. Tap for keep open (OFF).' :
+      'Thinking: keep open (OFF). Opens every block; your collapses stay. Tap for current round (ON).';
+    button.setAttribute('aria-label',button.title);
+  }
+  // @beacon[
+  //   id=opc-pane@phoneThinkingMode,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone thinking disclosures: default current-round opens every block after the newest known user message and folds older rounds; a new user message expires hand choices only in this mode. Keep-open defaults every block open and retains hand collapses. Conversation/row/block memory survives First/Latest and fresh rows; mode changes deliberately reapply defaults, never fetch or change events.,
+  // ]
+  function applyThinkingMode(chat, ordered) {
+    const memory=thinkingMemory(chat), current=currentRoundThinking();
+    const user=ordered.findLast(row=>row.event.kind === 'user');
+    if (user && (memory.latestUser === null || user.event.seq > memory.latestUser)) {
+      // Keep the newest known boundary even when paging back to an earlier window. A tool-result carrier has no
+      // prose row and cannot start a round. Every assistant step, tool and final answer after this user belongs to it.
+      if (current) memory.choices.clear();
+      memory.latestUser=user.event.seq;
+    }
+    for (const row of ordered) for (const block of row.thinking.values()) {
+      const open=memory.choices.get(block.key) ?? (!current || memory.latestUser === null || row.event.seq > memory.latestUser);
+      if (block.node.open !== open) block.node.open=open;
+    }
+  }
+  function toggleThinkingMode() {
+    const chat=shown(), follow=state.follow, anchor=readingAnchor();
+    saveSetting(KEYS.thinkingRound,currentRoundThinking() ? 'false' : 'true'); thinkingButton();
+    if (!chat) return;
+    thinkingMemory(chat).choices.clear();
+    applyThinkingMode(chat,[...chat.rows.values()].sort((a,b)=>a.event.seq-b.event.seq));
+    if (follow) $('conversation').scrollTop=$('conversation').scrollHeight; else keepAnchor(anchor);
+    offerLatest(chat);
+  }
+  // Thinking summaries, keyed independently of their DOM nodes; blocks with no stored text stay out of the way.
+  function thinkingViews(chat, row, event) {
     const blocks=new Map();
     for (const data of event.thinking || []) {
       if (data.availability !== 'stored' || typeof data.text !== 'string' || !data.text) continue;
       let block=row.thinking.get(data.blockIndex);
       if (!block) {
         const node=element('details',undefined,'m-thinking'), summary=element('summary'), body=element('pre');
-        node.append(summary,body); block={node,summary,body};
+        const key=JSON.stringify([thinkingMemory(chat).conversation,row.key,data.blockIndex]);
+        node.append(summary,body); block={node,summary,body,key};
+        // Own the native summary's activation (keyboard Enter/Space also clicks it), so the anchor is captured
+        // BEFORE layout changes. No asynchronous toggle event can mistake an automatic fold for a hand choice.
+        summary.addEventListener('click',event=>{
+          event.preventDefault();
+          if (shown() !== chat) return;
+          const follow=state.follow, anchor=readingAnchor(), open=!node.open;
+          thinkingMemory(chat).choices.set(key,open); node.open=open;
+          if (follow) $('conversation').scrollTop=$('conversation').scrollHeight; else keepAnchor(anchor);
+          offerLatest(chat);
+        });
       }
       text(block.summary,'Thinking'+(data.streaming ? ' · streaming' : ''));
       text(block.body,data.text);
@@ -1240,7 +1298,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneClassify,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop's turn roles on the phone (same rule as sessions.js classify): your messages green, a final answer (prose with no tool call after it before your next message) red, prose inside a working round dim orange, tool records blue bars, thinking-only records quiet. Labels name the speaker: Manager, or a viewed session's role (Conductor, Quick worker, Helper, OpenCode …; a subagent's prompt reads Prompt).,
+  //   comment=The desktop's turn roles on the phone: your messages green, final answers red, mid-round prose dim orange, tool records blue and thinking-only records quiet; labels name the actual speaker. Applies the phone's current-round/keep-open thinking rule over the same ordered conversation rows.,
   // ]
   function classify(ordered, chat) {
     const who=chat.label || 'Manager', you=chat.you || 'You';
@@ -1256,6 +1314,7 @@ const phoneManager = (() => {
       text(row.role,kind === 'm-user' ? you : event.partial ? who+' · writing…' : who);
       row.head.hidden=!['m-user','m-final','m-mid'].includes(kind);
     }
+    applyThinkingMode(chat,ordered);
   }
   // Answers the rows it created or repainted, for the seen tracker (trackRows).
   function applyEvents(chat, events, summaries=[]) {
@@ -1278,7 +1337,7 @@ const phoneManager = (() => {
         row.text=event.text; row.partial=!!event.partial;
       }
       text(row.time,clockTime(event.time));
-      toolViews(chat,row,event); thinkingViews(row,event);
+      toolViews(chat,row,event); thinkingViews(chat,row,event);
       place(row.node,[row.head,...[...row.thinking.values()].map(b=>b.node),row.body,...[...row.calls.values()].map(c=>c.node)]);
       touched.add(row);
     }
@@ -1488,7 +1547,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows, disclosures and paused scroll; a slow or failed read keeps the messages on screen with a quiet catching-up line, and a resync's kept messages give way only to its fresh first page, while First reads one opening page (phonePage loads the pages on either side of the window as Dan scrolls); a page's rowsUnreadable witness adds its own quiet damaged-rows line beside that one (an ordinary page or an old host clears it, a failed read keeps it, a conversation switch drops it); it keeps the window's positions (top/hi), and while Dan reads above the newest the tail's trim holds still. OpenCode pages carry timestamped busy and all current calls for the independent running strip; failures stop running claims. Manager context still feeds Context, a viewed Claude session keeps its live state for its halt banner, and reading never changes Send targeting.,
+  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows and disclosure choices, anchoring the paused row even when earlier thinking folds; Following stays at the end. Slow/failed reads keep messages with a quiet catching-up line; resync swaps only after a fresh page. First and positional paging keep the window reachable, rowsUnreadable adds only its own quiet note, OpenCode carries fresh running-call evidence, and reading never changes Send targeting.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -1529,7 +1588,7 @@ const phoneManager = (() => {
       if (chat.reader.backend !== 'opencode') chat.targetRef=typeof data.targetRef === 'string' && data.targetRef ? data.targetRef : null; // Read Aloud's context path
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
       chat.tailChain=fromTail && !!chat.next;
-      const scroll=$('conversation'), top=scroll.scrollTop;
+      const scroll=$('conversation'), top=scroll.scrollTop, anchor=!state.follow && !chat.start ? readingAnchor() : null;
       const positions=data.events.map(e=>e.seq).filter(Number.isSafeInteger);
       if (positions.length) { chat.top=Math.min(chat.top ?? Infinity,...positions); chat.hi=Math.max(chat.hi ?? -1,...positions); }
       // Read above the newest, the window holds still: the tail's trim waits until Dan follows it again (followCheck).
@@ -1546,7 +1605,7 @@ const phoneManager = (() => {
         !(chat.lo === null && !data.hasMore && data.status === 'complete');
       // The opening page is read once; an index still being built is read again on the next poll.
       chat.loaded=!chat.start || chat.rows.size > 0 || data.status !== 'indexing';
-      if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight; else scroll.scrollTop=top;
+      if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight; else { scroll.scrollTop=top; keepAnchor(anchor); }
       const arrived=trackRows(touched,fromTail && !state.follow);
       offerLatest(chat);
       if (arrived && $('latest').dataset.unseen) opcSeenLatest.pulseBadge($('latest'));
@@ -3977,7 +4036,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the compact phone/content-sized tablet draft (refit on the layout media-query change), wires the one row below it (Refine setup · Last original with its Copy), selects pasted passages and wires Refine, After --- (Refine after the last --- line) and Send (the row acting on a touch's lift, wireTapOnLift) plus the ⋯ menu (Paste; no-confirm Interrupt of the selected Manager's current turn; What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes; Strip diagnostics, also on from ?thumbdebug=1; Status messages opens the shared toast log), ⤒ First, the conversation's paging at either end of what is loaded on Dan's own scrolling (edgePage → phonePage), ＋ New Manager, the press-and-hold model/thinking sheet (pending settings and Interrupt receipts restored), Latest, the Chat/Programs/Context/View views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments; View, the NEXUS document page /glimpse.html in a lazy same-origin frame that follows the ☀) and independent keyboard-aware maximize controls with the combined view's keyboard shell and thumb strip; the ☀ outdoor glare mode (glare.js) wires itself, and a following conversation stays at its newest message when it changes the text size. It also wires the ＋ New Manager runtime switch and OpenCode catalog, the explicit no-context Refine choice, the OpenCode tune select/variants, and restores a lost launch's same session.,
+  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/Send, the ⋯ menu, First/Latest and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4077,6 +4136,7 @@ const phoneManager = (() => {
     document.addEventListener('selectionchange',()=>eachTool(call=>{if (call.deferred) paintTool(call);}));
     $('latest').addEventListener('click',phoneLatest);
     $('first').addEventListener('click',()=>void phoneFirst());
+    thinkingButton(); $('thinking-mode').addEventListener('click',toggleThinkingMode);
     // Only the Programs view (the same-origin sidebar frame) opens a session here.
     window.addEventListener('message',event=>{
       if (event.source !== $('programs-frame').contentWindow || event.origin !== window.origin) return;
