@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Permanent, reduced Claude/OpenCode history. Run through ``oc.sh history``.
 
-Sources are read-only. This module alone writes the history archive; the pane
+Archiving sources are read-only; the explicit prune executor alone removes
+verified live copies. This module alone writes the history archive; the pane
 does not import it. A session, its body and its unit are committed together.
 There are deliberately no locks outside SQLite, retries, retention limits or
-source caches. ``junk`` asks the host to remove only its empty-sid row residue;
-it never deletes a conversation or decides trim eligibility.
+source caches. Automatic trimming is Dan's trim_enabled switch; manual prune
+is the Manager's one-run act on Dan's word. The host owns forget and junk:
+``junk`` asks the host to remove only its empty-sid row residue; it never
+deletes a conversation or decides trim eligibility.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import gzip
@@ -32,6 +36,8 @@ import oc_client
 import oc_history_settings
 import oc_seal_ledger
 from claude_headless.host import list_program, list_recency
+from claude_headless.settlement import owner_proved_gone
+from oc_pins import SessionPins
 
 PANE = Path(__file__).resolve().parents[1] / 'transcription-pane'
 if str(PANE) not in sys.path:
@@ -544,6 +550,9 @@ class Sources:
     def opencode_messages(self, sid):
         return self._oc(oc_client.oc_messages, sid)
 
+    def opencode_status(self):
+        return self._oc(oc_client.oc_status)
+
     def live_witness(self, row):
         if row['backend'] == 'opencode':
             info = self.opencode_session(row['id'])  # clocks BEFORE message read
@@ -633,6 +642,7 @@ def _upsert(con, table, columns, row):
 def refresh_unit(con, key, ledger, telemetry, at):
     members = con.execute('SELECT created_at,last_at,cost_usd,backend FROM sessions WHERE unit_key=?', (key,)).fetchall()
     if not members:
+        con.execute('DELETE FROM units WHERE unit_key=?', (key,))
         return
     core = key.removeprefix('program:') if key.startswith('program:') else None
     seal = ledger.get(core, {})
@@ -644,6 +654,14 @@ def refresh_unit(con, key, ledger, telemetry, at):
              'sealed_at': seal.get('sealed_at'), 'seal': seal.get('seal'),
              'telemetry_json': compact(telemetry) if telemetry is not None else None, 'archived_at': at}
     _upsert(con, 'units', UNIT_COLUMNS, value)
+
+
+def _witness_kind(value):
+    try:
+        witness = json.loads(value)
+        return witness.get('kind') if isinstance(witness, dict) else None
+    except (ValueError, TypeError, RecursionError):
+        return None
 
 
 def write_session(con, row, reduced, *, ledger, unit_telemetry):
@@ -659,12 +677,18 @@ def write_session(con, row, reduced, *, ledger, unit_telemetry):
     con.execute('BEGIN IMMEDIATE')
     try:
         old = con.execute('SELECT * FROM sessions WHERE key=?', (row['key'],)).fetchone()
+        # A concurrent transcript capture may have landed after this run's
+        # census. A record-only launch must never replace that conversation.
+        if old and _witness_kind(row['witness']) == 'claude-record' and _witness_kind(old['witness']) != 'claude-record':
+            con.rollback()
+            return False
         # Recheck under SQLite's transaction: overlapping runs may already have landed it.
         if old and old['witness'] == row['witness'] and old['archive_version'] == ARCHIVE_VERSION:
             con.rollback()
             return False
-        unit = con.execute('SELECT archived_at FROM units WHERE unit_key=?', (row['unit_key'],)).fetchone()
-        row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, unit[0] + 1 if unit else 0)
+        unit = con.execute('SELECT max(archived_at) FROM units WHERE unit_key IN (?,?)',
+                           (row['unit_key'], old['unit_key'] if old else row['unit_key'])).fetchone()
+        row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, (unit[0] or 0) + 1)
         row['pruned_at'] = old['pruned_at'] if old else None
         if old and period_for(old['created_at']) != period_for(row['created_at']):
             _remember_export_periods(con, [period_for(value, grain)
@@ -725,7 +749,7 @@ def session_times(created_at, last_at, source_file):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Archive selected conversations from transcripts plus host selected LISTs and OpenCode GETs; record-only program launches are written only for new or claude-record rows, preserving stored conversations when transcripts are gone. Preserve source clocks and use file mtime only when record/host clocks are both absent, with all meta-named child links. Equal witnesses read no histories/telemetry; changed session/body/unit commit together and host failure never fabricates unmanaged metadata.,
+#   comment=Archive selected conversations through host selected LISTs and OpenCode GETs; source-census failures stay explicit for seal backfill. Record-only launches cannot replace stored transcripts, rechecked inside the writer transaction. Preserve each transcript's own clocks (subagents never borrow the host's); wholly clockless files take mtime. Equal witnesses read no histories/telemetry; session/body/unit changes and empty-old-unit removal commit together.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None):
     sources = sources or Sources()
@@ -733,7 +757,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
     owned_telemetry = telemetry is None
     telemetry = telemetry or Telemetry(metrics)
     report = {'archived': 0, 'unchanged': 0, 'failed': 0, 'skipped': 0, 'written': [], 'failures': [],
-              'source_counts': {'claude': 0, 'subagents': 0, 'opencode': 0}, 'forks': []}
+              'source_counts': {'claude': 0, 'subagents': 0, 'opencode': 0}, 'source_failures': [], 'forks': []}
     old = {r['key']: dict(r) for r in con.execute('SELECT * FROM sessions')}
     transcripts, records, unavailable = sources.transcripts(), {}, set()
     wanted = selection.sessions
@@ -750,6 +774,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
                        if list_program(r) == selection.program}
         except Exception as error:
             failed('claude:program:' + selection.program, error)
+            report['source_failures'].append({'source': 'claude', 'program': selection.program, 'reason': str(error)})
             unavailable.update(main_ids)
     else:
         for offset in range(0, len(main_ids), 200):
@@ -759,6 +784,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
                                 if r.get('execution_id') in ids})
             except Exception as error:
                 unavailable.update(ids)
+                report['source_failures'].append({'source': 'claude', 'execution_ids': ids, 'reason': str(error)})
                 for t in transcripts.values():
                     if (t.parent_key or t.key).removeprefix('claude:') in ids and (not wanted or t.key in wanted):
                         failed(t.key, error)
@@ -767,6 +793,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
     except Exception as error:
         infos = []
         failed('opencode:*', error)
+        report['source_failures'].append({'source': 'opencode', 'reason': str(error)})
     by_id = {s['id']: s for s in infos}
     attributed = {sid: program_for_opencode(s, by_id) for sid, s in by_id.items()}
     parents = {t.key: t.parent_key for t in transcripts.values()}
@@ -829,9 +856,10 @@ def archive(con, selection, *, sources=None, telemetry=None):
                     source, role, title = record, record.get('role'), fields.get('title')
                 else:
                     source, role, title = {'native': True, 'cwd': reduced.cwd}, None, t.native_uuid
+                clock_record = (record or {}) if not t.parent_key else {}
                 created_at, last_at = session_times(
-                    reduced.created_at if reduced.created_at is not None else stamp_ms((record or {}).get('first_launched_at')),
-                    reduced.last_at if reduced.last_at is not None else stamp_ms(list_recency(record or {})),
+                    reduced.created_at if reduced.created_at is not None else stamp_ms(clock_record.get('first_launched_at')),
+                    reduced.last_at if reduced.last_at is not None else stamp_ms(list_recency(clock_record)),
                     t.path)
                 row = {'key': key, 'unit_key': unit_key(key, core, parents, cores), 'backend': 'claude',
                        'id': key.removeprefix('claude:'), 'native_uuid': t.native_uuid, 'program_core': core,
@@ -854,16 +882,11 @@ def archive(con, selection, *, sources=None, telemetry=None):
                     continue
                 report['source_counts']['claude'] += 1
                 previous = old.get(key)
-                if previous:
-                    try:
-                        witness = json.loads(previous['witness'])
-                    except (ValueError, TypeError, RecursionError):
-                        witness = None
-                    if not isinstance(witness, dict) or witness.get('kind') != 'claude-record':
-                        # A missing transcript is not evidence of a never-written launch.
-                        report['unchanged'] += 1
-                        report.setdefault('source_gone', []).append(key)
-                        continue
+                if previous and _witness_kind(previous['witness']) != 'claude-record':
+                    # A missing transcript is not evidence of a never-written launch.
+                    report['unchanged'] += 1
+                    report.setdefault('source_gone', []).append(key)
+                    continue
                 try:
                     reduced = Reduced(created_at=int((record.get('first_launched_at') or 0) * 1000),
                                       last_at=int((list_recency(record) or 0) * 1000),
@@ -972,13 +995,14 @@ def source_programs(sources):
 #   id=opc-history@backfill_seals,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one-time seals --backfill path: archive/encountered program cores without a ledger line, root-note registry then oc_sessions.seal_created_ms under its READ_CONCURRENCY; two reads for sealed roots, reopened roots stay unsealed, zero creation time uses logged last activity. Only the existing ledger module writes the index; Workflowy is never mutated.,
+#   comment=The one-time seals --backfill path: discovered/archive cores without a ledger line, root registry then oc_sessions.seal_created_ms; reopened roots stay unsealed and zero creation time uses logged last activity. Source-census failures from the archive run or this census keep the completion marker pending; complete reads alone close it. The existing ledger module writes the index; Workflowy is read only.,
 # ]
-def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, settings=None):
+def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, settings=None, source_failures=None):
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
-    start, discovered, failures = time.perf_counter(), {}, []
+    start, discovered, failures = time.perf_counter(), {}, list(source_failures or [])
     if programs is None:
-        discovered, failures = source_programs(sources)
+        discovered, census_failures = source_programs(sources)
+        failures.extend(census_failures)
     else:
         discovered.update(programs)
     for row in con.execute('SELECT program_core,max(last_at) FROM sessions WHERE program_core IS NOT NULL GROUP BY program_core'):
@@ -1056,7 +1080,8 @@ def refresh_seals(con):
 def finish_archive_run(con, settings, result, *, sources=None, backfill=False, workflowy_factory=None):
     if backfill and not meta_get(con, 'seals_backfilled_at'):
         result['seals'] = backfill_seals(con, programs=result['programs'], sources=sources,
-                                        workflowy_factory=workflowy_factory, settings=settings)
+                                        workflowy_factory=workflowy_factory, settings=settings,
+                                        source_failures=result.get('source_failures', []))
     result['seal_units_updated'] = refresh_seals(con)
     result['exports'] = export_archive(con, settings)
     return result
@@ -1066,13 +1091,16 @@ def finish_archive_run(con, settings, result, *, sources=None, backfill=False, w
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Daily child-process sweep: archive changed idle sessions, one-time seal backfill through the seals path, refresh ledger-only unit metadata and heal every missing/stale backup; persist last_sweep_at/counts/duration. No live-store deletion; wave 3 adds its trim-enabled executor here.,
+#   comment=Daily child-process sweep: archive changed idle sessions, complete the one-time seal census, refresh ledger metadata and publish backups; only Dan's trim_enabled switch then calls the one prune executor. With the switch off no trim plan or extra host/Workflowy call runs; persist last_sweep counts and duration.,
 # ]
-def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None):
+def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
     start = time.perf_counter()
     result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
     finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
+    if settings.trim_enabled:
+        result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
+                               workflowy_factory=workflowy_factory, print_report=False)
     result['duration_seconds'] = time.perf_counter() - start
     con.execute('BEGIN IMMEDIATE')
     try:
@@ -1318,6 +1346,485 @@ def verify_archive(con, settings, *, sources=None, program=None, keys=None):
     return {'sessions': rows, 'reasons': reasons, 'total': len(rows), 'metrics': vars(sources.metrics)}
 
 
+def _trim_descendants(rows, key):
+    """Live removal geometry only, children first; no eligibility rule lives here."""
+    children = {}
+    for row in rows.values():
+        children.setdefault(row.get('parent_key'), []).append(row['key'])
+    order, seen = [], set()
+
+    def visit(current):
+        if current in seen:
+            return
+        seen.add(current)
+        for child in sorted(children.get(current, [])):
+            visit(child)
+        order.append(current)
+
+    visit(key)
+    return order
+
+
+def _trim_program_notes(cores, ledger, workflowy_factory):
+    """R2/R6 evidence: one root read and one seal-note read per old-enough core."""
+    from oc_common import Workflowy, extract_yaml_block, program_short_name, registry_from_note
+    from oc_sessions import PERSIST_RE
+    facts = {}
+
+    async def read():
+        async with (workflowy_factory or Workflowy)() as wf:
+            for core in cores:
+                fact = facts[core] = {'name': core, 'seal': ledger[core].get('seal'), 'sealed': False,
+                                      'persisted': False, 'root_error': None, 'seal_error': None}
+                try:
+                    name, note = await wf.read_note(f'[ap:{core}]')
+                    fact['name'] = program_short_name(name, core)
+                    fact['persisted'] = bool(PERSIST_RE.search(name or ''))
+                    # seal_created_ms takes this same root-registry handle, but its
+                    # creation clock is NOT a trim input (L-16). No third peek.
+                    iface, _ = registry_from_note(note)
+                    fact['seal'] = fact['seal'] or (iface or {}).get('seal')
+                except Exception as error:
+                    fact['root_error'] = str(error)
+                if fact['seal']:
+                    try:
+                        _name, note = await wf.read_note(fact['seal'])
+                        block = extract_yaml_block(note, 'program_seal') or {}
+                        fact['sealed'] = (block.get('program_seal') or {}).get('state') == 'sealed'
+                    except Exception as error:
+                        fact['seal_error'] = str(error)
+    try:
+        asyncio.run(read())
+    except Exception as error:
+        for core in cores:
+            facts.setdefault(core, {'name': core, 'sealed': False, 'seal_error': str(error)})
+    return facts
+
+
+def _trim_file_bytes(path):
+    if not path:
+        return 0
+    path = Path(path)
+    if path.is_file():
+        return path.stat().st_size
+    return sum(p.stat().st_size for p in path.rglob('*') if p.is_file()) if path.is_dir() else 0
+
+
+# @beacon[
+#   id=opc-history@trim_plan,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The ONE R1-R7 trim rule, optionally scoped to named programs: live membership and deletion subtrees join the archive; ledger age precedes the two root/seal reads, then liveness/pins and Manager/persist/whole verified checks. First exclusions propagate to ancestors; last-moment R3/R4/R7 reuses only root/seal observations and the signature-checked export index, never a verified result.,
+# ]
+def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
+              pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
+              programs=None):
+    """Plan R1..R7 without writes. Times are milliseconds; every verification is fresh.
+
+    Cheap excluded programs use the archive/OC census: their Claude members are
+    labelled archive-only, not claimed to be a live enumeration. recheck_key is
+    the executor's projection: R3/R4 still see the whole program, while R7 reads
+    only the conversations that this deletion would remove. program_facts holds
+    only the original two Workflowy observations, never a cached verified result.
+    """
+    from oc_backend import HostConnection, host_socket, seat_busy
+    start = time.perf_counter()
+    now, settings, sources = now if now is not None else now_ms(), settings or oc_history_settings.load(), sources or Sources()
+    days = settings.trim_sealed_days if older_than_days is None else older_than_days
+    ledger = oc_seal_ledger.read() if ledger is None else ledger
+    pins = SessionPins(settings.pins_path) if pins is None else pins
+    pinned = pins.all() if hasattr(pins, 'all') else pins
+    owned = con is None
+    if owned:
+        con = open_archive(settings.archive_path, readonly=True)
+    try:
+        columns = 'key,unit_key,backend,id,native_uuid,program_core,parent_key,kind,role,title,source_json,raw_bytes,pruned_at'
+        archived = {r['key']: dict(r) for r in con.execute('SELECT ' + columns + ' FROM sessions')} if con else {}
+        rows = {key: {**row, 'evidence': 'archive-only'} for key, row in archived.items()}
+        failures, infos, oc_error = [], [], None
+        try:
+            infos = sources.opencode_sessions()
+        except Exception as error:
+            oc_error = str(error)
+            failures.append({'source': 'opencode', 'reason': oc_error})
+        by_id = {s['id']: s for s in infos}
+        parents = {'opencode:' + sid: 'opencode:' + s['parentID'] if s.get('parentID') else None
+                   for sid, s in by_id.items()}
+        attributed = {sid: program_for_opencode(s, by_id) for sid, s in by_id.items()}
+        cores = {'opencode:' + sid: value[0] for sid, value in attributed.items()}
+        for sid, info in by_id.items():
+            key, (core, fields) = 'opencode:' + sid, attributed[sid]
+            unit = unit_key(key, core, parents, cores)
+            core = unit.removeprefix('program:') if unit.startswith('program:') else None
+            rows[key] = {**archived.get(key, {}), 'key': key, 'id': sid, 'backend': 'opencode',
+                         'unit_key': unit, 'program_core': core, 'parent_key': parents[key],
+                         'kind': 'subagent' if info.get('parentID') else 'session',
+                         'role': (fields or {}).get('kind'), 'title': info.get('title'),
+                         'manager': bool((fields or {}).get('manager')), 'evidence': 'live'}
+        all_cores = set(ledger) | {r['program_core'] for r in rows.values() if r.get('program_core')}
+        if programs is not None:
+            all_cores &= {_core(handle) or handle for handle in programs}
+        if recheck_key:
+            target = rows.get(recheck_key) or archived.get(recheck_key) or {}
+            all_cores = {target.get('program_core')} - {None}
+        old = sorted(core for core in all_cores if core in ledger and ledger[core]['sealed_at'] <= now - days * 86400000)
+        facts = (program_facts if program_facts is not None else _trim_program_notes(old, ledger, workflowy_factory)) if old else {}
+        viable = [core for core in old if facts.get(core, {}).get('sealed')]
+        records, host_errors, health = {}, {}, {}
+        status_ok, status = True, {}
+        if viable:
+            status_ok, status = sources.opencode_status() if oc_error is None else (False, {})
+            for core in viable:
+                try:
+                    for record in sources.host_list(programs=[core]):
+                        if list_program(record) == core:  # old hosts may ignore the selector
+                            records[record['execution_id']] = record
+                except Exception as error:
+                    host_errors[core] = str(error)
+                    failures.append({'source': 'claude', 'core': core, 'reason': str(error)})
+            try:
+                host = host or HostConnection(host_socket())
+                health = host.call('health')
+            except Exception as error:
+                failures.append({'source': 'host-health', 'reason': str(error)})
+        for eid, record in records.items():
+            core, key = list_program(record), 'claude:' + eid
+            path = record.get('native_transcript_path_expected')
+            if not path:
+                transcript = sources.transcripts().get(key)
+                path = str(transcript.path) if transcript else None
+            rows[key] = {**archived.get(key, {}), 'key': key, 'id': eid, 'backend': 'claude',
+                         'unit_key': 'program:' + core, 'program_core': core, 'parent_key': None,
+                         'kind': 'session', 'role': record.get('role'),
+                         'title': (record.get('labels') or {}).get('title') or eid, 'evidence': 'live',
+                         'transcript_path': path, 'already_archived': bool(record.get('archived'))}
+            if path:
+                for child in sorted((Path(path).with_suffix('') / 'subagents').glob('agent-*.jsonl')):
+                    child_key = key + '/' + child.stem
+                    rows[child_key] = {**archived.get(child_key, {}), 'key': child_key,
+                        'id': child_key.removeprefix('claude:'), 'backend': 'claude', 'unit_key': 'program:' + core,
+                        'program_core': core, 'parent_key': key, 'kind': 'subagent', 'role': 'subagent',
+                        'title': child.stem, 'evidence': 'live', 'delete_with': key, 'transcript_path': str(child)}
+        live = {key: r for key, r in rows.items() if r['evidence'] == 'live'}
+        selected = set(_trim_descendants(live, recheck_key)) if recheck_key else set(rows)
+        groups = []
+        exports = exports or ExportIndex(settings)
+
+        def exclude(row, rule, reason, blocked_by=None):
+            row.update(eligible=False, rule=rule, reason=reason, blocked_by=blocked_by)
+
+        for core in sorted(all_cores):
+            members = [r for r in rows.values() if r.get('program_core') == core]
+            fact, entry = facts.get(core, {}), ledger.get(core)
+            group = {'core': core, 'name': fact.get('name', core), 'sealed_at': (entry or {}).get('sealed_at'),
+                     'seal': fact.get('seal') or (entry or {}).get('seal'), 'sealed': fact.get('sealed', False),
+                     'persisted': fact.get('persisted', False), 'sessions': members, 'exclusion': None}
+            groups.append(group)
+            problem = None
+            if not entry:
+                problem = ('R2', 'program has no seal-ledger line', None)
+            elif core not in old:
+                problem = ('R2', f'program was sealed less than {days:g} days ago', None)
+            elif not fact.get('sealed'):
+                problem = ('R2', 'seal is not in force (state is not sealed)' + (
+                    ': ' + fact['seal_error'] if fact.get('seal_error') else ''), None)
+            elif oc_error or not status_ok:
+                problem = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
+            elif core in host_errors:
+                problem = ('R3', 'Claude live membership is unavailable: ' + host_errors[core], 'claude:program:' + core)
+            else:
+                for row in members:
+                    record = records.get(row['id']) if row['backend'] == 'claude' and row['kind'] != 'subagent' else None
+                    if row['evidence'] == 'live' and (row['backend'] == 'opencode' and status.get(row['id'], 'idle') != 'idle'
+                            or record is not None and (seat_busy(record) or not owner_proved_gone(record))):
+                        problem = ('R3', 'program has live or waiting work' if record is None or seat_busy(record)
+                                   else 'not ended on the host', row['key'])
+                        break
+            if problem is None:
+                pin = next((key for key in ['program:' + core] + ['session:' + r['key'] for r in members] if key in pinned), None)
+                if pin:
+                    problem = ('R4', 'program or a member is starred', pin.removeprefix('session:'))
+            if problem:
+                group['exclusion'] = dict(zip(('rule', 'reason', 'blocked_by'), problem))
+            for row in members:
+                if problem:
+                    exclude(row, *problem)
+                elif row.get('manager') or str(row.get('role') or '').lower() == 'manager' or str(archived.get(row['key'], {}).get('role') or '').lower() == 'manager':
+                    exclude(row, 'R5', 'Manager conversations are never trimmed')
+                elif fact.get('persisted') or fact.get('root_error'):
+                    exclude(row, 'R6', '#oc-persist program' if fact.get('persisted') else 'program root unavailable: ' + fact['root_error'])
+                elif row['evidence'] != 'live' or row.get('already_archived'):
+                    exclude(row, 'R7', 'source-gone' if core in viable else 'live membership not enumerated')
+                elif row['key'] in selected:
+                    ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
+                    row['verification'] = reason
+                    if ok:
+                        row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
+                    else:
+                        exclude(row, 'R7', reason)
+            if recheck_key:
+                group['sessions'] = [r for r in members if r['key'] in selected]
+        freestanding = [r for r in rows.values() if not r.get('program_core')] if not recheck_key and programs is None else []
+        for row in freestanding:
+            exclude(row, 'R1', 'not part of a program; freestanding history stays live')
+        for row in live.values():
+            if row['key'] not in selected or not row.get('eligible'):
+                continue
+            row['removes'] = _trim_descendants(live, row['key'])
+            for key in row['removes']:
+                child = rows[key]
+                if not child.get('eligible'):
+                    exclude(row, 'R7', f"deletion would remove a kept conversation ({child.get('rule')}: {child.get('reason')})", key)
+                    break
+        # A Claude child is removed only by its main conversation's forget, not
+        # through a second file deleter. Do not advertise an undeliverable row.
+        for row in live.values():
+            if row.get('eligible') and row.get('delete_with') and not rows[row['delete_with']].get('eligible'):
+                exclude(row, 'R7', 'main Claude conversation is kept', row['delete_with'])
+        offered = [r for group in groups for r in group['sessions']] + freestanding
+        totals = dict.fromkeys(('opencode', 'claude_transcripts', 'claude_subagents', 'claude_runs'), 0)
+        for row in offered:
+            if not row.get('eligible'):
+                continue
+            sizes = dict.fromkeys(totals, 0)
+            try:
+                if row['backend'] == 'opencode':
+                    sizes['opencode'] = archived[row['key']]['raw_bytes']
+                elif row['kind'] != 'subagent':
+                    sizes['claude_transcripts'] = _trim_file_bytes(row.get('transcript_path'))
+                    sizes['claude_subagents'] = _trim_file_bytes(Path(row['transcript_path']).with_suffix('')) if row.get('transcript_path') else 0
+                    record = records[row['id']]
+                    run = Path(record['run_dir']).parent if record.get('run_dir') else (
+                        Path(health['state_root']) / row['id'].removeprefix('cc-') if health.get('state_root') else None)
+                    sizes['claude_runs'] = _trim_file_bytes(run)
+            except OSError as error:
+                row['bytes_error'] = str(error)  # an estimate failure never prevents a plan
+            row['bytes'] = sizes
+            for store, size in sizes.items():
+                totals[store] += size
+        eligible = [r for r in offered if r.get('eligible')]
+        reasons = Counter(r['rule'] for r in offered if not r.get('eligible'))
+        return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
+                'programs': groups, 'freestanding': freestanding, 'eligible': [r['key'] for r in eligible],
+                'summary': {'programs': sum(any(r.get('eligible') for r in g['sessions']) for g in groups),
+                    'sessions': len(eligible), 'backends': dict(Counter(r['backend'] for r in eligible)), 'bytes': totals,
+                    'checks': {'managers': sum(str(r.get('role') or '').lower() == 'manager' or r.get('manager', False) for r in eligible),
+                               'unsealed_programs': sum(any(r.get('eligible') for r in g['sessions']) and not g['sealed'] for g in groups),
+                               'pinned_units': sum(('program:' + g['core'] in pinned or any('session:' + r['key'] in pinned for r in g['sessions']))
+                                                   and any(r.get('eligible') for r in g['sessions']) for g in groups),
+                               'unverified_sessions': sum(r.get('verification') != 'ok' for r in eligible)},
+                    'excluded_by_rule': dict(reasons)},
+                'host': {'forget': 'forget' in (health.get('implemented') or []), 'state_root': health.get('state_root')},
+                'program_facts': facts, 'source_failures': failures, 'metrics': json.loads(compact(vars(sources.metrics))),
+                'duration_seconds': time.perf_counter() - start,
+                'legacy_copies': "not measured by the archiver (OpenCode's database is not read; §5 D9)"}
+    finally:
+        if owned and con is not None:
+            con.close()
+
+
+def print_trim_plan(plan, *, dry_run=True):
+    """One readable account, grouped rather than a thousand individual skip lines."""
+    summary, sizes = plan['summary'], plan['summary']['bytes']
+    print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs would leave the live stores.")
+    print(f"Only programs still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live, waiting or starred; never Managers or #oc-persist work. Every removed conversation must be archived, unchanged and backed up.")
+    print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
+    print(f"OpenCode: {summary['backends'].get('opencode', 0)} conversations; estimated {sizes['opencode']:,} bytes of message JSON (archive raw_bytes, not measured database pages).")
+    print(f"Claude: {summary['backends'].get('claude', 0)} conversations; {sizes['claude_transcripts']:,} transcript bytes + {sizes['claude_subagents']:,} subagent-folder bytes + {sizes['claude_runs']:,} run-folder bytes. Host database space is not measured.")
+    print('Database files do not shrink: deleted pages are reused; no VACUUM.')
+    for group in plan['programs']:
+        counts = Counter(r['backend'] for r in group['sessions'] if r.get('eligible'))
+        if counts:
+            print(f"  Would trim {group['name']} [ap:{group['core']}]: " + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
+    for rule in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7'):
+        grouped = {}
+        for group in plan['programs'] + [{'name': 'Freestanding', 'core': None, 'sessions': plan['freestanding']}]:
+            for row in group['sessions']:
+                if row.get('rule') == rule:
+                    bucket = grouped.setdefault(row['reason'], Counter())
+                    bucket[group['name'] + (f" [ap:{group['core']}]" if group['core'] else '')] += 1
+            if not group['sessions'] and (group.get('exclusion') or {}).get('rule') == rule:
+                grouped.setdefault(group['exclusion']['reason'], Counter())[group['name'] + f" [ap:{group['core']}] (no known members)"] += 0
+        for reason, programs in grouped.items():
+            print(f"  Kept — {rule}: {reason}: {sum(programs.values())} known conversations; " + '; '.join(f'{name} ({n})' for name, n in programs.items()))
+    print('Cheap exclusions use known archive/OpenCode members; Claude is enumerated only after the ledger-age and seal-state checks.')
+    print('OpenCode legacy copies: ' + plan['legacy_copies'] + '.')
+    if not plan['host']['forget']:
+        waiting = [r['key'] for g in plan['programs'] for r in g['sessions'] if r.get('eligible') and r['backend'] == 'claude']
+        print(f"Claude: {len(waiting)} eligible conversations waiting for the host's `forget` verb.")
+    for failure in plan['source_failures']:
+        print(f"  Source unavailable — {failure['source']}: {failure['reason']}; affected conversations stay.")
+    check = summary['checks']
+    print(f"Check: {check['managers']} Managers · {check['unsealed_programs']} unsealed programs · {check['pinned_units']} pinned units · {check['unverified_sessions']} unverified sessions among the eligible.")
+
+
+def write_trim_plan(plan, settings):
+    folder = Path(settings.archive_path).parent
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = datetime.fromtimestamp(plan['created_at'] / 1000, timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+    path = folder / f'prune-plan-{stamp}.json'
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as output:
+        output.write(compact(plan) + '\n')
+    return str(path)
+
+
+def _trim_rows(plan):
+    return {r['key']: r for g in plan['programs'] for r in g['sessions']} | {
+        r['key']: r for r in plan['freestanding']}
+
+
+def _mark_pruned(con, keys):
+    """Record an observed completed deletion, advancing the existing export clock."""
+    changed = []
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        latest = con.execute('''SELECT max(max(s.archived_at,coalesce(s.pruned_at,0),coalesce(u.archived_at,0)))
+            FROM sessions s LEFT JOIN units u ON u.unit_key=s.unit_key''').fetchone()[0]
+        at = max(now_ms(), (latest or 0) + 1)
+        for key in keys:
+            if con.execute('UPDATE sessions SET pruned_at=? WHERE key=? AND pruned_at IS NULL', (at, key)).rowcount:
+                changed.append(key)
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return changed
+
+
+# @beacon[
+#   id=opc-history@prune,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The ONE trim executor for history prune, sweep and sessions --prune, with an optional explicit program scope: dry run writes only JSON/report; children-first execution uses the existing OpenCode deleter or feature-detected forget. Each action gets fresh trim_plan R3/R4/R7, no cached ok. Skips keep ancestors; pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
+# ]
+def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
+          older_than_days=None, dry_run=False, print_report=True, programs=None):
+    """Execute the one plan, or write only its dry run. No confirmation, cap or wait.
+
+    Claude completion is observed once through state after forget; an unfinished
+    background job stays pending and the next run observes its tombstone again.
+    Accepting a job is never recorded as a completed deletion (L-04).
+    """
+    from oc_backend import HostConnection, host_socket
+    from oc_sessions import _delete
+    settings = settings or oc_history_settings.load()
+    sources, host = sources or Sources(), host or HostConnection(host_socket())
+    pins = SessionPins(settings.pins_path) if pins is None else pins
+    owned = con is None
+    if owned:
+        con = open_archive(settings.archive_path, readonly=dry_run)
+    try:
+        exports = ExportIndex(settings)  # signatures rechecked by verified; never a cached ok
+        plan = trim_plan(con=con, settings=settings, sources=sources, host=host,
+                         workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days,
+                         exports=exports, programs=programs)
+        path = write_trim_plan(plan, settings)
+        result = {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
+                  'waiting': [], 'failures': [], 'pruned_at_policy': 'OpenCode: DELETE returned; Claude: state by id shows archived and no forget_pending (this run or the next)',
+                  'exports': {'exported': [], 'failures': []}}
+        if print_report:
+            print_trim_plan(plan, dry_run=dry_run)
+            print('Every conversation and exclusion: ' + path)
+        if dry_run:
+            return result
+        rows, blocked = _trim_rows(plan), {}
+
+        def skip(key, reason, failing=None):
+            failing = failing or key
+            result['skipped'].append({'key': key, 'reason': reason, 'blocked_by': failing})
+            current, seen = key, set()
+            while current and current not in seen:
+                seen.add(current)
+                blocked[current] = {'reason': reason, 'blocked_by': failing}
+                current = rows.get(current, {}).get('parent_key')
+
+        def observe(row, removed):
+            record = host.call('state', execution_id=row['id'])
+            if not record.get('archived') or record.get('forget_pending'):
+                return False
+            result['deleted'].extend(_mark_pruned(con, removed))
+            return True
+
+        # A previous run may have returned while forget was still working.
+        # Only a completed tombstone, freshly observed by exact id, closes it.
+        for row in rows.values():
+            if row['backend'] == 'claude' and row['kind'] != 'subagent' and row.get('already_archived') and row.get('pruned_at') is None:
+                try:
+                    removed = _trim_descendants({key: dict(r) for key, r in rows.items() if r['backend'] == 'claude'}, row['key'])
+                    if not observe(row, removed):
+                        result['pending'].append({'key': row['key'], 'reason': 'forget is still pending'})
+                except Exception as error:
+                    result['failures'].append({'key': row['key'], 'reason': str(error)})
+        order, seen = [], set()
+        for key in plan['eligible']:
+            for member in _trim_descendants(rows, key):
+                if member in plan['eligible'] and member not in seen:
+                    seen.add(member)
+                    order.append(member)
+        for key in order:
+            row = rows[key]
+            if row.get('delete_with'):
+                continue
+            if key in blocked:
+                skip(key, **{'reason': blocked[key]['reason'], 'failing': blocked[key]['blocked_by']})
+                continue
+            if row['backend'] == 'claude' and not plan['host']['forget']:
+                result['waiting'].extend({'key': member, 'reason': "waiting for the host's `forget` verb"}
+                    for member in _trim_descendants(rows, key) if member in plan['eligible'])
+                continue
+            fresh = trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins,
+                              older_than_days=older_than_days, program_facts=plan['program_facts'], recheck_key=key, exports=exports)
+            current = _trim_rows(fresh)
+            rows.update(current)
+            decision = current.get(key, {})
+            if not decision.get('eligible'):
+                skip(key, decision.get('reason', 'source-gone'), decision.get('blocked_by'))
+                continue
+            removed = decision['removes']
+            try:
+                if row['backend'] == 'opencode':
+                    done, failed = _delete([row['id']])
+                    if failed or not done:
+                        result['failures'].append({'key': key, 'reason': 'OpenCode DELETE failed'})
+                        skip(key, 'OpenCode DELETE failed')
+                    else:
+                        result['deleted'].extend(_mark_pruned(con, removed))
+                else:
+                    try:
+                        answer = host.call('forget', execution_ids=[row['id']])
+                    except Exception as error:
+                        if 'unknown method' not in str(error).lower():
+                            raise
+                        plan['host']['forget'] = False
+                        result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget` verb"})
+                        continue
+                    refusal = next((r for r in answer.get('skipped', []) if r['id'] == row['id']), None)
+                    if refusal:
+                        skip(key, refusal['reason'])  # not-ended/unknown/already-archived are skips, not failures
+                    elif row['id'] in answer.get('accepted', []):
+                        if not observe(row, removed):
+                            result['pending'].append({'key': key, 'job': answer.get('job'), 'reason': 'forget accepted; completion not yet observed'})
+                    else:
+                        skip(key, 'forget did not accept this id')
+            except Exception as error:
+                result['failures'].append({'key': key, 'reason': str(error)})
+                skip(key, str(error))
+        # The existing publisher also heals an earlier run interrupted after
+        # pruned_at committed. It owns the format and atomic replacement.
+        if con is not None:
+            result['exports'] = export_archive(con, settings)
+            result['failures'].extend({'source': 'export', **failure} for failure in result['exports']['failures'])
+        history_log('prune ' + compact({k: v for k, v in result.items() if k != 'plan'}), settings)
+        if print_report:
+            print(f"Trim result: {len(result['deleted'])} conversations deleted; {len(result['skipped'])} skipped; {len(result['pending'])} pending host completion; {len(result['waiting'])} waiting for forget; {len(result['failures'])} failures.")
+            for item in result['skipped']:
+                print(f"  Kept {item['key']}: {item['reason']} (because of {item['blocked_by']}).")
+        return result
+    finally:
+        if owned and con is not None:
+            con.close()
+
+
 # @beacon[
 #   id=opc-history@rebuild,
 #   slice_labels=opc-history,
@@ -1460,6 +1967,8 @@ def parser():
     verbs.add_parser('status', help='counts, sizes, last runs and settings problems; no source reads')
     verbs.add_parser('sweep', help='archive changed idle conversations and publish backups in the background')
     verbs.add_parser('junk', help='remove the Claude host empty-sid row residue; monitor background progress')
+    trim = verbs.add_parser('prune', help='trim verified sealed-program history (the Manager acts on Dan\'s word)')
+    trim.add_argument('--dry-run', action='store_true', help='report only; JSON beside the archive')
     seals = verbs.add_parser('seals', help='one-time pre-ledger seal index backfill (Workflowy reads only)')
     seals.add_argument('--backfill', action='store_true', required=True)
     return cli
@@ -1469,12 +1978,14 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status dispatch and JSON receipts; junk monitors the host's feature-detected empty-sid cleanup without opening the archive. One settings loader and sole V1-V3 verified gate; complete missing/stale backups healed after writer runs and first-backfill seals indexed.,
+#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status/prune/junk dispatch; one settings loader, sole V1-V3 verified gate and one trim plan/executor. Prune reports in plain words with complete JSON beside the archive; only the configured sweep switch or the Manager's explicit prune executes trimming. junk monitors the host's feature-detected empty-sid cleanup without opening the archive. Complete missing/stale backups healed after writer runs and first-backfill seals indexed.,
 # ]
 def main(argv=None):
     args, settings = parser().parse_args(argv), oc_history_settings.load()
     if args.verb == 'junk':
         return junk()
+    if args.verb == 'prune':
+        return int(bool(prune(settings=settings, dry_run=args.dry_run)['failures']))
     if args.verb == 'status':
         print(compact(status(settings)))
         return 0
@@ -1486,7 +1997,7 @@ def main(argv=None):
         try:
             if args.verb == 'sweep':
                 result = sweep(con, settings)
-                failed = result['failed'] or result['exports']['failures'] or result.get('seals', {}).get('failures')
+                failed = result['failed'] or result['exports']['failures'] or result.get('seals', {}).get('failures') or result.get('trim', {}).get('failures')
             else:
                 result = backfill_seals(con, settings=settings)
                 result['seal_units_updated'] = refresh_seals(con)

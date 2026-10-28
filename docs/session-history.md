@@ -6,9 +6,11 @@ character compact-JSON input preview for each tool call, with its status and any
 child conversation link. It saves **no thinking, tool output or attachments**.
 Native fork transcripts retain their copied base conversation, in file order.
 
-Archiving reads the live sources without deleting them. `junk` removes only the
-Claude host's empty-sid derived-row residue, not conversations. The pane's History
-reader is separate: no reducer is imported into a request thread.
+Archiving and dry runs delete nothing. Only an explicit `history prune`, or a
+sweep after Dan switches trimming on, removes verified live copies. `junk`
+removes only the Claude host's empty-sid derived-row residue, not
+conversations. The pane's History reader is separate: no reducer is imported
+into a request thread.
 
 ## Files
 
@@ -43,6 +45,9 @@ bash scripts/oc.sh history export --all
 bash scripts/oc.sh history export --month 2026-10
 bash scripts/oc.sh history seals --backfill
 bash scripts/oc.sh history status
+bash scripts/oc.sh history prune --dry-run
+# On Dan's word, the Manager may perform one trim run:
+bash scripts/oc.sh history prune
 bash scripts/oc.sh history junk
 ```
 
@@ -75,6 +80,67 @@ that never produced a transcript; a conversation archived from its transcript
 keeps its archived body when that transcript is gone. OpenCode history uses only
 `oc_client` GETs, unfiltered and paged oldest first; parked warm forks are archived too.
 
+## Trimming: archive first, Dan's switch
+
+`history prune --dry-run` prints a grouped account for Dan: the programs and
+conversations that would go, estimated bytes in each store, and the first rule
+that keeps everything else. Every row is in `prune-plan-<UTC stamp>.json` beside
+the archive. The dry run writes only that plan, never a live store, archive,
+export, seal or pin. OpenCode bytes are the archive's `raw_bytes` (message JSON,
+not measured database pages); Claude estimates count transcripts, subagent and
+run folders. Host database and OpenCode legacy-copy sizes are not measured.
+
+The single `trim_plan` rule reports the first failing rule, in this order:
+
+1. **R1:** only a program's conversations may go; freestanding history stays.
+2. **R2:** the ledger must say the program was sealed at least
+   `trim_sealed_days` ago, and its seal note must still say `state: sealed`.
+   Reopened or unsealed programs stay; seal-node creation time is not the age.
+3. **R3:** nothing in the program may be live or waiting on either backend.
+   Claude uses the existing busy and owner-proved-gone predicates; OpenCode
+   uses its active-session API.
+4. **R4:** no star on the program or any member, including a descendant.
+5. **R5:** Managers never go, with either backend's role spelling.
+6. **R6:** a program carrying `#oc-persist` stays.
+7. **R7:** every conversation the deletion removes must be archived, unchanged
+   and backed up, with no pinned or Manager descendant. That includes recursive
+   OpenCode children and the Claude subagent folder. A kept child keeps its
+   ancestors, and an unarchived live member reports `not-archived`.
+
+The report ends with the explicit Managers / unsealed / pinned / unverified
+check. Cheap exclusions name known archive/OpenCode members; the host is read
+only for programs that pass the ledger-age and current-seal checks.
+
+`trim_enabled` stays **false**. Dan sees the dry run and opens a few archived
+programs in 📦 History before he decides whether the Manager switches trimming
+on in the committed config, or performs one explicit `history prune`. There is
+no confirmation, force flag, batch cap or cooling-off delay.
+
+The one executor deletes children first through OpenCode's existing API
+deleter (404 means already gone), or uses the host's `forget` verb when health
+advertises it. Older hosts leave Claude conversations **waiting for the host's
+`forget` verb**, not failed. Immediately before each action the same plan reads
+fresh live membership/status, stars, and the full verification gate for every
+conversation that action removes. A changed/unarchived descendant keeps its
+ancestors, with the failing key in the result. The two original Workflowy
+root/seal observations are reused, not a cached verification result.
+
+`pruned_at` is written after an OpenCode DELETE returns. A Claude background
+job is not completion: the executor reads `state` once by id after acceptance
+and records deletion only when `archived` is present and `forget_pending` is
+clear. Otherwise it reports pending; the next run observes the tombstone again.
+No polling wait delays the command. Completed changes republish their months
+through the existing complete, atomic export writer. Database files do not
+shrink; their freed pages are reused, with no VACUUM.
+
+`oc.sh sessions --prune [--dry-run]` is a front end on that **same plan and
+executor**, now reporting both Claude and OpenCode. `--older-than 36h` overrides
+`trim_sealed_days` for that run; without it the setting wins. `--program` keeps
+its explicit program scope. Unattributed history always stays;
+`--keep-unattributed` remains accepted but changes nothing. A plain prune does
+not build the snapshot or read its own seal dates first. Dan's explicit
+`oc.sh sessions --delete H` remains separate and unchanged.
+
 ## Background operation and activation
 
 After a successful seal capture and ledger append attempt, `oc_seal.run` starts
@@ -92,18 +158,22 @@ check, not an immediate retry.
 
 A sweep archives changed sessions idle at least `sweep_idle_hours`, refreshes
 unit seal metadata, publishes every missing/stale export, and records its
-counts and completion time. The first sweep (or full `archive --all`) also runs
+counts and completion time. Only when `trim_enabled` is true does it then call
+the same trim executor; when false it adds no trim plan or host/Workflowy call.
+The first sweep (or full `archive --all`) also runs
 the pre-ledger seal backfill once. It reads each known program root and uses
 `oc_sessions.seal_created_ms` for sealed roots: two Workflowy reads per sealed
 core. Reopened roots receive no ledger line. An unavailable seal creation time
-uses the program's last activity, logged explicitly. A failed backfill remains
-pending for the next sweep; `seals --backfill` can also run it explicitly.
+uses the program's last activity, logged explicitly. A source-census failure
+keeps the first-backfill marker pending even when some cores were discovered;
+`seals --backfill` can also run it explicitly.
 
 The CLI and seal trigger activate when these scripts are merged. The daily
 thread activates at the Manager App's next normal restart; its first production
 backfill waits at least the configured start delay. No service is restarted by
-the archiver. Conversation trimming (`prune`) is separate from the explicit
-empty-sid `junk` command.
+the archiver. Trimming scripts activate on merge; `forget` activation is the
+Manager's host restart, never something this command performs. Conversation
+trimming (`prune`) is separate from the explicit empty-sid `junk` command.
 
 ## Settings
 
@@ -123,7 +193,7 @@ types use their defaults and are listed once by `history status`.
 | `export_grain` | `"month"` (`"year"` is also supported) |
 | `archive_path` / `export_dir` / `seal_ledger_path` | The paths above |
 | `pins_path` | `~/.local/state/opencode-companion/transcription-pane/session-pins.json` |
-| `trim_sealed_days` / `trim_enabled` | 7 / `false` (later trim executor) |
+| `trim_sealed_days` / `trim_enabled` | 7 / `false` (Dan's automatic-trim switch) |
 
 **For tests or measurements, override all four output paths** (`archive_path`,
 `export_dir`, `seal_ledger_path`, `pins_path`) in a scratch config. A fresh HOME
@@ -137,11 +207,14 @@ program, or a freestanding conversation and its source-level descendants.
 Session keys are `claude:cc-<canonical uuid>`,
 `claude:cc-<parent uuid>/agent-<id>`, and `opencode:<session id>`.
 Session metadata, its zlib-level-6 JSON body, and its aggregate unit commit in
-one transaction. Metadata retains names, source records, costs/tokens, models,
+one transaction. A changed attribution also removes the old aggregate if its
+last member left, in that same transaction. A concurrent record-only capture
+cannot overwrite a conversation already captured from its transcript.
+Metadata retains names, source records, costs/tokens, models,
 effort, telemetry and seals. Archive columns use epoch milliseconds; the
 live-compatible `turn_facts_json` uses seconds and the existing `TurnLedger`
 summary shape (which excludes a native fork's copied base from its own facts).
-If neither records nor host supply a clock, `created_at` and `last_at` use the source file's `st_mtime_ns // 1_000_000` at archive time, not a zero sentinel; a changed witness republishes both old and new periods, including an old period now empty.
+If neither records nor host supply a clock, `created_at` and `last_at` use the source file's `st_mtime_ns // 1_000_000` at archive time, not a zero sentinel; a subagent never borrows its parent's host clock. A changed witness republishes both old and new periods, including an old period now empty.
 
 Bodies are dense source-order turns (`seq`, `role`, `ts`, `text`, then optional
 assistant `tools`, `model`, `effort`, or user `origin`). The SHA-256 is of the
@@ -162,7 +235,7 @@ does not read unchanged histories or telemetry. Ledger-only seal changes are
 separate unit changes and republish all the unit's member months.
 
 `verified(key)` in `oc_history.py` is the single V1–V3 gate for `verify`, dry
-runs and the later trim executor:
+runs and the trim executor:
 
 1. The row/body exist; version/codec, decompression, canonical-body hash, turn
    shape/count and absence of unparsable lines all check.
