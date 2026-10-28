@@ -19,6 +19,7 @@ from .lexical import (BODY_LIMIT, SOURCE_LIMIT, SLASH_COMMAND, ReaderError, call
 
 
 BLOCK_INDEX_LIMIT = 100_000
+ROW_PAGE_EVENTS = 250
 
 
 class RowsSource:
@@ -47,7 +48,7 @@ def _row_json(value):
 #   id=opc@SqliteRows,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Durable RowBackend on the host connection and current batch: indexed keys, stable scope positions, raw witnesses and event watermark; state reloads after rollback or ownership change, and startup requeue isolates unusable metadata per sid.,
+#   comment=Durable RowBackend on the host connection and current batch: indexed keys, stable scope positions, raw witnesses and watermark; reload after rollback or ownership change, with one persisted unreadable status/reason/time for projection failures or unusable startup metadata.,
 # ]
 class SqliteRows:
     def __init__(self, store, sid):
@@ -91,6 +92,12 @@ class SqliteRows:
                          agent_info=list(self.agent_info.items()))
         self.store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)', (self.sid, _row_json(self.data)))
         self.cache_tag = self.tag(self.data)
+
+    def mark_unreadable(self, error):
+        """Persist this set's failure after its projection has been rolled back, in the caller's batch."""
+        self.data.update(status='unreadable', reason=f'{type(error).__name__}: {str(error)[:200]}',
+                         at=time.time())
+        self.save()
 
     @property
     def built_through(self):
@@ -373,19 +380,35 @@ class SqliteRows:
 #   id=opc@backfill_rows_page,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=One resumable background page on the host connection: at most 250 events in its own batch; queued/running ownership and the complete handover are durable together; callable on a copy without starting a Host.,
+#   comment=One resumable background slice on the host connection: at most 250 events and the caller's elapsed-work budget, with at least one event of progress; a SAVEPOINT isolates failed projection and persists unreadable in the same batch, skipped thereafter; rows and watermark commit together.,
 # ]
-def backfill_rows_page(store, sid, backend=None):
+def backfill_rows_page(store, sid, backend=None, *, stop=None):
+    """Commit one event-boundary slice, or roll its projection back and persist unreadable.
+
+    Missing/complete/unreadable sets are never recreated or projected. The caller rechecks
+    tombstones before every page and supplies its elapsed-work stop predicate.
+    """
     backend = backend or SqliteRows(store, sid)
     backend.sync()
-    if backend.data['status'] == 'complete':
+    if backend.cache_tag is None or backend.data['status'] not in ('queued', 'running'):
         return backend
     with store.batch():
         backend.data['status'] = 'running'
-        backend.save()
-        if project_through(RowsSource(store), sid, RowProjector(backend), limit=250):
-            backend.data['status'] = 'complete'
-            backend.save()
+        backend.save()  # Starts the SQLite transaction before the nested SAVEPOINT.
+        store.db.execute('SAVEPOINT rows_page')
+        try:
+            complete = project_through(RowsSource(store), sid, RowProjector(backend),
+                                       limit=ROW_PAGE_EVENTS, stop=stop, ensure_progress=True)
+        except Exception as error:
+            store.db.execute('ROLLBACK TO rows_page')
+            store.db.execute('RELEASE rows_page')
+            backend.reload()  # SQLite rollback does not undo the backend's Python mutations.
+            backend.mark_unreadable(error)  # A storage/rollback/mark failure still escapes Store.batch.
+        else:
+            store.db.execute('RELEASE rows_page')
+            if complete:
+                backend.data['status'] = 'complete'
+                backend.save()
     return backend
 
 
@@ -634,25 +657,30 @@ def read_frame(cursor, store, frames=None):
 #   id=opc@project_through,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=The one ordered replay driver over every event kind; owns gap checks and the existing per-event diagnostic/abandon policy, with explicit page limits and caller stop predicates.,
+#   comment=The one ordered replay driver over every event kind; owns gap checks and diagnostic/abandon policy, count limits and page/event stop predicates; background elapsed-work slices opt into at least one event of progress without changing viewer stop boundaries.,
 # ]
-def project_through(store, sid, projector, frames=None, *, limit=None, stop=None):
+def project_through(store, sid, projector, frames=None, *, limit=None, stop=None, ensure_progress=False):
     """Consume past built_through, returning True only on a complete replay page.
 
     stop(event) runs before each event; stop(None) before each page. The distinction
     lets the existing viewer retain its exact >= page / > event budget boundary.
     limit counts consumed events, not frames or rows. A stalled page returns False.
+    ensure_progress defers a stop until one event has advanced, even if reading the
+    page or that event alone exceeds a background time budget. Viewer stops keep
+    their existing exact boundaries by default; a zero count limit still stops.
     """
     backend, consumed = projector.backend, 0
     while True:
-        if (limit is not None and consumed >= limit) or (stop and stop(None)):
+        if ((limit is not None and consumed >= limit) or
+                (stop and stop(None) and (consumed or not ensure_progress))):
             return False
         size = min(500, limit - consumed) if limit is not None else 500
         page = store.replay(cursor=backend.built_through, sid=sid, limit=size)
         if page.get('gap'):
             raise ReaderError(409, 'gap', 'durable replay gap; reselect')
         for event in page['events']:
-            if (limit is not None and consumed >= limit) or (stop and stop(event)):
+            if ((limit is not None and consumed >= limit) or
+                    (stop and stop(event) and (consumed or not ensure_progress))):
                 return False
             backend.begin(event)
             try:

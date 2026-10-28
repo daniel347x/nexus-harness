@@ -368,6 +368,38 @@ def test_driver_stop_before_pages_and_events_and_stalled_continuation():
     assert idx.cursor == 'store:3'
 
 
+@pytest.mark.parametrize('spent_by', ['page-read', 'one-event'])
+def test_driver_elapsed_stop_preserves_event_boundary_and_at_least_one_progress(spent_by):
+    source = MemoryStore([event(n, 'process_started') for n in range(1, 4)])
+    idx = memory_index()
+    backend = TraceRows(idx)
+    projector = RowProjector(backend)
+    clock, checks = [0.0], []
+    replay, project = source.replay, projector.project
+    def slow_page(**kwargs):
+        page = replay(**kwargs)
+        if spent_by == 'page-read':
+            clock[0] += .030
+        return page
+    def slow_event(*args):
+        project(*args)
+        if spent_by == 'one-event':
+            clock[0] += .030  # One event may exceed 20 ms, but must still advance once.
+    source.replay, projector.project = slow_page, slow_event
+    def stop(e):
+        checks.append(None if e is None else e['cursor'])
+        return clock[0] >= .020
+    assert not project_through(source, SID, projector, limit=250, stop=stop, ensure_progress=True)
+    assert idx.cursor == 'store:1' and idx.revision == 1
+    assert backend.hooks == [('begin', 'store:1'), ('advance', 'store:1')]
+    assert checks == [None, 'store:1', 'store:2']
+    assert project_through(source, SID, projector)
+    assert idx.cursor == 'store:3' and idx.revision == 3
+    assert len([hook for hook, _ in backend.hooks if hook == 'begin']) == 3
+    # Existing callers may stop before any work; explicit count zero never promises progress.
+    assert not project_through(source, SID, projector, limit=0, stop=stop, ensure_progress=True)
+
+
 @pytest.mark.parametrize('fault', ['total', 'start', 'next_start', 'incomplete', 'no-progress'])
 def test_read_frame_retains_slice_witness_failures(fault):
     source = MemoryStore([], {'store:1': b'{"n":1.2300}'})
@@ -596,20 +628,21 @@ def test_malformed_row_set_still_binds_and_health_keeps_unreadable_after_backfil
         store.db.commit()
         store.db.close()
         visited = []
-        def checked_page(store, sid, backend):
+        def checked_page(store, sid, backend, **kwargs):
             visited.append(sid)
             assert sid != bad
-            return backfill_rows_page(store, sid, backend)
+            return backfill_rows_page(store, sid, backend, **kwargs)
         monkeypatch.setattr('claude_headless.host.backfill_rows_page', checked_page)
         host = Host(root, tmp_path / 'host.sock', builder, auth)
         assert host.rows_health()['unreadable'] == ['cc-' + bad]
         serving = asyncio.create_task(host.serve())
         try:
             await until(lambda: host.socket_path.exists())
-            await host.rows_backfill_task
+            await until(lambda: host.rows_backfill_status in ('complete', 'failed'))
             client = Client(host.socket_path)
             health = (await client.acall('health'))['rows_backfill']
             assert health['status'] == 'complete' and health['error'] is None
+            assert not host.rows_backfill_task.done()  # Quiescent, not a one-pass task that has terminated.
             assert health['unreadable'] == ['cc-' + bad] and health['remaining_sessions'] == 1
             assert health['built_through']['cc-' + bad] == 0 and visited == [good]
             rows = await client.acall('rows', execution_id='cc-' + bad)

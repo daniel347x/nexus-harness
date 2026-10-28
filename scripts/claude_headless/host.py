@@ -3,6 +3,7 @@ import asyncio
 from collections import deque
 from datetime import datetime, timezone
 import fcntl
+import gc
 import hashlib
 import json
 import math
@@ -21,11 +22,14 @@ from .store import FORGET_TABLES, JUNK_TABLES, Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, user_origin
 from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
-from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page
+from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page, ROW_PAGE_EVENTS
 from .root_search import judge as judge_root_search
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
+ROW_SLICE_MS = 20
+ROW_COMMIT_HEADROOM_MS = 10  # FULL-sync commits/checkpoints are part of the measured page, not free work.
+ROW_YIELD_TURNS = 8  # Let socket accept/read/dispatch/write finish before another projection slice.
 KNOWN_TYPES = {'user', 'assistant', 'result', 'system', 'stream_event', 'control_request',
                'control_response', 'control_cancel_request', 'command_lifecycle',
                'rate_limit_event', 'tool_progress', 'tool_use_summary', 'auth_status'}
@@ -1741,6 +1745,8 @@ class Host:
         self.store = Store(self.root)
         self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
+        self.rows_backfill_wake = asyncio.Event()
+        self.rows_backfill_wake.set()  # Startup's queued sets join the long-lived worker after bind.
         self.store.rows_writer = self.append_rows
         self.changed = asyncio.Event()
         self.launch_builder, self.auth_check = launch_builder, auth_check
@@ -1763,7 +1769,6 @@ class Host:
         self.forget_rows_deleted = self.forget_done = self.forget_batches = 0
         self.forget_failed = []
         self.forget_max_transaction_ms = 0
-        self.rows_unreadable = []
         self.rows_backfill_status = 'idle'
         # Set by the Supervisor only for a tick failure no single session explains; the next clean tick clears it.
         self.supervision_error = self.supervision_error_detail = self.last_supervision_error = None
@@ -1831,8 +1836,14 @@ class Host:
                 self.start_receipt_error = type(error).__name__
                 await asyncio.sleep(.25)  # no expiry/usable-startup-aborting timeout
 
+    # @beacon[
+    #   id=opc@Host.append_rows,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Atomic bounded append projection: an index range of at most 251 events admits one 250-event page, otherwise queue and wake background catch-up; a SAVEPOINT rolls failed derived work back, reloads its cache and persists unreadable while raw events commit.,
+    # ]
     def append_rows(self, sid, frames=None):
-        """Project in the caller's batch; a failure invalidates the cache for sync after rollback."""
+        """Project at most one page in the append batch; queued history never delays raw evidence."""
         if not sid:
             # A host-wide event (sid '', e.g. a quota-check deferral) has no conversation rows. A row set
             # for '' would replay EVERY session's events, since replay treats an empty sid as "all".
@@ -1841,12 +1852,30 @@ class Host:
         backend = getattr(session, 'rows', None) or SqliteRows(self.store, sid)
         backend.sync()
         if backend.data['status'] == 'complete':
+            # seq is global: its difference is NOT this conversation's event count.
+            pending = self.store.db.execute('SELECT seq FROM events WHERE sid=? AND seq>? ORDER BY seq LIMIT ?',
+                (sid, backend.data['built_through'], ROW_PAGE_EVENTS + 1)).fetchall()
+            if len(pending) > ROW_PAGE_EVENTS:
+                backend.data['status'] = 'queued'
+                backend.save()
+                self.rows_backfill_wake.set()
+                return
+            self.store.db.execute('SAVEPOINT rows_append')
             try:
-                project_through(RowsSource(self.store), sid, RowProjector(backend), frames)
-            except Exception:
-                # Stored tags are tuples or None. Never reload this still-uncommitted batch.
-                backend.cache_tag = object()
-                raise
+                project_through(RowsSource(self.store), sid, RowProjector(backend), frames, limit=ROW_PAGE_EVENTS)
+            except Exception as error:
+                try:
+                    self.store.db.execute('ROLLBACK TO rows_append')
+                    self.store.db.execute('RELEASE rows_append')
+                    # Projection writes row tables only, never Store.dirty. Preserve the caller's pending records.
+                    backend.reload()
+                    backend.mark_unreadable(error)
+                except Exception:
+                    backend.cache_tag = object()  # Storage failure rolls the caller's whole batch back.
+                    raise
+            else:
+                self.store.db.execute('RELEASE rows_append')
+        # An already queued/running set is owned by the worker. Its raw appends must not trigger another inventory.
 
     # @beacon[
     #   id=opc@Host.forget,
@@ -2000,48 +2029,60 @@ class Host:
     #   id=opc@Host.backfill_rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Background convergence, live sessions first then newest logs: one 250-event page per batch with an await between; recheck tombstones before each page and skip persisted unreadable sets; per-page failures are listed while the walk continues, and an escaping task failure names failed status and error in health.,
+    #   comment=Long-lived wake-driven round-robin catch-up, live first: one 250-event slice per set per round with commit headroom under the 20 ms target and socket loop turns outside batches; freeze the retained startup heap against GC history walks until shutdown, refresh the queue only on new ownership, recheck tombstones, and skip persisted unreadable sets.,
     # ]
     async def backfill_rows(self):
-        """Walk resumable pages once, skipping tombstones even if forgotten during a yield."""
+        """Share elapsed-work slices fairly for the process's life; never hold a batch across a yield."""
+        # This task starts after bind. The retained record cache is a large, long-lived graph: repeatedly
+        # walking it in a full cyclic-GC pass made even tiny projected frames take 20-28 ms on the real copy.
+        # freeze() moves the existing heap to GC's permanent generation without a heap walk. Refcounts still
+        # free replaced acyclic records, and new allocations/cycles keep ordinary GC. One Host owns this
+        # process; unfreeze on task exit so fixture/embedded lifetimes do not retain that graph afterwards.
         try:
             self.rows_backfill_status = 'running'
             self.rows_backfill_error = None
-            self.rows_unreadable = []
-            sessions = [(r[0], r[1]) for r in self.store.db.execute(
-                "SELECT r.sid, COALESCE(MAX(e.seq),0) FROM row_sets r LEFT JOIN events e ON e.sid=r.sid "
-                "WHERE json_extract(r.body,'$.status') NOT IN ('complete','unreadable') AND r.sid!='' GROUP BY r.sid")]
-            sessions.sort(key=lambda item: (item[0] not in self.sessions, -item[1]))
-            for sid, _ in sessions:
-                backend = SqliteRows(self.store, sid)
-                while backend.data['status'] != 'complete':
+            gc.freeze()
+            self.rows_backfill_wake.set()
+            pending = {}
+            while True:
+                if self.rows_backfill_wake.is_set():
+                    self.rows_backfill_wake.clear()
+                    # Small metadata inventory on wake only, never an events aggregate or a scan per page/round.
+                    queued = [sid for sid, body in self.store.db.execute("SELECT sid, body FROM row_sets WHERE sid!=''")
+                              if json.loads(body)['status'] in ('queued', 'running')]
+                    pending = {sid: pending.get(sid) for sid in queued}
+                if not pending:
+                    self.rows_backfill_status = 'complete'  # No queued set; unreadable is a separate persisted fact.
+                    await self.rows_backfill_wake.wait()
+                    continue
+                self.rows_backfill_status = 'running'
+                for sid in sorted(pending, key=lambda sid: sid not in self.sessions):
                     if (self.store.get('sessions', sid) or {}).get('archived'):
-                        break
-                    try:
-                        backend = backfill_rows_page(self.store, sid, backend)
-                    except Exception:
-                        backend.reload()  # the page, including any partial mutations, rolled back
-                        with self.store.batch():
-                            backend.data['status'] = 'queued'
-                            backend.save()
-                        self.rows_unreadable.append('cc-' + sid)
-                        break
-                    await asyncio.sleep(0)  # no transaction spans a yield
-                await asyncio.sleep(0)
-            self.rows_backfill_status = 'complete'
+                        del pending[sid]
+                    else:
+                        deadline = self.monotonic() + (ROW_SLICE_MS - ROW_COMMIT_HEADROOM_MS) / 1000
+                        backend = backfill_rows_page(self.store, sid, pending[sid],
+                            stop=lambda event: self.monotonic() >= deadline)
+                        if backend.data['status'] in ('queued', 'running') and backend.cache_tag is not None:
+                            pending[sid] = backend
+                        else:
+                            del pending[sid]
+                    for _ in range(ROW_YIELD_TURNS):
+                        await asyncio.sleep(0)  # Commit first; let the socket pipeline finish before the next slice.
         except Exception as error:
             self.rows_backfill_status = 'failed'
             self.rows_backfill_error = f'{type(error).__name__}: {str(error)[:200]}'
+        finally:
+            gc.unfreeze()
 
     def rows_health(self):
-        """Report durable progress and unreadable sets plus failed-task status/error, without a shape change."""
+        """Report durable progress and unreadable sets; complete means no queued work, not task termination."""
         states = [(sid, json.loads(body)) for sid, body in self.store.db.execute("SELECT sid, body FROM row_sets WHERE sid!=''")]
         return {'status': self.rows_backfill_status,
                 'error': getattr(self, 'rows_backfill_error', None),
                 'remaining_sessions': sum(body['status'] != 'complete' for _, body in states),
                 'built_through': {'cc-' + sid: body['built_through'] for sid, body in states},
-                'unreadable': list(dict.fromkeys([*self.rows_unreadable,
-                    *('cc-' + sid for sid, body in states if body['status'] == 'unreadable')]))}
+                'unreadable': ['cc-' + sid for sid, body in states if body['status'] == 'unreadable']}
 
     def row_state(self, execution_id):
         sid = native_id(execution_id)

@@ -744,7 +744,9 @@ Streamed text/thinking/tool-input witness lists live in row_parts, not growing c
 row reads hydrate only that row's still-active lists. Superseded parts remain append-only witnesses.
 One shared `RowProjector`/`project_through` interprets the log for both the live writer and backfill.
 Every host append passes the synchronous rows hook, inside the existing native-read batch (or one
-append batch outside reads); rows never commit independently. A rollback erases that read's rows too.
+append batch outside reads); rows derived there commit with its raw events. A storage failure rolls
+the whole read back. A projection-only failure rolls back to its SAVEPOINT, reloads the backend's
+in-memory state and marks that set `unreadable` in the same transaction, so raw events still commit.
 Row `seq` is dense from zero **within each scope**, permanent across process generations; `ordinal`
 is arrival order across scopes. `changed`/`body_changed` are durable global **event** seqs.
 
@@ -753,10 +755,14 @@ and `as_of`. The last two watermarks are numeric global event seqs, not cursor s
 is the consumed prefix, as_of the newest committed event of this session when the synchronous read
 answered. No await splits a reply's reads. The backend's internal built_through property converts its
 stored number to `identity:seq` for replay; this does not change event cursor semantics.
-Epochs are durable `rows-…` identities; `complete|queued|running|unreadable` records exclusive ownership.
+Epochs are durable `rows-…` identities; `complete|queued|running|unreadable` records ownership/availability.
 Absent rows answer `epoch:null,status:"queued",built_through:0,counts:{}`; a consumer falls back.
-Only a complete set is current; while queued/running the live writer appends events but never projects
-them, and only the background backfill does. A new session starts complete and empty.
+Only a complete set is current. An append projects a complete set only when an indexed range of at
+most 251 entries proves at most 250 events remain (global seq differences are not event counts).
+Otherwise it queues the set in that same batch and wakes backfill; no old-log catch-up runs inside
+the append. While queued/running the live writer appends raw events but never projects them, and
+only backfill does. An unreadable set retains a short `reason` and `at` (epoch seconds) in its own row;
+appends still commit raw events, and backfill never retries it. A new session starts complete and empty.
 
 `rows` returns `{rows,epoch,status,built_through,counts,incidents,incident_count,as_of,has_more,
 next_from_seq}`. Every row includes `scope`, `seq`, `ordinal` and the projector's structure/witnesses.
@@ -786,17 +792,27 @@ row witnesses are retained. Requeue never turns `unreadable` back into `queued`.
 removing that sid's `row_sets` row lets the next start seed a fresh queued set. A full offline re-projection
 also clears that sid's other five derived row tables (not events or raw files), so old keys/positions
 are not reused.
-`Host.backfill_rows` starts after the supervisor: live sessions first, then newest logs, at most 250
-events per transaction, with an await **between** pages so list/state/Send keep running. The page that
-reaches the log tail marks complete in the same transaction. Interruption resumes at built_through.
-A persisted unreadable set is skipped, not retried; health derives its unreadable IDs from the stored
-status even before backfill starts, after its in-memory list resets, and after restart. The existing
-per-page failure list is retained too. Neither stops the remaining walk.
+
+`Host.backfill_rows` starts after the supervisor and stays alive, waking whenever an append queues a
+set. Its in-memory queue refreshes on wake, not by rescanning event history each round. It walks sets
+round-robin, live sessions first, one page per set per round: at most 250 events and a named host
+`ROW_SLICE_MS = 20` elapsed target, checked before each page/event with 10 ms reserved for the FULL-sync
+commit/checkpoint (`ROW_COMMIT_HEADROOM_MS`), not an assumption that committing is free. At least one event advances
+even if that event or the page read alone spends the work budget. The task freezes the retained startup heap
+into cyclic GC's permanent generation after bind: reference counts still free replaced acyclic records and
+new cycles collect normally, without re-walking the old record cache during every full GC. Task exit unfreezes
+it; no full collection or startup scan is added. Each page is one transaction; eight
+zero-delay loop turns **between** pages let socket accept/read/dispatch/write finish so list/state/Send
+keep running. Tombstones are rechecked before every page; a deleted set is never recreated. The page
+that reaches the tail marks complete with its rows and watermark. Interruption resumes at built_through.
+A failed page rolls its projection back to a SAVEPOINT and persists `unreadable` in that same batch;
+other sets continue. This status survives restart; there is no automatic rebuild/retry path.
 
 Health advertises the four methods, `row_schema:1`, and `rows_backfill:{status,error,remaining_sessions,
 built_through,unreadable}`. Backfill status is idle/running/complete/failed; a task-wide failure names
 its exception class and message (cropped to 200 characters) in error, otherwise null. Complete means
-the walk finished, not that unreadable sessions were silently accepted. remaining_sessions includes those not complete;
+no queued/running set remains, not that unreadable sessions were silently accepted or the task ended.
+remaining_sessions includes those not complete;
 built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. The pane reads
 complete rows first, cold-opening at the newest page; missing/building/unreadable rows or an older host
 use the same full forward replay from event zero. That fallback retains its two-second budget and
