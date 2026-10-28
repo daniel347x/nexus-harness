@@ -1130,9 +1130,9 @@ conversation to resume. Use the state root reported by health (normally
     session. First activation seeds missing stream ends before serving; later starts use primary-key
     stream lookups and indexed per-conversation event heads, with one reconstruction transaction per
     record. On an isolated **1,070-record / 18,788,580-event** backup (14.70 GB, private empty run
-    folders, empty-sid junk retained), process start to socket bound was **15.47 s first / 2.13 s
-    second**, versus **18.72 s / 21.10 s** before U4.1. Standalone requeue took **87 ms** (five
-    samples, maximum 87.3 ms). This measures host startup, not the entire guarded account-switch,
+    folders, empty-sid junk retained), process start to socket bound was **16.57 s first / 2.30 s
+    second**, versus **18.72 s / 21.10 s** before U4.1. Standalone requeue took **90 ms** (five
+    samples, maximum 90.2 ms). This measures host startup, not the entire guarded account-switch,
     native resume or history loading; the first fill and a later older-writer invalidation can still
     pay the old per-stream scan cost. No earlier bind, second writer/connection, TTL or startup
     event-index build is introduced.
