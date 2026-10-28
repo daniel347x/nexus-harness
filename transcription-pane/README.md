@@ -1218,7 +1218,9 @@ current behavior only.
   labels), **runtime** (Native Claude, the default, or catalog-backed OpenCode as above), model (for
   Native Claude, free entry with suggestions: any model the host's own launch rule accepts, so a new
   release needs no pane change; paid-context/provider routes stay refused by the host) and thinking
-  (default Opus 5.5 / xhigh; an explicit choice is kept). **Launch & select** posts
+  (default Opus 5.5 / xhigh; an explicit choice is kept). An accepted **Launch & select** or sub-session **Send**
+  closes its box immediately, with status still visible; a refusal reopens the draft, but a waiting launch
+  stays closed. **Launch & select** posts
   `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort}`;
   the server (`claude_launch.py`) runs the operator launcher's exact `run_launch` (compose, publish,
   one host `launch` with role Manager, nothing sent), starting a stopped host first with
@@ -2771,7 +2773,8 @@ Managers' names from this phone's last good Claude read (`pane_m_v1:claude_manag
 names only) and says so. Its state line reads *Getting
 ready · Send waits for it*. A Send while it is still starting waits until it is ready, as a Send
 to a sleeping Manager waits after its reconnect; editing the text or choosing another Manager
-cancels that Send. A refused launch keeps the form open with the host's reason. A lost reply
+cancels that Send. **Start** or sub-session **Send** closes its box immediately, with status still visible;
+a refused launch reopens the draft with the reason. A lost reply
 keeps watching the list for that launch.
 
 **Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only:

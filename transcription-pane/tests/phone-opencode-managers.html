@@ -133,6 +133,12 @@
           fx.claudeReceipts.set(body.messageUuid,receipt);
           data=claudeEnv({targetRef:body.targetRef,executionId:body.executionId,generation:body.generation,uuid:fx.C.uuid,receipt});
         }else if(u.pathname==='/api/claude/launch-defaults')data=claudeEnv({name:'Manager-Session-190',model:'claude-opus-5-5',effort:'xhigh'});
+        else if(u.pathname==='/api/claude/launch-manager'){
+          if(fx.launchGate){fx.launchHeld=true;await fx.launchGate;fx.launchHeld=false;}
+          if(fx.nativeOutcome==='refused')return json({error:'fixture launch refused'},409);
+          if(fx.nativeOutcome==='no-reply')return json({error:'fixture reply pending'},502);
+          data=claudeEnv({uuid:body.nativeUuid,executionId:'cc-'+body.nativeUuid,name:body.name,generation:1,state:'initializing',sent:false});
+        }
         else if(u.pathname==='/api/claude/first-messages'&&fx.firstMessages)data=claudeEnv({...fx.firstMessages,defaults:{},custom:{}});
         else if(u.pathname==='/api/claude/context'){
           const text='[USER] Claude context\\n[ASSISTANT] buildContext',mode=q.historyMode||'whole';
@@ -169,6 +175,8 @@
           data=enrich(rec);
         }else if(u.pathname==='/api/opencode/launch-manager'){
           fx.launches.push(body);const rec=fx.ops.get(body.operationId);
+          if(fx.launchGate){fx.launchHeld=true;await fx.launchGate;fx.launchHeld=false;}
+          if(fx.launchOutcome){rec.state=fx.launchOutcome;return json(env(rec));}
           if(!rec)return json(env({error:'missing'}),404);
           if(rec.state!=='prepared')return json(env(enrich(rec)));
           if(fx.lossLaunchOnce){
@@ -523,6 +531,42 @@
     check('＋ New Manager takes the same controls back, still on the choice made in the ↳ box',el('new-choices-slot').contains(choicesM)&&
       el('sub-form').hidden&&!el('new-form').hidden&&el('new-runtime').value==='opencode'&&el('new-agent').value==='manager-gpt');
     fx.claudeDown=false;
+
+    // Close on the accepted click, not a created/ready receipt, for both boxes and both runtimes.
+    for(const runtime of ['claude','opencode'])for(const sub of [false,true])for(const outcome of (runtime==='claude'?['waiting','refused','no-reply']:['accepted','failed','conflict'])){
+      api.state.launch=null;
+      el('new-runtime').value=runtime;el('new-runtime').dispatchEvent(new w.Event('change'));
+      if(sub)await api.openNewSub();else await api.openNewManager();
+      if(!sub)el('new-name').value='Manager-Session-950';
+      const form=el(sub?'sub-form':'new-form'),other=el(sub?'new-form':'sub-form'),status=el(sub?'sub-status':'new-status'),
+        name=el('new-name').value,text=el('sub-text').value,selected=api.state.selected,sendCount=fx.sendPosts.length+fx.claudePosts.length;
+      let release;fx.launchGate=new Promise(resolve=>release=resolve);
+      fx.nativeOutcome=runtime==='claude'?outcome:null;fx.launchOutcome=runtime==='opencode'?outcome:null;
+      const pending=sub?api.launchNewSub():api.launchManager();
+      check(runtime+' '+(sub?'↳':'＋')+' '+outcome+': accepted click closes the box synchronously',form.hidden&&other.hidden&&
+        el(sub?'new-sub':'new').getAttribute('aria-expanded')==='false');
+      await until(()=>fx.launchHeld,'deferred launch');
+      check('unanswered launch keeps box closed, current target and first message waiting',form.hidden&&api.state.selected===selected&&fx.sendPosts.length+fx.claudePosts.length===sendCount);
+      release();await pending;
+      const waiting=['waiting','no-reply','accepted'].includes(outcome);
+      check(runtime+' '+outcome+': waiting stays closed; immediate refusal reopens the same intact draft',form.hidden===waiting&&other.hidden&&
+        (waiting||(el('new-name').value===name&&el('sub-text').value===text))&&el('new-runtime').value===runtime&&
+        el('new-agent').value==='manager-gpt'&&el('new-oc-model').value==='2'&&el('new-oc-variant').value==='xhigh');
+      check('launch status stays visible outside both phone boxes',status.textContent.length>0&&status.getBoundingClientRect().height>0&&
+        !form.contains(status)&&!other.contains(status));
+      fx.launchGate=null;fx.launchOutcome=null;fx.nativeOutcome=null;
+    }
+    api.state.launch=null;
+    for(const runtime of ['claude','opencode'])for(const sub of [false,true]){
+      el('new-runtime').value=runtime;el('new-runtime').dispatchEvent(new w.Event('change'));
+      if(sub)await api.openNewSub();else await api.openNewManager();
+      const crypto=w.crypto,text=el('sub-text').value,postsBefore=fx.launches.length;
+      Object.defineProperty(w,'crypto',{configurable:true,value:{}});
+      await (sub?api.launchNewSub():api.launchManager());
+      check(runtime+' '+(sub?'↳':'＋')+': missing UUID allocation keeps the same box and draft',!el(sub?'sub-form':'new-form').hidden&&
+        el('sub-text').value===text&&fx.launches.length===postsBefore&&api.state.launch===null);
+      Object.defineProperty(w,'crypto',{configurable:true,value:crypto});
+    }
 
     check('no fixture/script error escaped during the run',fx.postErrors.length===0);
     const passed=checks.filter(c=>c.passed).length;

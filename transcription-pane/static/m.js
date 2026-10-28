@@ -2846,8 +2846,8 @@ const phoneManager = (() => {
   // the list carries it, before it has any message; the first Send waits for it to be ready.
   const LAUNCH_MS=150000, LAUNCH_WATCH_MS=10*60*1000;
   const ocLaunch={models:[],agents:[],agent:'manager',mcp:null,loaded:false,reading:false,error:null};
-  // A launch's status line: New Manager's, or ↳'s while its box is the one open (both launch through here).
-  function newStatus(value, error=false) { notice(value,error,$('new-form').hidden && $('sub-form') && !$('sub-form').hidden ? 'sub-status' : 'new-status'); }
+  // The choices stay in the launch's box after it closes; its status lives outside both boxes.
+  function newStatus(value, error=false) { notice(value,error,$('new-choices')?.parentNode === $('sub-choices-slot') ? 'sub-status' : 'new-status'); }
   // ＋ New Manager and ↳ share ONE set of runtime/model/thinking controls (#m-new-choices): it moves into the box
   // being opened, so a sub-session offers exactly New Manager's choices. One box is open at a time.
   function placeChoices(slot) {
@@ -2932,6 +2932,7 @@ const phoneManager = (() => {
   }
   async function phoneOpenNewManager() {
     setMoreMenu(false); setSubForm(false); placeChoices('new-choices-slot'); setNewForm(true); showRuntimePanels();
+    subStatus('');
     void loadFirstMessages(true).catch(e=>newStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.',true));
     if (state.launch) return; // its own status line is already saying how the launch goes
     newStatus('A fresh conversation with today’s Manager prompt; its first message goes out when it is ready.'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
@@ -2947,16 +2948,19 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ＋ New Manager Start: the desktop's exact POST /api/claude/launch-manager with a browser-allocated UUID (a repeat or lost reply answers the first launch, never a second conversation) and its reply checks, Opus 5.5 / xhigh unless chosen; the current Manager and the draft are untouched, and the list then adopts the new Manager and sends its first message (the saved default, or ↳'s text via given = {name, opening}).,
+  //   comment=Phone native launch closes its New Manager or ↳ box synchronously before awaits; refusals reopen the draft and waiting keeps it closed with status outside. Retains the desktop's caller-UUID POST and adoption/first-message rules; given = {name, opening, sub} from ↳.,
   // ]
   async function phoneLaunchManager(given={}) {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
     if (newRuntime() === 'opencode') return phoneLaunchOpenCode(given);
+    const setForm=given.sub ? setSubForm : setNewForm;
     // Free entry: any model the host's own launch rule accepts (a new release needs no phone change).
     const name=String(given.name ?? $('new-name').value).trim(), model=$('new-model').value.trim() || 'claude-opus-5-5', effort=$('new-effort').value || 'xhigh';
     if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
+    if (!globalThis.crypto?.randomUUID) { newStatus('This browser cannot allocate a session UUID; nothing was launched.',true); return false; }
     $('new-name').blur();
     const launch={uuid:crypto.randomUUID(),name,model,effort,phase:'launching',started:Date.now(),selectionRevision:state.selectionRevision};
+    setForm(false);
     state.launch=launch; renderNewManager();
     const opening=given.opening ?? await newOpening(name);
     if (opening) launch.opening=opening;
@@ -2973,6 +2977,7 @@ const phoneManager = (() => {
         newStatus('No reply yet ('+e.message+'). If the launch went through, '+name+' appears in the list and is selected automatically.');
       } else {
         launch.phase='failed';
+        setForm(true);
         newStatus('New Manager not started: '+e.message+' · nothing changed; your draft and current Manager are kept.',true);
       }
     }
@@ -2985,7 +2990,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLaunchOpenCodeManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=＋ New Manager on OpenCode: the chosen real-catalog model + variant and installed persona, with the workspace's MCP state as information only. The caller create id and exact intent are persisted by the shared journal before one execute request; a lost reply or reload polls that same native ses_ id (never a second create), the form closes only on the created receipt, and the new Manager is selected and sent the launch's first message once (phoneSendOpeningOpenCode). The current Manager and draft stay untouched.,
+  //   comment=Phone OpenCode launch closes its New Manager or ↳ box before preparation awaits, reopening the draft on refusal/failed/conflict but not while waiting; status stays outside. The shared journal still persists one exact create intent, polls lost replies query-only and sends the first message only after adoption. given = {name, opening, sub} from ↳.,
   // ]
   async function phoneLaunchOpenCode(given={}) {
     // A native launch in flight owns the one launch slot; an OpenCode launch owns it only while still launching. A
@@ -2996,10 +3001,12 @@ const phoneManager = (() => {
     const name=String(given.name ?? $('new-name').value).trim(), agent=$('new-agent').value || 'manager', ref=newRef();
     if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
     if (!ref) { newStatus('Choose an available model from the catalog first; nothing is started.',true); return false; }
+    const setForm=given.sub ? setSubForm : setNewForm;
     $('new-name').blur();
     const launch={runtime:'opencode',name,agent,model:ref,phase:'launching',started:Date.now(),
       selectionRevision:state.selectionRevision,selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,selected:state.selected,page:state.page,
       operationId:null,nativeId:null,record:null,polling:false};
+    setForm(false);
     state.launch=launch; renderNewManager();
     const opening=given.opening ?? await newOpening(name);
     if (opening) launch.opening=opening;
@@ -3019,6 +3026,7 @@ const phoneManager = (() => {
       state.launch={...state.launch,record:executed}; renderNewManager();
       if (executed.receipt?.state === 'created') { await adoptOpenCodeLaunch(executed); return true; }
       if (['failed','conflict'].includes(executed.receipt?.state)) {
+        setForm(true);
         state.launch=null; renderNewManager();
         newStatus('New Manager not started: '+(executed.receipt?.detail || executed.receipt?.state)+' · nothing changed; your draft and current Manager are kept.',true);
         return false;
@@ -3026,6 +3034,7 @@ const phoneManager = (() => {
       newStatus('Launch intent saved; the same operation is checked for its created receipt — never a second conversation.');
       return true;
     } catch (e) {
+      setForm(true);
       if (state.launch === launch || state.launch === pendingLaunch) state.launch=null; renderNewManager();
       notice('New Manager not started: '+e.message+' · saved intents are query-only; your draft and current Manager are kept.',true);
       return false;
@@ -3172,10 +3181,11 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneOpenNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ↳ New sub-session: names the next sub-session of the newest primary among the chips (manager-order.js nextSub; with the Claude read failing and no Claude chip, also the Claude names this phone last saw) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); Send starts it through New Manager's launch with that text as its first message.,
+  //   comment=Phone ↳ names the newest primary's next letter (also remembered Claude names when its host is down), opens the saved first-message draft with New Manager's shared runtime/model/thinking controls and clears the other box's external status. Send uses New Manager's launch and this text as its first message; the crisis route can be OpenCode/GPT.,
   // ]
   async function phoneOpenNewSub() {
     setMoreMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
+    notice('',false,'new-status');
     // Claude host down and no Claude chip listed: number from the Claude Managers this phone last saw as well.
     const remembered=state.claudeListError && !state.managers.some(t=>backendOf(t) === 'claude') ? rememberedClaudeNames() : [];
     const order=globalThis.opcManagerOrder, names=state.managers.map(managerNames).concat(remembered), next=order?.nextSub?.(names), form=$('sub-form');
@@ -3197,12 +3207,18 @@ const phoneManager = (() => {
         'Add the reason at the end, choose the runtime, model and thinking, then Send: it starts '+next.name+' and sends this as its first message.');
     box.focus(); try { box.setSelectionRange(box.value.length,box.value.length); } catch (_) { /* focus is enough */ }
   }
+  // @beacon[
+  //   id=opc-pane@phoneLaunchNewSub,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Sub-session Send uses the selected New Manager runtime with its own box as the synchronous close/refusal-reopen owner; retains the edited first message on refusal and clears it only after an accepted launch.,
+  // ]
   async function phoneLaunchNewSub() {
     const form=$('sub-form'), name=form.dataset.name, opening=$('sub-text').value;
     if (!name) return subStatus('Open ↳ again: no sub-session is named yet.',true);
     if (!opening.trim()) return subStatus('The first message is empty; nothing was started.',true);
     $('sub-text').blur(); subStatus('');
-    if (await phoneLaunchManager({name,opening})) { setSubForm(false); $('sub-text').value=''; form.dataset.name=''; }
+    if (await phoneLaunchManager({name,opening,sub:true})) { setSubForm(false); $('sub-text').value=''; form.dataset.name=''; }
     // The launch's own refusal is already in this box (newStatus); one said elsewhere (the page's status) is copied in.
     else if ($('sub-status').dataset.error !== 'true')
       subStatus('Not started.'+($('status').dataset.error === 'true' && $('status').textContent ? ' '+$('status').textContent : ''),true);
