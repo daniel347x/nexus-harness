@@ -25,7 +25,7 @@
         if (url === '/api/tool-selection') data = {epoch:'fixture', revision:fixture.revision, selection:fixture.selection};
         else if (url.startsWith('/api/tool-record')) { fixture.readCount++; data = fixture.nativeRecord || {epoch:'fixture', revision:fixture.revision, part:{id:fixture.selection.partId,type:'tool',state:fixture.state},diff:fixture.diff,fetchedAt:Date.now()}; }
         else if (url.startsWith('/api/claude/artifact?')) { fixture.artifactReads=(fixture.artifactReads||0)+1; data=fixture.artifact; }
-        else if (url === '/api/tool-selection/clear') { fixture.revision++; fixture.selection=null; data={ok:true}; }
+        else if (url === '/api/tool-selection/clear') { (fixture.clears ||= []).push(opts.body); fixture.revision++; fixture.selection=null; data={ok:true}; }
         else if (url.startsWith('/api/claude/events?') || url.startsWith('/api/claude/target?')) {
           if (fixture.deferTargets) return await new Promise(resolve=>fixture.targetReads.push(resolve));
           data=fixture.targetData;
@@ -327,6 +327,21 @@
     w.fixture.nativeRecord = {...nativeEdit, epoch:'fixture', revision:w.fixture.revision, selection:w.fixture.selection}; await reread();
     check('a native Claude Edit carries snapshot.diff through the same component: no Show all left over from the last call', region.querySelector('.opc-diff-path')?.textContent === '/fixture/app.py' &&
       rows().length === 5 && region.querySelector('.opc-diff-show').hidden && texts('.opc-diff-add .opc-diff-new').join() === '11,12');
+    // Item 7 · ✕ clear: the head row's button empties the pane at once and compare-and-clears exactly the held call.
+    const clearButton = el('inspector-clear'), headBox = d.querySelector('.inspector-head').getBoundingClientRect(), clearBox = clearButton.getBoundingClientRect();
+    check(`✕ clear sits at the right end of the head row, enabled while a call is held (${Math.round(headBox.right - clearBox.right)}px from the edge)`, !clearButton.disabled &&
+      clearButton.textContent.includes('clear') && clearBox.width > 0 && headBox.right - clearBox.right < 12 && clearBox.top >= headBox.top - 0.5 && clearBox.bottom <= headBox.bottom + 0.5);
+    const heldRevision = w.fixture.revision, clearsBefore = (w.fixture.clears || []).length; clearButton.click();
+    check('… a click empties the pane at once: the empty title, no text, no diff, no time, no error; the button disables', el('inspector-title').textContent === 'No tool call selected · click a tool in the conversation' &&
+      input.textContent === '' && output.textContent === '' && region.hidden && el('inspector-time').textContent === '' && el('inspector-note').textContent === '' && clearButton.disabled &&
+      getComputedStyle(panel).display === (d.body.classList.contains('claude-mode') ? 'flex' : 'none'));
+    await sleep(60);
+    check(`… and clears exactly that call on the server (${w.fixture.clears?.at(-1)})`, w.fixture.clears.length === clearsBefore + 1 &&
+      w.fixture.clears.at(-1) === JSON.stringify({epoch:'fixture', revision:heldRevision}) && w.fixture.selection === null);
+    el('inspector-retry').click(); await sleep(60);
+    check('… the next poll sees the cleared mailbox and keeps the pane empty', el('inspector-title').textContent.startsWith('No tool call selected') && input.textContent === '' && clearButton.disabled);
+    await select(opencodeSelection('prt_after'), {status:'completed',input:{command:'echo after'},output:'after clear'}, undefined);
+    check('… and the next deliberate click shows as usual', output.textContent === 'after clear' && !clearButton.disabled && panel.classList.contains('held'));
     check('Diff wiring raised no page errors: ' + w.fixture.errors.join('; '), w.fixture.errors.length === 0);
     document.body.dataset.testPassed = 'true';
   } catch (error) {

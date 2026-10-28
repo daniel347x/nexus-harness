@@ -4,6 +4,7 @@
   const $ = id => document.getElementById(id);
   const panel = $('tool-inspector'), input = $('inspector-input'), output = $('inspector-output');
   const LIMIT = 16 * 1024 * 1024, SNAPSHOT_LIMIT = 8 * 1024 * 1024;
+  const EMPTY_TITLE = 'No tool call selected · click a tool in the conversation';
   const pretty = { input: true, output: true };
   const readable = { input: true, output: true };
   const wrap = { input: true, output: true };
@@ -195,40 +196,72 @@
     }
   }
 
+  // Drops the held call's reads, diff reader, artifact and text: the common start of a new held call and of the empty pane.
+  function blank(title) {
+    generation++; recordController?.abort(); resetArtifact(); clearDiff();
+    snapshot = null; terminal = false; disconnected = false; failures = 0; nextRead = 0;
+    forget(input); forget(output);
+    sourceChoice.input.clear(); sourceChoice.output.clear();
+    $('inspector-title').textContent = title;
+    input.textContent = ''; output.textContent = ''; input.scrollTop = output.scrollTop = 0;
+    input.scrollLeft = output.scrollLeft = 0;
+    $('inspector-input-label').textContent = 'Input'; $('inspector-output-label').textContent = 'Output';
+    sizeLabels.delete($('inspector-input-label')); sizeLabels.delete($('inspector-output-label'));
+    $('inspector-time').textContent = '';
+  }
+  // The empty pane, as at page load: Claude mode keeps its column (empty), OpenCode mode hides an unheld inspector.
+  function unhold() {
+    blank(EMPTY_TITLE); selected = null;
+    panel.classList.toggle('held', false);
+    $('inspector-outer-divider').hidden = true;
+    $('inspector-origin').textContent = ''; note('');
+    $('inspector-clear').disabled = true;
+  }
+
   // @beacon[
   //   id=opc-pane@selectInspection,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Independent epoch/revision cursor: only deliberate Inspect selections replace the held call (and drop the old call's diff reader); stale reads cannot resurrect an old one. The panel never closes.,
+  //   comment=Independent epoch/revision cursor: only deliberate Inspect selections replace the held call (and drop the old call's diff reader); stale reads cannot resurrect an old one. A same-epoch empty mailbox (✕ clear, the conversation-switch auto-clear, another tab) empties the pane; a new epoch (pane-server restart) keeps the last snapshot, labeled.,
   // ]
   function selectInspection(mail) {
     const key = `${mail.epoch}:${mail.revision}`;
     if (cursor === key) return;
     cursor = key;
     if (!mail.selection) {
-      if (selected) {
+      if (selected?.epoch === mail.epoch) unhold();
+      else if (selected) {
         generation++; recordController?.abort(); disconnected = true;
-        note('Selection relay cleared or restarted. Last snapshot retained; click Inspect again to reconnect.', true);
+        note('Selection relay restarted. Last snapshot retained; click Inspect again to reconnect.', true);
       }
       return;
     }
-    generation++; recordController?.abort(); resetArtifact(); clearDiff();
-    selected = { epoch: mail.epoch, revision: mail.revision, ...mail.selection };
-    snapshot = null; terminal = false; disconnected = false; failures = 0; nextRead = 0;
-    forget(input); forget(output);
-    sourceChoice.input.clear(); sourceChoice.output.clear();
+    const held = { epoch: mail.epoch, revision: mail.revision, ...mail.selection };
+    blank(held.toolName || held.association?.toolName || 'Tool inspector');
+    selected = held;
     panel.classList.toggle('held', true);
     $('inspector-outer-divider').hidden = false;
-    $('inspector-title').textContent = selected.toolName || selected.association?.toolName || 'Tool inspector';
+    $('inspector-clear').disabled = false;
     $('inspector-origin').textContent = selected.backend === 'claude' ?
       `Claude · ${selected.sessionTitle || 'Session'} · ${selected.identity?.sessionUuid}\n${selected.workspaceName} · ${selected.source} · read-only\n${selected.identity?.scope} · record ${selected.identity?.recordUuid} · block ${selected.identity?.blockIndex} · call ${selected.identity?.callId}` :
       `OpenCode · ${selected.sessionTitle || 'Session'} · ${selected.sessionId}\n${selected.workspaceName || 'Workspace'} · ${selected.origin} · ${selected.instanceId}\nmessage ${selected.messageId} · part ${selected.partId}`;
-    input.textContent = ''; output.textContent = ''; input.scrollTop = output.scrollTop = 0;
-    input.scrollLeft = output.scrollLeft = 0;
-    $('inspector-input-label').textContent = 'Input'; $('inspector-output-label').textContent = 'Output';
-    sizeLabels.delete($('inspector-input-label')); sizeLabels.delete($('inspector-output-label'));
-    $('inspector-time').textContent = '';
     note('Reading selected stored call…'); // Incoming selections never focus an element.
+  }
+
+  // @beacon[
+  //   id=opc-pane@clearInspection,
+  //   slice_labels=opc-pane,opc-codenomad-tools,
+  //   kind=ast,
+  //   comment=The head row's ✕ clear: empties the pane at once and compare-and-clears the held call on the server, so every tab empties too; a newer click already in the mailbox is never cleared (it shows on the next poll).,
+  // ]
+  async function clearInspection() {
+    if (!selected) return;
+    const { epoch, revision } = selected;
+    unhold();
+    try {
+      await json('/api/tool-selection/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ epoch, revision }) });
+    } catch { /* a newer click or a restart replaced it: the next poll shows that */ }
   }
 
   // @beacon[
@@ -328,6 +361,7 @@
     catch { if (version === generation) note('Saved-artifact clipboard unavailable; select the separate saved text manually.', true); }
   };
   $('inspector-retry').onclick = () => { terminal = false; nextRead = 0; failures = 0; void pollInspection(); };
+  $('inspector-clear').onclick = () => { void clearInspection(); };
   for (const kind of ['input', 'output']) {
     const wrapToggle = $('inspector-wrap-' + kind), region = kind === 'input' ? input : output;
     wrapToggle.checked = true;
@@ -357,7 +391,10 @@
     };
   }
   // The held call's callRef, read-only: a handle clicked in the inspector roots View at that call's turn (app.js).
-  globalThis.opcToolInspector = Object.freeze({ heldCallRef: () => selected?.callRef || null });
+  // held(): which call the pane holds, read by the sessions frame to clear a call that belongs to another conversation.
+  globalThis.opcToolInspector = Object.freeze({ heldCallRef: () => selected?.callRef || null,
+    held: () => selected && Object.freeze({ epoch: selected.epoch, revision: selected.revision, backend: selected.backend || 'opencode',
+      sessionId: selected.sessionId || null, sessionUuid: selected.identity?.sessionUuid || null }) });
   document.addEventListener('selectionchange', render);
   document.addEventListener('visibilitychange', () => { void pollInspection(); });
   setInterval(() => { void pollInspection(); }, 700);

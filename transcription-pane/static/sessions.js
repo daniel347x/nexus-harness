@@ -27,6 +27,8 @@
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
   const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
+  // This tab's last accepted Inspect and the conversation it was clicked in (sessionStorage: survives a reload, not the tab).
+  const HELD_CALL = 'pane_tool_held';
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
   const GROUPS_CLOSED = 'pane_subagent_groups_closed', GROUPS_CLOSED_MAX = 300;
   // Refusals that mean "these handles no longer name anything" (a pane-server restart, an evicted or
@@ -69,7 +71,7 @@
     const state = { session:null, scope:null, leaf:null, epoch:null, target:null, generation:0, listGeneration:0,
       listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false, startKey:undefined, abort:null, loading:false, loadingMode:null,
       pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, rowsAhead:null, indexingContinuation:null, firstCursor:null,
-      accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, callTurns:new Map(),
+      accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, held:storedHeld(), callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
@@ -119,6 +121,8 @@
     function storedPairs(key) { try{const v=JSON.parse(doc.defaultView?.localStorage?.getItem(key) || '[]');return new Map(Array.isArray(v)?v.filter(x=>Array.isArray(x)&&typeof x[0]==='string'&&typeof x[1]==='boolean'):[]);}catch(_){return new Map();} }
     function storeList(key,values) { try{doc.defaultView?.localStorage?.setItem(key,JSON.stringify(values));}catch(_){/* display preference only */} }
     function storedOpen(key) { try{return doc.defaultView?.localStorage?.getItem(key)==='true';}catch(_){return false;} }
+    function storedHeld() { try{const v=JSON.parse(doc.defaultView?.sessionStorage?.getItem(HELD_CALL) || 'null');return v && ref(v.epoch) && Number.isSafeInteger(v.revision) && typeof v.conversation==='string'?v:null;}catch(_){return null;} }
+    function holdIn(held) { state.held=held;try{const s=doc.defaultView?.sessionStorage;if(held)s?.setItem(HELD_CALL,JSON.stringify(held));else s?.removeItem(HELD_CALL);}catch(_){/* this tab only; a reload forgets it */} }
     function storedSections() {
       try{const value=JSON.parse(doc.defaultView?.localStorage?.getItem(SIDEBAR_SECTIONS) || '{}');
         if(!value || typeof value!=='object' || Array.isArray(value))return {collapsed:new Set(),activeOnly:new Set()};
@@ -3041,7 +3045,7 @@
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens either backend in the one viewer, newest Following on a switch. Manager selection remembers its whole numbered family at the top; browsing workers/children keeps that family and the editor target. Claude main Managers and GET-validated OpenCode Managers alone auto-target; History stays read-only and no browsing wakes a process.,
+    //   comment=Opens either backend in the one viewer, newest Following on a switch; a different conversation clears the tool pane's held call (leaveHeld). Manager selection remembers its whole numbered family at the top; browsing workers/children keeps that family and the editor target. Claude main Managers and GET-validated OpenCode Managers alone auto-target; History stays read-only and no browsing wakes a process.,
     // ]
     async function browse(session, scope=null, leaf=null) {
       const childGeneration=state.childGeneration;
@@ -3066,6 +3070,7 @@
       const switched=state.session?.sessionRef!==session.sessionRef || isOpenCode(state.session)!==isOpenCode(session);
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
       if(switched){state.follow=true;state.followPaused=false;state.selectionPause=false;}
+      leaveHeld(); // the tool pane's call belongs to the conversation it was clicked in
       $('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');ribbon();
       if(isManagerRow(session))state.topManager=session;
       if(childGeneration!==state.childGeneration){state.childError=null;state.childLoaded=false;message('subagents-status','');}
@@ -4508,9 +4513,25 @@
       if(state.accepted && (state.accepted.epoch!==data.epoch || state.accepted.revision!==data.revision || data.selection?.callRef!==state.accepted.callRef)) {state.accepted=null;mark();message('inspect-status','Held call closed or replaced; click deliberately to select again.');}
       return data;
     }
+    // @beacon[
+    //   id=opc-pane@leaveHeld,
+    //   slice_labels=opc-pane,opc-codenomad-tools,
+    //   kind=ast,
+    //   comment=Desktop tool-pane auto-clear: a held call belongs to the conversation it was inspected in, so once a different conversation shows (identityOf: re-opening or reconnecting the same one never clears) its mailbox selection is compare-and-cleared, which empties the pane in every tab; a newer click or a restart is never touched. This tab's own clicks are known exactly (state.held, kept across a reload); a call the pane holds from elsewhere (the CodeNomad extension, another tab) is judged by its own session: OpenCode by its ses_ id, Claude only against an OpenCode or History conversation.,
+    // ]
+    function leaveHeld() {
+      if(sidebarOnly || !state.session)return;
+      const here=identityOf(state.session),own=state.held,gone=[];
+      if(own && own.conversation!==here){gone.push(own);holdIn(null);}
+      let pane=null;try{pane=doc.defaultView?.parent?.opcToolInspector?.held?.() || null;}catch(_){pane=null;}
+      const foreign=pane && !(own && own.epoch===pane.epoch && own.revision===pane.revision);
+      if(foreign && (pane.backend==='opencode'?'opencode:'+pane.sessionId!==here:isOpenCode(state.session) || state.session.backend==='history'))gone.push(pane);
+      for(const {epoch,revision} of gone)
+        void json('/api/tool-selection/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({epoch,revision})}).catch(()=>{/* a newer click or a restart replaced it */});
+    }
     // One deliberate click: its backend and exact call identity are frozen here, before any await.
     function inspect(call) {
-      const action={...call,backend:call.backend==='opencode'?'opencode':'claude',generation:state.generation,sequence:++state.clickSequence,observedAt:Date.now()};
+      const action={...call,backend:call.backend==='opencode'?'opencode':'claude',generation:state.generation,sequence:++state.clickSequence,observedAt:Date.now(),conversation:identityOf(state.session)};
       callTurn(call.callRef);  // remembered now, while its row is on screen: the inspector's handles root View at this turn
       state.queued=action;state.pending=action;state.accepted=null;state.failed=null;mark();
       message('inspect-status','Inspect pending · not yet accepted');void relay();
@@ -4526,7 +4547,7 @@
     //   id=opc-pane@relayInspect,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Posts the latest deliberate Inspect click by its frozen backend (Claude callRef/epoch to /api/claude/inspect; an OpenCode part to /api/opencode/inspect), checks the ACK names exactly that click, then requires the shared mailbox's epoch, revision and selection to still agree before the accepted highlight; a later click or a browse drops a late ACK; nothing retries by itself.,
+    //   comment=Posts the latest deliberate Inspect click by its frozen backend (Claude callRef/epoch to /api/claude/inspect; an OpenCode part to /api/opencode/inspect), checks the ACK names exactly that click and remembers it as held with the conversation it was clicked in (leaveHeld clears it once another conversation shows, also when the switch beat the ACK), then requires the shared mailbox's epoch, revision and selection to still agree before the accepted highlight; a later click or a browse drops a late ACK; nothing retries by itself.,
     // ]
     async function relay() {
       if(state.posting)return;state.posting=true;
@@ -4535,8 +4556,9 @@
           const oc=action.backend==='opencode';
           const data=oc?await json('/api/opencode/inspect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,backend:'opencode',id:action.sessionId,messageId:action.messageId,partIndex:action.partIndex,callRef:action.callRef,fileEpoch:action.fileEpoch,selectorId:clientId,sequence:action.sequence,observedAt:action.observedAt})}):
             await json('/api/claude/inspect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,backend:'claude',callRef:action.callRef,fileEpoch:action.fileEpoch,selectorId:clientId,sequence:action.sequence,observedAt:action.observedAt})});
-          if(action.generation!==state.generation || action.sequence!==state.clickSequence)continue;
           if(oc?!ocAck(data,action):data.selection?.backend!=='claude' || data.selection.callRef!==action.callRef || data.selection.fileEpoch!==action.fileEpoch || data.selection.selectorId!==clientId || data.selection.sequence!==action.sequence)throw new Error('Inspect ACK identity changed');
+          holdIn({epoch:data.epoch,revision:data.revision,conversation:action.conversation});
+          if(action.generation!==state.generation || action.sequence!==state.clickSequence){leaveHeld();continue;}
           const current=await mailbox();
           if(action.generation!==state.generation || action.sequence!==state.clickSequence)continue;
           if(current.epoch!==data.epoch || current.revision!==data.revision || current.selection?.callRef!==action.callRef ||

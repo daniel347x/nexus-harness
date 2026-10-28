@@ -47,6 +47,8 @@ body:not(.claude-mode) #tool-inspector:not(.held) { display: none; }
 #inspector-details > summary { font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #inspector-details[open] > summary { white-space: normal; }
 #inspector-time { font-variant-numeric: tabular-nums; }
+/* ✕ clear: the head row's right end, beside Read saved artifact; never squeezed by a long tool name. */
+#inspector-clear { flex-shrink: 0; align-self: flex-start; white-space: nowrap; }
 #inspector-origin { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 3.5em; overflow: auto; margin: 2px 0; }
 #inspector-note { color: var(--blue); max-height: 3em; overflow: auto; flex-shrink: 0; }
 #inspector-note.error { color: var(--red); }

@@ -371,15 +371,50 @@ test('delayed old response cannot overwrite a later deliberate click, including 
   f.api.selectInspection(mail(3, 'prt_b')); assert.equal(f.api.state().snapshot, null);
 });
 
-test('round 9a: the pane never closes; it holds a call from the first click and clears nothing on the server', async () => {
+test('item 7: the pane holds a call from the first click; a same-epoch clear (another tab, the conversation switch) empties it, a restart keeps it', async () => {
   const f = fixture();
   assert.equal(f.el('tool-inspector').classList.contains('held'), false);
   await f.api.pollInspection(); assert.equal(f.el('tool-inspector').classList.contains('held'), true);
-  assert.equal(f.el('inspector-outer-divider').hidden, false);
-  assert.ok(!f.requests.some(([url]) => url === '/api/tool-selection/clear'));
+  assert.equal(f.el('inspector-outer-divider').hidden, false); assert.equal(f.el('inspector-clear').disabled, false);
+  assert.ok(!f.requests.some(([url]) => url === '/api/tool-selection/clear'), 'holding or reading never clears');
   assert.equal(f.el('inspector-close').onclick, undefined); assert.equal(f.el('inspector-collapse').onclick, undefined);
   f.mailbox({ epoch: 'epoch', revision: 2, selection: null }); f.advance(); await f.api.pollInspection();
-  assert.equal(f.el('tool-inspector').classList.contains('held'), true); assert.ok(f.api.state().snapshot);
+  assert.equal(f.api.state().selected, null); assert.equal(f.api.state().snapshot, null);
+  assert.equal(f.el('tool-inspector').classList.contains('held'), false); assert.equal(f.el('inspector-outer-divider').hidden, true);
+  assert.equal(f.el('inspector-title').textContent, 'No tool call selected · click a tool in the conversation');
+  assert.equal(f.el('inspector-input').textContent, ''); assert.equal(f.el('inspector-output').textContent, '');
+  assert.equal(f.el('inspector-origin').textContent, ''); assert.equal(f.el('inspector-time').textContent, '');
+  assert.equal(f.el('inspector-note').textContent, '', 'a deliberate clear is no error'); assert.equal(f.el('inspector-clear').disabled, true);
+  assert.ok(!f.requests.some(([url]) => url === '/api/tool-selection/clear'), 'an observed clear posts nothing');
+  // The next deliberate click is held as usual.
+  f.mailbox(mail(3, 'prt_b')); f.response(record({ status: 'completed', input: {}, output: 'B' }, 3, 'prt_b'));
+  f.advance(); await f.api.pollInspection();
+  assert.equal(f.api.state().selected.partId, 'prt_b'); assert.equal(f.el('inspector-output').textContent, 'B');
+});
+
+test('item 7: ✕ clear empties the pane at once and compare-and-clears exactly the held call; a newer click still shows', async () => {
+  const f = fixture(); f.response(record({ status: 'completed', input: { command: 'pwd' }, output: 'out' }));
+  await f.api.pollInspection(); assert.equal(f.el('inspector-output').textContent, 'out');
+  const reads = f.reads.length;
+  f.el('inspector-clear').onclick();
+  // At once, before the server answers: the empty state as at page load.
+  assert.equal(f.api.state().selected, null); assert.equal(f.el('inspector-output').textContent, '');
+  assert.equal(f.el('inspector-title').textContent, 'No tool call selected · click a tool in the conversation');
+  assert.equal(f.el('inspector-clear').disabled, true); assert.equal(f.el('tool-inspector').classList.contains('held'), false);
+  await new Promise(setImmediate);
+  const posts = f.requests.filter(([url]) => url === '/api/tool-selection/clear');
+  assert.equal(posts.length, 1); assert.deepEqual(JSON.parse(posts[0][1].body), { epoch: 'epoch', revision: 1 });
+  assert.equal(posts[0][1].method, 'POST'); assert.equal(posts[0][1].headers['Content-Type'], 'application/json');
+  f.advance(); await f.api.pollInspection(); assert.equal(f.api.state().selected, null); assert.equal(f.reads.length, reads, 'no read after clear');
+  assert.equal(f.el('inspector-note').textContent, '');
+  // Nothing held: the button does nothing.
+  f.el('inspector-clear').onclick(); await new Promise(setImmediate);
+  assert.equal(f.requests.filter(([url]) => url === '/api/tool-selection/clear').length, 1);
+  // A click that landed after the held one is never cleared by ✕ (compare-and-clear) and shows on the next poll.
+  f.mailbox(mail(5, 'prt_c')); f.advance(); await f.api.pollInspection(); assert.equal(f.api.state().selected.partId, 'prt_c');
+  f.mailbox(mail(6, 'prt_d')); f.el('inspector-clear').onclick(); await new Promise(setImmediate);
+  f.advance(); await f.api.pollInspection(); assert.equal(f.api.state().selected.partId, 'prt_d');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.ctx.opcToolInspector.held())), { epoch: 'epoch', revision: 6, backend: 'opencode', sessionId: 'ses_original', sessionUuid: null });
 });
 
 test('round 9a: the head row shows the call date and time in ET and how long it took (OpenCode part start/end, native record seconds); unknown stays blank', async () => {
@@ -450,7 +485,7 @@ test('offline/missing/mismatched records retain labeled snapshot, throttle retri
   assert.equal(f.api.state().selected.partId, 'prt_a');
 });
 
-test('restart/clear does not erase held snapshot or read a different service until another click', async () => {
+test('a restart (new epoch) does not erase held snapshot or read a different service until another click', async () => {
   const f = fixture(); await f.api.pollInspection(); const n = f.reads.length;
   f.mailbox({ epoch: 'new_epoch', revision: 0, selection: null }); f.advance(); await f.api.pollInspection();
   assert.equal(f.api.state().disconnected, true); assert.equal(f.el('tool-inspector').classList.contains('held'), true);

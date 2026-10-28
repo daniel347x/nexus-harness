@@ -9,7 +9,7 @@ const session={sessionRef:'session',uuid:'native-uuid',title:'Test',cwd:'unknown
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
 const callEvent=n=>({...event(n),calls:[{callRef:'call'+n,block:0,id:'id'+n,name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:env({status:'unavailable',reason:'test'})}]});
 const page=(events,extra={})=>env({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',...extra});
-function fixture(transport,{embedded=true,opencode,family}={}) {
+function fixture(transport,{embedded=true,opencode,family,storage}={}) {
   const elements=new Map(),requests=[],messages=[],timers=new Map(),ocRequests=[],familyRequests=[];let time=100000,timerId=0,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read (role=Manager) is its own lane, never counted as a
   // conversation page or a windowed inventory read. Its paired OpenCode programs read keeps the test's rows.
@@ -32,7 +32,7 @@ function fixture(transport,{embedded=true,opencode,family}={}) {
   let box=env({epoch:'mail',revision:1,selection:null});
   const parent={postMessage:m=>messages.push(m)},origin='http://127.0.0.1:9911';
   const doc={hidden:false,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),
-    defaultView:embedded?{frameElement:{id:'claude-sessions-frame'},parent,location:{origin},addEventListener(){}}:null};
+    defaultView:embedded?{frameElement:{id:'claude-sessions-frame'},parent,location:{origin},addEventListener(){},sessionStorage:storage}:null};
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,Date:class extends Date{static now(){return time;}},
     setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
     BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{
@@ -332,6 +332,52 @@ test('exact accepted call rehydrates remount and scope reset does not clear serv
   f.api.reconcile([event(2)],'delta','epoch');assert.ok(f.api.state.accepted);const postCount=f.requests.filter(([u])=>u==='/api/claude/inspect').length;
   await f.api.browse(session);assert.equal(f.api.state.accepted,null);assert.equal(f.requests.filter(([u])=>u==='/api/claude/inspect').length,postCount);
   f.box({epoch:'mail',revision:3,selection:null});await f.api.poll();assert.equal(f.api.state.accepted,null);
+});
+// Item 7: the tool pane's held call belongs to the conversation it was inspected in.
+const other={...session,sessionRef:'other',uuid:'other-uuid',title:'Other'};
+function heldFixture(options={},{delay=false}={}) {
+  let release=null;const clears=[];
+  const f=fixture((url,opts)=>{
+    if(url.startsWith('/api/claude/events'))return page([callEvent(1)],{sessionRef:url.includes('sessionRef=other')?'other':'session'});
+    if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body),m={epoch:'mail',revision:2,selection:{...c}};f.box(m);return delay?new Promise(r=>release=()=>r(m)):m;}
+    if(url==='/api/tool-selection/clear'){const b=JSON.parse(opts.body);clears.push(b);const m={epoch:'mail',revision:b.revision+1,selection:null};f.box(m);return m;}
+  },options);
+  return Object.assign(f,{clears,release:()=>release()});
+}
+test('item 7: opening a different conversation clears the held call it was inspected in; re-opening the same one never does',async()=>{
+  const store=new Map(),storage={getItem:k=>store.get(k) ?? null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const f=heldFixture({storage});
+  await f.api.browse(session);f.api.state.rows.get('r1').calls[0].node.onclick();await f.flush();await f.flush();
+  assert.ok(f.api.state.accepted);assert.deepEqual({...f.api.state.held},{epoch:'mail',revision:2,conversation:'native:windows-history:native-uuid'});
+  assert.ok(store.has('pane_tool_held'),'kept for a reload of this tab');
+  await f.api.browse(session);await f.flush();assert.deepEqual(f.clears,[],'re-opening the same conversation keeps the call');
+  await f.api.browse(other);await f.flush();
+  assert.deepEqual(f.clears,[{epoch:'mail',revision:2}],'exactly the held call, compare-and-clear');
+  assert.equal(f.api.state.held,null);assert.equal(store.has('pane_tool_held'),false);
+  await f.api.browse(session);await f.api.browse(other);await f.flush();assert.equal(f.clears.length,1,'nothing more to clear');
+  // A reload of this tab remembers its held call: switching away after the reload still clears it.
+  store.set('pane_tool_held',JSON.stringify({epoch:'mail',revision:4,conversation:'native:windows-history:native-uuid'}));
+  const g=heldFixture({storage});assert.equal(g.api.state.held.revision,4);
+  await g.api.browse(session);await g.flush();assert.equal(g.clears.length,0);
+  await g.api.browse(other);await g.flush();assert.deepEqual(g.clears,[{epoch:'mail',revision:4}]);
+});
+test('item 7: a switch that beats the Inspect ACK still clears that call; a later click in the same conversation is kept',async()=>{
+  const f=heldFixture({},{delay:true});
+  await f.api.browse(session);f.api.state.rows.get('r1').calls[0].node.onclick();await f.flush();
+  await f.api.browse(other);f.release();await f.flush();await f.flush();
+  assert.equal(f.api.state.accepted,null);assert.deepEqual(f.clears,[{epoch:'mail',revision:2}]);
+  const g=heldFixture({},{delay:true});
+  await g.api.browse(session);g.api.state.rows.get('r1').calls[0].node.onclick();await g.flush();
+  await g.api.browse(session);g.release();await g.flush();await g.flush();
+  assert.deepEqual(g.clears,[],'the same conversation re-opened keeps it');assert.equal(g.api.state.held.revision,2);
+});
+test('item 7: a call the pane holds from elsewhere: OpenCode by its ses_ id; a Claude one only against a non-Claude conversation',async()=>{
+  const f=heldFixture();let held=null;f.parent.opcToolInspector={held:()=>held};
+  held={epoch:'mail',revision:7,backend:'opencode',sessionId:'ses_elsewhere1',sessionUuid:null};
+  await f.api.browse(session);await f.flush();assert.deepEqual(f.clears,[{epoch:'mail',revision:7}]);
+  held={epoch:'mail',revision:9,backend:'claude',sessionId:null,sessionUuid:'someone-else'};
+  await f.api.browse(other);await f.flush();assert.equal(f.clears.length,1,'a Claude call while a Claude conversation shows is kept');
+  held=null;await f.api.browse(session);await f.flush();assert.equal(f.clears.length,1,'nothing held, nothing posted');
 });
 test('production history sender and pane receiver handshake only across their own embedded window, browse independent',async()=>{
   const {pane}=require('./pane-fixture.cjs'),editor=pane();
