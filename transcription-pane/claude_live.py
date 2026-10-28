@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -22,7 +23,9 @@ from functools import wraps
 from itertools import islice
 from bisect import bisect_right
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from concurrent.futures import Future
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -231,6 +234,16 @@ class RowsUnavailable(Exception):
         self.execution = execution
 
 
+class HistoryRequestGone(Exception):
+    """The HTTP viewer disappeared before observation started; no native work is involved."""
+
+
+@dataclass
+class _SharedHistoryRead:
+    future: Future = field(default_factory=Future)
+    checks: list = field(default_factory=list)
+
+
 @dataclass
 class RowsIndex:
     execution: str
@@ -282,6 +295,7 @@ class _OperationState(threading.local):
         self.deadline, self.read_depth = None, 0
         self.row_reads, self.rows_failed, self.row_origins = {}, set(), {}
         self.frames, self.host_methods = {}, None
+        self.start_check = None
 
 
 def _operation_field(name):
@@ -294,7 +308,7 @@ def _operation_field(name):
 #   id=opc-pane@reader_operation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Nested reads share only their own thread-local budget and row/frame staging; only real rows failures retry and deadlines never discard retained indexes or publish an unfinished read.,
+#   comment=Nested reads share only their own thread-local budget and staging; queued observation checks its viewer at the history start, only real rows failures retry, and deadlines never discard retained indexes or publish unfinished reads.,
 # ]
 def reader_operation(fn=None, *, lane='history'):
     """Own one observer budget on the history, control, or lock-free observation lane."""
@@ -306,6 +320,10 @@ def reader_operation(fn=None, *, lane='history'):
         with lock:
             previous = getattr(self, '_deadline', None)
             depth = self._read_depth
+            if depth == 0 and lane != 'control':
+                check = self._operation.start_check
+                if check is not None and not check():
+                    raise HistoryRequestGone()
             self._read_depth = depth + 1
             if depth == 0:
                 self._row_reads, self._rows_failed = {}, set()
@@ -369,6 +387,59 @@ def control_operation(fn):
 
 
 # @beacon[
+#   id=opc-pane@shared_history_read,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Only identical in-flight events addresses share one history operation; one leader publishes, every caller gets its own answer or the same failure, and a queued shared read starts only for a still-connected observer. Nothing is cached after completion.,
+# ]
+def shared_history_read(fn):
+    """Coalesce before the history lock; never hold maps while waiting or copying a page."""
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def shared(self, *args, **kwargs):
+        if self._read_depth:
+            return fn(self, *args, **kwargs)
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        key = (fn.__name__, tuple((name, value) for name, value in bound.arguments.items() if name != 'self'))
+        check = self._operation.start_check
+        with self.maps_lock:
+            entry = self._shared_reads.get(key)
+            leader = entry is None
+            if leader:
+                entry = self._shared_reads[key] = _SharedHistoryRead()
+            entry.checks.append(check)
+        if not leader:
+            value = entry.future.result()
+            if check is not None and not check():
+                raise HistoryRequestGone()
+            return deepcopy(value)
+
+        def any_observer():
+            # A departed leader must not discard the same page a live waiter still
+            # requested. These are only nonblocking socket peeks, outside maps.
+            with self.maps_lock:
+                checks = tuple(entry.checks)
+            return any(current is None or current() for current in checks)
+
+        self._operation.start_check = any_observer
+        try:
+            value = fn(self, *args, **kwargs)
+            entry.future.set_result(deepcopy(value))
+            return value
+        except BaseException as error:
+            entry.future.set_exception(error)
+            raise
+        finally:
+            self._operation.start_check = check
+            with self.maps_lock:
+                self._shared_reads.pop(key, None)
+
+    return shared
+
+
+# @beacon[
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
@@ -418,10 +489,21 @@ class ClaudeFacade:
         self.incident_cache = OrderedDict()
         # Refine's sent prose per frozen leaf identity: {row origin: {(chars, sha256 of the prose read)}}.
         self.context_witness = OrderedDict()
+        self._shared_reads = {}
 
     def __getattr__(self, name):
         # Compatibility for callers/tests using the original history inspection seams.
         return getattr(self.history, name)
+
+    @contextmanager
+    def history_request(self, start_check):
+        """Bind the handler's connected-viewer check to this thread, never to controls."""
+        previous = self._operation.start_check
+        self._operation.start_check = start_check
+        try:
+            yield
+        finally:
+            self._operation.start_check = previous
 
     def _ref(self, kind, identity):
         with self.maps_lock:
@@ -2251,8 +2333,9 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=History-lane witnessed page/delta renderer with operation-local raw batches; unpinned stored tails open newest-first, frozen paths stay addressed, and rowsAhead/diagnostics affect history and Refine only, never Manager selection or Send.,
+    #   comment=Identical in-flight pages share this history-lane witnessed renderer and its operation-local raw batches; frozen paths stay addressed, unpinned stored tails open newest-first, and rowsAhead/diagnostics never gate Manager selection or Send.,
     # ]
+    @shared_history_read
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
                targetRef=None, cursor=None, fromSeq=None):
