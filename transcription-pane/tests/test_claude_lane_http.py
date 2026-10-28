@@ -4,7 +4,7 @@ Real ``server.Handler`` on a scratch ``ThreadingHTTPServer(('127.0.0.1', 0))`` w
 host facade (``httpd.claude_reader``).  The fake host (an inert RowsHost/SlowHost pattern) sleeps
 MONDAY = 0.26 s of REAL wall-clock time per history-read call -- Monday's slow Claude host
 (2026-10-26) -- while ``state``, ``receipt``, ``control_receipt``, ``health`` and the Manager
-command verbs (``send``/``control``) answer instantly.  One history read is parked inside a host
+command verbs (``send``/``control``) answer instantly.  One history read runs inside a host
 call on its own thread (real 0.26 s sleeps, no fake clock or 12 s sleep); while it is in
 flight, each route is timed SERVER-side around ``Handler._claude_route`` (the actual route work),
 never by client round trip.
@@ -75,7 +75,7 @@ COMMAND_METHODS = frozenset(('send', 'steer', 'begin_control', 'get_settings', '
 TOLERANCE = 0.100            # Done: 100 ms of observer wait that is not a host call of its own
 REPS = 3                     # the prompt's minimum repetitions per case
 DEADLINE_SECONDS = 0.25      # shortened ONLY in the history thread's reader._deadline seam
-HISTORY_ROWS = 8             # small proven fixture; the gate, not the call count, holds the read
+HISTORY_ROWS = 8             # the same real renderer; each sample starts its own finite slow read
 CLIENT_TIMEOUT = 30          # this harness's own client sockets; nothing else is ever opened
 PROBE_HEADER = 'X-Lane-Probe'
 MESSAGE_TEXT = 'U4.4 lane harness message'
@@ -103,9 +103,9 @@ class LaneHost(SlowHost):
 
     ``charge='history'`` charges only the slow history verbs; ``charge='all'`` charges every verb,
     so a route's own calls are the only honest explanation for its elapsed time.
-    ``arm_gate()`` parks the NEXT history-read call inside the host until ``release_gate()``: a
-    deterministic "history read in flight" barrier.  Nothing is cancelled: the read only ever
-    waits, and every fake call is synchronous in-process I/O.
+    ``arm_gate(park=True)`` additionally parks the next history call for the deadline tests.
+    Ordinary measurements use naturally slow, finite reads so baseline numbers are actual
+    server latencies, not censored sample floors. Nothing is cancelled.
     """
 
     def __init__(self, *, charge='history', charge_seconds=MONDAY, batching=True):
@@ -549,7 +549,7 @@ def publish(document):
 
 
 class LaneHttpHistoryVariantTests(unittest.TestCase):
-    """The Done contract: control-lane routes answer while Monday's history read is loading."""
+    """The Done contract: control routes answer during each naturally slow history read."""
 
     def test_state_target_and_send_answer_within_100ms_while_history_is_in_flight(self):
         document = measure_lane(charge='history')

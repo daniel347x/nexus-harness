@@ -1936,7 +1936,7 @@ class Handler(BaseHTTPRequestHandler):
     #   comment=Guarded Claude funnel keeps Send/control and target authority independent of viewer reads; a disconnected queued viewer is skipped at its history start, never by cancelling native work. Inventory view/live/detail rules and each caller's own page metadata stay unchanged.,
     # ]
     def _claude_route(self, path, query):
-        """Route stored-label summaries without Workflowy reads, separately from optional history and row facts."""
+        """Route independent Manager controls and viewer reads; skip departed observation before its start."""
         try:
             self._claude_origin()
             if path in ('/api/claude/accounts', '/api/claude/account-switch', '/api/claude/account-switch/cancel'):

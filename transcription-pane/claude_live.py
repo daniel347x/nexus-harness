@@ -126,7 +126,7 @@ def host_row_fields(record) -> dict:
 #   comment=Read-only fixed local host IPC with a per-call observer deadline and a fresh socket; raw-frame batches and program_activity stay read-only and an observer disconnect never changes native work.,
 # ]
 class PaneHostClient:
-    """Bounded read-only IPC, raw batches included; a deadline disconnects only this reader, never the CLI."""
+    """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
     METHODS = frozenset(('list', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt', 'incident',
                          'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'))
 
@@ -1824,7 +1824,7 @@ class ClaudeFacade:
     #   comment=Optional operation-local whole-frame prefetch under its thread's deadline: health opts in once per outer read, remaining drains without a history cutoff, and skips/refusals/incomplete bytes use the same witnessed per-frame reader.,
     # ]
     def _prefetch(self, cursors, cache):
-        """Hint the ONE renderer with complete requested bytes; raw/hash witnesses still decide every body."""
+        """Hint this operation's renderer with whole frames; exact raw/hash witnesses still decide every body."""
         if 'raw_frames' not in (self._host_methods or ()):
             return
         frames = self._frames
@@ -1928,7 +1928,7 @@ class ClaudeFacade:
     #   comment=History-lane durable replay drains 500-event continuations within its own budget; the retained cursor survives partial reads and only short maps sections evict other indexes by aggregate summary bytes.,
     # ]
     def _refresh(self, idx, until=None):
-        """Full durable-replay drain: consume replay continuations (500-event pages)
+        """History-lane durable replay: consume continuations (500-event pages)
         until the indexed tail is reached ('complete'), the time budget is spent
         ('indexing', resumable from the retained cursor). `until` is _settle's absolute observer
         deadline; without one, a request drains for at most DRAIN_BUDGET_SECONDS."""
@@ -2270,7 +2270,8 @@ class ClaudeFacade:
 
         `modelUsage[model].contextWindow` is the actual window; a bounded reverse scan of
         the current generation's stdout is read-only and stat-cached. Unknown (None) beats
-        an assumed 1M — the pane still shows measured tokens without a window.
+        an assumed 1M — the pane still shows measured tokens without a window. This
+        facade's cache uses short maps sections; the file scan stays outside them.
         """
         run_dir = state.get("run_dir") if isinstance(state, dict) else None
         uuid = state.get("native_uuid") if isinstance(state, dict) else None
@@ -2347,7 +2348,7 @@ class ClaudeFacade:
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
                targetRef=None, cursor=None, fromSeq=None):
-        """Render the same addressed page/deltas, optionally prefetching their raw body witnesses in batches."""
+        """Render one shared addressed history page/delta, carrying explicit row damage on the raw fallback."""
         ref = targetRef or sessionRef
         if not self._has_live(ref):
             return self.history.events(sessionRef=sessionRef, scopeRef=scopeRef, leafRef=leafRef,
@@ -2832,7 +2833,7 @@ class ClaudeFacade:
     # ]
     @control_operation
     def target_authority(self, targetRef=None, sessionRef=None, scopeRef=None):
-        """A host target's authority without rendering its history.
+        """Control-lane host authority, without taking the history lock or rendering a page.
 
         The same exact execution, generation, role, capabilities and lifecycle that a history
         read's targetInfo carries, from one host `state` read; leafRef, fileEpoch, leafUuid and
@@ -3052,7 +3053,7 @@ class ClaudeFacade:
     # ]
     @control_operation
     def reconnect(self, targetRef, executionId, generation):
-        """Reconnect an ended or collected registered Manager conversation on demand.
+        """Reconnect on the control lane with only this operation's extended observer budget.
 
         The pane's Send path calls this first, then rebinds to the returned generation
         and delivers one new journaled Send. Identity is exact (execution + expected old
@@ -3149,7 +3150,7 @@ class ClaudeFacade:
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
-        """Freeze unchanged whole/budgeted prose, batching only eligible witnesses after Read Aloud's cut."""
+        """Freeze whole/budgeted prose on the history lane, batching eligible witnesses after Read Aloud's cut."""
         mode = check_history_mode(historyMode)
         if not self._has_live(targetRef):
             return self.history.context(targetRef, targetRevision, budgetBytes, mode, before=before)

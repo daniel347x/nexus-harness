@@ -40,6 +40,10 @@ This changes presentation only, not receipt ownership, draft clearing or Send/Re
 Host-registered Manager/Conductor/worker/helper/base sessions use the independent
 headless host's **durable conversation rows** through `claude_live.py` when complete; missing,
 building or unreadable rows (and an older host) automatically use today's durable-event replay.
+When the host explicitly reports unreadable stored rows, only that conversation adds one quiet line:
+*stored rows for this conversation are damaged; showing what the raw log allows*.
+The raw path, messages already on screen, Send and controls are unchanged; ordinary conversations
+and older hosts show no new line.
 The page's diagnostic `rowSource` is `host` or `fallback`; the browser does not branch on it. Unmanaged sessions
 still use contained JSONL history through `claude_reader.py`. Source, role,
 generation and capabilities are explicit, with honest incidents,
@@ -692,8 +696,13 @@ it publishes nothing, discards no stored row set and never starts replay from ev
 history stays on screen with the quiet catching-up line; the next poll tries stored rows again.
 Only a genuine rows availability/integrity failure keeps the one replay retry with a renewed
 observer budget. Neither path changes native execution or Refine's frozen-prose checks.
-History and Send/state still share the facade lock: batching shortens a history hold, not a
-separate Send lane. A sufficiently slow/large history read can still delay a queued action.
+History has its own lane, separate from Manager Send, state, selection and controls. Each operation
+owns its observer deadline and row/frame staging; the host transport receives a per-call budget,
+never shared mutable deadline state. Shared handle/index maps use only short sections, never IPC.
+Inventory and target metadata hold neither lane across host calls. Identical in-flight events pages
+share one host read sequence, with a separate answer for each caller (no answer cache or expiry).
+A queued viewer whose client has disconnected is skipped before its history work starts; no native
+Send or control is ever cancelled to retire a viewer.
 The sidebar has no inventory page or row cap; its existing 12-program/30-entry DOM pages bound what is drawn.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
@@ -800,7 +809,9 @@ handling; no cross-origin OPTIONS grant; no-store):
   event the display-only `model` and `effort` recorded for that message (null when not recorded);
   host target reads may additionally pin `leafRef`+`fileEpoch` for frozen Refine context; explicit
   leaves, separate trace labels, chronological supported prose and bounded call
-  summaries, with server/reader-owned `targetInfo`.
+  summaries, with server/reader-owned `targetInfo`. Host pages also carry Boolean `rowsUnreadable`:
+  only an explicit host `rows` status of `unreadable` sets it, and the existing raw fallback still reads
+  the conversation; desktop and phone show its one quiet damaged-rows line beside any catching-up note.
 - `GET /api/claude/target` — a host target's **authority without its history**: `targetRef`, or
   `sessionRef`+`scopeRef` (main only; the answer mints the live or archived target ref the fresh state
   proves). One exact host `state` read, never a page of rows: `status:"authority"` and a `targetInfo`
@@ -1078,7 +1089,7 @@ partial→final replacements cannot invalidate it; incomplete/bounded history ma
 block Refine, not session Send authority. **Selecting a Manager never reads its history:** the
 editor validates the target (and the reconnect, reselect and New Manager adoption paths validate their
 row) through `GET /api/claude/target`, one host `state` read, independent of completing the conversation
-history (a read already holding the shared facade lock can still delay it). Refine's frozen pin is unchanged: its context
+history or its lock: target authority uses the independent control lane. Refine's frozen pin is unchanged: its context
 read mints `leafRef`/`fileEpoch`/`contextIdentity`, and its pinned re-checks read the history with them
 (`_frozen_changes` still refuses a rewritten message). After pane reconstruction, handle expiry, transient
 validation errors or a generation change, the same registered execution is automatically
