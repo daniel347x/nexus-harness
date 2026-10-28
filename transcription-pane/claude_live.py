@@ -119,22 +119,22 @@ def host_row_fields(record) -> dict:
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only fixed local host IPC, including bounded whole-frame batches and program_activity evidence, with a shared observer budget; whitelist forbids execution/control calls and disconnect never changes native work.,
+#   comment=Read-only fixed local host IPC with a per-call observer deadline and a fresh socket; raw-frame batches and program_activity stay read-only and an observer disconnect never changes native work.,
 # ]
 class PaneHostClient:
     """Bounded read-only IPC, raw batches included; a deadline disconnects only this reader, never the CLI."""
     METHODS = frozenset(('list', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt', 'incident',
                          'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'))
 
-    def call(self, method, **params):
+    def call(self, method, *, reader_deadline=None, **params):
         if method not in self.METHODS:
             raise ValueError('read-only pane host client')
         import os
         path = '/tmp/opencode/cc-' + str(os.getuid()) + '/host.sock'
         data = json.dumps({'method': method, 'params': params}).encode()
-        # The facade arms this reader's own budget before every call; without one, a
-        # bounded default still disconnects only this reader, never the CLI.
-        deadline = getattr(self, 'reader_deadline', None) or (time.monotonic() + 12)
+        # A call owns its budget, not this shared transport. It never reaches the host
+        # as a parameter and disconnects only this observer, never the CLI.
+        deadline = reader_deadline if reader_deadline is not None else time.monotonic() + 12
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(12)
             connection.connect(path)
@@ -275,13 +275,33 @@ class StoredScope:
         return self.known[number]
 
 
+class _OperationState(threading.local):
+    """One thread's nested operation; no observer can reset another's state."""
+    def __init__(self):
+        self.deadline, self.read_depth = None, 0
+        self.row_reads, self.rows_failed, self.row_origins = {}, set(), {}
+        self.frames, self.host_methods = {}, None
+
+
+def _operation_field(name):
+    # Preserve the existing offline inspection/deadline seams, backed only by TLS.
+    return property(lambda self: getattr(self._operation, name),
+                    lambda self, value: setattr(self._operation, name, value))
+
+
+# @beacon[
+#   id=opc-pane@reader_operation,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Nested reads share only their own thread-local budget and row/frame staging; only real rows failures retry and deadlines never discard retained indexes or publish an unfinished read.,
+# ]
 def reader_operation(fn):
-    """Share read-local budgets/frames; only real rows failures retry, deadlines neither discard nor publish."""
+    """Share operation-local budgets/frames; only real rows failures retry, never deadlines."""
     @wraps(fn)
     def bounded(self, *args, **kwargs):
         with self.lock:
             previous = getattr(self, '_deadline', None)
-            depth = self.__dict__.get('_read_depth', 0)
+            depth = self._read_depth
             self._read_depth = depth + 1
             if depth == 0:
                 self._row_reads, self._rows_failed = {}, set()
@@ -340,9 +360,18 @@ def reader_operation(fn):
 #   comment=Durable streaming beside independent child transcripts and the shared whole-unit universe; inventory source reads and slow idle evidence stay outside the facade lock/control lane. Exact-generation registered Managers alone Send/control, ended sessions retain archived Refine authority, and the Manager picker stays host-only/newest-created.,
 # ]
 class ClaudeFacade:
+    _deadline = _operation_field('deadline')
+    _read_depth = _operation_field('read_depth')
+    _row_reads = _operation_field('row_reads')
+    _rows_failed = _operation_field('rows_failed')
+    _row_origins = _operation_field('row_origins')
+    _frames = _operation_field('frames')
+    _host_methods = _operation_field('host_methods')
+
     def __init__(self, history, host_client=None, *, command_client=None,
                  summary_limit=INDEX_SUMMARY_BYTES, names=None, universe_state=None, spawn=None, clock=time.time):
         self.history = history
+        self._operation = _OperationState()
         # Display-only names chosen at New Manager launch (claude_launch.SessionNames), or None.
         self.names = names
         self.client = host_client or PaneHostClient()
@@ -401,9 +430,7 @@ class ClaudeFacade:
             deadline = getattr(self, '_deadline', None)
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError('pane observer deadline')
-            if isinstance(self.client, PaneHostClient):
-                self.client.reader_deadline = deadline if deadline is not None else time.monotonic() + 12
-            value = self.client.call(method, **params)
+            value = self._client_call(self.client, method, deadline=deadline, **params)
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError('pane observer deadline')
             if method in ('state', 'list') and self.names is not None:
@@ -413,6 +440,13 @@ class ClaudeFacade:
             raise
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
             raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
+
+    @staticmethod
+    def _client_call(client, method, *, deadline=None, **params):
+        """Pass the observer budget only to our transport, never into an injected host's params."""
+        if getattr(client.call, '__func__', None) is PaneHostClient.call:
+            return client.call(method, reader_deadline=deadline, **params)
+        return client.call(method, **params)
 
     def _attach_names(self, value):
         """Copy the launch name onto host records as `label` (display only, never identity)."""
@@ -490,7 +524,7 @@ class ClaudeFacade:
                 result[key] = value
                 used += size
         execution = record.get('execution_id')
-        idx = self.__dict__.get('_row_reads', {}).get(execution) or self.indexes.get(execution)
+        idx = self._row_reads.get(execution) or self.indexes.get(execution)
         result['activity'] = self._activity(record, idx)
         return result
 
@@ -795,9 +829,7 @@ class ClaudeFacade:
         """Use the same fixed reader transport without holding the control/facade lock."""
         try:
             client = self._source_client()
-            if isinstance(client, PaneHostClient):
-                client.reader_deadline = time.monotonic() + 12
-            value = client.call(method, **params)
+            value = self._client_call(client, method, deadline=time.monotonic() + 12, **params)
             if method == 'list':
                 if not isinstance(value, list):
                     raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
@@ -849,12 +881,11 @@ class ClaudeFacade:
         since = now_ms - self.universe.settings.idle_unsealed_days * 86_400_000
         try:
             client = self._source_client(idle=True)
-            if isinstance(client, PaneHostClient):
-                client.reader_deadline = time.monotonic() + 12
+            deadline = time.monotonic() + 12
             activity = None
             if supported and not self.activity_unsupported:
                 try:
-                    reply = client.call('program_activity', since=since)
+                    reply = self._client_call(client, 'program_activity', deadline=deadline, since=since)
                     activity = {p['core']: p['last_at'] for p in reply['programs']}
                     now_ms = reply['as_of']
                 except (ValueError, ReaderError) as error:
@@ -864,7 +895,7 @@ class ClaudeFacade:
                         raise
                     self.activity_unsupported = True
             if activity is None:
-                records = client.call('list', summary=True,
+                records = self._client_call(client, 'list', deadline=deadline, summary=True,
                     window_days=self.universe.settings.idle_unsealed_days)
                 activity = {}
                 for record in records:
@@ -1676,11 +1707,11 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._prefetch,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Optional read-local whole-frame prefetch under the existing deadline: health opts in once per outer read, remaining is drained without a history cutoff, and skips/refusals/incomplete bytes fall back to the same witnessed per-frame reader.,
+    #   comment=Optional operation-local whole-frame prefetch under its thread's deadline: health opts in once per outer read, remaining drains without a history cutoff, and skips/refusals/incomplete bytes use the same witnessed per-frame reader.,
     # ]
     def _prefetch(self, cursors, cache):
         """Hint the ONE renderer with complete requested bytes; raw/hash witnesses still decide every body."""
-        if 'raw_frames' not in (self.__dict__.get('_host_methods') or ()):
+        if 'raw_frames' not in (self._host_methods or ()):
             return
         frames = self._frames
         pending = list(dict.fromkeys(c for c in cursors if c not in cache and c not in frames))
@@ -1721,7 +1752,7 @@ class ClaudeFacade:
         """
         source = iter(rows)
         while True:
-            if 'raw_frames' not in (self.__dict__.get('_host_methods') or ()):
+            if 'raw_frames' not in (self._host_methods or ()):
                 yield from source
                 return
             batch = list(islice(source, PAGE_EVENTS))
@@ -1736,7 +1767,7 @@ class ClaudeFacade:
         """Parse through read_frame's existing in-hand/raw paths; release hinted bytes after this parse."""
         if cursor in cache:
             return cache[cursor]
-        frames = self.__dict__.get('_frames')
+        frames = self._frames
         try:
             value = read_frame(cursor, PaneReplaySource(self), frames)
         finally:
@@ -2751,7 +2782,7 @@ class ClaudeFacade:
 
     def _command(self, method, **params):
         try:
-            return self.command_client.call(method, **params)
+            return self._client_call(self.command_client, method, deadline=self._deadline, **params)
         except ReaderError:
             raise
         except (RuntimeError, ValueError) as error:
@@ -2883,7 +2914,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.reconnect,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One idempotent reconnect for an ended registered Manager conversation: exact execution and expected old generation, ownership proved settled, no browser launch arguments; a live generation is reused and at most one replacement is launched before the pane's own new Send.,
+    #   comment=One control intent reconnects an ended registered Manager by exact execution and expected old generation; only its own per-call observer budget is extended, ownership stays proved settled and at most one replacement precedes the pane's new Send.,
     # ]
     @reader_operation
     def reconnect(self, targetRef, executionId, generation):
@@ -2910,9 +2941,6 @@ class ClaudeFacade:
         deadline = getattr(self, '_deadline', None)
         if deadline is not None:
             self._deadline = deadline = max(deadline, time.monotonic() + RECONNECT_OBSERVER_BUDGET)
-            for client in (self.client, self.command_client):
-                if isinstance(client, PaneHostClient):
-                    client.reader_deadline = deadline
         state = self._call('state', execution_id=execution)
         if (state.get('execution_id') != execution or state.get('native_uuid') != execution[3:]
                 or not canonical_uuid(execution[3:]) or state.get('role') != 'Manager'):
@@ -2931,7 +2959,8 @@ class ClaudeFacade:
             # The pane's ORIGINAL expected generation is what the host decides on: a live
             # newer owner may be reused for it, while a stale generation whose transport is
             # ended refuses rather than resuming a conversation the pane no longer knows.
-            record = self.command_client.call('reconnect', execution_id=execution, generation=generation)
+            record = self._client_call(self.command_client, 'reconnect', deadline=deadline,
+                                       execution_id=execution, generation=generation)
         except ReaderError:
             raise
         except (RuntimeError, ValueError) as error:
