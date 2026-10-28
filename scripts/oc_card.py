@@ -77,35 +77,38 @@ async def run(args):
     writing = any(value is not None for value in (args.purpose, args.result, args.owed))
     if args.state and args.result is None:
         raise ValueError('--done/--halted accompanies --result')
-    async with WorkflowyHTTP() as wf:
-        if writing:
-            card = await cards.write(wf, args.program, by=args.by, purpose=args.purpose,
-                                     result=args.result, owed=args.owed, state=args.state, why=args.why)
-        else:
-            try:
+    note = None
+    try:
+        async with WorkflowyHTTP() as wf:
+            if writing:
+                card = await cards.write(wf, args.program, by=args.by, purpose=args.purpose,
+                                         result=args.result, owed=args.owed, state=args.state, why=args.why)
+            else:
                 card = await cards.sync(wf, args.program, source='fresh')
-            except Exception as error:
+            if card and not args.json and (args.show or not writing):
                 try:
-                    card = cards.load(args.program)
-                except ValueError:
-                    card = None
-                if card is None:
-                    raise
-                print(f'card: fresh read failed; showing local copy: {error}', file=sys.stderr)
+                    _, note = await wf.read_note(card['card'])
+                except Exception as error:
+                    print(f'card: live note unavailable; showing local copy: {error}', file=sys.stderr)
+    except Exception as error:
+        if writing:
+            raise
+        try:
+            card = cards.load(args.program)
+        except ValueError:
+            card = None
         if card is None:
-            print(f'No card for {args.program}; write --purpose to create it.', file=sys.stderr)
-            return 1
-        if args.json:
-            print(json.dumps(card, ensure_ascii=False, indent=2))
-        elif args.show or not writing:
-            try:
-                _, note = await wf.read_note(card['card'])
-            except Exception as error:
-                print(f'card: live note unavailable; showing local copy: {error}', file=sys.stderr)
-                note = render_note(card)
-            print(f'📇 Card · {card["title"]} · {card["root"]}\n\n{note}')
-        else:
-            print(f'📇 Card updated · {card["root"]} · {card["title"]}')
+            raise
+        print(f'card: fresh read failed; showing local copy: {error}', file=sys.stderr)
+    if card is None:
+        print(f'No card for {args.program}; write --purpose to create it.', file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(card, ensure_ascii=False, indent=2))
+    elif args.show or not writing:
+        print(f'📇 Card · {card["title"]} · {card["root"]}\n\n{note or render_note(card)}')
+    else:
+        print(f'📇 Card updated · {card["root"]} · {card["title"]}')
     return 0
 
 

@@ -645,6 +645,7 @@ async def run(args: argparse.Namespace) -> int:
             return 0
 
         # ---- 2. reserve the row (or adopt the existing reservation)
+        star_claim_failed = False
         if adopt is None:
             reply = await wf.call("node", "edit", {"node_handle": program, "note_search": to_replace, "note_replace": replacement})
             j = note_json(reply)
@@ -665,6 +666,7 @@ async def run(args: argparse.Namespace) -> int:
             except Exception as error:
                 reason = ' '.join(str(error).splitlines()) or type(error).__name__
                 print(f"⚠️ program {program} was not starred: {reason}")
+                star_claim_failed = True
                 # The card is still owed at this birth, even when the star claim failed.
         _, note_after = await wf.read_note(program)
         _, rows_after = registry_from_note(note_after)
@@ -677,7 +679,7 @@ async def run(args: argparse.Namespace) -> int:
         if birth:
             if BIRTH_STAR_MARKER in binding_line(note_after, 1):
                 star_new_program(f"[ap:{core.upper()}]")
-            else:
+            elif not star_claim_failed:
                 print(f"⚠️ program {program} was not starred: birth-star claim missing on registry readback")
             await write_birth(wf, f'[ap:{core.upper()}]', purpose=args.purpose, owed=getattr(args, 'owed', None),
                               by=launched_by() or 'Manager launch', kind='full')

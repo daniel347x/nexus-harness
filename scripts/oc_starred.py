@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""The agent's twin of the favorite-cards popup, using its API and shared owners."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+import urllib.request
+
+from oc_common import WorkflowyHTTP
+from oc_pins import SessionPins
+from program_cards import ProgramCards, GROUPS, GROUP_TITLES, core_of, group
+import oc_seal_ledger
+
+
+PANE = 'http://127.0.0.1:9911'
+SYNC_SECONDS = 15.0
+
+
+def pane_cards():
+    with urllib.request.urlopen(PANE + '/api/program-cards', timeout=1.0) as response:
+        data = json.load(response)
+    if not isinstance(data, dict) or data.get('schemaVersion') != 1 or not isinstance(data.get('groups'), list):
+        raise ValueError('program-cards API unavailable')
+    if {g['key'] for g in data['groups']} != set(GROUPS):
+        raise ValueError('program-cards API groups unavailable')
+    return data
+
+
+async def sync_cards(cores):
+    """Called only in the throwaway observer; the store prevents older overwrite."""
+    cards, notes = ProgramCards(), []
+    async with WorkflowyHTTP() as wf:
+        for core in cores:
+            try:
+                await cards.sync(wf, f'[ap:{core}]')
+            except Exception as error:
+                notes.append(f'{core}: {error}')
+    return notes
+
+
+async def sync_bounded(cores):
+    if not cores:
+        return []
+    # As in oc_view.read_program_records_bounded: kill a stalled read process,
+    # not a live agent; MCP cleanup can outlive asyncio cancellation.
+    code = ('import asyncio,json,sys; from oc_starred import sync_cards; '
+            'print(json.dumps(asyncio.run(sync_cards(json.loads(sys.argv[1])))))')
+    try:
+        child = await asyncio.to_thread(subprocess.run, [sys.executable, '-c', code, json.dumps(cores)],
+                                        cwd=str(Path(__file__).resolve().parent), capture_output=True,
+                                        text=True, encoding='utf-8', timeout=SYNC_SECONDS, check=True)
+        return json.loads(child.stdout)
+    except Exception as error:
+        return [f'card sync unavailable/deadline exceeded; last usable local copies retained: {error}']
+
+
+async def fallback_cards(pins):
+    """Use the boom's ownership/liveness inventory, never infer a death from age."""
+    from oc_running import run_running
+    from oc_view import PROGRAM_HEADER_RE
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            status = await run_running(no_workflowy=True, verify_programs=False)
+    except Exception as error:
+        status = 2
+        print(f'starred: liveness unavailable: {error}', file=sys.stderr)
+    active = {match.group(1) for line in buffer.getvalue().splitlines()
+              if (match := PROGRAM_HEADER_RE.match(line))}
+    cards, seals = ProgramCards(), oc_seal_ledger.read()
+    groups = {key: [] for key in GROUPS}
+    for key, pin in pins.items():
+        if not key.startswith('program:'):
+            continue
+        core = core_of(key.split(':', 1)[1])
+        card = cards.load(core)
+        root = f'[ap:{core}]'
+        live = True if root in active else False if status == 0 else None
+        # The boom supplies no historical quiet-since evidence. Unknown is
+        # deliberately None; a CLI invocation never invents a ten-minute death.
+        sealed = core in seals and seals[core].get('outcome', 'completed') == 'completed'
+        mark = pin.get('mark')
+        verdict, reason = group(card, live=live, quiet_since=None, sealed=sealed, mark=mark)
+        row = {'core': core, 'root': root, 'title': (card or {}).get('title') or root,
+               'kind': (card or {}).get('kind'), 'group': verdict, 'reason': reason,
+               'live': live, 'sealed': sealed, 'mark': mark,
+               **{part: (card or {}).get(part) for part in ('purpose', 'result', 'owed', 'card')},
+               'from_workflowy_at': (card or {}).get('workflowy_modified')}
+        groups[verdict].append(row)
+    return {'schemaVersion': 1, 'as_of': time.time(),
+            'groups': [{'key': key, 'programs': groups[key]} for key in GROUPS]}
+
+
+async def inventory(pins):
+    try:
+        return await asyncio.to_thread(pane_cards)
+    except Exception:
+        return await fallback_cards(pins)
+
+
+def parser():
+    p = argparse.ArgumentParser(description='Favorite programs in the same four groups as 📇 Cards.')
+    p.add_argument('--clear', nargs='*', metavar='CORE', help='no cores: clear only forgettable; explicit cores: those stars')
+    mark = p.add_mutually_exclusive_group()
+    mark.add_argument('--keep', nargs='+', metavar='CORE', help='mark existing stars Keep')
+    mark.add_argument('--unkeep', nargs='+', metavar='CORE', help='remove the Keep mark')
+    p.add_argument('--sync', action='store_true', help='heal every favorite from Workflowy in one bounded throwaway process')
+    p.add_argument('--json', action='store_true', help='emit the popup’s API envelope, with cleared timestamps when clearing')
+    return p
+
+
+# @beacon[
+#   id=oc-starred@run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The agent twin of Cards: ask the pane first or join local cards/stars/seals with boom liveness through the one group rule; Keep/unkeep/bulk Clear mutate SessionPins directly without confirmation, and bounded throwaway sync heals all favorites without stale overwrite.,
+# ]
+async def run(args):
+    pins = SessionPins()
+    for cores, value in ((args.keep, 'keep'), (args.unkeep, None)):
+        for core in cores or []:
+            if not pins.mark('program:' + core_of(core), value):
+                print(f'starred: {core} is not starred; mark unchanged.', file=sys.stderr)
+    stars = pins.all()
+    if args.sync:
+        for note in await sync_bounded([key.split(':', 1)[1] for key in stars if key.startswith('program:')]):
+            print(f'starred: {note}', file=sys.stderr)
+    data = await inventory(stars)
+    if args.clear is not None:
+        cores = ([core_of(core) for core in args.clear] if args.clear else
+                 [row['core'] for g in data['groups'] if g['key'] == 'forgettable' for row in g['programs']])
+        removed = pins.remove_many(['program:' + core for core in cores])
+        cleared = [{'core': key.split(':', 1)[1], 'pinned_at': value['pinned_at']} for key, value in removed.items()]
+        # The returned view is the same snapshot less the actual cleared stars.
+        gone = {row['core'] for row in cleared}
+        for g in data['groups']:
+            g['programs'] = [row for row in g['programs'] if row['core'] not in gone]
+        data['cleared'] = cleared
+        if not args.json:
+            for row in cleared:
+                print(f'Cleared {row["core"]} · pinned_at {row["pinned_at"]}')
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+    else:
+        print('⭐ Favorites · ' + ' · '.join(f'{GROUP_TITLES[GROUPS.index(g["key"])]}: {len(g["programs"])}' for g in data['groups']))
+        for g in data['groups']:
+            if not g['programs']:
+                continue
+            print('\n' + GROUP_TITLES[GROUPS.index(g['key'])])
+            for row in g['programs']:
+                print(f'  {row["root"]} · {row["title"]} · {row["reason"]}')
+                for item in (row.get('owed') or {}).get('items') or []:
+                    print('    ' + item)
+    return 0
+
+
+def main(argv=None):
+    try:
+        return asyncio.run(run(parser().parse_args(argv)))
+    except Exception as error:
+        print(f'starred: {error}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -69,6 +69,16 @@ def test_failed_open_retains_local(env, capsys):
     assert 'Saved purpose' in capsys.readouterr().out
 
 
+def test_daemon_connection_failure_still_opens_local_card(env, monkeypatch, capsys):
+    cli.main([ROOT, '--purpose', 'Saved purpose'])
+    class Down:
+        async def __aenter__(self): raise OSError('daemon down')
+        async def __aexit__(self, *args): pass
+    monkeypatch.setattr(cli, 'WorkflowyHTTP', Down)
+    assert cli.main([ROOT, '--show']) == 0
+    assert 'Saved purpose' in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('args', [
     ['--purpose', 'x' * 1401], ['--purpose', ''], ['--purpose', 'ok', '--owed', 'not an owner'],
     ['--done'], ['--result', 'No full state'],

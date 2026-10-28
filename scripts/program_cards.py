@@ -49,10 +49,10 @@ def core_of(handle: str) -> str:
 
 
 def program_title(name: str) -> str:
-    """The whole root title, minus AP-ID, trailing tags and program prefix."""
+    """The whole root title, minus AP-ID, tags and the decorated program prefix."""
     name = re.sub(r'^\[ap:[A-Z0-9]{6}\]\s*', '', name.strip())
     name = _TAGS.sub('', name).strip()
-    return re.sub(r'^(?:⚡\s*QUICK PROGRAM|PROGRAM)\s*(?:·|:)\s*', '', name).strip()
+    return re.sub(r'^[^\w]*(?:QUICK\s+)?PROGRAM\s*(?:·|:)\s*', '', name).strip()
 
 
 def _stamp(at):
@@ -456,7 +456,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the program flock find-or-create its plain tagged card, live-read and retain untouched parts' precise clocks, repair/replace supplied parts even with damaged stamps, move to top, then publish acknowledged text and Workflowy modifiedAt locally; never retry writes.,
+    #   comment=Under the program flock find-or-create its plain tagged card, live-read/retain untouched clocks, repair supplied stamps and align the card title with the unprefixed root, move to top, then publish acknowledged text and Workflowy modifiedAt locally; never retry writes.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, result=None, owed=None, state=None, why='revised', kind=None):
         """Plumbing for oc.sh card and births; errors leave the last local card.
@@ -499,7 +499,8 @@ class ProgramCards:
                                     warn=lambda _: None)  # advice was already emitted once above
             note = render_note(updated)
             if found:
-                await _call(wf, 'node', 'edit', {'node_handle': found['id'], 'note': note, 'diff': 'none'})
+                await _call(wf, 'node', 'edit', {'node_handle': found['id'],
+                            'name': f'📇 Card · {program_title(identity["name"])}', 'note': note, 'diff': 'none'})
             else:
                 reply = await _call(wf, 'anchor', 'point.capture', {'parent_handle': identity['id'],
                                     'name': f'📇 Card · {program_title(identity["name"])}',

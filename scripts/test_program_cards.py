@@ -109,6 +109,11 @@ def test_grammar_exact_and_round_trip():
     assert pc.parse_note('') == {'purpose': None, 'result': None, 'owed': None}
 
 
+@pytest.mark.parametrize('prefix', ['PROGRAM · ', '🔱 PROGRAM · ', '🐝 PROGRAM: ', '⚡ QUICK PROGRAM · '])
+def test_card_title_strips_decorated_prefix_without_cropping(prefix):
+    assert pc.program_title('[ap:ABC123] ' + prefix + 'Full title — including this tail #prog-root') == 'Full title — including this tail'
+
+
 def test_purpose_revision_preserves_other_parts_and_reason():
     original = parts(result='Landed', owed='Dan: inspect')
     revised = pc.replace_parts(original, purpose='New direction.', by='Conductor -002', at=AT + 120, why='discovery')
