@@ -1,381 +1,197 @@
-# opencode-companion
+# NEXUS Harness
 
-Dan's private repository that makes OpenCode his daily-driver agent harness and powers the Manager seat of the
-Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the OPENCODE-COMPANION Project Map
-(`ba1ea3f1`) and the 🔥🔥🔥 OpenCode Deployment/Usage Instructions Dock (`6e3035ea`).
+**Run a swarm. Keep the thread.**
 
-## What lives here
+NEXUS Harness runs knowledge work and agent swarms through [Workflowy](https://workflowy.com), the outliner. You think out loud with one agent, the **Manager**, in a conversation that files itself into your outline as it goes. When the thinking turns into work, the Manager launches a **program**: a **Conductor** agent that plans it, hands each piece to a worker agent, has the results checked by other agents, and stops to ask you whenever a decision is yours. Programs run for an hour or for weeks, on Claude Code and OpenCode, and every plan, prompt, result and decision lands in Workflowy, where you read it as easily as the agents do. The **Manager App**, a local web app for your desk and your phone, shows the whole swarm live.
 
-| Dir | What lives here |
+![The Manager App on the desktop. Left: a dictated reply above the Refine and Send buttons, and a Workflowy tool call open in the inspector. Middle: Running now, with the MCI program's tree: two Conductor sessions, a worker with its helper, two independent audits and a HALT, each row with its context and time. Right: the Manager's conversation, a table of the program's audit tracks and the HALT's question with its recommendation.](docs/readme/desktop-hero.png)
+
+*The Manager App on the desktop. Left, a dictated reply waiting for Refine and Send, beside the tool inspector open on a Workflowy call. Middle, **Running now**: a program's live tree, with its Conductor sessions, the workers and the helper they started, two independent audits and a HALT, every row with its context use and wall-clock time. Right, the Manager's conversation: where the program stands, and the question the HALT is asking you.*
+
+<sub>Every screenshot shows the app's real, current interface, captured headless on invented records shaped like the system's own development. [How they are made.](docs/readme/README.md)</sub>
+
+> **Human:** you never staff the machinery; you talk about the work.
+>
+> **Agents:** you never work out of sight; you write it all down.
+
+It is built on [NEXUS](https://github.com/daniel347x/workflowy-nexus), the Workflowy MCP tooling that turns one outline into the shared, visible memory of a person and their agents. This repository adds what runs on top: an advanced skill for managing knowledge work and agent swarms, which lives in Workflowy itself; the command-line tools that launch, watch and steer agents in Claude Code and OpenCode; and the Manager App. One person built it, it is used every day, it still has some raw edges, and it works very well.
+
+**On this page:** [In Workflowy terms](#in-workflowy-terms) · [The Manager Session stream](#the-manager-session-stream) · [Programs](#programs) · [Quick programs and forklifts](#quick-programs-and-forklifts) · [One night](#one-night-from-the-records) · [The Manager App](#the-manager-app) · [Claude Code and OpenCode](#claude-code-and-opencode) · [The skill is a Workflowy subtree](#the-skill-is-a-workflowy-subtree) · [Install (preview)](#install-preview) · [Status](#status-and-honest-limits)
+
+## In Workflowy terms
+
+Everything the harness does is a node in one outline. NEXUS gives agents the tools to work in it: **Anchor Docks** (containers an agent files things into), **Anchor Points** (nodes with a permanent handle, such as `[ap:K7M2QF]`, that any prompt can cite), **slice groups** (tag-selected views rendered as one document) and the **Reader**, which shows any of it beside your outline exactly as an agent receives it. The harness builds on those:
+
+| In your outline | What it holds |
 |---|---|
-| `scripts/` | The **Manager CLI** (`oc_*.py`, all on `oc_client.py`, the one client of the OpenCode server API): the boom `oc_view`, `oc_steer`, `oc_launch`, `oc_preflight`, `oc_peek`, `oc_seal`, `oc_session`, `oc_sessions`, `oc_shelves`, and `oc_quick` (a QUICK PROGRAM in one command: root, job, worker, Board row and Conductor). The **seat machinery** (`oc_seat` on `oc_pack`, `oc_measure`) and the conductor's WSL wrappers (`oc_seat.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`). The **restart and upgrade scripts** (`restart_oc_server.sh` → `opencode_server.py`, `oc_upgrade.sh`). Live checks: `oc_cache_check.py` (the ChatGPT plan's prompt cache hits through OpenCode, in a session and on a fork's first turn) and `oc_mcp_silence_test.py` (a long, silent MCP call survives). The tests (`test_*.py`). |
-| `proxy/` | The **payload proxy** in front of API-key providers (Anthropic, OpenRouter, xAI, Moonshot) and the ChatGPT plan's installed OpenAI route: cache/effort handling, 429/5xx backoff before OpenCode sees it, the request log. |
-| `plugins/` | **OpenCode plugins:** the tool-output guard (`tool-output-stub.ts`), `context_status` (`context-status.ts`), the MCP fetch timeout (`mcp-fetch-timeout.ts`), the ChatGPT cache affinity (`chatgpt-cache-affinity.ts`: sends the `session-id` header that OpenAI routes the plan's prompt cache by; keep it while the plan uses the Sign in with ChatGPT login), and the OpenAI usage tap (`openai-usage-tap.ts`: one line per ChatGPT-plan call in `~/.local/state/opencode-companion/openai-usage.jsonl`, with the usage OpenAI reported, cache reads included). |
-| `agents/` | **The cast** (`agents/agent/*.md`, each with `model: provider/model#variant`; the workers are `mode: subagent` and deny only native dispatch, code mode, questions and skills), **the Manager** (`agents/agent/manager.md`, `mode: primary`: its body is the whole Manager system prompt, the default agent in the `manager-sessions` project), and `AGENTS.md`, the worker instructions, installed to `~/AGENTS.md` so it reaches every session in the home folder and never the Manager. File editing and web search/fetch are allowed for every role. |
-| `config/` | `opencode.json`, the master config. |
-| `packages/` | `seatbases.json` (seat-base handle → parked session id) and manifests. |
-| `chrome-extension/` | Home for the Chrome extension for the OpenCode web view (README only so far). |
+| **A Dock per conversation** (`Manager-Session-228`) | everything the Manager captured while you talked |
+| **Residue** and **the Board** | what the next conversation must carry, and every program being followed |
+| **A Dock per program** | its purpose in your own words, the Manager's Briefs, its configuration, its Ledger and decisions, and every agent's job |
+| **A socket per job** (an Anchor Point) | one agent's instructions, which the agent then fills with its result and an account written for you |
+| **The instructions themselves** | the Manager's skill and the Program Conductor Toolkit: a subtree, read a page at a time |
 
-## How it runs
+So nothing lives only in a chat log or a terminal. Click a program's root and read its history as one document. Select every `🗣️ For the human` account in a program by its tag and read them in order. Search every program ever run, including the ones long since exported to archive files: finished work leaves the live outline, and stays readable.
 
-- **OpenCode runs as its own background service in WSL:** 127.0.0.1:4096, managed with `opencode service …`,
-  Basic auth (user `opencode`, password in `~/.config/opencode/service.json`). Plain `opencode` attaches to it.
-- **Install this repo's config, prompt, plugins and agents, and restart:**
-  `wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh"`
-  (`--check` checks the candidate config only). What it does: `docs/server-lifecycle.md`.
-- **Upgrade OpenCode:** `scripts/oc_upgrade.sh --check`, then without `--check` (`--rollback` undoes the last one).
-- **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
-  is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
-- `oc.sh session ledgers` shows each Ledger's held items as groups (name and count; an item joins a group with ` · group=‹name›` on its Curation line) and every open item still needing a fate; `items` lists a group's items by condition, `curate` appends fates or groups for chosen items or whole groups, `bundle` promotes any chosen items into one new AP. `--full` prints whole notes; repeatable `--program "[ap:X]"` scopes any of them. Details: `oc.sh session ledgers --help`.
-  Ledger content, discovery and stamp checks read the daemon's existing in-memory cache, not the Workflowy API.
-  For a multi-command pass, `oc.sh session ledgers batch --file curations.json --session 227` takes a JSON array of
-  argument arrays, e.g. `[["curate", "--program", "[ap:P]", "--ids", "CF-01", "--fate", "forgotten · done"]]`.
-  It shares one daemon connection and one invocation-local read set (never a persistent cache), runs in file order,
-  updates later selections after its own successful appends, and stops at the first unsuccessful command. Existing
-  single-command forms and their output are unchanged.
-- **Tests:** `python -X utf8 -m pytest scripts -q --ignore=scripts/test_opencode_server.py --ignore=scripts/oc_mcp_silence_test.py`
-  (Windows; `oc_mcp_silence_test.py` is a live check that pytest would collect by its name) and
-  `python3 -m pytest scripts/test_opencode_server.py -q` (WSL).
-- **No version gates:** `scripts/test_no_version_gates.py` fails when non-test code anywhere in the repository
-  compares against, or allowlists, an exact version of an external tool (Claude Code, OpenCode, CodeNomad): a tool
-  update must never silently switch a feature off. Check the capability the code relies on instead, failing closed
-  per record or process, or keep working with a visible warning.
+The rule NEXUS starts from holds all the way down: *you never describe context; you point at it.* A worker is never handed a paraphrase of what it needs. Its socket names the nodes, by handle, and it reads them.
 
-## Read once, independent seat jobs
+## The Manager Session stream
 
-Use a real tool-reading pre-pass on the model that will do the jobs (OpenCode `ses_…` or native Claude `cc-…`):
+*where you think*
 
-```bash
-bash scripts/oc_seat.sh dispatch --agent sol61-xhigh --lead --pre-pass \
-  --model openai/gpt-6.1-sol-fast#xhigh --socket '[ap:READING]' --program '[ap:PROG]' --no-wait
-bash scripts/oc_seat.sh wait RETURNED_BASE_ID --max 540
-bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB1]' --no-wait
-bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB2]' --variant high --no-wait
-bash scripts/oc_seat.sh resume RETURNED_BASE_ID --extend --socket '[ap:MORE_READING]' --no-wait
+The Manager's instructions open with one sentence: *"This is where the human thinks out loud with an agent."* Sometimes that means running programs; sometimes it is a question, a piece of research, a design argument, the plan for a week. The Manager is the colleague you have that conversation with, typed or dictated, in Claude Code or OpenCode.
+
+**The stream is the archive.** Each conversation gets its own Dock, `Manager-Session-001`, `-002` and on, and the Manager captures what matters as Anchor Points while you talk: a ruling, a plan agreed, the story behind a decision, a to-do. You never classify anything as you go; the Manager does that for you. The stream is allowed to be enormous, because nobody reads it front to back: it is searched, and what matters is carried forward on purpose.
+
+- **Residue** is one short note that travels into the next conversation: the current focus, what is still being argued, what a successor should verify rather than trust, and the mood of the work. It holds pointers, not content.
+- **The Board** lists the programs being followed. Its bias is the opposite of Residue's: nothing leaves it until the program is sealed.
+- **Curation is about forgetting.** Say "curate", and the Manager walks everything new and decides, on your behalf, what happens to each item. Most things are let go: still findable, never mentioned again. Some are carried in Residue, some are promoted into the topic Dock where you would go looking for them, and only the genuinely grey ones come back to you as a question.
+
+The next Manager starts from Residue and the newest captures, not from a summary of a chat, and walks in as a colleague who was there yesterday. There have been 228 Manager Sessions so far.
+
+The Manager is also your one point of contact for every program. It launches them, reads their records, tells you what a waiting Conductor is asking and why, and relays your answer.
+
+## Programs
+
+*where the work gets done*
+
+A program is a Dock with a Conductor. You give it a purpose and a spine: what to build, roughly in what pieces, what must not change, where to stop and ask. The Conductor supplies everything else: the plan, the casting, the prompts, the audits and the repairs. There is one prompt to start it, and it never changes:
+
+```text
+You are the CONDUCTOR. Read [ap:QE4RXD] and follow it.
 ```
 
-Copy every returned id. The reading socket assigns background reading and a stop, not author work. Fork the
-**completed base directly for each independent job**, never the previous author. Each job has its own authoritative
-socket; the inherited conversation, including settled tool results, is already-read background, not permission to
-continue the base's task or write its socket. A job's socket may still require current/additional reads.
-`--extend` deliberately adds reading to the **same base**, preserving its original socket. Wait for that extension
-before another fork: later forks inherit it; earlier jobs do not change. Manifest-built `sb-…` snapshots/helpers
-remain a separate path. One pre-pass serves one model; a fork may change thinking level before its first prompt.
+Everything else the Conductor reads from Workflowy: its initialization page, then the program's **SkyView** (what you are actually trying to get, in your own words), the Manager's **Briefs** (its notes to the Conductor) and the program's configuration. For every job it writes a **socket**: an Anchor Point that opens with a dispatch (the role, the model, what to read and in what order, what the agent may write, what it is measured against), followed by the instructions for that one run. The agent reads its socket, does the job, and fills the socket in place with its result and a `🗣️ For the human` account in plain language.
 
-`wait` and `info` show the same first **NEW model call** account (tools allowed), against the last completed call
-in that fork's copied history: raw input/read/write/full-input, **new-input cached %** and **base-input coverage %**.
-Coverage is approximate and can exceed 100%. OpenCode labels ≥90% coverage HIT, <10% MISS, otherwise PARTIAL;
-Claude retains its separate 95% convention. Missing evidence says PENDING/UNAVAILABLE with a reason. A MISS changes
-cost, never permission or inherited reading; recall alone is not a HIT, and a HIT does not prove socket obedience.
-Level/date/runtime/provider retention can make a fork cold; no TTL or universal warmth is promised. Follow-up spend
-and text remain follow-up-only; any displayed fork account is labelled original, not follow-up warmth.
+What lets a program run for days without you, and without falling over:
 
-`oc.sh cache_check` keeps its simple-turn diagnostic; its opt-in feature smoke is for explicitly owned scratch
-inputs and real post-merge proof, not something ordinary dispatch/wait runs automatically. Upgrade `--check`
-reports schema/SOURCE compatibility, not provider-cache retention or candidate-binary execution. Script-only seat
-changes need no service restart; installed plugin/config changes still use the existing activation procedure.
+- **Each role on the model best at it.** *GPT does; Claude decides.* GPT-6.1 Sol writes specifications, implements and finds problems; Claude Opus or Fable adjudicates, writes the workers' prompts and conducts. One program mixes both, and any other model in the cast.
+- **Fresh eyes judge.** Work is audited by agents that did not write it. A split audit runs in two steps: a findings auditor lists everything that looks wrong and decides nothing, then an adjudicator decides, finding by finding, what the program's bar actually blocks. What it blocks is fixed and checked again; the rest goes to the program's **Ledger**, where every known defect and obligation waits for a fate.
+- **Handoffs, not summaries.** Automatic compaction is off everywhere. Every agent measures its own context window (`context_status`) and lands its work cleanly at its own target, marked partial if it is unfinished. A Conductor near its limit hands the program to a fresh Conductor session through Workflowy, and the next one picks up where it left off.
+- **Read once, start warm.** A pre-pass agent reads a program's shared background once. Prompt authors forked from it write each worker's prompt, and each worker starts from that prompt and goes straight to work.
+- **Code by map, not by search.** In a repository that NEXUS's Cartographer maps into the outline, workers find code through beacon slices (the signature and comment of every tagged function, across files, in one read) and open a function by name.
+- **HALTs.** The Conductor stops at the decisions that are yours, with its question, the options, its recommendation and the evidence by handle. You answer in a sentence, from your phone if you like; the Manager relays it, and the program goes on.
 
-## Mealplan dashboard tunnel (Windows)
+From the outside, it comes down to one command. `oc.sh view "[ap:PROG]"` (the boom) prints a program's registry, its state, its live sessions and newest telemetry, and pushes its plain-language accounts into the Reader beside your outline.
 
-`scripts/windows/mealplan_tunnel.ps1 -Install` registers/starts the hidden per-user `mealplan-dashboard-tunnel` task at logon; it reconnects SSH forwards 8501/8503 three seconds after exit, leaving occupied ports alone.
-PowerShell: `Stop-ScheduledTask -TaskName mealplan-dashboard-tunnel` / `Start-ScheduledTask -TaskName mealplan-dashboard-tunnel`; logs: `%LOCALAPPDATA%\opencode-companion\mealplan-tunnel\tunnel.log` (256 KiB rotation, one backup).
-Phone/iPad over Tailscale: `https://workstation1.tailnet42a.ts.net:8501` or `:8503`; existing Tailscale Serve and LAN firewall settings are unchanged.
+**The longest program so far is MCI,** the Mutation Coherence Infrastructure for NEXUS: the machinery that keeps NEXUS's view of the outline consistent while many agents write to it at once. In 26 days it has used 1,145 agent sessions: 76 Conductor sessions, one after another, each reading the record, doing its stretch and passing the baton, and 1,069 workers and helpers. It has run four waves and 31 audit rounds, and stopped at least seven times for a decision only a human could make. One wave-end audit fanned out over 14 parallel shards, about 18,000 rows of evidence in 75 categories, and still spoke with one verdict: the shards gathered, one writer decided. Its Ledger holds 180 items, 81 of them deliberately on hold, and none waiting for a decision.
 
-## Unattended execution readiness
+### Quick programs and forklifts
 
-The separate native Claude transport foundation is `scripts/claude_host.sh` / `claude_host.py`:
-a persistent private local host on the official Linux CLI/Max login, with exact send receipts,
-raw replay and allow-by-default logged stdio permissions. It is independent of the pane and
-OpenCode; supervision, verified native controls and guarded Manager pane Send are implemented,
-but production activation and the whole-Workflowy-result check remain operator gates. Start/client/state
-contracts: [Claude headless host](docs/claude-headless-host.md); launch, activation, receipt/incident
-review and daily-driver checklist: [Claude Manager](docs/claude-headless-manager.md). Its maintained
-per-run profile is `config/claude-headless-settings.json`; global Claude settings/login stay unchanged.
+Not every job needs the full procedure. A **quick program** is one bounded job, started in a minute or two, owned by a Conductor so that it outlives the conversation that launched it, with one place that says where it stands. It promotes itself to the full procedure if the job turns out bigger than it looked.
 
-`bash scripts/oc.sh permission_preflight` checks actual Location policies, MCP readiness and pending
-native permissions/MCP Forms without approving or activating anything. Execution certification
-requires fresh stored native/SSH sentinel tool receipts; a clear queue alone is not PASS.
-See [the no-click preflight and rollout guide](docs/unattended-execution.md) for the scratch-only
-payload, route matrix, held activation and rollback. Repository policy edits remain **prepared**
-until the normal idle-only restart, then need post-activation certification.
+A **forklift** is the fastest way to start one. Say "forklift this", and the Manager forks its own conversation, in one background call, into a copy that already knows everything you discussed. The copy checks for running work it would collide with, prepares the program and launches it while you keep talking, and its **doorbell**, a background wait in the Manager's conversation, rings when the program is running or done.
 
-## One-call Query Runner
+Why that matters, in its author's words: *"that few minutes is when I've got five things on my mind … I just want to say them, and only have to wait thirty seconds between each thing."*
 
-From WSL, submit SQL in **one local shell call** (the quoted delimiter prevents shell expansion):
+## One night, from the records
 
-```bash
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh qrun <<'SQL'
-SELECT 1 AS probe;
-SQL
+*October 27 to 28, 2026. Every program here is the harness's own development.*
+
+Early in the evening, one sentence to the Manager launched two forklifts, and the conversation was back in 16 seconds. By the end of the night, two Manager conversations had launched 17 of them. Each forklift prepared and launched its program in three and a half to eight minutes while the talking went on. Thirteen were quick programs, and each landed its result between 11 and 56 minutes after the ask: a favorites section in the sidebar, fixes for the phone, forklifts for OpenCode Managers, a listening mode for technical replies. Three were, or became, full programs; one of them made the Ledger tools almost seven times faster (a real listing went from 35.6 seconds to 5.3).
+
+One quick program's result was a launch package for an impact assessment. When it finished, the doorbell rang 28 seconds later, and within a minute the Manager had read the package and launched the assessment with a second forklift. The assessment will plan the next waves of MCI. So one forklift's program wrote the plan for a second program, a second forklift launched it, and its job is to plan the waves of a third: *"quadruply nested"*, in its author's phrase. Orchestration is work you can hand off too.
+
+One of the night's last forklifts launched the program that wrote this page.
+
+## The Manager App
+
+*the swarm on one screen*
+
+The Manager App is a local web app that sits beside your agents on the desktop and travels on your phone. It began as a dictation pane, and its folder still says so: `transcription-pane/`.
+
+- **Talk to the Manager.** Dictate or type into a persistent editor. ✨ **Refine** cleans up the dictation with a model that reads the conversation as context; 📤 **Send** delivers it to the Manager, in Claude Code or OpenCode.
+- **Read every agent.** The Manager's conversation streams live, and any tool call opens on its exact input and output. Any other session, a Conductor, a worker or a helper, opens read-only.
+- **See every program.** Each program is one live tree: the program, its Conductor sessions, the workers each one started and their helpers. Every row shows its status, its context use and its wall-clock time; a program's row shows how many sessions it has used, how long it has run and how old it is. Busy programs rise to **Running now**; starred ones stay in **Favorite programs**.
+- **Read Workflowy in place.** 📄 **View** renders any Dock, slice group or node exactly as the NEXUS Reader does, with the same code, and every `[ap:…]` handle anywhere in the app opens there.
+- **Listen.** 🔊 **Read Aloud** turns a reply into a version written for listening, and plays it.
+- **Watch the quotas.** Gauges show how much of each subscription window is used and when it resets.
+- **From the phone.** `/m` puts Chat, Programs, Context and View on a phone, over your own private network, with a glare mode for reading outdoors.
+
+![The same desktop with the right-hand column switched to View: a Workflowy document about the MCI program, with a table of its three waves and their states, its two independent audits, the HALT's recommendation and a note on durable records, beside the program's live tree.](docs/readme/program-view.png)
+
+*The same program in 📄 **View**: the Workflowy document behind it, drawn by the NEXUS Reader's own renderer, with its waves, its two independent audits and the decision it is waiting on, beside the live tree.*
+
+<p align="center">
+  <img src="docs/readme/phone-programs.png" width="300" alt="The phone page's Programs tab: Running now with two programs, MCI showing three busy sessions and one waiting, and the Companion README program; Favorite programs below.">
+  &nbsp;&nbsp;
+  <img src="docs/readme/phone-chat.png" width="300" alt="The phone page's Chat tab: the Manager has relayed a HALT asking for the rollout order, with its recommendation, and a one-line answer waits above the Refine and Send buttons.">
+</p>
+
+*The phone page, `/m`. Programs: what is running, what is waiting, and your favorites. Chat: the Manager has relayed a HALT, and your answer is one line.*
+
+## Claude Code and OpenCode
+
+Both runtimes are supported, and one program can use both.
+
+- **Claude Code** runs headless on your Claude subscription through this repository's host (`scripts/claude_host.sh`), a local owner of the official Claude Code CLI. It starts and supervises Managers, Conductors and workers, keeps exact send receipts and replayable records, offers interrupt, model and effort controls that read back what was applied, and halts in plain view at a usage limit instead of retrying blind.
+- **OpenCode** runs as one local server, with any provider; on it, GPT-6.1 Sol does most of the doing. This repository adds a layer around it: a payload proxy in front of every model provider (prompt caching under control, and rate limits ridden out for about 25 minutes before OpenCode sees one), five plugins (`context_status` among them), a master configuration with auto-compaction off, a restart that proves every new configuration on a throwaway server first, and upgrades checked against the new OpenCode source, with rollback.
+- **One set of tools drives both:** 49 `oc_*` scripts behind one launcher, `scripts/oc.sh`. A session is `ses_…` on OpenCode and `cc-…` on Claude Code, and the tools take either.
+- **The cast:** 71 agent files, one per model and thinking level, across Claude, GPT, DeepSeek, Gemini, GLM, Grok, Kimi and Qwen: model wrappers for this setup, not drop-in files. On Claude Code, the prompts are composed at launch from the same sources, and composition refuses to run if they have drifted apart.
+- **CodeNomad:** a small Chrome extension tells the app which session is on screen in CodeNomad, a third-party OpenCode web client. It is used less now that the Manager runs on Claude Code.
+
+## The skill is a Workflowy subtree
+
+The Manager's instructions and the Program Conductor Toolkit together are a well-developed skill for agentic swarm management, and it is not a file in this repository. It is a Workflowy subtree:
+
+- **Manager Sessions:** the Manager's own description (about 200 KB) and the standing pages it reaches by handle: curating, seeding and steering programs, quick programs and forklifts, sub-sessions.
+- **The Program Conductor Toolkit:** about 150 pages, 1.7 MB: the Conductor's initialization, the dispatch schema, a recipe for every block a program is made of, the role manuals, a shelf of worker clauses and the audit bars.
+
+Nobody reads all of it. An agent loads one page and follows handles as the work calls for them: progressive disclosure, by design. Every prompt in the system is some form of *"Read [ap:X] and follow it,"* and loading the skill is no different. Add the public subtree to your own Workflowy and start a Manager with one line:
+
+```text
+Read [ap:MANAGER] and follow it.
 ```
 
-Or submit an existing local file: `bash scripts/oc.sh qrun --file '/absolute/path/query.sql'`.
-Use either input source, not both. Nonempty UTF-8 is required; bytes, including CRLF and a missing
-final newline, are preserved. This stdlib-only command needs no server restart or MCP connection.
+Then change it to suit you. It is an outline.
 
-It retains a unique `qrun-<uuid>/` directory under the existing Obsidian `TODO/temp/queries`
-directory (override with `--local-dir`), containing the exact `.sql` snapshot, `audit.json`,
-`scp.log` and `output.log`. It writes/closes the SQL first, then SCPs it to
-`gpu-host-01:/home/ubuntu/query-runner/tmp/qrun-<uuid>.sql`, then invokes the existing remote
-`qrun_run.py`. No cleanup or retries. Both local and remote SQL copies remain; the watcher retains
-its normal staged SQL, output and receipts. Logs intentionally contain submitted SQL/results;
-do not embed credentials. Local files use private POSIX modes where supported; Windows ACLs still apply.
+## Install (preview)
 
-SSH/SCP use the existing alias/key/known-host configuration, BatchMode and strict host-key checking.
-Connection timeout is 10 seconds; transfer/run limits default to 60/300 seconds
-(`--transfer-timeout SECONDS`, `--run-timeout SECONDS`). The existing tmux psql/watch windows must
-already be running. Output is retained and printed after each subprocess finishes, including partial
-output on timeout. Failed writes/transfers never execute SQL. Exit 1/2 means local/transport/input
-failure, 124 timeout, 130 interruption. After SSH starts, failure/timeout may leave a submitted or
-running job: inspect output/remote receipts before retrying; killing local SSH does not cancel SQL.
+> [!NOTE]
+> NEXUS Harness runs every day on its author's machines, and installing it elsewhere is still being smoothed. The steps below describe what installation is expected to look like; they are not yet a tested path for others.
 
-**Exit 0 means only that the remote trampoline exited 0, NOT SQL success.** The existing watcher
-can write `.ok` even after PostgreSQL errors. Inspect the complete output; audit records
-`sql_status: unverified`. There is no purported complete SQL-error heuristic or new remote deployment.
-The wrapper does not enforce read-only SQL or change task/database authority. Sequential manual
-write → SCP → SSH MCP remains a fallback; never dispatch that dependent chain in parallel.
-Already deployed cached/permanent SQL shortcuts remain unchanged; do not recopy those files to
-work around missing deployment. Canonical workflow: Query Runner instructions in Workflowy.
+**You need** [NEXUS](https://github.com/daniel347x/workflowy-nexus) with a Workflowy account, set up as its README describes; Windows with WSL (the harness runs in WSL, beside NEXUS on Windows); Python 3.10 or newer; Chrome; and Claude Code with a Claude subscription, or OpenCode, or both.
 
-Offline tests: `python3 -m pytest scripts/test_oc_qrun.py -q` (transport stubs; no host/DB access).
-
-## The boom
-
-`oc.sh view` (or `oc.sh view --running`) lists server-wide active jobs/sessions once, omitting only
-positively identified Manager conversations, grouped by
-program/Manager ownership with task, agent and model/thinking. It reads no conversation histories or reports
-and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
-small-root registry/name verification (not with `--no-workflowy`).
-Unverified/unknown ownership stays visible; unavailable live status is an error, never “zero running”.
-`oc.sh view --recent 10` (or `--r 10`) selects **ten logical entries by latest observed update/activity,
-not creation**: all observed conductors and owned workers/helpers of one program count once; each
-independent Manager-direct job counts separately, with its lead worker's messages and its own helpers.
-Manager conversations are excluded **before selecting N**, so they consume no recent slots; Manager labels
-remain job provenance, not conversation summaries. Explicit `--title` / `--sid` still select Managers,
-including alongside `--recent N` without consuming its slots. Grouping/deduplication happens
-before limiting, across the complete session inventory. Title-only identity says **Group (unverified)**;
-registry/explicit metadata establishes program ownership. Unclassified/conflicting ownership remains visible.
-Recent makes only bounded small-root identity/registry checks (up to four roots); `--no-workflowy` skips
-even those. It does not load reports, program state or push a modal unless program roots are explicitly named.
-
-Running and recent share a lean entry header and one line per selected session: SID, live status,
-role/agent, model/thinking and title. Recent shows active sessions, or the newest conductor/lead and
-up to two newest workers when none are active. It fetches no histories. Program headers use the
-same ownership/verification grammar in every mode; unavailable evidence stays unverified.
-`oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
-the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
-An older conductor's final is the last assistant text of the turn spanning successor creation:
-the last assistant text before the first later incoming non-assistant message (a return or steer).
-If the conductor was already idle when the successor was created, it falls back to the last
-pre-creation assistant text; missing evidence says UNKNOWN. Later wake-ups collapse into one line.
-Human report accounts retain both ends, cropping the middle.
-The current conductor shows ten recent first-line messages (`--lines N`). Workers are program-wide:
-five newest finished/idle workers (`--finished K`) plus every live one, with human accounts or last-assistant
-fallbacks, dispatch conductor and activity age. Idle is observation, not proof of accepted completion.
-Report/account reads are guarded and count/byte/deadline bounded; unavailable reads use visible fallbacks.
-Accounts served from export archives remain readable and are labelled `(archived)`; the modal shows the live part only.
-`--workers current|all|N` changes the recent worker selection (live workers remain included).
-`--detail` restores compact conductor blocks, linked rosters and message summaries for recent/named views.
-`--full` requests `--bytes` tails for every owned session, excluding parked bases.
-`--sid` still selects exactly the requested session, children included;
-`--title` uses the same grouping, including Manager-direct native jobs. No program identities are created by viewing.
-**Both backends:** Claude Code sessions (`cc-…`, on the headless host) appear wherever OpenCode sessions do. The host's
-records supply title, ownership links (program, socket, dispatching conductor) and live status (`busy`, `bg-wait` =
-only background tasks, `starting`, `recovering`, `unknown`, with the host's reasons); each session's native Claude Code
-transcript supplies its messages (`scripts/oc_claude_view.py`). `oc.sh peek --sid cc-…` and `oc.sh search` read the
-same transcripts. An unreachable host is said in the header, never read as "no Claude sessions".
-Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
-without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
-A named program's compact view ends with its newest implementer telemetry rows (below).
-
-## Manager forks and forklifts
-
-A Manager on **any OpenCode model**, or on Claude Code, forks its own conversation in one call:
+**1 · Clone** this repository inside WSL:
 
 ```bash
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --fork-self --title "fix X"
-# A sub-session's stamp goes before quick:
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat --session 227-a quick --fork-self --forklift --title "build X"
+git clone https://github.com/daniel347x/nexus-harness.git
 ```
 
-Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `run_in_background: true`,
-`timeout: 3600000`). No socket, job file or copied session id: the fork's job is the conversation up to this call,
-including this turn's reading. It retains the native agent, model, thinking level and cache affinity;
-`--variant V` changes only the fork's level. A quick fork worker writes a result AP in the session Dock;
-`--forklift` instead prepares and launches the one requested program, doing its own fresh PARALLEL PROGRAMS reads.
-The call is its doorbell: worker completion or forklift launch/no-launch, with the final message printed.
-`--doorbell program` follows a quick program's Conductor to its first stop; `--doorbell none` rings nothing.
-Re-arm a forklift with `oc.sh seat wait --forklift ses_… --max 3000` (`cc-…` on Claude).
-Codes: 0 done/launch, 2 still running, 4 needs attention/no launch, 5 UNKNOWN, 9 handed over.
 
-OpenCode already sets `OPENCODE_SESSION_ID` on its shell tool. The script joins its native shell's kernel pid
-to this process tree and its `shellID` to the exact history tool call (title and forklift kind included).
-It waits for that background call's assistant step to settle, then uses OpenCode's own exclusive `before`
-boundary at the next message: no lost current-turn reads, no copied later Manager step, no source-history edits.
-An accidental foreground call copies the completed current-turn history before its still-running step and returns
-the ordinary manual re-arm warning; use background for the through-call snapshot and automatic bell.
-The Manager-only test, 55% context limit and 12-live-fork cap apply; a per-call receipt under
-`~/.local/state/opencode-companion/manager-forks/` prevents replay even if the native fork reply is lost.
-Claude's Max quota/seat guard stays on Claude launches; an OpenCode fork never requires a working Claude host.
-The older `--fork-from ses_… --socket "[ap:JOB]"` route remains for quick programs and manual boundary forks.
-Scripts and Workflowy instructions apply immediately; edited agent prompts activate at the next idle OpenCode restart.
 
-## Manager doorbells
+**2 · Start a runtime.** For Claude Code, start the host: `bash scripts/claude_host.sh start`. For OpenCode, install this repository's configuration, plugins and agents, and restart its service: `bash scripts/restart_oc_server.sh`.
 
-`oc.sh doorbells` lists the calling Manager's live background tasks and the forks,
-forklifts and top-level quick seats it started that are still running, plus programs its
-forklifts launched (both backends). Each start is **watched** or **unwatched**, with an exact
-re-arm command for the latter. Nothing is registered, stopped, sent or re-armed by listing.
-`--manager ses_…` or `--manager cc-…` selects another conversation, `--session NNN` (or `NNN-x`) a Manager-Session label,
-and `--all` every Manager. Fresh seats carry only that numeric provenance stamp, not an
-exact creating-conversation id; the output says so. Unknown task targets/liveness, queued
-inbox work and unavailable backend reads are explicit. A launch-only forklift bell does not watch its running program,
-and a program bell does not follow a successor Conductor. No restart required.
+**3 · Start the Manager App:** `bash transcription-pane/start.sh`, then open `http://127.0.0.1:9911`. On a phone, open `/m` over your own private network ([Tailscale](https://tailscale.com) works well).
 
-## Archive cut at a wave boundary
+**4 · Load the skill.** Add the public Manager Sessions subtree to your Workflowy, press **+ New Manager** in the app, and send the one line above.
 
-`bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews an earlier-record cut; `--apply` moves it.
-The closing Conductor must first write `keep_writable.written`, `closed` and `nodes` in ConductorState.
-The planner keeps fixtures, standing inputs, current Briefs, named writable/active/in-flight nodes and anything
-created or modified since `written`. It moves whole root-child records and whole program Working-notes children,
-never splits a kept subtree, and keeps a root wave (or a unit in a program without waves) until it has a direct
-`⚖️ CONSOLIDATION · accepted · FINAL` child; that FINAL's review lineage may follow it.
-`--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock.
+**5 · Talk.** Say what you are working on. When something is ready to be built, say "forklift it".
 
-The script never edits the program root/state, exports or deletes. After `--apply`, the Manager adds the root's
-earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits
-the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program at a wave boundary*.
+Details: [`docs/REFERENCE.md`](docs/REFERENCE.md) (every command) and [`transcription-pane/README.md`](transcription-pane/README.md) (the app, part by part).
 
-## Telemetry: context and wall clock per phase
+## Status and honest limits
 
-`oc.sh telemetry "[ap:PROG]"` prints one line per implementer job segment; `--sid SID` does one session
-(`ses_…` prefix or `cc-` + ≥8 hex). Both backends; read-only (OpenCode's database and the Claude host's
-database with `mode=ro`, native transcripts); **no Workflowy calls**.
+**Working, and used daily:** the Manager App on desktop and phone; the Manager CLI and its seats; the OpenCode layer; the Claude Code host (the youngest piece, from October 2026); and the two Workflowy subtrees, Manager Sessions and the Toolkit.
 
-    N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2
+**Next:** the public skill subtree, with a Markdown copy beside it for any agent to read; instructions made generic; configurable paths and a one-line install; a short video of a program running.
 
-Context is occupancy in **KT** (input + cache read + cache write of the response issuing the boundary call):
-start-up = at the first source read, edit@ = the first real edit, report@ = the first write to the worker's own
-socket subtree after its last file edit. Minutes are loading / source recon / implementation / finalization.
-Source means contents, not glob/ls/find filenames, directory listings or empty/failed searches. Printed Python
-`-c`/heredoc file windows (including guarded output), `git show REV:path` and observed `git grep` code hits
-(timeout/env wrappers included) count at the issuing call. Shell-derived boundaries remain ⚑; unresolved content
-searches, dynamic Python paths/conditions or unsupported output transforms get `b1_uncertain` without guessing B1.
-A follow-up job in the same session shows `carried` context, never start-up. ⚑ counts review flags (a boundary
-resting on shell parsing, or report writes before the last edit); `--full` shows each boundary's message index
-(`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, largest items (KB), helpers and every
-flag. `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
-Only implementers' job-context phases are classified in this default view. **The pane** shows it on every
-program-tree row (desktop sidebar and phone Programs) through `pane_program` / `pane_session`, the library entry it
-calls in-process: these same fields for implementer jobs, and for every other role only its context at each job
-segment's first and last response and its wall clock (transcription-pane README, History page). Roles come from the session title,
-the socket's title or its `session_role:` line. Each flat RESULT leg is a job socket; leg/unit labels come from its
-title, and same-session follow-ups remain separate jobs.
-Parsed sessions are cached in `~/.local/state/opencode-companion/telemetry/` (`OC_TELEMETRY_DIR`), so a repeat
-reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cached. Rules and evidence: the
-feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest scripts/test_oc_telemetry.py -q`
-(frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze [SID ...]`, see the test's docstring).
+**Limits, said plainly:** one person built it, for one person's machines. It assumes Windows with WSL, Chrome, a Workflowy account with NEXUS, and Claude Code or OpenCode, and many scripts still carry that machine's paths. The instructions were written for their author's setup and are being made generic. The agent files are wrappers for one setup. Swarms spend real model quota: the harness shows how much, and stops at a usage limit rather than pressing on.
 
-**Stream/tool timing, for any role on either backend:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
-shares for **wait for first output / thinking / writing tool calls / own tool execution / helper waits / idle gaps / other**. A program handle
-instead of `--sid` includes every labelled program session and its descendants on either backend, with per-session and
-by-role totals; `--role "PROMPT AUTHOR"` (or any recorded role) filters without asserting a different role.
-This is a separate view, not the four job-context phases above. **The pane** shows it for GPT and Claude sessions, one
-line per run under that run's own line, including OpenCode helpers on any model (`oc_telemetry.pane_stream_phases`): each run's window runs from its
-follow-up message to the next one's, through the same selection (`phase_window`), so the pane's numbers equal
-`--phases --since … --until …` over that window (the exact command is in the row's hover/tap view).
+**By the numbers:** 49 command-line tools · 71 agent files across eight model families · about 3,200 Python test functions and 55 JavaScript test files, including headless-Chrome checks of the app's real pages · 228 Manager Sessions · MCI: 1,145 agent sessions in 26 days · 17 forklifts in one night.
 
-```bash
-bash scripts/oc.sh telemetry --sid ses_e9fc0d8a1ffecW6yOdcvyh2Po9 --phases \
-  --since '2026-10-21T18:01:25-04:00' --until '2026-10-21T20:29:05-04:00'
-```
+## Who made this
 
-`--since`/`--until` are ISO timestamps (explicit offset recommended; otherwise local time). They select **whole
-steps by request start**, inclusive/exclusive, not clipped intervals. `--full` adds each step with its stable
-`peek --index` message pin; `--json` includes those details, counts and fractional wall/active shares (`oc-telemetry-phases/2`).
-`peek --index` also shows stored created→completed duration in seconds, or a dash when unavailable/live.
+This is not a company. It is one person.
 
-Timing uses OpenCode's stored event clocks, not token-rate estimates: wait = step created→first item created;
-thinking = union of reasoning created→completed; writing = last reasoning end (else first tool created)→last tool
-ran (arguments complete); own execution = union of non-wait tool ran→completed. **Tools split into blocking tests, map refreshes and other
-tools** in CLI/JSON and pane lines/hover: pure executed `run_tests.py`, pytest, `node --test`, `npm test` and the
-job classifier's other test-runner forms count as tests; quoted mentions do not. Directory/env setup and output/exit
-plumbing remain with the runner, including reading its own redirected log. A shell mixing tests with other work
-stays wholly in other tools with `mixed_test_work`, not a guessed allocation. Tests take concurrent test/other tool
-wall time; `tool_execution.overlap_ms` discloses that overlap. Executed `oc_map_refresh.sh`/`.py`, direct
-`beacon.map.refresh` and that job's `system.job.status` calls count in `tool_execution.refresh`; mixtures stay
-other with `mixed_refresh_work`. Tests + refresh + other equals the tool interval union.
-**Background tests and refreshes** show `tests in background …m concurrent` / `refreshes in background …m concurrent`
-in CLI/pane and `background_tests` / `background_refreshes` in JSON.
-Pure test launches paired to their terminal OpenCode shellID or Claude generation/task/run receipt count from
-dispatch to completion notification, including red exits. This is observed elapsed time, not process CPU time;
-notification delivery can lag process exit. A later explicit `TaskOutput` wait or pure shell poll of the exact
-task/shell output identity counts as blocking tests/refresh; just its overlap with the job lifetime is removed from
-the concurrent clock. Mixed polling shells remain other and flagged, not guessed apart. The separate interval
-unions disclose overlap with steps/tools and per-run witnesses, without changing execution totals, helpers, idle,
-wall or active. `blocking_ms` is the within-lifetime waited portion; blocking tool calls also retain delivery tails.
-Parallel background runs are unioned within a session; program totals sum session time.
-Both launch and completion must be inside the selected window. Unfinished/unmatched/mixed launches stay flagged,
-never extrapolated. Raw shell `&`/`nohup … &` launches without runner completion evidence remain unmatched: an
-enclosing shell's exit, a PID, a later log read or a poll is not the runner's finish timestamp. `nohup` without `&`
-does not itself background a process. A helper's suite counts in the helper's own tests, not again on its parent;
-program phase reports include helpers through recorded parent links on either backend. Daemon refreshes use
-`created_at`→terminal `updated_at` (UTC), not the later poll's arrival. A refresh wrapper's task output can supply
-the exact daemon job identity; its own timeout does not finish the refresh. Missing terminal evidence stays flagged.
-**Helper waits** separate pure
-`oc_seat.sh wait`, `oc.sh seat wait`, `oc_seat wait` and Python/Claude-seat equivalents (including simple shell
-wrappers and tail/tee pipelines). Foreground waits move out of tools; overlapping own work takes priority, so
-parallel waits do not multiply time or erase real work. A shell mixing waits with tests/other work cannot be split
-from one clock: it stays in tools with `mixed_helper_wait`, not a guessed allocation. Launch/setup remains tools.
-For background waits, a successful synthetic shell completion (`shellID`, exit 0) must match a pure wait launch
-in the selected window; only no-step gaps from registration to that notification become helpers. No matching
-receipt, a timeout or an unrelated background test leaves gaps **idle**. A matched notification can extend the
-observed wall beyond the last completed step; unfinished waits are never extrapolated. Windows/forks never pull
-in a launch from before their boundary. The clocks measure observed waiting through notification, not exact helper
-CPU time. **Other** is remaining inside-step text, tails and unknown spans. **Active** = wall minus helper waits
-and idle gaps (including inside-step other); CLI shows both wall and active shares, pane rows label wall shares
-and hover/tap adds active shares and the blocking/background split. A text item often has no start clock: **streamed is not its first
-byte**, so that wait stays unknown. Missing clocks and incomplete steps are counted, never extrapolated.
-Multiple calls with no reasoning are counted as **unseparable**: their observed wait can hide server-buffered
-writing, and writing is unknown, not guessed. Tools can run while later calls stream: overlap is disclosed and
-shares are non-exclusive. Program/role totals are **summed session time**, with elapsed duration shown separately;
-parallel sessions are not mistaken for serial elapsed time.
+I'm Daniel Nissenbaum: an ex-principal at Microsoft (five years), an individual contributor; never that active in open source, incredibly active in private source. NEXUS gave my agents a shared memory I could see; this is what I built on it once they started working in swarms. Agents wrote the code, and the programs that built the harness ran on the harness. This page was made the same way: a forklift launched a quick program overnight, and its worker, Claude Opus 5.5, sent GPT-6.1 Sol helpers to gather the material, make the screenshots and sweep the draft for anything private or overclaimed, then judged each finding itself before it landed. I drove every idea and insisted on good design. I'm not much of a marketer, but I have something I'd like to share, and this is the work.
 
-**Claude** reads its own retained host `events` and exact `stdout.bin` frame ranges, read-only and incrementally;
-copied fork transcript history is never timed. Request wait uses the per-attempt `message_start.ttft_ms`, **not**
-the final result's `ttft_ms` (which can include a completed first tool block). Observed retry intervals stay separate.
-Thinking is the native thinking-block window, excluding witnessed `narration_block_indexes`, not pure compute;
-writing is observed `tool_use` start→stop; tools are permission-reply dispatch→model-facing result, or an explicitly
-flagged arguments-complete fallback—not tool-body-only. Buffered input bursts, missing clocks and native-duration
-versus host-arrival disagreements are flagged; native thinking duration is retained rather than stretched to the
-arrival span. Host pipe timestamps include CLI/network batching. Native resume generations have separate pane
-phase lines and exact CLI windows, including when a job-context segment spans several generations. Pure background
-seat waits require matching generation/task/run and successful exit receipts; timeout/unmatched gaps stay idle.
-Transcript-only history explicitly says `phases unavailable · no host stream recording`; no starts are invented.
-Method: [ap:H8JUSO] §2 (OpenCode); the native clocks use the same `phase_measure` accounting funnel.
-Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry_claude_phases.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
+## Reference and license
 
-## Quick-run model selection
+- [`docs/REFERENCE.md`](docs/REFERENCE.md): the operator reference (the previous README): the Manager CLI, seats, forks and forklifts, doorbells, telemetry.
+- [`docs/claude-headless-host.md`](docs/claude-headless-host.md) and [`docs/claude-headless-manager.md`](docs/claude-headless-manager.md): the Claude Code host and the headless Manager.
+- [`docs/server-lifecycle.md`](docs/server-lifecycle.md): what the OpenCode restart does, step by step.
+- [`transcription-pane/README.md`](transcription-pane/README.md): the Manager App, part by part.
+- [`docs/readme/README.md`](docs/readme/README.md): how this page's screenshots are made.
+- [NEXUS](https://github.com/daniel347x/workflowy-nexus): the Workflowy tooling underneath.
 
-`oc.sh quick` defaults to Sol Fast/xhigh workers and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
-subscription; it stays awake in a background wait, which Sol Conductors have failed to do). Independently select
-`--worker-speed fast|standard`, `--worker-thinking low|medium|high|xhigh|max`,
-`--conductor-speed fast|standard` (a Sol Conductor instead, default xhigh), and
-`--conductor-thinking low|medium|high|xhigh|max` (`--variant` still works).
-Existing selectors remain; do not combine `--worker` with worker dimension flags, or `--model` with `--conductor-speed`.
-Worker choices persist for scouted starts and fresh continuations; forks still inherit the Manager's model/level.
-Manager-direct `subagent` uses `agent: manager-quick` (Fast/high) and its native `model` override, e.g.
-`openai/gpt-6.1-sol#medium` or `openai/gpt-6.1-sol-fast#xhigh`; always specify the level when overriding.
-New agents/defaults and Fast's 872K ceiling need the normal idle-only restart. Real quick launches refuse
-missing agents or unsupported live models/levels before writes; dry-run reports pending agent activation.
-Canonical procedure and examples: Workflowy [ap:XUWU84] and [ap:XLJKT1].
-
-## What does NOT live here
-
-- **TypingMind extensions** (payload interceptor `prompt-caching-header-fix.js` + Transcription
-  Control `deepgram-typingmind-extension.js`): source at
-  `E:\__daniel347x\__NotesDir\__Example NotesDir\--TypingMind\Projects - All\Projects - Individual\TODO\`,
-  distributed via `daniel347x/typingmind_extension` (GitHub Pages).
-- **Workflowy MCP tooling**: `workflowy-nexus-mcp-tools` (separate, open-source).
-- **LLM Relay** (transport-only dedup proxy): **standalone repo** at
-  `E:\__daniel347x\__Dan_Root\__repos\llm-relay`. Spec: `[ap:LGDT9Y]` · dock: 🔀 LLM Relay.
+MIT License. Built with Workflowy, Claude Code and OpenCode, not by them: NEXUS Harness is an independent project.
