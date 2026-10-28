@@ -22,6 +22,7 @@ from functools import wraps
 from itertools import islice
 from bisect import bisect_right
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -295,11 +296,14 @@ def _operation_field(name):
 #   kind=ast,
 #   comment=Nested reads share only their own thread-local budget and row/frame staging; only real rows failures retry and deadlines never discard retained indexes or publish an unfinished read.,
 # ]
-def reader_operation(fn):
-    """Share operation-local budgets/frames; only real rows failures retry, never deadlines."""
+def reader_operation(fn=None, *, lane='history'):
+    """Own one observer budget on the history, control, or lock-free observation lane."""
+    if fn is None:
+        return lambda operation: reader_operation(operation, lane=lane)
     @wraps(fn)
     def bounded(self, *args, **kwargs):
-        with self.lock:
+        lock = self.history_lock if lane == 'history' else self.control_lock if lane == 'control' else nullcontext()
+        with lock:
             previous = getattr(self, '_deadline', None)
             depth = self._read_depth
             self._read_depth = depth + 1
@@ -354,10 +358,21 @@ def reader_operation(fn):
 
 
 # @beacon[
+#   id=opc-pane@control_operation,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Manager authority and commands serialize on their own reentrant control lane; the one operation wrapper supplies thread-local budgets without ever waiting for the history lane.,
+# ]
+def control_operation(fn):
+    """Use the existing operation owner, but never a history reader's lock or deadline."""
+    return reader_operation(fn, lane='control')
+
+
+# @beacon[
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Durable streaming beside independent child transcripts and the shared whole-unit universe; inventory source reads and slow idle evidence stay outside the facade lock/control lane. Exact-generation registered Managers alone Send/control, ended sessions retain archived Refine authority, and the Manager picker stays host-only/newest-created.,
+#   comment=History and Manager controls have independent lanes and operation-local observers; inventory and target metadata hold neither lane across host reads, and short maps sections never cover IPC. Exact-generation Send/receipts and archived Refine authority stay unchanged.,
 # ]
 class ClaudeFacade:
     _deadline = _operation_field('deadline')
@@ -388,8 +403,13 @@ class ClaudeFacade:
         self.idle_lock = threading.Lock()
         self.idle_scanning, self.idle_scanned_at, self.idle_records = False, None, ()
         self.activity_unsupported = False
-        self.lock = history.lock  # one lock covers original native seams and facade dispatch
+        # Lock order: control -> history (native validate_target only) -> maps.
+        # History never takes control; maps never covers IPC or a ClaudeReader call.
+        self.history_lock = history.lock
+        self.control_lock, self.maps_lock = threading.RLock(), threading.RLock()
+        self.lock = self.control_lock  # compatibility seam: the Send/target lane, not history
         self.handles, self.reverse, self.indexes = OrderedDict(), {}, OrderedDict()
+        self.window_cache = OrderedDict()
         self.store_ref = secrets.token_urlsafe(24)
         self.summary_limit = summary_limit
         # Inventory snapshots by token: a cursor names its snapshot, never hashes every record.
@@ -404,26 +424,36 @@ class ClaudeFacade:
         return getattr(self.history, name)
 
     def _ref(self, kind, identity):
-        key = (kind, identity)
-        ref = self.reverse.get(key)
-        if ref not in self.handles:
-            ref = secrets.token_urlsafe(24)
-            self.reverse[key] = ref
-            self.handles[ref] = key
-        self.handles.move_to_end(ref)
-        while len(self.handles) > HANDLE_LIMIT:
-            old, key = self.handles.popitem(last=False)
-            self.reverse.pop(key, None)
-        return ref
+        with self.maps_lock:
+            key = (kind, identity)
+            ref = self.reverse.get(key)
+            if ref not in self.handles:
+                ref = secrets.token_urlsafe(24)
+                self.reverse[key] = ref
+                self.handles[ref] = key
+            self.handles.move_to_end(ref)
+            while len(self.handles) > HANDLE_LIMIT:
+                old, key = self.handles.popitem(last=False)
+                self.reverse.pop(key, None)
+            return ref
+
+    def _has_live(self, ref):
+        with self.maps_lock:
+            return ref in self.handles
+
+    def _cached_index(self, execution):
+        with self.maps_lock:
+            return self.indexes.get(execution)
 
     def _get_live(self, ref, kind):
-        value = self.handles.get(ref)
-        if value is None:
-            raise ReaderError(409, 'stale', 'host handle expired; reselect')
-        if value[0] != kind:
-            raise ReaderError(400, 'schema', 'wrong host handle kind')
-        self.handles.move_to_end(ref)  # Actively observed session targets remain live in the bounded LRU.
-        return value[1]
+        with self.maps_lock:
+            value = self.handles.get(ref)
+            if value is None:
+                raise ReaderError(409, 'stale', 'host handle expired; reselect')
+            if value[0] != kind:
+                raise ReaderError(400, 'schema', 'wrong host handle kind')
+            self.handles.move_to_end(ref)  # Actively observed targets remain live in the bounded LRU.
+            return value[1]
 
     def _call(self, method, **params):
         try:
@@ -524,7 +554,7 @@ class ClaudeFacade:
                 result[key] = value
                 used += size
         execution = record.get('execution_id')
-        idx = self._row_reads.get(execution) or self.indexes.get(execution)
+        idx = self._row_reads.get(execution) or self._cached_index(execution)
         result['activity'] = self._activity(record, idx)
         return result
 
@@ -564,7 +594,7 @@ class ClaudeFacade:
                 not any(record.get(k) for k in ('setting_control_pending', 'settings_mismatch',
                     'native_retry_active', 'background_unsettled', 'pending_recovery',
                     'pending_escalations', 'protocol_attention', 'infrastructure_error', 'incident_unpersisted')) and
-                not (idx and any(g == record.get('generation') for g, _ in idx.permission_requests))):
+                not (idx and any(g == record.get('generation') for g, _ in idx.permission_requests.copy()))):
             activity['state'] = 'idle'
         if activity['lastEventAt'] is None:
             stamp = record.get('last_activity_at')
@@ -996,7 +1026,7 @@ class ClaudeFacade:
                 prefetched = error
         return self._sessions(cursor, storeRef, workspace, role, live, view, prefetched)
 
-    @reader_operation
+    @reader_operation(lane=None)
     def _sessions(self, cursor, storeRef, workspace, role, live, view, prefetched):
         """Page current-work-first host/native inventory, or only Managers newest-created first.
 
@@ -1006,7 +1036,7 @@ class ClaudeFacade:
         Live mode excludes terminal records before ordering/paging, not after a history walk.
         host_row_fields supplies every record-derived display field; refs and live
         augmentation stay here and in _inventory_record.
-        The public sessions method has already read the bounded inventory outside this lock.
+        Inventory and mirror host reads hold neither lane; only snapshot map access is locked.
         View windows come from the one settings loader; the Manager picker's cosmetic host
         window still tolerates an older host or health outage without blocking rows.
         """
@@ -1025,7 +1055,7 @@ class ClaudeFacade:
             filters += ('view', view)
         list_window_days = (self.universe.settings.view_window_days if view == 'week' else
                             self.universe.settings.view_wide_window_days if view == 'month' else None) if not live and role is None else None
-        with self.lock:
+        with self.maps_lock:
             if role is not None and cursor and cursor not in self.handles:
                 raise ReaderError(409, 'stale', 'unknown Manager inventory cursor; reload it')
             if cursor in self.handles:
@@ -1038,166 +1068,155 @@ class ClaudeFacade:
             else:
                 stage, native_cursor, position, records = 'host', cursor, 0, []
                 snapshot = secrets.token_urlsafe(12)
-                if not cursor:
-                    # A fresh inventory is its own snapshot: another reader's scan (a second tab,
-                    # the 10-second sidebar refresh) keeps paging its own. The snapshot LRU in
-                    # _inventory_cursor bounds the retained host state.
+        if not cursor:
+            # Finish this immutable snapshot before publishing its cursor. Another tab's
+            # scan neither resets it nor sees a partly projected inventory.
+            try:
+                if isinstance(prefetched, ReaderError):
+                    raise prefetched
+                records = prefetched
+                if live:
+                    records = [r for r in records if not self._ended(r)]
+                if role is not None:
                     try:
-                        if isinstance(prefetched, ReaderError):
-                            raise prefetched
-                        records = prefetched
-                        if live:
-                            # The host's own live mode is a superset of this; the pane's rule decides.
-                            records = [r for r in records if not self._ended(r)]
-                        if role is not None:
-                            try:
-                                health = self._call('health')
-                                window = health.get('list_window_days') if isinstance(health, dict) else None
-                                if type(window) in (int, float) and math.isfinite(window) and window > 0:
-                                    list_window_days = window
-                            except ReaderError:
-                                pass
-                        # Filter exact registry roles before pagination, never display labels.
-                        # No record-count cap: the host's own transport bound is the limit.
-                        if role is not None:
-                            records = [r for r in records if r.get('role') == role]
-                        self._learn_windows(records)
-                        if role is None:
-                            records = self._order_records(records)  # unchanged live-first sidebar
-                        else:
-                            for record in records:
-                                record['createdAt'] = self._record_created(record)
-                            records.sort(key=lambda r: r['createdAt'], reverse=True)
-                        successors = self._successors(records)
-                        records = [self._inventory_record(r, successors.get(r.get('execution_id')), host_row_fields(r))
-                                   for r in records]
-                    except ReaderError as error:
-                        if role is not None or storeRef == self.store_ref:
-                            raise  # A host outage is not an empty or native Manager list.
-                        native = self.history.sessions(storeRef=storeRef, workspace=workspace)
-                        for row in native['sessions']:
-                            row.update(role=row.get('role', 'history'), executionId=None, generation=None,
-                                       state='unmanaged-history')
-                        native['diagnostics'].append({'source': 'host', 'status': error.status,
-                                                      'message': str(error)})
-                        native['listWindowDays'] = None
-                        return native
-            if stage == 'host' and position < len(records):
-                rows = []
-                end = min(position + HOST_INVENTORY_PAGE, len(records))
-                for record in records[position:end]:
-                    execution, generation = record.get('execution_id'), record.get('generation')
-                    if (not isinstance(execution, str) or not execution.startswith('cc-') or
-                            type(generation) is not int):
-                        continue
-                    if storeRef not in (None, self.store_ref) or (workspace is not None and record.get('cwd') != workspace):
-                        continue
-                    idx = self.indexes.get(execution)
-                    row = {'storeRef': self.store_ref,
-                        'sessionRef': self._ref('session', (execution, generation)),
-                        # Session-only observation authority: parent validation can run
-                        # alongside a cold history load, without draining replay first.
-                        'targetRef': self._ref('archive' if self._ended(record) else 'target', (execution, generation)),
-                        'uuid': record['uuid'], 'title': record['title'],
-                        'cwd': record['cwd'], 'status': record.get('state', 'unknown'),
-                        'fileEpoch': idx.epoch if idx else None,
-                        'scopes': [{'label': 'main', 'scopeRef': self._ref('scope', (execution, generation, 'main'))}],
-                        'source': 'host', 'role': record['role'],
-                        'executionId': record['executionId'], 'generation': record['generation'],
-                        'createdAt': record.get('createdAt') or None,
-                        'state': record.get('state', 'unknown'), 'liveState': self._live_state(record),
-                        'capabilities': self._capabilities(record),
-                        'lifecycle': record.get('lifecycle', self._lifecycle(record)),
-                        'historySeam': {'policy': 'independent-provenance',
-                            'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
-                    for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket'):
-                        if key in record:
-                            row[key] = record[key]
-                    if 'successor' in record:
-                        row['successor'] = record['successor']
-                    if record.get('reconnectBlocked'):
-                        row['reconnectBlocked'] = record['reconnectBlocked']
-                    if record.get('lastContext'):
-                        row['lastContext'] = record['lastContext']
-                    rows.append(row)
-                more = end < len(records) or (role is None and storeRef != self.store_ref)
-                next_stage = 'host' if end < len(records) else 'native'
-                return envelope(sessions=rows, diagnostics=[], hasMore=more,
-                    nextCursor=self._inventory_cursor((next_stage, None, end), snapshot, records,
-                                                      filters) if more else None,
-                    status='discovering' if more else 'complete', listWindowDays=list_window_days)
-            if role is not None or storeRef == self.store_ref:
-                return envelope(sessions=[], diagnostics=[], hasMore=False, nextCursor=None, status='complete',
-                                listWindowDays=list_window_days)
-            native = self.history.sessions(cursor=native_cursor, storeRef=storeRef, workspace=workspace)
-            visible = []
-            owners = {r.get('native_uuid'): r for r in records}
-            for row in native['sessions']:
-                owner = owners.get(row['uuid'])
-                row.update(role=row.get('role', 'history'), executionId=None, generation=None,
-                           state='unmanaged-history', capabilities={**row['capabilities'], 'controls': False})
-                if row.get('parentUuid'):
-                    if owner:
+                        health = self._inventory_call('health')
+                        window = health.get('list_window_days') if isinstance(health, dict) else None
+                        if type(window) in (int, float) and math.isfinite(window) and window > 0:
+                            list_window_days = window
+                    except ReaderError:
+                        pass
+                    records = [r for r in records if r.get('role') == role]
+                # These native display seams may read files, never the host. They use
+                # only the history lane, not the maps/control lock.
+                with self.history_lock:
+                    self._learn_windows(records)
+                    if role is None:
+                        records = self._order_records(records)
+                    else:
+                        for record in records:
+                            record['createdAt'] = self._record_created(record)
+                        records.sort(key=lambda r: r['createdAt'], reverse=True)
+                    successors = self._successors(records)
+                    records = [self._inventory_record(r, successors.get(r.get('execution_id')), host_row_fields(r))
+                               for r in records]
+            except ReaderError as error:
+                if role is not None or storeRef == self.store_ref:
+                    raise  # A host outage is not an empty or native Manager list.
+                native = self.history.sessions(storeRef=storeRef, workspace=workspace)
+                for row in native['sessions']:
+                    row.update(role=row.get('role', 'history'), executionId=None, generation=None,
+                               state='unmanaged-history')
+                native['diagnostics'].append({'source': 'host', 'status': error.status,
+                                              'message': str(error)})
+                native['listWindowDays'] = None
+                return native
+        if stage == 'host' and position < len(records):
+            rows = []
+            end = min(position + HOST_INVENTORY_PAGE, len(records))
+            for record in records[position:end]:
+                execution, generation = record.get('execution_id'), record.get('generation')
+                if (not isinstance(execution, str) or not execution.startswith('cc-') or
+                        type(generation) is not int):
+                    continue
+                if storeRef not in (None, self.store_ref) or (workspace is not None and record.get('cwd') != workspace):
+                    continue
+                idx = self._cached_index(execution)
+                row = {'storeRef': self.store_ref,
+                    'sessionRef': self._ref('session', (execution, generation)),
+                    'targetRef': self._ref('archive' if self._ended(record) else 'target', (execution, generation)),
+                    'uuid': record['uuid'], 'title': record['title'],
+                    'cwd': record['cwd'], 'status': record.get('state', 'unknown'),
+                    'fileEpoch': idx.epoch if idx else None,
+                    'scopes': [{'label': 'main', 'scopeRef': self._ref('scope', (execution, generation, 'main'))}],
+                    'source': 'host', 'role': record['role'],
+                    'executionId': record['executionId'], 'generation': record['generation'],
+                    'createdAt': record.get('createdAt') or None,
+                    'state': record.get('state', 'unknown'), 'liveState': self._live_state(record),
+                    'capabilities': self._capabilities(record),
+                    'lifecycle': record.get('lifecycle', self._lifecycle(record)),
+                    'historySeam': {'policy': 'independent-provenance',
+                        'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
+                for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket'):
+                    if key in record:
+                        row[key] = record[key]
+                if 'successor' in record:
+                    row['successor'] = record['successor']
+                if record.get('reconnectBlocked'):
+                    row['reconnectBlocked'] = record['reconnectBlocked']
+                if record.get('lastContext'):
+                    row['lastContext'] = record['lastContext']
+                rows.append(row)
+            more = end < len(records) or (role is None and storeRef != self.store_ref)
+            next_stage = 'host' if end < len(records) else 'native'
+            return envelope(sessions=rows, diagnostics=[], hasMore=more,
+                nextCursor=self._inventory_cursor((next_stage, None, end), snapshot, records,
+                                                  filters) if more else None,
+                status='discovering' if more else 'complete', listWindowDays=list_window_days)
+        if role is not None or storeRef == self.store_ref:
+            return envelope(sessions=[], diagnostics=[], hasMore=False, nextCursor=None, status='complete',
+                            listWindowDays=list_window_days)
+        native = self.history.sessions(cursor=native_cursor, storeRef=storeRef, workspace=workspace)
+        visible = []
+        owners = {r.get('native_uuid'): r for r in records}
+        for row in native['sessions']:
+            owner = owners.get(row['uuid'])
+            row.update(role=row.get('role', 'history'), executionId=None, generation=None,
+                       state='unmanaged-history', capabilities={**row['capabilities'], 'controls': False})
+            if row.get('parentUuid'):
+                if owner:
+                    with self.history_lock:
                         _, child_path = self.history._get(row['sessionRef'], 'session')
                         row.update(self.history._agent_labels(self.history._get(row['sessionRef'], 'session')[0],
                             child_path, owner.get('title') or row['parentUuid']))
-                    visible.append(row)
-                    continue  # A child is neither its parent's native mirror nor its Send target.
-                if owner:
-                    execution = owner['execution_id']
-                    try:
-                        stored = self._rows_available(execution)
-                        idx = self._row_set(execution) if stored else self.indexes.get(execution)
-                        if stored:
-                            witnesses = {tuple(w) for w in self._row_reply(idx, 'row_witnesses')['witnesses']}
-                    except RowsUnavailable:
-                        # Inventory has already advanced the native scan. Only this
-                        # owner's proof falls back; never repeat the page or its peers.
-                        self._discard_rows(execution)
-                        stored, idx = False, self.indexes.get(execution)
+                visible.append(row)
+                continue  # A child is neither its parent's native mirror nor its Send target.
+            if owner:
+                execution = owner['execution_id']
+                try:
+                    stored = self._rows_available(execution)
+                    idx = self._row_set(execution) if stored else self._cached_index(execution)
+                    if stored:
+                        witnesses = {tuple(w) for w in self._row_reply(idx, 'row_witnesses')['witnesses']}
+                except RowsUnavailable:
+                    self._discard_rows(execution)
+                    stored, idx = False, self._cached_index(execution)
+                with self.history_lock:
                     if not stored:
                         witnesses = idx.content_witnesses if isinstance(idx, LiveIndex) else set()
-                    with self.history.lock:
-                        index = self.history._session(row['sessionRef'])
-                        conversations = [r for r in index.records if r.scope == 'main' and r.kind in ('user', 'assistant')]
-                        # Only complete supported main records with strong identity can prove a
-                        # pure mirror. No text-only/provider-message-only or newest-file guessing.
-                        exact_mirror = bool(idx and idx.status == 'complete' and index.status == 'complete' and conversations and
-                            all(not r.reason and (r.kind, r.scope, r.uuid, r.content_hash) in witnesses
-                                for r in conversations))
-                        if exact_mirror:
-                            # Same-size writes can share a filesystem timestamp tick.
-                            # Cached content witnesses alone must never hide changed
-                            # history. Verify one bounded current prefix, or retain the
-                            # explicit boundary rather than scan all tool bodies.
-                            if index.offset > self.history.scan_bytes:
-                                exact_mirror = False
-                            else:
-                                with open_contained(index.root, index.path) as source:
-                                    current = source.read(index.offset + 1)
-                                exact_mirror = (len(current) == index.offset and
-                                    hashlib.sha256(current).digest() == index.prefix_hash.digest())
-                                if not exact_mirror:
-                                    self.history._reset(index)
+                    index = self.history._session(row['sessionRef'])
+                    conversations = [r for r in index.records if r.scope == 'main' and r.kind in ('user', 'assistant')]
+                    exact_mirror = bool(idx and idx.status == 'complete' and index.status == 'complete' and conversations and
+                        all(not r.reason and (r.kind, r.scope, r.uuid, r.content_hash) in witnesses
+                            for r in conversations))
                     if exact_mirror:
-                        continue
-                    row['title'] = 'Native history boundary · ' + row['title']
-                    # The same conversation's native transcript: it takes its host row's real role
-                    # and the sidebar shows it under that row rather than as a second session.
-                    if owner.get('displayRole'):
-                        row['displayRole'], row['roleSource'] = owner['displayRole'], 'host-twin'
-                    row['hostTwin'] = True
-                    row['historySeam'] = {'executionId': owner['execution_id'],
-                        'policy': 'independent-provenance', 'overlap': 'unmerged',
-                        'message': 'Separate native history of this host UUID; not the live target.'}
-                visible.append(row)
-            native['sessions'] = visible
-            if not cursor:
-                native['listWindowDays'] = list_window_days
-            if native['hasMore']:
-                native['nextCursor'] = self._inventory_cursor(('native', native['nextCursor'], 0), snapshot,
-                                                              records, filters)
-            return native
+                        # Same-size writes can share a filesystem timestamp tick. Verify
+                        # the bounded current prefix, not cached witnesses alone.
+                        if index.offset > self.history.scan_bytes:
+                            exact_mirror = False
+                        else:
+                            with open_contained(index.root, index.path) as source:
+                                current = source.read(index.offset + 1)
+                            exact_mirror = (len(current) == index.offset and
+                                hashlib.sha256(current).digest() == index.prefix_hash.digest())
+                            if not exact_mirror:
+                                self.history._reset(index)
+                if exact_mirror:
+                    continue
+                row['title'] = 'Native history boundary · ' + row['title']
+                if owner.get('displayRole'):
+                    row['displayRole'], row['roleSource'] = owner['displayRole'], 'host-twin'
+                row['hostTwin'] = True
+                row['historySeam'] = {'executionId': owner['execution_id'],
+                    'policy': 'independent-provenance', 'overlap': 'unmerged',
+                    'message': 'Separate native history of this host UUID; not the live target.'}
+            visible.append(row)
+        native['sessions'] = visible
+        if not cursor:
+            native['listWindowDays'] = list_window_days
+        if native['hasMore']:
+            native['nextCursor'] = self._inventory_cursor(('native', native['nextCursor'], 0), snapshot,
+                                                          records, filters)
+        return native
 
     def _inventory_cursor(self, position, snapshot, records, filters):
         """A continuation over one inventory snapshot, held by token: hashing every record into
@@ -1205,16 +1224,17 @@ class ClaudeFacade:
 
         Filters bind the page-local view for ordinary inventory, and keep the Manager/live
         modes separate without making their cursors depend on that selector."""
-        self.inventories[snapshot] = records
-        self.inventories.move_to_end(snapshot)
-        while len(self.inventories) > 8:
-            self.inventories.popitem(last=False)
-        return self._ref('inventory', (*position, snapshot, filters))
+        with self.maps_lock:
+            self.inventories[snapshot] = records
+            self.inventories.move_to_end(snapshot)
+            while len(self.inventories) > 8:
+                self.inventories.popitem(last=False)
+            return self._ref('inventory', (*position, snapshot, filters))
 
     @reader_operation
     def subagents(self, sessionRef, cursor=None):
-        with self.lock:
-            if sessionRef not in self.handles:
+        with self.history_lock:
+            if not self._has_live(sessionRef):
                 return self.history.subagents(sessionRef, cursor)
             execution, generation = self._get_live(sessionRef, 'session')
             record = self._state(execution, generation)
@@ -1225,18 +1245,19 @@ class ClaudeFacade:
             return self.history.subagents(parent, cursor, parent_title=record.get('title') or record.get('native_uuid'))
 
     def _index_live(self, execution, epoch=None):
-        idx = self.indexes.get(execution)
-        if idx is None or isinstance(idx, RowsIndex):
-            if epoch:
-                raise ReaderError(409, 'stale-epoch', 'host index evicted; reselect')
-            idx = LiveIndex(execution)
-            self.indexes[execution] = idx
-        if epoch and epoch != idx.epoch:
-            raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
-        self.indexes.move_to_end(execution)
-        while len(self.indexes) > INDEX_FILES:
-            self.indexes.popitem(last=False)
-        return idx
+        with self.maps_lock:
+            idx = self.indexes.get(execution)
+            if idx is None or isinstance(idx, RowsIndex):
+                if epoch:
+                    raise ReaderError(409, 'stale-epoch', 'host index evicted; reselect')
+                idx = LiveIndex(execution)
+                self.indexes[execution] = idx
+            if epoch and epoch != idx.epoch:
+                raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
+            self.indexes.move_to_end(execution)
+            while len(self.indexes) > INDEX_FILES:
+                self.indexes.popitem(last=False)
+            return idx
 
     def _discard_rows(self, execution):
         self._rows_failed.add(execution)
@@ -1248,24 +1269,25 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._publish_rows,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Publishes only the execution actually served from rows by a successful outer read; only events may replace its retained LiveIndex, while secondary reads publish only without one and inventory/incidental heads stay read-local.,
+    #   comment=Publishes the successful outer read's own rows metadata under the short maps lock; only events may replace retained replay, while secondary/inventory probes never overwrite its progress and no IPC happens here.,
     # ]
     def _publish_rows(self, result, operation):
         if not isinstance(result, dict) or result.get('rowSource') != 'host':
             return
-        execution = result.get('executionId')
-        if execution is None:
-            call = self.handles.get(result.get('callRef'))
-            execution = call[1][0] if call and call[0] == 'call' else None
-        idx = self._row_reads.get(execution)
-        if idx is None or idx.epoch != result.get('fileEpoch'):
-            return
-        if operation != 'events' and isinstance(self.indexes.get(execution), LiveIndex):
-            return
-        self.indexes[execution] = idx
-        self.indexes.move_to_end(execution)
-        while len(self.indexes) > INDEX_FILES:
-            self.indexes.popitem(last=False)
+        with self.maps_lock:
+            execution = result.get('executionId')
+            if execution is None:
+                call = self.handles.get(result.get('callRef'))
+                execution = call[1][0] if call and call[0] == 'call' else None
+            idx = self._row_reads.get(execution)
+            if idx is None or idx.epoch != result.get('fileEpoch'):
+                return
+            if operation != 'events' and isinstance(self.indexes.get(execution), LiveIndex):
+                return
+            self.indexes[execution] = idx
+            self.indexes.move_to_end(execution)
+            while len(self.indexes) > INDEX_FILES:
+                self.indexes.popitem(last=False)
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._rows_available,
@@ -1300,9 +1322,10 @@ class ClaudeFacade:
                     return None
                 self._row_maps(head)
                 idx = RowsIndex(execution, head['epoch'], head['as_of'], dict(head['counts']), head)
-                old = self.indexes.get(execution)
+                old = self._cached_index(execution)
                 if isinstance(old, RowsIndex) and old.epoch == idx.epoch:
-                    idx.facts_pending, idx.activity, idx.permission_requests = old.facts_pending, old.activity, old.permission_requests
+                    idx.facts_pending = old.facts_pending.copy()
+                    idx.activity, idx.permission_requests = old.activity.copy(), old.permission_requests.copy()
                 reads[execution] = idx
                 self._row_origins.update(((execution, r['origin']), r) for r in head['rows'])
             except ReaderError as error:
@@ -1653,13 +1676,14 @@ class ClaudeFacade:
     def _get_target(self, ref):
         """Resolve a session-authority ref: a live Send/observation target or an ended
         session's archived (read-only Refine/revalidation) authority."""
-        value = self.handles.get(ref)
-        if value is None:
-            raise ReaderError(409, 'stale', 'host handle expired; reselect')
-        if value[0] not in ('target', 'archive'):
-            raise ReaderError(400, 'schema', 'wrong host handle kind')
-        self.handles.move_to_end(ref)
-        return value[0], value[1]
+        with self.maps_lock:
+            value = self.handles.get(ref)
+            if value is None:
+                raise ReaderError(409, 'stale', 'host handle expired; reselect')
+            if value[0] not in ('target', 'archive'):
+                raise ReaderError(400, 'schema', 'wrong host handle kind')
+            self.handles.move_to_end(ref)
+            return value[0], value[1]
 
     @staticmethod
     def _authority(archived):
@@ -1811,7 +1835,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._refresh,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Full durable-replay fallback from event zero: 500-event continuations within the existing observer budget; retains its cursor until complete and evicts other indexes by aggregate summary bytes.,
+    #   comment=History-lane durable replay drains 500-event continuations within its own budget; the retained cursor survives partial reads and only short maps sections evict other indexes by aggregate summary bytes.,
     # ]
     def _refresh(self, idx, until=None):
         """Full durable-replay drain: consume replay continuations (500-event pages)
@@ -1837,11 +1861,12 @@ class ClaudeFacade:
             idx.status = 'indexing'
             return
         idx.status = 'complete'
-        while len(self.indexes) > 1 and sum(i.summary_bytes for i in self.indexes.values()) > self.summary_limit:
-            old = next(iter(self.indexes))
-            if old == idx.execution:
-                break
-            self.indexes.pop(old)
+        with self.maps_lock:
+            while len(self.indexes) > 1 and sum(i.summary_bytes for i in self.indexes.values()) > self.summary_limit:
+                old = next(iter(self.indexes))
+                if old == idx.execution:
+                    break
+                self.indexes.pop(old)
 
     @staticmethod
     def _row_frames(row, *, ownership=True, thinking=False, call=None):
@@ -1941,12 +1966,17 @@ class ClaudeFacade:
                                       'an earlier message Refine read was rewritten, not appended; Refine again')
 
     def _remember_context(self, key, sent):
-        merged = self.context_witness.pop(key, {})
+        with self.maps_lock:
+            previous = self.context_witness.get(key, {})
+        # Proportional prose bookkeeping stays on the history lane, never under maps.
+        merged = {origin: set(witnesses) for origin, witnesses in previous.items()}
         for origin, witnesses in sent.items():
             merged.setdefault(origin, set()).update(witnesses)
-        self.context_witness[key] = merged
-        while len(self.context_witness) > CONTEXT_WITNESS_LIMIT:
-            self.context_witness.popitem(last=False)
+        with self.maps_lock:
+            self.context_witness[key] = merged
+            self.context_witness.move_to_end(key)
+            while len(self.context_witness) > CONTEXT_WITNESS_LIMIT:
+                self.context_witness.popitem(last=False)
 
     def _thinking(self, row, cache, remaining):
         items = []
@@ -2081,7 +2111,6 @@ class ClaudeFacade:
         return total
 
     # Bounded LRU of native window scans: (uuid, run_dir) -> (stdout signature, {model: window}).
-    window_cache = OrderedDict()
 
     @staticmethod
     def _host_generation_cutoff(state):
@@ -2146,8 +2175,7 @@ class ClaudeFacade:
         except OSError:
             return None
 
-    @classmethod
-    def _host_context_windows(cls, state):
+    def _host_context_windows(self, state):
         """The CLI's own reported context window per model, from the raw stream's result tail.
 
         `modelUsage[model].contextWindow` is the actual window; a bounded reverse scan of
@@ -2165,15 +2193,17 @@ class ClaudeFacade:
             return None
         signature = (st.st_ino, st.st_size, st.st_mtime_ns)
         key = (uuid, run_dir)
-        cached = cls.window_cache.get(key)
-        if cached is not None and cached[0] == signature:
-            cls.window_cache.move_to_end(key)
-            return cached[1]
-        windows = cls._scan_result_windows(path, st.st_size)
-        cls.window_cache[key] = (signature, windows)
-        cls.window_cache.move_to_end(key)
-        while len(cls.window_cache) > HOST_WINDOW_CACHE_FILES:
-            cls.window_cache.popitem(last=False)
+        with self.maps_lock:
+            cached = self.window_cache.get(key)
+            if cached is not None and cached[0] == signature:
+                self.window_cache.move_to_end(key)
+                return cached[1]
+        windows = self._scan_result_windows(path, st.st_size)
+        with self.maps_lock:
+            self.window_cache[key] = (signature, windows)
+            self.window_cache.move_to_end(key)
+            while len(self.window_cache) > HOST_WINDOW_CACHE_FILES:
+                self.window_cache.popitem(last=False)
         return windows
 
     # @beacon[
@@ -2221,18 +2251,18 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One witnessed renderer with optional raw-frame batches for pages and changed rows; only an unpinned stored tail opens newest-first, frozen paths start at zero unless addressed; rowsAhead separates pending rows from metadata and diagnostics gate Refine context never Send.,
+    #   comment=History-lane witnessed page/delta renderer with operation-local raw batches; unpinned stored tails open newest-first, frozen paths stay addressed, and rowsAhead/diagnostics affect history and Refine only, never Manager selection or Send.,
     # ]
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
                targetRef=None, cursor=None, fromSeq=None):
         """Render the same addressed page/deltas, optionally prefetching their raw body witnesses in batches."""
         ref = targetRef or sessionRef
-        if ref not in self.handles:
+        if not self._has_live(ref):
             return self.history.events(sessionRef=sessionRef, scopeRef=scopeRef, leafRef=leafRef,
                                        fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor, fromSeq=fromSeq)
         check_from_seq(fromSeq, targetRef, leafRef, cursor)
-        with self.lock:
+        with self.history_lock:
             stale_epoch = False
             if targetRef:
                 # A host targetRef is the session's authority — exact execution, generation
@@ -2323,7 +2353,9 @@ class ClaudeFacade:
                 # The live turn may have moved on since Refine read this path; only a message
                 # that read sent being rewritten refuses (its witness, kept by the context read).
                 frozen = (execution, epoch, scope, boundary, revision)
-                sent, frozen_cache = self.context_witness.get(frozen), {}
+                with self.maps_lock:
+                    sent = self.context_witness.get(frozen)
+                frozen_cache = {}
                 changed = self._prefetched(changed, frozen_cache, eligible=lambda r:
                     r['body_changed'] > revision and (not stored or r['seq'] < boundary) and bool(sent and sent.get(r['origin'])))
                 self._frozen_changes(changed, stored, boundary, revision, sent, frozen_cache)
@@ -2649,10 +2681,10 @@ class ClaudeFacade:
         # Host summaries are projected atomically with the page. Native server seam remains.
         return result.get('source') == 'host'
 
-    @reader_operation
+    @reader_operation(lane=None)
     def target_info(self, result, state=None):
         ref = result['targetRef']
-        if ref not in self.handles:
+        if not self._has_live(ref):
             return None
         kind, (execution, generation) = self._get_target(ref)
         archived = kind == 'archive'
@@ -2664,18 +2696,24 @@ class ClaudeFacade:
             # the row set here would read the cold page twice and mix two envelope watermarks.
             return {**captured, 'liveState': self._live_state(state), 'capabilities': self._capabilities(state)}
         stored = result.get('rowSource') == 'host' and self._rows_available(execution)
-        idx = self._row_set(execution) if stored else self._index_live(execution)
-        if result.get('fileEpoch') != idx.epoch:
-            raise ReaderError(409, 'stale-epoch', 'host target epoch changed; reselect')
-        rows = StoredScope(self, idx, 'main') if stored else [r for r in idx.rows if r['scope'] == 'main']
-        leaf = self.handles.get(result.get('leafRef'))
-        boundary, revision = len(rows), idx.revision
-        if leaf and leaf[0] == 'leaf' and leaf[1][:3] == (execution, idx.epoch, 'main') and leaf[1][3] <= len(rows):
-            boundary, revision = leaf[1][3], leaf[1][4]
-        rows = rows[:boundary]
-        return envelope(**{**self._target_fields(ref, execution, generation, state, archived),
+        idx = self._row_set(execution) if stored else None
+        fields = self._target_fields(ref, execution, generation, state, archived)
+        with self.maps_lock:
+            leaf = self.handles.get(result.get('leafRef'))
+        # StoredScope is operation-local and may fetch its last row. The retained raw
+        # index instead needs the history lane, only AFTER every host metadata read.
+        with nullcontext() if stored else self.history_lock:
+            idx = idx if stored else self._index_live(execution)
+            if result.get('fileEpoch') != idx.epoch:
+                raise ReaderError(409, 'stale-epoch', 'host target epoch changed; reselect')
+            rows = StoredScope(self, idx, 'main') if stored else [r for r in idx.rows if r['scope'] == 'main']
+            boundary, revision = len(rows), idx.revision
+            if leaf and leaf[0] == 'leaf' and leaf[1][:3] == (execution, idx.epoch, 'main') and leaf[1][3] <= len(rows):
+                boundary, revision = leaf[1][3], leaf[1][4]
+            leaf_uuid, status, epoch = canonical_leaf(rows[:boundary]), idx.status, idx.epoch
+        return envelope(**{**fields,
             'sessionRef': result['sessionRef'], 'scopeRef': result['scopeRef'], 'leafRef': result['leafRef'],
-            'fileEpoch': idx.epoch, 'leafUuid': canonical_leaf(rows), 'status': idx.status,
+            'fileEpoch': epoch, 'leafUuid': leaf_uuid, 'status': status,
             'contextIdentity': self._ref('context', (execution, generation, idx.epoch, boundary, revision))})
 
     def _target_fields(self, ref, execution, generation, state, archived):
@@ -2698,9 +2736,9 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.target_authority,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Selection/Send authority from one exact host state read, never a history page: a targetRef keeps its live/archived kind, sessionRef+scopeRef mints the kind fresh state proves; history fields stay null and Refine's pin keeps its own pinned history read.,
+    #   comment=Control-lane selection authority from exact host state, independent of the history lock; a targetRef keeps its kind, sessionRef+scopeRef mints the freshly proved kind, and Refine's separate history pin stays untouched.,
     # ]
-    @reader_operation
+    @control_operation
     def target_authority(self, targetRef=None, sessionRef=None, scopeRef=None):
         """A host target's authority without rendering its history.
 
@@ -2714,9 +2752,9 @@ class ClaudeFacade:
             raise ReaderError(400, 'schema', 'mixed addressing forms')
         if targetRef is None and (sessionRef is None or scopeRef is None):
             raise ReaderError(400, 'schema', 'targetRef, or sessionRef with scopeRef, required')
-        if (targetRef if targetRef is not None else sessionRef) not in self.handles:
+        if not self._has_live(targetRef if targetRef is not None else sessionRef):
             raise ReaderError(409, 'history-target', 'not a host session handle; its history read validates it')
-        with self.lock:
+        with self.control_lock:
             if targetRef is not None:
                 kind, (execution, generation) = self._get_target(targetRef)
                 archived = kind == 'archive'
@@ -2741,14 +2779,14 @@ class ClaudeFacade:
         if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
                 any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
             raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
-        if recovery and targetRef not in self.handles:
+        if recovery and not self._has_live(targetRef):
             # A pane restart invalidates opaque view refs, not the independent host's receipts.
             # Read-only reconciliation may use exact registry identity; it never adopts a writer.
             if (not isinstance(executionId, str) or not executionId.startswith('cc-') or
                     not canonical_uuid(executionId[3:])):
                 raise ReaderError(409, 'target-mismatch', 'exact registered execution required')
             execution, gen, archived = executionId, generation, False
-        elif targetRef in self.handles:
+        elif self._has_live(targetRef):
             kind, (execution, gen) = self._get_target(targetRef)
             archived = kind == 'archive'
         else:
@@ -2790,12 +2828,6 @@ class ClaudeFacade:
         except (OSError, AttributeError) as error:
             raise ReaderError(502, 'uncertain', 'host reply unavailable; query the same receipt, never resend') from error
 
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade.manager_operation,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Opaque target authority checks Manager role/exact identity/generation, refuses Send/control from an archived ended authority, preserves old scoped receipts and delegates one idempotent native intent (a Send with steer:true is the host steer, accepted while the Manager's turn runs).,
-    # ]
     INCIDENTS_SHOWN = 20
 
     def _open_incidents(self, state):
@@ -2805,16 +2837,18 @@ class ClaudeFacade:
             if not isinstance(incident, str):
                 continue
             key = (state.get('execution_id'), incident)
-            body = self.incident_cache.get(key)
+            with self.maps_lock:
+                body = self.incident_cache.get(key)
             if body is None:
                 try:
                     body = self._call('incident', execution_id=state.get('execution_id'), incident_id=incident)
                 except ReaderError:
                     body = None  # a host that cannot answer still lists the id
                 if isinstance(body, dict):
-                    self.incident_cache[key] = body
-                    while len(self.incident_cache) > 256:
-                        self.incident_cache.popitem(last=False)
+                    with self.maps_lock:
+                        self.incident_cache[key] = body
+                        while len(self.incident_cache) > 256:
+                            self.incident_cache.popitem(last=False)
             body = body if isinstance(body, dict) else {}
             detail = body.get('detail') if isinstance(body.get('detail'), dict) else {}
             what = next((detail[k] for k in ('disclosure', 'terminal_error', 'message', 'reason', 'error')
@@ -2826,8 +2860,15 @@ class ClaudeFacade:
                           'summary': what[:300] if isinstance(what, str) else None})
         return shown
 
-    @reader_operation
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.manager_operation,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Control-lane Send/state/control/receipts and incident disposition never wait for history; exact execution+generation and UUID/text receipt binding still bracket the one native intent, with nested validation sharing only this operation's observer.,
+    # ]
+    @control_operation
     def manager_operation(self, action, targetRef, executionId, generation, **fields):
+        """Keep identity, receipt reconciliation and one intent together on the control lane."""
         recovery = action in ('receipt', 'control-receipt')
         state, result = self._manager_identity(targetRef, executionId, generation, recovery=recovery,
                                                mutation=action in ('send', 'control'))
@@ -2843,7 +2884,8 @@ class ClaudeFacade:
                 raise ReaderError(400, 'schema', 'a nonempty disposition of at most 2000 characters is required')
             body = self._command('resolve_incident', execution_id=executionId, incident_id=incident,
                                  disposition=disposition.strip())
-            self.incident_cache.pop((executionId, incident), None)
+            with self.maps_lock:
+                self.incident_cache.pop((executionId, incident), None)
             return {**result, 'status': 'resolved', 'incidentId': incident,
                     'disposition': body.get('disposition') if isinstance(body, dict) else None}
         if action == 'send':
@@ -2916,7 +2958,7 @@ class ClaudeFacade:
     #   kind=ast,
     #   comment=One control intent reconnects an ended registered Manager by exact execution and expected old generation; only its own per-call observer budget is extended, ownership stays proved settled and at most one replacement precedes the pane's new Send.,
     # ]
-    @reader_operation
+    @control_operation
     def reconnect(self, targetRef, executionId, generation):
         """Reconnect an ended or collected registered Manager conversation on demand.
 
@@ -2931,7 +2973,7 @@ class ClaudeFacade:
         if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
                 any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
             raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
-        if targetRef not in self.handles:
+        if not self._has_live(targetRef):
             raise ReaderError(409, 'stale', 'host handle expired; reselect before reconnect')
         kind, (execution, expected) = self._get_target(targetRef)
         if execution != executionId or type(generation) is not int or generation < 1 or expected != generation:
@@ -2987,11 +3029,11 @@ class ClaudeFacade:
         return (record.get('state') != 'ownership_unknown' and record.get('owner') not in ('unknown', 'draining')
                 and not record.get('infrastructure_error') and not record.get('incident_unpersisted'))
 
-    @reader_operation
+    @control_operation
     def validate_target(self, targetRef):
-        if targetRef not in self.handles:
+        if not self._has_live(targetRef):
             return self.history.validate_target(targetRef)
-        with self.lock:
+        with self.control_lock:
             # Authority only: exact execution/generation, live owner (or the ended session's
             # archived read-only authority), no leaf/path freeze. Refine's frozen history is
             # validated by its own context read and pinned path.
@@ -3000,7 +3042,7 @@ class ClaudeFacade:
             state = self._authority_state(execution, generation, archived)
             # This is session authority, not a path read: use the observed epoch without
             # probing rows (or draining history) on a Send/control validation path.
-            idx = self.indexes.get(execution) or self._index_live(execution)
+            idx = self._cached_index(execution) or self._index_live(execution)
             return envelope(targetRef=targetRef, fileEpoch=idx.epoch, indexRevision=idx.revision,
                             executionId=execution, generation=generation, status='valid',
                             authority=self._authority(archived), archived=archived,
@@ -3011,18 +3053,18 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Exact-generation Refine history with optional raw-body batches: the historical byte-budgeted tail or every eligible main block uncropped; Read Aloud's before cut precedes prefetch, and _frozen_changes still checks the exact sent prose while tolerating live growth; native targets delegate unchanged.,
+    #   comment=History-lane exact-generation Refine with operation-local raw batches, whole or budgeted prose and Read Aloud's before cut; frozen witnesses still tolerate live growth but refuse a rewrite, independently of Manager Send authority.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
         """Freeze unchanged whole/budgeted prose, batching only eligible witnesses after Read Aloud's cut."""
         mode = check_history_mode(historyMode)
-        if targetRef not in self.handles:
+        if not self._has_live(targetRef):
             return self.history.context(targetRef, targetRevision, budgetBytes, mode, before=before)
         if ((mode == 'budgeted' and (type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024))
                 or type(targetRevision) is not int or not 0 <= targetRevision <= 2**53 - 1):
             raise ReaderError(400, 'schema', 'invalid context revision/budget')
-        with self.lock:
+        with self.history_lock:
             kind, (execution, generation) = self._get_target(targetRef)
             archived = kind == 'archive'
             self._authority_state(execution, generation, archived)
@@ -3121,7 +3163,7 @@ class ClaudeFacade:
 
     @reader_operation
     def witness(self, callRef, fileEpoch):
-        if callRef not in self.handles:
+        if not self._has_live(callRef):
             return None
         idx, row, call = self._call_row(callRef, fileEpoch)
         # Reopen immutable origin, not a mutable final hash in mailbox identity.
@@ -3142,9 +3184,9 @@ class ClaudeFacade:
     @reader_operation
     def snapshot(self, callRef, fileEpoch):
         """Read one selected call's exact input/output through the existing parser, with optional frame hints."""
-        if callRef not in self.handles:
+        if not self._has_live(callRef):
             return self.history.snapshot(callRef, fileEpoch)
-        with self.lock:
+        with self.history_lock:
             idx, row, call = self._call_row(callRef, fileEpoch)
             if not isinstance(idx, RowsIndex):
                 self._refresh(idx)
@@ -3200,8 +3242,9 @@ class ClaudeFacade:
         stamp = row.get('time') if isinstance(row, dict) else None
         return stamp if type(stamp) in (int, float) else None
 
+    @reader_operation
     def artifact(self, artifactRef, callRef, fileEpoch):
-        if callRef in self.handles:
+        if self._has_live(callRef):
             raise ReaderError(404, 'missing', 'host offload stub is the recorded result; no verified artifact reference')
         return self.history.artifact(artifactRef, callRef, fileEpoch)
 
