@@ -558,6 +558,7 @@
       took.getBoundingClientRect().right<=inSize.getBoundingClientRect().left&&Math.abs(took.getBoundingClientRect().top-inSize.getBoundingClientRect().top)<2&&
       w.getComputedStyle(took).fontSize==='11.5px'&&inSize.textContent.startsWith('in '));
     // Dan: while a tool executes on the phone he must see it and how long, not only its spinner.
+    el('latest').click(); // the Diff/reader probes above may have paused scrolling; test the timer while following
     phoneFixture.live={native_session_state:'running',primary_turn_open:true};await api.observeState();
     const runStart=(phoneFixture.now-5000)/1000;
     const runEvent=event(900,'assistant','A tool is running now.',{calls:[{...call('tick-tool','TICK_INPUT'),time:runStart}]});
@@ -567,7 +568,8 @@
       runTool.classList.contains('running')&&!runTook.hidden&&runTook.textContent==='5s so far'&&
       w.getComputedStyle(runTool).backgroundColor==='rgba(233, 196, 121, 0.16)');
     phoneFixture.now+=2000;await sleep(1100);
-    check('the elapsed time ticks once a second in place on the same row, without touching the scroll position',
+    check('the elapsed time ticks once a second in place on the same row, without touching the scroll position ['+
+      JSON.stringify({sameRow:el('messages').lastElementChild===runArticle,sameTool:runArticle.querySelector('.m-tool')===runTool,took:runTook.textContent,follow:api.state.follow})+']',
       el('messages').lastElementChild===runArticle&&runArticle.querySelector('.m-tool')===runTool&&runTook.textContent==='7s so far'&&api.state.follow);
     phoneFixture.live={native_session_state:'idle',primary_turn_open:false};await api.observeState();await api.readChat();
     check('a Manager that goes idle stops claiming the call runs and shows no invented duration',
@@ -1527,12 +1529,11 @@
     const reconnectsBefore=phoneFixture.reconnects.length,defaultsReads=()=>phoneFixture.requests.filter(([u])=>u==='/api/claude/launch-defaults').length;
     // A launch adopted while a list read was already running is picked up by the next read.
     const settleLaunch=async()=>{await until(()=>api.state.launch?.phase!=='launching'&&!api.state.listBusy);if(api.state.launch)await api.loadManagers();};
-    // ↳ New sub-session sits between ＋ and maximize; the chips keep at least half the row (the newest primary is the
-    // leftmost chip, so the one Dan wants is always in view).
+    // ↳ stays between ＋ and maximize; the chips keep the old half-row budget minus only the compact 🧠 and its gap.
     check('＋ and ↳ sit at the right end of the Manager row beside maximize, the chips keeping the space to their left ['+[rect(nav).width,rect(plus).width,rect(el('new-sub')).width,rect(bar).width].join('; ')+']',
-      [...bar.children].map(n=>n.id||n.tagName).join('|')==='NAV|m-first|m-new|m-new-sub|m-chat-max|m-new-form|m-sub-form'&&rect(plus).width>=34&&rect(el('new-sub')).width>=34&&
-      rect(nav).right<=rect(el('first')).left&&rect(plus).right<=rect(el('new-sub')).left&&rect(el('new-sub')).right<=rect(el('chat-max')).left&&
-      rect(nav).width>rect(bar).width*.5&&form.hidden&&el('sub-form').hidden&&plus.getAttribute('aria-label')==='New Manager'&&el('new-sub').getAttribute('aria-label')==='New sub-session');
+      [...bar.children].map(n=>n.id||n.tagName).join('|')==='NAV|m-thinking-mode|m-first|m-new|m-new-sub|m-chat-max|m-new-form|m-sub-form'&&rect(plus).width>=34&&rect(el('new-sub')).width>=34&&
+      rect(nav).right<=rect(el('thinking-mode')).left&&rect(el('thinking-mode')).right<=rect(el('first')).left&&rect(plus).right<=rect(el('new-sub')).left&&rect(el('new-sub')).right<=rect(el('chat-max')).left&&
+      rect(nav).width>rect(bar).width*.5-rect(el('thinking-mode')).width-6&&form.hidden&&el('sub-form').hidden&&plus.getAttribute('aria-label')==='New Manager'&&el('new-sub').getAttribute('aria-label')==='New sub-session');
     edit('My first message for the new Manager.');box.blur();
     await click('new',()=>el('new-name').value==='Manager-Session-186');
     check('tapping ＋ opens the phone form pre-filled from the desktop’s launch defaults, model and thinking folded away, no keyboard',
