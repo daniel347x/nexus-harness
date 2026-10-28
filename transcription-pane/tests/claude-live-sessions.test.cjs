@@ -1501,6 +1501,7 @@ function teleProgram(answer,opts={}) {
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows(),status:'complete',hasMore:false}):undefined,
     {telemetry:url=>answer(url),opencode:url=>url.startsWith('/api/opencode/turns?')?{schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,firstAt:at('2026-10-15T23:02:00Z'),lastAt:at('2026-10-16T01:48:00Z')}:ocEnv([oc]),sidebarOnly:opts.sidebarOnly});
   f.setNow(Date.parse('2026-10-16T02:00:00Z'));f.api.state.lineageOpen.set('p:TELEM1',true);
+  f.api.state.lineageOpen.set('fold:s:'+cc(2),true); // its two quiet quick workers fold into one bar (▸ 2 inactive quick workers): shown open here
   return {f,c,oc,setSeat:x=>{s={...s,...x};},row:label=>sidebarItems(f).find(n=>n.textContent.includes(label))};
 }
 const runsOf=tele=>find(tele,'tele-run').map(n=>n.textContent);
@@ -2212,7 +2213,7 @@ test('T3.1: ◉ folds the program to exactly the busy helper path in one stored 
   assert.equal(storage.writes.length,before+2);assert.equal(sidebarItems(f).length,5,'a second click is the same minimal fold, not open everything');
   conductors.forEach((c,i)=>assert.equal(opens.get('s:'+c.executionId),i===1));
 });
-test('T3.2: quiet numbered Conductor runs fold on the first complete render, split around activity, and open with a label-less ribbon',async()=>{
+test('T3.2: quiet numbered Conductor runs fold on the first complete render, split around activity, and open with a ribbon that keeps naming them',async()=>{
   const core='U3RUNS',cs=Array.from({length:11},(_,i)=>cond(430+i,core,i+1,quietLive));cs[8].liveState={primary_turn_open:true};
   const f=fixture(sessionsOf(...cs));await f.api.list();
   assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/sessions')).length,1);
@@ -2220,7 +2221,7 @@ test('T3.2: quiet numbered Conductor runs fold on the first complete render, spl
   assert.deepEqual(find(programOf(f,core),'conductor-fold').map(n=>n.textContent),['▸ Conductors -001 – -008','▸ Conductors -010 – -011']);
   assert.equal(sidebarItems(f).length,1);assert.match(sidebarItems(f)[0].textContent,/Conductor:\[ap:U3RUNS\]-009/);
   find(programOf(f,core),'conductor-fold')[0].onclick();
-  assert.equal(find(programOf(f,core),'conductor-fold')[0].textContent,'▾');assert.equal(sidebarItems(f).length,9);
+  assert.equal(find(programOf(f,core),'conductor-fold')[0].textContent,'▾ Conductors -001 – -008');assert.equal(sidebarItems(f).length,9);
   assert.ok(cs.slice(0,9).every(c=>f.api.state.unfolded.has('s:'+c.executionId)));assert.ok(!f.api.state.unfolded.has('s:'+cs[9].executionId));
   ownState(f,cs[7],true);ownState(f,cs[8],false);ownState(f,cs[9],false,true);f.api.inventory();
   assert.ok(treeOf(f,cs[8]),'one quiet Conductor between two active ones remains a row');assert.ok(treeOf(f,cs[7]));assert.ok(treeOf(f,cs[9]));
@@ -2241,7 +2242,7 @@ test('T3.3: ◉ closes open folds on every click; ⊟ closes the program and eve
   find(programOf(f,core),'program-head')[0].onclick();assert.equal(ribbon().textContent,'▸ Conductors -001 – -002','reopened, only its first level shows');assert.equal(sidebarItems(f).length,1);
   ribbon().onclick();f.el('sessions-collapse').onclick();assert.equal(f.api.state.lineageOpen.get('p:'+core),false);assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(sidebarItems(f).length,0);
   f.api.state.lineageOpen.set(key,false);f.api.setAllPrograms(true);
-  assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(ribbon().textContent,'▾');assert.equal(sidebarItems(f).length,3);
+  assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(ribbon().textContent,'▾ Conductors -001 – -002');assert.equal(sidebarItems(f).length,3);
 });
 test('demo: ◉ is fresh on every click (a newer Conductor holding the active work closes the old one still open); ⊟ leaves only the first level, beside ◉',async()=>{
   const core='DEMO01',cs=[1,2].map(n=>cond(800+n,core,n,quietLive));
@@ -2284,6 +2285,33 @@ test('demo: a tree row with sessions under it shows a yellow ▸ children/descen
   // Closed, the row keeps its count; its click (not the marker) opens it.
   find(own(c),'session-open')[0].onclick();assert.equal(f.api.state.lineageOpen.get('s:'+c.executionId),false);assert.equal(mark(c).textContent,'▸2/7');
   assert.equal(find(f.el('sessions-list'),'program-head')[0].children.some(n=>find(n,'session-kids').length),false,'program headings keep their own count');
+});
+test('demo: at every level a run of quiet children folds into one bar between the active ones ("▸ 2 inactive quick workers", agent, "▸ 3 …"); waiting counts as active; bars open, hold under the pointer, and ◉ / ⊟ fold them again',async()=>{
+  const core='DEMO03',c=cond(840,core,1,quietLive);
+  const agents=Array.from({length:11},(_,i)=>seat(841+i,{program:core,kind:'seat',quick:true,conductorN:1,title:'agent '+(i+1)},{...quietLive,displayRole:i===10?'lead-seat':'quick-worker'}));
+  agents[2].liveState={primary_turn_open:true}; // busy
+  const helper=seat(860,{program:core,kind:'helper',parentSeat:agents[6].executionId,title:'helper of agent 7'},{...quietLive,displayRole:'helper',liveState:{primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash',description:'oc_seat.sh wait'}}}});
+  const f=fixture(sessionsOf(c,...agents,helper));await f.api.list();
+  const level=()=>treeOf(f,c).children.find(n=>n.className==='tree-children').children.map(n=>n.className==='quiet-fold'?n.textContent:find(n,'name-text')[0].textContent.replace(/^.*(agent \d+)$/,'$1'));
+  assert.equal(f.api.state.activity.get('s:'+helper.executionId).own,'waiting','a session waiting on a background task is active');
+  assert.deepEqual(level(),['▸ 2 inactive quick workers','agent 3','▸ 3 inactive quick workers','agent 7','▸ 4 inactive agents'],'busy, and a quiet parent of a waiting helper, stay in view between the bars; a mixed run says agents');
+  assert.ok(treeOf(f,helper),'the waiting helper shows under its open parent');
+  const bar=i=>find(treeOf(f,c),'quiet-fold')[i];
+  assert.equal(bar(1).getAttribute('role'),'button');assert.equal(bar(1).getAttribute('aria-expanded'),'false');assert.match(bar(1).title,/^Show these 3 quiet sessions/);
+  bar(1).onclick();assert.deepEqual(level(),['▸ 2 inactive quick workers','agent 3','▾ 3 inactive quick workers','agent 4','agent 5','agent 6','agent 7','▸ 4 inactive agents']);
+  assert.equal(f.api.state.lineageOpen.get('fold:s:'+agents[3].executionId),true,'a bar is keyed by its first member');
+  programFold(f,core).onclick();
+  assert.deepEqual(level(),['▸ 2 inactive quick workers','agent 3','▸ 3 inactive quick workers','agent 7','▸ 4 inactive agents'],'◉ folds the opened bar again');
+  assert.equal(f.api.state.lineageOpen.get('fold:s:'+agents[3].executionId),false);assert.equal(f.api.state.lineageOpen.get('s:'+agents[6].executionId),true,'and keeps the path to the waiting helper open');
+  // Under the pointer a shown row that goes quiet stays a row; on leave it joins its neighbours' bar.
+  f.api.setSidebarHover(true);ownState(f,agents[2]);f.api.inventory();
+  assert.deepEqual(level(),['▸ 2 inactive quick workers','agent 3','▸ 3 inactive quick workers','agent 7','▸ 4 inactive agents']);
+  f.api.setSidebarHover(false);assert.deepEqual(level(),['▸ 6 inactive quick workers','agent 7','▸ 4 inactive agents']);
+  // ⊟: everything closes; the program opened again shows its first level only, and the Conductor opened again shows its bars and closed rows.
+  find(programOf(f,core),'program-collapse')[0].onclick();assert.equal(sidebarItems(f).length,0);
+  find(programOf(f,core),'program-head')[0].onclick();assert.equal(sidebarItems(f).length,1);
+  find(treeOf(f,c).children.find(n=>n.className==='session-item'),'session-open')[0].onclick();
+  assert.deepEqual(level(),['▸ 6 inactive quick workers','agent 7','▸ 4 inactive agents']);assert.equal(treeOf(f,helper),undefined,'agent 7 is closed');
 });
 test('T3.4: a quiet Conductor containing the selected session or its selected native child never folds',async()=>{
   const core='U3SELE',{rows,conductors,leads}=threeBranches(core,470),f=fixture(sessionsOf(...rows));
@@ -2388,27 +2416,27 @@ test('U7.1: an open quiet-Conductor ribbon survives hovered rebuilds and expands
     if(overlay){sectionControl(f,'Quick programs','section-active').onclick();ownState(f,cs[0],true);f.api.inventory();ownState(f,cs[0]);f.api.inventory();}
     f.api.setSidebarHover(true);
     const ribbons=()=>find(programOf(f,core),'conductor-fold');assert.equal(ribbons()[0]?.textContent,'▸ Conductors -001 – -004');
-    ribbons()[0].onclick();assert.equal(ribbons()[0]?.textContent,'▾');assert.equal(sidebarItems(f).length,4);
-    for(let i=0;i<3;i++){f.el('sessions-scroll').scrollTop=i*50;f.api.inventory();assert.equal(ribbons()[0]?.textContent,'▾','background rebuild must not dissolve the open ribbon');assert.equal(sidebarItems(f).length,4);}
+    ribbons()[0].onclick();assert.equal(ribbons()[0]?.textContent,'▾ Conductors -001 – -004');assert.equal(sidebarItems(f).length,4);
+    for(let i=0;i<3;i++){f.el('sessions-scroll').scrollTop=i*50;f.api.inventory();assert.equal(ribbons()[0]?.textContent,'▾ Conductors -001 – -004','background rebuild must not dissolve the open ribbon');assert.equal(sidebarItems(f).length,4);}
     const saved=JSON.stringify([...f.api.state.lineageOpen]);ribbons()[0].onclick();
     assert.equal(ribbons()[0]?.textContent,'▸ Conductors -001 – -004');assert.equal(sidebarItems(f).length,0,'click closes now, not on pointer leave');
     f.api.inventory();assert.equal(ribbons()[0]?.textContent,'▸ Conductors -001 – -004');
-    ribbons()[0].onkeydown({key:'Enter',preventDefault(){},stopPropagation(){}});assert.equal(ribbons()[0]?.textContent,'▾');assert.equal(sidebarItems(f).length,4);
+    ribbons()[0].onkeydown({key:'Enter',preventDefault(){},stopPropagation(){}});assert.equal(ribbons()[0]?.textContent,'▾ Conductors -001 – -004');assert.equal(sidebarItems(f).length,4);
     if(overlay)assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved,'the fix still routes fold choices into the overlay');
-    f.api.setSidebarHover(false);assert.equal(ribbons()[0]?.textContent,'▾');
+    f.api.setSidebarHover(false);assert.equal(ribbons()[0]?.textContent,'▾ Conductors -001 – -004');
   }
 });
 test('U7.1 hold: activity splitting an open ribbon never hides already shown Conductors under the pointer',async()=>{
   const core='U7SPLT',cs=[1,2,3,4,5].map(n=>cond(710+n,core,n,quietLive)),f=fixture(sessionsOf(...cs));await f.api.list();
   find(programOf(f,core),'conductor-fold')[0].onclick();f.api.setSidebarHover(true);f.api.inventory();
-  assert.equal(find(programOf(f,core),'conductor-fold')[0]?.textContent,'▾');
+  assert.equal(find(programOf(f,core),'conductor-fold')[0]?.textContent,'▾ Conductors -001 – -005');
   ownState(f,cs[1],true);f.api.inventory();assert.ok(cs.every(c=>treeOf(f,c)),'a new fold key must not hide the old ribbon\'s shown members');
-  ownState(f,cs[1]);f.api.inventory();assert.ok(cs.every(c=>treeOf(f,c)));assert.equal(find(programOf(f,core),'conductor-fold')[0]?.textContent,'▾');
+  ownState(f,cs[1]);f.api.inventory();assert.ok(cs.every(c=>treeOf(f,c)));assert.equal(find(programOf(f,core),'conductor-fold')[0]?.textContent,'▾ Conductors -001 – -005');
   // The reverse boundary change: a shown predecessor goes quiet before an open
   // ribbon. It must not swallow that ribbon into a different, closed fold key.
   const g=fixture(sessionsOf({...cs[0],liveState:{primary_turn_open:true}},...cs.slice(1)));await g.api.list();find(programOf(g,core),'conductor-fold')[0].onclick();
   g.api.setSidebarHover(true);ownState(g,cs[0]);g.api.inventory();
-  assert.ok(cs.every(c=>treeOf(g,c)));assert.equal(find(programOf(g,core),'conductor-fold')[0]?.textContent,'▾');
+  assert.ok(cs.every(c=>treeOf(g,c)));assert.equal(find(programOf(g,core),'conductor-fold')[0]?.textContent,'▾ Conductors -002 – -005');
   find(programOf(g,core),'conductor-fold')[0].onclick();assert.ok(treeOf(g,cs[0]),'the ribbon click releases only its own members, not the held predecessor');assert.equal(sidebarItems(g).length,1);
 });
 test('U7.2: only structural home sections remain in fixed order, with arbitrary folders pooled into one paged Other',async()=>{
@@ -2483,6 +2511,8 @@ test('freestanding quick workers of both backends form one forest in Quick worke
   assert.equal(node(r.orphan).parent,null);assert.equal(node(r.orphan).note,'started by ses_gonegonegone…, not listed');
   assert.deepEqual(Array.from(tree.ancestors.get('s:'+r.ocHelper2.id)),['s:'+r.ocWorker.id],'no program row above a freestanding node');
   assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),['Favorite programs · 0',QUICK_LABEL+' · 7']);
+  const bars=find(sidebarGroup(f,QUICK_LABEL),'quiet-fold');
+  assert.deepEqual(bars.map(n=>n.textContent),['▸ 2 inactive helpers'],'the Claude lead\'s two quiet helpers fold into one bar');bars[0].onclick();
   const section=sidebarGroup(f,QUICK_LABEL);
   // Newest first: the OpenCode worker's tree, the flat transcript, the Claude lead's tree, the orphan helper.
   assert.deepEqual(section.children.slice(1).map(n=>[n.className,find(n,'name-text')[0].textContent]),
@@ -2624,9 +2654,11 @@ test('active-only Quick workers hides quiet entries and keeps a once-active free
   assert.deepEqual(find(home(),'session-stub').map(n=>n.textContent),['↑ Claude lead · shown at top'],'the active tree is in Running now');
   assert.deepEqual(names(),[],'quiet entries are hidden');
   r.ocHelper.busy=false;await f.api.ocList();
-  assert.deepEqual(names(),['[ap:SOCKCC] · Claude lead','Claude sweep','OpenCode sweep'],'once shown it stays, opened as first shown');
+  assert.deepEqual(names(),['[ap:SOCKCC] · Claude lead'],'once shown it stays, opened as first shown');
+  assert.deepEqual(find(home(),'quiet-fold').map(n=>n.textContent),['▸ 2 inactive helpers'],'its helpers, quiet now, fold into one bar');
+  find(home(),'quiet-fold')[0].onclick();assert.deepEqual(names(),['[ap:SOCKCC] · Claude lead','Claude sweep','OpenCode sweep']);
   sectionControl(f,QUICK_LABEL,'section-active').onclick({stopPropagation(){}});
-  assert.equal(names().length,7,'turning it off restores the whole section');
+  assert.equal(names().length+find(home(),'quiet-fold').length*2,7,'turning it off restores the whole section (the quiet helpers behind their bar)');
 });
 test('Dan: a GPT (OpenCode) session shows a phase line under each run (wait · think · write · tools, other only when non-trivial), one per run, from the moments\' column',async()=>{
   const LEGACY_GPT_LEGEND='GPT · each run\'s second line = minutes and shares of wall time (oc.sh telemetry --phases over that run alone): wait = for the first output · think = thinking · write = writing tool calls · tools = own tool execution · helpers = blocking seat waits + idle gaps tied to a helper-wait completion · idle = unmatched gaps · other = inside-step text, tails and unknown time (idle/other shown from 5%). Active shares below exclude helpers and idle; concurrent own work is never helper idle.';

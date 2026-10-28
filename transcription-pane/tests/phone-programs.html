@@ -699,6 +699,8 @@
     scroller.scrollTop+=insideAt()-insideY;await sleep(400);
     const childrenAfterOpen=Array.from({length:4},(_,i)=>{const uuid='0000009'+(i+1)+'-0000-4000-8000-000000000000';return {...lateSibling,uuid,executionId:'cc-'+uuid,sessionRef:'late-child-'+i,title:'Late child '+i,createdAt:1011.6+i/100,
       lineage:{program:'TREE01',kind:'helper',conductorN:1,parentSeat:lateId,title:'Late child '+i}};});
+    // Four quiet children fold into one bar (▸ 4 inactive workers); saved open here, like their branch.
+    fx.history.state.lineageOpen.set('fold:s:'+childrenAfterOpen[0].executionId,true);
     fx.history.state.inventory.push(...childrenAfterOpen);fx.history.inventory(true);await sleep(60);
     check('collapse/re-expand during loading keeps the saved inner branch open; its later descendants do not move the read row',
       !!itemOf('Late child 3')&&Math.abs(insideAt()-insideY)<1.5);

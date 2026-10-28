@@ -52,7 +52,7 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs .session-toggle, .phone-programs .tree-toggle { min-height: 26px; line-height: 26px; }
 .phone-programs .program-head { padding-block: 7px; min-height: 44px; }
 /* A folded run of quiet sessions is a finger-sized target too. */
-.phone-programs .conductor-fold { padding-block: 6px; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.phone-programs :is(.conductor-fold, .quiet-fold) { padding-block: 6px; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .phone-programs .program-title { flex-wrap: wrap; gap: 3px; }
 .phone-programs .program-title > .name-text { flex: 1 1 100%; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .phone-programs .program-meta { white-space: normal; overflow-wrap: anywhere; }

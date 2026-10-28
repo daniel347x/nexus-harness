@@ -1424,7 +1424,7 @@
     //   id=opc-pane@minimalOpen,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one minimal-active-subtree rule for program toggles and active-only overlays: active programs open, members open only over busy/waiting tree descendants, quiet-Conductor folds closed; native lists stay untouched.,
+    //   comment=The one minimal-active-subtree rule for program toggles and active-only overlays: active programs open, members open only over busy/waiting tree descendants, quiet-run bars closed; native lists stay untouched.,
     // ]
     function minimalOpen(key) {
       if(key.startsWith('fold:'))return false;
@@ -1451,17 +1451,25 @@
       if(!overlay){setLineageOpen(key,open);return;}
       for(const k of typeof key==='string'?[key]:key)overlay.open.set(k,!!(typeof open==='function'?open(k):open));
     }
+    // @beacon[
+    //   id=opc-pane@quietRuns,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One tree level's quiet runs (a program's first level or the sessions any session started): two or more consecutive children that are neither busy nor waiting, hold nothing busy or waiting at any depth and are not selected fold into one bar keyed fold:‹first member›. Numbered Conductors run only with Conductors, every other session only with the others. Fresh every render; under the pointer a shown row or an open bar is held.,
+    // ]
     // Fresh runs, never retained: activity/selection split them. Under the pointer,
     // preserve shown rows AND their open ribbon, rather than dissolving the ribbon
     // because its own members were drawn. An explicit fold click releases just its own held rows.
-    function conductorRuns(p) {
+    function quietRuns(list,entry) {
       const selected=it=>(it.backend==='claude' && (isSelected(it.row) || (state.session && role(state.session)==='subagent' && state.childParent && identityOf(state.childParent)===identityOf(it.row)))) ||
         (it.backend==='opencode' && ocSelected(it.row.id)) || revealing(it.key) || it.children.some(selected);
+      const numbered=it=>it.lin.kind==='conductor' && Number.isSafeInteger(it.lin.conductorN) && it.lin.conductorN>0;
       const runs=[];let run=[],expanded=false;
-      const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run});run=[];expanded=false;};
-      for(const it of p.top) {
-        if(it.lin.kind!=='conductor' || !Number.isSafeInteger(it.lin.conductorN) || it.lin.conductorN<=0 || activityOf(it.key).any || selected(it)){flush();continue;}
-        const opensRibbon=state.sidebarHover && viewOpen('fold:'+it.key,false,p);
+      const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run,conductors:numbered(run[0])});run=[];expanded=false;};
+      for(const it of list) {
+        if(activityOf(it.key).any || selected(it)){flush();continue;}
+        if(run.length && numbered(run[0])!==numbered(it))flush();
+        const opensRibbon=state.sidebarHover && viewOpen('fold:'+it.key,false,entry);
         // A newly quiet predecessor must not swallow an already open ribbon into a
         // different (closed) key while hovered. No prior-run cache is needed.
         if(state.sidebarHover && opensRibbon && !expanded && run.length)flush();
@@ -1472,13 +1480,15 @@
       flush();return runs;
     }
     function programKeys(p,runs) { return [p.key,...p.members.filter(it=>it.children.length).map(it=>it.key),...runs.map(run=>run.key)]; }
+    // A program's fold controls reach every expander in it: programKeys, plus each run bar open at any depth (keyed by its first member).
+    function foldKeys(p,runs,entry) { const keys=programKeys(p,runs),seen=new Set(keys);return [...keys,...p.members.map(it=>'fold:'+it.key).filter(key=>!seen.has(key) && viewOpen(key,false,entry))]; }
     // The list's ⊞ (open) opens programs/tree nodes/current folds only, never sections. Closed, it
     // shuts every program and known home section but keeps Running now open (⊟ is now foldTree's two-state toggle).
     // Active-only entries keep expander writes in their overlay; its filter is untouched.
     function setAllPrograms(open) {
       const tree=state.tree;if(!tree)return;
       const stored=[];
-      for(const p of tree.programs){const keys=open?programKeys(p,conductorRuns(p)):[p.key];
+      for(const p of tree.programs){const keys=open?programKeys(p,quietRuns(p.top,p)):[p.key];
         if(activeOverlay(p))setViewOpen(keys,open,p);else stored.push(...keys);}
       // Freestanding trees have no program row: ⊞ opens their nodes, ⊟ closes their section.
       if(open)for(const it of tree.forest.top){
@@ -1499,7 +1509,7 @@
     //   id=opc-pane@foldTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared phone/desktop two-state fold: close top-level trees and home sections including Favorite programs, retaining inner states and Running now; otherwise open only busy/waiting work in the sections drawing it. Phone mirrors overlays into saved keys; desktop follows each row's placement and active-only route.,
+    //   comment=Shared phone/desktop two-state fold: close top-level trees and home sections including Favorite programs, retaining inner states and Running now; otherwise open only busy/waiting work in the sections drawing it, every open run bar folded again. Phone mirrors overlays into saved keys; desktop follows each row's placement and active-only route.,
     // ]
     function foldTree(collapse,mirror) {
       const tree=state.tree;if(!tree)return;
@@ -1519,9 +1529,9 @@
         for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
       } else {
         for(const p of tree.programs){
-          const runs=conductorRuns(p);
-          for(const run of runs)for(const member of run.members)state.unfolded.delete(member.key);
-          route(programKeys(p,runs),p);
+          const runs=quietRuns(p.top,p);
+          for(const it of p.members)state.unfolded.delete(it.key);
+          route(foldKeys(p,runs,p),p);
         }
         routeForest(tree.forest.members.filter(it=>it.children.length));
         for(const key of state.groupKeys || [])if(state.activeGroups?.has(key))state.sections.collapsed.delete(key);else state.sections.collapsed.add(key);
@@ -2269,7 +2279,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with a sticky Manager family above Running now/Favorites/homes (on phone Programs behind its one-line fold, paintPinnedFold). Desktop session rows toggle launch/native children without expanders; a separate icon opens conversations and Manager validation, copy includes drawn facts. Phone taps/expanders, glance, paging, anchors, stars and detail lanes stay independent.,
+    //   comment=Rebuild shared sidebar trees with a sticky Manager family above Running now/Favorites/homes (on phone Programs behind its one-line fold, paintPinnedFold). A program heading has ◉ (fold to what is running, fresh each click) and ⊟ (collapse everything); every tree level folds quiet runs into bars (drawLevel, quietRuns); rows with sessions under them show ▸ children/descendants. Desktop session rows toggle launch/native children without expanders; a separate icon opens conversations and Manager validation, copy includes drawn facts. Phone taps/expanders, glance, paging, anchors, stars and detail lanes stay independent.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2307,7 +2317,7 @@
       // or once it has been held LIST_HOLD_MS.
       if(now!==true && !state.listHint && listBusy()){state.inventoryDirty=true;if(!state.listHeldAt)state.listHeldAt=Date.now();settleList();return;}
       state.inventoryDirty=false;state.listHeldAt=0;state.teleWanted=new Map();state.detailWanted=new Map();
-      const folds=new Map(tree.programs.map(p=>[p.key,conductorRuns(p)]));
+      const folds=new Map(tree.programs.map(p=>[p.key,quietRuns(p.top,p)]));
       const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
         kind==='favorite'?{key:'programs:favorite',label:'Favorite programs',programs:true,
@@ -2502,7 +2512,7 @@
       // One session of a tree (a program's or a freestanding one) and, when open, the sessions it started.
       function treeNode(it,entry) {
         const box=element('div',undefined,'tree-node'),kids=it.children,open=kids.length?viewOpen(it.key,true,entry):false;
-        if(it.lin.kind==='conductor')unfolded.add(it.key);
+        unfolded.add(it.key); // drawn: held under the pointer (quietRuns)
         const tap=kids.length?{open,toggle:()=>{setViewOpen(it.key,!open,entry);inventory();}}:null;
         if(kids.length) {
           state.treeDefaults.set(it.key,true);
@@ -2513,8 +2523,25 @@
         }
         const mark=kidsMark(it);
         box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open,tap,under:mark}):(shown++,ocItem(it,null,!!kids.length && !open,tap,mark)));
-        if(open){const sub=element('div',undefined,'tree-children');for(const kid of kids)sub.append(treeNode(kid,entry));box.append(sub);}
+        if(open){const sub=element('div',undefined,'tree-children');drawLevel(sub,kids,entry);box.append(sub);}
         return box;
+      }
+      // One level of a tree (a program's first level, or the sessions one session started): each quiet run (quietRuns) is one
+      // bar, ▸ Conductors -001 – -025 for numbered Conductors, else ▸ 6 inactive quick workers; a click shows or folds its members.
+      const RUN_WORDS={conductor:'Conductors','lead-seat':'lead seats','quick-worker':'quick workers',helper:'helpers',worker:'workers',manager:'Managers',subagent:'subagents'};
+      function drawLevel(container,list,entry,runs=quietRuns(list,entry)) {
+        const byFirst=new Map(runs.map(run=>[run.members[0].key,run]));
+        for(let i=0;i<list.length;i++){
+          const it=list[i],run=byFirst.get(it.key);
+          if(!run){container.append(treeNode(it,entry));continue;}
+          const expanded=viewOpen(run.key,false,entry),first=run.members[0],last=run.members.at(-1),n=run.members.length,roles=new Set(run.members.map(nodeRole));
+          const what=run.conductors?'Conductors -'+String(first.lin.conductorN).padStart(3,'0')+' – -'+String(last.lin.conductorN).padStart(3,'0'):
+            n+' inactive '+(roles.size===1?RUN_WORDS[[...roles][0]] || 'sessions':'agents');
+          const bar=element('div',(expanded?'▾ ':'▸ ')+what,run.conductors?'conductor-fold':'quiet-fold');bar.setAttribute('aria-expanded',String(expanded));bar.dataset.anchor=run.key;
+          bar.title=(expanded?'Fold these '+n+' quiet sessions':'Show these '+n+' quiet sessions')+': none is busy or waiting, nor anything under them';
+          pressable(bar,()=>{if(expanded)for(const member of run.members)state.unfolded.delete(member.key);setViewOpen(run.key,!expanded,entry);inventory();});container.append(bar);
+          if(expanded)for(const member of run.members)container.append(treeNode(member,entry));i+=n-1;
+        }
       }
       // A program row: its newest Conductor's stored label, core, Manager Session and size; open while live.
       function programBlock(p,groupKey) {
@@ -2531,7 +2558,7 @@
         // opens the least that shows every busy or waiting session; ⊟ closes the program and everything beneath it.
         const foldTo=open=>{
           for(const it of p.members){state.unfolded.delete(it.key);if(it.backend==='claude')state.expanded.delete(it.row.sessionRef);}
-          setViewOpen([...keys,...p.members.map(it=>'fold:'+it.key).filter(key=>!keys.includes(key) && viewOpen(key,false,entry))],open,entry);inventory();
+          setViewOpen(foldKeys(p,runs,entry),open,entry);inventory();
         };
         const fold=element('span','◉','program-fold');fold.title='Show what is running: close everything in this program, then open only what shows each busy or waiting session';
         pressable(fold,()=>foldTo(minimalOpen));
@@ -2562,18 +2589,7 @@
         head.title=hover+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
         head.setAttribute('aria-expanded',String(open));head.dataset.anchor=p.key;head.classList.toggle('reveal-flash',flashing(p.key));pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
         box.append(head);
-        if(open){const kids=element('div',undefined,'tree-children'),byFirst=new Map(runs.map(run=>[run.members[0].key,run]));
-          for(let i=0;i<p.top.length;i++){
-            const it=p.top[i],run=byFirst.get(it.key);
-            if(!run){kids.append(treeNode(it,entry));continue;}
-            const expanded=viewOpen(run.key,false,entry),first=run.members[0],last=run.members.at(-1);
-            const label=expanded?'▾':'▸ Conductors -'+String(first.lin.conductorN).padStart(3,'0')+' – -'+String(last.lin.conductorN).padStart(3,'0');
-            const ribbon=element('div',label,'conductor-fold');ribbon.title=expanded?'Fold these quiet Conductors':'Show these quiet Conductors';ribbon.setAttribute('aria-expanded',String(expanded));ribbon.dataset.anchor=run.key;
-            pressable(ribbon,()=>{if(expanded)for(const member of run.members)state.unfolded.delete(member.key);setViewOpen(run.key,!expanded,entry);inventory();});kids.append(ribbon);
-            if(expanded)for(const member of run.members)kids.append(treeNode(member,entry));i+=run.members.length-1;
-          }
-          box.append(kids);
-        }
+        if(open){const kids=element('div',undefined,'tree-children');drawLevel(kids,p.top,entry,runs);box.append(kids);}
         return box;
       }
       const memberSelected=it=>it.backend==='claude'?isSelected(it.row):ocSelected(it.row.id);

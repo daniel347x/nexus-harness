@@ -67,20 +67,39 @@
     check('the Conductor bar is bright, a size up and plainly a button · '+JSON.stringify([bs.color,bs.fontSize,bs.borderTopWidth,bs.backgroundColor,bs.cursor]),
       bs.color==='rgb(195, 207, 255)'&&parseFloat(bs.fontSize)>=12.5&&parseFloat(bs.borderTopWidth)>=1&&bs.backgroundColor!=='rgba(0, 0, 0, 0)'&&bs.cursor==='pointer'&&
       bs.opacity==='1'&&bar().getAttribute('role')==='button'&&bar().tabIndex===0&&bar().getBoundingClientRect().height>=18);
+    // Item 5: under the newest Conductor, each run of quiet workers is one bar between the busy ones.
+    const level=()=>[...rowOf('-030').closest('.tree-node').querySelector(':scope > .tree-children').children].map(n=>n.matches('.quiet-fold')?n.textContent:n.querySelector('.name-text').textContent.replace(/^.*(recon card \d+)$/,'$1'));
+    check('the newest Conductor\'s level reads: 2 inactive, a busy worker, 3 inactive, a busy worker, 3 inactive · '+JSON.stringify(level()),
+      JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers']));
+    const qbar=()=>program().querySelectorAll('.quiet-fold')[1],qs=style(qbar());
+    check('an inactive-run bar looks like the Conductor bar and is a button',qs.color===bs.color&&qs.fontSize===bs.fontSize&&qs.backgroundColor===bs.backgroundColor&&qs.cursor==='pointer'&&
+      qbar().getAttribute('role')==='button'&&qbar().getAttribute('aria-expanded')==='false');
     // Item 3: ▸ children/descendants on rows with sessions under them.
-    check('the newest Conductor shows ▸ 10/13, a worker with two helpers ▸ 2/2, a childless worker nothing · '+JSON.stringify([mark('-030'),mark('recon card 5'),mark('recon card 1')]),
-      mark('-030')==='▸10/13'&&mark('recon card 5')==='▸2/2'&&mark('recon card 3')==='▸1/1'&&mark('recon card 1')===undefined);
+    qbar().click();await sleep(10);
+    check('the bar opens to its members · '+JSON.stringify(level()),JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▾ 3 inactive quick workers','recon card 4','recon card 5','recon card 6','recon card 7','▸ 3 inactive quick workers']));
+    check('the newest Conductor shows ▸ 10/13, a worker with two helpers ▸ 2/2, a busy one ▸ 1/1, a childless worker nothing · '+JSON.stringify([mark('-030'),mark('recon card 5'),mark('recon card 3'),mark('recon card 4')]),
+      mark('-030')==='▸10/13'&&mark('recon card 5')==='▸2/2'&&mark('recon card 3')==='▸1/1'&&mark('recon card 4')===undefined);
+    const km=rowOf('recon card 5').querySelector('.session-kids'),kr=km.getBoundingClientRect(),ar=rowOf('recon card 5').querySelector('.session-actions').getBoundingClientRect();
+    check('the marker sits at the right end of the name line, just left of the row controls, a muted yellow arrow',kr.right<=ar.left+1&&ar.left-kr.right<24&&style(km.querySelector('.kids-arrow')).color==='rgb(209, 173, 85)');
     // Item 2: ◉ closes what is open, then opens only what shows the busy work; ⊟ leaves only the first level.
     bar().click();await sleep(10);
-    check('opened by hand: the Conductors show, and worker 5\'s helpers (a tree row opens by default)',visible().some(t=>t.includes('-001'))&&visible().some(t=>t.includes('sweep 1')));
+    check('opened by hand: the Conductors show, worker 3\'s helper, and worker 5\'s two quiet helpers as one bar (tree rows open by default)',
+      visible().some(t=>t.includes('-001'))&&visible().some(t=>t.includes('sweep 3'))&&!visible().some(t=>t.includes('sweep 1'))&&
+      [...program().querySelectorAll('.quiet-fold')].some(n=>n.textContent==='▸ 2 inactive helpers'));
     fold().click();await sleep(10);
-    check('◉ folds the bar again and closes worker 5; the busy workers stay in view · '+JSON.stringify(ribbons()),
-      ribbons()[0]==='▸ Conductors -001 – -029'&&!visible().some(t=>t.includes('sweep'))&&!!rowOf('recon card 3')&&!!rowOf('recon card 7')&&rowOf('recon card 3').querySelector('.session-open').getAttribute('aria-expanded')==='false');
+    check('◉ folds every bar again and closes what holds nothing busy; the busy workers stay in view · '+JSON.stringify([ribbons(),level()]),
+      ribbons()[0]==='▸ Conductors -001 – -029'&&!visible().some(t=>t.includes('sweep'))&&!visible().some(t=>t.includes('recon card 5'))&&
+      JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers'])&&
+      rowOf('recon card 3').querySelector('.session-open').getAttribute('aria-expanded')==='false');
     shut().click();await sleep(10);
     check('⊟ closes the program',head().getAttribute('aria-expanded')==='false'&&!program().querySelector('.session-item'));
     head().click();await sleep(10);
     check('opened again, only its first level shows: the bar and the newest Conductor, closed · '+JSON.stringify(visible()),
       ribbons()[0]==='▸ Conductors -001 – -029'&&visible().length===1&&rowOf('-030').querySelector('.session-open').getAttribute('aria-expanded')==='false');
+    rowOf('-030').querySelector('.session-open').click();await sleep(10);
+    check('one more click opens one more level: its bars and its two busy workers, closed · '+JSON.stringify(level()),
+      JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers'])&&
+      rowOf('recon card 3').querySelector('.session-open').getAttribute('aria-expanded')==='false'&&!visible().some(t=>t.includes('sweep')));
     check('all fixture operations were reads; no source errors · '+JSON.stringify(errors),calls.every(([,method])=>method==='GET')&&errors.length===0);
     document.body.dataset.testPassed='true';
   }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}
