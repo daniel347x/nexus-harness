@@ -50,7 +50,9 @@
           if(!ra.held&&ra.provider.length>ra.holdProviderAfter){ra.held=true;await new Promise((resolve,reject)=>{ra.providerRelease={resolve,reject};opts.signal?.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true});});}
           const n=ra.provider.length;return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:ra.spoken[n-1]||('## Section '+n+'\\n\\nSPOKEN '+n+'.')}}]}));
         }
-        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[fixture.session,fixture.sleeping,...fixture.extraSessions],hasMore:false,status:'complete'});
+        if(url.startsWith('/api/claude/sessions')){const q=new URLSearchParams(String(url).split('?')[1]||'');const firstAnswer=!q.get('cursor')&&q.get('live')!=='1'&&q.get('role')!=='Manager';
+          data=envelope({sessions:[fixture.session,fixture.sleeping,...fixture.extraSessions],hasMore:false,status:'complete',
+            ...(firstAnswer&&fixture.hostLoad!==undefined?{hostLoad:fixture.hostLoad}:{})});}
         else if(url==='/api/pins'){const body=opts?.method==='POST'?JSON.parse(opts.body):null;
           if(body){const pins={...fixture.pins};if(body.pinned)pins[body.key]={pinned_at:Date.now()/1000};else delete pins[body.key];fixture.pins=pins;fixture.pinPosts.push(body);}
           data={schemaVersion:1,pins:fixture.pins};}
@@ -73,6 +75,7 @@
         else if(url==='/api/read-aloud/settings')data={schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:'v',
           voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',voices:[],models:[],rewrite:{provider:null,model:null,thinking:null}};
         else if(url.startsWith('/api/read-aloud/context'))data={schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:'whole',excluded:0};
+        else if(url.startsWith('/api/history/programs'))data={schemaVersion:1,backend:'history',status:'empty',units:[],claude:[],opencode:[],hasMore:false,total:{units:0,sessions:0},archive:{lastSweepAt:null}};
         else if(url==='/api/tool-selection')data=fixture.mail;else throw new Error('No live request: '+url);
         return new Response(JSON.stringify(data));};
     `;
@@ -558,6 +561,71 @@
     favGroupOf('programs:quick').querySelector('h3').click();await sleep(20);
     check('Favorite programs: unstarred at Running now it returns to the old stub rule at home',favStubs(favGroupOf('programs:quick')).includes('↑ Favorite running quick · shown at top'));
     check('Favorite programs: the favorite work made no page errors',w.fixture.errors.length===0);
+    // ---- U4.5 host load caption (desktop): the static #sessions-host-load line in .side-top is painted by the
+    // real list() read from the FIRST inventory answer's optional hostLoad — catch-up first, then loop lag over
+    // 1 s, else hidden and empty. No new read, no control change, no POST; 📦 History never shows live load.
+    frame.style.width='900px';await sleep(30);
+    const loadNode=()=>el('sessions-host-load'),loadTop=d.querySelector('.side-top');
+    const loadText=()=>loadNode()?loadNode().textContent:'';
+    const loadHidden=()=>!!loadNode()&&(loadNode().hidden===true||getComputedStyle(loadNode()).display==='none'||getComputedStyle(loadNode()).visibility==='hidden');
+    const loadShown=()=>!!loadNode()&&!loadHidden()&&loadText()!=='';
+    const loadCleared=()=>!!loadNode()&&loadHidden()&&loadText()==='';
+    const loadRects=()=>{const r=d.createRange();r.selectNodeContents(loadNode());return [...r.getClientRects()];};
+    const loadOneLine=()=>loadRects().length===1&&loadRects()[0].right<=loadTop.getBoundingClientRect().right+1;
+    const loadNeutral=()=>!loadNode().querySelector('button,select,input,a,textarea')&&loadNode().getAttribute('role')!=='alert'&&
+      loadNode().dataset.error!=='true'&&!loadNode().classList.contains('error');
+    const loadControls=()=>[...d.querySelectorAll('.side-top .side-bar button, .side-top .side-bar select')].map(n=>[n.id,n.disabled]);
+    const loadControlsBefore=loadControls(),loadPostsBefore=w.fixture.pinPosts.length,loadReadsBefore=w.fixture.requests.length;
+    const loadStep=async hostLoad=>{w.fixture.hostLoad=hostLoad;await api.list();await sleep(40);};
+    check('host load: the page carries exactly one static caption line inside the existing .side-top top bar, and no dialog is involved',
+      d.querySelectorAll('#sessions-host-load').length===1&&loadNode().closest('.side-top')===loadTop&&!d.querySelector('[role=dialog],dialog'));
+    await loadStep(undefined);
+    check('host load: an older host with no hostLoad field leaves no caption at all',loadCleared());
+    await loadStep({rows_behind_sets:3,loop_lag_ms_max_60s:2400});
+    check('host load: the first inventory answer with behind sets says "host catching up · 3 conversations" — one neutral own line in .side-top',
+      loadShown()&&loadText()==='host catching up · 3 conversations'&&loadOneLine()&&loadNeutral());
+    await loadStep({rows_behind_sets:1,loop_lag_ms_max_60s:9000});
+    check('host load: catch-up wins over loop lag, and one is still "conversations"',
+      loadShown()&&loadText()==='host catching up · 1 conversations');
+    frame.style.width='420px';await sleep(50);
+    check('host load: at 420 px the caption stays a visible line of its own inside the narrow side bar and never widens the page',
+      loadShown()&&loadNeutral()&&loadNode().getBoundingClientRect().right<=loadTop.getBoundingClientRect().right+1&&
+      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    frame.style.width='900px';await sleep(30);
+    await loadStep({rows_behind_sets:0,loop_lag_ms_max_60s:1500});
+    check('host load: no debt and loop lag above 1000 ms reads "host busy · lag 1.5 s"',
+      loadShown()&&loadText()==='host busy · lag 1.5 s'&&loadOneLine()&&loadNeutral());
+    await loadStep({rows_behind_sets:0,loop_lag_ms_max_60s:1000});
+    check('host load: exactly 1000 ms is not busy; the line is hidden and empty',loadCleared());
+    await loadStep({rows_behind_sets:0,loop_lag_ms_max_60s:0});
+    check('host load: a load fact with nothing behind and no lag is hidden and empty',loadCleared());
+    await loadStep({rows_behind_sets:4,loop_lag_ms_max_60s:0});
+    check('host load: a fresh behind-set answer repaints the line',loadShown()&&loadText()==='host catching up · 4 conversations');
+    const loadOkFetch=w.fetch;
+    w.fetch=async(url,opts)=>String(url).startsWith('/api/claude/sessions')&&!/[?&]role=Manager\b/.test(String(url))
+      ?new Response('{}',{status:503}):loadOkFetch(url,opts);
+    await api.list();await sleep(40);
+    check('host load: a failed inventory read clears the caption instead of leaving a stale one',
+      loadCleared()&&/List unavailable/.test(el('sessions-status').textContent));
+    w.fetch=loadOkFetch;
+    await loadStep({rows_behind_sets:2,loop_lag_ms_max_60s:0});
+    const loadHistoryBase=w.fixture.requests.length;
+    await api.setView('history');await sleep(40);
+    const loadHistoryNew=w.fixture.requests.slice(loadHistoryBase);
+    check('host load: switching the list to 📦 History hides the caption, reads the archive, and starts no live inventory or health read',
+      loadCleared()&&loadHistoryNew.every(([,o])=>(o?.method||'GET')==='GET')&&
+      loadHistoryNew.some(([u])=>/\/api\/history\/programs/.test(String(u)))&&
+      !loadHistoryNew.some(([u])=>/\/api\/claude\/sessions|health|host-?load/i.test(String(u))));
+    await api.setView('week');await sleep(40);
+    check('host load: back on the live list the next first answer paints it again',
+      loadShown()&&loadText()==='host catching up · 2 conversations');
+    check('host load: the caption work disabled no side-bar control and posted nothing',
+      JSON.stringify(loadControls())===JSON.stringify(loadControlsBefore)&&w.fixture.pinPosts.length===loadPostsBefore);
+    const loadNewRequests=w.fixture.requests.slice(loadReadsBefore);
+    check('host load: no new health/load route, every request a GET, and no dialog appeared',
+      loadNewRequests.every(([,o])=>(o?.method||'GET')==='GET')&&
+      loadNewRequests.every(([u])=>!/health|host-?load|hostload|loop[_-]?lag/i.test(String(u)))&&!d.querySelector('[role=dialog],dialog'));
+    check('host load: the caption work made no page errors',w.fixture.errors.length===0);
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);
   window.testResults={passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length};document.body.dataset.testPassed=String(results.every(x=>x.passed));

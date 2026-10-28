@@ -1027,28 +1027,31 @@ class ClaudeFacade:
             with self.idle_lock:
                 self.idle_scanned_at, self.idle_scanning = self.clock(), False
 
-    def _host_list(self, live=False, *, view='week', role=None):
+    def _host_list(self, live=False, *, view='week', role=None, health=None):
         """Window and at-any-age selectors are separate calls, merged by execution id.
 
         Feature detection is program_activity in health. Pre-wave-1 hosts get no
         programs/live assumptions: the slow 90-day answer supplies whole-unit
         members, while pinned ids still work. No week/month inventory asks all.
-        Manager picker and live poll preserve their existing source reads.
+        The optional health receipt belongs to this inventory only, never shared
+        across operations. All-view also reads it for the quiet caption; live
+        activity keeps its existing list-only lane and the normal list cadence refreshes load.
         """
         if live or role == 'Manager':
             return self._inventory_call('list', summary=True, **({'live': True} if live else {}))
-        if view == 'all':
-            records = self._inventory_call('list', summary=True, all=True)
-            self.universe.publish('claude', self._universe_rows(records))
-            return records
         settings = self.universe.settings
         window = settings.view_wide_window_days if view == 'month' else settings.view_window_days
-        records = self._inventory_call('list', summary=True, window_days=window)
+        records = self._inventory_call('list', summary=True, **({'all': True} if view == 'all' else {'window_days': window}))
         try:
-            health = self._inventory_call('health')
-            supported = 'program_activity' in health.get('implemented', ()) and not self.activity_unsupported
+            observed = self._inventory_call('health')
+            if isinstance(observed, dict) and health is not None:
+                health.update(observed)
+            supported = 'program_activity' in observed.get('implemented', ()) and not self.activity_unsupported
         except (ReaderError, AttributeError, TypeError):
             supported = False
+        if view == 'all':
+            self.universe.publish('claude', self._universe_rows(records))
+            return records
         self._start_idle_scan(supported)
         supported = supported and not self.activity_unsupported
         by_id = {r['execution_id']: r for r in records}
@@ -1092,7 +1095,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Page-local week/month/all inventory over the ONE shared whole-unit universe: source reads and slow evidence happen outside the facade/control lock, cursors bind the view, whole-unit selectors never replace the window read, and host_row_fields owns display projection. Manager picker and live poll ignore the view and preserve old-host fallback; native history stays deliberate.,
+    #   comment=Page-local inventory over the ONE whole-unit universe, with source/health reads outside both control and history lanes; the first non-live page carries only this read's optional host-load facts, reusing health rather than adding a poll. Cursors, selectors, Manager/live semantics, host_row_fields and deliberate native history remain unchanged.,
     # ]
     def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False, view='week'):
         """Read inventory sources independently, then issue the existing snapshot handles."""
@@ -1104,16 +1107,20 @@ class ClaudeFacade:
             raise ReaderError(400, 'schema', 'unsupported inventory role')
         if not live and role is None and view not in ('week', 'month', 'all'):
             raise ReaderError(400, 'schema', 'view must be week, month or all')
-        prefetched = None
+        prefetched, inventory_health = None, {}
         if not cursor:
             try:
-                prefetched = self._host_list(live=live, view=view, role=role)
+                prefetched = self._host_list(live=live, view=view, role=role, health=inventory_health)
             except ReaderError as error:
                 prefetched = error
-        return self._sessions(cursor, storeRef, workspace, role, live, view, prefetched)
+        reply = self._sessions(cursor, storeRef, workspace, role, live, view, prefetched, inventory_health)
+        if not cursor and not live:
+            load = inventory_health.get('load')
+            reply['hostLoad'] = {key: load.get(key) for key in ('rows_behind_sets', 'loop_lag_ms_max_60s')} if isinstance(load, dict) else None
+        return reply
 
     @reader_operation(lane=None)
-    def _sessions(self, cursor, storeRef, workspace, role, live, view, prefetched):
+    def _sessions(self, cursor, storeRef, workspace, role, live, view, prefetched, inventory_health=None):
         """Page current-work-first host/native inventory, or only Managers newest-created first.
 
         Manager mode never scans native rows and propagates host failures. Cursors bind
@@ -1166,6 +1173,8 @@ class ClaudeFacade:
                 if role is not None:
                     try:
                         health = self._inventory_call('health')
+                        if isinstance(health, dict) and inventory_health is not None:
+                            inventory_health.update(health)
                         window = health.get('list_window_days') if isinstance(health, dict) else None
                         if type(window) in (int, float) and math.isfinite(window) and window > 0:
                             list_window_days = window

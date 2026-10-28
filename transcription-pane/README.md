@@ -323,6 +323,16 @@ not truly idle for `idle_unsealed_days` (90 by default). Managers never enter by
 Busy/waiting sessions and their launch ancestors lead the host pages;
 the OpenCode inventory is read alongside it.
 **Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
+The same sidebar top bar has one quiet host caption while work is behind: **host catching up · N conversations**
+for queued/running row sets, otherwise **host busy · lag X s** when the host's last-60-second maximum
+one-second wake-up lag exceeds one second. It disappears on the next clear inventory read (the existing
+10-second list cadence), on an unavailable first page, or in 📦 History. Unreadable sets do not keep the
+catch-up count on forever; their per-conversation damaged-rows line stays. The first inventory page's
+optional `hostLoad` forwards only `rows_behind_sets` and `loop_lag_ms_max_60s` from that read's existing
+health reply; Everything live also makes this optional health read, while the fast live-activity lane
+stays list-only. There is no new browser poll, control/history lock, setting, dialog or work gate.
+An older host/server without load simply shows no caption. Host and pane activate independently:
+a guarded host restart, then the guarded pane-server restart and a desktop/phone page reload.
 It is page-local (no URL/storage preference); reloading returns to 7 days. A **☆/★** on every
 row and program header keeps that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.

@@ -34,6 +34,8 @@
   const RESYNC_WARN_MS = 30000;
   // A history read still unanswered after this long says "Catching up" quietly; the rows on screen stay.
   const SLOW_READ_MS = 4000;
+  // Quiet host information only, refreshed by the existing full inventory read, never a work gate.
+  const HOST_LAG_BUSY_MS = 1000;
   // The facade's per-read damage witness (a top-level Boolean on the events page): the host's stored rows for this
   // execution could not be read, so the viewer shows what the raw log still yields. It is a quiet line of its own
   // beside the edge's, never a warning, never replacing "Catching up", and never a reason to blank or disable rows.
@@ -52,7 +54,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared desktop viewer/sidebar and phone Programs owner: Manager-family and Running now/Favorites placement stay independent of conversation reads, whose last-good rows and quiet per-conversation damage notice never change targeting or controls; the desktop ribbon still names its conversation beside the pie.,
+  //   comment=Shared desktop viewer/sidebar and phone Programs owner: inventory health paints one quiet top-bar load caption without any control or targeting effect; Manager-family/Running now/Favorites placement, last-good conversation rows and the per-conversation damaged-rows notice stay independent.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -85,6 +87,19 @@
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(),
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
+    // @beacon[
+    //   id=opc-pane@paintHostLoad,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One neutral desktop/phone sidebar caption from the existing inventory's optional hostLoad: queued/running conversations take precedence, otherwise lag above one second; no load, clear debt, History or an unobserved first page hides it, with no request, dialog or disabled control.,
+    // ]
+    function paintHostLoad(load) {
+      const line=$('sessions-host-load');if(!line)return;
+      const sets=Number.isSafeInteger(load?.rows_behind_sets) && load.rows_behind_sets>0?load.rows_behind_sets:0;
+      const lag=typeof load?.loop_lag_ms_max_60s==='number' && Number.isFinite(load.loop_lag_ms_max_60s)?load.loop_lag_ms_max_60s:0;
+      const text=state.archive?'':sets?`host catching up · ${sets} conversations`:lag>HOST_LAG_BUSY_MS?`host busy · lag ${(lag/1000).toFixed(1)} s`:'';
+      line.textContent=text;line.title=text;line.hidden=!text;
+    }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
     function count(value,field) {if(value==null)return null;if(Number.isSafeInteger(value)&&value>=0)return value;warn(field);return null;}
@@ -2760,7 +2775,7 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view, preserving stored titles without enrichment or an inventory cap; old-server view 400 retries legacy. Stars and full unwindowed Manager summaries refresh independently for sticky-family/newest-index placement. Only deliberate Stored native history walks transcripts; failures retain rows.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the first page paints its optional quiet host-load caption without an extra request and a failed first page clears unobserved load. Titles, stars, independent Manager-family placement, old-server fallback and deliberate native history keep their existing paths; failures retain rows.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
@@ -2781,6 +2796,7 @@
           }
           // A restart reissues store handles: activity must not wait for the history tail to adopt this one.
           if(pages===0)state.hostStoreRef=data.sessions.find(row=>row.source==='host')?.storeRef || null;
+          if(pages===0)paintHostLoad(data.hostLoad);
           if(pages===0)listWindowDays=typeof data.listWindowDays==='number' && Number.isFinite(data.listWindowDays) && data.listWindowDays>0?data.listWindowDays:null;
           rows.push(...data.sessions);diagnostics.push(...(Array.isArray(data.diagnostics)?data.diagnostics:[]));status=data.status;
           for(const row of data.sessions)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at});
@@ -2804,6 +2820,7 @@
         state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;inventory();
         message('sessions-status',`${status} · ${rows.length} sessions · ${withHistory?'host and stored history':'host inventory; stored native history loads on request'} (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
       } catch(e) {if(generation===state.listGeneration){
+        if(pages===0)paintHostLoad(null);
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
         if(!withHistory && !rows.length)state.hostActivityFailure={at:Date.now(),error:String(e.message || e)};
         // Another pane tab restarting the server's scan answers 409: try again shortly, not in ten seconds.
@@ -2870,7 +2887,7 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE data-source switch of the sidebar (live ↔ 📦 History): supersedes every live read, empties the rows, evidence and detail caches inventory() draws from, and sets state.archive, the one flag poll(), list(), ocList(), detailFlush and the Show more foot consult; History's pages then fill the same inventory/oc fields the live readers fill, so every renderer draws them unchanged.,
+    //   comment=The ONE sidebar live/History source switch: supersede live reads, clear their load caption and row/evidence/detail caches, then set state.archive, the one polling/rendering flag; History fills the same inventory/oc fields without new host reads, conversation or Send changes.,
     // ]
     function useSource(history) {
       state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;
@@ -2881,6 +2898,7 @@
       for(const cache of [state.glances,state.claudeTurns,state.ocTurns,state.tele,state.teleReads,state.groupShown])cache.clear();
       if(state.glanceLarge)closeLargeGlance();
       state.archive=history?{units:[],seen:new Set(),next:null,more:false,busy:false,error:null,total:null,status:null,lastSweepAt:null,abort:new AbortController()}:null;
+      paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();
     }
