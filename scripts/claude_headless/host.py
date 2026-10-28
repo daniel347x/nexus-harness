@@ -1919,11 +1919,12 @@ class Host:
     #   id=opc@Host.run_forgets,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=The single background forget worker: one measured exact-sid Store.batch, at most 2000 rows with a 3 ms adaptive transaction target, then eight zero-delay loop turns so socket accept/read/dispatch/write can finish before another slice; thirteen tables then executor files and clear forget_pending for a session, exactly six row tables and complete the meta marker for empty sid. Failures keep the durable pending marker for restart.,
+    #   comment=The single background forget worker: one measured exact-sid Store.batch, at most 2000 rows with a 3 ms adaptive transaction target, then eight zero-delay loop turns so socket accept/read/dispatch/write can finish before another slice; the per-session table list then executor files and clear forget_pending for a session, exactly six row tables and complete the meta marker for empty sid. Failures keep the durable pending marker for restart.,
     # ]
     async def run_forgets(self):
         """No transaction crosses a yield; both session and junk markers survive cancellation.
 
+        Session deletion follows FORGET_TABLES, including task-input pointers and their coverage.
         Several zero-delay turns let a pending socket request traverse accept/read/
         dispatch/write without waiting behind several deletion slices. This is
         cooperative I/O priority, not a timer, rate limit or cooling-off delay.

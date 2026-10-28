@@ -514,7 +514,8 @@ def test_task_input_metadata_generation_and_frame_kind_match_original_scan(tmp_p
 
 
 def _generation_scans(trace):
-    return [sql for sql in trace if sql.startswith('SELECT * FROM events WHERE sid=') and 'generation=' in sql]
+    return [sql for sql in trace if sql.startswith('SELECT ') and ' FROM events WHERE sid=' in sql
+            and 'generation=' in sql]
 
 
 def test_pre_index_generation_backfills_once_then_only_exact_key_lookups(tmp_path):
@@ -598,6 +599,42 @@ def test_failed_backfill_keeps_outer_native_batch_and_original_answer(tmp_path, 
             assert reason is None and source['cursor'] == cursor
             assert host.store.db.execute("SELECT 1 FROM events WHERE kind='same_read_evidence'").fetchone()
         assert host.store.db.execute('SELECT 1 FROM events WHERE seq=?', (int(sibling.rsplit(':', 1)[1]),)).fetchone()
+    finally:
+        host.store.db.close()
+
+
+@pytest.mark.parametrize('detail', [None, "'5'", "{type:'assistant',}",
+                                  "{type:'system',subtype:'task_started'}"])
+def test_task_input_backfill_uses_sqlite_metadata_without_reinterpreting_it(tmp_path, monkeypatch, detail):
+    host, session = _input_store(tmp_path)
+    try:
+        cursor = _retain_input_frame(host.store, session.sid, _input_frame())
+        host.store.db.execute('UPDATE events SET detail=? WHERE seq=?', (detail, int(cursor.rsplit(':', 1)[1])))
+        host.store.db.commit()
+        with monkeypatch.context() as scan:
+            scan.setattr(host.store, 'task_input_rows', lambda *args: None, raising=False)
+            expected = obs.full_task_input(host, session, {'tool_use_id': 'tool-one'})
+        assert obs.full_task_input(host, session, {'tool_use_id': 'tool-one'}) == expected
+        trace = []
+        host.store.db.set_trace_callback(trace.append)
+        assert obs.full_task_input(host, session, {'tool_use_id': 'tool-one'}) == expected
+        assert not _generation_scans(trace), trace
+        assert host.store.task_inputs_complete(session.sid, 1)
+    finally:
+        host.store.db.close()
+
+
+def test_task_input_backfill_does_not_commit_an_otherwise_empty_outer_batch(tmp_path):
+    host, session = _input_store(tmp_path)
+    try:
+        _retain_input_frame(host.store, session.sid, _input_frame())
+        with pytest.raises(RuntimeError, match='outer batch rollback'):
+            with host.store.batch():
+                source, reason = obs.full_task_input(host, session, {'tool_use_id': 'tool-one'})
+                assert reason is None and source['input']['command'] == 'sleep 60'
+                assert host.store.db.in_transaction
+                raise RuntimeError('outer batch rollback')
+        assert not host.store.db.execute('SELECT 1 FROM task_inputs').fetchone()
     finally:
         host.store.db.close()
 

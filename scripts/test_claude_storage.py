@@ -553,7 +553,8 @@ def test_task_input_indexes_share_the_native_read_commit(tmp_path, monkeypatch):
             lifecycle = host.store.task_input_rows(session.sid, 1, 'task', ('task-one', 'run-one'))
             assert [r['seq'] for r in lifecycle] == [native[2][0]]
             assert host.store.task_inputs_complete(session.sid, 1)
-            assert not any(sql.startswith('SELECT * FROM events WHERE sid=') and 'generation=' in sql for sql in trace)
+            assert not any(sql.startswith('SELECT ') and ' FROM events WHERE sid=' in sql and 'generation=' in sql
+                           for sql in trace)
         finally:
             process.stdout.feed_eof()
             await task
@@ -599,7 +600,8 @@ def test_launched_generations_start_with_complete_task_input_coverage(tmp_path):
                 None, 'missing or ambiguous full scoped tool input')
             assert full_task_input(host, session, {'task_id': 'absent', 'run_id': 'absent'}) == (
                 None, 'task has no unique exact task/run to tool-use identity')
-            assert not any(sql.startswith('SELECT * FROM events WHERE sid=') and 'generation=' in sql for sql in trace)
+            assert not any(sql.startswith('SELECT ') and ' FROM events WHERE sid=' in sql and 'generation=' in sql
+                           for sql in trace)
         finally:
             await cleanup(host)
     asyncio.run(scenario())
@@ -617,5 +619,28 @@ def test_task_input_lookup_plan_uses_exact_key_and_event_rowid(tmp_path):
                        for p in plan), plan
             assert any('SEARCH e USING INTEGER PRIMARY KEY (rowid=?)' in p for p in plan), plan
             assert not any('SCAN ' in p for p in plan), plan
+    finally:
+        store.db.close()
+
+
+def test_task_input_index_does_not_reject_json_escaped_tool_ids(tmp_path):
+    import inspect
+    from types import SimpleNamespace
+    from claude_headless.observations import full_task_input
+    store = Store(tmp_path / 'state')
+    try:
+        sid, tool = str(uuid.uuid4()), 'tool-\ud800'
+        private_dir(store.root / sid / 'g000001')
+        event = {'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'id': tool, 'name': 'Bash', 'input': {'command': 'sleep 60'}}]}}
+        raw = _line(event)  # JSON-valid escaped surrogate, not malformed UTF-8
+        offset = store.append_bytes(sid, 1, 'stdout', raw)
+        # The base accepts this frame; the index must not introduce a new failure at ingestion.
+        parsed = {'_task_frame': event} if '_task_frame' in inspect.signature(store.event).parameters else {}
+        cursor = store.event(sid, 1, 'native_frame', {'type': 'assistant'}, stream='stdout', offset=offset,
+                             length=len(raw), **parsed)
+        source, reason = full_task_input(SimpleNamespace(store=store), SimpleNamespace(sid=sid, generation=1),
+                                        {'tool_use_id': tool})
+        assert reason is None and source['tool_use_id'] == tool and source['cursor'] == cursor
     finally:
         store.db.close()

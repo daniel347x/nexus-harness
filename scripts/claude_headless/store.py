@@ -28,6 +28,15 @@ def _task_run_key(task, run):
     return json.dumps(normalize([task, run]), sort_keys=True)
 
 
+def _task_tool_key(tool):
+    """Keep ordinary text keys; JSON-escaped lone surrogates need SQLite's binary binding instead."""
+    try:
+        tool.encode('utf-8')
+    except UnicodeEncodeError:
+        return tool.encode('utf-8', 'surrogatepass')
+    return tool
+
+
 def sync_directory(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -433,13 +442,14 @@ class Store:
     #   id=opc@Store.index_task_frame,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Index every scoped assistant tool-use and exact task/run lifecycle frame by seq in the frame's batch; retain repeated ids and leave raw input and uniqueness proof to full_task_input.,
+    #   comment=Index every scoped assistant tool-use and exact task/run lifecycle frame by seq in the frame's batch using SQLite-bindable identity keys; retain repeated ids and leave raw input and uniqueness proof to full_task_input.,
     # ]
     def index_task_frame(self, sid, generation, seq, event, detail):
         """Only candidate pointers: no scope filtering, input cropping, or one-frame-per-id replacement.
 
         Legacy events may have no type metadata. Match the old scan's metadata predicates as well as the
         raw event type, including its lifecycle treatment of every system frame with null type metadata.
+        Key encoding never makes an otherwise JSON-valid tool id inadmissible.
         """
         detail = detail if isinstance(detail, dict) else {}
         typ, keys = detail.get('type'), []
@@ -447,7 +457,7 @@ class Store:
             message = event.get('message')
             blocks = message.get('content') if isinstance(message, dict) else None
             if isinstance(blocks, list):
-                keys.extend(('tool', block['id']) for block in blocks if isinstance(block, dict)
+                keys.extend(('tool', _task_tool_key(block['id'])) for block in blocks if isinstance(block, dict)
                     and block.get('type') == 'tool_use' and isinstance(block.get('id'), str) and block['id'])
         if (event.get('type') == 'system' and (typ is None or typ == 'system' and detail.get('subtype') in
                 ('task_started', 'task_updated', 'task_progress', 'task_notification')) and
@@ -460,19 +470,25 @@ class Store:
     #   id=opc@Store.backfill_task_inputs,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Lazy one-generation task-input back-fill: the old assistant/lifecycle candidate scan writes every frame pointer and its coverage sentinel in one batch with no yield; a savepoint isolates a failed index attempt from a native read already in progress.,
+    #   comment=Lazy one-generation task-input back-fill: SQLite's original assistant/lifecycle metadata predicates select every frame pointer and coverage in one batch with no yield; a nested savepoint isolates failure without committing a caller's otherwise-empty batch.,
     # ]
     def backfill_task_inputs(self, sid, generation):
         """No startup sweep. A partial generation is replaced and marked only after the scan succeeds.
 
         The savepoint matters when task_event asks from inside a native read's batch: an index failure
         must leave that read intact so full_task_input can still answer through its original scan.
+        Start the outer SQLite transaction if the caller has only deferred records so far; releasing
+        an outermost SAVEPOINT would otherwise commit before Store.batch's owner decides to commit.
         """
         with self.batch():
+            if not self.db.in_transaction:
+                self.db.execute('BEGIN')
             self.db.execute('SAVEPOINT task_inputs_backfill')
             try:
                 self.db.execute('DELETE FROM task_inputs WHERE sid=? AND generation=?', (sid, generation))
-                rows = self.db.execute("SELECT * FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
+                rows = self.db.execute("SELECT *, json_extract(detail,'$.type') AS input_type, "
+                    "json_extract(detail,'$.subtype') AS input_subtype FROM events "
+                    "WHERE sid=? AND generation=? AND kind='native_frame' "
                     "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
                     "json_extract(detail,'$.type')='assistant' OR (json_extract(detail,'$.type')='system' AND "
                     "json_extract(detail,'$.subtype') IN "
@@ -485,7 +501,8 @@ class Store:
                             stream = opened.enter_context(self.path(sid, generation, 'stdout').open('rb'))
                         stream.seek(row['offset'])
                         event = json.loads(stream.read(row['length']))
-                        self.index_task_frame(sid, generation, row['seq'], event, json.loads(row['detail']))
+                        self.index_task_frame(sid, generation, row['seq'], event,
+                                              {'type': row['input_type'], 'subtype': row['input_subtype']})
                 self.mark_task_inputs_complete(sid, generation)
             except BaseException:
                 self.db.execute('ROLLBACK TO task_inputs_backfill')
@@ -502,7 +519,7 @@ class Store:
     def task_input_rows(self, sid, generation, kind, lookup):
         """An empty answer is authoritative only with coverage; None requests the original scan."""
         try:
-            key = _task_run_key(*lookup) if kind == 'task' else lookup
+            key = _task_run_key(*lookup) if kind == 'task' else _task_tool_key(lookup)
             if not self.task_inputs_complete(sid, generation):
                 self.backfill_task_inputs(sid, generation)
             return self.db.execute('SELECT e.* FROM task_inputs AS i JOIN events AS e ON e.seq=i.seq '
