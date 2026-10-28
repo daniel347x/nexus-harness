@@ -3,6 +3,7 @@ import asyncio
 from collections import deque
 from datetime import datetime, timezone
 import fcntl
+import gc
 import hashlib
 import json
 import math
@@ -27,6 +28,7 @@ from .root_search import judge as judge_root_search
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
 ROW_SLICE_MS = 20
+ROW_COMMIT_HEADROOM_MS = 10  # FULL-sync commits/checkpoints are part of the measured page, not free work.
 ROW_YIELD_TURNS = 8  # Let socket accept/read/dispatch/write finish before another projection slice.
 KNOWN_TYPES = {'user', 'assistant', 'result', 'system', 'stream_event', 'control_request',
                'control_response', 'control_cancel_request', 'command_lifecycle',
@@ -1789,8 +1791,7 @@ class Host:
                     raise
             else:
                 self.store.db.execute('RELEASE rows_append')
-        elif backend.data['status'] in ('queued', 'running'):
-            self.rows_backfill_wake.set()
+        # An already queued/running set is owned by the worker. Its raw appends must not trigger another inventory.
 
     # @beacon[
     #   id=opc@Host.forget,
@@ -1943,13 +1944,19 @@ class Host:
     #   id=opc@Host.backfill_rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Long-lived wake-driven round-robin catch-up, live sessions first: one 250-event/20 ms slice per set per round, with socket loop turns outside every batch; refresh the in-memory queue only on wake, recheck tombstones before every page, and skip persisted unreadable sets; task-wide storage failures remain named in health.,
+    #   comment=Long-lived wake-driven round-robin catch-up, live first: one 250-event slice per set per round with commit headroom under the 20 ms target and socket loop turns outside batches; freeze the retained startup heap against GC history walks until shutdown, refresh the queue only on new ownership, recheck tombstones, and skip persisted unreadable sets.,
     # ]
     async def backfill_rows(self):
         """Share elapsed-work slices fairly for the process's life; never hold a batch across a yield."""
+        # This task starts after bind. The retained record cache is a large, long-lived graph: repeatedly
+        # walking it in a full cyclic-GC pass made even tiny projected frames take 20-28 ms on the real copy.
+        # freeze() moves the existing heap to GC's permanent generation without a heap walk. Refcounts still
+        # free replaced acyclic records, and new allocations/cycles keep ordinary GC. One Host owns this
+        # process; unfreeze on task exit so fixture/embedded lifetimes do not retain that graph afterwards.
         try:
             self.rows_backfill_status = 'running'
             self.rows_backfill_error = None
+            gc.freeze()
             self.rows_backfill_wake.set()
             pending = {}
             while True:
@@ -1968,7 +1975,7 @@ class Host:
                     if (self.store.get('sessions', sid) or {}).get('archived'):
                         del pending[sid]
                     else:
-                        deadline = self.monotonic() + ROW_SLICE_MS / 1000
+                        deadline = self.monotonic() + (ROW_SLICE_MS - ROW_COMMIT_HEADROOM_MS) / 1000
                         backend = backfill_rows_page(self.store, sid, pending[sid],
                             stop=lambda event: self.monotonic() >= deadline)
                         if backend.data['status'] in ('queued', 'running') and backend.cache_tag is not None:
@@ -1980,6 +1987,8 @@ class Host:
         except Exception as error:
             self.rows_backfill_status = 'failed'
             self.rows_backfill_error = f'{type(error).__name__}: {str(error)[:200]}'
+        finally:
+            gc.unfreeze()
 
     def rows_health(self):
         """Report durable progress and unreadable sets; complete means no queued work, not task termination."""

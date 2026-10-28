@@ -754,8 +754,12 @@ Startup requeues a complete set left behind its log by an older host, without ch
 `Host.backfill_rows` starts after the supervisor and stays alive, waking whenever an append queues a
 set. Its in-memory queue refreshes on wake, not by rescanning event history each round. It walks sets
 round-robin, live sessions first, one page per set per round: at most 250 events and a named host
-`ROW_SLICE_MS = 20` elapsed-work budget, checked before each page/event. At least one event advances
-even if that event or the page read alone spends the budget. Each page is one transaction; eight
+`ROW_SLICE_MS = 20` elapsed target, checked before each page/event with 10 ms reserved for the FULL-sync
+commit/checkpoint (`ROW_COMMIT_HEADROOM_MS`), not an assumption that committing is free. At least one event advances
+even if that event or the page read alone spends the work budget. The task freezes the retained startup heap
+into cyclic GC's permanent generation after bind: reference counts still free replaced acyclic records and
+new cycles collect normally, without re-walking the old record cache during every full GC. Task exit unfreezes
+it; no full collection or startup scan is added. Each page is one transaction; eight
 zero-delay loop turns **between** pages let socket accept/read/dispatch/write finish so list/state/Send
 keep running. Tombstones are rechecked before every page; a deleted set is never recreated. The page
 that reaches the tail marks complete with its rows and watermark. Interruption resumes at built_through.

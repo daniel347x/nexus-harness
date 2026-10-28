@@ -547,6 +547,8 @@ def test_backfill_round_robins_three_sets_one_page_each_live_first(tmp_path, mon
             before = (backend or SqliteRows(store, sid)).data['revision']
             result = real(store, sid, backend, **kwargs)
             pages.append((sid, result.data['revision'] - before))
+            if len(pages) == 1:
+                store.event(sid, 1, 'raw-while-running')  # Already owned: no new all-set inventory on each round.
             return result
         monkeypatch.setattr(module, 'backfill_rows_page', page)
         host.store.db.set_trace_callback(sql.append)
@@ -554,7 +556,7 @@ def test_backfill_round_robins_three_sets_one_page_each_live_first(tmp_path, mon
         host.store.db.set_trace_callback(None)
         expected_round = [sids[1], sids[0], sids[2]]
         assert [sid for sid, _ in pages] == expected_round * 3
-        assert [count for _, count in pages] == [250] * 6 + [3] * 3
+        assert [count for _, count in pages] == [250] * 6 + [4, 3, 3]
         inventories = [s for s in sql if s.startswith('SELECT sid, body FROM row_sets')]
         assert len(inventories) == 1  # Not a metadata scan or event join for every page/round.
         assert not any('JOIN events' in s or 'json_extract' in s for s in sql)
@@ -607,7 +609,7 @@ def test_backfill_elapsed_budget_stops_each_page_at_an_event_boundary(tmp_path, 
         project, real, pages = RowProjector.project, module.backfill_rows_page, []
         def charged(self, *args):
             project(self, *args)
-            clock[0] += .011
+            clock[0] += (module.ROW_SLICE_MS - module.ROW_COMMIT_HEADROOM_MS) / 1000 * .55
         def page(store, sid, backend=None, **kwargs):
             result = real(store, sid, backend, **kwargs)
             pages.append(result.data['revision'])
@@ -620,6 +622,57 @@ def test_backfill_elapsed_budget_stops_each_page_at_an_event_boundary(tmp_path, 
         assert SqliteRows(host.store, sid).data['built_through'] == 7
     finally:
         close(host)
+
+
+@pytest.mark.parametrize('exit_kind', ['cancel', 'task-failure'])
+def test_backfill_freezes_retained_heap_but_new_cycles_collect_and_exit_unfreezes(tmp_path, monkeypatch, exit_kind):
+    import gc
+    import weakref
+    from test_claude_headless_host import until
+    async def scenario():
+        host = host_at(tmp_path)
+        calls, enabled = [], gc.isenabled()
+        freeze, unfreeze = gc.freeze, gc.unfreeze
+        def frozen():
+            calls.append(('freeze', host.store.depth, host.store.db.in_transaction))
+            freeze()
+        def thawed():
+            calls.append(('unfreeze', host.store.depth, host.store.db.in_transaction))
+            unfreeze()
+        monkeypatch.setattr(gc, 'freeze', frozen)
+        monkeypatch.setattr(gc, 'unfreeze', thawed)
+        if exit_kind == 'task-failure':
+            db = host.store.db
+            class FailedInventory:
+                def execute(self, sql, *args):
+                    if sql.startswith('SELECT') and 'row_sets' in sql:
+                        raise OSError('inventory storage failure')
+                    return db.execute(sql, *args)
+                def __getattr__(self, name):
+                    return getattr(db, name)
+            monkeypatch.setattr(host.store, 'db', FailedInventory())
+        task = asyncio.create_task(host.backfill_rows())
+        try:
+            await until(lambda: host.rows_backfill_status in ('complete', 'failed'))
+            if exit_kind == 'cancel':
+                assert calls == [('freeze', 0, False)] and gc.get_freeze_count() > 0
+                class Cycle:
+                    pass
+                cycle = Cycle()
+                cycle.link = cycle
+                witness = weakref.ref(cycle)
+                del cycle
+                gc.collect()  # New cycles still collect while the pre-existing retained graph is frozen.
+                assert witness() is None and gc.isenabled() == enabled
+            else:
+                assert host.rows_backfill_status == 'failed'
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            close(host)
+        assert calls == [('freeze', 0, False), ('unfreeze', 0, False)]
+        assert gc.get_freeze_count() == 0 and gc.isenabled() == enabled
+    asyncio.run(scenario())
 
 
 def test_backfill_failed_page_rolls_back_its_prefix_and_persists_unreadable_in_one_batch(tmp_path, monkeypatch):
