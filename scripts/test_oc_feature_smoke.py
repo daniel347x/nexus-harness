@@ -9,6 +9,7 @@ check FAILS when the evidence it claims to verify is broken.
 import json
 import sys
 import time
+import uuid
 
 import oc_cache_check
 import oc_feature_smoke as smoke
@@ -41,9 +42,12 @@ def user(mid, created, text):
 
 
 def assistant(mid, created, completed, tokens, calls=(), text=""):
-    content = [{"type": "tool", "name": name,
-                "state": {"status": "completed", "input": inp, "content": [{"type": "text", "text": out}]}}
-               for name, inp, out in calls]
+    content = []
+    for name, inp, out, *overrides in calls:
+        state = {"status": "completed", "input": inp, "content": [{"type": "text", "text": out}]}
+        if overrides:
+            state.update(overrides[0])
+        content.append({"type": "tool", "name": name, "state": state})
     if text:
         content.append({"type": "text", "text": text})
     return {"id": mid, "type": "assistant", "time": {"created": created, "completed": completed},
@@ -55,11 +59,16 @@ def idle(mid, created):
 
 
 def read_call(handle, output):
-    return ("workflowy_node", {"verb": "read", "params": {"node_handle": handle}}, output)
+    return ("workflowy_node", {"verb": "read", "params": {"node_handle": handle}},
+            f"[name: not editable] {handle} Fixture note\n\n{output}")
 
 
 def write_call(socket, marker):
-    return ("workflowy_node", {"verb": "edit", "params": {"node_handle": socket, "note": marker}}, "updated")
+    # node.edit diff=none returns this documented metadata header, not arbitrary success text.
+    result = {"success": True, "no_op": False, "note_changed": True,
+              "node_id": str(uuid.uuid5(uuid.NAMESPACE_URL, socket)), "note_chars": len(marker)}
+    return ("workflowy_node", {"verb": "edit", "params": {"node_handle": socket, "note": marker, "diff": "none"}},
+            json.dumps(result))
 
 
 def total(tokens):
@@ -84,6 +93,8 @@ class World:
         self.jobs, self.delete_codes, self.readback_codes = {}, {}, {}
         self.resumed = False
         self.knobs = knobs
+        self.socket_notes = {socket: f"Your assignment: write {MARKERS[job]} into {socket}. F1-ASSIGNMENT"
+                             for job, socket in SOCKETS.items()}
         self.tap_rows, self.proxy_rows = [], []
         self.write_state_logs()
 
@@ -106,6 +117,27 @@ class World:
         proxy.write_text("".join(json.dumps(row) + "\n" for row in self.proxy_rows), encoding="utf-8")
 
     # -- sessions and history -------------------------------------------------------
+
+    def socket_call(self, job, *, write=False):
+        """Model actual note delivery/write state and real result shapes, including failed operations with no effect."""
+        socket, marker = SOCKETS[job], MARKERS[job]
+        failure = self.knobs.get("socket_failure")
+        if failure and failure[:2] == (job, "write" if write else "read"):
+            mode = failure[2]
+            call = write_call(socket, marker) if write else read_call(socket, self.socket_notes[socket])
+            status = "error" if mode == "native-error" else "running" if mode == "incomplete" else "completed"
+            out = json.dumps({"success": False, "operation": "node.edit" if write else "node.read",
+                              "error": {"code": "fixture_failed", "message": "No operation/effect"}})
+            if mode == "unknown":
+                out = "updated" if write else ""
+            elif mode == "no-write":
+                out = json.dumps({"success": True, "no_op": True, "note_changed": False,
+                                  "node_id": str(uuid.uuid5(uuid.NAMESPACE_URL, socket)), "note_chars": 0})
+            return (*call[:2], out, {"status": status, "error": "fixture native failure" if status == "error" else ""})
+        if not write:
+            return read_call(socket, self.socket_notes[socket])
+        self.socket_notes[socket] = marker
+        return write_call(socket, marker)
 
     def refresh(self, sid):
         session, messages = self.sessions[sid], self.messages[sid]
@@ -134,10 +166,10 @@ class World:
             user(self.mid(), self.now(), f"Read {MATERIAL['handles'][0]} and {MATERIAL['handles'][1]}."),
             assistant(self.mid(), self.now(), self.now(), BASE_A_TOKEN,
                       calls=[read_call(MATERIAL["handles"][0], a_out),
-                             read_call(SOCKETS["prepass"], "ASSIGNMENT: write " + MARKERS["prepass"])]),
+                              self.socket_call("prepass")]),
             assistant(self.mid(), self.now(), self.now(), BASE_B_TOKEN,
                       calls=[read_call(MATERIAL["handles"][1], b_out),
-                             write_call(SOCKETS["prepass"], MARKERS["prepass"])],
+                              self.socket_call("prepass", write=True)],
                       text=answer),
             idle(self.mid(), self.now()),
         ]
@@ -163,17 +195,16 @@ class World:
                                      + (MATERIAL["extension_expect"] if job == "f3" else [])))
         if job == "f3" and self.knobs.get("f3_answer") == "extension_only":
             phrases = MATERIAL["extension_expect"]
-        note = f"Your assignment: write {MARKERS[job]} into {socket}. F1-ASSIGNMENT"
-        calls = [] if self.knobs.get("skip_socket_read") == job else [read_call(socket, note)]
+        calls = [] if self.knobs.get("skip_socket_read") == job else [self.socket_call(job)]
         if self.knobs.get("mention_write") == job:
             calls.append(("workflowy_node", {"verb": "edit",
                                              "params": {"node_handle": "[ap:OTHER]",
                                                         "note": f"write {MARKERS[job]} into {socket}"}}, "updated"))
         elif self.knobs.get("foreign_write") == job:
             other = "f2" if job == "f1" else "f1"
-            calls.append(write_call(SOCKETS[other], MARKERS[other]))
+            calls.append(self.socket_call(other, write=True))
         else:
-            calls.append(write_call(socket, MARKERS[job]))
+            calls.append(self.socket_call(job, write=True))
         if self.knobs.get("foreign_tool") == job:
             tool = self.knobs.get("foreign_tool_name", "bash")
             calls.append((tool, {"command": "touch /tmp/not-ours"}, "done"))
@@ -189,6 +220,7 @@ class World:
         copied = json.loads(json.dumps(self.messages[base]))
         for message in copied:                    # the native fork's ONLY new field: the fresh outer message id
             message["id"] = self.mid()
+        copied_count = len(copied)                 # freeze BEFORE extending this same list with the own turn
         self.messages[sid] = copied
         self.sessions[sid] = {
             "id": sid, "agent": src["agent"], "model": {**src["model"], "variant": variant},
@@ -205,7 +237,7 @@ class World:
         self.jobs[job] = sid
         self.refresh(sid)
         if callable(self.knobs.get("mutate_fork")):
-            self.knobs["mutate_fork"](job, self.messages[sid], len(copied))
+            self.knobs["mutate_fork"](job, self.messages[sid], copied_count)
             self.refresh(sid)
         if self.knobs.get("taps", True):
             self.add_tap(job)
@@ -274,9 +306,9 @@ class World:
             self.messages[base].extend([
                 user(self.mid(), created, f"FOLLOW-UP. Read {SOCKETS['extension']} and follow it."),
                 assistant(self.mid(), created + 1, created + 2, EXT_TOKEN,
-                          calls=[read_call(SOCKETS["extension"], "Extension assignment: write PPS-EXT-OK"),
+                          calls=[self.socket_call("extension"),
                                  read_call(MATERIAL["extension_handles"][0], LONG_EXT),
-                                 write_call(SOCKETS["extension"], MARKERS["extension"])],
+                                 self.socket_call("extension", write=True)],
                           text="Extension read. GAMMA-EXT"),
                 idle(self.mid(), created + 3)])
             self.refresh(base)

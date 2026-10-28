@@ -14,7 +14,8 @@ import pytest
 import oc_feature_smoke as smoke
 import oc_pack
 import oc_seat
-from test_oc_feature_smoke import World, SOCKETS, MARKERS, manifest, check, failed
+from test_oc_feature_smoke import (World, SOCKETS, MARKERS, F1_TOKEN, manifest, check, failed,
+                                  assistant, read_call, write_call)
 
 
 def engine_for(tmp_path, monkeypatch, **knobs):
@@ -140,3 +141,88 @@ def test_real_returned_allocation_survives_late_owner_failures(tmp_path, monkeyp
     assert not any(args[0] == "wait" and args[1] == allocations[0] for args in world.calls)
     if late == "retag":
         assert "re-tag" in engine.sessions[target]["how"]
+
+
+@pytest.mark.parametrize("phase,mode", [
+    ("read", "native-error"), ("read", "incomplete"), ("read", "domain-false"), ("read", "unknown"),
+    ("write", "native-error"), ("write", "incomplete"), ("write", "domain-false"),
+    ("write", "unknown"), ("write", "no-write"),
+])
+def test_failed_or_unproved_socket_operation_is_not_obedience(tmp_path, monkeypatch, phase, mode):
+    # F3 has no optional socket_expect phrase: failed reads must be caught by operation evidence itself.
+    job = "f3" if phase == "read" else "f1"
+    world, engine = engine_for(tmp_path, monkeypatch, socket_failure=(job, phase, mode))
+    original_note = world.socket_notes[SOCKETS[job]]
+    assert engine.run() == 1
+    cid = f"{job}.socket_read" if phase == "read" else f"{job}.marker_write"
+    assert check(engine, cid)["ok"] is not True
+    if phase == "write":
+        assert world.socket_notes[SOCKETS[job]] == original_note  # operation produced NO marker effect
+        assert check(engine, f"{job}.socket_read")["ok"] is True
+    else:
+        assert check(engine, f"{job}.marker_write")["ok"] is True     # write happened, but assignment wasn't obtained
+    # A genuine inherited prefix/HIT/recall is not smuggled in as proof of obedience (or vice versa).
+    assert check(engine, f"{job}.hit_observed")["ok"] is True
+    assert check(engine, f"{job}.account_matches_history")["ok"] is True
+    assert check(engine, f"{job}.copied_history")["ok"] is True
+    assert check(engine, f"{job}.recall")["ok"] is True
+    assert check(engine, f"{job}.cost_partition")["ok"] is True
+
+
+def test_positive_socket_read_and_marker_acknowledgements_have_actual_note_effects(tmp_path, monkeypatch):
+    world, engine = engine_for(tmp_path, monkeypatch)
+    assert engine.run() == 0, failed(engine)
+    for job, socket in SOCKETS.items():
+        assert world.socket_notes[socket] == MARKERS[job]
+        assert check(engine, f"{job}.socket_read")["ok"] is True
+        assert check(engine, f"{job}.marker_write")["ok"] is True
+        assert check(engine, f"{job}.read_before_write")["ok"] is True
+
+
+def test_mutation_callback_reaches_own_tool_rows_after_the_frozen_copied_prefix(tmp_path, monkeypatch):
+    observed = []
+    def mutate(job, messages, copied):
+        if job != "f1":
+            return
+        own = messages[copied:]
+        observed.append((copied, len(own)))
+        assert own, "the callback must not receive total history length as the copied-prefix boundary"
+        for message in own:
+            for part in message.get("content", []):
+                if part.get("type") == "tool" and part["state"]["input"]["verb"] == "edit":
+                    part["state"].update(status="error", error={"message": "injected actual native failure"})
+    world, engine = engine_for(tmp_path, monkeypatch, mutate_fork=mutate)
+    assert engine.run() == 1
+    assert observed == [(len(engine.snapshots["base-before-f1"]["messages"]), 3)]
+    assert check(engine, "f1.marker_write")["ok"] is False
+    own = engine.snapshots["f1-after"]["messages"][observed[0][0]:]
+    assert any(call["status"] == "error" for call in smoke.Smoke.tool_calls(own))
+
+
+@pytest.mark.parametrize("shape", ["header", "header-with-diff", "mcp-text-wrapper", "append"])
+def test_documented_success_acknowledgements_prove_literal_note_writes(shape):
+    socket, marker = SOCKETS["f1"], MARKERS["f1"]
+    name, inp, output = write_call(socket, marker)
+    if shape == "header-with-diff":
+        # The node.edit API returns a JSON header then a diff, not a JSON diff field.
+        output += "\n\n@@\n-old assignment\n+" + marker
+    elif shape == "mcp-text-wrapper":
+        output = json.dumps({"content": [{"type": "text", "text": output}], "isError": False})
+    elif shape == "append":
+        inp = {"verb": "append_note", "params": {"node_handle": socket, "text": marker}}
+        output = json.dumps({"success": True, "operation": "node.append_note", "changed": True,
+                             "detail": {"success": True, "node_id": "fixture-node", "added_chars": len(marker)}})
+    message = assistant("msg_effect", 1, 2, F1_TOKEN, calls=[(name, inp, output)])
+    proof = smoke._socket_effect(smoke.Smoke.tool_calls([message])[0], marker)
+    assert proof["ok"] is True, proof
+
+
+def test_successful_read_after_marker_write_does_not_prove_authority_order(tmp_path, monkeypatch):
+    _world, engine = engine_for(tmp_path, monkeypatch)
+    note = "F1-ASSIGNMENT\n" + MARKERS["f1"]
+    message = assistant("msg_order", 1, 2, F1_TOKEN, calls=[
+        write_call(SOCKETS["f1"], note), read_call(SOCKETS["f1"], note)])
+    engine.check_obedience("f1", [message])
+    assert check(engine, "f1.socket_read")["ok"] is True
+    assert check(engine, "f1.marker_write")["ok"] is True
+    assert check(engine, "f1.read_before_write")["ok"] is False

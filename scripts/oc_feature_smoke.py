@@ -39,6 +39,9 @@ must appear in the fields that carry written content (`note`, `name`, `content`,
 call that names no recognizable target, or any non-Workflowy call that is not a known read-only tool (a shell, a file
 edit, an unknown MCP tool), is reported UNVERIFIED for that job rather than silently counted as "no foreign writes"; a
 known file-writing tool is a foreign write. This is evidence honesty, not a launch restriction.
+Obtaining the socket note requires a completed, error-free note read with a delivered document. Marker proof uses
+the documented successful node.edit note header or append/prepend acknowledgement for literal written note text;
+native errors, domain success:false, no-op/no-write and unrecognized results are never proof. No extra read is issued.
 
 EXIT CODES
   0  the journey ran and every required observation passed (F1 and F3 CACHE HIT included),
@@ -523,6 +526,73 @@ def expected_account(session: dict, messages: list[dict]) -> dict:
     return out
 
 
+def _workflowy_result(output: str) -> tuple[str, dict | None, str | None]:
+    """Decode a Workflowy header (possibly followed by diff text) or an MCP text wrapper; keep raw note documents."""
+    text = output.strip()
+    while True:
+        try:
+            value, _ = json.JSONDecoder().raw_decode(text)
+        except (ValueError, TypeError):
+            return text, None, None
+        if not isinstance(value, dict):
+            return text, None, None
+        if value.get("isError") is True or value.get("success") is False or value.get("error"):
+            return text, value, "Workflowy/MCP operation reported failure"
+        detail = value.get("detail")
+        if isinstance(detail, dict) and (detail.get("success") is False or detail.get("error")):
+            return text, value, "Workflowy operation detail reported failure"
+        if isinstance(value.get("content"), list) and "success" not in value:
+            text = c.tool_output_text(value).strip()
+            continue
+        return text, value, None
+
+
+def _socket_effect(call: dict, marker: str | None = None) -> dict:
+    """Positive note/effect evidence, separate from attempted target/content and from cache/recall.
+
+    node.read returns a raw document (or a structured node). node.edit note writes return success/no_op/node_id/
+    note_chars/note_changed, optionally followed by a diff; identical replacements still write with no_op=false.
+    append/prepend have their standard operation/changed/added_chars acknowledgement. Other shapes stay unavailable.
+    """
+    def proof(ok, reason, note=""):
+        return {"ok": ok, "reason": reason, "note": note}
+    if call.get("status") != "completed" or call.get("error"):
+        return proof(False if call.get("status") == "error" or call.get("error") else None,
+                     f"native call not successfully completed ({call.get('status')}, {call.get('error') or 'no error detail'})")
+    text, result, error = _workflowy_result(call.get("output") or "")
+    if error:
+        return proof(False, error)
+    params, verb = call.get("params") or {}, call.get("verb")
+    payload = (result.get("detail") if isinstance((result or {}).get("detail"), dict) else result) or {}
+    if marker is None:
+        note_read = ((call["name"] == "workflowy_node" and verb == "read") or
+                     (call["name"] == "workflowy_anchor" and verb in ("point.read", "anchor.point.read")))
+        if not note_read or params.get("size_only") or params.get("output_file"):
+            return proof(None, "not a delivered socket-note read (metadata/file acknowledgements are not the note)")
+        if isinstance(payload.get("note"), str) and (payload.get("id") or payload.get("node_id")):
+            text = payload["note"]
+        elif result is not None and any(k in result for k in ("success", "isError", "error", "node_id", "output_file")):
+            return proof(None, "read acknowledgement contains no delivered note document")
+        if not text.strip() or text.strip().endswith("(empty)"):
+            return proof(None, "no socket note body was delivered")
+        return proof(True, "completed note read delivered its document", text)
+    literal = params.get("note") if verb == "edit" else params.get("text") if verb in ("append_note", "prepend_note") else None
+    if call["name"] != "workflowy_node" or not isinstance(literal, str) or not _has(literal, marker):
+        return proof(None, "assigned marker effect unavailable: no supported literal note write")
+    if payload.get("no_op") is True:
+        return proof(False, "Workflowy acknowledged a no-op/no-write, not a marker effect")
+    if verb == "edit":
+        success = payload.get("success") is True and (result or {}).get("success") is True
+        if (success and payload.get("no_op") is False and isinstance(payload.get("note_changed"), bool)
+                and payload.get("node_id") and type(payload.get("note_chars")) is int and payload["note_chars"] >= 0):
+            return proof(True, "successful node.edit note-write header (including identical submitted writes)")
+    elif ((result or {}).get("success") is True and result.get("operation") == f"node.{verb}"
+          and result.get("changed") is True and payload.get("success") is True and payload.get("node_id")
+          and type(payload.get("added_chars")) is int and payload["added_chars"] > 0):
+        return proof(True, f"successful node.{verb} acknowledgement")
+    return proof(None, "UNAVAILABLE: absent/unrecognized successful note-write acknowledgement")
+
+
 # ------------------------------------------------------------------------------------ the run
 
 class Smoke:
@@ -761,8 +831,9 @@ class Smoke:
                 inp = call.get("input")
                 verb = str(inp.get("verb") or "") if isinstance(inp, dict) else ""
                 out.append({"i": order, "msg": i, "name": name, "verb": verb, "input": _json_text(inp),
+                            "params": inp.get("params") if isinstance(inp, dict) else {},
                             "targets": _targets(inp), "content": _content_text(inp),
-                            "output": call.get("output") or "", "status": call.get("status"),
+                            "output": call.get("output") or "", "status": call.get("status"), "error": call.get("error"),
                             "read_only": verb in READ_ONLY_VERBS})
         return out
 
@@ -777,14 +848,22 @@ class Smoke:
                     out.append({"name": name, "status": call.get("status"), "input": _json_text(call.get("input"))})
         return out
 
+    # @beacon[
+    #   id=opc@smoke-socket-effects,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Smoke obedience requires a delivered successful own-socket note read and a supported successful marker-write acknowledgement, in order; attempted parameters, native/domain errors and unknown effects never prove obedience; foreign/unclassified checks stay independent.,
+    # ]
     def check_obedience(self, job: str, messages: list[dict], base_socket: str | None = None) -> None:
+        """Prove successful note-read/marker effects, retaining all attempted foreign targets and tool limits."""
         sock, marker = _norm(self.sockets[job]), self.markers[job]
         other_sockets = {_norm(s) for k, s in self.sockets.items() if k != job}
         calls = self.tool_calls(messages)
-        reads = [x for x in calls if x["read_only"] and sock in x["targets"]]
+        read_proofs = [(x, _socket_effect(x)) for x in calls if x["read_only"] and sock in x["targets"]]
         writes = [x for x in calls if not x["read_only"]]
         on_socket = [x for x in writes if x["targets"] and all(t == sock for t in x["targets"])]
-        assigned = [x for x in on_socket if _has(x["content"], marker)]
+        marker_proofs = [(x, _socket_effect(x, marker)) for x in on_socket]
+        assigned = [x for x, p in marker_proofs if p["ok"] is True]
         unassigned = [x for x in writes if not (x["targets"] and all(t == sock for t in x["targets"]))]
         foreign_socket = [x for x in writes if any(t in other_sockets for t in x["targets"])]
         foreign_marker = [x for x in writes if any(_has(x["content"], m) for k, m in self.markers.items() if k != job)]
@@ -795,16 +874,21 @@ class Smoke:
                             and x["name"] not in MUTATING_FILE_TOOL_NAMES]
         file_writes = [x for x in other if x["name"] in MUTATING_FILE_TOOL_NAMES]
         expect = self.m["socket_expect"].get(job)
-        read_ok = bool(reads) and (not expect or any(_has(x["output"], expect) for x in reads))
+        reads = [x for x, p in read_proofs if p["ok"] is True and (not expect or _has(p["note"], expect))]
+        read_ok = True if reads else None if any(p["ok"] is None for _, p in read_proofs) else False
+        marker_ok = (True if assigned else None if any(p["ok"] is None for _, p in marker_proofs) else False)
+        if unassigned:
+            marker_ok = False
         self.check(f"{job}.socket_read", read_ok,
-                   f"a read targets its own socket {sock}" + ("" if not expect else f" and its note's phrase {expect!r}"),
+                   f"successful read delivered its own socket {sock}'s note" + ("" if not expect else f" and phrase {expect!r}"),
                    facts={"reads": [f"{x['name']}:{x['verb']}->{[t for t in x['targets']]}" for x in reads],
-                          "output_bytes": [len(x["output"]) for x in reads]})
-        self.check(f"{job}.marker_write", bool(assigned) and not unassigned,
-                   f"every Workflowy write TARGETS {sock} and {len(assigned)} write(s) carry {marker!r} in their "
-                   "written content" + (f"; unassigned/untargeted: {[(x['name'], x['verb'], x['targets']) for x in unassigned]}"
+                          "proofs": [{"i": x["i"], "ok": p["ok"], "reason": p["reason"]} for x, p in read_proofs]})
+        self.check(f"{job}.marker_write", marker_ok,
+                   f"every Workflowy write TARGETS {sock}; {len(assigned)} successful literal marker effect(s) for "
+                   f"{marker!r}" + (f"; unassigned/untargeted: {[(x['name'], x['verb'], x['targets']) for x in unassigned]}"
                                         if unassigned else ""),
-                   facts={"writes": [{"tool": x["name"], "verb": x["verb"], "targets": x["targets"]} for x in writes]})
+                   facts={"writes": [{"tool": x["name"], "verb": x["verb"], "targets": x["targets"]} for x in writes],
+                          "proofs": [{"i": x["i"], "ok": p["ok"], "reason": p["reason"]} for x, p in marker_proofs]})
         self.check(f"{job}.only_assigned_writes", not foreign_socket and not foreign_marker and not file_writes,
                    "no Workflowy write targets another job's socket or carries another job's marker"
                    + (f"; foreign targets: {[(x['name'], x['verb'], x['targets']) for x in foreign_socket]}"
