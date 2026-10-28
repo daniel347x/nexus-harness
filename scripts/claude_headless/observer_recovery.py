@@ -175,6 +175,8 @@ async def _client(injected):
 
 
 def _observation_text(row):
+    from .restart_state import public_value
+    row = public_value(row)  # exact native/tool bodies remain ONLY in the private local record
     owner = row.get('owner') or {}
     chain = row.get('ownership_chain') or []
     parent = chain[0].get('parent') if chain else None
@@ -204,12 +206,12 @@ def _observation_text(row):
 
 # @beacon[
 #   id=opc@ObserverRecovery,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=Transactionally stages stable master/per-program recovery identities before stops and serializes offline outcome versus host publication writes; background publication resolves current backend-neutral Conductors with same-AP readback and honest uncertain-create/native verdicts, never holding switching or resuming leaves.,
+#   comment=Owns observer obligations and versioned restart recipes in one writer-serialized row; merges exact action/error evidence with stable publication identities so offline recovery and host readiness/publication cannot overwrite each other or resume leaves.,
 # ]
 class ObserverRecovery:
-    """One durable recovery index per operation, one report per affected program.
+    """One durable lifecycle/observer index per operation, one report per affected program.
 
     Store contract: ``get/put('observer_recoveries', '', operation_id)``. Stage/update are
     synchronous and network-free; all network work belongs to the separately scheduled
@@ -290,7 +292,12 @@ class ObserverRecovery:
                 merged['status'] = previous['status']  # ended identities cannot silently become armed again
             by_id[row['observation_id']] = merged
         record['observations'] = list(by_id.values())
+        if record.get('transition') and observations:
+            record['publication_enabled'] = True
         record['facts'].update(deepcopy(facts))
+        if record.get('transition'):
+            from .restart_state import transition_facts
+            record['facts'].update(transition_facts(record['transition']))
         for row in record['observations']:
             group, program = _group(row)
             if group == 'program' and program not in record['pages']:
@@ -304,6 +311,82 @@ class ObserverRecovery:
         if self.read(operation_id) is None:
             raise ValueError('stage recovery identities before updating operation effects')
         return self.stage(operation_id, observations or [], **facts)
+
+    def admit_transition(self, operation_id, request, recipe):
+        """Commit the complete before-effect recipe; an ID binds immutable request semantics.
+
+        Uses the same writer admission as publication. A lost acknowledgement is reconciled
+        by reading this same row, never by allocating another operation or report identity.
+        """
+        with self._mutation(operation_id):
+            record = self.read(operation_id)
+            if record is not None and record.get('transition') is not None:
+                if record['transition']['request'] != request:
+                    raise ValueError('operation ID is already bound to a different restart request')
+                return record
+            if record is not None:
+                raise ValueError('legacy recovery evidence has no before-stop transition recipe')
+            self._stage(operation_id, [])
+            record = self.read(operation_id)
+            record['publication_enabled'] = False
+            record['transition'] = {
+                'schema': 'claude-transition/1', 'revision': 1, 'operation_id': operation_id,
+                'created_at': self.clock(), 'updated_at': self.clock(),
+                'request': deepcopy(request), 'recipe': deepcopy(recipe),
+                'phase': 'waiting', 'direction': 'normal', 'physical_active': False,
+                'requested_transition': 'pending', 'effects': {}, 'errors': [],
+                'service': {'state': 'unchecked'},
+                'manager': {'policy': request['manager']['policy'], 'state': (
+                    'not_requested' if request['manager']['policy'] == 'none' else 'pending')},
+                'retry': {'classification': 'none', 'safe_pre_stop_retry': False, 'reason': None}}
+            return self._save(record)
+
+    def transition_update(self, operation_id, *, fields=None, action=None, error=None):
+        """Merge named lifecycle facts/action milestones, never an old whole-row snapshot.
+
+        Action events are cumulative; observed completion survives a later uncertain reply.
+        Physical readiness wins over a late coordinator phase write. Manager, episode controls,
+        publication and original observer terminal evidence have independent owners.
+        """
+        from .restart_state import transition_facts
+        with self._mutation(operation_id):
+            record = self.read(operation_id)
+            if record is None or not record.get('transition'):
+                raise ValueError('operation has no durable before-stop recipe')
+            transition = record['transition']
+            for key, value in (fields or {}).items():
+                if key in ('request', 'recipe', 'operation_id', 'schema', 'effects', 'errors'):
+                    raise ValueError('immutable or cumulative transition field: ' + key)
+                if transition.get('service', {}).get('state') == 'ready' and key in (
+                        'phase', 'physical_active', 'service'):
+                    if key == 'phase' and value in ('service_ready', 'followup_pending', 'settled'):
+                        transition[key] = value
+                    continue
+                if isinstance(value, dict) and isinstance(transition.get(key), dict):
+                    transition[key].update(deepcopy(value))
+                else:
+                    transition[key] = deepcopy(value)
+            if action:
+                action = deepcopy(action)
+                key = action.pop('action_id')
+                previous = transition['effects'].get(key)
+                if previous is None:
+                    previous = {k: action[k] for k in ('kind', 'target', 'attempt')}
+                    previous.update(action_id=key, events=[])
+                    transition['effects'][key] = previous
+                elif any(previous[k] != action[k] for k in ('kind', 'target', 'attempt')):
+                    raise ValueError('action identity conflicts with retained target incarnation')
+                event = {k: v for k, v in action.items() if k not in ('kind', 'target', 'attempt')}
+                if event not in previous['events']:
+                    previous['events'].append(event)
+            if error and error not in transition['errors']:
+                transition['errors'].append(deepcopy(error))
+            transition['revision'] += 1
+            transition['updated_at'] = self.clock()
+            record['facts'].update(transition_facts(transition))
+            if (record['observations'] or transition.get('notice_authorized')):
+                record['publication_enabled'] = True
+            return self._save(record)
 
     def _patch_page(self, operation_id, key, **changes):
         with self._mutation(operation_id):
@@ -319,7 +402,12 @@ class ObserverRecovery:
                  'Only the Manager coordinates recovery with CURRENT program Conductors; no autonomous leaf resumes.',
                  'Session idle / waiter exit 0 is not accepted worker completion. '
                  'Read actual results, errors and sockets before deciding what remains.', '',
-                 '## Operation facts', '```json', _json(record['facts']), '```', '']
+                  '## Operation facts', '```json', _json(record['facts']), '```', '']
+        if record.get('transition'):
+            lines += ['Local status/recovery: `bash scripts/claude_restart.sh --status ' + record['operation_id'] +
+                      '` / `bash scripts/claude_restart.sh --recover ' + record['operation_id'] + '`.',
+                      'Selection, usable service, Manager transport, notice admission/delivery and publication '
+                      'are separate evidence; this page does not resume any program.']
         if key != 'master':
             lines += ['Master index: ' + record['pages']['master']['ap_id'],
                       'Program: ' + key, '## Current Conductor route',
@@ -328,7 +416,8 @@ class ObserverRecovery:
             selected = [row for row in rows if _group(row) == ('program', key)]
             lines.extend(_observation_text(row) for row in selected)
         else:
-            lines += ['Local queue: ' + self._local_queue(record['operation_id']), '## Programs']
+            lines += ['Local queue: ' + ('observer_recoveries · operation_id=' + record['operation_id'] if
+                record.get('transition') else self._local_queue(record['operation_id'])), '## Programs']
             for program, report in record['pages'].items():
                 if program == 'master':
                     continue
@@ -406,6 +495,8 @@ class ObserverRecovery:
         async with self._locks.setdefault(operation_id, asyncio.Lock()):
             if self.read(operation_id) is None:
                 raise ValueError('stage recovery identities before publication')
+            if self.read(operation_id).get('publication_enabled') is False:
+                return self.read(operation_id)
             try:
                 keys = list(self.read(operation_id)['pages'])
                 for key in keys:
@@ -445,15 +536,54 @@ class ObserverRecovery:
                     return self._save(record)
 
     def notice_text(self, operation_id):
-        """Text for the caller's ONE exact Manager notice; this method never delivers it."""
+        """Latest as-of lifecycle/obligation snapshot BEFORE admission; never a direct Send.
+
+        QuotaWake retains submitted bytes after possible admission, so later facts/page states
+        cannot silently become a rewritten or second semantic outcome message.
+        """
         record = self.read(operation_id)
         if record is None:
             raise ValueError('unknown observer recovery operation')
         master = record['pages']['master']
-        lines = ['AUTOMATED OBSERVER RECOVERY INDEX — not a new message from Dan.',
+        transition = record.get('transition')
+        label = 'AUTOMATED OBSERVER RECOVERY INDEX'
+        lifecycle = []
+        if transition:
+            from .restart_state import public_value, commands, transition_facts
+            request, service = transition['request'], transition.get('service') or {}
+            if request['kind'] == 'account_switch':
+                label = ('AUTOMATED ACCOUNT SWITCH FAILED — SERVICE RESTORED' if
+                    transition['direction'] == 'restore_old' and service.get('state') == 'ready' else
+                    'AUTOMATED ACCOUNT SWITCH COMPLETE' if transition['requested_transition'] == 'succeeded' else
+                    'AUTOMATED ACCOUNT SWITCH FAILED')
+            else:
+                label = 'AUTOMATED RESTART RECOVERY'
+            account = service.get('account') or (transition.get('selector_observed') or {}).get('account') or {}
+            lifecycle = [
+                f"Requested: {request['kind']} / {request.get('account') or 'same selection'}. "
+                f"Requested outcome: {transition['requested_transition']}.",
+                f"Actual observed account: {account.get('label', 'unknown')} (epoch {account.get('epoch', 'unknown')}). "
+                f"Service: {service.get('state', 'unknown')}; old host exit proved: "
+                f"{bool(transition.get('old_host_exit_observed'))}; replacement/old-service readiness: "
+                f"{service.get('state') == 'ready'}.",
+                'Original/later failed phases and errors: ' + _json(public_value(transition['errors'])),
+                'Manager transport: ' + _json(public_value(transition['manager'])),
+                f"Recovery direction/result: {transition['direction']} / {transition['phase']}. "
+                'Remaining obstacle: ' + (public_value(transition['errors'][-1]['message']) if
+                    transition['phase'] == 'recovery_required' and transition['errors'] else
+                    'inspect current Manager/notice/publication fields; service readiness is not program completion'),
+                'Real partial close/settle/observer receipts: ' + _json(public_value(list(transition['effects'].values()))),
+                'Retained exact observer terminals: ' + _json(public_value([
+                    {key: row.get(key) for key in ('observation_id', 'status', 'terminal_evidence', 'retirement')}
+                    for row in record['observations']])),
+                'Fresh quota: unavailable (not required for lifecycle recovery).',
+                'Read-only status / supported same-ID recovery: ' + _json(commands(operation_id, request, public=True))]
+        lines = [label + ' — not a new message from Dan.',
                  'Operation: ' + operation_id,
+                 *lifecycle,
                  f"Master index: {master['ap_id']} (publication {master['publication']}; pending handles may not resolve yet).",
-                 'Local durable queue fallback: ' + self._local_queue(operation_id),
+                 'Local durable queue fallback: ' + ('observer_recoveries · operation_id=' + operation_id if transition else
+                                                      self._local_queue(operation_id)),
                  'Operation facts: ' + json.dumps(record['facts'], ensure_ascii=False, sort_keys=True),
                  'Manager: coordinate each program through its CURRENT Conductor on either backend. '
                  'Resolve again at recovery time; historical SIDs are not routing authority. '

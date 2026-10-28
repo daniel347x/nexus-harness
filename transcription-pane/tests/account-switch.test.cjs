@@ -13,7 +13,9 @@ test('a historical successful switch never overrides the current selected label'
   const app = boot({ body: accounts({ selected: 'personal', operation: operation('active', 'work') }) });
   await tick();
   assert.equal(app.ui.current.textContent, 'Personal');
-  assert.equal(app.ui.status.textContent, 'Personal active');
+  assert.match(app.ui.status.textContent, /work active/i); // historical outcome, never today's selection ring
+  assert.equal(app.ui.personal.getAttribute('data-active'), 'true');
+  assert.equal(app.ui.work.getAttribute('data-active'), 'false');
 });
 
 function element(attrs = {}) {
@@ -395,4 +397,39 @@ test('a slow pre-Cancel status read cannot resurrect a cancelled wait', async ()
   if(release)release();await tick();
   assert.equal(page.ui.root.getAttribute('data-phase'),'cancelled');
   assert.equal(page.ui.cancel.hidden,true);
+});
+
+test('recovery receipts keep unknown/starting query-only and show failed switch/old restored without a target ring', async () => {
+  const storage = new Map([['pane_claude_account_switch_v1', JSON.stringify({ id: 'op-1' })]]);
+  const restored = { ...operation('restored', 'work', 'Switch failed; personal service restored. Manager pending; notice scheduled.'), canCancel: false };
+  const page = boot({ storage, routes: [
+    { status: 200, body: accounts({ operation: operation('unknown', 'work', 'evidence pending') }) },
+    { status: 200, body: { operation: operation('starting', 'work', 'Old personal replacement starting; Manager pending; notice pending.') } },
+    { status: 200, body: { operation: restored } },
+    { status: 200, body: accounts({ operation: restored }) },
+  ] });
+  await tick();
+  assert.equal(page.ui.root.getAttribute('data-phase'), 'starting');
+  assert.match(page.ui.status.textContent, /Replacement starting; not ready yet/);
+  assert.equal(storage.has('pane_claude_account_switch_v1'), true);
+  assert.equal(page.ui.cancel.hidden, true);
+  await page.fire();
+  assert.equal(page.ui.root.getAttribute('data-phase'), 'restored');
+  assert.match(page.ui.status.textContent, /Switch failed; personal service restored/);
+  assert.match(page.ui.status.textContent, /Manager pending; notice scheduled/);
+  assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
+  assert.equal(page.ui.work.getAttribute('data-active'), 'false');
+  assert.equal(page.requests.filter(r => r.method === 'POST').length, 0);
+});
+
+test('already selected says service unchecked and recovery-required exposes the same-ID command', async () => {
+  const selected = boot({ body: accounts({ operation: { ...operation('active', 'personal'), alreadyActive: true,
+    service: { state: 'unchecked' } } }) });
+  await tick();
+  assert.match(selected.ui.status.textContent, /already selected; service not checked/);
+  const required = boot({ body: accounts({ operation: { ...operation('recovery_required', 'work', 'Work selected; startup failed.'),
+    recoverCommand: 'bash scripts/claude_restart.sh --recover op-1' } }) });
+  await tick();
+  assert.match(required.ui.status.textContent, /--recover op-1/);
+  assert.equal(required.requests.filter(r => r.method === 'POST').length, 0);
 });
