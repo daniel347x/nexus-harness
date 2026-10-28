@@ -10,31 +10,34 @@
     const [desktop,phone,css,phoneCss,glareCss,js,order]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','glare.css','sessions.js','manager-order.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const core=await (await fetch(new URL('tool-preview-core.js',sharedBase))).text();
-    const errors=[],calls=[];window.ribbonFixture={errors,calls};
+     const errors=[],calls=[],copies=[];window.ribbonFixture={errors,calls,copies};
     const mock=`
       const fixture=parent.ribbonFixture;addEventListener('error',e=>fixture.errors.push(e.message));
       addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
       window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
       Object.defineProperty(window,'localStorage',{value:{getItem:()=>null,setItem(){}}});
-      Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}}});
+       Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>fixture.copies.push(text)}});
       const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000',now=Date.now()/1000;
       const cc=(n,title,extra={})=>({uuid:U(n),executionId:'cc-'+U(n),sessionRef:'ref'+n,generation:1,
         source:'host',role:'manager',displayRole:'manager',title,sessionLabel:title,nameSource:'chosen',cwd:'/fixture/manager-sessions',createdAt:now-n,
         lifecycle:'live',state:'ready',capabilities:{nativeInput:true,controls:true,subagents:true},scopes:[{label:'main',scopeRef:'main'}],
-        liveState:{state:'ready',primary_turn_open:false,background_tasks:{},activity:{state:'idle',lastEventAt:now-5}},...extra});
+         liveState:{state:'ready',primary_turn_open:false,background_tasks:{},activity:{state:'idle',lastEventAt:now-5}},
+         turnFacts:{status:'complete',firstAt:now-300,lastAt:now,models:['claude-opus-5-5'],levels:['high'],modelsComplete:true,levelsComplete:true},...extra});
       const oc=(id,title,extra={})=>({id,title,backend:'opencode',kind:'manager',role:'Manager',manager:true,program:null,
-        agent:'manager-gpt',model:'openai/gpt-fixture',createdAt:now-100,busy:false,...extra});
+         agent:'manager-gpt',model:'openai/gpt-fixture#xhigh',cost:0.125,outcome:'succeeded',createdAt:now-100,busy:false,...extra});
       const a=cc(1,'Manager-Session-227'),b=cc(2,'Manager-Session-227-b'),old=cc(3,'Manager-Session-225');
       const oa=oc('ses_manager227a','Manager-Session-227-a'),older=oc('ses_manager225a','Manager-Session-225-a');
       const child=oc('ses_nativechild','Existing OpenCode child',{kind:'subagent',role:'subagent',manager:false,parentId:older.id});
-      const worker=cc(4,'Lead seat · independent work',{role:'worker',displayRole:'lead-seat',capabilities:{},sessionLabel:null});
+       const worker=cc(4,'Lead seat · independent work',{role:'worker',displayRole:'lead-seat',capabilities:{},sessionLabel:null,lineage:{kind:'seat',quick:true,seatRole:'lead'}});
       window.rows={a,b,old,oa,older,child,worker,claude:[a,b,old,worker],oc:[oa,older,child]};
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,opts={})=>{fixture.calls.push([String(url),opts.method||'GET']);if(opts.method&&opts.method!=='GET')throw Error('read-only fixture');
         const u=new URL(url,'http://fixture'),q=u.searchParams;let d;
         if(u.pathname==='/api/claude/sessions')d=env({sessions:rows.claude,hasMore:false,status:'complete'});
         else if(u.pathname==='/api/opencode/programs')d={schemaVersion:1,backend:'opencode',status:'complete',sessions:rows.oc,observedAt:now};
-        else if(u.pathname==='/api/claude/turns')d=env({turnFacts:null});
+         else if(u.pathname==='/api/claude/turns')d=env({turnFacts:null});
+         else if(u.pathname==='/api/opencode/turns')d={schemaVersion:1,backend:'opencode',status:'complete',id:q.get('id'),firstAt:now-200,lastAt:now};
+         else if(u.pathname==='/api/opencode/events')d={schemaVersion:1,backend:'opencode',source:'opencode',sessionRef:q.get('id'),scopeRef:'main',fileEpoch:'oc-epoch',events:[],hasMore:false,deltaCursor:'delta',status:'complete',change:'snapshot',busy:false};
         else if(u.pathname==='/api/claude/subagents'){
           if(rows.childFailure)return new Response(JSON.stringify({error:'fixture discovery failed'}),{status:503});
           const children=rows.childPages||[];d=env({sessions:children.length?[children[q.has('cursor')?1:0]]:[],hasMore:children.length>1&&!q.has('cursor'),nextCursor:'next',status:'complete'});
@@ -60,25 +63,66 @@
     const managers=[...el('sessions-pinned').querySelectorAll('.session-item')],roles=managers.map(n=>n.querySelector('.role-word').getBoundingClientRect().left),metas=managers.map(n=>n.querySelector('.session-meta').getBoundingClientRect().left);
     check('flat Claude and tree-wrapped OpenCode Manager role and second lines align at the same left edge',Math.max(...roles)-Math.min(...roles)<1&&Math.max(...metas)-Math.min(...metas)<1);
     check('capability-only native Manager and childless OpenCode Manager have no empty expander',!managers.some(n=>n.querySelector('.session-toggle'))&&!managers[1].parentNode.querySelector(':scope > .tree-toggle'));
-    check('OpenCode Manager with actual children retains its existing working expander',!![...el('sessions-list').querySelectorAll('.tree-node')].find(n=>n.querySelector('.name-text')?.textContent==='Manager-Session-225-a')?.querySelector(':scope > .tree-toggle'));
-    const rail=managers[0].querySelector('.session-actions'),icons=[...rail.children],rects=icons.map(n=>n.getBoundingClientRect()),open=managers[0].querySelector('.session-open');
-    check('pencil, copy, balloon share one horizontal easy-hit rail spanning both text lines',icons.map(n=>n.textContent).join('')==='✎⧉💬'&&rects.every(r=>r.width>=28&&r.height>=30)&&Math.max(...rects.map(r=>r.top))-Math.min(...rects.map(r=>r.top))<1&&rects[0].height>=open.getBoundingClientRect().height-8);
-    const height=managers[0].getBoundingClientRect().height;rail.style.display='none';const without=managers[0].getBoundingClientRect().height;rail.style.display='';
+     const itemOf=name=>[...f.d.querySelectorAll('#sessions-pinned .session-item,#sessions-list .session-item')].find(n=>n.querySelector('.name-text')?.textContent===name);
+     const ocParent=()=>itemOf('Manager-Session-225-a'),ocOpen=()=>ocParent().querySelector('.session-open');
+     check('desktop session expanders are gone even with children',!f.d.querySelector('.tree-node > .tree-toggle,.session-toggle')&&ocOpen().getAttribute('aria-expanded')==='true');
+     ocParent().querySelector('.name-text').click();
+     check('clicking session name closes immediate children without opening a conversation',ocOpen().getAttribute('aria-expanded')==='false'&&!itemOf('Existing OpenCode child')&&f.api.state.session===null);
+     ocOpen().click();
+     check('clicking the row reopens its children immediately',ocOpen().getAttribute('aria-expanded')==='true'&&!!itemOf('Existing OpenCode child')&&f.api.state.session===null);
+     const childless=itemOf('Lead seat · independent work');childless.querySelector('.session-open').click();
+     check('a childless row does not open its conversation',f.api.state.session===null);
+     const openIcon=childless.querySelector('.session-conversation');
+     check('conversation icon is always visible without hover and keyboard accessible',f.w.getComputedStyle(openIcon).opacity==='1'&&openIcon.tabIndex===0&&openIcon.getAttribute('aria-label')==='Open conversation');
+     openIcon.dispatchEvent(new f.w.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await sleep(30);
+     check('conversation icon opens and selects its row, not its children',f.api.state.session.uuid===f.rows.worker.uuid&&itemOf(f.rows.worker.title).classList.contains('selected'));
+     ocParent().querySelector('.session-conversation').click();await sleep(30);
+     check('OpenCode conversation icon opens the conversation without folding its children',f.api.state.session.id===f.rows.older.id&&ocOpen().getAttribute('aria-expanded')==='true');
+     ocParent().querySelector('.oc-glance-chip').click();await sleep(30);
+     check('glance chip never changes conversation or child expansion',f.api.state.session.id===f.rows.older.id&&ocOpen().getAttribute('aria-expanded')==='true'&&!!ocParent().querySelector('.oc-glance'));
+     ocParent().querySelector('.oc-glance-chip').click();await sleep(10);
+     for(const row of [f.rows.worker,f.rows.older])f.api.state.tele.set(row.executionId||row.id,{segments:[{short:'35.6 → 522 KT · 126 min'}]});
+     f.api.inventory();ocOpen().onfocus();await sleep(30);
+     for(const [name,id] of [[f.rows.worker.title,f.rows.worker.uuid],[f.rows.older.title,f.rows.older.id]]){
+       const row=itemOf(name),before=f.api.state.session,expanded=row.querySelector('.session-open').getAttribute('aria-expanded');
+       row.querySelector('.session-copy').click();await sleep(10);const copied=copies.at(-1);
+       check('copy includes displayed id/name/status/times/telemetry for '+name+' · '+JSON.stringify(copied),copied.startsWith(id+' ')&&copied.includes(name)&&copied.includes('first ')&&copied.includes('last ')&&copied.includes('35.6 → 522 KT · 126 min')&&copied.split('\n').length===3);
+       check('copy does not browse or fold '+name,f.api.state.session===before&&itemOf(name).querySelector('.session-open').getAttribute('aria-expanded')===expanded);
+     }
+     check('OpenCode summary keeps model/level, outcome and cost',copies.at(-1).includes('gpt-fixture#xhigh')&&copies.at(-1).includes('succeeded')&&copies.at(-1).includes('$0.125'));
+     check('desktop keeps refresh/collapse, removes expand-everything and points section headers',!!el('sessions-refresh')&&!!el('sessions-collapse')&&!el('sessions-expand')&&[...f.d.querySelectorAll('#sessions-list > .session-group > h3')].every(h=>f.w.getComputedStyle(h).cursor==='pointer'));
+     f.api.state.tele.clear();f.api.inventory();
+     const currentManagers=[...el('sessions-pinned').querySelectorAll('.session-item')];
+     const rail=currentManagers[0].querySelector('.session-actions'),icons=[...rail.children].sort((a,b)=>a.getBoundingClientRect().left-b.getBoundingClientRect().left),rects=icons.map(n=>n.getBoundingClientRect()),open=currentManagers[0].querySelector('.session-open');
+     check('pencil, copy, glance and conversation share one horizontal easy-hit rail',icons.map(n=>n.textContent).join('')==='✎⧉💬▤'&&rects.every(r=>r.width>=28&&r.height>=30)&&Math.max(...rects.map(r=>r.top))-Math.min(...rects.map(r=>r.top))<1);
+     const height=currentManagers[0].getBoundingClientRect().height;rail.style.display='none';const without=currentManagers[0].getBoundingClientRect().height;rail.style.display='';
     check('larger action targets do not increase the two-line entry height',Math.abs(height-without)<1);
-    check('second line is one point larger than its old 10.5px baseline',Math.abs(parseFloat(f.w.getComputedStyle(managers[0].querySelector('.session-meta')).fontSize)-(10.5+4/3))<.1);
+     check('second line is one point larger than its old 10.5px baseline',Math.abs(parseFloat(f.w.getComputedStyle(currentManagers[0].querySelector('.session-meta')).fontSize)-(10.5+4/3))<.1);
     await f.api.browse(f.rows.old);check('choosing an older Manager replaces the top group',names()==='Manager-Session-225|Manager-Session-225-a');
     await f.api.browse(f.rows.worker);check('reading a lead seat retains the deliberately older group',names()==='Manager-Session-225|Manager-Session-225-a'&&el('history-session-name').textContent===f.rows.worker.title);
     await f.api.browse(f.rows.a);await f.api.children();
     check('empty native discovery draws neither expander nor empty third line',!el('sessions-pinned').querySelector('.session-toggle')&&el('subagents-block').hidden&&!f.d.body.textContent.includes('no subagents yet')&&!el('sessions-pinned').textContent.includes('view-only'));
     f.rows.childPages=[1,2].map(n=>({...f.rows.worker,role:'subagent',displayRole:'subagent',source:'native',parentUuid:f.rows.a.uuid,agentId:'agent'+n,sessionRef:'child'+n,title:'Native child '+n,scopes:[{label:'main',scopeRef:'main'}]}));
     await f.api.children();
-    check('real native children gain an expander and More on metadata, no redundant first-page Refresh/footer',!!el('sessions-pinned').querySelector('.session-toggle')&&el('subagents-more').closest('.session-meta')&&!el('subagents-more').hidden&&el('subagents-refresh').hidden&&f.w.getComputedStyle(el('subagents-status').parentNode).display==='none');
+     check('real native children expand on the row with More on metadata, no separate expander/footer',!el('sessions-pinned').querySelector('.session-toggle')&&itemOf(f.rows.a.title).querySelector('.session-open').getAttribute('aria-expanded')==='true'&&el('subagents-more').closest('.session-meta')&&!el('subagents-more').hidden&&el('subagents-refresh').hidden&&f.w.getComputedStyle(el('subagents-status').parentNode).display==='none');
+     itemOf(f.rows.a.title).querySelector('.session-open').click();
+     check('Claude row closes native children without changing conversation',itemOf(f.rows.a.title).querySelector('.session-open').getAttribute('aria-expanded')==='false'&&el('subagents-block').hidden&&f.api.state.session.uuid===f.rows.a.uuid);
+     itemOf(f.rows.a.title).querySelector('.session-open').click();
+     const native=el('subagents-list').querySelector('button');native.click();
+     check('native child row itself does not browse',f.api.state.session.uuid===f.rows.a.uuid);
+     native.querySelector('.session-conversation').click();await sleep(30);
+     check('native child conversation opens from its icon',f.api.state.session.sessionRef==='child1');
+     await f.api.browse(f.rows.a);await f.api.children();
     el('subagents-more').click();await sleep(30);
     check('More keeps the later page and exposes first-page Refresh in the first two lines',f.api.state.childPaged&&f.api.state.children[0].sessionRef==='child2'&&!el('subagents-refresh').hidden&&el('subagents-refresh').closest('.session-meta')&&(el('subagents-more')?.hidden??true));
     el('subagents-refresh').click();await sleep(30);
     check('Refresh resumes first-page automatic discovery without changing conversation',!f.api.state.childPaged&&f.api.state.children[0].sessionRef==='child1'&&f.api.state.session.uuid===f.rows.a.uuid);
-    f.rows.childFailure=true;await f.api.children();
-    check('a real discovery error retains its warning, children and metadata retry',/fixture discovery failed/.test(el('subagents-status').textContent)&&!el('subagents-refresh').hidden&&f.api.state.children.length===1);
+     f.rows.childFailure=true;await f.api.children();
+     check('a real discovery error retains its warning, children and metadata retry',/fixture discovery failed/.test(el('subagents-status').textContent)&&!el('subagents-refresh').hidden&&f.api.state.children.length===1);
+     itemOf(f.rows.a.title).querySelector('.session-open').click();
+     check('a discovery error does not prevent closing children with a row click',el('subagents-block').hidden&&itemOf(f.rows.a.title).querySelector('.session-open').getAttribute('aria-expanded')==='false');
+     itemOf(f.rows.a.title).querySelector('.session-open').click();
+     check('reopening retains the known children and discovery error',!el('subagents-block').hidden&&/fixture discovery failed/.test(el('subagents-status').textContent));
     f.rows.childFailure=false;f.rows.childPages=[];await f.api.children();
     for(const state of ['idle','thinking','writing','tool','retrying','permission','unknown']) {
       f.api.state.liveState.activity={state,lastEventAt:Date.now()/1000-5};f.api.state.liveState.background_tasks={bg:{task_type:'local_bash'}};f.api.activity();
@@ -89,7 +133,8 @@
     const long='Manager-Session-227 · '+'A long chosen session name '.repeat(8);f.api.state.session={...f.rows.a,sessionLabel:long};f.api.activity();
     const name=el('history-session-name'),pie=el('context-gauge'),nr=name.getBoundingClientRect(),pr=pie.getBoundingClientRect();
     check('full current session name sits immediately after pie, ellipsizes at a maximum width, hover is whole',name.textContent===long&&name.title===long&&nr.left>=pr.right&&nr.left-pr.right<15&&nr.width<=350&&name.scrollWidth>name.clientWidth&&f.w.getComputedStyle(name).textOverflow==='ellipsis');
-    const p=await mount('phone',phone,phoneCss+'\n'+glareCss),pin=p.d.getElementById('sessions-pinned'),pn=()=>managerNames(pin);
+     const p=await mount('phone',phone,phoneCss+'\n'+glareCss),pin=p.d.getElementById('sessions-pinned'),pn=()=>managerNames(pin);
+     check('phone has no desktop conversation icons and retains its bare-id copy',!p.d.querySelector('.session-conversation')&&pin.querySelector('.session-copy').getAttribute('aria-label')==='Copy session UUID');
     check('phone Programs has the same newest-group reload fallback',pn()===family227&&p.api.state.session===null);
     p.api.selectManagerFamily(p.rows.old,[...p.rows.claude,...p.rows.oc]);p.api.selectManagerFamily(p.rows.worker,[...p.rows.claude,...p.rows.oc]);p.api.selectManagerFamily(null,[...p.rows.claude,...p.rows.oc]);
     check('phone non-Manager/null picker updates retain older chosen family',pn()==='Manager-Session-225|Manager-Session-225-a');

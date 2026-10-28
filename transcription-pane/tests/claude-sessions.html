@@ -96,7 +96,7 @@
       pinnedDefault.textContent.includes('sleeping (reconnects on Send) · Send reconnects it')&&
       el('sessions-list').textContent.includes('↑ Collected Manager · pinned at top')&&api.state.session===null);
     check('list does not automatically browse/target/inspect',api.state.session===null&&w.fixture.messages.length===0&&otherReads().length===1);
-    [...el('sessions-list').querySelectorAll('.session-open')].find(b=>!b.textContent.includes('Collected Manager')).click();await sleep(50);
+    [...el('sessions-list').querySelectorAll('.session-open')].find(b=>!b.textContent.includes('Collected Manager')).closest('.session-item').querySelector('.session-conversation').click();await sleep(50);
     check('full >200K safe prose and physical whitespace',el('history-events').textContent.endsWith('🌈'.repeat(100001))&&el('history-events').querySelector('.event-prose').nextSibling!==null);
     check('HTML-looking prose stays text',!el('history-events').querySelector('img')&&el('history-events').textContent.includes('<img'));
     check('shared production preview consumer invoked',w.fixture.previewCalls===1);
@@ -365,12 +365,12 @@
     // A real click on any sub-session: the primary and a closed sibling stay at the top in letter order.
     const primary=gaugeRow('b1','Manager-Session-226','live'),a=gaugeRow('b2','Manager-Session-226-a','live'),b=gaugeRow('b3','Manager-Session-226-b','sleeping');
     api.state.inventory.push(b,a,primary);api.inventory(true);
-    rowOf('Manager-Session-226-a').querySelector('.session-open').click();await sleep(30);
+    rowOf('Manager-Session-226-a').querySelector('.session-conversation').click();await sleep(30);
     const pinnedNames=()=>[...el('sessions-pinned').querySelectorAll('.session-open .session-name > .name-text')].map(n=>n.textContent).join('|');
     check('desktop sub-session click: primary, a, b stay together at the top including the closed sibling, only a selected',
       pinnedNames()==='Manager-Session-226|Manager-Session-226-a|Manager-Session-226-b'&&
       el('sessions-pinned').querySelectorAll('.session-item.selected').length===1&&rowOf('Manager-Session-226-a').classList.contains('selected'));
-    rowOf('Manager-Session-226-b').querySelector('.session-open').click();await sleep(30);
+    rowOf('Manager-Session-226-b').querySelector('.session-conversation').click();await sleep(30);
     check('desktop closed sub-session click: exactly the same primary-first family order',pinnedNames()==='Manager-Session-226|Manager-Session-226-a|Manager-Session-226-b');
     // ---- Read Aloud on the actual desktop conversation page: the real shared read-aloud.js/css, its saved reading
     // and audio served by inert fixtures, and a deterministic audio element (no device, no provider, no ElevenLabs).

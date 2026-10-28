@@ -100,11 +100,11 @@ const ocReads=f=>f.requests.filter(([u])=>u.startsWith('/api/opencode/events')).
 const claudeForbidden=(f,from=0)=>f.requests.slice(from).filter(([u])=>FORBIDDEN.test(u)).map(([u])=>u);
 async function openListed(f) {
   await f.api.ocList();const item=find(f.el('sessions-list'),'oc-item')[0];
-  item.children[0].onclick();await f.flush();return item;
+  find(item,'session-conversation')[0].onclick();await f.flush();return item;
 }
 
 // ---------------------------------------------------------------- 1 · sidebar row → the same viewer; chip → glance
-test('desktop OpenCode row click opens its whole conversation in the same viewer at its newest rows; the 💬 chip alone is the glance',async()=>{
+test('desktop OpenCode conversation icon opens its whole conversation at its newest rows; the row itself is inert without children and 💬 alone is the glance',async()=>{
   const srv=ocServer({[SID]:fixturePage()}),f=fixture({oc:srv,ocRows:[ocRow(SID,{title:'[ap:QQQQQQ]-001 ▸ ⚡ quick worker · handoff'})]});
   await openListed(f);
   const s=f.api.state.session;
@@ -112,12 +112,14 @@ test('desktop OpenCode row click opens its whole conversation in the same viewer
   assert.deepEqual(clone(s.scopes),[{label:'main',scopeRef:'main'}]);assert.deepEqual(clone(s.capabilities),{history:false,nativeInput:false,controls:false,subagents:false,reconnect:false});
   for(const key of ['targetRef','executionId','generation','uuid','parentUuid','agentId','lifecycle','liveState','hostTwin','successor'])assert.equal(s[key],undefined,key+' is never fabricated');
   assert.deepEqual(ocReads(f),[{id:SID}],'one tail read with only the OpenCode id: no scope, leaf or target key');
-  assert.equal(f.requests.filter(([u])=>u.startsWith('/api/opencode/glance')).length,0,'a row click is not a glance');
+  assert.equal(f.requests.filter(([u])=>u.startsWith('/api/opencode/glance')).length,0,'a conversation-icon click is not a glance');
   assert.equal(resident(f).length,26);assert.deepEqual(resident(f).map(r=>r.seq),[...Array(26).keys()]);
   assert.equal(f.api.state.follow,true);assert.equal(f.api.state.epoch,EPOCH);
   const item=find(f.el('sessions-list'),'oc-item')[0];
-  assert.equal(item.classList.contains('selected'),true);assert.equal(item.children[0].getAttribute('aria-pressed'),'true');
-  assert.match(item.children[0].title,/Click to read its whole conversation here \(view only\); 💬 opens a quick glance under this row\./);
+  assert.equal(item.classList.contains('selected'),true);assert.equal(find(item,'session-conversation')[0].getAttribute('aria-pressed'),'true');
+  assert.match(item.children[0].title,/Click to open or close its immediate children.*▤ opens its conversation \(view only\); 💬 opens a quick glance under this row\./);
+  const selected=f.api.state.session,reads=ocReads(f).length;item.children[0].onclick();await f.flush();
+  assert.equal(f.api.state.session,selected);assert.equal(ocReads(f).length,reads,'a childless row never browses');
   // Header: OpenCode, the recorded title, the ses_ id with Copy, Open in CodeNomad for its folder.
   const head=f.el('oc-header');assert.equal(head.hidden,false);
   assert.match(head.textContent,/^OpenCode/);assert.match(head.textContent,/OpenCode handoff fixture/);assert.match(head.textContent,new RegExp(SID));
@@ -129,7 +131,7 @@ test('desktop OpenCode row click opens its whole conversation in the same viewer
   const chip=()=>find(find(f.el('sessions-list'),'oc-item')[0],'oc-glance-chip')[0];
   chip().onkeydown({key:'Enter',preventDefault(){},stopPropagation(){}});await f.flush();
   assert.equal(chip().getAttribute('aria-expanded'),'true');assert.equal(find(f.el('sessions-list'),'oc-glance').length,1);
-  assert.match(find(f.el('sessions-list'),'oc-glance')[0].textContent,/whole conversation: click the row/);
+  assert.match(find(f.el('sessions-list'),'oc-glance')[0].textContent,/whole conversation: click ▤/);
   chip().onclick({stopPropagation(){}});await f.flush();assert.equal(find(f.el('sessions-list'),'oc-glance').length,0);
   assert.equal(f.api.state.session,before.session);assert.equal(f.api.state.generation,before.generation);assert.equal(ocReads(f).length,before.reads);assert.equal(f.messages.length,before.messages);
   assert.deepEqual(claudeForbidden(f),[]);

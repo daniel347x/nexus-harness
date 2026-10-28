@@ -157,13 +157,13 @@
   if(shot==='expanded')d.getElementById('history-more-info').open=true;
   if(shot==='folded')d.getElementById('ribbon-subagents').click();
   if(shot==='activity'){const v=d.getElementById('history-viewport'),run=d.querySelector('.subagent-run');api.setFollow(false,{byScroll:true});v.scrollTop=Math.max(0,run.offsetTop-160);}
-  if(shot==='sidebar'){d.querySelectorAll('.session-item')[2].querySelector('.session-toggle').click();await sleep(100);}
+  if(shot==='sidebar'){d.querySelectorAll('.session-item')[2].querySelector('.session-open').click();await sleep(100);}
   if(shot==='paused'){const v=d.getElementById('history-viewport');api.setFollow(false,{byScroll:true});v.scrollTop=Math.max(0,v.scrollHeight-v.clientHeight-420);
     api.reconcile([w.demo.ev('assistant','A later reply arrives below without moving the view.'),w.demo.ev('user','And one more message from you.')],'delta','epoch');}
   // Headless shots cannot hover: paint the hover rule's bar on one tool turn to show it.
   if(shot==='hover'){const v=d.getElementById('history-viewport'),row=[...d.querySelectorAll('.history-event.turn-tools')].at(-2);api.setFollow(false,{byScroll:true});
     v.scrollTop=Math.max(0,row.offsetTop-260);row.style.borderLeftColor='var(--block-hover-accent)';}
-  if(shot==='child'){const child=d.querySelector('#subagents-list button');if(child)child.click();await sleep(300);}
+  if(shot==='child'){const child=d.querySelector('#subagents-list button > .session-conversation');if(child)child.click();await sleep(300);}
    await sleep(100);
    const report=document.createElement('script');report.type='application/json';report.id='shot-report';report.textContent=JSON.stringify({shot,checks});document.body.append(report);
    document.title='ready:'+shot;

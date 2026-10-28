@@ -54,7 +54,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared desktop viewer/sidebar and phone Programs owner: inventory health paints one quiet top-bar load caption without any control or targeting effect; Manager-family/Running now/Favorites placement, last-good conversation rows and the per-conversation damaged-rows notice stay independent.,
+  //   comment=Shared viewer/sidebar owner: desktop rows fold children while separate conversation icons browse and validate Manager targets; phone taps stay unchanged. Inventory health, Manager-family/Running now/Favorites placement, glances, last-good rows and damaged-row notices stay independent.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -954,7 +954,9 @@
       if(readable(row)){button.classList.add('readable');button.append(readChip(claudeOpen(row,desc || type)));}
       button.dataset.anchor='a:'+identityOf(parent)+':'+(row.agentId || row.sessionRef);
       const star=starButton(starKey(row));if(star)button.children[0].append(star);
-      if(!sidebarOnly)button.onclick=()=>{showPane('conversation');void browse(row);};return button;
+      // Native subagents have no children here: only their icon opens the desktop conversation.
+      if(!sidebarOnly)button.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row)));
+      return button;
     }
     // Phone Programs only: Read › asks the phone page around this frame to open the session read-only
     // in its Chat (m.js accepts it only from this frame and origin). The desktop sidebar never shows it.
@@ -986,6 +988,16 @@
       node.setAttribute('role','button');node.setAttribute('tabindex','0');
       node.onclick=event=>{event?.stopPropagation?.();action();};
       node.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault?.();event.stopPropagation?.();action();}};
+    }
+    function conversationChip(action,selected,manager=false) {
+      const chip=element('span','▤','session-conversation');
+      chip.title='Open conversation'+(manager?' and select this Manager as the validated Send / Refine target':'');
+      chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-pressed',String(selected));pressable(chip,action);return chip;
+    }
+    // Copy the text already drawn, including late-arriving times and each telemetry line, not another read.
+    function sessionSummary(id,line,meta,tele) {
+      const parts=(node,omit)=>[...(node?.children || [])].filter(n=>n.className!==omit).map(n=>n.textContent).join(' ').replace(/\s+/g,' ').trim();
+      return [id+' '+parts(line,'session-star'),parts(meta,'session-child-controls'),...[...(tele?.children || [])].map(n=>n.textContent)].filter(Boolean).join('\n');
     }
     function copyText(node,value) {
       const done=ok=>{node.classList.toggle('copied',ok);text(node,ok?'✓':'!');setTimeout(()=>{node.classList.toggle('copied',false);text(node,'⧉');},1200);};
@@ -1654,7 +1666,7 @@
         for(const m of d.messages) {
           const line=element('div',undefined,'glance-msg');line.dataset.role=m.role;
           line.append(element('span',(m.role==='user'?'prompt':m.role==='assistant'?'said':String(m.role))+(clock(m.time)?' · '+clock(m.time):''),'glance-who'),element('span',String(m.text),'glance-text'));
-          line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?(sidebarOnly?' (shortened here; Read conversation › shows it whole)':' (shortened here; click the row for the whole conversation)'):'');list.append(line);
+          line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?(sidebarOnly?' (shortened here; Read conversation › shows it whole)':' (shortened here; click ▤ for the whole conversation)'):'');list.append(line);
         }
         if(!d.messages.length)list.append(element('div','(no text messages yet)','glance-who'));
         if(d.partial)list.append(element('div','(any earlier ones lie further back than a glance reads)','glance-who'));
@@ -1668,8 +1680,8 @@
       const foot=element('div',undefined,'glance-foot'),copy=element('span','⧉','glance-copy'),refresh=element('button','refresh','link');
       copy.title='Copy '+id;copy.setAttribute('aria-label',claude?'Copy the session UUID':'Copy the OpenCode session id');pressable(copy,()=>copyText(copy,id));
       refresh.type='button';refresh.onclick=event=>{event?.stopPropagation?.();void loadGlance(id);};
-      // Phone: the whole conversation opens read-only in Chat; desktop: the row itself opens it.
-      const read=!sidebarOnly?element('span','· whole conversation: click the row','glance-who'):
+      // Phone: the whole conversation opens read-only in Chat; desktop: the row's ▤ icon opens it.
+      const read=!sidebarOnly?element('span','· whole conversation: click ▤','glance-who'):
         claude?(who?.open?readChip(who.open,'Read conversation ›','glance-read'):null):
         readChip({backend:'opencode',id,title:who?.title || d?.title || id,label:who?.label || 'OpenCode'},'Read conversation ›','glance-read');
       foot.append(element('span',id,'glance-id'),copy,refresh);if(read)foot.append(read);box.append(foot);
@@ -2062,7 +2074,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode row shares the sidebar's left gutter and a full-two-line action rail (copy and glance), with durable star, fresh activity and viewport-only details. Actual children alone get a tree expander. Desktop Manager selection validates Send; phone keeps its glance/tree/Read adapter.,
+    //   comment=OpenCode desktop row toggles its immediate children; the always-visible conversation icon alone opens the viewer and validates Manager Send selection. Copy includes the displayed name/status/times/telemetry; glance and phone tree/glance/Read behavior stay separate.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -2099,15 +2111,15 @@
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
       const how=sidebarOnly?(tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Tap for a glance under this row; its Read conversation › opens the whole conversation in Chat.'):
-        roleName==='manager'?'Click to read its whole conversation here; selecting a validated Manager targets Send/Refine in the editor. 💬 opens a quick glance under this row.':
-        'Click to read its whole conversation here (view only); 💬 opens a quick glance under this row.';
+        'Click to open or close its immediate children (no action if it has none). ▤ opens its conversation'+(roleName==='manager'?' and selects the validated Manager for Send/Refine':' (view only)')+'; 💬 opens a quick glance under this row.';
       const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,how].filter(Boolean).join('\n');
       button.title=title();
       const hover=()=>{detailWant('turn:'+r.id,button,entry.any,r.updatedAt || r.createdAt,()=>ocTurns(r).then(()=>{button.title=title();showTimes();}));detailFlush();};
       button.onpointerenter=hover;button.onfocus=hover;
       detailWant('turn:'+r.id,button,entry.any,r.updatedAt || r.createdAt,()=>ocTurns(r).then(()=>{button.title=title();showTimes();}));
       const actions=element('span',undefined,'session-actions'),copy=element('span','⧉','session-copy');
-      copy.title='Copy session ID '+r.id;copy.setAttribute('aria-label','Copy session ID');pressable(copy,()=>copyText(copy,r.id));actions.append(copy);
+      copy.title=(sidebarOnly?'Copy session ID ':'Copy session summary · ')+r.id;copy.setAttribute('aria-label',sidebarOnly?'Copy session ID':'Copy session summary');
+      pressable(copy,()=>copyText(copy,sidebarOnly?r.id:sessionSummary(r.id,line,meta,tele)));actions.append(copy);
       const glanceChip=()=>{
         const chip=element('span','💬','oc-glance-chip');chip.title=(open?'Close':'Open')+' a glance at this OpenCode session';
         chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(open));pressable(chip,()=>void toggleGlance(r.id));return chip;
@@ -2120,10 +2132,11 @@
         // Phone: a row with sessions under it opens or closes them; its glance moves to a small chip.
         if(tap){button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));}
       } else {
-        // Desktop: the row opens its whole conversation in the same viewer; the 💬 chip alone opens the glance.
+        // Desktop: row = children, ▤ = conversation/validated Manager target, 💬 = glance.
         const selected=ocSelected(r.id);item.classList.toggle('selected',selected);
-        button.setAttribute('aria-pressed',String(selected));
-        button.onclick=()=>{showPane('conversation');void openOpenCode(r);};
+        if(tap)button.setAttribute('aria-expanded',String(tap.open));
+        button.onclick=()=>tap?.toggle();
+        actions.append(conversationChip(()=>{showPane('conversation');void openOpenCode(r);},selected,roleName==='manager'));
         item.append(button);
       }
       actions.append(glanceChip());item.append(actions);
@@ -2215,7 +2228,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared desktop/phone rows with a sticky Manager family above Running now, Favorites and homes. Equal left gutters and two-line action rails replace tiny corner icons; native expanders require known children, paging/retry controls sit on metadata, and an empty child footer never draws. Waits, anchors, stars, detail lanes and home paging stay independent.,
+    //   comment=Rebuild shared sidebar trees with a sticky Manager family above Running now/Favorites/homes. Desktop session rows toggle launch/native children without expanders; a separate icon opens conversations and Manager validation, copy includes drawn facts. Phone taps/expanders, glance, paging, anchors, stars and detail lanes stay independent.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2319,13 +2332,13 @@
       state.activeGroups=new Set(ordered.filter(g=>filter==='all'?g.key==='programs:running':
         g.entries.some(e=>activityOf(e.key).any) || (g.programs || []).some(p=>activityOf(p.key).any)).map(g=>g.key));
       // freestanding: a node outside any program (no program row above it names its Manager Session).
-      // tap (phone only): {open,toggle} of the tree under this row; a tap anywhere on the row toggles it.
+      // tap: {open,toggle} of the launch tree under this row, shared by desktop clicks and phone taps.
       function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest,tap=null}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key);
         const nativeKids=isWatched && state.childLoaded?state.children:[...(cached?.rows || []),...kids];
         const canExpand=role(row)!=='subagent' && nativeKids.length>0;
-        const expanded=!!canExpand && (isWatched?!state.collapsed.has(key):state.expanded.has(key));
+        const expanded=!!canExpand && (!sidebarOnly && tap?tap.open:isWatched?!state.collapsed.has(key):state.expanded.has(key));
         item.classList.toggle('selected',isSelected(row));item.classList.toggle('live',writable(row));item.classList.toggle('active',entry.own==='busy');
         item.classList.toggle('in-active-program',inActive);
         const open=element(sidebarOnly?'div':'button',undefined,'session-open');open.type='button';
@@ -2381,8 +2394,8 @@
         if(crumb)open.append(element('span',crumb,'session-crumb'));
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
-        open.dataset.role=role(row);open.dataset.anchor=activityKey;open.setAttribute('aria-pressed',String(isSelected(row)));
-        if(!sidebarOnly)open.onclick=()=>{showPane('conversation');void browse(row);};item.append(open);
+        open.dataset.role=role(row);open.dataset.anchor=activityKey;
+        if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
         const star=starButton(starKey(row));if(star)line.append(star);
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
@@ -2392,7 +2405,8 @@
           const pencil=element('span','✎','session-rename');pencil.title='Rename this session (display name only; an empty name restores the automatic one)';
           pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));actions.append(pencil);
         }
-        if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));actions.append(copy);}
+        if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title=(sidebarOnly?'Copy session UUID ':'Copy session summary · ')+row.uuid;copy.setAttribute('aria-label',sidebarOnly?'Copy session UUID':'Copy session summary');pressable(copy,()=>copyText(copy,sidebarOnly?row.uuid:sessionSummary(row.uuid,line,meta,tele)));actions.append(copy);}
+        if(!sidebarOnly)actions.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row),role(row)==='manager'));
         if(twin) {
           const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
           link.setAttribute('aria-pressed',String(isSelected(twin)));if(!sidebarOnly)pressable(link,()=>{showPane('conversation');void browse(twin);});item.append(link);
@@ -2415,15 +2429,21 @@
           else if(state.expanded.has(key))state.expanded.delete(key);else{state.expanded.add(key);void peekChildren(row);}
           inventory();
         };
+        if(!sidebarOnly) {
+          open.onclick=()=>{if(tap)tap.toggle();else if(canExpand)toggleNative();};
+          if(tap || canExpand)open.setAttribute('aria-expanded',String(tap?tap.open:expanded));
+          open.title+='\nClick to open or close its immediate children (no action if it has none). ▤ opens the conversation; 💬 opens a glance.';
+        }
         // Phone: the whole row opens or closes what is under it (its tree first, else its native subagents, else its glance).
         if(sidebarOnly && (tap || canExpand)){pressable(open,tap?tap.toggle:toggleNative);open.setAttribute('aria-expanded',String(tap?tap.open:expanded));}
         else if(glanceTap){pressable(open,()=>void toggleGlance(glanceId,row.cwd || null));open.setAttribute('aria-expanded',String(glancing));}
         if(canExpand) {
-          const known=new Set(nativeKids.map(r=>r.sessionRef)).size;
-          const toggle=element('span',expanded?'▾':'▸','session-toggle');toggle.title=(expanded?'Hide':'Show')+' native subagents';
-          toggle.setAttribute('aria-expanded',String(expanded));if(known)toggle.title+=' ('+known+')';
-          pressable(toggle,toggleNative);
-          item.append(toggle);
+          if(sidebarOnly) {
+            const known=new Set(nativeKids.map(r=>r.sessionRef)).size;
+            const toggle=element('span',expanded?'▾':'▸','session-toggle');toggle.title=(expanded?'Hide':'Show')+' native subagents';
+            toggle.setAttribute('aria-expanded',String(expanded));if(known)toggle.title+=' ('+known+')';
+            pressable(toggle,toggleNative);item.append(toggle);
+          }
           if(expanded && isWatched && state.childLoaded && block){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
           else if(expanded) {
             const box=element('div',undefined,'session-children'),list=element('div',undefined,'child-list'),seen=new Set();
@@ -2433,7 +2453,8 @@
             if(notice)box.append(element('div',notice,'children-foot'));item.append(box);
           }
         }
-        if(isWatched && state.childError && !placed && block){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
+        // A discovery error must not force known children back open after a desktop row click.
+        if(isWatched && state.childError && !placed && block && (sidebarOnly || !canExpand || expanded)){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
         shown++;
         return item;
       }
@@ -2444,8 +2465,10 @@
         const tap=kids.length?{open,toggle:()=>{setViewOpen(it.key,!open,entry);inventory();}}:null;
         if(kids.length) {
           state.treeDefaults.set(it.key,true);
-          const toggle=element('span',open?'▾':'▸','tree-toggle');toggle.title=(open?'Hide':'Show')+' the '+kids.length+' session'+(kids.length===1?'':'s')+' it started';
-          toggle.setAttribute('aria-expanded',String(open));pressable(toggle,tap.toggle);box.append(toggle);
+          if(sidebarOnly) {
+            const toggle=element('span',open?'▾':'▸','tree-toggle');toggle.title=(open?'Hide':'Show')+' the '+kids.length+' session'+(kids.length===1?'':'s')+' it started';
+            toggle.setAttribute('aria-expanded',String(open));pressable(toggle,tap.toggle);box.append(toggle);
+          }
         }
         box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open,tap}):(shown++,ocItem(it,null,!!kids.length && !open,tap)));
         if(open){const sub=element('div',undefined,'tree-children');for(const kid of kids)sub.append(treeNode(kid,entry));box.append(sub);}
@@ -3127,7 +3150,7 @@
     //   id=opc-pane@openOpenCode,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop entry point for an OpenCode conversation: a sidebar row click, a subagent call's child link or the editor's browse-opencode notice (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following. A genuine root Manager is GET-validated by that full sid and auto-targets its parent editor; any other session stays view-only, never a glance, a Send or an Inspect. A 📦 History row opens read-only as its historySession, never validated. The phone's sidebar-only page never opens one here.,
+    //   comment=The desktop entry point for an OpenCode conversation: a sidebar conversation icon, a subagent call's child link or the editor's browse-opencode notice (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following. A genuine root Manager is GET-validated by that full sid and auto-targets its parent editor; any other session stays view-only, never a glance, a Send or an Inspect. A 📦 History row opens read-only as its historySession, never validated. The phone's sidebar-only page never opens one here.,
     // ]
     async function openOpenCode(rowOrId) {
       if(sidebarOnly)return;
@@ -4514,7 +4537,10 @@
       const parent=state.childParent,signature=JSON.stringify(state.children.map(row=>{const f=factsParts(row.turnFacts);
         return [row.sessionRef,row.title,activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy',f?f.models:null,f?f.levels:null,row.turnFacts?.firstAt ?? null,row.turnFacts?.lastAt ?? null];}));
       if(signature===state.childSignature) {
-        for(let i=0;i<state.children.length;i++)list.children[i]?.setAttribute('aria-pressed',String(isSelected(state.children[i])));
+        for(let i=0;i<state.children.length;i++) {
+          const node=list.children[i],selected=String(isSelected(state.children[i]));node?.setAttribute('aria-pressed',selected);
+          for(const chip of node?.children || [])if(chip.className==='session-conversation')chip.setAttribute('aria-pressed',selected);
+        }
         if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
         return;
       }
@@ -4680,7 +4706,6 @@
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
-      if($('sessions-expand'))$('sessions-expand').onclick=()=>setAllPrograms(true);
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       sideDivider();
       $('sessions-role').onchange=inventory;

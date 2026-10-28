@@ -102,10 +102,25 @@ test('U7.1 CSS/markup: the sidebar alone wheel-scrolls; program boxes, ribbons a
   assert.doesNotMatch(html.replace(viewFrame,'').replace(/<section id="claude-new-manager-row"[\s\S]*?<\/section>/,''),/<(?:iframe|textarea)|style=["'][^"']*overflow/);
   assert.doesNotMatch(source.slice(source.indexOf('function treeNode('),source.indexOf('const selectedIn=')),/\.style|scrollTop|addEventListener[^\n]*wheel/,'program rendering creates no inline scroller or wheel handler');
 });
-test('U7.3 markup: collapse-all describes home sections and the Running now exception without changing either glyph',()=>{
+test('U7.3 markup: collapse/refresh remain and desktop expand-everything is gone',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
   assert.match(html,/<button id="sessions-collapse" class="icon" data-next="collapse" title="Close every program and freestanding tree \(what is inside them stays as it was\) and fold the home sections; Running now stays open\. Click again for only what is running" aria-label="Collapse programs and home sections">⊟<\/button>/);
-  assert.match(html,/<button id="sessions-expand" class="icon" title="Expand every program and the sessions under it" aria-label="Expand all programs">⊞<\/button>/);
+  assert.doesNotMatch(html,/id="sessions-expand"/);assert.doesNotMatch(source,/\$\('sessions-expand'\)/);
+  assert.match(html,/<button id="sessions-refresh"/);
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  assert.match(css,/body:not\(\.phone-programs\) #sessions-list > \.session-group > h3 \{ cursor:pointer; \}/);
+});
+test('desktop sidebar: Claude Manager row clicks do nothing without children; its icon follows the existing target-validation handshake',async()=>{
+  const manager={...session,sessionRef:'manager-row',uuid:'11111111-1111-4111-8111-111111111111',source:'host',role:'manager',executionId:'cc-manager',generation:1,
+    title:'Manager-Session-240',sessionLabel:'Manager-Session-240',state:'ready',lifecycle:'live',targetRef:'manager-target',capabilities:{nativeInput:true}};
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[manager],hasMore:false,status:'complete'}):page([],{sessionRef:manager.sessionRef}));
+  const find=(node,cls)=>{if(node.className===cls)return node;for(const child of node.children){const found=find(child,cls);if(found)return found;}};
+  await f.api.list();const row=find(f.el('sessions-pinned'),'session-item') || find(f.el('sessions-list'),'session-item');
+  const open=find(row,'session-open');assert.equal(open.getAttribute('aria-expanded'),null);
+  open.onclick();assert.equal(f.api.state.session,null);assert.equal(f.messages.length,0);
+  find(row,'session-conversation').onclick();await f.flush();
+  assert.equal(f.api.state.session.uuid,manager.uuid);assert.ok(f.messages.some(m=>m.type==='hello'),'same validated parent-editor targeting seam as before');
+  assert.ok(f.requests.every(([,options])=>!options?.method || options.method==='GET'),'selection sends no mutation');
 });
 test('U9.CSS: root meters keep fixed right-aligned cells, continuous fill and age colours; the original program styles remain exact',()=>{
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');

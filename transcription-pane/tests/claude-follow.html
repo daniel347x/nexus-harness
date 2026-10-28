@@ -50,10 +50,10 @@
     const until=async(cond,max=1500)=>{for(let t=0;t<max && !cond();t+=50)await sleep(50);await sleep(60);};
     const grow=async(ref,text)=>{const key='r'+n;w.fixture.events[ref].push(w.fixture.event(n++,text));api.state.nextPoll=0;await until(()=>api.state.rows.has(key));};
     // A row by list position, or by its session name: the selected root Manager is pinned above the list
-    // (#sessions-pinned), so list positions shift once one is open.
+    // (#sessions-pinned), so list positions shift once one is open. Its ▤ icon opens the conversation.
     const open=async which=>{const rows=[...d.querySelectorAll('#sessions-list .session-open')];
       const row=typeof which==='number'?rows[which]:rows.find(r=>r.querySelector('.name-text')?.textContent===which);
-      row.click();await until(()=>api.state.session && !api.state.loading && api.state.order.length>0);};
+      row.closest('.session-item').querySelector('.session-conversation').click();await until(()=>api.state.session && !api.state.loading && api.state.order.length>0);};
 
     await load();
     check('production initializes without errors',w.fixture.errors.length===0);

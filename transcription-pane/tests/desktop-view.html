@@ -185,10 +185,11 @@
       .replace('</body>',()=>`<script>${safe(mock('sessions'))}<\/script><script>${safe(viewDouble)}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script><script>${safe(linksJS)}<\/script></body>`);
     inner.srcdoc=markup;await new Promise(r=>inner.onload=r);await sleep(80);
     const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api;
-    // A session's row: in the list, or pinned above it (the selected Manager).
+    // A session's row: in the list, or pinned above it (the selected Manager). Its ▤ opens the conversation.
     const rowOpen=text=>[...hd.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')].find(b=>b.textContent.includes(text));
+    const openRow=text=>rowOpen(text).closest('.session-item').querySelector('.session-conversation').click();
     await until(()=>rowOpen('Manager-Session-185'),'the Manager row');
-    rowOpen('Manager-Session-185').click();
+    openRow('Manager-Session-185');
     await until(()=>he('history-events').querySelectorAll('article.history-event').length===40,'the conversation tail');
     const box=n=>n.getBoundingClientRect(),inside=(a,b)=>a.top>=b.top-1&&a.bottom<=b.bottom+1&&a.left>=b.left-1&&a.right<=b.right+1;
     check('Claude mode at 1400 px: the conversation column starts on 💬 Conversation, View not loaded; the switch sits above the conversation',
@@ -283,7 +284,8 @@
     await until(()=>hd.querySelector('#sessions-list')?.textContent.includes('[ap:SOCKQW]'),'the quick worker row');
     const qwRow=[...hd.querySelectorAll('#sessions-list .session-open')].find(b=>b.textContent.includes('[ap:SOCKQW]'));
     qwRow.scrollIntoView({block:'center'});await sleep(20);
-    press(hw,at(hd,qwRow,'[ap:SOCKQW]'));
+    // The fourth row action leaves less name room: hit the handle's visible start, not its clipped midpoint.
+    press(hw,at(hd,qwRow,'[ap:'));
     await until(()=>hist.root()?.handle==='[ap:SOCKQW]'&&hist.root().kind==='socket'&&!view.state.busy,'the socket root');
     check('a session row\'s socket in the sidebar: View comes forward, a Programs root with that session active (⌂ [ap:SOCKQW] · Quick worker); the conversation untouched',
       he('history').dataset.pane==='view'&&hist.root().from==='programs'&&hist.root().active===qw.executionId&&
@@ -307,8 +309,8 @@
     press(gw,at(gd,g('doc'),'[ap:LINKA1]'));
     await until(()=>hist.state.entries.length===2&&!view.state.busy,'entry 2');
     check('a handle in View\'s document adds an entry (kept in the desktop\'s store)',hist.state.cursor===1&&JSON.parse(fx.viewStore.get('pane_view_history_v1:desktop')).entries.length===2);
-    rowOpen('Manager-Session-185').click();await sleep(30);
-    check('opening a session from the sidebar (its row) brings 💬 forward',he('history').dataset.pane==='conversation'&&he('desktop-view').hidden);
+    openRow('Manager-Session-185');await sleep(30);
+    check('opening a session from the sidebar (its ▤ icon) brings 💬 forward',he('history').dataset.pane==='conversation'&&he('desktop-view').hidden);
     // ---- the editor around: a handle in the inspector, and the header's 📄 View
     w.opcOpenInView('[ap:INSP01]',{node:el('inspector-output')});
     await until(()=>hist.root()?.handle==='[ap:INSP01]'&&!view.state.busy,'the inspector root');

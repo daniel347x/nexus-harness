@@ -202,14 +202,16 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .tele-key b { color:var(--text); font-weight:600; } .tele-key code { font-family:var(--mono); font-size:.95em; overflow-wrap:anywhere; }
 #sessions-list h3 { margin:10px 2px 3px; font-size:var(--fs-micro); font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--side-group); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #sessions-list > .session-group > h3 { font-size:var(--section-heading-fs); font-weight:650; color:var(--section-heading-color); }
+body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer; }
 #sessions-list > .session-group > h3 > .section-toggle { font-size:var(--section-heading-toggle-fs); color:var(--section-heading-color); opacity:1; }
-/* One row: the open button spans the row, reserving its controls (✎ ⧉ 💬) beside the name and metadata
+/* One row: the row button spans the row, reserving its controls (✎ ⧉ 💬 ▤) beside the name and metadata
    only; the controls occupy the final column over those two lines. Everything else (waits, children, glances) spans the row's
    full width in the rows below. */
 .session-item { position:relative; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; border-left:2px solid transparent; border-radius:4px; margin:1px 0; --row-action-count:0; --row-read-space:0px; }
 .session-item:has(> .session-actions > :nth-child(1)) { --row-action-count:1; }
 .session-item:has(> .session-actions > :nth-child(2)) { --row-action-count:2; }
 .session-item:has(> .session-actions > :nth-child(3)) { --row-action-count:3; }
+.session-item:has(> .session-actions > :nth-child(4)) { --row-action-count:4; }
 .session-item:hover { background:var(--side-item-hover); }
 .session-item.selected { background:var(--side-item-selected); border-left-color:var(--side-selected-border); }
 /* Text starts at --row-gutter: the row's 2px selection border sits inside that figure, and the gutter is
@@ -225,17 +227,18 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
    children or glances below), each control a full-height fixed-width target; its width never changes. */
 .session-item > .session-actions { grid-column:2; grid-row:1; display:flex; align-items:stretch; align-self:start; padding-right:3px;
   height:calc(1.45 * var(--side-fs) + 1.35 * var(--side-meta-fs) + 2 * var(--row-open-pad)); }
-.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip) { position:static; display:flex; flex:none; align-items:center; justify-content:center;
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation) { position:static; display:flex; flex:none; align-items:center; justify-content:center;
   width:var(--row-action-w); height:100%; padding:0; text-align:center; font-size:var(--row-action-fs); line-height:1; border-radius:4px; cursor:pointer; user-select:none; }
 .session-actions > :is(.session-rename,.session-copy) { color:var(--side-meta); }
-/* ✎ ⧉ 💬 left to right, whatever order the row appended them in. */
+/* ✎ ⧉ 💬 ▤ left to right, whatever order the row appended them in. */
 .session-actions > .session-rename { order:0; }
 .session-actions > .session-copy { order:1; }
 .session-actions > :is(.session-glance-chip,.oc-glance-chip) { order:2; }
-.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip):hover { color:var(--text); background:var(--surface-3); }
-.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip):focus-visible,
+.session-actions > .session-conversation { order:3; color:var(--link); }
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation):hover { color:var(--text); background:var(--surface-3); }
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation):focus-visible,
 .session-actions > :is(.session-glance-chip,.oc-glance-chip)[aria-expanded=true] { background:var(--surface-3); }
-/* 💬 stays visible; ✎ and ⧉ appear on hover or on the selected row, as they always have. */
+/* 💬 and ▤ stay visible; ✎ and ⧉ retain their hover/focus behavior. */
 .session-actions > :is(.session-glance-chip,.oc-glance-chip) { opacity:.55; }
 .session-actions > :is(.session-glance-chip,.oc-glance-chip):hover,
 .session-actions > :is(.session-glance-chip,.oc-glance-chip):focus-visible,
@@ -301,7 +304,7 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .section-active[aria-pressed=true] { color:var(--text-2); opacity:1; }
 .conductor-fold { padding:1px 6px; font-size:var(--fs-micro); color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .oc-unavailable { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--error-text); opacity:.85; }
-/* a session row's inline glance, either backend (never the conversation view); on the desktop its 💬 chip opens it, the row opens the conversation */
+/* A session row's inline glance, either backend: 💬 opens it, never the conversation view. */
 .session-item.glancing { background:var(--side-item-hover); }
 .oc-glance,.claude-glance { margin:0 4px 5px var(--row-gutter); padding:4px 6px; border:1px solid var(--glance-border); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-micro); color:var(--text-2); }
 .glance-head { color:var(--side-meta); margin-bottom:3px; overflow-wrap:anywhere; }
@@ -418,6 +421,10 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .child-list > button { display:block; width:100%; text-align:left; margin:1px 0; padding:3px 6px; background:transparent; border:0; border-radius:3px; font-size:12px; color:var(--side-child-label); overflow-wrap:anywhere; }
 .child-list > button:hover { background:var(--side-item-hover); }
 .child-list > button[aria-pressed=true] { background:var(--side-item-selected); color:var(--text); }
+/* Desktop native child rows have no subtree: their icon alone opens the conversation. */
+.child-list > button:has(> .session-conversation) { position:relative; padding-right:34px; }
+.child-list > button > .session-conversation { position:absolute; right:3px; top:0; bottom:0; width:28px; display:flex; align-items:center; justify-content:center; color:var(--link); cursor:pointer; border-radius:4px; }
+.child-list > button > .session-conversation:hover,.child-list > button > .session-conversation:focus-visible { background:var(--surface-3); color:var(--text); }
 /* the entry whose conversation is on screen: a thin rectangle on top of its existing look */
 .session-item.selected > .session-open,.child-list > button[aria-pressed=true] { outline:1px solid var(--side-selected-outline); outline-offset:-1px; }
 .session-children .child-title { font-weight:600; }

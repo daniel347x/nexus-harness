@@ -118,7 +118,8 @@ test('native children appear live under their parent; child clicks/polls/Inspect
   const label=f.el('subagents-list').children[0].children;assert.equal(label[0].textContent,'fixture task');assert.equal(label[0].className,'child-title');assert.equal(label[1].textContent,'manager-quick');assert.equal(label[1].className,'child-sub'); // Dan: what it is doing leads, the agent name sits dim below
   assert.match(f.el('subagents-list').children[0].title,/Manager-Session-181 ▸ manager-quick/);
   assert.equal(f.api.state.session,parent);assert.equal(f.api.state.target,'target');
-  await f.el('subagents-list').children[0].onclick();await f.flush();
+  assert.equal(f.el('subagents-list').children[0].onclick,undefined,'the native child row itself never opens a conversation');
+  find(f.el('subagents-list').children[0],'session-conversation')[0].onclick();await f.flush();
   assert.equal(f.api.state.session.sessionRef,'child');assert.equal(f.api.state.target,null);assert.equal(f.el('history-target').disabled,true);
   assert.equal(f.api.pollDelay(),600);assert.match(f.el('history-events').textContent,/child working.*child thinking|child thinking.*child working/s);
   f.api.state.nextPoll=0;await f.api.poll();assert.match(f.el('history-events').textContent,/child done/);
@@ -155,8 +156,8 @@ test('a native expander requires known children: the watch discovers silently, a
   assert.doesNotMatch(f.el('sessions-list').textContent+f.el('sessions-pinned').textContent,/no subagents/);
   // Real children draw one expander and the live child list; success leaves the status line empty.
   stage='page';f.api.state.childNextPoll=0;await f.api.poll();
-  assert.equal(find(rowOf('Manager-Session-210'),'session-toggle')[0].textContent,'▾');
-  assert.equal(find(rowOf('Manager-Session-210'),'session-toggle')[0].title,'Hide native subagents (1)');
+  assert.equal(find(rowOf('Manager-Session-210'),'session-toggle').length,0);
+  assert.equal(find(rowOf('Manager-Session-210'),'session-open')[0].getAttribute('aria-expanded'),'true');
   assert.match(f.el('subagents-list').textContent,/exp-a/);assert.equal(f.el('subagents-status').textContent,'');
   assert.equal(f.el('subagents-more').hidden,false);assert.equal(f.el('subagents-refresh').hidden,true);
   const controlBox=f.el('subagents-more').parentNode;
@@ -175,6 +176,10 @@ test('a native expander requires known children: the watch discovers silently, a
   assert.equal(f.el('subagents-status').dataset.error,'true');
   assert.equal(f.el('subagents-block').hidden,false);assert.match(f.el('subagents-list').textContent,/exp-b/);
   assert.equal(f.el('subagents-refresh').hidden,false);
+  find(rowOf('Manager-Session-210'),'session-open')[0].onclick();
+  assert.equal(f.el('subagents-block').hidden,true,'a discovery error cannot force collapsed children open');
+  find(rowOf('Manager-Session-210'),'session-open')[0].onclick();
+  assert.equal(f.el('subagents-block').hidden,false,'the same row click reopens retained children and their error');
   // A visible non-watched capable row is discovered once through the optional queue, then draws its expander.
   const peekable={...host,sessionRef:'peek-row',uuid:U(220),executionId:cc(220),role:'worker',displayRole:'quick-worker',
     capabilities:{nativeInput:false,subagents:true},title:'peek row',cwd:'/r/quick-worker'};
@@ -183,7 +188,7 @@ test('a native expander requires known children: the watch discovers silently, a
   assert.ok(f.api.state.detailWanted.has('children:'+f.api.identityOf(peekable)));
   f.api.detailFlush();await f.flush();await f.flush();
   assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/subagents')&&url.includes('sessionRef=peek-row')).length,1);
-  assert.equal(find(rowOf('peek row'),'session-toggle').length,1);assert.equal(find(rowOf('peek row'),'session-toggle')[0].textContent,'▸');
+  assert.equal(find(rowOf('peek row'),'session-toggle').length,0);assert.equal(find(rowOf('peek row'),'session-open')[0].getAttribute('aria-expanded'),'false');
   f.api.inventory();f.api.detailFlush();await f.flush();
   assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/subagents')&&url.includes('sessionRef=peek-row')).length,1,'a cached row is never re-read');
   assert.equal(f.messages.length,0);
@@ -615,7 +620,7 @@ test('a pane-server restart (every handle re-issued) never lists the watched par
   assert.equal(count(),1,'still once after the restart');
   // Dan opens the parent's subagent toggle (re-issued handle): the children must not also stay
   // in a detached "subagents of the selected session" block.
-  const toggle=()=>{const found=[];const walk=n=>{if(n.className==='session-toggle')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-pinned'));walk(f.el('sessions-list'));return found[0];};
+  const toggle=()=>sidebarItems(f).map(n=>find(n,'session-open')[0]).find(n=>n.getAttribute('aria-expanded')!==undefined);
   const seen=[];
   for(const _ of [1,2]){toggle().onclick();await f.flush();await f.flush();seen.push(count());}
   assert.ok(seen.every(n=>n<=1),'never twice (nested AND in a detached block): '+seen);
@@ -691,12 +696,13 @@ test('every row keeps its controls in one .session-actions band and every row ha
     await f.api.list();await f.api.ocList();
     const rows=[...find(f.el('sessions-pinned'),'session-item'),...find(f.el('sessions-list'),'session-item')];
     assert.equal(rows.length,3,sidebarOnly?'phone: manager pin, worker leaf and the OC row':'desktop: manager pin, worker leaf and the OC row');
-    const direct=row=>row.children.filter(n=>['session-copy','session-rename','session-glance-chip','oc-glance-chip'].includes(n.className));
+    const direct=row=>row.children.filter(n=>['session-copy','session-rename','session-glance-chip','oc-glance-chip','session-conversation'].includes(n.className));
     for(const row of rows){
       const actions=row.children.find(n=>n.className==='session-actions');
       assert.ok(actions,'every row owns one action band');
       assert.equal(direct(row).length,0,'no control is a direct child icon any more');
       assert.equal(find(actions,'session-copy').length,1);
+      assert.equal(find(actions,'session-conversation').length,sidebarOnly?0:1);
       const glance=find(actions,'session-glance-chip').length+find(actions,'oc-glance-chip').length;
       assert.equal(glance,1,'every row has its own glance chip');
       assert.equal(find(actions,'session-rename').length,(sidebarOnly||String(row.className).split(' ').includes('oc-item'))?0:1);
@@ -1006,7 +1012,7 @@ test('expanders: a program closes once it has ended, a click persists the choice
   assert.equal(program.children.length,1,'ended program: closed by default');assert.equal(sidebarItems(f).length,0);
   program.children[0].onclick({stopPropagation(){}});program=find(f.el('sessions-list'),'program')[0];
   assert.equal(sidebarItems(f).length,2);assert.equal(f.api.state.lineageOpen.get('p:AAAAAA'),true);
-  const toggle=find(program,'tree-toggle')[1];toggle.onclick({stopPropagation(){}});assert.equal(sidebarItems(f).length,1);  // the Conductor folds its seat
+  const toggle=find(program,'session-open')[0];toggle.onclick({stopPropagation(){}});assert.equal(sidebarItems(f).length,1);  // the Conductor folds its seat
   f.api.state.lineageOpen.set('p:AAAAAA',false);f.api.inventory();assert.equal(sidebarItems(f).length,0);
   await f.api.browse(s);assert.equal(f.api.state.lineageOpen.get('p:AAAAAA'),true);assert.equal(f.api.state.lineageOpen.get('s:'+c.executionId),true);
   assert.equal(sidebarItems(f).filter(n=>n.classList.contains('selected')).length,1,'the selected seat is on screen');
@@ -1021,7 +1027,7 @@ test('the role filter flattens programs into one list with a breadcrumb under ea
   f.el('sessions-role').value='lead-seat';f.el('sessions-role').onchange();
   assert.equal(sidebarItems(f).length,1);assert.match(find(f.el('sessions-list'),'session-crumb')[0].textContent,/^\[ap:BBBBBB\] ▸ -001 ▸$/);
 });
-// U2: on the desktop the row itself opens the OpenCode conversation; its 💬 chip alone is the glance.
+// Desktop conversation selection and the inline glance are independent actions.
 test('an OpenCode row\'s 💬 chip opens a glance under it and never touches the conversation view; its id has a copy button',async()=>{
   const c=cond(1,'CCCCCC',1),oc=ocRow('glance1',{program:'CCCCCC',kind:'seat',quick:true,conductorN:1,busy:true,title:'[ap:CCCCCC]-001 ▸ ⚡ quick worker · ask'});
   const glance={schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,title:oc.title,busy:true,outcome:null,model:oc.model,agent:'quick-ds41-flash',cost:0.01,
@@ -1199,7 +1205,7 @@ test('one definition of active: a turn open or waiting (turn closed, a backgroun
   // Collapse all: every program and home section closes, Running now and outlines stay.
   f.el('sessions-collapse').onclick();
   assert.equal(find(f.el('sessions-list'),'tree-children').length,0);assert.equal(find(f.el('sessions-list'),'program').filter(p=>p.classList.contains('active-program')).length,2);
-  f.el('sessions-expand').onclick();
+  f.api.setAllPrograms(true);
   assert.equal(find(f.el('sessions-list'),'program').filter(p=>p.children.length>1).length,2,'only Running now is open; home sections remain collapsed');
   assert.equal(f.api.state.lineageOpen.get('p:AAAAAA'),true,'expand still opens the idle program behind its collapsed home section');
   // The role filter flattens: rows of an active program keep the outline.
@@ -1621,7 +1627,7 @@ test('U9.B3: age comes from the first turn in Eastern calendar days, with midnig
 test('U9.A1: Claude hover starts with two turn lines and retains every old non-time detail from line three',async()=>{
   const row={...host,turnFacts:u9Facts(at('2026-10-15T23:02:00Z'),at('2026-10-16T01:48:00Z'))};
   const f=fixture(sessionsOf(row));f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();
-  assert.deepEqual(sidebarItems(f)[0].children[0].title.split('\n'),['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET','Manager','UUID native-uuid','fixture','Manager · role from the host registry']);
+  assert.deepEqual(sidebarItems(f)[0].children[0].title.split('\n'),['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET','Manager','UUID native-uuid','fixture','Manager · role from the host registry','Click to open or close its immediate children (no action if it has none). ▤ opens the conversation; 💬 opens a glance.']);
 });
 test('U9.A2: native-subagent hover puts two turn lines before its full title, recorded-model text and native warning',async()=>{
   for(const facts of [u9Facts(at('2026-10-15T23:02:00Z'),at('2026-10-16T01:48:00Z')),undefined]) {
@@ -1636,7 +1642,7 @@ test('U9.A3: lazy OpenCode hover has two leading lines before, after and across 
   const c=cond(300,'U9HOOC',1),oc=ocRow('u9hover',{program:'U9HOOC',kind:'seat',conductorN:1,agent:'quick-worker',updatedAt:2000,idleAt:2100});
   const f=fixture(sessionsOf(c),{opencode:url=>url.includes('/turns?')?{schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,firstAt:at('2026-10-15T23:02:00Z'),lastAt:at('2026-10-16T01:48:00Z')}:ocEnv([oc])});
   f.setNow(Date.parse('2026-10-17T16:00:00Z'));f.api.state.lineageOpen.set('p:U9HOOC',true);await f.api.list();await f.api.ocList();
-  const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0],tail=[oc.title,oc.id,'OpenCode · quick-worker · '+oc.model,'Click to read its whole conversation here (view only); 💬 opens a quick glance under this row.'];
+  const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0],tail=[oc.title,oc.id,'OpenCode · quick-worker · '+oc.model,'Click to open or close its immediate children (no action if it has none). ▤ opens its conversation (view only); 💬 opens a quick glance under this row.'];
   assert.deepEqual(button().title.split('\n'),['first turn: unknown (turn times still being read)','last turn: unknown (turn times still being read)',...tail]);
    assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,0);await f.flush();await f.flush();button().onfocus();await f.flush();await f.flush();
   const expected=['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET',...tail];assert.deepEqual(button().title.split('\n'),expected);
@@ -1792,7 +1798,7 @@ test('T1.1: a busy helper rolls up through its lead and Conductor only when thei
   assert.equal(sidebarItems(f).length,0);
   head().onclick({stopPropagation(){}});
   const conductorNode=program().children[1].children[0];
-  conductorNode.children[0].onclick({stopPropagation(){}});
+  find(conductorNode,'session-open')[0].onclick({stopPropagation(){}});
   assert.equal(find(head(),'rollup-badge').length,0);
   const row=sidebarItems(f)[0],badge=find(row,'rollup-badge')[0];
   assert.equal(badge?.textContent,'1 busy');assert.equal(badge.parentNode.className,'session-name');
@@ -1841,7 +1847,7 @@ test('T1.4: a non-watched Manager counts and spins its own native subagents from
   const row=()=>sidebarItems(f).find(n=>n.textContent.includes('Manager-Session-131'));
   assert.equal(find(row(),'rollup-badge')[0]?.textContent,'1 busy');
   assert.equal(row().classList.contains('active'),false);
-  find(row(),'session-toggle')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
+  find(row(),'session-open')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
   const button=find(row(),'child-list')[0].children[0];
   assert.equal(button.classList.contains('active'),true);assert.match(button.title,/ · running now$/);
   assert.equal(find(row(),'rollup-badge').length,0,'expanded native list is no longer hidden');
@@ -1881,7 +1887,7 @@ test('U1 map entries have the stable keys and shape, count native agents once, a
   assert.deepEqual(plain(map.get(key+'a1')),entry('busy'));assert.deepEqual(plain(map.get(key+'a2')),entry('busy'));
   assert.deepEqual(plain(map.get(key+'quiet')),entry('quiet'));assert.equal(map.has(key+'bash'),false);
   const leadRow=()=>sidebarItems(f).find(n=>find(n,'name-text')[0]?.textContent==='native lead');
-  assert.equal(find(leadRow(),'rollup-badge')[0].textContent,'2 busy','expanded tree still badges a hidden native list');
+  assert.equal(find(leadRow(),'rollup-badge').length,0,'desktop expansion shows both immediate launch children and native subagents');
   f.api.state.lineageOpen.set('s:'+lead.executionId,false);f.api.inventory();
   assert.equal(find(leadRow(),'rollup-badge')[0].textContent,'3 busy','combines disjoint tree and native hidden parts, never self');
   for(const row of f.api.state.inventory)row.liveState={primary_turn_open:false,background_tasks:{}};
@@ -2220,7 +2226,7 @@ test('T3.2: quiet numbered Conductor runs fold on the first complete render, spl
   assert.equal(find(programOf(f,core),'conductor-fold').length,1);
   assert.equal(f.api.state.activity.get('s:'+cs[9].executionId).own,'waiting','waiting splits runs just like busy');
 });
-test('T3.3: program minimal closes folds; program and global expand open them; global collapse preserves child and fold choices',async()=>{
+test('T3.3: program minimal closes folds; program and setAllPrograms open them; global collapse preserves child and fold choices',async()=>{
   const core='U3ALLS',cs=[1,2,3].map(n=>cond(450+n,core,n,quietLive));cs[2].liveState={primary_turn_open:true};
   const f=fixture(sessionsOf(...cs));await f.api.list();const key='fold:s:'+cs[0].executionId;
   assert.ok(find(programOf(f,core),'conductor-fold')[0]);find(programOf(f,core),'conductor-fold')[0].onclick();
@@ -2229,7 +2235,7 @@ test('T3.3: program minimal closes folds; program and global expand open them; g
   assert.equal(programFold(f,core).textContent,'⊞');programFold(f,core).onclick();
   assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(sidebarItems(f).length,3);
   f.el('sessions-collapse').onclick();assert.equal(f.api.state.lineageOpen.get('p:'+core),false);assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(sidebarItems(f).length,0);
-  f.api.state.lineageOpen.set(key,false);f.el('sessions-expand').onclick();
+  f.api.state.lineageOpen.set(key,false);f.api.setAllPrograms(true);
   assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(find(programOf(f,core),'conductor-fold')[0].textContent,'▾');assert.equal(sidebarItems(f).length,3);
 });
 test('T3.4: a quiet Conductor containing the selected session or its selected native child never folds',async()=>{
@@ -2258,7 +2264,7 @@ test('T3.5: active only admits active programs and stubs, keeps them after quiet
   b.conductors.forEach((c,i)=>assert.equal(overlay.open.get('s:'+c.executionId),i===1));b.leads.forEach((lead,i)=>assert.equal(overlay.open.get('s:'+lead.executionId),i===1));
   ownState(f,b.helpers[1]);f.api.inventory();assert.equal(find(programOf(f,'U3ACTB'),'conductor-fold').length,1,'quiet runs fold even inside a retained entry');
   find(programOf(f,'U3ACTB'),'conductor-fold')[0].onclick();assert.ok(treeOf(f,b.helpers[1]),'opening its quiet run preserves the seeded minimal path');
-  treeOf(f,b.conductors[0]).children[0].onclick();assert.equal(overlay.open.get('s:'+b.conductors[0].executionId),true);assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);
+  find(treeOf(f,b.conductors[0]),'session-open')[0].onclick();assert.equal(overlay.open.get('s:'+b.conductors[0].executionId),true);assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);
   sectionControl(f,'Full programs','section-active').onclick();assert.equal(f.api.state.activeOnly.has('programs:full'),false);assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);
   assert.equal(programOf(f,'U3ACTB').children[0].getAttribute('aria-expanded'),'true');
   assert.equal(f.api.state.lineageOpen.get('s:'+b.conductors[0].executionId),true,'Dan\'s saved expander is exactly restored');
@@ -2301,7 +2307,7 @@ test('U3 reveal and global controls route active-only trees through the overlay,
   programFold(f,core).onclick();const saved=JSON.stringify([...f.api.state.lineageOpen]),writes=storage.writes.length;
   await f.api.browse(leads[1]);assert.equal(f.api.state.blocked,false);assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);assert.equal(storage.writes.length,writes);
   assert.equal(f.api.state.activeOnly.get('programs:quick').open.get('p:'+core),true);assert.ok(sidebarItems(f).some(n=>n.classList.contains('selected')));
-  f.el('sessions-expand').onclick();f.el('sessions-collapse').onclick();assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);assert.deepEqual(storage.writes.slice(writes).map(([key])=>key),['pane_sidebar_sections'],'only the new section collapse persists; overlay expanders never write the saved store');
+  f.api.setAllPrograms(true);f.el('sessions-collapse').onclick();assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);assert.deepEqual(storage.writes.slice(writes).map(([key])=>key),['pane_sidebar_sections'],'only the new section collapse persists; overlay expanders never write the saved store');
   assert.equal(f.api.state.activeOnly.get('programs:quick').open.get('p:'+core),false);assert.equal(f.api.state.expanded.size,0,'no automatic native-list opens');
 });
 test('U3 active-only works on flattened Claude/OC members and root stubs without auto-opening native lists; unnumbered Conductors never fold',async()=>{
@@ -2374,7 +2380,7 @@ test('U7.2: only structural home sections remain in fixed order, with arbitrary 
   assert.equal(find(sidebarGroup(f,'manager-sessions folder · not Managers'),'session-item').length,1);
   f.el('sessions-role').value='worker';f.el('sessions-role').onchange();assert.ok(sidebarGroup(f,'Other'));assert.equal(sidebarItems(f).length,34,'role filtering still covers every standalone worker');
 });
-test('U7.3: collapse-all persists every home section closed, leaves Running now and the pin visible, and expand-all keeps its program-only meaning',async()=>{
+test('U7.3: collapse-all persists every home section closed, leaves Running now and the pin visible, and setAllPrograms keeps its program-only meaning',async()=>{
   const c=cond(780,'U7COMP',1,{...quietLive,liveState:{primary_turn_open:true},lineage:{quickProgram:false}}),q=cond(781,'U7CQUT',1,quietLive);
   const manager={...host,sessionRef:'u7-pin',uuid:U(782),executionId:cc(782),displayRole:'manager',liveState:{primary_turn_open:true}};
   const worker=seat(783,{}, {...quietLive,lineage:undefined}),old={...worker,sessionRef:'u7-old',uuid:U(784),executionId:cc(784),displayRole:'worker',cwd:'/x/manager-sessions'},other={...worker,sessionRef:'u7-other',uuid:U(785),executionId:cc(785),displayRole:'worker',cwd:'/anything/new'};
@@ -2386,7 +2392,7 @@ test('U7.3: collapse-all persists every home section closed, leaves Running now 
   assert.equal(sidebarGroup(f,'Running now').children.length,2,'collapse-all reopens Running now even if it was manually closed');
   assert.equal(programOf(f,'U7COMP').children.length,1,'the old program collapse is preserved');assert.equal(find(f.el('sessions-pinned'),'session-item').length,1);
   const saved=JSON.parse(storage.data.get('pane_sidebar_sections'));assert.deepEqual([...saved.collapsed].sort(),[...f.api.state.sections.collapsed].sort());assert.ok(!saved.collapsed.includes('programs:running'));assert.deepEqual(saved.activeOnly,['programs:full']);
-  f.el('sessions-expand').onclick();assert.ok(homes().every(g=>g.children.length===1));assert.equal(programOf(f,'U7COMP').children.length,2);
+  f.api.setAllPrograms(true);assert.ok(homes().every(g=>g.children.length===1));assert.equal(programOf(f,'U7COMP').children.length,2);
   assert.equal(JSON.stringify(JSON.parse(storage.data.get('pane_sidebar_sections'))),JSON.stringify(saved),'expand-all does not reopen sections or change active-only');
   const cold=fixture(sessionsOf(...rows),{storage});await cold.api.list();assert.ok(cold.el('sessions-list').children.filter(g=>headingLabel(g.children[0])!=='Running now').every(g=>g.children.length===1));assert.ok(sidebarGroup(cold,'Running now').children.length>1);
   clickNode(sidebarGroup(f,'Full programs').children[0].children.find(n=>!n.className));assert.equal(find(sidebarGroup(f,'Full programs'),'session-stub').length,1,'a header reopens its existing home stub; active-only semantics unchanged');
@@ -2494,7 +2500,7 @@ test('a Manager\'s doorbell on a freestanding quick worker names it, its role, "
   f.api.state.inventory.find(x=>x.executionId===manager.executionId).liveState.background_tasks={bell:u4Task('oc.sh seat wait '+r.lead.executionId)};f.api.inventory();
   assert.equal(bell().title.split('\n')[1],'🔔 waits on Claude lead · Quick worker · no program · socket [ap:SOCKCC] — not blocking: wakes when that session stops');
 });
-test('selecting a freestanding Claude helper opens its lead; collapse-all closes the quick-worker section, expand-all opens its tree nodes only',async()=>{
+test('selecting a freestanding Claude helper opens its lead; collapse-all closes the quick-worker section, setAllPrograms opens its tree nodes only',async()=>{
   const r=forestRows(),f=forestFixture(r);await f.api.list();await f.api.ocList();
   f.api.state.lineageOpen.set('s:'+r.lead.executionId,false);f.api.inventory();
   assert.equal(sidebarItems(f).some(n=>/Claude sweep/.test(n.textContent)),false,'a closed lead hides its helpers');
@@ -2502,9 +2508,32 @@ test('selecting a freestanding Claude helper opens its lead; collapse-all closes
   assert.equal(f.api.state.lineageOpen.get('s:'+r.lead.executionId),true);
   assert.equal(sidebarItems(f).filter(n=>n.classList.contains('selected') && /Claude sweep/.test(n.textContent)).length,1);
   f.el('sessions-collapse').onclick();assert.equal(sidebarGroup(f,QUICK_LABEL).children.length,1,'collapse-all closes the section');
-  f.api.state.lineageOpen.set('s:'+r.ocWorker.id,false);f.el('sessions-expand').onclick();
+  f.api.state.lineageOpen.set('s:'+r.ocWorker.id,false);f.api.setAllPrograms(true);
   assert.equal(f.api.state.lineageOpen.get('s:'+r.ocWorker.id),true,'expand-all opens freestanding tree nodes');
   assert.equal(sidebarGroup(f,QUICK_LABEL).children.length,1,'and never reopens a section');
+});
+test('desktop sidebar: row clicks fold immediate children on both backends, restore inner choices and never browse',async()=>{
+  const r=forestRows(),f=forestFixture(r);await f.api.list();await f.api.ocList();
+  const treeRow=id=>find(f.el('sessions-list'),'tree-node').find(n=>n.children.some(c=>find(c,'session-open')[0]?.dataset.anchor==='s:'+id));
+  const row=id=>treeRow(id).children.find(n=>String(n.className).split(' ').includes('session-item'));
+  const button=id=>find(row(id),'session-open')[0];
+  assert.equal(find(f.el('sessions-list'),'tree-toggle').length,0,'desktop session trees have no separate chevrons');
+  const reads=f.requests.length,ocReads=f.ocRequests.length;
+  for(const id of [r.lead.executionId,r.ocWorker.id]){
+    assert.equal(button(id).getAttribute('aria-expanded'),'true');
+    clickNode(find(row(id),'name-text')[0]);
+    assert.equal(button(id).getAttribute('aria-expanded'),'false');assert.equal(treeRow(id).children.length,1);
+    clickNode(button(id));assert.equal(button(id).getAttribute('aria-expanded'),'true');assert.equal(treeRow(id).children.length,2);
+    assert.equal(f.api.state.session,null);
+  }
+  assert.equal(f.requests.length,reads);assert.equal(f.ocRequests.length,ocReads);assert.equal(f.messages.length,0);
+  // A Claude launch node can also have native children: the same row click folds both immediate sets.
+  const native={...host,source:'native',role:'subagent',sessionRef:'desktop-native',parentUuid:r.lead.uuid,agentId:'a1',title:'native helper'};
+  f.api.state.childCache.set(r.lead.sessionRef,{rows:[native]});f.api.inventory();
+  assert.equal(find(row(r.lead.executionId),'child-list').length,1);
+  button(r.lead.executionId).onclick();assert.equal(find(row(r.lead.executionId),'child-list').length,0);
+  button(r.lead.executionId).onclick();assert.equal(find(row(r.lead.executionId),'child-list').length,1);
+  assert.equal(f.api.state.session,null);
 });
 test('home sections follow the role, the working folder only without one: a quick fork in the Manager\'s folder and a Claude quick worker elsewhere sit in Quick workers, a plain worker in Other; OpenCode down says so there',async()=>{
   const fork=fsOc('fsfork1',{kind:'seat',directory:'/r/manager-sessions',title:'Manager-Session-193 ▸ ⚡ quick fork worker · fork job',createdAt:7000});

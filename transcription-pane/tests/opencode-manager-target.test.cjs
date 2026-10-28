@@ -109,8 +109,12 @@ test('a listed root OpenCode Manager GET-validates by its full sid and auto-targ
   const items=[...find(f.el('sessions-pinned'),'oc-item'),...find(f.el('sessions-list'),'oc-item')];
   const managerItem=items.find(item=>/Manager:/.test(item.textContent));
   assert.ok(managerItem,'the root Manager row is listed as a Manager');
-  assert.match(managerItem.children[0].title,/selecting a validated Manager targets Send\/Refine/);
+  assert.match(managerItem.children[0].title,/selects the validated Manager for Send\/Refine/);
   managerItem.children[0].onclick();await f.flush();
+  assert.equal(f.api.state.session,null,'a childless Manager row click neither browses nor targets');
+  assert.ok(!f.requests.some(r=>r.url.startsWith('/api/opencode/manager?')),'row clicks never start target validation');
+  assert.equal(f.messages.length,0);
+  find(managerItem,'session-conversation')[0].onclick();await f.flush();
   const session=f.api.state.session;
   assert.equal(session.id,SID);assert.equal(session.managerClaim,'row');
   assert.equal(session.manager.target.sessionId,SID);assert.equal(session.manager.target.witness,WITNESS);
@@ -135,7 +139,8 @@ test('a listed root OpenCode Manager GET-validates by its full sid and auto-targ
   const before={targets:f.messages.filter(m=>m.type==='target').length,hello:helloOf(f).requestId};
   const workerItem=find(f.el('sessions-list'),'oc-item').find(item=>/quick worker/i.test(item.textContent));
   assert.ok(workerItem);
-  workerItem.children[0].onclick();await f.flush();
+  workerItem.children[0].onclick();await f.flush();assert.equal(f.api.state.session.id,SID,'a childless worker row does not browse');
+  find(workerItem,'session-conversation')[0].onclick();await f.flush();
   assert.equal(f.api.state.session.id,WORKER);assert.equal(f.api.state.session.manager,null);
   assert.equal(f.api.state.targetAction,null);
   assert.match(f.el('history-capabilities').textContent,/an OpenCode conversation is never a Send, Refine or control target/);
@@ -223,14 +228,14 @@ test('clicking any Manager sub-session pins the complete cross-backend family, p
   const names=()=>find(f.el('sessions-pinned'),'session-item').map(item=>find(item,'name-text')[0].textContent);
   const expected=['Manager-Session-226','Manager-Session-226-a','Manager-Session-226-b','Manager-Session-226-c'];
   const clickA=find(f.el('sessions-list'),'oc-item').find(item=>item.textContent.includes(a.title));
-  clickA.children[0].onclick();await f.flush();
+  find(clickA,'session-conversation')[0].onclick();await f.flush();
   assert.deepEqual(names(),expected,'a click on -a brings primary, closed -b and unwindowed -c along');
   assert.equal(find(f.el('sessions-pinned'),'selected').length,1,'only the clicked conversation is selected, never the whole family');
   assert.ok(f.requests.some(r=>r.url.includes('role=Manager')),'closed Claude siblings use the existing unwindowed Manager summary read');
   assert.ok(f.requests.some(r=>r.url==='/api/opencode/programs'),'closed OpenCode siblings use the cached unwindowed inventory');
   assert.doesNotMatch(f.el('sessions-pinned').textContent,/227|mentioned by a worker/,'family names never confer Manager membership');
   const clickC=find(f.el('sessions-pinned'),'oc-item').find(item=>item.textContent.includes(c.title));
-  clickC.children[0].onclick();await f.flush();assert.deepEqual(names(),expected,'clicking a different sub-session never changes family order');
+  find(clickC,'session-conversation')[0].onclick();await f.flush();assert.deepEqual(names(),expected,'clicking a different sub-session never changes family order');
   const reads=f.requests.length;f.api.inventory();f.api.inventory();assert.equal(f.requests.length,reads,'rendering makes no family reads');
   f.api.state.session=primary;f.api.inventory();assert.deepEqual(names(),expected,'a primary click uses exactly the same family');
   // A worker or a child never takes the remembered Manager family away, even through the real browse path.

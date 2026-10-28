@@ -76,12 +76,12 @@
     const big=ocItem('ses_bigsession001'),chip=big.querySelector('.oc-glance-chip'),chipBox=chip.getBoundingClientRect(),rowBox=big.getBoundingClientRect();
     check('every desktop OpenCode row carries its own 💬 chip inside the row',getComputedStyle(chip).position==='absolute'&&chipBox.right<=rowBox.right+1&&chipBox.width>0&&chip.getAttribute('role')==='button');
     // Cold click → usable tail (100 rows mounted, Following on the last pixel).
-    const t0=performance.now();big.querySelector('.session-open').click();
+    const t0=performance.now();big.querySelector('.session-conversation').click();
     await until(()=>api.state.session?.id==='ses_bigsession001' && api.state.order.length===100 && !api.state.loading && gap()<=1,15000);
     const cold=performance.now()-t0;Object.assign(timings,{coldClickToUsableTailMs:Math.round(cold),simulatedServerMs:w.fixture.latency,browserWorkMs:Math.round(cold-w.fixture.latency),
       sessionRows:737,sessionRowBytes:w.fixture.bytes,tailRows:api.state.order.length});
     check('cold click opens the 737-row ~4 MB session at its newest 100 rows, Following on its last pixel, within 5 s',api.state.order.length===100&&rowOf(736)&&gap()<=1&&cold<5000&&w.fixture.bytes>3500000);
-    check('the row click read the conversation, not a glance; no Claude conversation route',w.fixture.requests.some(u=>u.startsWith('/api/opencode/events?id=ses_bigsession001'))&&!w.fixture.requests.some(u=>/^\/api\/opencode\/glance|^\/api\/claude\/(events|subagents|inspect)/.test(u)));
+    check('the conversation icon read the conversation, not a glance; no Claude conversation route',w.fixture.requests.some(u=>u.startsWith('/api/opencode/events?id=ses_bigsession001'))&&!w.fixture.requests.some(u=>/^\/api\/opencode\/glance|^\/api\/claude\/(events|subagents|inspect)/.test(u)));
     check('the selected OpenCode row is outlined by its own id',ocItem('ses_bigsession001').classList.contains('selected')&&getComputedStyle(ocItem('ses_bigsession001').querySelector('.session-open')).outlineStyle==='solid');
     const head=el('oc-header');
     check('the header shows OpenCode, the role and title, the ses_ id with Copy and Open in CodeNomad',!head.hidden&&head.getBoundingClientRect().height>0&&/OpenCode/.test(head.textContent)&&/the count leader/.test(head.textContent)&&
@@ -128,7 +128,7 @@
     frame.style.width='1100px';await sleep(150);
     // Errors stay visible: a session-limit refusal is a stated stop, not an empty view.
     w.fixture.sessions.ses_fixture0001.fail={code:413,status:'session-limit',error:'OpenCode session exceeds 64 MiB; not cropped'};
-    ocItem('ses_fixture0001').querySelector('.session-open').click();await until(()=>api.state.blocked);
+    ocItem('ses_fixture0001').querySelector('.session-conversation').click();await until(()=>api.state.blocked);
     check('a byte-limit refusal is visible in the status and the edge',/exceeds 64 MiB; not cropped/.test(el('history-status').textContent)&&/Not updating/.test(el('history-follow-label').textContent)&&el('history-edge').hidden===false);
     check('all transport mocked, no page errors',w.fixture.errors.length===0);
   }catch(e){results.push({name:e.message,passed:false});}

@@ -96,7 +96,7 @@
     openProgram(dd);
     let seatOpen;await until(()=>seatOpen=[...dd.querySelectorAll('#sessions-list .session-item .session-open')].find(b=>b.textContent.includes('the archived seat')),'archived seat row');
     check('desktop: the archived seat is drawn under its program',!!seatOpen);
-    seatOpen.click();
+    seatOpen.closest('.session-item').querySelector('.session-conversation').click();
     await until(()=>$('history-events').textContent.includes('ARCHIVED_ANSWER'),'archived conversation');
     const bar=$('history-events').querySelector('.tool-bar');
     check('desktop: the archived conversation opens in the same viewer, read-only: 📦 title, archived activity, prompts, answers and the tool preview',

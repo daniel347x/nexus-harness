@@ -238,8 +238,9 @@ Workers, Conductors and unmanaged history remain view-only, including direct hot
 and **never fall through to OpenCode Send** or provider context. All OpenCode
 Send/Refine/inspection behavior in this pane is unchanged.
 
-Native Claude subagents appear nested under their parent session in the same list,
-with a ▸/▾ toggle **only when children are known to exist**, never for the capability alone.
+Native Claude subagents appear nested under their parent session in the same list.
+On desktop, clicking the parent row opens or closes its known children; on the phone the
+native ▸/▾ toggle remains **only when children are known to exist**, never for the capability alone.
 Visible capable rows discover their children once through the optional-detail queue; the
 selected primary session expands and discovers new
 children every three seconds (paused while hidden), each shown as its description
@@ -247,7 +248,7 @@ children every three seconds (paused while hidden), each shown as its descriptio
 turns recorded (dim: `manager-quick · Opus 5.5 · high`; the type's level suffix is dropped only when it is exactly the
 one level recorded; nothing recorded yet: the type alone; the full `Manager-Session-181 ▸ manager-quick · description` on hover);
 expanding another session reads its children once.
-Click one to follow its recorded messages, thinking summaries and tool calls at
+Click a child's **▤** conversation icon on desktop (Read › on the phone) to follow its recorded messages, thinking summaries and tool calls at
 600ms cadence. This is the contained JSONL reader, not another process or viewer;
 native transcripts record completed message blocks, not every streaming token.
 More subagents pages through every discovered child; a later page stays put until
@@ -511,12 +512,16 @@ The **Show** filter covers the whole list. `live`/`sleeping
 sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages
 (Managers and unknown-role history only; a display-only bounded head read of its transcript),
 otherwise its recorded or seat title, otherwise a short UUID; the full UUID is on hover and behind a
-small copy button. **✎ Rename** (on hover and on the selected row) turns the name into an input:
+small copy button (desktop: its ID, name, status/models/times and displayed telemetry; phone: the ID alone). **✎ Rename** (on hover and on the selected row) turns the name into an input:
 Enter or leaving it saves, Escape cancels, an empty name restores the automatic one; it writes the
 same display-only `session-names.json` as New Manager. The role word and metadata share one left edge for Claude
-and OpenCode rows, with the expander in a reserved gutter. The second line is one point larger and a little brighter
-(phone Programs and glare follow). **✎ · ⧉ · 💬** sit side by side at the right, larger targets spanning the first two
+and OpenCode rows, with a common left gutter. The second line is one point larger and a little brighter
+(phone Programs and glare follow). **✎ · ⧉ · 💬 · ▤** sit side by side at the right on desktop, larger targets spanning the first two
 text lines without adding a control-only third line; ✎ remains Claude-only, ⧉ and 💬 are on both backends.
+On desktop **clicking a session row toggles its immediate children**, never its conversation;
+with no children, that click does nothing. There are no per-session chevrons. **▤**, always visible
+beside 💬, opens the conversation and selects that session (a Manager follows the existing Send-target
+validation). **💬** still opens/closes only the inline glance. Phone taps and controls are unchanged.
 A thin outline marks the entry (session or
 subagent) whose conversation is on screen. The host list refreshes ten seconds after its preceding
 scan finishes while visible, and after an observed launch/readiness transition. Claude running/waiting
@@ -596,7 +601,7 @@ not reset age or brighten the name. The pane reads health once per fresh host in
 program or continuation; an older/unavailable health reply disables fading without blocking rows.
 No browser request, timer or cache is added. Activate with a pane-server restart and page reload.
 
-Expanders per program, Conductor and seat are remembered in this browser
+Open/closed choices per program, Conductor and seat are remembered in this browser
 (`pane_lineage_open`, keyed by AP core and session id); a program is open while it runs and closed
 once it has ended, unless Dan chose otherwise; selecting a session opens its ancestors. The **Show**
 filter flattens the programs into one list with a one-line breadcrumb (`[ap:CORE] ▸ -001 ▸ Lead seat
@@ -633,10 +638,10 @@ Map-refresh commands have their own flag. Failed activity reads or observations 
 say **activity unknown**, never idle or an indefinitely spinning old fact. Refresh asks for this fast
 activity read immediately (and repeats a click made during an in-flight read); it need not wait for the
 full inventory refresh. A known-idle OpenCode parent with active children is
-flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟** beside the Show filter is the phone's two-state Collapse / Show running control, its state read from what is drawn open: while any program row or freestanding tree is open, a click closes those top-level rows (inner open states kept) and every home section, keeping **Running now** open; with nothing open, a click opens only what is busy or waiting (each program's fold-to-active rule) and only the sections that draw it. Its tooltip says which comes next. **⊞** still opens programs, tree nodes and quiet-Conductor folds without reopening sections (choices remembered like the expanders). Each program's dim ⊟ / ⊞ folds to the minimal subtree showing everything busy or waiting, or opens everything; quiet runs of two or more numbered Conductors become a thin clickable `Conductors -001 – -008` line, except selected or pointer-held rows, and an open fold keeps its ribbon available to close immediately on click even under the pointer. Clicking anywhere on a section header collapses or expands the group; its independent **active only** control (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
+flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟** beside the Show filter is the phone's two-state Collapse / Show running control, its state read from what is drawn open: while any program row or freestanding tree is open, a click closes those top-level rows (inner open states kept) and every home section, keeping **Running now** open; with nothing open, a click opens only what is busy or waiting (each program's fold-to-active rule) and only the sections that draw it. Its tooltip says which comes next. The global expand-everything button is removed; **⟳ Refresh** stays. Each program's dim ⊟ / ⊞ still folds to the minimal subtree showing everything busy or waiting, or opens everything; quiet runs of two or more numbered Conductors become a thin clickable `Conductors -001 – -008` line, except selected or pointer-held rows, and an open fold keeps its ribbon available to close immediately on click even under the pointer. Clicking anywhere on a section header collapses or expands the group (with a pointer cursor on desktop); its independent **active only** control (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
 same tree, and freestanding ones the quick-worker forest, with an **OpenCode** flag (Claude rows in a tree say **Claude Code**), a busy spinner,
-outcome, model and cost. On the desktop, clicking one opens its **whole conversation** in the same
+outcome, model and cost. On the desktop, its **▤** icon opens its **whole conversation** in the same
 viewer as a Claude session, at its newest rows, Following: prompts, reasoning, each tool call with its
 preview and In/Out sizes, prose and end-of-turn receipts (outcome, the turn's cost, the last step's
 tokens including reasoning); empty or encrypted reasoning is one quiet line, and unusual rows
@@ -2401,7 +2406,7 @@ title did not already show it.
   frame's `opcDesktopView`. A handle in the inspector roots View at the held call's conversation turn, as one in the
   conversation does (`callTurn`: its bar on screen, else the turn remembered at Inspect), else "tapped in the inspector". The header's **📄 View** (a button)
   shows it. Nothing opens a new tab; `handle-links.js` keeps one reused View tab only for a page with no View around it.
-- **Opening a session from the sidebar** (its row, a subagent, a twin, a "waits on" link) brings 💬 forward; **Select in
+- **Opening a session from the sidebar** (its ▤ icon, a subagent's ▤, a twin, a "waits on" link) brings 💬 forward; **Select in
   sidebar** from View's pop-up never does.
 - **OpenCode mode** (CodeNomad's split, no conversation column): View is a sheet over the whole editor page
   (`index.html` `#view-sheet`, the same `glimpse.html` in its own `desktop-view-frame`), with **Close** (or Escape);
@@ -2783,8 +2788,8 @@ it toggles its native subagents (with neither, it opens its glance); a row of ei
 its glance on a small 💬 chip. An open glance's **⤢ Large** (its top right) shows that same glance as a sheet over the whole
 Programs view, in large bright type with every message whole (the inline glance shows a few lines of each) and the tool call's
 preview unclipped, opened at its newest end; it follows the glance's own 15-second reads (and keeps your place if you scrolled
-up), reads nothing itself, and closes with **Close** at the bottom, ✕, Read conversation › or closing the glance. One two-tap button replaces the desktop's ⊟ ⊞ (the same fold as the desktop ⊟, stepped
-by tap count rather than read from what is open): **Collapse** closes every top-level
+up), reads nothing itself, and closes with **Close** at the bottom, ✕, Read conversation › or closing the glance. One two-tap button uses the same fold as the desktop ⊟, stepped
+by tap count rather than read from what is open: **Collapse** closes every top-level
 row (programs, freestanding trees, root rows' subagent lists; inner states kept) and folds the
 home sections, keeping Running now open; **Show running** then opens only what is busy
 or waiting, by the desktop's own per-program fold-to-active rule, applied to every program and
