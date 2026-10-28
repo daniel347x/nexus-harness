@@ -34,6 +34,10 @@
   const RESYNC_WARN_MS = 30000;
   // A history read still unanswered after this long says "Catching up" quietly; the rows on screen stay.
   const SLOW_READ_MS = 4000;
+  // The facade's per-read damage witness (a top-level Boolean on the events page): the host's stored rows for this
+  // execution could not be read, so the viewer shows what the raw log still yields. It is a quiet line of its own
+  // beside the edge's, never a warning, never replacing "Catching up", and never a reason to blank or disable rows.
+  const DAMAGED_ROWS = 'stored rows for this conversation are damaged; showing what the raw log allows';
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
   const bytes = value => new TextEncoder().encode(value).length;
   const id = () => globalThis.crypto?.randomUUID?.() || ('history-' + Date.now() + '-' + Math.random().toString(36).slice(2));
@@ -48,7 +52,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared desktop viewer/sidebar and phone Programs owner: the remembered Manager family stays primary-first while browsing other work, newest-number fallback survives reload, and the desktop ribbon names its conversation beside the pie. Running now and Favorite programs keep their own placements; targeting and optional details stay independent.,
+  //   comment=Shared desktop viewer/sidebar and phone Programs owner: Manager-family and Running now/Favorites placement stay independent of conversation reads, whose last-good rows and quiet per-conversation damage notice never change targeting or controls; the desktop ribbon still names its conversation beside the pie.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -63,7 +67,7 @@
       pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, rowsAhead:null, indexingContinuation:null, firstCursor:null,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null, callTurns:new Map(),
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
-      resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null,
+      resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
@@ -2918,7 +2922,7 @@
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
       state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
-      state.resync=null;state.resyncWarn=null;state.catchingUp=null;
+      state.resync=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
@@ -3132,11 +3136,12 @@
     //   id=opc-pane@historyEdge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The edge line reads loadState only: stopped updating with Reconnect, reconnecting in place, calm first-page/indexing progress, a quiet catching-up note after a slow or failed read (rows stay, clears by itself), older above, real newer loading or behind with its actions, or native history not indexed; metadata-only paging stays hidden.,
+    //   comment=The edge line reads loadState only: stopped updating with Reconnect, reconnecting in place, calm first-page/indexing progress, a quiet catching-up note after a slow or failed read (rows stay, clears by itself), older above, real newer loading or behind with its actions, or native history not indexed; metadata-only paging stays hidden. Beside it, a damaged-rows read adds its own quiet line (stored rows unreadable: showing what the raw log allows) without replacing that line or the rows, and with no warning kind or action.,
     // ]
     function edge() {
       const node=$('history-edge');if(!node)return;
       const last=state.rows.get(state.order.at(-1)),since=last?.time?fullTime(last.time):'';
+      const damaged=state.rowsUnreadable?DAMAGED_ROWS:'';
       let kind='',line='',actions=[];
       switch(loadState()) {
       case 'stale':kind='stale';line='⚠ Not updating'+(since?' since '+since:'')+': '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+
@@ -3159,11 +3164,13 @@
         // Native transcripts still report their own contained-reader limit.
         break;
       }
-      const signature=kind+'|'+line;
+      const signature=kind+'|'+line+'|'+damaged;
       if(node.dataset.signature===signature)return;
-      node.dataset.signature=signature;node.dataset.kind=kind;node.hidden=!kind;
-      const parts=[element('span',line,'edge-text')];
+      node.dataset.signature=signature;node.dataset.kind=kind || (damaged?'notice':'');node.hidden=!(kind || damaged);
+      const parts=kind?[element('span',line,'edge-text')]:[];
       for(const [name,act] of actions){const b=element('button',name,'link edge-action');b.type='button';b.onclick=act;parts.push(b);}
+      // A separate quiet line of its own: the load state above keeps its wording, and the rows keep their place.
+      if(damaged)parts.push(element('span',damaged,'edge-text edge-damaged'));
       node.replaceChildren(...parts);
     }
     // @beacon[
@@ -4178,6 +4185,9 @@
           adopt(data.events,cursor);mode='forward';
         }
         state.epoch=data.fileEpoch;state.leaf=flat?null:data.leafRef;state.target=!flat && state.scope.label==='main'?data.targetRef:null;
+        // This read's own damage witness (true only when the host's rows answer said unreadable): an ordinary page
+        // or an old host clears it, a failed read never touches it, and a conversation switch drops it (reset).
+        state.rowsUnreadable=data.rowsUnreadable===true;
         state.observationError=null;disclosure(data);
         const branches=doc.createDocumentFragment(),choose=element('option','Choose an explicit main leaf','');choose.value='';branches.append(choose);
         for(const b of flat?[]:listField(data.branches,'branches')) {if(!b || !ref(b.leafRef)){warn('branch label');continue;}const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}

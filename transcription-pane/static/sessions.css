@@ -545,6 +545,8 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-edge[hidden] { display:none; }
 #history-edge[data-kind=stale] { background:var(--edge-stale-bg); border:1px solid var(--edge-stale-border); color:var(--edge-stale-text); font-weight:600; }
 #history-edge[data-kind=loading] { color:var(--text-dim); border-style:dotted; }
+#history-edge[data-kind=notice] { border:0; padding:0 10px; color:var(--text-dim); }
+#history-edge .edge-damaged { flex-basis:100%; color:var(--text-dim); font-weight:400; }
 #history-edge .edge-action { font-size:var(--fs-small); }
 
 /* ------------------------------------------------------------------ turns */

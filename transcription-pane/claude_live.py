@@ -294,6 +294,7 @@ class _OperationState(threading.local):
     def __init__(self):
         self.deadline, self.read_depth = None, 0
         self.row_reads, self.rows_failed, self.row_origins = {}, set(), {}
+        self.rows_unreadable = set()
         self.frames, self.host_methods = {}, None
         self.start_check = None
 
@@ -328,6 +329,7 @@ def reader_operation(fn=None, *, lane='history'):
             if depth == 0:
                 self._row_reads, self._rows_failed = {}, set()
                 self._row_origins = {}
+                self._rows_unreadable = set()
                 self._frames, self._host_methods = {}, None
             if previous is None:
                 self._deadline = time.monotonic() + 12
@@ -368,6 +370,7 @@ def reader_operation(fn=None, *, lane='history'):
                     self._row_reads.clear()
                     self._rows_failed.clear()
                     self._row_origins.clear()
+                    self._rows_unreadable.clear()
                     self._frames.clear()
                     self._host_methods = None
                 self._deadline = previous
@@ -451,6 +454,7 @@ class ClaudeFacade:
     _row_reads = _operation_field('row_reads')
     _rows_failed = _operation_field('rows_failed')
     _row_origins = _operation_field('row_origins')
+    _rows_unreadable = _operation_field('rows_unreadable')
     _frames = _operation_field('frames')
     _host_methods = _operation_field('host_methods')
 
@@ -1384,10 +1388,10 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._row_set,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=One health capability read per outer operation stages fresh complete metadata per execution; only a successful rows-served response may publish its execution so sibling probes and downstream failures preserve replay progress.,
+    #   comment=One operation-local health capability read stages fresh complete metadata per execution; an explicit unreadable status records only that conversation's quiet notice and keeps the raw path, while failed/unfinished probes never publish over replay progress.,
     # ]
     def _row_set(self, execution):
-        """Stage complete row metadata, sharing this operation's one health capability answer."""
+        """Stage complete rows or the explicit per-execution damage fact; fallback stays unchanged."""
         if execution in self._rows_failed:
             return None
         reads = self._row_reads
@@ -1400,6 +1404,8 @@ class ClaudeFacade:
                 if not all(m in self._host_methods for m in methods):
                     return None
                 head = self._call('rows', execution_id=execution, limit=PAGE_EVENTS)
+                if head.get('status') == 'unreadable':
+                    self._rows_unreadable.add(execution)
                 if head.get('status') != 'complete' or not head.get('epoch') or 'agent_info' not in head:
                     return None
                 self._row_maps(head)
@@ -1419,6 +1425,8 @@ class ClaudeFacade:
             page = self._call(method, execution_id=idx.execution, **params)
         except ReaderError as error:
             raise RowsUnavailable(idx.execution, str(error)) from error
+        if page.get('status') == 'unreadable':
+            self._rows_unreadable.add(idx.execution)
         if (page.get('status') != 'complete' or page.get('epoch') != idx.epoch or
                 (method == 'rows' and 'agent_info' not in page)):
             raise RowsUnavailable(idx.execution, 'stored rows changed availability')
@@ -2333,7 +2341,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Identical in-flight pages share this history-lane witnessed renderer and its operation-local raw batches; frozen paths stay addressed, unpinned stored tails open newest-first, and rowsAhead/diagnostics never gate Manager selection or Send.,
+    #   comment=Identical in-flight pages share this history-lane witnessed renderer and operation-local raw batches; explicit unreadable rows carry one per-conversation notice on the unchanged raw path, while frozen paths and Refine checks never gate Manager selection or Send.,
     # ]
     @shared_history_read
     @reader_operation
@@ -2543,6 +2551,7 @@ class ClaudeFacade:
                 source='host', role=state.get('role', 'unknown'), executionId=execution, generation=generation,
                 indexRevision=idx.revision, snapshotRevision=pinned_revision, status=idx.status,
                 indexLimit=None if stored else self._index_limit(idx), hasMore=more, rowSource='host' if stored else 'fallback',
+                rowsUnreadable=execution in self._rows_unreadable,
                 rowsAhead=end < len(rows) or idx.status == 'indexing',
                 nextCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'forward', idx.revision, diagnostic_end, incident_end)) if more else None,
                 deltaCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'delta', idx.revision, diagnostic_end, incident_end)),
