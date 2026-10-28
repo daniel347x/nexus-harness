@@ -74,9 +74,20 @@
     const qbar=()=>program().querySelectorAll('.quiet-fold')[1],qs=style(qbar());
     check('an inactive-run bar looks like the Conductor bar and is a button',qs.color===bs.color&&qs.fontSize===bs.fontSize&&qs.backgroundColor===bs.backgroundColor&&qs.cursor==='pointer'&&
       qbar().getAttribute('role')==='button'&&qbar().getAttribute('aria-expanded')==='false');
+    // Outdent: a bar sits one level out from the rows it holds (one --tree-indent plus the level's 1px guide line), so its left
+    // edge is 4px left of the text of the row above them: the program's own title at the first level, the Conductor's name below.
+    const left=n=>n.getBoundingClientRect().left,textLeft=row=>left(row.querySelector('.session-name')),step=parseFloat(style(d.documentElement).getPropertyValue('--tree-indent'))+1;
+    const near=(a,b)=>Math.abs(a-b)<0.6,list=d.getElementById('sessions-list');
+    check('outdent, first level: the Conductor bar starts 4px left of the program title, inside the list, unclipped · '+JSON.stringify([left(bar()),left(head().querySelector('.program-title')),left(list)]),
+      near(left(bar()),left(head().querySelector('.program-title'))-4)&&left(bar())>left(program())+4&&left(bar())>left(list)+4&&bar().scrollWidth<=bar().clientWidth);
+    check('outdent, second level: the quiet-worker bar starts 4px left of its Conductor\'s name, one level out from its members · '+JSON.stringify([left(qbar()),textLeft(rowOf('-030')),step]),
+      near(left(qbar()),textLeft(rowOf('-030'))-4)&&near(left(qbar()),left(program().querySelectorAll('.quiet-fold')[0])));
     // Item 3: ▸ children/descendants on rows with sessions under them.
     qbar().click();await sleep(10);
     check('the bar opens to its members · '+JSON.stringify(level()),JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▾ 3 inactive quick workers','recon card 4','recon card 5','recon card 6','recon card 7','▸ 3 inactive quick workers']));
+    check('outdent, second level: the open ▾ bar starts one level (indent + guide line) left of where its members\' text sits less 4px, and labels them from just above · '+JSON.stringify([left(qbar()),textLeft(rowOf('recon card 4')),step]),
+      near(textLeft(rowOf('recon card 4'))-left(qbar()),4+step)&&qbar().nextElementSibling.contains(rowOf('recon card 4'))&&
+      near(textLeft(rowOf('recon card 4')),textLeft(rowOf('recon card 3')))&&rowOf('recon card 4').getBoundingClientRect().top>=qbar().getBoundingClientRect().bottom);
     check('the newest Conductor shows ▸ 10/13, a worker with two helpers ▸ 2/2, a busy one ▸ 1/1, a childless worker nothing · '+JSON.stringify([mark('-030'),mark('recon card 5'),mark('recon card 3'),mark('recon card 4')]),
       mark('-030')==='▸10/13'&&mark('recon card 5')==='▸2/2'&&mark('recon card 3')==='▸1/1'&&mark('recon card 4')===undefined);
     const km=rowOf('recon card 5').querySelector('.session-kids'),kr=km.getBoundingClientRect(),ar=rowOf('recon card 5').querySelector('.session-actions').getBoundingClientRect();
@@ -86,6 +97,8 @@
     check('opened by hand: the Conductors show, worker 3\'s helper, and worker 5\'s two quiet helpers as one bar (tree rows open by default)',
       visible().some(t=>t.includes('-001'))&&visible().some(t=>t.includes('sweep 3'))&&!visible().some(t=>t.includes('sweep 1'))&&
       [...program().querySelectorAll('.quiet-fold')].some(n=>n.textContent==='▸ 2 inactive helpers'));
+    check('outdent, first level: the open Conductor bar is one level out from its first Conductor, whose row stays at the first-level edge · '+JSON.stringify([left(bar()),textLeft(rowOf('-001')),textLeft(rowOf('-030'))]),
+      near(textLeft(rowOf('-001'))-left(bar()),4+step)&&near(textLeft(rowOf('-001')),textLeft(rowOf('-030')))&&bar().textContent.startsWith('▾ Conductors -001'));
     fold().click();await sleep(10);
     check('◉ folds every bar again and closes what holds nothing busy; the busy workers stay in view · '+JSON.stringify([ribbons(),level()]),
       JSON.stringify(ribbons())==='["▸ Conductors -001 – -025","▸ Conductors -026 – -029"]'&&!visible().some(t=>t.includes('sweep'))&&!visible().some(t=>t.includes('recon card 5'))&&

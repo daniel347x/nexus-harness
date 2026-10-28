@@ -704,6 +704,16 @@
     fx.history.state.inventory.push(...childrenAfterOpen);fx.history.inventory(true);await sleep(60);
     check('collapse/re-expand during loading keeps the saved inner branch open; its later descendants do not move the read row',
       !!itemOf('Late child 3')&&Math.abs(insideAt()-insideY)<1.5);
+    {
+      // Outdent on the phone too: the open bar sits one level (its 10px indent plus the 1px guide line) out from its members,
+      // its left edge 4px left of the text of the row above them, and never past the list's left edge.
+      const lateBar=[...d.querySelectorAll('#sessions-list .quiet-fold')].find(n=>n.nextElementSibling?.textContent.includes('Late child 0'));
+      const left=n=>n.getBoundingClientRect().left,textLeft=row=>left(row.querySelector('.session-name')),step=parseFloat(w.getComputedStyle(d.body).getPropertyValue('--tree-indent'))+1;
+      check('phone outdent: the open bar is one level out from its members and 4px left of its parent row\'s text, inside the list · '+
+        JSON.stringify(lateBar&&[left(lateBar),textLeft(itemOf('Late child 0')),textLeft(itemOf('A sibling arriving after the active row')),step]),
+        !!lateBar&&lateBar.textContent.startsWith('▾ ')&&step===11&&Math.abs(textLeft(itemOf('Late child 0'))-left(lateBar)-(4+step))<0.6&&
+        Math.abs(left(lateBar)-(textLeft(itemOf('A sibling arriving after the active row'))-4))<0.6&&left(lateBar)>left(d.getElementById('sessions-list')));
+    }
     fx.history.state.inventory=beforeSiblings;fx.history.inventory(true);await sleep(60);
     scroller.scrollTop+=at()-60;await sleep(60);
     const y0=at(),top0=scroller.scrollTop;
