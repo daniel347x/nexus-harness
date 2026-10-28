@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+  "model": "anthropic/claude-haiku-5-5#high",
   "mcp": {
     "timeout": {
       "catalog": 3600000,
