@@ -222,9 +222,10 @@ def test_resume_never_copies_stale_background_markers_into_the_new_generation(tm
 class FakeEndpoint:
     """A fake host endpoint for guarded restart: list rows, health, one fake operator SIGTERM."""
 
-    def __init__(self, rows, *, host_pid=4242, new_pid=5252, state_root="/tmp/fake-state"):
+    def __init__(self, rows, *, host_pid=4242, new_pid=5252, state_root=None):
         self.rows = rows
-        self.host_pid, self.new_pid, self.state_root = host_pid, new_pid, state_root
+        self.host_pid, self.new_pid = host_pid, new_pid
+        self.state_root = str(state_root or Path.home() / 'dead-owner-fixtures' / uuid.uuid4().hex)
         self.witnesses = {host_pid: {"pid": host_pid, "start_ticks": "100", "boot_id": "b"},
                           new_pid: {"pid": new_pid, "start_ticks": "200", "boot_id": "b"}}
         self.calls, self.kills, self.starts = [], [], 0
@@ -235,8 +236,10 @@ class FakeEndpoint:
         if method == "list":
             return [dict(row) for row in self.rows]
         if method == "health":
+            if self.host_pid == self.new_pid and not self.starts:
+                raise ConnectionRefusedError('inert replacement has not been started')
             return {"host_pid": self.host_pid, "process_witness": self.witnesses.get(self.host_pid),
-                    "state_root": self.state_root, "supervision_error": None}
+                    "state_root": self.state_root, 'socket_path': self.socket_path, "supervision_error": None}
         raise AssertionError(f"unexpected host method {method!r}")
 
     def witness(self, pid):
@@ -248,8 +251,10 @@ class FakeEndpoint:
         self.host_pid = self.new_pid
 
     def starter(self):
+        from claude_headless.accounts import selector_snapshot
         self.starts += 1
-        return {"host_pid": self.new_pid, "status": "start_requested"}
+        return {"host_pid": self.new_pid, "status": "start_requested",
+                'process_witness': self.witnesses[self.new_pid], 'account': selector_snapshot()['account']}
 
     def restart(self, **kwargs):
         return restart.guarded_restart(
@@ -297,7 +302,8 @@ def test_a_live_owner_with_markers_still_refuses_before_anything_else():
     endpoint = FakeEndpoint([record(state="ready", owner="host", native_retry_active=True)])
     with pytest.raises(restart.RestartRefused, match="unsettled work"):
         endpoint.restart()
-    assert endpoint.calls == [("list", {"all": True})]   # every record, not the two-week default
+    assert ('list', {'all': True}) in endpoint.calls  # every record, not the two-week default
+    assert set(method for method, _ in endpoint.calls) <= {'health', 'list', 'finish_observer_switch'}
     assert endpoint.kills == [] and endpoint.starts == 0
 
 

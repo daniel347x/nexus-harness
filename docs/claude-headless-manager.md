@@ -113,8 +113,13 @@ bash "$C/scripts/claude_restart.sh" --close-idle --launch-manager \
 
 **From inside a Manager's own turn** (the guarded restart refuses while that turn runs): queue it as the turn's
 last action with `bash "$C/scripts/oc.sh" claude_restart --close-idle [--resume UUID | --launch-manager …]`.
-A detached job retries every 15 s until nothing holds the restart, then shows a topmost Windows pop-up with the
-outcome (done · failed · still refused at the timeout). Log: `/tmp/opencode/oc_claude_restart.log`.
+A detached job prints **QUEUED** with its operation ID before returning. It retries every 15 s
+only for typed pre-stop own-turn/settlement/transition-lock holds, within its pre-stop queue
+budget; permanent store/login/config failures end promptly. Unknown output or any possible
+post-stop effect never authorizes another normal restart. Viable startup stays under observation
+beyond that budget. The topmost Windows popup reports actual service, Manager and notice facts,
+not an assumption from `--resume`. Log: `/tmp/opencode/oc_claude_restart.log`; the per-ID durable
+receipt survives log replacement/lost popups.
 
 Choose the returned fresh live Manager row (it targets Send/Refine automatically), verify ready/applied model+effort,
 then send the normal Session181 ignition. The Manager scripts' `.oc_config.json` stamp is an
@@ -181,7 +186,11 @@ bash scripts/oc.sh claude_restart --account personal --close-idle --resume EXACT
 ```
 
 Desktop and phone account controls queue the same guarded operation, without a confirmation
-dialog. They show exact blocking owners/tasks/reasons, switching, then the selected account active.
+dialog. They show exact blocking owners/tasks/reasons, switching, starting/recovering, then active
+only for the requested destination with verified ready service. Restored means the switch failed
+but old service is ready; recovery-required carries the same-ID command. Selection's ring is
+independent. Unknown stays query-only/reconcilable; already selected is a zero-spawn receipt with
+service unchecked. Manager readiness and notice delivery have their own states.
 Observation-only timers and session/socket doorbells are durably listed and ended automatically; their
 deadlines do not pin the old login. Genuine commands/tests/exports/edits/Agent work and uncertain
 input/task/ownership evidence remain named holds, not disposable “timed work”.
@@ -193,9 +202,36 @@ enrolled directory paths, no secrets); the selector is
 `~/.local/state/opencode-companion/claude-account.json` (directory, account identity, epoch).
 Labels resolve against each folder's **actual native auth status**, so a later manual default
 login change is not mistaken for the old label. A busy/refused restart never changes selection.
-The transition serializes against new launches, proves all owners and the old host gone, then
-commits selection and starts the replacement. A failure after stop is reported, not silently
-rolled back. Same-UUID Manager resume sends no turn by default. Other conversations reconnect lazily.
+The transition serializes against new launches and commits a complete before-stop recipe in the
+existing recovery record. Selection changes only after all native owners and the old host are
+proved gone. A caught post-stop preparation/write failure reads the actual persisted selector:
+verified old selection automatically restores old service, without retrying the failed target
+plan or changing the epoch; this remains a **failed switch**, not Work active. An operation-stamped
+committed target continues there, even if the write reply was lost; it is never implicitly rolled
+back. Same-UUID Manager resume preserves stored choices and sends no original turn. Other
+conversations reconnect lazily.
+
+Every restart (ordinary or account switch) prints an operation ID and one `claude-restart/1`
+receipt. After an interrupted/stopped transition, use that ID, not a new switch request:
+
+```sh
+bash scripts/claude_restart.sh --operations
+bash scripts/claude_restart.sh --status OPERATION-ID
+bash scripts/claude_restart.sh --recover OPERATION-ID
+```
+
+Status/list are read-only and work with an absent or unbound host. Recover uses the stored
+account, namespace and Manager policy; no hand-composed library rescue or resupplied UUID/model
+is needed. Same-ID receipt replay cannot repeat a completed switch. A live exact replacement
+holding `host.lock` stays **starting**, even beyond the old 120-second wait; missing socket or
+elapsed time never permits a competing start. `--timeout` bounds pre-stop settlement/exit
+observation, not viable reconstruction. A concrete dead/unusable start retains its obstacle and
+same-ID recovery command. Selection, usable service, initialized/writable Manager, notice
+delivery and publication remain separate receipt fields. Exit 0 requires ready service and
+ready direct follow-up (current-Manager notice routing may remain pending); exit 1 can mean old
+service restored after a failed switch or ready service with failed direct follow-up. Exit 3
+means no host signal, not no partial idle/observer effects; cancellation is exit 4, observer
+interruption 130, usage 2. Query exit 0 only means the query worked.
 
 Check the other account's room without selecting it: `oc.sh usage --account work --json` (or
 `personal`). This resolves the actual enrolled login, reads its own five-hour/weekly/model-specific
@@ -211,25 +247,32 @@ bash scripts/oc.sh claude_restart --account work --close-idle --resume EXACT-MAN
 
 The current observer-aware host retains a master recovery index and one report per affected program,
 including nested helpers and immediate parents. Workflowy publication and missing Manager/notice delivery
-never hold switching. After verified replacement health, one durable notice reaches the current Manager;
+never hold switching. After verified service recovery, one durable notice is eligible for the current Manager;
 it resolves current Conductors on either backend, reconciles real results and re-arms wanted waits rather
 than independently resuming leaves. Partial stop/failure/reload/lost reply keeps the same receipts/pages.
 Publication-uncertain capture is retained locally and reconciled by its stable AP-ID, never duplicated.
 The exact host API and native no-wake boundary are in `claude-headless-host.md`.
 
-On an older host without this observer-aware switch path, `--notify-manager` requires `--account` and
-an exact registered `--resume` Manager. It retains one
-message identity before stopping, finalizes only after the replacement and resume request succeed,
-then the host's existing five-hour check reconnect/exact-receipt path wakes that same Manager with
-`AUTOMATED ACCOUNT SWITCH COMPLETE — not a new message from Dan.` The notice gives active account,
-fresh quota (or an explicit unreadable reason), closed/stopped Claude sessions and [ap:XLM018]. A
-post-stop/selection/start/resume failure instead retains `AUTOMATED ACCOUNT SWITCH FAILED — not a
-new message from Dan.` with the actual account and error. If no host can start, the failed notice
-waits durably for a restored host; the restart log/pop-up reports failure immediately. No admitted
-uncertain message is resent. The notices neither resume Conductors themselves nor replay tools.
-The Manager reconciles every assignment, resumes only switch-paused programs, re-arms doorbells
-and ends this watch (or continues Dan's separately requested standing reminders). OpenCode/GPT
-workers keep running. Plain commands and the account buttons do not opt into this wake.
+New lifecycle requests retain one operation-keyed episode/message UUID before stop. Explicit
+notify and observer-switch success retain their authorized notice; plain successful restart/resume
+still sends no turn by default. A post-stop failure becomes eligible for its specific labelled
+failure/recovery notice once usable service returns, including old-selector restoration or later
+same-ID destination recovery. Pre-stop refusal/cancellation remains not due: it cannot infer that
+the old account was exhausted. No Manager is invented when none is registered.
+
+The current-Manager reconnect/readiness owner selects again before admission; it never races a
+historical UUID resume on observer switches. Once Send might have been admitted, exact recipient,
+generation, submitted bytes and UUID are retained and reconciled, never rewritten/retargeted/replayed.
+Previously admitted legacy episodes keep their original exact receipts; no second legacy notice
+is staged for a new lifecycle request. Labels distinguish `ACCOUNT SWITCH FAILED — SERVICE RESTORED`
+from completion and `AUTOMATED RESTART RECOVERY`, each followed by “not a new message from Dan.”
+The notice states requested/actual account and epoch, failed phase/error, exit/readiness proofs,
+Manager state, partial stop receipts, recovery/status command and publication state; quota is
+optional and explicitly unavailable when unreadable. Scheduled/pending is not delivered; ACK is
+transport delivery, never program success. The Manager reconciles actual work through current
+Conductors on either backend, re-arms only wanted obligations and respects unrelated human HALTs.
+No leaf, original turn or uncertain mutation is automatically replayed. Five-hour reset+300s
+episodes remain separate with their exact defer/cancel controls.
 
 #### Login folder is not cwd
 
@@ -525,9 +568,10 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_ma
 an editor). It is the latest prepared/launched prompt, not an effective-settings receipt or proof
 that launch succeeded; any later Manager prepare/launch can replace it. Per-run immutable prompt
 snapshots remain the record of what each session launched with. Every restart composes/checks and
-publishes **before** listing, closing or signalling the host; doctrine/frontmatter errors stop it
-with the exact composer message, and residual warnings are shown before host contact. A plain
-restart/resume does this preflight too, even though resume then preserves the old prompt.
+publishes **before** host contact. Plain restart/resume retains its warning-only policy;
+fresh launch or explicitly requested strict mode refuses with the exact composer error.
+Recover uses its stored recipe rather than recomposing an old Manager persona. Residual warnings
+are shown before host contact; resume preserves the old prompt.
 
 **Nothing is sent.** A turn is a separate explicit host action (`send`) with an exact message UUID
 and generation. The launcher never sends, never re-sends and never answers for Dan, and every
@@ -750,8 +794,9 @@ the notice's one durable message UUID, never sent twice. A real five-hour pause 
 it too; preflight, dry runs and read-only usage checks do not. A weekly window, a Manager crash, an interrupt
 and a host restart still get no automatic continuation.
 
-**After reboot/host loss:** save the draft; try normal pane observation. If the host is absent,
-explicitly `claude_host.sh start` then health (never restart a surviving host). Inspect ownership,
+**After reboot/host loss:** save the draft; try normal pane observation. For a recorded stopped
+restart/switch, use `claude_restart.sh --operations`, `--status ID`, then `--recover ID` first.
+Without such a recipe, explicitly `claude_host.sh start` then health (never restart a surviving host). Inspect ownership,
 raw gaps, prior receipts/recoveries/escalations; wait for real orphan witness/lock absence, not
 silence. Select the exact registered conversation and Send a deliberate new message; if it cannot
 reconnect/readiness is unproved, keep the draft and inspect the stated refusal. A new persona is a

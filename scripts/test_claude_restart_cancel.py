@@ -39,11 +39,11 @@ def test_cancel_during_final_health_read_still_prevents_signal(tmp_path):
     original = h.client.handler
     def handler(method, params):
         value = original(method, params)
-        if method == 'health' and h.old_health_reads == 3:
+        if method == 'health' and h.old_health_reads == 2:
             assert gate.cancel()
         return value
     h.client.handler = handler
-    # state-root validation reads health once, inspection once, final signal guard once.
+    # The inspected namespace/witness read is retained; the second read is the fresh final guard.
     with pytest.raises(restart.RestartRefused, match='cancelled'):
         invoke(h, gate)
     assert h.kills == [] and h.starts == 0

@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import uuid
 
 import pytest
 
@@ -73,6 +74,7 @@ def stored_manager_record(tmp_path, prompt_text=STORED):
         "native_uuid": CANONICAL,
         "backend": "claude",
         "role": "Manager",
+        'generation': 2, 'state': 'exited', 'owner': 'gone',
         "cwd": "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions",
         "requested_model": "claude-opus-5-5",
         "requested_effort": "high",
@@ -110,10 +112,10 @@ class Harness:
     """A scripted host endpoint plus witnesses, clock, signals and starts; nothing real."""
 
     def __init__(self, rows, *, host_pid=HOST_PID, new_host_pid=NEW_PID,
-                 state_root="/tmp/cc-state", close_effect=None, state_record=None):
+                 state_root=None, close_effect=None, state_record=None):
         self.host_pid = host_pid
         self.new_host_pid = new_host_pid
-        self.state_root = state_root
+        self.state_root = state_root or str(Path.home() / 'restart-fixtures' / uuid.uuid4().hex)
         self.rows = list(rows)
         # ``recorded`` is what a host reports in health (its launch-time witness); ``witnesses`` is
         # the live /proc observation. They agree unless a test stages PID reuse or an exit.
@@ -164,9 +166,11 @@ class Harness:
             self.phase = "new"
 
     def starter(self):
+        from claude_headless.accounts import selector_snapshot
         self.starts += 1
         self.events.append(("start",))
-        return {"host_pid": self.new_host_pid, "status": "start_requested"}
+        return {"host_pid": self.new_host_pid, "status": "start_requested",
+                'account': selector_snapshot()['account'], 'process_witness': self.witness(self.new_host_pid)}
 
     def restart(self, *, close_idle=False, timeout=restart.DEFAULT_TIMEOUT, state_root=None):
         return restart.guarded_restart(
@@ -194,17 +198,21 @@ class Harness:
                                                len(self.old_health_pids) - 1)]
                 health = {"host_pid": pid,
                           "process_witness": self.recorded.get(pid) or self.witnesses.get(pid),
-                          "state_root": self.state_root, "supervision_error": self.supervision_error}
+                          "state_root": self.state_root, 'socket_path': str(self.client.socket_path),
+                          "supervision_error": self.supervision_error}
                 if self.implemented is not None:
                     health["implemented"] = self.implemented
                 return health
+            if not self.starts:
+                raise ConnectionRefusedError('fixture replacement has not been started')
             self.new_health_reads += 1
             if self.new_health_reads <= self.new_health_refusals:
                 raise ConnectionRefusedError("fresh endpoint not bound yet")
             pid = self.new_health_pid or self.new_host_pid
             return {"host_pid": pid,
                     "process_witness": self.recorded.get(pid) or self.witnesses.get(pid),
-                    "state_root": self.state_root, "supervision_error": self.new_supervision_error}
+                    "state_root": self.state_root, 'socket_path': str(self.client.socket_path),
+                    "supervision_error": self.new_supervision_error}
         if method == "close_input":
             for row in self.rows:
                 if row["execution_id"] == params["execution_id"]:
@@ -219,11 +227,21 @@ class Harness:
             [row] = [row for row in self.rows if row["execution_id"] == params["execution_id"]]
             return self.settle_effect(row, self)
         if method == "state":
-            assert self.state_record is not None, "this test did not script a state record"
+            if self.state_record is None:
+                raise ValueError('unknown exact execution ID')
+            return self.state_record
+        if method == 'reconnect':
+            old = self.state_record
+            self.state_record = {**old, **rec(9901, generation=old['generation'] + 1, owner='host', state='ready'),
+                'native_uuid': old['native_uuid'], 'execution_id': old['execution_id']}
+            self.witnesses[9901] = wit(9901)
             return self.state_record
         if method == "launch":
             self.launch_params.append(params)
-            return {"execution_id": SERVER, "generation": 3, "state": "launching"}
+            self.state_record = {**rec(9901, generation=1, owner='host', state='ready'),
+                'native_uuid': params['native_uuid'], 'execution_id': 'cc-' + params['native_uuid']}
+            self.witnesses[9901] = wit(9901)
+            return self.state_record
         raise AssertionError(f"unexpected host method {method!r}")
 
 
@@ -243,7 +261,7 @@ def test_any_unsettled_session_refuses_before_anything_else(field, value):
     with pytest.raises(restart.RestartRefused) as refused:
         h.restart()
     assert "unsettled work" in str(refused.value)
-    assert h.client.methods == ["list"]          # the refusal needs the least contact
+    assert set(h.client.methods) <= {'list', 'health', 'finish_observer_switch'}  # fence release, no stopping effects
     assert h.kills == [] and h.starts == 0
 
 
@@ -315,7 +333,7 @@ def test_an_unreachable_endpoint_refuses_without_starting_a_second_host():
                                 kill_fn=lambda pid: starts.append(("kill", pid)),
                                 starter=lambda: starts.append(("start",)))
     assert "no reachable host" in str(refused.value)
-    assert "claude_host.sh start" in str(refused.value)
+    assert '--recover' in str(refused.value)
     assert starts == []
 
 
@@ -425,9 +443,15 @@ def test_the_fresh_host_may_take_a_moment_before_health_confirms():
 
 
 def test_a_fresh_host_that_never_health_confirms_is_an_error():
+    """Retain dead-start coverage; a live slow candidate is deliberately NOT this error."""
     h = Harness([rec(9001)])
     h.new_health_refusals = 10 ** 6
-    with pytest.raises(restart.RestartError, match="health-confirm"):
+    original = h.sleep
+    def dies(seconds):
+        original(seconds)
+        h.witnesses.pop(NEW_PID, None)
+    h.sleep = dies
+    with pytest.raises(restart.RestartError, match="proved absent"):
         h.restart(timeout=3)
     assert h.starts == 1
 
@@ -435,15 +459,28 @@ def test_a_fresh_host_that_never_health_confirms_is_an_error():
 def test_a_fresh_host_that_reports_a_different_pid_is_an_error():
     h = Harness([rec(9001)])
     h.new_health_pid = HOST_PID                         # something else answers the endpoint
-    with pytest.raises(restart.RestartError, match="health-confirm"):
+    with pytest.raises(restart.RestartError, match="unconfirmed/wrong"):
         h.restart(timeout=3)
 
 
-def test_a_fresh_host_with_a_supervision_failure_is_an_error():
+@pytest.mark.parametrize('required_service_failed', [False, True])
+def test_a_fresh_host_with_a_supervision_failure_is_an_error(required_service_failed):
+    """A bare supervision advisory is not a failed host; actual core service failure is."""
     h = Harness([rec(9001)])
     h.new_supervision_error = "sqlite3.OperationalError"
-    with pytest.raises(restart.RestartError, match="supervision failure"):
-        h.restart()
+    if required_service_failed:
+        original = h.client.handler
+        def fails(method, params):
+            if method == 'list' and h.starts:
+                raise RuntimeError('core store service unusable')
+            return original(method, params)
+        h.client.handler = fails
+        with pytest.raises(restart.RestartError, match='required list/store service'):
+            h.restart()
+    else:
+        result = h.restart()
+        assert result['service']['evidence']['supervision_error'] == h.new_supervision_error
+    assert h.starts == 1 and h.kills == [HOST_PID]
 
 
 def test_start_host_fresh_runs_the_host_script_for_the_inspected_endpoint(tmp_path):
@@ -481,8 +518,7 @@ def install(monkeypatch, harness):
     monkeypatch.setattr(restart, "_posix_witness", harness.witness)
     monkeypatch.setattr(restart, "_sigterm", harness.kill)
     monkeypatch.setattr(restart, "start_host_fresh",
-                        lambda socket_path=None, state_root=None:
-                        {"host_pid": NEW_PID, "status": "start_requested"})
+                        lambda socket_path=None, state_root=None, **kw: harness.starter())
 
 
 def test_cli_restarts_and_reports_the_phases(monkeypatch, capsys):
@@ -509,11 +545,11 @@ def test_cli_resume_uses_the_stored_snapshot_and_never_sends(monkeypatch, capsys
     install(monkeypatch, h)
     assert restart.main(["--resume", CANONICAL]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["followup"]["status"] == "resume_requested"
+    assert report["followup"]["status"] == "ready"
     assert report["followup"]["sent"] is False
-    launch = h.client.params_for("launch")[0]
-    assert launch["resume"] is True and launch["native_uuid"] == CANONICAL
-    assert launch["system_prompt"] == STORED
+    assert h.client.params_for('reconnect') == [{'execution_id': SERVER, 'generation': 2}]
+    assert not h.client.params_for('launch')
+    assert (Path(h.state_record['run_dir']) / 'prompt.md').read_text() == STORED
     assert "send" not in h.client.methods
 
 
@@ -524,7 +560,7 @@ def test_cli_launch_manager_composes_the_real_prompt_and_never_sends(monkeypatch
     assert restart.main(["--launch-manager", "--model", "claude-sonnet-5-5",
                          "--effort", "medium"]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["followup"]["status"] == "launch_requested"
+    assert report["followup"]["status"] == "ready"
     launch = h.client.params_for("launch")[0]
     assert launch["system_prompt"] == compose_manager_prompt()["text"]
     assert launch["resume"] is False and launch["role"] == "Manager"
@@ -596,8 +632,8 @@ def test_launch_manager_composition_error_is_exact_and_precedes_all_host_contact
     assert restart.main(['--close-idle', *LAUNCH]) == restart.REFUSED_EXIT
     captured = capsys.readouterr()
     assert 'the Manager source has no YAML frontmatter to strip' in exact
-    assert captured.err == exact + '\n'
-    assert captured.out == ''
+    assert exact + '\n' in captured.err
+    assert json.loads(captured.out)['admitted'] is False
 
 
 @pytest.mark.parametrize('source_change', ['no-frontmatter', 'anchor-drift'])
@@ -630,7 +666,6 @@ def test_launch_manager_restart_with_doctrine_drift_goes_ahead_with_the_warning(
     h = Harness([])
     install(monkeypatch, h)
     monkeypatch.setattr(restart, 'open_client', lambda args: h.client)
-    monkeypatch.setattr(restart, 'run_followup', lambda client, **kw: {'status': 'launch_requested'})
     assert restart.main(LAUNCH) == 0
     assert 'DOCTRINE DRIFT' in capsys.readouterr().err
     assert h.kills == [HOST_PID]
