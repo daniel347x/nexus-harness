@@ -628,20 +628,21 @@ def test_malformed_row_set_still_binds_and_health_keeps_unreadable_after_backfil
         store.db.commit()
         store.db.close()
         visited = []
-        def checked_page(store, sid, backend):
+        def checked_page(store, sid, backend, **kwargs):
             visited.append(sid)
             assert sid != bad
-            return backfill_rows_page(store, sid, backend)
+            return backfill_rows_page(store, sid, backend, **kwargs)
         monkeypatch.setattr('claude_headless.host.backfill_rows_page', checked_page)
         host = Host(root, tmp_path / 'host.sock', builder, auth)
         assert host.rows_health()['unreadable'] == ['cc-' + bad]
         serving = asyncio.create_task(host.serve())
         try:
             await until(lambda: host.socket_path.exists())
-            await host.rows_backfill_task
+            await until(lambda: host.rows_backfill_status in ('complete', 'failed'))
             client = Client(host.socket_path)
             health = (await client.acall('health'))['rows_backfill']
             assert health['status'] == 'complete' and health['error'] is None
+            assert not host.rows_backfill_task.done()  # Quiescent, not a one-pass task that has terminated.
             assert health['unreadable'] == ['cc-' + bad] and health['remaining_sessions'] == 1
             assert health['built_through']['cc-' + bad] == 0 and visited == [good]
             rows = await client.acall('rows', execution_id='cc-' + bad)
