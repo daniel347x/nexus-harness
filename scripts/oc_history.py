@@ -19,11 +19,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
+import tarfile
 import tempfile
 import time
 import zlib
@@ -664,6 +666,38 @@ def _witness_kind(value):
         return None
 
 
+def _older_capture(new, old):
+    """True when witness new is an earlier reading of the same source than witness old (L-35).
+
+    A transcript is append-only: the same inode with fewer bytes, or an older mtime_ns,
+    is an earlier reading. OpenCode's clocks only advance: an older time_updated is
+    earlier; at the same time_updated, fewer messages or an older idle marker is. A newer
+    time_updated with fewer messages is a revert, a later reading. Other kinds never compare.
+    """
+    try:
+        new, old = json.loads(new), json.loads(old)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(new, dict) or not isinstance(old, dict) or new.get('kind') != old.get('kind'):
+        return False
+
+    def clocks(witness, *names):
+        return [witness.get(n) if type(witness.get(n)) in (int, float) else -1 for n in names]
+    if new['kind'] == 'claude-transcript':
+        return clocks(new, 'mtime_ns') < clocks(old, 'mtime_ns') or (
+            new.get('ino') == old.get('ino') and clocks(new, 'size') < clocks(old, 'size'))
+    if new['kind'] == 'opencode-session':
+        names = ('time_updated', 'messages', 'time_idle')
+        return clocks(new, *names) < clocks(old, *names)
+    return False
+
+
+# @beacon[
+#   id=opc-history@write_session,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The one session writer: row, body and unit in one BEGIN IMMEDIATE transaction that rereads the stored row first and writes nothing when it is trimmed (pruned_at set), when a record-only capture would replace a transcript one (L-33), when an overlapping run's capture is older than the stored one of the same source (L-35), or when the witness is equal.,
+# ]
 def write_session(con, row, reduced, *, ledger, unit_telemetry):
     body = compact(reduced.turns).encode('utf-8')
     compressed = zlib.compress(body, 6)
@@ -677,9 +711,19 @@ def write_session(con, row, reduced, *, ledger, unit_telemetry):
     con.execute('BEGIN IMMEDIATE')
     try:
         old = con.execute('SELECT * FROM sessions WHERE key=?', (row['key'],)).fetchone()
+        # A trimmed conversation's stored copy is the only one left: nothing
+        # replaces it, not even a transcript re-created at its old path.
+        if old and old['pruned_at'] is not None:
+            con.rollback()
+            return False
         # A concurrent transcript capture may have landed after this run's
         # census. A record-only launch must never replace that conversation.
         if old and _witness_kind(row['witness']) == 'claude-record' and _witness_kind(old['witness']) != 'claude-record':
+            con.rollback()
+            return False
+        # An overlapping run may have landed a newer capture (and a prune may
+        # have verified it) while this run held an older one.
+        if old and _older_capture(row['witness'], old['witness']):
             con.rollback()
             return False
         # Recheck under SQLite's transaction: overlapping runs may already have landed it.
@@ -689,7 +733,7 @@ def write_session(con, row, reduced, *, ledger, unit_telemetry):
         unit = con.execute('SELECT max(archived_at) FROM units WHERE unit_key IN (?,?)',
                            (row['unit_key'], old['unit_key'] if old else row['unit_key'])).fetchone()
         row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, (unit[0] or 0) + 1)
-        row['pruned_at'] = old['pruned_at'] if old else None
+        row['pruned_at'] = None
         if old and period_for(old['created_at']) != period_for(row['created_at']):
             _remember_export_periods(con, [period_for(value, grain)
                                      for value in (old['created_at'], row['created_at'])
@@ -749,7 +793,7 @@ def session_times(created_at, last_at, source_file):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Archive selected conversations through host selected LISTs and OpenCode GETs; source-census failures stay explicit for seal backfill. Record-only launches cannot replace stored transcripts, rechecked inside the writer transaction. Preserve each transcript's own clocks (subagents never borrow the host's); wholly clockless files take mtime. Equal witnesses read no histories/telemetry; session/body/unit changes and empty-old-unit removal commit together.,
+#   comment=Archive selected conversations through host selected LISTs and OpenCode GETs; source-census failures stay explicit for seal backfill. Record-only launches, older overlapping captures and anything over a trimmed row cannot replace stored conversations (write_session rechecks inside its transaction); a transcript the host has forgotten is never re-captured. Preserve each transcript's own clocks (subagents never borrow the host's); wholly clockless files take mtime. Equal witnesses read no histories/telemetry; session/body/unit changes and empty-old-unit removal commit together.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None):
     sources = sources or Sources()
@@ -843,6 +887,12 @@ def archive(con, selection, *, sources=None, telemetry=None):
             if eid in unavailable:
                 continue
             try:
+                if key in old and (records.get(eid) or {}).get('archived'):
+                    # Forgotten by a trim (completed or still pending): a file at the
+                    # old path is a re-created fragment, never a newer capture (L-35).
+                    report['unchanged'] += 1
+                    report.setdefault('source_gone', []).append(key)
+                    continue
                 if cheap_match(old.get(key), path=t.path):
                     report['unchanged'] += 1
                     continue
@@ -1410,11 +1460,161 @@ def _trim_file_bytes(path):
     return sum(p.stat().st_size for p in path.rglob('*') if p.is_file()) if path.is_dir() else 0
 
 
+def _claude_run_folder(record, state_root, eid):
+    """The host run folder forget removes; the trim estimate and the full original share it."""
+    if record.get('run_dir'):
+        return Path(record['run_dir']).parent
+    return Path(state_root) / eid.removeprefix('cc-') if state_root else None
+
+
+class OriginalChanged(Exception):
+    """The live source no longer matches the verified capture: keep it for the next run."""
+
+
+def _original_json(value):
+    # ASCII escapes keep lone UTF-16 code units from cropped tool output lossless.
+    return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+
+
+def _read_unchanged(path, witness=None):
+    """Whole file bytes, refusing a file that moved while read or differs from its stored witness."""
+    try:
+        source = open(path, 'rb')
+    except FileNotFoundError:
+        raise OriginalChanged(f'{path} is gone since it was verified') from None
+    with source:
+        before = os.fstat(source.fileno())
+        data = source.read()
+        after = os.fstat(source.fileno())
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(data) != after.st_size:
+        raise OriginalChanged(f'{path} changed while it was read')
+    if witness is not None and (after.st_ino, after.st_size, after.st_mtime_ns) != (
+            witness.get('ino'), witness.get('size'), witness.get('mtime_ns')):
+        raise OriginalChanged(f'{path} changed since it was verified')
+    return data, int(after.st_mtime)
+
+
+def _publish_original(path, members):
+    """Temp file, fsync, atomic replace, then read the published file back member by member."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    expected = {name: hashlib.sha256(data).hexdigest() for name, data, _ in members}
+    fd, temp = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as raw:
+            with tarfile.open(fileobj=raw, mode='w:gz', compresslevel=6) as tar:
+                for name, data, mtime in members:
+                    info = tarfile.TarInfo(name)
+                    info.size, info.mtime, info.mode = len(data), mtime, 0o600
+                    tar.addfile(info, io.BytesIO(data))
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        if os.path.exists(temp):
+            os.unlink(temp)
+        raise
+    try:
+        found = {}
+        with tarfile.open(path, 'r:gz') as tar:
+            for member in tar:
+                if not member.isfile() or member.name in found:
+                    raise ValueError(f'{path}: unexpected member {member.name}')
+                found[member.name] = hashlib.sha256(tar.extractfile(member).read()).hexdigest()
+        if found != expected:
+            raise ValueError(f'{path}: read-back does not match what was written')
+    except BaseException:
+        path.unlink(missing_ok=True)  # never leave a file that looks like a good original
+        raise
+    return path.stat().st_size
+
+
+# @beacon[
+#   id=opc-history@write_originals,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Full originals before a trim deletes anything: one verified .tar.gz per conversation under originals_dir/YYYY-MM/ (the session's created_at month). OpenCode: fresh unfiltered info and messages GETs whose witness must equal the stored one. Claude: the transcript, its <uuid>/ folder (subagents), the host run folder and the host's state record, transcripts checked against their stored witnesses. Temp, fsync, replace, read-back hashes; any failure or change raises so prune keeps the conversation live.,
+# ]
+def write_originals(con, settings, row, removed, *, sources, host, state_root=None):
+    """Everything one deletion removes, compressed beside the backups; returns the verified files.
+
+    OpenCode: one file per removed session (session.json, messages.json). Claude: one file for
+    the main conversation, holding its transcript, its folder and run folder, and host-record.json.
+    Each file carries manifest.json (keys, stored witnesses, sources, sizes, SHA-256).
+    """
+    stored = {r['key']: dict(r) for r in con.execute(
+        f"SELECT key,backend,id,program_core,title,created_at,witness FROM sessions WHERE key IN "
+        f"({','.join('?' for _ in removed)})", tuple(removed))}
+    missing = sorted(set(removed) - set(stored))
+    if missing:
+        raise OriginalChanged('not archived: ' + ', '.join(missing))
+    groups = [[key] for key in removed] if row['backend'] == 'opencode' else [[row['key']] + [
+        key for key in removed if key != row['key']]]
+    written = []
+    for keys in groups:
+        main, files, now = stored[keys[0]], [], int(time.time())
+        witnesses = {key: json.loads(stored[key]['witness']) for key in keys}
+        if main['backend'] == 'opencode':
+            try:
+                info = sources.opencode_session(main['id'])  # clocks BEFORE messages, as archived
+                messages = sources.opencode_messages(main['id'])
+            except oc_client.OpenCodeError as error:
+                if error.status == 404:
+                    raise OriginalChanged(main['key'] + ' is gone since it was verified') from None
+                raise
+            if opencode_witness(info, messages) != main['witness']:
+                raise OriginalChanged(main['key'] + ' changed since it was verified')
+            files += [('session.json', 'GET /api/session/' + main['id'], _original_json(info), now),
+                      ('messages.json', 'GET /api/session/' + main['id'] + '/message', _original_json(messages), now)]
+        else:
+            record = host.call('state', execution_id=main['id'])
+            transcript = Path(row['transcript_path']) if row.get('transcript_path') else None
+            folders, seen = [], set()
+            if transcript:
+                prefix = 'projects/' + transcript.parent.name + '/'
+                if transcript.exists() or witnesses[main['key']].get('kind') == 'claude-transcript':
+                    if witnesses[main['key']].get('kind') != 'claude-transcript':
+                        raise OriginalChanged(f'{transcript} appeared since {main["key"]} was verified')
+                    data, mtime = _read_unchanged(transcript, witnesses[main['key']])
+                    files.append((prefix + transcript.name, str(transcript), data, mtime))
+                seen.add(main['key'])
+                folders.append((transcript.with_suffix(''), prefix + transcript.stem + '/'))
+            elif witnesses[main['key']].get('kind') != 'claude-transcript':
+                seen.add(main['key'])
+            run = _claude_run_folder(record, state_root, main['id'])
+            folders += [(run, 'run/' + run.name + '/')] if run else []
+            for folder, name in folders:
+                for path in sorted(folder.rglob('*')) if folder.is_dir() else []:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    key = None
+                    if path.parent == folder / 'subagents' and path.suffix == '.jsonl' and name.startswith('projects/'):
+                        key = main['key'] + '/' + path.stem
+                        if key not in witnesses:  # forget would delete a conversation History lacks
+                            raise OriginalChanged(f'{path} appeared since {main["key"]} was verified')
+                        seen.add(key)
+                    data, mtime = _read_unchanged(path, witnesses.get(key))
+                    files.append((name + path.relative_to(folder).as_posix(), str(path), data, mtime))
+            if set(keys) - seen:
+                raise OriginalChanged('no transcript for ' + ', '.join(sorted(set(keys) - seen)))
+            files.append(('host-record.json', 'host state ' + main['id'], _original_json(record), now))
+        manifest = {'format': 'session-history-original', 'format_version': 1, 'key': main['key'],
+                    'backend': main['backend'], 'id': main['id'], 'program_core': main['program_core'],
+                    'title': main['title'], 'created_at': main['created_at'], 'written_at': now_ms(),
+                    'witnesses': witnesses, 'files': [{'name': name, 'source': source, 'bytes': len(data),
+                    'sha256': hashlib.sha256(data).hexdigest()} for name, source, data, _ in files]}
+        members = [('manifest.json', json.dumps(manifest, ensure_ascii=True, indent=1).encode('ascii'), now)]
+        members += [(name, data, mtime) for name, _source, data, mtime in files]
+        path = Path(settings.originals_dir) / period_for(main['created_at']) / (main['key'].replace(':', '-') + '.tar.gz')
+        written.append({'key': main['key'], 'path': str(path), 'bytes': _publish_original(path, members),
+                        'files': len(files)})
+    return written
+
+
 # @beacon[
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule, optionally scoped to named programs: live membership and deletion subtrees join the archive; ledger age precedes the two root/seal reads, then liveness/pins and Manager/persist/whole verified checks. First exclusions propagate to ancestors; last-moment R3/R4/R7 reuses only root/seal observations and the signature-checked export index, never a verified result.,
+#   comment=The ONE R1-R7 trim rule, optionally scoped to named programs: live membership and deletion subtrees join the archive; ledger age precedes the two root/seal reads, then liveness/pins and Manager/persist/whole verified checks. First exclusions propagate to ancestors; last-moment R3/R4/R7 reuses only root/seal observations and the signature-checked export index, never a verified result. Reports where the full originals go and how many the run would write.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -1593,10 +1793,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 elif row['kind'] != 'subagent':
                     sizes['claude_transcripts'] = _trim_file_bytes(row.get('transcript_path'))
                     sizes['claude_subagents'] = _trim_file_bytes(Path(row['transcript_path']).with_suffix('')) if row.get('transcript_path') else 0
-                    record = records[row['id']]
-                    run = Path(record['run_dir']).parent if record.get('run_dir') else (
-                        Path(health['state_root']) / row['id'].removeprefix('cc-') if health.get('state_root') else None)
-                    sizes['claude_runs'] = _trim_file_bytes(run)
+                    sizes['claude_runs'] = _trim_file_bytes(_claude_run_folder(records[row['id']], health.get('state_root'), row['id']))
             except OSError as error:
                 row['bytes_error'] = str(error)  # an estimate failure never prevents a plan
             row['bytes'] = sizes
@@ -1604,6 +1801,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 totals[store] += size
         eligible = [r for r in offered if r.get('eligible')]
         reasons = Counter(r['rule'] for r in offered if not r.get('eligible'))
+        forget = 'forget' in (health.get('implemented') or [])
+        originals = sum(not r.get('delete_with') and (r['backend'] == 'opencode' or forget) for r in eligible)
         return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
                 'programs': groups, 'freestanding': freestanding, 'eligible': [r['key'] for r in eligible],
                 'summary': {'programs': sum(any(r.get('eligible') for r in g['sessions']) for g in groups),
@@ -1614,7 +1813,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                                                    and any(r.get('eligible') for r in g['sessions']) for g in groups),
                                'unverified_sessions': sum(r.get('verification') != 'ok' for r in eligible)},
                     'excluded_by_rule': dict(reasons)},
-                'host': {'forget': 'forget' in (health.get('implemented') or []), 'state_root': health.get('state_root')},
+                'host': {'forget': forget, 'state_root': health.get('state_root')},
+                'originals': {'dir': settings.originals_dir, 'files': originals},
                 'program_facts': facts, 'source_failures': failures, 'metrics': json.loads(compact(vars(sources.metrics))),
                 'duration_seconds': time.perf_counter() - start,
                 'legacy_copies': "not measured by the archiver (OpenCode's database is not read; §5 D9)"}
@@ -1632,21 +1832,30 @@ def print_trim_plan(plan, *, dry_run=True):
     print(f"OpenCode: {summary['backends'].get('opencode', 0)} conversations; estimated {sizes['opencode']:,} bytes of message JSON (archive raw_bytes, not measured database pages).")
     print(f"Claude: {summary['backends'].get('claude', 0)} conversations; {sizes['claude_transcripts']:,} transcript bytes + {sizes['claude_subagents']:,} subagent-folder bytes + {sizes['claude_runs']:,} run-folder bytes. Host database space is not measured.")
     print('Database files do not shrink: deleted pages are reused; no VACUUM.')
+    originals = plan['originals']
+    print(f"Full originals: {originals['files']} compressed files would be written to {originals['dir']}/YYYY-MM/ and read back before their conversations are deleted; a conversation whose original cannot be written stays live.")
     for group in plan['programs']:
         counts = Counter(r['backend'] for r in group['sessions'] if r.get('eligible'))
         if counts:
             print(f"  Would trim {group['name']} [ap:{group['core']}]: " + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
+    gone = Counter()
     for rule in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7'):
         grouped = {}
         for group in plan['programs'] + [{'name': 'Freestanding', 'core': None, 'sessions': plan['freestanding']}]:
             for row in group['sessions']:
                 if row.get('rule') == rule:
-                    bucket = grouped.setdefault(row['reason'], Counter())
-                    bucket[group['name'] + (f" [ap:{group['core']}]" if group['core'] else '')] += 1
+                    name = group['name'] + (f" [ap:{group['core']}]" if group['core'] else '')
+                    if (rule, row['reason']) == ('R7', 'source-gone'):
+                        gone[name] += 1  # trimmed earlier (or removed by hand): nothing is kept live
+                        continue
+                    grouped.setdefault(row['reason'], Counter())[name] += 1
             if not group['sessions'] and (group.get('exclusion') or {}).get('rule') == rule:
                 grouped.setdefault(group['exclusion']['reason'], Counter())[group['name'] + f" [ap:{group['core']}] (no known members)"] += 0
         for reason, programs in grouped.items():
             print(f"  Kept — {rule}: {reason}: {sum(programs.values())} known conversations; " + '; '.join(f'{name} ({n})' for name, n in programs.items()))
+    if gone:
+        print(f"  Already gone from the live stores (in 📦 History): {sum(gone.values())} conversations "
+              f"({len(gone)} program{'' if len(gone) == 1 else 's'}).")
     print('Cheap exclusions use known archive/OpenCode members; Claude is enumerated only after the ledger-age and seal-state checks.')
     print('OpenCode legacy copies: ' + plan['legacy_copies'] + '.')
     if not plan['host']['forget']:
@@ -1695,7 +1904,7 @@ def _mark_pruned(con, keys):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for history prune, sweep and sessions --prune, with an optional explicit program scope: dry run writes only JSON/report; children-first execution uses the existing OpenCode deleter or feature-detected forget. Each action gets fresh trim_plan R3/R4/R7, no cached ok. Skips keep ancestors; pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
+#   comment=The ONE trim executor for history prune, sweep and sessions --prune, with an optional explicit program scope: dry run writes only JSON/report; children-first execution uses the existing OpenCode deleter or feature-detected forget. Each action gets fresh trim_plan R3/R4/R7, no cached ok, then write_originals' verified full original; a changed source or failed original skips the action, never deleting. Skips keep ancestors; pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None):
@@ -1720,7 +1929,8 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                          exports=exports, programs=programs)
         path = write_trim_plan(plan, settings)
         result = {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
-                  'waiting': [], 'failures': [], 'pruned_at_policy': 'OpenCode: DELETE returned; Claude: state by id shows archived and no forget_pending (this run or the next)',
+                  'waiting': [], 'failures': [], 'originals': [],
+                  'pruned_at_policy': 'OpenCode: DELETE returned; Claude: state by id shows archived and no forget_pending (this run or the next)',
                   'exports': {'exported': [], 'failures': []}}
         if print_report:
             print_trim_plan(plan, dry_run=dry_run)
@@ -1782,6 +1992,16 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                 continue
             removed = decision['removes']
             try:
+                result['originals'].extend(write_originals(con, settings, decision, removed, sources=sources,
+                                                           host=host, state_root=plan['host'].get('state_root')))
+            except OriginalChanged as error:
+                skip(key, str(error))
+                continue
+            except Exception as error:
+                result['failures'].append({'key': key, 'reason': 'full original not written: ' + str(error)})
+                skip(key, 'full original not written: ' + str(error))
+                continue
+            try:
                 if row['backend'] == 'opencode':
                     done, failed = _delete([row['id']])
                     if failed or not done:
@@ -1816,7 +2036,8 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
             result['failures'].extend({'source': 'export', **failure} for failure in result['exports']['failures'])
         history_log('prune ' + compact({k: v for k, v in result.items() if k != 'plan'}), settings)
         if print_report:
-            print(f"Trim result: {len(result['deleted'])} conversations deleted; {len(result['skipped'])} skipped; {len(result['pending'])} pending host completion; {len(result['waiting'])} waiting for forget; {len(result['failures'])} failures.")
+            print(f"Trim result: {len(result['deleted'])} conversations deleted; {len(result['skipped'])} skipped; {len(result['pending'])} forgotten on the host, recorded on the next run; {len(result['waiting'])} waiting for forget; {len(result['failures'])} failures.")
+            print(f"Full originals: {len(result['originals'])} files written and read back ({sum(o['bytes'] for o in result['originals']):,} bytes) in {plan['originals']['dir']}.")
             for item in result['skipped']:
                 print(f"  Kept {item['key']}: {item['reason']} (because of {item['blocked_by']}).")
         return result
@@ -1888,6 +2109,7 @@ def status(settings):
     con = open_archive(settings.archive_path, readonly=True)
     try:
         files = sorted(Path(settings.export_dir).glob('session-history-*.jsonl.gz'))
+        originals = sorted(Path(settings.originals_dir).glob('*/*.tar.gz'))
         return {'status': 'complete' if con else 'empty',
                 'settings': {k: v for k, v in vars(settings).items() if k != 'problems'},
                 'problems': list(settings.problems), 'archive_path': settings.archive_path,
@@ -1898,6 +2120,7 @@ def status(settings):
                 'raw_bytes': con.execute('SELECT coalesce(sum(raw_bytes),0) FROM sessions').fetchone()[0] if con else 0,
                 'body_bytes': con.execute('SELECT coalesce(sum(body_bytes),0) FROM sessions').fetchone()[0] if con else 0,
                 'exports': len(files), 'export_bytes': sum(p.stat().st_size for p in files),
+                'originals': len(originals), 'originals_bytes': sum(p.stat().st_size for p in originals),
                 'last_sweep_at': meta_get(con, 'last_sweep_at'), 'last_sweep': meta_get(con, 'last_sweep'),
                 'last_export_at': meta_get(con, 'last_export_at'),
                 'seals_backfilled_at': meta_get(con, 'seals_backfilled_at')}

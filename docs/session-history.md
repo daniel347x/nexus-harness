@@ -7,7 +7,9 @@ child conversation link. It saves **no thinking, tool output or attachments**.
 Native fork transcripts retain their copied base conversation, in file order.
 
 Archiving and dry runs delete nothing. Only an explicit `history prune`, or a
-sweep after Dan switches trimming on, removes verified live copies. `junk`
+sweep after Dan switches trimming on, removes verified live copies, and only
+after writing each one's **full original**, compressed and read back, beside the
+backups (§ *Full originals*). `junk`
 removes only the Claude host's empty-sid derived-row residue, not
 conversations. The pane's History reader is separate: no reducer is imported
 into a request thread.
@@ -18,6 +20,7 @@ into a request thread.
 |---|---|
 | `~/.local/state/opencode-companion/history/archive.sqlite3` | Working SQLite archive on WSL ext4; directory 0700, file 0600; WAL, FULL synchronous commits, 10-second SQLite busy timeout |
 | `E:\__daniel347x\__Files\SessionHistoryArchives\session-history-YYYY-MM.jsonl.gz` | Complete monthly backups in the Windows folder Dan backs up (`/mnt/e/__daniel347x/__Files/SessionHistoryArchives` in WSL) |
+| `…\SessionHistoryArchives\full-originals\YYYY-MM\<backend>-<id>.tar.gz` | One trimmed conversation's full original each, written by the trim before it deletes anything (`originals_dir`) |
 | `~/.local/state/opencode-companion/program-seals.jsonl` | Append-only local seal index, owned by `oc_seal_ledger.py`; a missing line means unsealed |
 | `dirname(archive_path)/history.log` | The detached seal child's and daily sweep's output, plus seal-backfill diagnostics |
 
@@ -110,6 +113,10 @@ The single `trim_plan` rule reports the first failing rule, in this order:
 The report ends with the explicit Managers / unsealed / pinned / unverified
 check. Cheap exclusions name known archive/OpenCode members; the host is read
 only for programs that pass the ledger-age and current-seal checks.
+Conversations already gone from the live stores (trimmed before, or removed by
+hand) are one count, *Already gone from the live stores (in 📦 History)*, not
+"Kept" lines. The report also says where the full originals go and how many
+files the run would write.
 
 `trim_enabled` stays **false**. Dan sees the dry run and opens a few archived
 programs in 📦 History before he decides whether the Manager switches trimming
@@ -125,10 +132,17 @@ conversation that action removes. A changed/unarchived descendant keeps its
 ancestors, with the failing key in the result. The two original Workflowy
 root/seal observations are reused, not a cached verification result.
 
+Then, still before the deletion, `write_originals` writes that action's full
+original (§ *Full originals*) and reads it back. A source that changed since
+the check is a skip; a write or read-back failure is a skip and a failure. Either
+way that conversation and its ancestors stay live, and nothing half-written is
+left behind.
+
 `pruned_at` is written after an OpenCode DELETE returns. A Claude background
 job is not completion: the executor reads `state` once by id after acceptance
 and records deletion only when `archived` is present and `forget_pending` is
-clear. Otherwise it reports pending; the next run observes the tombstone again.
+clear. Otherwise it reports the conversation as *forgotten on the host,
+recorded on the next run*; the next run observes the tombstone again.
 No polling wait delays the command. Completed changes republish their months
 through the existing complete, atomic export writer. Database files do not
 shrink; their freed pages are reused, with no VACUUM.
@@ -192,11 +206,13 @@ types use their defaults and are listed once by `history status`.
 | `sweep_start_delay_minutes` / `sweep_check_minutes` | 10 / 15 |
 | `export_grain` | `"month"` (`"year"` is also supported) |
 | `archive_path` / `export_dir` / `seal_ledger_path` | The paths above |
+| `originals_dir` | `"full-originals"`: relative = a folder under `export_dir` (so it follows the backup folder); an absolute path stands alone |
 | `pins_path` | `~/.local/state/opencode-companion/transcription-pane/session-pins.json` |
 | `trim_sealed_days` / `trim_enabled` | 7 / `false` (Dan's automatic-trim switch) |
 
 **For tests or measurements, override all four output paths** (`archive_path`,
-`export_dir`, `seal_ledger_path`, `pins_path`) in a scratch config. A fresh HOME
+`export_dir`, `seal_ledger_path`, `pins_path`) in a scratch config; a relative
+`originals_dir` follows `export_dir` there. A fresh HOME
 alone does not redirect the absolute Windows backup folder. To isolate
 telemetry's own cache too, set `OC_TELEMETRY_DIR` before the process imports it.
 
@@ -208,8 +224,17 @@ Session keys are `claude:cc-<canonical uuid>`,
 `claude:cc-<parent uuid>/agent-<id>`, and `opencode:<session id>`.
 Session metadata, its zlib-level-6 JSON body, and its aggregate unit commit in
 one transaction. A changed attribution also removes the old aggregate if its
-last member left, in that same transaction. A concurrent record-only capture
-cannot overwrite a conversation already captured from its transcript.
+last member left, in that same transaction. Under that transaction the writer
+rereads the stored row and writes nothing when it is trimmed (`pruned_at` set:
+the stored copy is the only one left), when a record-only capture would replace
+a conversation already captured from its transcript, or when an overlapping
+run's capture is **older** than the stored one of the same source (L-35): a
+transcript with the same inode and fewer bytes or an older `mtime_ns`; an
+OpenCode capture with an older `time_updated`, or at the same `time_updated`
+fewer messages or an older idle marker (a newer `time_updated` with fewer
+messages is a revert, and is taken). A Claude conversation the host has
+forgotten (its record carries `archived`, pending or complete) is never
+captured again: a file at its old path is a re-created fragment.
 Metadata retains names, source records, costs/tokens, models,
 effort, telemetry and seals. Archive columns use epoch milliseconds; the
 live-compatible `turn_facts_json` uses seconds and the existing `TurnLedger`
@@ -283,3 +308,42 @@ uncompressed hash, retains the newest session image and the unit image with
 greatest `archived_at`, initializes the required meta keys, and publishes the
 completed database to `--to`. Session/unit rows and body hashes are restorable
 from these files alone; sweep/export meta timestamps are local run metadata.
+
+## Full originals
+
+History keeps the reduced copy. The trim also keeps, before it deletes a
+conversation, **everything that deletion removes**, compressed, in
+`originals_dir` (default `export_dir/full-originals`, so on E: and in Dan's
+drive backup). One gzip tar per conversation, filed by the UTC month of its
+`created_at`:
+
+- `full-originals/YYYY-MM/opencode-ses_….tar.gz`: `session.json` (the session
+  info) and `messages.json` (every message with its parts), fresh unfiltered
+  GETs whose witness must equal the verified stored one.
+- `full-originals/YYYY-MM/claude-cc-<uuid>.tar.gz`: the transcript
+  (`projects/<project>/<uuid>.jsonl`), its folder (`projects/<project>/<uuid>/`:
+  subagents and their `.meta.json`), the host run folder `forget` also removes
+  (`run/<uuid>/gNNNNNN/`: `prompt.md`, `launch.json`, settings, the raw
+  stdout/stderr/stdin streams), and `host-record.json` (the host's `state`
+  record). Transcripts must still match their stored witnesses; a subagent
+  transcript the archive lacks keeps the conversation live. The host's derived
+  database rows are not copied: they are rebuilt from those raw streams.
+- Every file carries `manifest.json`: key, backend, program, title,
+  `created_at`, `written_at`, the stored witnesses, and each member's source,
+  size and SHA-256.
+
+Each file is written to a temp file in its month folder, fsynced, atomically
+replaced, then read back member by member against the SHA-256 of what was
+read; a failed file is removed. Writing again (a retried action) replaces it
+whole. JSON is written with ASCII escapes, so lone UTF-16 code units in cropped
+tool output survive exactly. `history status` counts them (`originals`,
+`originals_bytes`). `rebuild`, `status`'s export count, `export` and the V3 index
+read only top-level `session-history-*` files and never see this subfolder.
+
+To read one back by hand (no restore tool), from WSL or Windows `tar`:
+
+```sh
+tar -tzvf …/full-originals/2026-10/claude-cc-UUID.tar.gz            # list
+tar -xzf  …/full-originals/2026-10/opencode-ses_ID.tar.gz -C /tmp/x  # extract
+tar -xzOf …/full-originals/2026-10/opencode-ses_ID.tar.gz messages.json | jq . | less
+```

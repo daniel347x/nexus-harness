@@ -10,8 +10,10 @@ import oc_history_settings as settings
 
 
 def expanded_defaults(home):
-    return {key: value.replace('~/', str(home) + '/') if isinstance(value, str) else value
-            for key, value in settings.DEFAULTS.items()}
+    values = {key: value.replace('~/', str(home) + '/') if isinstance(value, str) else value
+              for key, value in settings.DEFAULTS.items()}
+    values['originals_dir'] = values['export_dir'] + '/' + values['originals_dir']
+    return values
 
 
 def test_defaults_and_repository_file(tmp_path, monkeypatch):
@@ -21,7 +23,20 @@ def test_defaults_and_repository_file(tmp_path, monkeypatch):
     loaded = asdict(settings.load())
     assert loaded.pop('problems') == ()
     assert loaded == expanded_defaults(tmp_path)
-    assert len(loaded) == 15
+    assert len(loaded) == 16
+    assert loaded['originals_dir'] == '/mnt/e/__daniel347x/__Files/SessionHistoryArchives/full-originals'
+
+
+@pytest.mark.parametrize('value,expected', [(None, '{export}/full-originals'), ('kept', '{export}/kept'),
+                                            ('~/elsewhere', '{home}/elsewhere'), ('/absolute/originals', '/absolute/originals')])
+def test_originals_follow_export_dir_unless_absolute(tmp_path, monkeypatch, value, expected):
+    config = tmp_path / 'settings.json'
+    config.write_text(json.dumps({'export_dir': '~/exports', **({'originals_dir': value} if value else {})}))
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    loaded = settings.load()
+    assert loaded.originals_dir == expected.format(export=tmp_path / 'exports', home=tmp_path)
+    assert not loaded.problems
 
 
 def test_repository_override(tmp_path, monkeypatch):

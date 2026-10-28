@@ -1667,3 +1667,220 @@ def test_record_only_write_rechecks_fresh_witness_under_transaction_two_connecti
     assert data_rows(e.con) == captured[0] and e.con.total_changes == changes
     assert [t['text'] for t in body(e.con, CC)] == ['prompt', 'answer']
     assert h.verified(CC, con=e.con, sources=e.sources) == (False, 'source-gone')
+
+
+def append_turn(e, backend, text):
+    if backend == 'claude':
+        with e.path.open('ab') as output:
+            output.write((json.dumps(record('user', text)) + '\n').encode())
+    else:
+        e.sources.messages[SID].append({'id': text, 'type': 'user', 'text': text, 'time': {'created': MS + 3000}})
+        e.sources.infos[0]['time']['updated'] += 1000
+
+
+def test_trimmed_row_is_never_replaced_two_connections(archive_env):
+    e = archive_env
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    append_turn(e, 'claude', 'late turn')  # A's capture is NEWER than the stored row: only pruned_at refuses it
+    landed = []
+    original = e.telemetry.session
+
+    def prune_lands(sid):
+        if sid == 'cc-' + UUID and not landed:
+            # A holds its capture; meanwhile a prune trims the stored conversation and records it.
+            other = h.open_archive(h.oc_history_settings.load().archive_path)
+            try:
+                assert h._mark_pruned(other, [CC]) == [CC]
+                landed.append(data_rows(other))
+            finally:
+                other.close()
+        return original(sid)
+
+    e.telemetry.session = prune_lands
+    changes = e.con.total_changes
+    result = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert len(landed) == 1 and result['written'] == [] and not result['failed']
+    assert data_rows(e.con) == landed[0] and e.con.total_changes == changes
+    assert [t['text'] for t in body(e.con, CC)] == ['prompt', 'answer']
+
+
+@pytest.mark.parametrize('backend', ['claude', 'opencode'])
+def test_older_capture_never_replaces_newer_two_connections(archive_env, backend):
+    e = archive_env
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    key, sid = (CC, 'cc-' + UUID) if backend == 'claude' else (OC, SID)
+    append_turn(e, backend, 'first late turn')  # S1: what run A captures
+    landed = []
+    original = e.telemetry.session
+
+    def newer_capture_lands(current):
+        if current == sid and not landed:
+            # A holds S1; the conversation writes S2, and run B archives it (a prune could verify it now).
+            append_turn(e, backend, 'second late turn')
+            other = h.open_archive(h.oc_history_settings.load().archive_path)
+            try:
+                sources = FakeSources(e.sources.projects, copy.deepcopy(e.sources.infos),
+                                      copy.deepcopy(e.sources.messages), copy.deepcopy(e.sources.records))
+                result = h.archive(other, h.Selection(sessions={key}), sources=sources, telemetry=FakeTelemetry())
+                assert result['written'] == [key]
+                landed.append(data_rows(other))
+            finally:
+                other.close()
+        return original(current)
+
+    e.telemetry.session = newer_capture_lands
+    changes = e.con.total_changes
+    result = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert len(landed) == 1 and result['written'] == [] and not result['failed']
+    assert data_rows(e.con) == landed[0] and e.con.total_changes == changes
+    assert body(e.con, key)[-1]['text'] == 'second late turn'
+    row = e.con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
+    assert e.sources.live_witness(row) == row['witness']  # the stored capture is the live state
+
+
+def test_forgotten_transcript_recreated_at_its_path_is_never_captured(archive_env):
+    e = archive_env
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    before, changes = data_rows(e.con), e.con.total_changes
+    # forget accepted but not yet recorded; a native process left open writes a fragment at the old path
+    e.sources.records[0].update(owner='gone', archived={'at': MS + 5000, 'key': CC, 'by': 'forget'}, forget_pending=True)
+    e.path.unlink()
+    jsonl(e.path, [record('user', 'fragment')])
+    e.sources._transcripts = None
+    result = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert result['written'] == [] and result['source_gone'] == [CC] and not result['failed']
+    assert data_rows(e.con) == before and e.con.total_changes == changes
+
+
+def test_trim_report_shows_trimmed_rows_as_already_gone_not_kept(trim_env, monkeypatch, capsys):
+    e = trim_env
+    e.host.implemented, e.host.pending = ['forget'], True
+    fake_oc_delete(e, monkeypatch)
+    run = dict(sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins)
+    first = h.prune(e.con, **run)
+    output = capsys.readouterr().out
+    assert first['deleted'] == [OC] and [p['key'] for p in first['pending']] == [CC]
+    assert '1 forgotten on the host, recorded on the next run' in output and 'pending host completion' not in output
+    h.prune(e.con, dry_run=True, **run)
+    output = capsys.readouterr().out
+    assert 'Already gone from the live stores (in 📦 History): 2 conversations (1 program).' in output
+    assert 'Kept' not in output
+
+
+def test_prune_dry_run_names_originals_folder_and_writes_none(trim_env, capsys):
+    e = trim_env
+    e.host.implemented = ['forget']
+    settings = h.oc_history_settings.load()
+    result = h.prune(e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins, dry_run=True)
+    assert result['plan']['originals'] == {'dir': settings.originals_dir, 'files': 2}
+    assert f"Full originals: 2 compressed files would be written to {settings.originals_dir}/YYYY-MM/" in capsys.readouterr().out
+    assert Path(settings.originals_dir).parent == Path(settings.export_dir) and not Path(settings.originals_dir).exists()
+
+
+def tar_files(path):
+    import tarfile
+    with tarfile.open(path, 'r:gz') as tar:
+        return {m.name: tar.extractfile(m).read() for m in tar}
+
+
+def test_prune_writes_each_verified_full_original_before_its_deletion(trim_env, monkeypatch):
+    e = trim_env
+    e.host.implemented = ['forget']
+    agent = e.path.with_suffix('') / 'subagents/agent-child.jsonl'
+    jsonl(agent, [record('user', 'archived child')])
+    agent.with_name('agent-child.meta.json').write_text('{"agentType":"fixture"}')
+    run = e.tmp / 'state' / UUID / 'g000001'
+    run.mkdir(parents=True)
+    (run / 'stdout.bin').write_bytes(b'raw stream')
+    (run / 'prompt.md').write_text('the seat prompt')
+    e.sources.records[0]['run_dir'] = str(run)
+    e.sources._transcripts = None
+    archive_and_export(e)
+    settings = h.oc_history_settings.load()
+    folder = Path(settings.originals_dir) / '2026-10'
+    oc_file, cc_file = folder / f'opencode-{SID}.tar.gz', folder / f'claude-cc-{UUID}.tar.gz'
+    live = {'info': copy.deepcopy(e.sources.infos[0]), 'messages': copy.deepcopy(e.sources.messages[SID]),
+            'transcript': e.path.read_bytes(), 'agent': agent.read_bytes()}
+    present = []
+    fake_oc_delete(e, monkeypatch, after=lambda sid: present.append(oc_file.exists()))
+    call = e.host.call
+
+    def host_call(method, **params):
+        if method == 'forget':
+            present.append(cc_file.exists())
+        return call(method, **params)
+
+    e.host.call = host_call
+    result = e.run()
+    assert present == [True, True] and set(result['deleted']) == {OC, CC, CC + '/agent-child'} and not result['failures']
+    assert sorted(o['path'] for o in result['originals']) == sorted([str(oc_file), str(cc_file)])
+    oc = tar_files(oc_file)
+    assert list(oc) == ['manifest.json', 'session.json', 'messages.json']
+    assert json.loads(oc['session.json']) == live['info'] and json.loads(oc['messages.json']) == live['messages']
+    cc, project = tar_files(cc_file), e.path.parent.name
+    assert cc[f'projects/{project}/{UUID}.jsonl'] == live['transcript']
+    assert cc[f'projects/{project}/{UUID}/subagents/agent-child.jsonl'] == live['agent']
+    assert cc[f'projects/{project}/{UUID}/subagents/agent-child.meta.json'] == b'{"agentType":"fixture"}'
+    assert cc[f'run/{UUID}/g000001/stdout.bin'] == b'raw stream' and cc[f'run/{UUID}/g000001/prompt.md'] == b'the seat prompt'
+    assert json.loads(cc['host-record.json'])['execution_id'] == 'cc-' + UUID
+    manifests = {}
+    for key, files in ((OC, oc), (CC, cc)):
+        manifest = manifests[key] = json.loads(files.pop('manifest.json'))
+        assert manifest['key'] == key and manifest['format'] == 'session-history-original'
+        assert {f['name']: f['sha256'] for f in manifest['files']} == {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}
+    assert set(manifests[CC]['witnesses']) == {CC, CC + '/agent-child'} and set(manifests[OC]['witnesses']) == {OC}
+    assert not [p for p in folder.iterdir() if p.name.startswith('.')]
+    # The backup readers see only their own files beside the originals subfolder.
+    assert h.status(settings)['exports'] == 1 and h.status(settings)['originals'] == 2
+    assert h.export_archive(e.con)['exported'] == []
+    restored = h.rebuild(settings.export_dir, e.tmp / 'rebuilt.sqlite3')
+    rebuilt = h.open_archive(restored['path'], readonly=True)
+    try:
+        assert restored['files'] == 1 and data_rows(rebuilt) == data_rows(e.con)
+    finally:
+        rebuilt.close()
+
+
+@pytest.mark.parametrize('fault', ['replace', 'read-back'])
+def test_prune_failed_original_keeps_conversation_live(trim_env, monkeypatch, fault):
+    e = trim_env
+    settings, real_replace = h.oc_history_settings.load(), os.replace
+
+    def replace(source, target):
+        if 'full-originals' not in str(target):
+            return real_replace(source, target)
+        if fault == 'replace':
+            raise OSError('E: is not reachable')
+        real_replace(source, target)
+        Path(target).write_bytes(b'not a tar')
+
+    monkeypatch.setattr(h.os, 'replace', replace)
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert calls == [] and result['deleted'] == [] and result['originals'] == []
+    assert [s['key'] for s in result['skipped']] == [OC] and 'full original not written' in result['skipped'][0]['reason']
+    assert [f['key'] for f in result['failures']] == [OC]
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (OC,)).fetchone()[0] is None
+    assert not [p for p in Path(settings.originals_dir).rglob('*') if p.is_file()]
+
+
+@pytest.mark.parametrize('backend', ['claude', 'opencode'])
+def test_prune_source_changed_after_recheck_is_a_skip_without_original(trim_env, monkeypatch, backend):
+    e = trim_env
+    e.host.implemented = ['forget']
+    key = CC if backend == 'claude' else OC
+    actual = h.trim_plan
+
+    def plan(*args, **kw):
+        fresh = actual(*args, **kw)
+        if kw.get('recheck_key') == key:
+            append_turn(e, backend, 'arrived after the last-moment check')
+        return fresh
+
+    monkeypatch.setattr(h, 'trim_plan', plan)
+    fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert key not in result['deleted'] and not result['failures']
+    assert [s['key'] for s in result['skipped']] == [key] and 'changed since it was verified' in result['skipped'][0]['reason']
+    assert [o['key'] for o in result['originals']] == [k for k in (OC, CC) if k != key]
+    assert not any(method == 'forget' for method, _ in e.host.calls) or backend == 'opencode'
