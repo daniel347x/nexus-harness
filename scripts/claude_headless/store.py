@@ -10,6 +10,11 @@ import time
 import uuid
 
 
+FORGET_TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', 'recoveries', 'results',
+                 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets')
+JUNK_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+
+
 def sync_directory(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -222,6 +227,40 @@ class Store:
     def commit(self):
         if not self.depth:
             self.db.commit()
+
+    # @beacon[
+    #   id=opc@Store.forget_batch,
+    #   slice_labels=opc-basic,opc-rows,
+    #   kind=ast,
+    #   comment=Delete one exact sid from one forget table on the host connection: indexed sid-equality subquery selects at most 64 rowids per SQL step and the outer DELETE uses only rowid lookups (an outer sid predicate would scan that sid's whole range); at most 2000 rows and a 2 ms work budget in one measured Store.batch including commit, then the worker yields.,
+    # ]
+    def forget_batch(self, table, sid, limit=2000):
+        """One committed deletion slice; the caller yields before asking for another.
+
+        Small indexed rowid steps with a 2 ms work budget leave room for FULL-sync commit inside the 20 ms
+        slice target. Return the actual transaction time too, including that commit;
+        the worker reduces its next row budget after a slow slice. No replay, second
+        connection, row counts, or transaction spanning an await.
+
+        Keep sid equality in the LIMIT subquery, NOT redundantly on the outer
+        DELETE: with a composite sid index SQLite otherwise scans all 13.48 M
+        empty-sid diagnostics even when deleting a single selected rowid.
+        """
+        if table not in FORGET_TABLES:
+            raise ValueError('unsupported forget table')
+        if self.depth:
+            raise RuntimeError('forget requires its own Store.batch')
+        limit = min(max(int(limit), 1), 2000)
+        started, deleted = time.monotonic(), 0
+        with self.batch():
+            while deleted < limit:
+                step = min(64, limit - deleted)
+                changed = self.db.execute(f'DELETE FROM {table} WHERE rowid IN '
+                    f'(SELECT rowid FROM {table} WHERE sid=? LIMIT ?)', (sid, step)).rowcount
+                deleted += changed
+                if changed < step or time.monotonic() - started >= .002:
+                    break
+        return deleted, (time.monotonic() - started) * 1000
 
     def get(self, table, sid, key=None):
         if table == 'sessions':

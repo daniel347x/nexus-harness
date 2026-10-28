@@ -88,6 +88,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `observer_recoveries`, `finish_observer_switch` | Read the independent master/per-program report queue (optional `operation_id`); finish retains actual outcome/receipts and releases the host admission fence. Reports/publication/notice delivery never hold native settlement or switching. |
 | `state`, `list` | `state`: `execution_id`, any session at any age; it also answers `last_synthetic_result`, the newest background result (a wake-up turn's last word, which may also name an absorbed input; null when none), read from its own row. `list` answers by default the sessions whose most recent turn (last output, input, generation start or first launch) is within the last **two weeks** (`LIST_WINDOW_DAYS`, health `list_window_days`), plus every live or busy one regardless of age (owner not proved gone, an input awaiting its result, a pending recovery); a record with no timestamp is never taken for old. `all: true` answers everything, `window_days: N` another window. Three selectors answer at any age instead of a window, together every record any of them names: `execution_ids` exactly those ids (ask for an older session by id), `programs: [CORE…]` every member of those program cores (`program` exactly `[ap:CORE]`, else the `program_core` launch label: the pane's own rule; `[ap:CORE]` is accepted too) and `live: true` every record that is not ended (whatever the pane's `_ended` does not call ended, plus every live or busy one: a superset of the pane's live rows). `summary: true` omits the bulky detail fields `LIST_SUMMARY_OMITS` (launch argv/paths, tool/MCP lists, effective-settings dumps; the row says `summary: true`; records carry no result copies); `socket` (same AP core) narrows. Unknown parameters and malformed values are ignored and callers re-filter (an older host answers every full record). `list` reads an in-memory copy of the session records (`Store.cached_sessions`, below) and copies and completes only the rows it answers, so a narrow answer costs what it returns. Whole-inventory checks pass `all` (the guarded restart, prefix resolution, registry/seal/launch checks, `socket` listings); the pane sidebar passes its view window and separate exact-id/program selectors (`all` only for Everything live), while the quota/busy lines use the default. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `program_activity` | Read-only `since` (epoch **ms**) → `{programs: [{core, last_at, sessions}], as_of}` from `Store.cached_sessions`, no SQL/decode/record copy. Uses the one `list_program` rule and `list_recency` (seconds → ms). `last_at` is the newest activity of any member; `sessions` counts **all** members, any age. Answers cores whose known `last_at >= since`, newest first, ties by core; undated records alone supply no activity evidence. Missing/malformed `since` means 0. `as_of` is epoch ms on the host clock. No cap or expiry. Feature-detect through health `implemented`; an older host's unknown method falls back to the slow windowed list. |
+| `forget` | Exactly one of `execution_ids: ["cc-UUID", …]` or `empty_sid: true` → immediate `{job, accepted: [ids], skipped: [{id, reason}]}`, then background deletion. The only session admission test is `settlement.owner_proved_gone`; skip reasons are `unknown`, `not-ended`, `already-archived`. Unknown parameters/malformed selectors are a `ValueError`. No confirmation, ID cap, archive verification or trim-policy decision on the host; the archive-first trim planner owns eligibility. |
 | `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
 | `get_context_usage` | Operator read: exact `execution_id` + current integer `generation`; asks that owned native process for context and applies its role/profile/launch target. Python `await client.context(execution_id,generation)` is the same call. No transcript/catalog/cumulative fallback. |
 | `context_status` | Private MCP callback: exact launch `execution_id` + generation capability `binding`, injected by the host, never model-supplied. No other params. Same measurement as `get_context_usage`; invalid/foreign/old-generation capability refuses. |
@@ -105,6 +106,50 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `release_input` | `execution_id`, nonempty `disposition`, optional `message_uuids` (list) or `recovery_id` (its source inputs); default every unfinished, unreleased input. The general way out of an input no process can answer: an owner proved gone, an input an earlier generation accepted, one the writer never wrote (`withheld`), or a live process natively idle with its turn closed (its result was lost). Each is marked `released_by_operator` (status `uncertain`, never completed, **never replayed**) and stops gating Send/close; one a process may still answer is returned under `held` with the reason (ownership unknown, a draining exit, a running turn), never released. The recovery that covered the released inputs is dispositioned (`resolve_recovery`), escalations that exist only because those inputs never got a result (`recovery_failed`, `startup_failure`, `ownership_unknown`, …) are acknowledged with the same disposition; auth, billing and model alerts stay open. A recovery claimed or sending refuses the call. Returns `released`, `held`, `completed`, `already_released`, `recovery`, `acknowledged_escalations`, `pending_escalations`, `message_replayed:false`; journaled as `input_released`. |
 | `clear_infrastructure_error` | `execution_id`, nonempty `disposition`: once storage works again. Journals the clearing first (the probe), counts the bytes drained but not retained and the inputs never written (marked `withheld`), indexes retained-but-unindexed bytes as `raw_reconciliation_gap`, restores the state and resyncs the stdout parser (at a frame boundary it parses on; mid-frame, the rest of that frame is kept as one `raw_resync_fragment`); the record keeps a `retention_gap` and `protocol_attention`, and a live process gets one native readback (fresh session state, redelivered permission requests). Inputs the gap may have answered stay pending for `release_input`; a gap never schedules an automatic `continue` (its exit escalates `reconciliation_uncertain`). A stored record just drops the marker, journaled. Returns the state plus `cleared`. |
 | `settle_for_restart` | `execution_id`, `generation`, optional `allow_stop` (bool, default false); the guarded restart's settle for a session whose only operator hold is "native background task level is unknown", under the Send gate. Runs the collector's native readback (`collection.observe_readback`): idle with a fresh empty level → `settled` (nothing closed; the restart then uses `close_input`). Task, running state, new work or another hold → `held`. No answer/snapshot within 30 s or a malformed answer: without `allow_stop` → `refused`; with it, only if the process-tree proof holds (idle, no recorded task, no other hold, no work since the readback, PID witness alive, no descendant but `claude_context_mcp.py`) → one SIGTERM, `stopped` with the proof (`close_reason: restart_process_stop`, no startup-failure incident). Anything else → `refused` with the reason. |
+
+Forgotten sessions remain reachable: one committed record replacement keeps
+`state: "exited"`, `owner: "gone"` and adds
+`archived: {at: <epoch ms>, key: "claude:cc-UUID", by: "forget"}` plus
+`forget_pending: true`. `state`, `list all` and `list execution_ids` keep answering
+that tombstone at any age. The default list also shows a newly archived tombstone
+for its normal window, without rewriting its historical activity timestamps.
+`resume`, `launch resume:true`, a fork from it and `reconnect` refuse with
+`archived on ‹UTC date›; its conversation is in 📦 History (‹key›)`.
+
+The host uses one background worker and its existing SQLite connection. Each
+exact-sid deletion batch commits at most 2,000 rows, checks elapsed work in small
+SQL steps (2 ms work budget, 3 ms adaptive transaction target, 20 ms slice ceiling)
+and gives pending socket I/O eight zero-delay loop turns before the next batch.
+The sid-equality subquery selects a bounded rowid set; the outer delete uses only
+primary-key lookups, never a scan of that sid's entire range. It deletes from
+`events`, `receipts`, `permissions`, `controls`, `incidents`, `recoveries`,
+`results`, `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`
+and `row_sets`, then removes `<state>/<uuid>/`, the recorded transcript and its
+sibling `<uuid>/` subagent folder in an executor. Missing paths are already gone.
+Only afterwards does one committed record write clear `forget_pending`.
+The tombstone is never deleted; no `VACUUM` runs, so the database file keeps its
+size and SQLite reuses the freed pages.
+
+`empty_sid: true` uses the same worker for exactly `row_sets`, `rows`, `row_parts`,
+`row_keys`, `row_diagnostics` and `row_incidents` with SQL `sid = ''`. It leaves
+empty-sid `events`, `incidents`, `quota_checks`, `observations` and
+`observer_recoveries` untouched, and removes no files or session records.
+Its durable `meta.forget_empty_sid` marker is `started` before admission and
+`complete` after deletion; `started` resumes after bind. Its accepted/current ID
+is `""`. The Manager runs `bash scripts/oc.sh history junk` once after the guarded
+restart; the CLI prints admission and health progress until completion or Ctrl-C.
+Stopping that monitor never cancels deletion. An older host gets one line saying
+it needs the Manager's restart, with no `forget` call or fallback deletion.
+
+Health advertises `forget` in `implemented` and reports exactly
+`forget: {status, queued, current, rows_deleted, done, failed}` from Host attributes:
+`queued` and `done` are job counts, `current` is an execution ID, `""` for junk, or null,
+`rows_deleted` is the committed row count, and `failed` is a list of `{id, error}`
+(exception type). Status is `idle`, `running`, `complete`, `failed` or `interrupted`.
+Further calls join the worker, never wait for it. Reconstruction skips tombstones
+without probes, incidents or record writes; after the socket binds it resumes
+any `forget_pending` work. Shutdown cancels the worker, never waits for deletion
+or refuses a restart. Activation is the Manager's guarded host restart.
 
 ### U04 controls (exact `execution_id` + current integer `generation` required)
 

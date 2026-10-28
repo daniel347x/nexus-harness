@@ -15,6 +15,71 @@ import pytest
 import oc_history as h
 
 
+def junk_host(monkeypatch, health, progress=(), error=None):
+    import oc_backend
+    calls = []
+    replies = iter([health, *({'forget': item} for item in progress)])
+
+    class Connection:
+        def __init__(self, path):
+            assert path == Path('/fixture/host.sock')
+
+        def call(self, method, **params):
+            calls.append((method, params))
+            if method == 'forget':
+                if error:
+                    raise error
+                return {'job': 'fixture', 'accepted': [''], 'skipped': []}
+            return next(replies)
+    monkeypatch.setattr(oc_backend, 'HostConnection', Connection)
+    monkeypatch.setattr(oc_backend, 'host_socket', lambda: Path('/fixture/host.sock'))
+    monkeypatch.setattr(h.time, 'sleep', lambda seconds: None)
+    return calls
+
+
+def test_junk_old_host_needs_only_its_manager_restart_line(monkeypatch, capsys):
+    calls = junk_host(monkeypatch, {'implemented': ['state', 'health']})
+    assert h.main(['junk']) == 1
+    assert calls == [('health', {})]
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1 and 'needs its guarded restart' in lines[0] and 'Manager' in lines[0]
+
+
+def test_junk_unknown_method_race_has_the_same_restart_line(monkeypatch, capsys):
+    from oc_backend import SeatError
+    calls = junk_host(monkeypatch, {'implemented': ['forget']}, error=SeatError('ValueError: unknown method'))
+    assert h.main(['junk']) == 1
+    assert calls == [('health', {}), ('forget', {'empty_sid': True})]
+    assert len(capsys.readouterr().out.splitlines()) == 1
+
+
+def test_junk_prints_progress_until_done_without_opening_archive(monkeypatch, capsys):
+    progress = [{'status': status, 'queued': 0, 'current': '' if status == 'running' else None,
+                 'rows_deleted': n, 'done': int(status == 'complete'), 'failed': []}
+                for status, n in [('running', 2000), ('complete', 4000)]]
+    calls = junk_host(monkeypatch, {'implemented': ['forget']}, progress)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('junk must not open the archive or read/decode a conversation')
+    monkeypatch.setattr(h, 'open_archive', forbidden)
+    assert h.main(['junk']) == 0
+    assert calls == [('health', {}), ('forget', {'empty_sid': True}), ('health', {}), ('health', {})]
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines[0]['accepted'] == [''] and [row['forget'] for row in lines[1:]] == progress
+
+
+def test_junk_interrupt_stops_only_the_monitor(monkeypatch, capsys):
+    calls = junk_host(monkeypatch, {'implemented': ['forget']}, [
+        {'status': 'running', 'queued': 0, 'current': '', 'rows_deleted': 1, 'done': 0, 'failed': []}])
+
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(h.time, 'sleep', interrupt)
+    assert h.main(['junk']) == 130
+    assert calls == [('health', {}), ('forget', {'empty_sid': True}), ('health', {})]
+    assert 'deletion continues on the host' in capsys.readouterr().out
+
+
 UUID = '11111111-2222-4333-8444-555555555555'
 CC = 'claude:cc-' + UUID
 SID = 'ses_test12345678'
