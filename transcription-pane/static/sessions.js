@@ -618,7 +618,7 @@
     // @beacon[
     //   id=opc-pane@WAIT_RECOGNISERS,
     //   slice_labels=opc-pane,
-    //   kind=ast,
+    //   kind=span,
     //   comment=Owned-script wait recognisers shared by Claude background tasks and OpenCode foreground calls; commandWaits follows literal executable argv and common shell/env/timeout wrappers (not echoed examples), quoted paths/IDs work, and foreground helper waits stay busy rather than claiming a nonblocking doorbell.,
     // ]
     const WAIT_RECOGNISERS=Object.freeze([
@@ -665,6 +665,9 @@
       }
       return found;
     }
+    // @beacon-close[
+    //   id=opc-pane@WAIT_RECOGNISERS,
+    // ]
     function waitsOf(row) {
       if(row?.source!=='host')return [];
       const tasks=liveOf(row).background_tasks;

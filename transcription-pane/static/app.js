@@ -1108,7 +1108,7 @@ function refineCacheKey(frozen) {
 // @beacon[
 //   id=opc-pane@opcRefineSettings,
 //   slice_labels=opc-pane,
-//   kind=ast,
+//   kind=span,
 //   comment=This editor's Refine settings for Read Aloud in the conversation frame (sessions.js → read-aloud.js): the same provider, model, key, thinking, output cap and whole/budgeted history choice Refine itself uses here, read fresh at each click.,
 // ]
 globalThis.opcRefineSettings = () => {
@@ -1118,6 +1118,9 @@ globalThis.opcRefineSettings = () => {
   return { provider: p, model, apiKey: ls.get(K.key[p]) || '', thinking: getThink(), outputTokens,
     historyMode: refineHistoryMode(), budgetKb: Number(ls.get(K.ctxKb, '50')) || 50 };
 };
+// @beacon-close[
+//   id=opc-pane@opcRefineSettings,
+// ]
 
 function showRefineRunning(ctrl) {
   const slot = $('refine-slot');
