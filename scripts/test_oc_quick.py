@@ -189,7 +189,7 @@ class LaunchOrder(unittest.TestCase):
             events.append("home")
             return "[ap:ROOT01]", "root-uuid", "[ap:JOB001]"
 
-        async def write_root_and_board(root, text, board, row):
+        async def write_root(root, text):
             events.append("root_note")
             notes.append(text)
             return False
@@ -208,10 +208,10 @@ class LaunchOrder(unittest.TestCase):
             job = Path(tmp) / "job.md"
             job.write_text("## Task\nthree rows instead of two\n", encoding="utf-8")
             argv = ["oc_quick.py", "--parent", "[ap:DOCK01]", "--title", title, "--job", str(job), "--route", route,
-                    "--authority", AUTH, "--board", ""] + (["--fork-from", "ses_mgr"] if route == "fork" else [])
+                    "--authority", AUTH, "--purpose", "Why Dan wants it.", "--board", ""] + (["--fork-from", "ses_mgr"] if route == "fork" else [])
             with patch.object(sys, "argv", argv), patch.object(oc_quick, "check_runtimes"), \
                  patch.object(oc_quick, "check", check), patch.object(oc_quick, "create_home", create_home), \
-                 patch.object(oc_quick, "write_root_and_board", write_root_and_board), \
+                 patch.object(oc_quick, "write_root", write_root), \
                  patch.object(oc_quick, "load_config", return_value={"manager_session": "213"}), \
                  patch.object(oc_quick, "resolve_sid", return_value="ses_mgr"), \
                  patch.object(oc_quick, "oc_messages", return_value=self.MSGS), \
@@ -311,12 +311,8 @@ class ManagerFork(unittest.TestCase):
 
 
 class Small(unittest.TestCase):
-    def test_board_row(self):
-        row = oc_quick.board_row(root="[ap:ROOT01]", title="Three expander rows", route="fresh", job="[ap:JOB001]",
-                                 session="163", day="2026-10-10")
-        self.assertTrue(row.startswith("- `[ap:ROOT01]` ⚡ QUICK · Three expander rows · current -001"))
-        self.assertIn("seeded_by Manager-Session-163", row)
-        self.assertIn(oc_common.QUICK_PAGE, row)
+    def test_no_board_writer_remains(self):
+        self.assertFalse(hasattr(oc_quick, 'board_row'))
 
     def test_leading_json_reads_a_report_with_a_diff_after_it(self):
         self.assertEqual(oc_quick.leading_json('{\n "success": true,\n "edits_applied": 1\n}\n\n--- note (before)\n+++'),
@@ -376,7 +372,7 @@ class ProjectMaps(unittest.TestCase):
 
     def quick(self, flags, *, dry=True, route="scouted"):
         argv = ["oc_quick.py", "--parent", "[ap:PARENT]", "--title", "maps", "--job", str(self.job),
-                "--route", route, "--authority", AUTH, "--board", ""] + list(flags)
+                "--route", route, "--authority", AUTH, "--purpose", "Why Dan wants it.", "--board", ""] + list(flags)
         if dry:
             argv.append("--dry-run")
         if route == "fork":
@@ -385,7 +381,7 @@ class ProjectMaps(unittest.TestCase):
         with patch.object(sys, "argv", argv), patch.object(oc_quick, "check_runtimes") as runtimes, \
              patch.object(oc_quick, "load_config", return_value={}), \
              patch.object(oc_quick, "create_home", return_value=("[ap:ROOT01]", "root-uuid", "[ap:JOB001]")) as home, \
-             patch.object(oc_quick, "write_root_and_board", return_value=True) as write, \
+              patch.object(oc_quick, "write_root", return_value=True) as write, \
              patch.object(oc_seat, "start_quick_fork", return_value="ses_fork") as fork, \
              patch.object(oc_seat, "start_quick") as fresh, \
              patch.object(oc_seat, "refuse_claude_fork"), patch.object(oc_quick, "resolve_sid", return_value="ses_mgr"), \
@@ -713,7 +709,7 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
     job = tmp_path / 'job.md'
     job.write_text('## Task\nnew program\n')
     argv = ['oc_quick.py', '--parent', '[ap:DOCK01]', '--title', 'birth', '--job', str(job),
-            '--route', route, '--authority', AUTH, '--board', '', '--no-map']
+            '--route', route, '--authority', AUTH, '--purpose', 'Why Dan wants it.', '--board', '[ap:IGNORED]', '--no-map']
     if route == 'fork':
         argv += ['--fork-from', 'ses_mgr']
     if mode == 'dry':
@@ -753,7 +749,12 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
 
     async def write(*args):
         check_star()
-        events.append('board')
+        events.append('root_note')
+
+    async def card(wf, root, **kwargs):
+        check_star()
+        assert root == '[ap:ROOT01]' and kwargs['purpose'] == 'Why Dan wants it.' and kwargs['kind'] == 'quick'
+        events.append('card')
 
     def worker(**kwargs):
         check_star()
@@ -768,7 +769,8 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
     monkeypatch.setattr(oc_quick, 'Workflowy', Workflowy)
     monkeypatch.setattr(oc_quick, 'check', check)
     monkeypatch.setattr(oc_quick, 'wf_call', call)
-    monkeypatch.setattr(oc_quick, 'write_root_and_board', write)
+    monkeypatch.setattr(oc_quick, 'write_root', write)
+    monkeypatch.setattr(oc_quick, 'write_birth', card)
     monkeypatch.setattr(oc_seat, 'start_quick', worker)
     monkeypatch.setattr(oc_seat, 'start_quick_fork', worker)
     monkeypatch.setattr(oc_quick.subprocess, 'run', conductor)
@@ -782,7 +784,7 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
         assert '★ would star [ap:‹ROOT›] (Favorite programs)' in out
         assert events == [] and not pins.path.exists() and not pins.path.parent.exists()
     else:
-        assert events == ['root', 'ap', 'job'] + ([] if route == 'scouted' else ['worker']) + ['board', 'conductor']
+        assert events == ['root', 'ap', 'card', 'job'] + ([] if route == 'scouted' else ['worker']) + ['root_note', 'conductor']
         if mode == 'real':
             assert out.count('★ starred [ap:ROOT01]') == 1
             assert set(pins.all()) == {'program:ROOT01'}  # No job/worker/Conductor/session star.
@@ -793,3 +795,30 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize('flags', [[], ['--purpose', ''], ['--purpose', 'x' * 1401],
+                                  ['--purpose', 'ok', '--owed', 'Dan: ' + 'x' * 1400]])
+def test_bad_purpose_or_owed_refused_before_any_launch_write(tmp_path, monkeypatch, flags):
+    job = tmp_path / 'job.md'
+    job.write_text('Do it')
+    monkeypatch.setattr(sys, 'argv', ['oc_quick.py', '--parent', '[ap:DOCK01]', '--title', 'test',
+                                    '--job', str(job), '--route', 'fresh', '--authority', AUTH, *flags])
+    with patch.object(oc_quick, 'check') as check, patch.object(oc_quick, 'check_runtimes') as runtimes:
+        with pytest.raises(SystemExit):
+            oc_quick.main()
+        check.assert_not_called()
+        runtimes.assert_not_called()
+
+
+def test_write_root_never_reads_or_edits_the_board(monkeypatch):
+    calls = []
+    class WF:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def call(self, family, verb, params):
+            calls.append((family, verb, params))
+            return '{"success": true}'
+    monkeypatch.setattr(oc_quick, 'Workflowy', WF)
+    asyncio.run(oc_quick.write_root('[ap:ROOT01]', 'root note'))
+    assert calls == [('node', 'edit', {'node_handle': '[ap:ROOT01]', 'note': 'root note', 'return_diff': False})]

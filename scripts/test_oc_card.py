@@ -85,3 +85,35 @@ def test_workflowy_failure_never_publishes(env):
     wf.fail = ('anchor', 'point.capture')
     assert cli.main([ROOT, '--purpose', 'Purpose']) == 1
     assert cards.load(ROOT) is None
+
+
+def test_birth_failure_prints_exact_repair_and_does_not_raise(env, capsys):
+    import shlex
+    wf, cards = env
+    wf.fail = ('anchor', 'point.capture')
+    assert asyncio.run(cli.write_birth(wf, ROOT, purpose="Dan's purpose", owed=['Dan: inspect'], by='forklift', kind='quick')) is None
+    command = capsys.readouterr().out.split('Repair: ', 1)[1].strip()
+    assert shlex.split(command) == ['oc.sh', 'card', ROOT, '--purpose', "Dan's purpose", '--by', 'forklift', '--owed', 'Dan: inspect']
+    assert cards.load(ROOT) is None
+
+
+def test_birth_validation_reuses_part_limits(env):
+    assert cli.validate_birth('Purpose', ['Dan: try it'])['owed']['items'] == ['Dan: try it']
+    with pytest.raises(ValueError, match='--purpose'):
+        cli.validate_birth(None)
+    with pytest.raises(ValueError, match='maximum 1400'):
+        cli.validate_birth('x' * 1401)
+    with pytest.raises(ValueError, match='maximum 1400'):
+        cli.validate_birth('Purpose', ['Dan: ' + 'x' * 1400])
+
+
+def test_only_current_halt_is_resumed_on_steer(env):
+    wf, cards = env
+    cli.main([ROOT, '--purpose', 'Purpose'])
+    assert cli.resume_card(ROOT, halted_only=True) is None
+    wf.root['note'] = quick_note('halted', 'Choose?')
+    cli.main([ROOT, '--result', 'Waiting'])
+    cards.clock = lambda: cards.load(ROOT)['result']['at'] + 1
+    resumed = cli.resume_card(ROOT, halted_only=True)
+    assert resumed['resumed_at'] >= resumed['result']['at']
+    assert cli.resume_card(ROOT, halted_only=True) is None

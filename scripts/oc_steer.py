@@ -91,6 +91,7 @@ from oc_common import (
 import oc_backend
 import oc_claude
 from oc_backend import is_claude_handle
+from oc_card import resume_card
 
 STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the brief family
 CLAUDE_QUEUE_MAX = 3000.0   # --max default for --queue on a Claude target: well under a background Bash's 1 h ceiling
@@ -483,7 +484,7 @@ def claude_quota(host) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=oc_steer to a Claude Code target: the same composition and --record; mid-turn it steers at once through the host steer (queued, then delivered at the next tool step); idle → send now, collected → resume first; --queue holds it here until the turn ends.,
+#   comment=Steer a Claude target now or after its turn with the same composition/record; only confirmed Conductor delivery supersedes a current local halted card via resumed_at, never a queued-only message or direct worker steer.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str) -> int:
     host, eid, record = target["host"], target["id"], target["record"]
@@ -639,6 +640,10 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                       "NOT resent")
             print(f"⚠️  {detail}. Check `oc.sh seat info {eid}` before anything else.")
 
+    if (role == 'conductor' and not is_worker
+            and any(receipt.get(k) for k in ('delivered', 'acknowledged', 'completed'))):
+        resume_card(args.program, halted_only=True)
+
     if args.record:
         try:
             reply = await record_steer(args.program, short, row, eid, message, status, detail,
@@ -699,6 +704,7 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Resolve and relay a Dan steer on either backend; preserve direct-worker and receipt rules, and stamp a current halted card only after confirmed delivery to its Conductor, never dry-run or pending inbox acceptance.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     switching = bool(getattr(args, "model", None) or getattr(args, "variant", None))
@@ -792,6 +798,9 @@ async def run(args: argparse.Namespace) -> int:
     print((f"✅ {state}: " if ok else "❌ NOT confirmed: ") + detail)
     if not ok:
         return 1
+    if not is_worker and state == 'delivered' and (row is not None or session.get('agent') == 'conductor'
+                                                or md.get('kind') == 'conductor'):
+        resume_card(args.program, halted_only=True)
 
     if args.record:
         try:

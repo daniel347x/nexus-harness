@@ -1821,14 +1821,15 @@ FORK_RESULT_TAIL = 20000
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The shared opening doctrine of either runtime's socketless Manager fork: FORK prefix and creating-call boundary; fresh PARALLEL PROGRAMS routing and one recorded steer; result AP or one program launch and Board row. OpenCode substitutes its shell and Workflowy tool names; the default Claude text and five bell sentences stay unchanged.,
+#   comment=Shared socketless Manager fork doctrine: preserve FORK and native substitution anchors, fresh overlap routing and five bells; forklifts write an inline Dan-facing Purpose at either birth and repeat it after the fixed Worker line; only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude") -> str:
     """Shared socketless opening notes with runtime tool spelling, routing and the same five bell sentences.
     No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
     and tool_use id. Quick results live in a local AP; a forklift prepares one launch or records its routing outcome.
-    This note overrides the quick rules' socket clauses; the reader-keyed FORK prefix stays unchanged."""
+    Forklifts give both birth routes one Dan-facing Purpose and repeat it after the fixed first output line;
+    quick cards replace Board rows. This overrides the socket clauses; the reader-keyed FORK prefix stays unchanged."""
     def native(text: str) -> str:
         if runtime != "opencode":
             return text
@@ -1933,14 +1934,17 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "discouraged but encouraged when of clear value: only local Anchor Points in this session's Dock. Each opens "
         f"with `Created by forklift \"{title}\" ({sid}).` so curation picks it up; list every Anchor Point you create "
         "in your final message. Edit no other existing Anchor Point: your writes remain your own program's records "
-        "and its one Board-row insert, plus the clause's one recorded relay of this request. Residue, curation, "
+        "and, for a full program, its one Board-row insert, plus the clause's one recorded relay of this request. Residue, curation, "
         "other steering and the rest of the Board stay the primary Manager's. If the route calls for a launch, "
         "launch exactly that program, once, in the foreground: "
-        "`oc.sh quick … --parent \"‹that Dock›\" --session ‹its number›` (Bash `timeout` 300000), or, for a full program, "
+        "`oc.sh quick … --parent \"‹that Dock›\" --session ‹its number› --purpose \"…\"` (Bash `timeout` 300000), or, for a full program, "
         "its seed under that Dock, "
-        "`oc.sh preflight`, then `oc.sh launch … --seeded`. Skip QUICK PROGRAM's background launch and its doorbell "
-        "step: you answer no one, and the Manager's call is the doorbell. A quick program's `oc.sh quick` adds its own "
-        "Board row. For a full program, once it is launched, add its Board row yourself: one `node.edit` "
+        "`oc.sh preflight`, then `oc.sh launch … --seeded --purpose \"…\"`. A good Purpose says for Dan what the program "
+        "is for, why he wants it, his words where they carry it and what he said he would do with the result: one paragraph, two at most. "
+        "Write that paragraph once into `--purpose` and repeat it in your final message immediately after the fixed "
+        "first line `Worker: … · forklift of …`. Skip QUICK PROGRAM's background launch and its doorbell "
+        "step: you answer no one, and the Manager's call is the doorbell. A quick program's `oc.sh quick` writes its own "
+        "card, not a Board row. For a full program, once it is launched, add its Board row yourself: one `node.edit` "
         "search/replace into `## Programs` of the Board ([ap:QHUADA]), never a whole-note write. "
         "Write nothing else to the Board, and nothing to Residue or .oc_config.json; apart from the clause's "
         "recorded relay and brief wait for its answer, wait on, steer and ring nothing. If a decision only Dan can "
@@ -1950,7 +1954,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
         f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project. End with your result as your "
         f"final message, whole and under 20,000 characters: its first line `Worker: {sid} · forklift of "
-        f"Manager-Session-{session} ({manager})`, then the clause's ROUTE line and one-sentence comparison, then the "
+        f"Manager-Session-{session} ({manager})`, then the same Purpose paragraph, then the clause's ROUTE line and one-sentence comparison, then the "
         "program root, its job or Brief, the worker and Conductor ids, the launch line, whether the full program's "
         "Board row landed, every Anchor Point you created, minor issues and the choices you made, or the steer receipt, "
         "named wait event or question for Dan. STEERED, WAITING or ASK DAN with no launch rings exit 4 normally; "

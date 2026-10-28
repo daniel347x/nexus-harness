@@ -104,7 +104,10 @@ def env(tmp_path, monkeypatch):
     config = tmp_path / 'history-settings.json'
     config.write_text(json.dumps({'pins_path': str(pins_path)}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    ns = SimpleNamespace(host=host, wf=wf, sessions=[], status={}, created=[], pins=SessionPins(pins_path))
+    ns = SimpleNamespace(host=host, wf=wf, sessions=[], status={}, created=[], cards=[], pins=SessionPins(pins_path))
+    async def card(wf, root, **kwargs):
+        ns.cards.append((root, kwargs))
+    monkeypatch.setattr(oc_launch, 'write_birth', card)
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_claude, "start", functools.partial(oc_claude.start, sleep=lambda s: None))
     monkeypatch.setattr(oc_launch, "Workflowy", lambda: wf)
@@ -124,7 +127,7 @@ def env(tmp_path, monkeypatch):
 def args(**kw):
     base = dict(program=PROG, seeded=False, resume=True, brief=[], authority=AUTH, model="anthropic/claude-opus-5-5",
                 self_resume=False, variant="xhigh", target=None, quick=False, human_present=False, name=None,
-                force=False, dry_run=False)
+                force=False, dry_run=False, purpose='What Dan wants from this program.', owed=None)
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -534,6 +537,8 @@ def test_full_seeded_birth_stars_after_first_reservation_before_session_start(en
     def check_star():
         assert env.pins.get('program:PROG01') is not None
         assert oc_launch.BIRTH_STAR_MARKER in oc_launch.binding_line(env.wf.note, 1)
+        assert env.cards == [(PROG, {'purpose': 'What Dan wants from this program.', 'owed': None,
+                                    'by': oc_launch.launched_by() or 'Manager launch', 'kind': 'full'})]
 
     kw = birth_backend(env, monkeypatch, backend, check_star)
     code, out = launch(seeded=True, resume=False, **kw)
@@ -552,6 +557,7 @@ def test_first_seeded_dry_run_would_star_but_writes_nothing(env, monkeypatch, ba
     code, out = launch(seeded=True, resume=False, dry_run=True, **kw)
     assert code == 0 and '★ would star [ap:PROG01] (Favorite programs)' in out
     assert env.wf.note == before and not env.wf.edits and not env.host.records and not env.created
+    assert not env.cards and '📇 Card' in out and 'What Dan wants' in out
     assert not env.pins.path.exists() and not env.pins.path.parent.exists()
 
 
@@ -575,6 +581,7 @@ def test_nonbirth_launches_do_not_restar_manual_unstar(env, monkeypatch, backend
     assert code == 0, out
     assert '★' not in out and 'was not starred' not in out
     assert env.pins.all() == {} and env.pins.path.read_bytes() == before
+    assert not env.cards
 
 
 @pytest.mark.parametrize('mode', ['resume', 'seeded-with-self-resume'])
@@ -637,6 +644,38 @@ def test_birth_pin_key_uses_canonical_core_even_for_a_lowercase_launch_handle(en
     code, out = launch(program='[ap:prog01]', seeded=True, resume=False)
     assert code == 0 and '★ starred [ap:PROG01]' in out
     assert set(env.pins.all()) == {'program:PROG01'}
+
+
+@pytest.mark.parametrize('purpose,owed', [(None, None), ('', None), ('x' * 1401, None), ('ok', ['Dan: ' + 'x' * 1400])])
+def test_birth_purpose_admission_precedes_even_quota_recovery(env, monkeypatch, purpose, owed):
+    env.wf.note = root_note('')
+    with pytest.MonkeyPatch.context() as m:
+        def quota(*a, **k):
+            pytest.fail('quota side effects preceded Purpose validation')
+        m.setattr(oc_backend, 'quota_guard', quota)
+        refused(seeded=True, resume=False, purpose=purpose, owed=owed)
+    assert not env.wf.edits and not env.cards and not env.pins.path.parent.exists()
+
+
+def test_resume_stamp_only_after_confirmed_bind_and_self_resume_also_stamps(env, monkeypatch):
+    stamps = []
+    monkeypatch.setattr(oc_launch, 'resume_card', stamps.append)
+    assert launch()[0] == 0
+    assert stamps == [PROG]
+    assert launch(self_resume=True, model=None, variant=None, authority=None)[0] == 0
+    assert stamps == [PROG, PROG]
+
+
+def test_failed_bind_does_not_stamp_resume(env, monkeypatch):
+    stamps = []
+    monkeypatch.setattr(oc_launch, 'resume_card', stamps.append)
+    real = env.wf.call
+    async def fail_bind(family, verb, params):
+        if 'execution:' in params.get('note_replace', ''):
+            return '{"success": false, "error": "bind failed"}'
+        return await real(family, verb, params)
+    monkeypatch.setattr(env.wf, 'call', fail_bind)
+    assert launch()[0] == 1 and not stamps
 
 
 # ------------------------------------------------------------------------------------ the other readers

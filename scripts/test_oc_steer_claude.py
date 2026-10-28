@@ -38,6 +38,8 @@ def steer_env(env, tmp_path, monkeypatch):
     monkeypatch.setattr(oc_claude, "steer", functools.partial(oc_claude.steer, sleep=lambda s: None))
     monkeypatch.setattr(oc_claude, "wait_ready", functools.partial(oc_claude.wait_ready, sleep=lambda s: None))
     env.recorded = []
+    env.resumed = []
+    monkeypatch.setattr(oc_steer, 'resume_card', lambda root, **kw: env.resumed.append((root, kw)))
 
     async def record(*a, **k):
         env.recorded.append((a, k))
@@ -136,6 +138,7 @@ def test_a_conductor_waiting_in_background_gets_the_steer_now_acknowledged(steer
     (args, kwargs), = steer_env.recorded
     assert args[3] == eid and args[4] == MESSAGE and args[5] == "waiting in background"
     assert kwargs == {"worker_socket": None, "is_worker": False}
+    assert steer_env.resumed == [(PROG, {'halted_only': True})]
 
 
 def test_an_older_live_opencode_row_is_never_steered_instead(steer_env):
@@ -177,6 +180,7 @@ def test_a_steer_still_queued_after_the_watch_exits_0_with_its_receipt_and_is_ne
     mid = list(steer_env.host.receipts)[-1]                                   # the steer (the ignition came first)
     assert "queued, not yet delivered: it lands when the current command finishes" in out and mid in out
     assert steer_env.host.steered == [MESSAGE] and steer_env.host.methods().count("steer") == 1
+    assert not steer_env.resumed
 
 
 def test_a_steer_that_became_uncertain_is_reported_not_resent(steer_env):

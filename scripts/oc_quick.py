@@ -2,16 +2,16 @@
 r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap:XUWU84], the whole procedure).
 
     oc.sh quick --parent "‹session Dock›" --title "‹what›" --job FILE --route fork|fresh|scouted \
-                --authority "Dan, Manager-Session-NNN, ‹date› — '‹his words›'" \
+                --authority "Dan, Manager-Session-NNN, ‹date› — '‹his words›'" --purpose "‹for Dan›" [--owed "Dan: …"] \
                 [--map "[ap:MAP]" ... | --no-map] [--fork-from ses_…] [--before msg_…] \
                 [--worker-speed fast|standard] [--worker-thinking xhigh] [--worker quick-…] \
                 [--conductor-speed fast|standard | --model provider/model] [--variant xhigh] \
-                [--continuations 2] [--board "[ap:QHUADA]"] \
+                [--continuations 2] \
                 [--session NNN] [--dry-run]
 
 Everything is checked before the first write:
   checks   the job file is non-empty · the route · --fork-from on the fork route · the worker's agent file · the parent,
-           the Board and every supplied Project Map resolve · on the fork route the Manager session exists and the fork
+            and every supplied Project Map resolve · Purpose/Owed pass the card limits · on the fork route the Manager session exists and the fork
            boundary is found: the first message after its latest user message (or --before), so the fork holds Dan's
            request and none of the turn in progress. --map is repeatable, accepts several values or comma lists,
            and collapses duplicate nodes. Omitted maps are inferred from repositories named in the job, using
@@ -26,7 +26,8 @@ Then, in order:
   1. the program root: a local Anchor Dock under --parent titled `⚡ QUICK PROGRAM · ‹title›`, with an AP-ID and the five
      tags of a Manager-created program root (prog-root · sift-programs--expand · sift-sessions--suppress ·
      curated--suppress · meta-meta--suppress); starred in Favorite programs as soon as its AP-ID is assigned
-     (SessionPins, no Manager App needed; a failed star warns and never blocks the launch);
+      (SessionPins, no Manager App needed; a failed star warns and never blocks the launch), then its Purpose card
+      before the job (a failed card warns with the repair command and never blocks the launch);
   2. the job: `⚡ QUICK · ‹title›` under the root (AP-ID, tag prog-result), its note the job file, verbatim;
   3. fork and fresh routes: the worker starts NOW, before the Conductor, so the work begins as this command returns
      (oc_seat.start_quick_fork / start_quick). A failed start is recorded in quick_state and left to the Conductor.
@@ -35,8 +36,7 @@ Then, in order:
   4. the root note: program_interface (seed accepted, first step: prepare and run the bounded job with its useful
      support; registry row 001 reserved for oc_launch to adopt), policy (this program's StageConfiguration instance,
      profile quick) and quick_state (running with its worker, or seeded; no support runs or history summary yet);
-  5. the Board row;
-  6. the Conductor: oc_launch.py --seeded, which adopts row 001, composes the quick ignition (page, root and job),
+  5. the Conductor: oc_launch.py --seeded, which adopts row 001, composes the quick ignition (page, root and job),
      verifies the session, ignites it and binds it.
 --dry-run prints the plan and the root note and writes nothing.
 """
@@ -57,10 +57,11 @@ import oc_backend  # noqa: E402  — which backend runs the worker (a quick-opus
 import oc_claude  # noqa: E402  — the Claude host connection (the admission of a Claude Conductor)
 from oc_client import parse_model_ref  # noqa: E402
 from oc_pins import star_new_program  # noqa: E402
+from oc_card import validate_birth, write_birth  # noqa: E402
+from program_cards import render_note  # noqa: E402
 from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_session_id, oc_messages,  # noqa: E402
                        map_arguments, resolve_sid, today)
 
-BOARD = "[ap:QHUADA]"
 ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "curated--suppress", "meta-meta--suppress"]
 ROUTES = ("fork", "fresh", "scouted")
 SOL_MODELS = {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"}
@@ -172,15 +173,6 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles:
         f"  updated: {yq(now)}\n"
         "```\n"
     )
-
-
-def board_row(*, root: str, title: str, route: str, job: str, session: str, day: str) -> str:
-    """The Board row ([ap:QHUADA] row shape): name · current · seeded_by · last looked · what it's for · handles."""
-    return (f"- `{root}` ⚡ QUICK · {title} · current -001 · seeded_by Manager-Session-{session} · last looked: {day}, "
-            f"launched ({route}) · a quick program ({QUICK_PAGE}): job {job}; where it stands is the root's quick_state")
-
-
-PROGRAMS_HEADING = "## Programs\n\n"
 
 
 def leading_json(txt: str) -> dict | None:
@@ -295,7 +287,6 @@ async def check(a, job_text: str) -> dict:
     """Before writes: resolve supplied handles, or infer maps from the job unless --no-map; keep map order and AP-IDs."""
     async with Workflowy() as wf:
         parent = await resolve(wf, a.parent, "--parent")
-        board = await resolve(wf, a.board, "--board") if a.board else None
         maps, seen = [], set()
         for handle in map_arguments(a.map):
             mp = await resolve(wf, handle, "--map")
@@ -305,11 +296,11 @@ async def check(a, job_text: str) -> dict:
                 seen.add(mp["uuid"])
         if not a.map and not a.no_map:
             maps = await oc_seat.infer_maps(job_text, wf=wf)
-    return {"parent": parent, "board": board, "maps": maps}
+    return {"parent": parent, "maps": maps}
 
 
 async def create_home(a, job_text: str) -> tuple[str, str, str]:
-    """Create and star the root at AP-ID assignment, then capture its job → (root AP-ID, root uuid, job AP-ID)."""
+    """Create/star the root, write its first-child card, then capture the job → (root AP-ID, root uuid, job AP-ID)."""
     async with Workflowy() as wf:
         j = await wf_call(wf, "anchor", "dock.create", {"name": f"⚡ QUICK PROGRAM · {a.title}", "parent_handle": a.parent,
                                                          "local": True, "extra_tags": ROOT_TAGS})
@@ -323,6 +314,7 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
             raise SystemExit(f"❌ assigning the root's AP-ID returned none (root {root_uuid}): {json.dumps(j)[:300]}")
         print(f"✅ root AP-ID: {root}", flush=True)
         star_new_program(root)
+        await write_birth(wf, root, purpose=a.purpose, owed=a.owed, by=a.card_by, kind='quick')
         j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid, "name": f"⚡ QUICK · {a.title}",
                                                            "content": job_text, "ap_id": "auto", "tags": ["prog-result"]})
         job = reply_ap(j)
@@ -332,24 +324,11 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
     return root, root_uuid, job
 
 
-async def write_root_and_board(root: str, note: str, board: str | None, row: str) -> bool:
-    """The root note (one whole-note write), then the Board row (one search/replace). → whether the Board row landed."""
+async def write_root(root: str, note: str):
+    """Write the machine root note; quick programs are tracked by their cards, not the Board."""
     async with Workflowy() as wf:
         await wf_call(wf, "node", "edit", {"node_handle": root, "note": note, "return_diff": False})
         print("✅ root note written: program_interface · policy · quick_state", flush=True)
-        if not board:
-            return False
-        _, bnote = await wf.read_note(board)
-        if PROGRAMS_HEADING not in bnote:
-            print(f"⚠️  the Board has no '## Programs' heading: add this row by hand:\n   {row}")
-            return False
-        j = leading_json(await wf.call("node", "edit", {"node_handle": board, "note_search": PROGRAMS_HEADING,
-                                                         "note_replace": PROGRAMS_HEADING + row + "\n"}))
-        if not j or j.get("success") is False or not j.get("edits_applied", 1):
-            print(f"⚠️  the Board row did not land: add it by hand:\n   {row}")
-            return False
-        print("✅ Board row added", flush=True)
-        return True
 
 
 # ----------------------------------------------------------------------------- main
@@ -360,10 +339,10 @@ async def write_root_and_board(root: str, note: str, board: str | None, row: str
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: resolve/infer maps and admit runtimes before writes; create_home stars the new root at AP-ID assignment on every route, before job/worker/Board/Conductor; star failure only warns, dry-run only prints. Persist/pass all maps; forks inherit the Manager.,
+#   comment=`oc.sh quick`: validate required inline Purpose/Owed before writes; resolve maps and admit runtimes, then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager.,
 # ]
 def main() -> int:
-    """Launch one new quick program on any route; its root is starred at birth, never by its Conductor."""
+    """Launch one quick program with a Purpose card and birth star, never a Board row."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
     ap.add_argument("--title", required=True, help="what the job is, in a few words")
@@ -371,6 +350,8 @@ def main() -> int:
                                                   "note, verbatim: the contract and the first worker's prompt")
     ap.add_argument("--route", required=True, choices=ROUTES)
     ap.add_argument("--authority", required=True, help="Dan's words at launch: 'Dan, Manager-Session-NNN, ‹date› — …'")
+    ap.add_argument("--purpose", required=True, help="for Dan: what this is for, why he wants it, his words where useful")
+    ap.add_argument("--owed", action="append", help="seed the card with Dan: … / Manager: …, repeatable, or none")
     maps = ap.add_mutually_exclusive_group()
     maps.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
                       help="Project Maps: repeat --map, pass several handles, or use comma lists; duplicates collapse. "
@@ -394,14 +375,15 @@ def main() -> int:
                          f"{SOL_CONDUCTOR_VARIANT} for a Sol Conductor)")
     thinking.add_argument("--conductor-thinking", dest="variant", choices=oc_seat.VARIANTS, help="alias for --variant")
     ap.add_argument("--continuations", type=int, default=2, help="workers allowed after the first (default 2)")
-    ap.add_argument("--board", default=BOARD, help=f"the Board to add the row to (default {BOARD}); '' for none")
-    ap.add_argument("--session", help="the Manager session number for the Board row and the workers' labels "
+    ap.add_argument("--board", help="accepted for older callers; quick programs no longer have Board rows")
+    ap.add_argument("--session", help="the Manager session number for the workers' labels "
                                       "(default scripts/.oc_config.json)")
     ap.add_argument("--dry-run", action="store_true", help="check everything, print the plan and the root note, write nothing")
     a = ap.parse_args()
 
     # ---- local checks
     try:
+        card_plan = validate_birth(a.purpose, a.owed)
         a.worker, a.model, a.variant = select_models(worker=a.worker, worker_speed=a.worker_speed,
                 worker_thinking=a.worker_thinking, model=a.model, conductor_speed=a.conductor_speed, variant=a.variant)
     except ValueError as e:
@@ -425,7 +407,7 @@ def main() -> int:
             raise SystemExit(str(e))
         oc_seat._SESSION_OVERRIDE = a.session
     session = a.session or str(load_config().get("manager_session") or "?")
-    a.board = a.board or None
+    a.card_by = f'forklift/Manager-Session-{session}'
 
     # ---- the fork boundary
     fork_from, before = None, None
@@ -462,10 +444,11 @@ def main() -> int:
           f"maps {', '.join(map_handles) or 'null'} · continuations {a.continuations}")
     if a.route == "fork":
         print(f"  fork inherits the Manager's model/thinking; fresh fallback only: {a.worker}")
-    print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Board {a.board or '—'} · Manager-Session-{session}")
+    print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Manager-Session-{session}")
     print(f"  authority: {a.authority}")
     if a.dry_run:
         star_new_program("[ap:‹ROOT›]", dry_run=True)
+        print('📇 Card · ' + a.title + '\n' + render_note(card_plan))
         print("-" * 96)
         print(root_note_text(root="[ap:‹ROOT›]", job="[ap:‹JOB›]", parent=parent, route=a.route, map_handles=map_handles,
                              worker=a.worker, fork_from=fork_from, before=before, continuations=a.continuations,
@@ -495,14 +478,13 @@ def main() -> int:
             record = f"worker start failed at launch: {str(e)[:300]}"
             print(f"⚠️  {record}: the Conductor will start it (state seeded)")
 
-    # ---- 4–5. the root note and the Board row
+    # ---- 4. the root note (the card tracks the program; no Board row)
     note = root_note_text(root=root, job=job, parent=parent, route=a.route, map_handles=map_handles, worker=a.worker,
                           fork_from=fork_from, before=before, continuations=a.continuations, authority=a.authority,
                           state=state, worker_sid=worker_sid, record=record, now=now, day=day)
-    row = board_row(root=root, title=a.title, route=a.route, job=job, session=session, day=day)
-    asyncio.run(write_root_and_board(root, note, a.board, row))
+    asyncio.run(write_root(root, note))
 
-    # ---- 6. the Conductor
+    # ---- 5. the Conductor
     cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve().parent / "oc_launch.py"), root, "--seeded", "--quick",
            "--model", a.model, "--variant", a.variant, "--authority", a.authority, "--name", f"⚡ {a.title}"]
     print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded --quick --model {a.model} --variant {a.variant}", flush=True)

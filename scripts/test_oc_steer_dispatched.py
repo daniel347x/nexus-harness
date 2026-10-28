@@ -33,7 +33,8 @@ def dispatched(sid="ses_disp0000000000000001", **md) -> dict:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    e = SimpleNamespace(sessions=[], status={}, sent=[], recorded=[])
+    e = SimpleNamespace(sessions=[], status={}, sent=[], recorded=[], resumed=[])
+    monkeypatch.setattr(oc_steer, 'resume_card', lambda root, **kw: e.resumed.append((root, kw)))
 
     async def verified(nnn, source, **k):
         return "ok", nnn
@@ -119,4 +120,20 @@ def test_a_conductor_is_still_steered_as_a_conductor(env):
     assert code == 0, out
     assert oc_steer.WORKER_REMINDER not in env.sent[0][1] and "WORKER" not in out
     assert env.recorded[0][1] == {"worker_socket": None, "is_worker": False}
+    assert env.resumed == [(PROG, {'halted_only': True})]
 
+
+@pytest.mark.parametrize('state', ['pending', 'missing'])
+def test_unconfirmed_conductor_delivery_never_stamps(env, monkeypatch, state):
+    env.sessions = [{'id': 'ses_cond1', 'metadata': {'kind': 'conductor'}}]
+    monkeypatch.setattr(oc_steer, 'confirm_prompt', lambda *a: (state, 'not delivered'))
+    steer(env, sid='ses_cond1')
+    assert not env.resumed
+
+
+def test_worker_and_dry_run_never_stamp_program_resume(env):
+    s = dispatched()
+    env.sessions, env.status = [s], {s['id']: 'busy'}
+    assert steer(env, sid=s['id'])[0] == 0 and not env.resumed
+    env.sessions = [{'id': 'ses_cond1', 'metadata': {'kind': 'conductor'}}]
+    assert steer(env, sid='ses_cond1', dry_run=True)[0] == 0 and not env.resumed

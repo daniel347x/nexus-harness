@@ -95,6 +95,8 @@ from oc_common import (
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the Claude host, exit codes
 import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
 from oc_pins import star_new_program
+from oc_card import validate_birth, write_birth, resume_card
+from program_cards import render_note
 
 RULE = "=" * 96
 THIN = "-" * 96
@@ -332,7 +334,7 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat a Conductor on either backend with registry/title/one-active checks; star only a full program's first seeded row 001, claiming the attempt in its reservation comment before the pin write (unbound retries never re-star). Quick births belong to oc_quick; resumes/promotions/later rows never star; pin failure only warns and dry-run only prints. Create/verify/ignite/bind and self-resume handoff stay unchanged; actual Claude five-hour quota refusals arm Manager recovery, never dry runs.,
+#   comment=Seat either Conductor backend; before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; dry-run only prints; registry/title/one-active/ignition rules stay unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind; only a full program's unclaimed first seeded row is a birth."""
@@ -375,6 +377,19 @@ async def run(args: argparse.Namespace) -> int:
             raise SystemExit(f"--quick: {program}'s root note has no `policy:` block with `profile: quick` — not a quick program")
         quick_job = (str(qp[0].get("job") or "").strip() or None) if qp else None
         numbers = [int(r.get("number") or 0) for r in rows]
+        # Pure birth admission precedes even a quota-refusal recovery write.
+        reservations = [r for r in rows if is_reservation(r)]
+        candidate_n = max(numbers) if reservations else (max(numbers) + 1 if numbers else 1)
+        quick_origin = qp or (isinstance(iface.get("seed"), dict) and iface["seed"].get("kind") == "quick")
+        birth = (args.seeded and not args.resume and not args.self_resume and not quick_origin
+                 and not iface.get("seal") and candidate_n == 1 and not any(row_binding(r) for r in rows)
+                 and BIRTH_STAR_MARKER not in binding_line(root_note, 1))
+        card_plan = None
+        if birth:
+            try:
+                card_plan = validate_birth(getattr(args, 'purpose', None), getattr(args, 'owed', None))
+            except ValueError as error:
+                raise SystemExit(str(error)) from None
         # ---- SELF-RESUME ([ap:O3EZZY], Manager-Session-031): the caller IS the running conductor of this program,
         # seating its own successor at the context threshold. "Me" = the newest row with a bound session id (one
         # active conductor per program, so the newest bound row is the caller by construction). My own session is
@@ -557,12 +572,6 @@ async def run(args: argparse.Namespace) -> int:
                              "wait, or pass --force if you have confirmed it stopped; nothing written")
 
         to_replace, row_indent, existing = _sessions_block(root_note)
-        # Birth is registry evidence, never a missing pin (Dan may have unstarred it).
-        # seed.kind survives promotion even if an unbound quick root is promoted before its first Conductor.
-        quick_origin = qp or (isinstance(iface.get("seed"), dict) and iface["seed"].get("kind") == "quick")
-        birth = (args.seeded and not args.resume and not args.self_resume and not quick_origin
-                 and not iface.get("seal") and n == 1 and not any(row_binding(r) for r in rows)
-                 and BIRTH_STAR_MARKER not in binding_line(root_note, 1))
         if adopt is None:
             new_row = compose_row(n, entry_action, args.human_present, args.authority, briefs, row_indent)
             if birth:
@@ -630,6 +639,7 @@ async def run(args: argparse.Namespace) -> int:
         if args.dry_run:
             if birth:
                 star_new_program(f"[ap:{core.upper()}]", dry_run=True)
+                print('📇 Card · ' + short + '\n' + render_note(card_plan))
             print("DRY RUN — nothing written to Workflowy, no session created, nothing sent.")
             print(RULE)
             return 0
@@ -655,7 +665,7 @@ async def run(args: argparse.Namespace) -> int:
             except Exception as error:
                 reason = ' '.join(str(error).splitlines()) or type(error).__name__
                 print(f"⚠️ program {program} was not starred: {reason}")
-                birth = False
+                # The card is still owed at this birth, even when the star claim failed.
         _, note_after = await wf.read_note(program)
         _, rows_after = registry_from_note(note_after)
         mine = next((r for r in rows_after if int(r.get("number") or 0) == n), None)
@@ -669,6 +679,8 @@ async def run(args: argparse.Namespace) -> int:
                 star_new_program(f"[ap:{core.upper()}]")
             else:
                 print(f"⚠️ program {program} was not starred: birth-star claim missing on registry readback")
+            await write_birth(wf, f'[ap:{core.upper()}]', purpose=args.purpose, owed=getattr(args, 'owed', None),
+                              by=launched_by() or 'Manager launch', kind='full')
 
         if backend == "claude":
             # ---- 3–4 (Claude Code). The id is preallocated; the host launches role `conductor` with immutable labels;
@@ -792,6 +804,8 @@ async def run(args: argparse.Namespace) -> int:
         bound = next((r for r in rows_final if int(r.get("number") or 0) == n and row_session_id(r) == sid), None)
         bind_field = "execution {backend: claude}" if backend == "claude" else "opencode_session_id"
         print(("✅ bound" if bound else "❌ bind readback FAILED") + f": row -{n:03d}.{bind_field} = {sid}")
+        if bound and args.resume:
+            resume_card(f'[ap:{core.upper()}]')
 
         # ---- 5. self-resume: mark the predecessor row handed off (the caller owns its own row — [ap:O2QNOF] §3)
         if me is not None and bound:
@@ -831,6 +845,8 @@ def main() -> None:
     mode.add_argument("--resume", action="store_true", help="a successor session: 'Resuming from [ap:PROG]'")
     ap.add_argument("--brief", action="append", default=[], help="brief AP the session reads at start (repeatable)")
     ap.add_argument("--authority", help="launch/ruling reference for the registry row, e.g. [ap:BECYMO] (required unless --self-resume)")
+    ap.add_argument("--purpose", help="required at a full program's first seeded birth: what it is for and why Dan wants it")
+    ap.add_argument("--owed", action="append", help="birth card's Dan: … / Manager: … items, repeatable, or none")
     ap.add_argument("--model", help="providerID/modelID, e.g. openrouter/deepseek/deepseek-v4.1-flash — REQUIRED unless --self-resume (no default model, ever). "
                                     "anthropic/… (e.g. anthropic/claude-opus-5-5) seats a Claude Code Conductor on Dan's Max subscription")
     ap.add_argument("--self-resume", action="store_true",

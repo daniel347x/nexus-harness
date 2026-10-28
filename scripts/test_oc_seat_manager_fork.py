@@ -212,6 +212,20 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
     for old, new in changes:
         assert template.count(old) == 1
         template = template.replace(old, new, 1)
+    if forklift:
+        card_changes = (
+            ('and its one Board-row insert, plus', 'and, for a full program, its one Board-row insert, plus'),
+            ('--session ‹its number›` (Bash', '--session ‹its number› --purpose "…"` (Bash'),
+            ('`oc.sh launch … --seeded`. Skip', '`oc.sh launch … --seeded --purpose "…"`. A good Purpose says for Dan what the program '
+             'is for, why he wants it, his words where they carry it and what he said he would do with the result: one paragraph, two at most. '
+             'Write that paragraph once into `--purpose` and repeat it in your final message immediately after the fixed '
+             'first line `Worker: … · forklift of …`. Skip'),
+            ("A quick program's `oc.sh quick` adds its own Board row.", "A quick program's `oc.sh quick` writes its own card, not a Board row."),
+            ("({manager})`, then the clause's ROUTE", "({manager})`, then the same Purpose paragraph, then the clause's ROUTE"),
+        )
+        for old, new in card_changes:
+            assert template.count(old) == 1
+            template = template.replace(old, new, 1)
     expected = template.format(sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max",
                                cwd="/mnt/e/x/manager-sessions", title="X", tool_use_id="toolu_1",
                                QUICK_RULES=oc_seat.QUICK_RULES, bell=BELLS[bell])
