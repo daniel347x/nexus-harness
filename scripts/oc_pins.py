@@ -88,3 +88,36 @@ class SessionPins:
                     os.unlink(temp)
             self._stamp = None
             return bool(pinned)
+
+
+# @beacon[
+#   id=opc-pins@star_new_program,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Best-effort program-birth star in SessionPins (no server); keep an existing pin's timestamp, print one success or warning line, and never open the store on a dry run. Birth-only admission belongs to oc_quick and oc_launch, never to pin presence.,
+# ]
+def star_new_program(program: str, *, dry_run: bool = False) -> None:
+    """Star only a caller-proved birth; absence of a pin never proves a birth.
+
+    oc_quick calls once when it assigns the new root's AP-ID; oc_launch claims
+    a full program's first reservation before calling. A store failure must not
+    stop either launch. Dry runs may use the not-yet-allocated root placeholder.
+    """
+    if dry_run:
+        print(f"★ would star {program} (Favorite programs)", flush=True)
+        return
+    try:
+        match = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', program)
+        if not match:
+            raise ValueError('the program root needs a 6-character AP-ID core')
+        pins = SessionPins()
+        key = f'program:{match[1]}'
+        if pins.get(key) is not None:
+            print(f"★ already starred {program} (Favorite programs)", flush=True)
+            return
+        pins.set(key)
+    except Exception as error:  # A favorite is useful, never a launch prerequisite.
+        reason = ' '.join(str(error).splitlines()) or type(error).__name__
+        print(f"⚠️ program {program} was not starred: {type(error).__name__}: {reason}", flush=True)
+        return
+    print(f"★ starred {program} (Favorite programs)", flush=True)

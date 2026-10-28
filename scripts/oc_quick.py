@@ -25,7 +25,8 @@ Everything is checked before the first write:
 Then, in order:
   1. the program root: a local Anchor Dock under --parent titled `⚡ QUICK PROGRAM · ‹title›`, with an AP-ID and the five
      tags of a Manager-created program root (prog-root · sift-programs--expand · sift-sessions--suppress ·
-     curated--suppress · meta-meta--suppress);
+     curated--suppress · meta-meta--suppress); starred in Favorite programs as soon as its AP-ID is assigned
+     (SessionPins, no Manager App needed; a failed star warns and never blocks the launch);
   2. the job: `⚡ QUICK · ‹title›` under the root (AP-ID, tag prog-result), its note the job file, verbatim;
   3. fork and fresh routes: the worker starts NOW, before the Conductor, so the work begins as this command returns
      (oc_seat.start_quick_fork / start_quick). A failed start is recorded in quick_state and left to the Conductor.
@@ -55,6 +56,7 @@ import oc_seat  # noqa: E402  — the quick-worker and fork-worker starters live
 import oc_backend  # noqa: E402  — which backend runs the worker (a quick-opus55 worker runs on Claude Code)
 import oc_claude  # noqa: E402  — the Claude host connection (the admission of a Claude Conductor)
 from oc_client import parse_model_ref  # noqa: E402
+from oc_pins import star_new_program  # noqa: E402
 from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_session_id, oc_messages,  # noqa: E402
                        map_arguments, resolve_sid, today)
 
@@ -307,7 +309,7 @@ async def check(a, job_text: str) -> dict:
 
 
 async def create_home(a, job_text: str) -> tuple[str, str, str]:
-    """The root Dock (with its AP-ID) and the job AP → (root AP-ID, root uuid, job AP-ID)."""
+    """Create and star the root at AP-ID assignment, then capture its job → (root AP-ID, root uuid, job AP-ID)."""
     async with Workflowy() as wf:
         j = await wf_call(wf, "anchor", "dock.create", {"name": f"⚡ QUICK PROGRAM · {a.title}", "parent_handle": a.parent,
                                                          "local": True, "extra_tags": ROOT_TAGS})
@@ -320,6 +322,7 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
         if not root:
             raise SystemExit(f"❌ assigning the root's AP-ID returned none (root {root_uuid}): {json.dumps(j)[:300]}")
         print(f"✅ root AP-ID: {root}", flush=True)
+        star_new_program(root)
         j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid, "name": f"⚡ QUICK · {a.title}",
                                                            "content": job_text, "ap_id": "auto", "tags": ["prog-result"]})
         job = reply_ap(j)
@@ -357,9 +360,10 @@ async def write_root_and_board(root: str, note: str, board: str | None, row: str
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: resolve explicit maps or infer them from job repositories under the configured location before any write (--no-map omits); persist/print all maps and pass them to fresh first messages or fork cross-checks; model selectors and runtime admission precede root + job + worker + Board + Conductor; forks inherit the Manager.,
+#   comment=`oc.sh quick`: resolve/infer maps and admit runtimes before writes; create_home stars the new root at AP-ID assignment on every route, before job/worker/Board/Conductor; star failure only warns, dry-run only prints. Persist/pass all maps; forks inherit the Manager.,
 # ]
 def main() -> int:
+    """Launch one new quick program on any route; its root is starred at birth, never by its Conductor."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
     ap.add_argument("--title", required=True, help="what the job is, in a few words")
@@ -461,6 +465,7 @@ def main() -> int:
     print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Board {a.board or '—'} · Manager-Session-{session}")
     print(f"  authority: {a.authority}")
     if a.dry_run:
+        star_new_program("[ap:‹ROOT›]", dry_run=True)
         print("-" * 96)
         print(root_note_text(root="[ap:‹ROOT›]", job="[ap:‹JOB›]", parent=parent, route=a.route, map_handles=map_handles,
                              worker=a.worker, fork_from=fork_from, before=before, continuations=a.continuations,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline checks for QUICK PROGRAM ([ap:XUWU84]) composition: no server, no Workflowy, no network.
 
-    python scripts/test_oc_quick.py -v
+    python3 -m pytest scripts/test_oc_quick.py -q
 
 Covers the bytes oc_quick, oc_launch and oc_seat decide without I/O: the root note (its program_interface row adoptable
 by oc_launch and bindable by its regex; its policy read back by quick_policy; all Project Maps (and legacy scalar map);
@@ -26,6 +26,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oc_common  # noqa: E402
@@ -33,10 +35,21 @@ import oc_launch  # noqa: E402
 import oc_quick  # noqa: E402
 import oc_seat  # noqa: E402
 import oc_view  # noqa: E402
+from oc_pins import SessionPins
 import build_manager_quick_agent as manager_quick  # noqa: E402
 from oc_client import parse_model_ref  # noqa: E402
 
 AUTH = "Dan, Manager-Session-163, 2026-10-10 — 'go ahead, and don't overbuild it'"
+
+
+@pytest.fixture(autouse=True)
+def isolated_pins(tmp_path, monkeypatch):
+    """Every CLI test uses a temporary store, never Dan's real favorites."""
+    path = tmp_path / 'private' / 'pins.json'
+    config = tmp_path / 'history-settings.json'
+    config.write_text(json.dumps({'pins_path': str(path)}))
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    return SessionPins(path)
 
 
 def note(**over) -> str:
@@ -683,6 +696,99 @@ class RuntimeAdmission(unittest.TestCase):
             oc_seat.start_quick_fork(source="ses_mgr", before="msg_boundary", socket="[ap:S]", lookup_conductor=False)
             switch.assert_not_called()
             self.assertEqual(fork.call_args.kwargs["metadata"]["model"], "openai/gpt-6.1-sol#xhigh")
+
+
+@pytest.mark.parametrize('route', oc_quick.ROUTES)
+@pytest.mark.parametrize('mode', ['real', 'dry', 'unwritable'])
+def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
+        tmp_path, monkeypatch, capsys, isolated_pins, route, mode):
+    """Use the real create_home and star owner; only Workflowy/backend boundaries are fake.
+
+    Forklifts use this same CLI, not a separate program-creation path.
+    """
+    from types import SimpleNamespace
+    import oc_pins
+    events = []
+    pins = isolated_pins
+    job = tmp_path / 'job.md'
+    job.write_text('## Task\nnew program\n')
+    argv = ['oc_quick.py', '--parent', '[ap:DOCK01]', '--title', 'birth', '--job', str(job),
+            '--route', route, '--authority', AUTH, '--board', '', '--no-map']
+    if route == 'fork':
+        argv += ['--fork-from', 'ses_mgr']
+    if mode == 'dry':
+        argv += ['--dry-run']
+    monkeypatch.setattr(sys, 'argv', argv)
+    monkeypatch.setattr(oc_quick, 'check_runtimes', lambda *a, **k: None)
+    monkeypatch.setattr(oc_quick, 'load_config', lambda: {})
+    monkeypatch.setattr(oc_quick, 'resolve_sid', lambda *a: 'ses_mgr')
+    monkeypatch.setattr(oc_quick, 'oc_messages', lambda *a: LaunchOrder.MSGS)
+    monkeypatch.setattr(oc_seat, 'refuse_claude_fork', lambda *a: None)
+
+    class Workflowy:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    async def check(*args):
+        return {'parent': {'uuid': 'parent-uuid'}, 'board': None, 'maps': []}
+
+    def check_star():
+        assert pins.get('program:ROOT01') is not None if mode == 'real' else pins.all() == {}
+
+    async def call(wf, family, verb, params):
+        if verb == 'dock.create':
+            events.append('root')
+            return {'detail': {'root_node_ids': ['root-uuid']}}
+        if verb == 'point.assign_id':
+            events.append('ap')
+            assert pins.all() == {}
+            return {'ap_id': '[ap:ROOT01]'}
+        assert verb == 'point.capture'
+        check_star()  # Root is starred even before capturing the job can fail.
+        events.append('job')
+        return {'ap_id': '[ap:JOB001]'}
+
+    async def write(*args):
+        check_star()
+        events.append('board')
+
+    def worker(**kwargs):
+        check_star()
+        events.append('worker')
+        return 'ses_worker'
+
+    def conductor(*args, **kwargs):
+        check_star()
+        events.append('conductor')
+        return SimpleNamespace(returncode=0, stdout=f'sid: {LaunchOrder.CONDUCTOR}', stderr='')
+
+    monkeypatch.setattr(oc_quick, 'Workflowy', Workflowy)
+    monkeypatch.setattr(oc_quick, 'check', check)
+    monkeypatch.setattr(oc_quick, 'wf_call', call)
+    monkeypatch.setattr(oc_quick, 'write_root_and_board', write)
+    monkeypatch.setattr(oc_seat, 'start_quick', worker)
+    monkeypatch.setattr(oc_seat, 'start_quick_fork', worker)
+    monkeypatch.setattr(oc_quick.subprocess, 'run', conductor)
+    if mode == 'unwritable':
+        def fail_replace(*args):
+            raise PermissionError('store is read-only')
+        monkeypatch.setattr(oc_pins.os, 'replace', fail_replace)
+    assert oc_quick.main() == 0
+    out = capsys.readouterr().out
+    if mode == 'dry':
+        assert '★ would star [ap:‹ROOT›] (Favorite programs)' in out
+        assert events == [] and not pins.path.exists() and not pins.path.parent.exists()
+    else:
+        assert events == ['root', 'ap', 'job'] + ([] if route == 'scouted' else ['worker']) + ['board', 'conductor']
+        if mode == 'real':
+            assert out.count('★ starred [ap:ROOT01]') == 1
+            assert set(pins.all()) == {'program:ROOT01'}  # No job/worker/Conductor/session star.
+        else:
+            assert out.count('⚠️ program [ap:ROOT01] was not starred') == 1 and 'store is read-only' in out
+            assert not pins.path.exists()
 
 
 if __name__ == "__main__":

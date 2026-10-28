@@ -21,6 +21,7 @@ import oc_common
 import oc_doorbell
 import oc_launch
 import oc_quick
+from oc_pins import SessionPins
 import oc_seal
 import oc_steer
 from claude_headless import seat_prompt as sp
@@ -99,7 +100,11 @@ def env(tmp_path, monkeypatch):
     test installs them (a Claude launch must never create an OpenCode session)."""
     host = ConductorHost(tmp_path)
     wf = FakeWorkflowy(root_note())
-    ns = SimpleNamespace(host=host, wf=wf, sessions=[], status={}, created=[])
+    pins_path = tmp_path / 'private' / 'pins.json'
+    config = tmp_path / 'history-settings.json'
+    config.write_text(json.dumps({'pins_path': str(pins_path)}))
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    ns = SimpleNamespace(host=host, wf=wf, sessions=[], status={}, created=[], pins=SessionPins(pins_path))
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_claude, "start", functools.partial(oc_claude.start, sleep=lambda s: None))
     monkeypatch.setattr(oc_launch, "Workflowy", lambda: wf)
@@ -491,6 +496,147 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch, l
     md = calls[0]["metadata"]                       # labelled like a Claude Conductor (the pane places it by label)
     assert (md["kind"], md["program"], md["conductor_n"], md["quick_program"]) == ("conductor", PROG, 2, False)
     assert isinstance(md["manager_session"], str) and "context_target" not in md
+
+
+# ------------------------------------------------------------------------------------ birth-only program favorites
+
+def birth_backend(env, monkeypatch, backend, before_start=lambda: None):
+    """Fake either session boundary, retaining the real reservation/star/bind owners."""
+    if backend == 'claude':
+        start = oc_claude.start
+
+        def checked_start(**kwargs):
+            before_start()
+            return start(**kwargs)
+        monkeypatch.setattr(oc_claude, 'start', checked_start)
+        return {}
+
+    def create(**kwargs):
+        before_start()
+        sid = f'ses_birth{len(env.created) + 1}'
+        record = {'id': sid, **kwargs}
+        env.created.append(record)
+        return 200, record
+
+    monkeypatch.setattr(oc_launch, 'oc_create_session', create)
+    monkeypatch.setattr(oc_launch, 'oc_request', lambda method, path: (200, next(
+        (r for r in env.created if r['id'] == path.rsplit('/', 1)[-1]), {'id': 'ses_old1', 'metadata': {}})))
+    monkeypatch.setattr(oc_launch, 'oc_prompt', lambda *a: (200, {'id': 'msg_birth'}))
+    monkeypatch.setattr(oc_launch, 'confirm_prompt', lambda *a: ('delivered', 'in history'))
+    return {'model': 'openai/gpt-6.1-sol', 'variant': 'high'}
+
+
+@pytest.mark.parametrize('backend', ['claude', 'opencode'])
+@pytest.mark.parametrize('adopt', [False, True])
+def test_full_seeded_birth_stars_after_first_reservation_before_session_start(env, monkeypatch, backend, adopt):
+    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    ') if adopt else '')
+
+    def check_star():
+        assert env.pins.get('program:PROG01') is not None
+        assert oc_launch.BIRTH_STAR_MARKER in oc_launch.binding_line(env.wf.note, 1)
+
+    kw = birth_backend(env, monkeypatch, backend, check_star)
+    code, out = launch(seeded=True, resume=False, **kw)
+    assert code == 0, out
+    assert out.count('★ starred [ap:PROG01] (Favorite programs)') == 1
+    assert set(env.pins.all()) == {'program:PROG01'}
+    assert ('ADOPTING reserved row -001' in out) is adopt
+
+
+@pytest.mark.parametrize('backend', ['claude', 'opencode'])
+@pytest.mark.parametrize('adopt', [False, True])
+def test_first_seeded_dry_run_would_star_but_writes_nothing(env, monkeypatch, backend, adopt):
+    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    ') if adopt else '')
+    before = env.wf.note
+    kw = birth_backend(env, monkeypatch, backend)
+    code, out = launch(seeded=True, resume=False, dry_run=True, **kw)
+    assert code == 0 and '★ would star [ap:PROG01] (Favorite programs)' in out
+    assert env.wf.note == before and not env.wf.edits and not env.host.records and not env.created
+    assert not env.pins.path.exists() and not env.pins.path.parent.exists()
+
+
+@pytest.mark.parametrize('backend', ['claude', 'opencode'])
+@pytest.mark.parametrize('mode', ['resume', 'self-resume', 'second-seeded', 'quick', 'promoted', 'promoted-unbound', 'sealed'])
+def test_nonbirth_launches_do_not_restar_manual_unstar(env, monkeypatch, backend, mode):
+    if mode in ('quick', 'promoted', 'promoted-unbound'):
+        quick_root(env)
+    if mode in ('promoted', 'promoted-unbound'):
+        env.wf.note = env.wf.note.replace('profile: quick', 'profile: minimal').replace('quick_state:', 'quick_history:')
+    if mode == 'promoted':
+        env.wf.note = env.wf.note.replace('opencode_session_id: null', 'opencode_session_id: "ses_old1"')
+    if mode == 'sealed':
+        env.wf.note = root_note('').replace('seal: null', 'seal: "[ap:SEAL01]"')
+    env.pins.set('program:PROG01')
+    env.pins.set('program:PROG01', False)  # Dan removed it: never infer birth from pin absence.
+    before = env.pins.path.read_bytes()
+    kw = birth_backend(env, monkeypatch, backend)
+    code, out = launch(seeded=mode not in ('resume', 'self-resume'), resume=mode == 'resume',
+                       self_resume=mode == 'self-resume', target=0.4, **kw)
+    assert code == 0, out
+    assert '★' not in out and 'was not starred' not in out
+    assert env.pins.all() == {} and env.pins.path.read_bytes() == before
+
+
+@pytest.mark.parametrize('mode', ['resume', 'seeded-with-self-resume'])
+def test_even_an_empty_registry_resume_is_not_a_birth(env, monkeypatch, mode):
+    env.wf.note = root_note('') if mode == 'resume' else root_note()
+    kw = birth_backend(env, monkeypatch, 'opencode')
+    code, out = launch(seeded=mode != 'resume', resume=mode == 'resume', self_resume=mode != 'resume', target=0.4, **kw)
+    assert code == 0 and '★' not in out and not env.pins.path.exists()
+
+
+@pytest.mark.parametrize('backend', ['claude', 'opencode'])
+@pytest.mark.parametrize('adopt', [False, True])
+def test_unwritable_store_warns_once_and_full_launch_still_succeeds(env, monkeypatch, backend, adopt):
+    import oc_pins
+    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    ') if adopt else '')
+    kw = birth_backend(env, monkeypatch, backend)
+
+    def fail_replace(*args):
+        raise PermissionError('store is read-only')
+    monkeypatch.setattr(oc_pins.os, 'replace', fail_replace)
+    code, out = launch(seeded=True, resume=False, **kw)
+    assert code == 0, out
+    assert out.count('⚠️ program [ap:PROG01] was not starred') == 1 and 'store is read-only' in out
+    assert not env.pins.path.exists() and oc_binding.row_binding(rows_of(env.wf.note)[1]) is not None
+
+
+@pytest.mark.parametrize('adopt', [False, True])
+def test_failed_unbound_first_launch_retry_cannot_undo_manual_unstar(env, monkeypatch, adopt):
+    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    ') if adopt else '')
+    monkeypatch.setattr(oc_launch, 'oc_create_session', lambda **k: (503, {'error': 'failed to start'}))
+    code, out = launch(seeded=True, resume=False, model='openai/gpt-6.1-sol', variant='high')
+    assert code == 1 and '★ starred' in out
+    assert oc_binding.is_reservation(rows_of(env.wf.note)[1])
+    assert oc_launch.BIRTH_STAR_MARKER in oc_launch.binding_line(env.wf.note, 1)
+    env.pins.set('program:PROG01', False)
+    before = env.pins.path.read_bytes()
+    kw = birth_backend(env, monkeypatch, 'opencode')
+    code, out = launch(seeded=True, resume=False, **kw)
+    assert code == 0 and '★' not in out and 'was not starred' not in out
+    assert env.pins.path.read_bytes() == before and env.pins.all() == {}
+
+
+def test_failed_birth_claim_warns_but_adopted_launch_still_succeeds(env, monkeypatch):
+    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    '))
+    call = env.wf.call
+
+    async def fail_claim(family, verb, params):
+        if oc_launch.BIRTH_STAR_MARKER in params.get('note_replace', ''):
+            return json.dumps({'success': False, 'error': 'claim failed'})
+        return await call(family, verb, params)
+
+    monkeypatch.setattr(env.wf, 'call', fail_claim)
+    code, out = launch(seeded=True, resume=False)
+    assert code == 0 and out.count('⚠️ program [ap:PROG01] was not starred') == 1
+    assert not env.pins.path.exists()
+
+
+def test_birth_pin_key_uses_canonical_core_even_for_a_lowercase_launch_handle(env):
+    env.wf.note = root_note('')
+    code, out = launch(program='[ap:prog01]', seeded=True, resume=False)
+    assert code == 0 and '★ starred [ap:PROG01]' in out
+    assert set(env.pins.all()) == {'program:PROG01'}
 
 
 # ------------------------------------------------------------------------------------ the other readers

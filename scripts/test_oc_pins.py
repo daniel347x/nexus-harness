@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from oc_pins import SessionPins
+import oc_pins
+from oc_pins import SessionPins, star_new_program
 
 
 SESSION = 'session:claude:cc-01234567-89ab-cdef-0123-456789abcdef'
@@ -104,3 +105,50 @@ def test_unknown_schema_and_no_cap_or_eviction(tmp_path):
     pins.set(SESSION)
     assert len(pins.all()) == 5001
     assert pins.get('program:000000') == {'pinned_at': 0}
+
+
+def test_birth_star_uses_one_store_and_retains_existing_timestamp(tmp_path, monkeypatch, capsys):
+    pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 17)
+    monkeypatch.setattr(oc_pins, 'SessionPins', lambda: pins)
+    pins.set(SESSION)
+    star_new_program('[ap:5CKYAT]')
+    assert capsys.readouterr().out == '★ starred [ap:5CKYAT] (Favorite programs)\n'
+    before = pins.path.read_bytes()
+    pins.clock = lambda: 99
+    star_new_program('[ap:5CKYAT]')
+    assert capsys.readouterr().out == '★ already starred [ap:5CKYAT] (Favorite programs)\n'
+    assert pins.path.read_bytes() == before
+    assert pins.all() == {SESSION: {'pinned_at': 17}, 'program:5CKYAT': {'pinned_at': 17}}
+
+
+def test_birth_dry_run_never_opens_store(monkeypatch, capsys):
+    def forbidden():
+        raise AssertionError('dry run opened the store')
+    monkeypatch.setattr(oc_pins, 'SessionPins', forbidden)
+    star_new_program('[ap:‹ROOT›]', dry_run=True)
+    assert capsys.readouterr().out == '★ would star [ap:‹ROOT›] (Favorite programs)\n'
+
+
+@pytest.mark.parametrize('failure', ['construct', 'write'])
+def test_birth_store_failure_is_one_warning_and_never_raises(tmp_path, monkeypatch, capsys, failure):
+    def broken(*args, **kwargs):
+        raise PermissionError('not writable\nmore detail')
+    if failure == 'construct':
+        monkeypatch.setattr(oc_pins, 'SessionPins', broken)
+    else:
+        pins = SessionPins(tmp_path / 'pins.json')
+        monkeypatch.setattr(oc_pins, 'SessionPins', lambda: pins)
+        monkeypatch.setattr(pins, 'set', broken)
+    star_new_program('[ap:5CKYAT]')
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) == 1 and out.count('⚠️') == 1
+    assert 'program [ap:5CKYAT] was not starred' in out and 'PermissionError: not writable more detail' in out
+
+
+@pytest.mark.parametrize('program', ['[ap:bad]', 'session:opencode:ses_abc', 'program:5CKYAT', 'no AP-ID'])
+def test_birth_helper_never_creates_other_pin_kinds(tmp_path, monkeypatch, capsys, program):
+    pins = SessionPins(tmp_path / 'pins.json')
+    monkeypatch.setattr(oc_pins, 'SessionPins', lambda: pins)
+    star_new_program(program)
+    assert 'was not starred' in capsys.readouterr().out
+    assert not pins.path.exists()

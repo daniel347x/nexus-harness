@@ -16,6 +16,10 @@ The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
      stop, out of sync; refuse while a registry row's session is still busy, on either backend (no second active
      conductor) — --force overrides
   2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back — skipped when adopting
+     A full program's first --seeded row 001 is its scripted birth: star it in SessionPins (Favorite programs),
+     with an inert reservation comment claiming the attempt so a failed unbound launch cannot re-star on retry.
+     Quick programs were starred when oc_quick created their root. Resumes, promotions and later launches never star;
+     a failed star only warns, never blocks the launch. No Manager App/server is needed.
   3. compose the FIXED ignition sentence (never varied; the orientation lives in the global system prompt since Manager-Session-069):
        You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
        Registry session number NNN. human_present: false. Brief: [ap:X].
@@ -90,11 +94,13 @@ from oc_common import (
 )
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the Claude host, exit codes
 import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
+from oc_pins import star_new_program
 
 RULE = "=" * 96
 THIN = "-" * 96
 CONDUCTOR_AGENT = "conductor"   # agents/agent/conductor.md: its body replaces OpenCode's coding prompt (Manager-Session-149)
 CONDUCTOR_CWD = str(Path.home())   # a Claude Conductor's working directory: neutral, no repository (workers use absolute paths)
+BIRTH_STAR_MARKER = "auto-favorite birth attempted"
 
 
 # ----------------------------------------------------------------------------- registry row composition
@@ -326,9 +332,10 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat a Conductor on either backend: registry read through row_binding (reservation = no binding of either kind) · the one-active rule across OpenCode and the Claude host · title clash on both · OpenCode create/verify/prompt, or (anthropic/*) Claude launch/verify/ignite · bind (`execution:` for Claude) · self-resume marks the caller's row stopped. An actual Claude Conductor's five-hour quota refusal arms the host's durable Manager recovery check before it refuses; a dry run never does.,
+#   comment=Seat a Conductor on either backend with registry/title/one-active checks; star only a full program's first seeded row 001, claiming the attempt in its reservation comment before the pin write (unbound retries never re-star). Quick births belong to oc_quick; resumes/promotions/later rows never star; pin failure only warns and dry-run only prints. Create/verify/ignite/bind and self-resume handoff stay unchanged; actual Claude five-hour quota refusals arm Manager recovery, never dry runs.,
 # ]
 async def run(args: argparse.Namespace) -> int:
+    """Reserve/adopt, verify, ignite and bind; only a full program's unclaimed first seeded row is a birth."""
     program = args.program
     core = ap_core(program)
     if not core:
@@ -550,8 +557,16 @@ async def run(args: argparse.Namespace) -> int:
                              "wait, or pass --force if you have confirmed it stopped; nothing written")
 
         to_replace, row_indent, existing = _sessions_block(root_note)
+        # Birth is registry evidence, never a missing pin (Dan may have unstarred it).
+        # seed.kind survives promotion even if an unbound quick root is promoted before its first Conductor.
+        quick_origin = qp or (isinstance(iface.get("seed"), dict) and iface["seed"].get("kind") == "quick")
+        birth = (args.seeded and not args.resume and not args.self_resume and not quick_origin
+                 and not iface.get("seal") and n == 1 and not any(row_binding(r) for r in rows)
+                 and BIRTH_STAR_MARKER not in binding_line(root_note, 1))
         if adopt is None:
             new_row = compose_row(n, entry_action, args.human_present, args.authority, briefs, row_indent)
+            if birth:
+                new_row = new_row.replace("# reserved by oc_launch.py", f"# {BIRTH_STAR_MARKER}; reserved by oc_launch.py", 1)
             if not existing:
                 # `sessions: []` (or bare/null) → the key line loses its inline value and gains the first row
                 head_line = re.sub(r"(sessions\s*:).*$", r"\1", to_replace.splitlines()[0])
@@ -613,6 +628,8 @@ async def run(args: argparse.Namespace) -> int:
                   f"{anchor_lines[-1].strip()!r} (unique in the root note: {'yes' if root_note.count(to_replace) == 1 else 'NO'})")
         print(THIN)
         if args.dry_run:
+            if birth:
+                star_new_program(f"[ap:{core.upper()}]", dry_run=True)
             print("DRY RUN — nothing written to Workflowy, no session created, nothing sent.")
             print(RULE)
             return 0
@@ -623,6 +640,22 @@ async def run(args: argparse.Namespace) -> int:
             j = note_json(reply)
             if j and j.get("success") is False:
                 raise SystemExit(f"❌ reserving the registry row failed: {json.dumps(j.get('error'))[:400]}")
+        elif birth:
+            # Claim before the side effect: even if session creation or the store write fails,
+            # adopting this still-unbound row again must not undo a subsequent manual unstar.
+            claim = binding_line(root_note, 1)
+            try:
+                if not claim or root_note.count(claim) != 1:
+                    raise ValueError("first reservation's binding line is not unique")
+                claimed = claim + ("; " if "#" in claim else "   # ") + BIRTH_STAR_MARKER
+                reply = await wf.call("node", "edit", {"node_handle": program, "note_search": claim, "note_replace": claimed})
+                j = note_json(reply)
+                if not j or j.get("success") is False:
+                    raise ValueError("could not record the birth-star attempt on the reservation")
+            except Exception as error:
+                reason = ' '.join(str(error).splitlines()) or type(error).__name__
+                print(f"⚠️ program {program} was not starred: {reason}")
+                birth = False
         _, note_after = await wf.read_note(program)
         _, rows_after = registry_from_note(note_after)
         mine = next((r for r in rows_after if int(r.get("number") or 0) == n), None)
@@ -631,6 +664,11 @@ async def run(args: argparse.Namespace) -> int:
         if row_binding(mine):
             raise SystemExit(f"❌ row -{n:03d} is already bound to {row_binding(mine)[1]} — someone else wrote it; no session created")
         print(f"✅ registry row -{n:03d} {'adopted' if adopt else 'reserved'} (readback ok: state={mine.get('state')}, sid={mine.get('opencode_session_id')})")
+        if birth:
+            if BIRTH_STAR_MARKER in binding_line(note_after, 1):
+                star_new_program(f"[ap:{core.upper()}]")
+            else:
+                print(f"⚠️ program {program} was not starred: birth-star claim missing on registry readback")
 
         if backend == "claude":
             # ---- 3–4 (Claude Code). The id is preallocated; the host launches role `conductor` with immutable labels;

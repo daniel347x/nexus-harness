@@ -331,7 +331,13 @@ the expandable section directly below **Running now**, above Manager Sessions an
 on desktop and phone Programs. It is one flat list: full programs first, then quick programs, each
 in its home order, with every favorite shown (no Show more). The existing `/api/pins` program key
 is the only favorite store; session, worker and helper stars keep their existing meaning and never
-add favorites here. A running favorite's full tree stays in Running now, with its yellow stub at
+add favorites here. Every new program is starred automatically at birth: `oc.sh quick` stars its root
+as soon as its AP-ID is assigned (fork, fresh or scouted, forklifted or not); a full program's first
+`oc.sh launch --seeded` stars it when reserving or adopting row 001. The scripts write this same
+`SessionPins` store directly, without a running Manager App. A failed write warns and the launch
+continues; `--dry-run` only says it would star. Unstarring is Dan's alone: resumes, continuation legs,
+promotions, re-launches and seals never re-star, and nothing automatically unstars a program.
+A running favorite's full tree stays in Running now, with its yellow stub at
 the top of Favorite programs; an idle favorite's full tree is in Favorite programs. Both leave a
 yellow stub at home in their newest-created position (starred programs do not get the live-first
 boost there); an idle stub says **in Favorite programs**. Home paging still applies to positional
