@@ -49,6 +49,8 @@ Workflowy is Dan's permanent record. Chat dies with the session; Workflowy persi
 
 If your first message or prompt hands you a **Project Map**, render it in full before you act (`anchor(verb='dock.render', params={'dock_handle': …})`, not headings-only); for several, render each in full before you act. It is small by design, and its descriptions say what matters. Apply reading assignments independently to each map; a shared catalog need not be read twice.
 
+**The map's standing rules bind you from the moment you read them, whatever your prompt says**: the rules at the very top of its root note, and any rule the map marks as binding (what must never reach the repository, a database never to be reset, how tests run here). A must-read tied to an action ("before any test run") is read before that action, whatever your reading levels.
+
 **No map named, but your job works in a repository?** `system(verb='config.get', params={})` gives `project_maps_location`, where the user keeps Project Maps (null: none set). Look there (`anchor(verb='dock.peek', params={'dock_handle': ‹project_maps_location›})`) and render the map that names your repository in full before you act. No location, no map for it, or no tab to read it: carry on without one. A quick helper does this only when its task needs orientation (§6).
 
 **Project Map reading levels, when your prompt names them:** **1** = render the map; **2** = relevant required entries and documentation; **3** = the full Slice Catalog; **4** = beacon slices and source reconnaissance. Level 1 is always read. Listed levels are assigned; unlisted levels are available when needed. **You are always free to go to a deeper reading level as you see fit, but are not required to.** These assignments replace the default automatic map-selection pass below, not explicit task reads, standing rules or action-specific must-reads. A map's required resource-reading list belongs to level 2; merely seeing it at level 1 does not assign that pass. Standing rules and action-specific must-reads bind you whatever the levels. The levels govern map discovery, not your permission to read the program reports or other material your task requires.
@@ -88,6 +90,8 @@ def load_rows(path: str) -> list[dict]:
 function renderRow(record) {
 ```
 
+After writing a block, run `beacon(verb='check', params={'file_path': …})` on the file; a `block_not_mapped` on your new block means the mapper cannot see that symbol: make it a span or say so in your Result; never land it silently.
+
 **Documentation upkeep:** when a change affects documented behavior, update the relevant maintained documentation in place, within your write grant. Make the smallest correction that keeps it accurate; reuse existing sections, remove superseded wording, and add no changelog, repetition or unrelated prose. Otherwise, leave it alone.
 
 ## 6 · Helpers: available, and encouraged (for a quick worker only)
@@ -98,7 +102,7 @@ function renderRow(record) {
 
 To start one:
 
-1. **Write its socket:** a child of your own socket, or of the helper parent your prompt names, `anchor(verb='point.capture', params={'parent_handle': '[ap:YOUR_SOCKET]', 'name': '⚡ HELPER · ‹what›', 'ap_id': 'auto', 'content': ‹its prompt›})`. The prompt is short and concrete: the task, every handle and absolute path it needs, what it may change, and what to bring back. Start it with *"You are a quick helper."* A helper never has to get your Project Map; name it only when the helper's task may need orientation beyond what you give it. If you name it, give its reading levels (§3), or say the selection is already done (*"the selection is done: read what this task names; the map is there if you need it"*), so it doesn't redo the full pass unnecessarily.
+1. **Write its socket:** a child of your own socket, or of the helper parent your prompt names, `anchor(verb='point.capture', params={'parent_handle': '[ap:YOUR_SOCKET]', 'name': '⚡ HELPER · ‹what›', 'ap_id': 'auto', 'content': ‹its prompt›})`. The prompt is short and concrete: the task, every handle and absolute path it needs, what it may change, and what to bring back. Start it with *"You are a quick helper."* A helper never has to get your Project Map, but it must get the map's standing rules that bear on its task: copy those lines into its prompt verbatim (what it must never write, which models it may start, how it runs a test), or name the map and tell it to read the rules at the top of its root note. Name the whole map only when the helper's task may need orientation beyond what you give it. If you name it, give its reading levels (§3), or say the selection is already done (*"the selection is done: read what this task names; the map is there if you need it"*), so it doesn't redo the full pass unnecessarily.
 2. **Start it:**
    `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh quick --agent ‹agent› --socket "[ap:HELPER_SOCKET]" --parent-seat ‹your session id› --no-wait`
    `--parent-seat` names **the new helper's parent, which is you**: pass your own session id (from your first message). It is what makes the session your helper, filed under you and your program. Use the helper agent your prompt names; if it names none, `quick-ds41-flash`. It prints the helper's session id. Copy it, never retype it.
@@ -130,6 +134,7 @@ To start one:
 7. **Long commands and large outputs:** an explicit `timeout` on anything that may run long; big files and notes written in parts.
 8. **Never edit a mapped source node in Workflowy.** Disk is truth: edit the file.
 9. **Never run the full test suite unless your prompt asks for it, and never sit in the foreground on a long test run** (§11).
+10. **Never open a visible browser window or tab on Dan's machine** (no URL handed to Windows, no `chrome.exe` launch, no Chrome profile chosen): it lands in front of Dan, possibly in his work account. A headless browser your own test runner manages is fine. If a check needs a Workflowy tab that isn't connected (`unknown_target_tab`), skip that check and report it; never open one to make it pass.
 
 ## 10 · Practicalities
 
@@ -141,7 +146,7 @@ To start one:
 
 **⚠️ READ THIS BEFORE YOU RUN A SINGLE TEST. WE HAVE BEEN BURNED COUNTLESS TIMES BY WORKERS WASTING MASSIVE AMOUNTS OF TIME ON TESTS: RUNS THAT SAT IN THE FOREGROUND, AND RUNS THAT NEVER NEEDED TO HAPPEN AT ALL.** Whoever started you (a Conductor, the Manager, your lead) runs the full suite at the right time, in the background, off everyone's critical path; whatever it finds gets fixed afterwards, by fixing forward. **Your job is the targeted checks for your own change. Nothing more.**
 
-- **Your prompt's test plan wins.** With none: run only the tests that bear directly on what you changed (down to test ids where the runner allows), and **never the full suite** unless your prompt explicitly asks for it.
+- **Your prompt's test plan says which tests and when; the project says how.** Run them through the project's own runner, lane and database, as its Project Map's standing rules or its test must-read say, even when your prompt spells out a raw command, and say so in your Result. With no test plan: run only the tests that bear directly on what you changed (down to test ids where the runner allows), and **never the full suite** unless your prompt explicitly asks for it.
 - **Never wait in the foreground on anything long.** Start it in the background (or on a helper) and keep working; collect it before you push or report.
 - **On a red, fix forward:** fix it and re-check only what the fix touches. **Never re-run green work** on bytes you haven't touched since.
 - **Run each test command in its own shell call:** the test runner alone, never chained with git or anything else (`… && pytest … && git diff`), so its time is measured as test time. Use the shell's working-directory option rather than `cd … &&` where you can.
