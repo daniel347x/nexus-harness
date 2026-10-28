@@ -105,7 +105,7 @@ def test_shared_store_failure_is_found_before_closing_or_signalling_host(isolate
     else:
         (second / conflict).write_text('malformed json')
     before = (second / '.claude.json').read_bytes()
-    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {'label': label, 'config_dir': str(second)})
+    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {**accounts._folder_identity(second, {}), 'label': label})
     h = Harness([rec(10, owner='host', state='ready')])
     with pytest.raises(restart.RestartRefused):
         do_restart(h, home / 'state', account='work', close_idle=True)
@@ -120,10 +120,11 @@ def test_switch_with_distinct_backups_preserves_them_and_starts_replacement(isol
     native(home)
     second = home / '.claude-work'
     native(home, second, 'work@example.test')
+    accounts._write(accounts.registry_path(), {'emails': {'personal': 'personal@example.test', 'work': 'work@example.test'}})
     for folder, value in ((home / '.claude', 'personal'), (second, 'work')):
         (folder / 'settings.json.bak-222').write_text(value)
     (home / '.claude/settings.json').write_text('{}')
-    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {'label': label, 'config_dir': str(second)})
+    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {**accounts._folder_identity(second, {}), 'label': label})
     h = Harness([])
     report = do_restart(h, home / 'state', account='work')
     assert h.kills and h.starts == 1 and report['account']['label'] == 'work'
@@ -176,7 +177,7 @@ def test_refused_switch_never_changes_selector(tmp_path, monkeypatch):
 
 
 def test_switch_commits_between_exit_and_start(tmp_path, monkeypatch):
-    account = {'label': 'work', 'config_dir': None, 'identity': 'work-id', 'epoch': 0}
+    account = {**accounts.selected_account(), 'label': 'work'}
     monkeypatch.setattr(accounts, 'resolve_account', lambda label: dict(account))
     h = Harness([])
     old_starter = h.starter

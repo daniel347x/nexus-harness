@@ -1320,21 +1320,28 @@ The explicit Switch posts `{schemaVersion: 1, backend: "claude", account: "perso
 `POST /api/claude/account-switch` — a label and this tab's operation id, never a path, credential or
 command. The pane starts the existing queued guarded restart
 (`oc_claude_restart.py --_worker --account ‹label› --close-idle --resume ‹current Manager UUID›`) and
-reports the operation's phase: **waiting** for work to settle (the restart retries every 15 s) →
-**switching** → **‹Work› active**, or a plain **refused** (nothing was signalled; the previous account is
-still active) / **failed**. A selector change alone never confirms success: the queued restart must finish
-successfully. Viewing the account already selected restarts nothing. The newest host-registered Manager
+reports the canonical `claude-restart/1` receipt: **waiting** for work to settle (only typed pre-stop
+transients retry every 15 s) → **switching** → **starting**/**recovering** → **‹Work› active** only
+with the requested destination and exact ready service. **Restored** means failed switch/verified
+old service; **recovery_required** gives `claude_restart.sh --recover ID`; refused/failed/cancelled
+retain their real partial effects. A label, exit code or log alone never proves success. The selected
+ring, usable host, Manager readiness and notice delivery are separate. Already selected is a
+zero-spawn shortcut with service unchecked, not a healthy restart receipt. The newest host-registered Manager
 receives one exact-receipt recovery-index notice after a verified switch, reconnecting if needed. The index
 has one report per affected program with current-Conductor routing on either backend, plus separate Manager,
 standalone and unresolved sections. Watched workers are untouched; waiter exit0/idle is not accepted completion.
 Missing Manager or Workflowy publication never holds switching: the local queue/notice retains pending versus
 confirmed status and stable page/message identities. No leaf is independently resumed. Partial stop/failure
-receipts survive timeout/reload/retry. An older host without the new capability still resumes the selected
-Manager by UUID; it cannot automatically detach observers until the guarded host activation.
+receipts survive timeout/reload/retry. Post-stop failure notices become due only after service is
+verified back; pending is not delivered. Plain successful restart/resume sends no turn by default.
 
 The operation is written to
 `~/.local/state/opencode-companion/transcription-pane/claude-account-switch.json`, so a lost reply, a second
-tab or a pane-server restart reads that same operation instead of starting another. Earlier IDs retain
+tab or a pane-server restart reads that same operation instead of starting another. Lifecycle truth
+stays in the engine's existing `observer_recoveries` row, not this pane projection. Unknown evidence
+remains query-only/reconcilable even if the pane died after spawn before saving its PID. GET never
+starts recovery, selection or retry; CLI recovery by the displayed ID is supported, with no new
+recovery button or confirmation. Earlier IDs retain
 their receipts after subsequent switches, so an old retry cannot create another restart.
 `GET /api/claude/accounts` reports the labels, the public identity (email/plan) and the operation;
 `GET /api/claude/account-switch[?operationId=…]` reads it. Cancel posts

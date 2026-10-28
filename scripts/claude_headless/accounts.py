@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 
 LABELS = ('personal', 'work')
@@ -46,17 +47,74 @@ def _read(path, default=None):
 
 
 def _write(path, data):
+    """Private atomic replacement, with file AND directory durability and exact readback.
+
+    A raised error after replace is deliberately not a claim that the old value remains.
+    The transition driver reconciles the persisted selector even when this function raises.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(path.name + f'.{os.getpid()}.tmp')
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    temporary = Path(name)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(data, stream, indent=2)
             stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, path)
+        _sync_parent(path)
+        if _read(path) != data:
+            raise OSError('atomic account record readback differs from the intended value')
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _sync_parent(path):
+    fd = os.open(Path(path).parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def selector_snapshot():
+    """Exact selector presence/value and independently resolved native folder identity.
+
+    Missing is meaningful only as a recorded old input; malformed/unreadable is an error,
+    never an implicit default or old-account recovery decision.
+    """
+    try:
+        value = json.loads(selector_path().read_text(encoding='utf-8'))
+        present = True
+    except FileNotFoundError:
+        value, present = {}, False
+    if (not isinstance(value, dict) or type(value.get('epoch', 0)) is not int
+            or value.get('epoch', 0) < 0 or not isinstance(value.get('config_dir'), (str, type(None)))):
+        raise ValueError('malformed Claude account selector')
+    account = _folder_identity(value.get('config_dir'), _read(registry_path()))
+    return {'present': present, 'value': value,
+            'account': {**{k: account.get(k) for k in ('label', 'config_dir', 'identity')},
+                        'epoch': value.get('epoch', 0)}}
+
+
+def same_account(left, right):
+    return all(left.get(k) == right.get(k) for k in ('config_dir', 'identity', 'epoch'))
+
+
+def selection_truth(old, destination, operation_id, target_epoch):
+    """Classify actual persisted/native truth, never the writer's exception position."""
+    actual = selector_snapshot()
+    if (actual['present'] == old['present'] and actual['value'] == old['value']
+            and same_account(actual['account'], old['account'])):
+        return 'old', actual
+    value = actual['value']
+    if (destination is not None and actual['present'] and value.get('operation_id') == operation_id
+            and value.get('epoch') == target_epoch
+            and all(value.get(k) == destination.get(k) for k in ('label', 'config_dir', 'identity'))
+            and same_account(actual['account'], {**destination, 'epoch': target_epoch})):
+        return 'destination', actual
+    return 'other', actual
 
 
 def credentials_path(account=None):
@@ -139,11 +197,44 @@ def resolve_account(label):
     raise ValueError(f'no enrolled native Max login currently holds {label}; check claude_accounts status')
 
 
-def commit_selection(account):
-    """Called only under the restart transition lock after old-host exit is proved."""
-    selector = _read(selector_path())
+# @beacon[
+#   id=opc@commit_claude_selection,
+#   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
+#   kind=ast,
+#   comment=Sole durable selector commit after proved old-host exit: compare exact previous/native truth, fsync file/replace/parent/readback, and reconcile a persisted same-operation target without replacement or another epoch.,
+# ]
+def commit_selection(account, *, expected_previous=None, operation_id=None, target_epoch=None):
+    """Sole selector writer: compare old truth; same-operation target is sync/readback, not replace.
+
+    Called under the existing transition lock after proved old-host exit. A failed write
+    (including after replacement) must still be resolved through ``selection_truth``.
+    """
+    actual = selector_snapshot()
+    selector = actual['value']
+    if operation_id and selector.get('operation_id') == operation_id:
+        if (selector.get('epoch') != target_epoch or any(
+                selector.get(k) != account.get(k) for k in ('label', 'config_dir', 'identity'))
+                or not same_account(actual['account'], {**account, 'epoch': target_epoch})):
+            raise ValueError('operation stamp exists with a different selector identity')
+        # Complete interrupted durability confirmation without another replacement/epoch.
+        fd = os.open(selector_path(), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _sync_parent(selector_path())
+        if selector_snapshot() != actual:
+            raise OSError('selector changed during durability readback')
+        return {**account, **selector}
+    if expected_previous is not None and actual != expected_previous:
+        raise ValueError('selector/native identity changed from the recorded previous selection')
     value = {key: account.get(key) for key in ('label', 'config_dir', 'identity')}
-    value.update(epoch=int(selector.get('epoch', 0)) + 1, selected_at=time.time())
+    epoch = int(selector.get('epoch', 0)) + 1
+    if target_epoch is not None and target_epoch != epoch:
+        raise ValueError('target selector epoch differs from the recorded next epoch')
+    value.update(epoch=epoch, selected_at=time.time())
+    if operation_id:
+        value['operation_id'] = operation_id
     _write(selector_path(), value)
     return {**account, **value}
 

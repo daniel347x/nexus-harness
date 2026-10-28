@@ -18,11 +18,10 @@ module only reads that answer and starts the guarded restart that applies anothe
   ``~/.local/state/opencode-companion/transcription-pane/``). A lost browser reply, a second tab
   or a pane-server restart observes the **same** operation instead of starting another.
 
-Phases are computed when the operation is read, from durable facts (the CLI status, the wrapper's
-own log and the child process witness), so a pane restart loses nothing:
-``waiting`` (work is settling) → ``switching`` (the label changed; the host restarts/resumes) →
-``active`` only after a successful wrapper receipt; ``refused`` (nothing was signalled) and ``failed`` are terminal. A terminal phase is
-written down once and then reported unchanged.
+Phases project the engine's canonical claude-restart/1 receipt, never log/exit/label-only
+success. Selection, ready service, Manager and notice are distinct. Starting/recovering/unknown
+remain reconcilable after reload; restored means failed switch with verified old service.
+GET never advances recovery. The already-selected zero-spawn shortcut checks no service.
 
 **CLI contract.** ``oc.sh claude_accounts status --json`` must print one JSON object on stdout:
 
@@ -75,8 +74,9 @@ SCHEMA_VERSION = 1
 BACKEND = 'claude-accounts'
 REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{8,64}')
 ATTEMPT = re.compile(r'^=== attempt [0-9]+ [^\n]* exit (-?[0-9]+)\s*$', re.M)
-PHASES = ('waiting', 'switching', 'active', 'refused', 'failed', 'unknown', 'cancelled')
-TERMINAL = ('active', 'refused', 'failed', 'unknown', 'cancelled')
+PHASES = ('waiting', 'switching', 'starting', 'recovering', 'active', 'restored', 'recovery_required',
+          'refused', 'failed', 'unknown', 'cancelled')
+TERMINAL = ('active', 'restored', 'recovery_required', 'refused', 'failed', 'cancelled')
 # The wrapper's own retry window and cadence (oc_claude_restart.py defaults): an hour of waiting
 # costs nothing, and a stuck switch lands as a plain "still busy" answer.
 RESTART_TIMEOUT = 3600
@@ -219,16 +219,16 @@ def _alive(pid, witness):
 
 # @beacon[
 #   id=opc-pane@AccountSwitch,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=Durable fixed-label switches with replay-safe IDs and exact blocker disclosure; the shared pre-stop gate protects cancellation, while observer retirement retains one recovery index/current-Manager notice. Active requires successful guarded restart receipts.,
+#   comment=Query-only canonical operation projection with exact live-worker waiting and durable cancelled/stopping gate facts; target-active needs ready service and restoration/Manager/notice remain distinct. Switch busy and Cancel share this projection and existing worker/gate.,
 # ]
 class AccountSwitch:
     """The one durable Claude account switch and its atomic waiting-only cancellation."""
 
     def __init__(self, *, state_path=STATE_PATH, log_path=LOG_PATH, run_status=None, spawn=None,
                  clock=time.time, alive=_alive, reader=None, timeout=RESTART_TIMEOUT,
-                 interval=RESTART_INTERVAL):
+                 interval=RESTART_INTERVAL, read_operation=None, state_root=None):
         self.state_path = Path(state_path)
         self.log_path = Path(log_path)
         self.run_status = run_status or self._run_status
@@ -240,6 +240,8 @@ class AccountSwitch:
         self.lock = threading.RLock()
         self.procs = {}
         self._snapshot_cache, self._snapshot_at = None, None
+        self.state_root = Path(state_root) if state_root else Path.home() / '.local/state/opencode-companion/claude-headless'
+        self.read_operation = read_operation or self._read_lifecycle
 
     # ---- the CLI's answer
     def _run_status(self):
@@ -348,7 +350,9 @@ class AccountSwitch:
             if selected == account:
                 done = {'id': operation_id, 'account': account, 'fromAccount': selected, 'phase': 'active',
                         'schemaVersion': SCHEMA_VERSION,
-                        'alreadyActive': True, 'detail': f'{account} is already active', 'startedAt': now,
+                        'alreadyActive': True, 'detail': f'{account} is already selected; service not checked',
+                        'service': {'state': 'unchecked'}, 'manager': {'state': 'not_requested'},
+                        'notice': {'status': 'not_scheduled'}, 'startedAt': now,
                         'updatedAt': now, 'finishedAt': now, 'durationSeconds': 0.0}
                 self._save(done)
                 return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
@@ -406,7 +410,7 @@ class AccountSwitch:
             except (OSError, ValueError):
                 raise AccountError(503, 'unavailable', 'the cancellation gate could not be read; no cancellation was confirmed') from None
             if not accepted:
-                raise AccountError(409, 'too-late', 'the old Claude host is already stopping; cancellation is no longer available')
+                raise AccountError(409, 'too-late', 'stopping admission already won; cancellation is no longer available (not proof of host exit)')
             # The gate was durably written first. Even a crash before this receipt is recovered as
             # cancelled by _public_operation, and the worker can never cross the stopping boundary.
             record.update(phase='cancelled', finishedAt=self.clock(), updatedAt=self.clock(),
@@ -435,7 +439,7 @@ class AccountSwitch:
     def _spawn(self, record):
         args = [sys.executable, '-X', 'utf8', str(RESTART_WRAPPER), '--_worker',
                 '--timeout', str(self.timeout), '--interval', str(self.interval),
-                '--account', record['account'], '--close-idle', '--_operation-id', record['id']]
+                '--account', record['account'], '--close-idle', '--operation-id', record['id']]
         if record.get('controlPath'):
             args += ['--_control', record['controlPath']]
         if record.get('managerUuid'):
@@ -465,7 +469,7 @@ class AccountSwitch:
             return None
         return record
 
-    def _save(self, record):
+    def _save(self, record, *, select=True):
         self.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             previous = json.loads(self.state_path.read_text(encoding='utf-8'))
@@ -480,7 +484,10 @@ class AccountSwitch:
             old = previous['operation']
             operations[old['id']] = old
         operations[record['id']] = record
-        body = json.dumps({'schemaVersion': SCHEMA_VERSION, 'operation': record, 'operations': operations},
+        current = record if select or not isinstance(previous.get('operation'), dict) else previous['operation']
+        if current.get('id') == record['id']:
+            current = record
+        body = json.dumps({'schemaVersion': SCHEMA_VERSION, 'operation': current, 'operations': operations},
                           ensure_ascii=False, indent=1).encode('utf-8')
         fd, temp = tempfile.mkstemp(prefix='.claude-account-switch-', dir=str(self.state_path.parent))
         try:
@@ -526,16 +533,42 @@ class AccountSwitch:
         return None
 
     def _public_operation(self, record):
-        """Compute the phase from durable facts now; a terminal phase is written once and kept."""
+        """Query-only receipt + worker/gate projection; no PID/log/exit/selector-only success."""
         with self.lock:
             record = dict(record)
-            if record.get('phase') in TERMINAL:
+            if record.get('alreadyActive'):
                 return self._project(record, record['phase'], record.get('detail') or '', self.clock())
             gate_phase = self._control_phase(record)
+            receipt = self.read_operation(record['id'])
+            if receipt is None:
+                # Initial non-admission can have no journal row. Its MACHINE envelope is
+                # still evidence, but a vanished wrapper or human prose never invents success.
+                from oc_claude_restart import restart_envelope
+                receipt = restart_envelope(self._tail(), record['id'])
+            if receipt and receipt.get('schema') == 'claude-restart/1' and receipt.get('operation_id') == record['id']:
+                from claude_headless.restart_state import public_value, commands
+                receipt = {**public_value(receipt), 'commands': commands(record['id'], receipt.get('request') or {}, public=True)}
+                phase, detail = self._receipt_phase(receipt, record)
+                if gate_phase == 'cancelled':
+                    phase, detail = 'cancelled', 'switch cancelled; the account was not changed'
+                elif gate_phase == 'stopping' and phase not in TERMINAL:
+                    phase, detail = 'switching', 'stopping admission won; host exit/service/Manager readiness not yet proved. ' + detail
+                elif gate_phase == 'waiting' and record.get('pid') and self.alive(record['pid'], record.get('procStart')):
+                    from oc_claude_restart import retryable
+                    if retryable(receipt):
+                        phase = 'waiting'
+                        detail = 'waiting to switch to ' + record['account'] + ': ' + (receipt['retry'].get('reason') or detail)
+                record.update(phase=phase, detail=detail, receipt=receipt,
+                    service=receipt.get('service'), manager=receipt.get('manager'), notice=receipt.get('notice'),
+                    recoverCommand=(receipt.get('commands') or {}).get('recover'), updatedAt=self.clock())
+                if phase in TERMINAL:
+                    record['finishedAt'] = record.get('finishedAt') or self.clock()
+                self._save(record, select=False)
+                return self._project(record, phase, detail, self.clock())
             if gate_phase == 'cancelled':
                 record.update(phase='cancelled', detail='switch cancelled; the account was not changed',
                               finishedAt=self.clock(), updatedAt=self.clock())
-                self._save(record)
+                self._save(record, select=False)
                 return self._project(record, 'cancelled', record['detail'], self.clock())
             exit_code = self._exit_code(record)
             if exit_code is not None:
@@ -544,57 +577,60 @@ class AccountSwitch:
             attempt = self._last_attempt(tail)
             running = self.alive(record.get('pid'), record.get('procStart')) if record.get('pid') else False
             code = exit_code if exit_code is not None else attempt
-            reading = self._snapshot(pending=True)
-            if code == 0 and (reading['snapshot'] or {}).get('selected', {}).get('label') != record['account']:
-                reading = self._snapshot(force=True)  # the selector's answer, never a stale cache, before "failed"
-            snapshot = reading['snapshot']
-            selected = (snapshot or {}).get('selected') or {}
             target = record['account']
-            active_now = selected.get('label') == target
             detail = ''
             if running:
-                phase = 'switching' if (gate_phase == 'stopping' or active_now or attempt == 0) else 'waiting'
-            elif code == 0 and active_now:
-                phase = 'active'
-            elif code == 0 and snapshot is None:
-                # The host restarted, but the selector cannot be read: never call a successful restart a
-                # failure, and never freeze this reading: the next read may confirm it.
-                phase = 'unknown'
-                detail = 'the host restarted; the account status could not be read — read it again'
-            elif code == 0:
-                phase = 'failed'
-                detail = f'the host restarted but {target} is not the selected account'
+                phase = 'switching' if gate_phase == 'stopping' else 'waiting'
             elif code == 3:
                 phase = 'refused'
-                reason = self._last_output(tail)
-                if not reason or 'signalled' not in reason:
-                    reason = 'the guarded restart refused; nothing was signalled'
-                detail = f'{reason}; {record.get("fromAccount") or "the previous account"} is still active'
+                detail = 'the helper reported refusal; exact effect evidence unavailable — query this operation ID'
             elif code == 2:
                 phase = 'refused'
                 detail = ('the restart command rejected the request (usage); nothing was signalled')
-            elif code is not None:
-                phase = 'failed'
-                reason = self._last_output(tail)
-                detail = f'the restart helper exited {code}' + (f': {reason}' if reason else '; inspect the host state')
             else:
                 phase = 'unknown'
-                detail = 'the switch helper ended without a recorded result; read the account status'
+                detail = 'operation evidence is pending/unknown; query this same ID, never submit another switch to recover a reply'
             if not detail:
                 reason = self._last_output(tail) if phase == 'waiting' else None
                 detail = {'waiting': (f'waiting to switch to {target}: {reason}' if reason else
                                       f'inspecting Claude owners and observation waits before switching to {target}'),
-                          'switching': (f'the old Claude host is stopping; restarting on {target} and resuming the Manager'
-                                         if record.get('managerUuid') else
-                                         f'the old Claude host is stopping; restarting on {target} (no Manager to resume)'),
-                          'active': f'{target} active'}.get(phase, '')
-            if phase in TERMINAL and not (phase == 'unknown' and snapshot is None):
+                           'switching': f'stopping admission won for {target}; host exit/service/Manager readiness not yet proved'}.get(phase, '')
+            if phase in TERMINAL:
                 record.update(phase=phase, detail=detail, finishedAt=self.clock(), updatedAt=self.clock())
-                self._save(record)
+                self._save(record, select=False)
             elif exit_code is not None:
                 record['updatedAt'] = self.clock()
-                self._save(record)
+                self._save(record, select=False)
             return self._project(record, phase, detail, self.clock())
+
+    def _read_lifecycle(self, operation_id):
+        from claude_headless.restart_state import read_receipt
+        try:
+            return read_receipt(self.state_root, operation_id, public=True)
+        except (OSError, ValueError, __import__('sqlite3').Error):
+            return None  # unknown remains reconcilable; GET never finalizes or schedules anything
+
+    @staticmethod
+    def _receipt_phase(receipt, record):
+        service, manager, notice = (receipt.get(k) or {} for k in ('service', 'manager', 'notice'))
+        account = service.get('account') or {}
+        requested, phase = receipt.get('requested_transition'), receipt.get('phase')
+        extra = f"Manager {manager.get('state', 'unknown')}; notice {notice.get('delivery_status') or notice.get('status') or 'pending'}."
+        if service.get('state') == 'ready' and receipt.get('direction') == 'restore_old':
+            return 'restored', f"Switch failed; {account.get('label', 'old')} service restored. " + extra
+        if (requested == 'succeeded' and service.get('state') == 'ready' and
+                account.get('label') == record['account']):
+            return 'active', record['account'] + ' host ready. ' + extra
+        if phase == 'recovery_required':
+            errors = receipt.get('errors') or []
+            return 'recovery_required', (errors[-1].get('message', 'Recovery required') if errors else 'Recovery required') + '. ' + extra
+        if service.get('state') == 'starting' or phase in ('starting', 'start_intended'):
+            return 'starting', 'Replacement starting; not ready yet. ' + extra
+        if requested in ('refused', 'cancelled'):
+            return requested, ('; '.join(str(e.get('message', '')) for e in receipt.get('errors') or []) or requested) + '. ' + extra
+        if receipt.get('direction') in ('restore_old', 'continue_destination') and requested != 'succeeded':
+            return 'recovering', 'Recovering this same operation; service readiness not yet proved. ' + extra
+        return ('waiting' if phase in ('waiting', 'settling') else 'switching'), extra
 
     @staticmethod
     def _control_phase(record):
@@ -606,6 +642,9 @@ class AccountSwitch:
     def _project(self, record, phase, detail, now):
         started = record.get('startedAt') if isinstance(record.get('startedAt'), (int, float)) else now
         return {'id': record['id'], 'account': record['account'], 'fromAccount': record.get('fromAccount'),
+                'alreadyActive': bool(record.get('alreadyActive')), 'service': record.get('service') or {'state': 'unchecked'},
+                'manager': record.get('manager') or {'state': 'unknown'}, 'notice': record.get('notice') or {'status': 'unknown'},
+                'receipt': record.get('receipt'), 'recoverCommand': record.get('recoverCommand'),
                 'phase': phase, 'detail': detail, 'startedAt': started,
                 'canCancel': phase == 'waiting' and self._control_phase(record) == 'waiting',
                 'updatedAt': now if phase in TERMINAL else record.get('updatedAt') or now,
