@@ -715,8 +715,7 @@ part of the session record. An ended session leaves memory once its exit is jour
 durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_receipt`, `release_input`,
 `resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. That
 release still runs if final Supervisor bookkeeping raises, so a later forget is visible immediately.
-The
-`events_by_session` index lets per-session replay/incidents and a missing stream-end seed read
+The `events_by_session` index lets per-session replay/incidents and a missing stream-end seed read
 only that session's events. `stream_ends(sid,generation,stream,end)` is a rowid table, forgotten with
 the other per-session tables. Each offset-bearing event advances its nondecreasing end in that event's
 transaction. A small `meta.stream_ends_through` event watermark detects a pre-U4.1 writer: a later event
@@ -725,7 +724,7 @@ a gap over already indexed bytes. A lowered head after forget does not invalidat
 Startup checks each stream by primary key; only a missing row runs the old per-session stream aggregate,
 then persists even a zero end. First activation (or the first start after an older writer) fills that
 small table once; subsequent starts do not revisit already indexed stream history.
-The first start of this version builds the session index and moves old records' result
+An older store without the session index builds it once and moves old records' result
 copies into rows (fresh-copy timings below), journaled in `meta` and `service.log`.
 
 ### Durable conversation rows (prepared; operator activation remains gated)
@@ -1128,11 +1127,15 @@ conversation to resume. Use the state root reported by health (normally
 1. **Guarded host restart.** Run
    `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_restart.sh --close-idle --resume <Manager UUID>`
    (or queue `oc.sh claude_restart`). Respect a refusal: never force a host replacement or kill a
-   session. First start runs both additive migrations before serving. On the U4 fresh backup of
-   **106 sessions / 1,576,063 events**, the first `Store` open took **1.031 s**: events-index work
-   **0.890 s**, result-copy migration **0.020 s** (104 records), rows queue seed **0.113 s**.
-   This measures storage startup, not the whole guarded restart/resume. A second completed-copy
-   open was **0.117 s**, without another migration.
+    session. First activation seeds missing stream ends before serving; later starts use primary-key
+    stream lookups and indexed per-conversation event heads, with one reconstruction transaction per
+    record. On an isolated **1,070-record / 18,788,580-event** backup (14.70 GB, private empty run
+    folders, empty-sid junk retained), process start to socket bound was **15.47 s first / 2.13 s
+    second**, versus **18.72 s / 21.10 s** before U4.1. Standalone requeue took **87 ms** (five
+    samples, maximum 87.3 ms). This measures host startup, not the entire guarded account-switch,
+    native resume or history loading; the first fill and a later older-writer invalidation can still
+    pay the old per-stream scan cost. No earlier bind, second writer/connection, TTL or startup
+    event-index build is introduced.
 2. **Wait for backfill; allow its disk growth.** Read health with
    `printf '{}' | bash scripts/claude_host.sh call health`. Poll `rows_backfill.status` until `complete`, or until
    every set still not complete is named in `rows_backfill.unreadable`; report those execution IDs.

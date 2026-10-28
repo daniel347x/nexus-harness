@@ -309,7 +309,7 @@ class SqliteRows:
     #   id=opc@SqliteRows.requeue,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Seed/requeue the sessions-union-row_sets inventory with one indexed event head per sid; no empty-sid, tombstone or eventless seed, and malformed metadata becomes that set's persisted unreadable fact in the caller's batch.,
+    #   comment=Seed/requeue the sessions-union-row_sets inventory with one indexed event head per sid; no empty-sid, tombstone or eventless seed, and unusable metadata (decoder depth failures included) becomes that set's persisted unreadable fact in the caller's batch.,
     # ]
     @classmethod
     def requeue(cls, store, sid=None):
@@ -345,7 +345,7 @@ class SqliteRows:
                         if not isinstance(data[key], list):
                             raise ValueError('invalid row-set maps')
                         dict((tuple(k), value) for k, value in data[key])
-                except (ValueError, TypeError, KeyError):
+                except (ValueError, TypeError, KeyError, RecursionError):
                     data = cls.empty('unreadable')
                     data.update(reason='invalid row-set metadata', at=time.time())
                     store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)', (found_sid, _row_json(data)))

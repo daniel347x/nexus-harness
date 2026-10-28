@@ -577,7 +577,6 @@ def test_requeue_marks_eventless_set_without_seeding_an_eventless_record(tmp_pat
 
 def test_malformed_row_set_still_binds_and_health_keeps_unreadable_after_backfill(tmp_path, monkeypatch):
     import asyncio
-    import os
     import uuid
     from claude_headless.client import Client
     from claude_headless.host import Host
@@ -620,3 +619,20 @@ def test_malformed_row_set_still_binds_and_health_keeps_unreadable_after_backfil
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
+
+
+def test_requeue_isolates_json_nesting_decoder_failure(tmp_path):
+    root = tmp_path / 'state'
+    store = Store(root)
+    store.put('sessions', 'nested', {'native_uuid': 'nested'})
+    store.event('nested', 1, 'fixture')
+    body = '[' * 20_000 + '0' + ']' * 20_000  # exceeds CPython's C decoder depth too, not just Python's limit
+    store.db.execute('INSERT INTO row_sets VALUES (?,?)', ('nested', body))
+    store.db.commit()
+    store.db.close()
+    store = Store(root)
+    try:
+        assert SqliteRows(store, 'nested').state()['status'] == 'unreadable'
+        assert store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 1
+    finally:
+        store.db.close()
