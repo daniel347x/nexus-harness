@@ -5,8 +5,8 @@
  * The rewrite is Refine's own call (opcRefineCore: the same provider, model, key, thinking, retry and Anthropic prompt
  * caching), with the read-aloud prompt parts (refine-defaults.js READ_ALOUD_*) and the conversation's prose BEFORE the
  * clicked message as its chat history (the server's Refine context readers, cut at that message). The pane server
- * keeps the result keyed to conversation + message, chunks it the old TypingMind widget's way and synthesizes each
- * chunk once through ElevenLabs (the key never reaches the page); the player plays chunk by chunk and prefetches the
+ * keeps the result keyed to conversation + message, makes paragraph-sized tap/synthesis parts and synthesizes each
+ * part once through ElevenLabs (the key never reaches the page); the player plays part by part and prefetches the
  * next, so a long reply starts as soon as its first part is ready. A second click on the same turn replays it.
  */
 (() => {
@@ -214,6 +214,28 @@
   }
   // One multi-pass rewrite's id: the server appends a pass only to the run that started the reading.
   function runId() { return globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12); }
+  // A model may echo the active section at a pass seam despite the prompt. Drop only an identical leading active
+  // heading chain, never prose, a new topic, or a later return to an earlier topic. The saved prefix is immutable.
+  function continueHeadings(text, spokenBefore) {
+    if (!spokenBefore) return text;
+    const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/;
+    const active = new Map(), label = s => s.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+    for (const line of spokenBefore.split('\n')) {
+      const m = line.match(heading);
+      if (!m) continue;
+      for (const level of active.keys()) if (level >= m[1].length) active.delete(level);
+      active.set(m[1].length, label(m[2]));
+    }
+    const lines = text.split('\n');
+    let from = 0;
+    while (from < lines.length) {
+      if (!lines[from].trim()) { from++; continue; }
+      const m = lines[from].match(heading);
+      if (!m || active.get(m[1].length) !== label(m[2])) break;
+      from++;
+    }
+    return lines.slice(from).join('\n').trimStart();
+  }
   // kept: earlier passes are already saved (and playing), so "nothing was saved" would be untrue.
   function providerError(e, s, kept = false) {
     const lost = kept ? 'the rest of the message was not rewritten' : 'nothing was saved';
@@ -229,7 +251,7 @@
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One turn's listening rewrite as a job that outlives its player: the conversation before the message (GET /api/read-aloud/context, Refine's history mode), then Refine's provider call (or the 🔊 Read Aloud settings' own provider/model, with that provider's Refine key, and their own thinking level) under a pane-activity lease, once per pass (splitPasses): each pass sees the cached history, the message spoken so far and the rest still to rewrite, is saved the moment it lands (POST /api/read-aloud/item: segment k of one run, done on the last; one pass is the old whole save) and handed to the players (job.replies), so the voice starts after the first pass while the next is rewritten; a thinking-scaled deadline per pass; Cancel or a failure stops the passes left and keeps what was saved; a reopen attaches to the job in flight.,
+  //   comment=Listening rewrite job outlives its player: prompt parts frozen for the run; unchanged short-first passes see cached history plus all earlier rewritten text/headings and the raw rest. An echoed active heading chain at a seam is removed without touching prose or the saved prefix. Each pass saves/publishes immediately while the next rewrites; provider/model/thinking overrides and activity lease remain Refine's. Cancel/failure keeps saved passes and a reopen attaches to the job.,
   // ]
   function rewrite(spec, { noContext = false } = {}) {
     const key = keyString(spec);
@@ -255,7 +277,7 @@
             throw plain('Could not read the conversation before this message: ' + e.message, { contextFailed: true });
           }
         }
-        const passes = splitPasses(spec.text), n = passes.length, where = ctx ? kb(ctx.bytes) + ' of conversation before it' : contextNote;
+        const passes = splitPasses(spec.text), n = passes.length, promptParts = parts(), where = ctx ? kb(ctx.bytes) + ' of conversation before it' : contextNote;
         const sourceHash = await sha256(spec.text), run = n > 1 ? runId() : null, spoken = [];
         const sums = { cost: 0, priced: true, estimated: false, cached: false, read: null, write: null };
         let reply = null, firstMs = null;
@@ -263,7 +285,7 @@
           const label = n > 1 ? 'Pass ' + (k + 1) + ' of ' + n + ': ' : '';
           progress('rewrite', 'Rewriting for listening · ' + (n > 1 ? 'pass ' + (k + 1) + ' of ' + n + ' · ' : '') + s.model + ' · thinking ' + s.thinking + ' · ' + where);
           const req = request({ text: passes[k], speaker: spec.speaker, history: ctx ? ctx.text : '', historyBoundaries: ctx ? ctx.historyBoundaries : [],
-            spokenBefore: spoken.join('\n\n'), messageAfter: passes.slice(k + 1).join('\n\n') });
+            spokenBefore: spoken.join('\n\n'), messageAfter: passes.slice(k + 1).join('\n\n') }, promptParts);
           const deadline = Date.now() + ({ xhigh: 240000, max: 360000 }[s.thinking] || 120000) + 60000;
           let result;
           try {
@@ -272,7 +294,7 @@
               system: req.system, user: req.user, anthropicUser: req.anthropicUser, routerCache: true,
               cacheKey: 'read-aloud:' + spec.backend + ':' + spec.conversation, signal: job.controller.signal, deadline: () => deadline });
           } catch (e) { throw plain(label + providerError(e, s, !!reply), { cancelled: !!(e && e.userCanceled) }); }
-          const text = String(result.text || '').replace(/\s+$/, '');
+          const text = continueHeadings(String(result.text || '').replace(/\s+$/, ''), spoken.join('\n\n'));
           if (!text.trim()) throw plain(label + 'The rewrite came back empty; ' + (reply ? 'the rest of the message was not rewritten.' : 'nothing was saved.'));
           spoken.push(n > 1 ? text.trim() : text);
           tally(sums, result);
@@ -310,7 +332,7 @@
   //   id=opc-pane@readAloudPlayer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The pop-over's player over a saved item's chunks: one audio element, each part fetched by POST /api/read-aloud/audio (synthesized once, then cached) and the next prefetched while one plays (the widget's approach); while a long message is still being rewritten the item grows pass by pass (grow: the new parts appended, the next one prefetched as soon as it exists) and playback holds at the end of what is ready, then carries on by itself (finish: no more coming); one seek bar over the whole text from real or estimated part lengths; play/pause, back to the start, 10 s back/forward across part boundaries (rapid taps add up from the pending target; a target past a part's real end carries into the next, past the last part is the end, or the hold while more is coming), speed (kept in this browser), click a paragraph to jump.,
+  //   comment=One audio element over stable saved parts (legacy or paragraph-sized): a block tap pauses the old audio and requests that exact part immediately, bypassing intervening synthesis; latest intent wins late replies/errors. The next part alone prefetches while playing. Pass growth appends without moving blocks; end-of-ready holds then resumes. Whole-reading seek, cumulative cross-part 10s skips, pending pause, speed and replay remain shared by phone and desktop.,
   // ]
   function createPlayer(view, item) {
     const audio = view.audio, count = () => item.chunks.length;
@@ -345,40 +367,55 @@
       P.pending.set(i, promise);
       try { return await promise; } finally { P.pending.delete(i); }
     }
-    async function playFrom(i, offset = 0, play = true) {
+    async function playFrom(i, offset = 0, play = true, interrupt = false) {
       const ticket = ++P.ticket;
       P.index = i; P.offset = offset; P.ended = false; P.switching = true; P.intent = play; P.held = null;
+      if (interrupt) { audio.pause(); P.playing = false; }
       view.highlight(i); view.paint();
-      let entry = P.loaded.get(i);
-      if (!entry) {
-        view.status((item.chunks[i].cached ? 'Loading ' : 'Synthesizing ') + of(i) + (item.chunks[i].cached ? '…' : ' with ElevenLabs…'));
-        entry = await load(i);
+      try {
+        let entry = P.loaded.get(i);
+        if (!entry) {
+          view.status((item.chunks[i].cached ? 'Loading ' : 'Synthesizing ') + of(i) + (item.chunks[i].cached ? '…' : ' with ElevenLabs…'));
+          entry = await load(i);
+        }
+        if (ticket !== P.ticket || P.destroyed) return;
+        play = P.intent;
+        // A target past this part's real end (a skip or seek made from estimated lengths) carries into the next part.
+        const past = () => entry.seconds && offset >= entry.seconds;
+        if (past() && i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
+        if (audio.src !== entry.url) { audio.src = entry.url; await metadata(audio); }
+        else if (audio.readyState < 1 && !audio.error) await metadata(audio); // an earlier, superseded switch set this src
+        if (ticket !== P.ticket || P.destroyed) return;
+        play = P.intent;
+        if (Number.isFinite(audio.duration) && audio.duration > 0) entry.seconds = audio.duration;
+        if (past()) {
+          if (i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
+          // Past the very end: the end of playback, as if it had played out (or, while more is coming, the hold).
+          audio.pause();
+          try { audio.currentTime = entry.seconds; } catch (_) {}
+          P.switching = false; P.playing = false;
+          return P.more ? hold(play) : finished();
+        }
+        try { audio.currentTime = Math.max(0, Math.min(offset, (entry.seconds || offset) - 0.05)); } catch (_) {}
+        audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
+        P.switching = false;
+        if (play) {
+          try {
+            await audio.play();
+            if (ticket !== P.ticket || P.destroyed) return;
+            P.playing = !audio.paused; view.ready(P.playing ? 'Playing ' + of(i) : 'Paused · ' + of(i));
+          } catch (_) {
+            if (ticket !== P.ticket || P.destroyed) return;
+            P.playing = false; view.ready('Ready · press ▶ to play');
+          }
+        } else { P.playing = false; view.ready('Paused · ' + of(i)); }
+        view.paint();
+        if (P.playing && i + 1 < count()) load(i + 1).catch(() => {}); // paused taps don't spend on the next part
+      } catch (e) {
+        if (ticket !== P.ticket || P.destroyed) return; // an old request's failure cannot replace a newer tap's status
+        audio.pause(); P.switching = false;
+        throw e;
       }
-      if (ticket !== P.ticket || P.destroyed) return;
-      // A target past this part's real end (a skip or seek made from estimated lengths) carries into the next part.
-      const past = () => entry.seconds && offset >= entry.seconds;
-      if (past() && i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
-      if (audio.src !== entry.url) { audio.src = entry.url; await metadata(audio); }
-      else if (audio.readyState < 1 && !audio.error) await metadata(audio); // an earlier, superseded switch set this src
-      if (ticket !== P.ticket || P.destroyed) return;
-      if (Number.isFinite(audio.duration) && audio.duration > 0) entry.seconds = audio.duration;
-      if (past()) {
-        if (i + 1 < count()) return playFrom(i + 1, offset - entry.seconds, play);
-        // Past the very end: the end of playback, as if it had played out (or, while more is coming, the hold).
-        audio.pause();
-        try { audio.currentTime = entry.seconds; } catch (_) {}
-        P.switching = false; P.playing = false;
-        return P.more ? hold(play) : finished();
-      }
-      try { audio.currentTime = Math.max(0, Math.min(offset, (entry.seconds || offset) - 0.05)); } catch (_) {}
-      audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
-      P.switching = false;
-      if (play) {
-        try { await audio.play(); P.playing = true; view.ready('Playing ' + of(i)); }
-        catch (_) { P.playing = false; view.ready('Ready · press ▶ to play'); }
-      } else { P.playing = false; view.ready('Paused · ' + of(i)); }
-      view.paint();
-      if (i + 1 < count()) load(i + 1).catch(() => {}); // the next part synthesizes while this one plays
     }
     function finished() { P.held = null; P.playing = false; P.ended = true; view.paint(); view.status('Finished · ⏮ or ▶ to hear it again'); }
     // The end of what is rewritten so far while more is coming: wait there, and carry on by itself if it was playing.
@@ -398,7 +435,7 @@
     audio.onpause = () => { if (!P.switching && !audio.ended) { P.playing = false; view.paint(); } };
     audio.onplay = () => { P.playing = true; view.paint(); };
     const player = {
-      get playing() { return P.playing || !!(P.held && P.held.play); }, get index() { return P.index; }, get chunks() { return count(); },
+      get playing() { return P.switching ? P.intent : P.playing || !!(P.held && P.held.play); }, get index() { return P.index; }, get chunks() { return count(); },
       get more() { return P.more; },
       total, position, startOf,
       start() { run(playFrom(0)); },
@@ -412,7 +449,7 @@
         if (P.held) {
           const play = P.held.play;
           if (count() > before) run(playFrom(before, 0, play)); else if (!P.more) finished();
-        } else if (count() > before && P.index + 1 === before && !P.switching) load(before).catch(() => {});
+        } else if (count() > before && P.index + 1 === before && P.playing && !P.switching) load(before).catch(() => {});
         view.paint();
       },
       // No more parts are coming (the rewrite finished, failed or was cancelled): a hold becomes the end.
@@ -422,11 +459,21 @@
           P.held.play = !P.held.play;
           view.status(P.held.play ? 'Waiting for the next part of the rewrite…' : 'Paused · the rest is still being rewritten'); view.paint(); return;
         }
+        if (P.switching) {
+          P.intent = !P.intent;
+          if (!P.intent) { audio.pause(); P.playing = false; }
+          view.status((P.intent ? 'Waiting to play · ' : 'Paused · preparing ') + of(P.index)); view.paint(); return;
+        }
         if (P.playing) { audio.pause(); P.playing = false; view.status('Paused · ' + of(P.index)); view.paint(); return; }
         if (P.ended) return run(playFrom(0));
-        if (P.switching || !audio.src || audio.src === SILENT_WAV) return run(playFrom(P.index, P.offset));
+        if (!audio.src || audio.src === SILENT_WAV || P.loaded.get(P.index)?.url !== audio.src) return run(playFrom(P.index, P.offset));
         audio.defaultPlaybackRate = audio.playbackRate = view.rate;
-        audio.play().then(() => { P.playing = true; view.status('Playing ' + of(P.index)); view.paint(); }, e => view.fail(e));
+        const ticket = P.ticket;
+        audio.play().then(() => {
+          if (ticket !== P.ticket || P.destroyed) return;
+          P.playing = !audio.paused; view.status((P.playing ? 'Playing ' : 'Paused · ') + of(P.index)); view.paint();
+          if (P.playing && P.index + 1 < count()) load(P.index + 1).catch(() => {});
+        }, e => { if (ticket === P.ticket && !P.destroyed) view.fail(e); });
       },
       restart() { run(playFrom(0, 0, true)); },
       seek(seconds) {
@@ -444,7 +491,7 @@
         while (i + 1 < count() && known(i) && at >= known(i)) { at -= known(i); i++; }
         run(playFrom(i, Math.max(0, at), wants()));
       },
-      jump(i) { run(playFrom(Math.max(0, Math.min(count() - 1, i)), 0, true)); },
+      jump(i) { run(playFrom(Math.max(0, Math.min(count() - 1, i)), 0, true, true)); },
       rate(r) { audio.defaultPlaybackRate = audio.playbackRate = r; },
       destroy() {
         P.destroyed = true; P.ticket++;
@@ -489,7 +536,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one 🔊 Read Aloud settings section (phone Refine setup, desktop ⚙ Refine settings, ⚙ in the pop-over), over GET/POST /api/read-aloud/settings: the rewrite model (Same as Refine, or a provider's model from Refine's lists in this browser) and, independently, the rewrite thinking level (Same as Refine, or one of Refine's levels), the ElevenLabs key (masked; replace and Test), the voice (the account's list, loaded only on ↻ Load voices) and the TTS model. Reads the server only when opened; ElevenLabs only on Test and Load voices.,
+  //   comment=Shared 🔊 settings on phone/desktop/pop-over: independent rewrite model/thinking via server settings, masked ElevenLabs key/Test, lazy voice/model catalog, and an explicit browser-local Restore Read Aloud prompt defaults (only its four overrides; next Regenerate uses headings). Reads server only when opened; account calls only on Test/Load voices; never changes Refine prompts.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -509,6 +556,7 @@
     const voiceSel = element(doc, 'select', null, 'ra-set-voice', { 'aria-label': 'ElevenLabs voice' });
     const voiceLoad = button('↻ Load voices', 'Read the voices (and TTS models) of your ElevenLabs account now');
     const modelSel = element(doc, 'select', null, 'ra-set-model', { 'aria-label': 'ElevenLabs model' });
+    const promptReset = button('Restore Read Aloud prompt defaults', 'Remove only this browser’s four Read aloud prompt overrides; Refine prompts and saved readings stay unchanged');
     const status = element(doc, 'div', '', 'ra-set-status', { role: 'status' });
     body.append(
       label('Rewrite model'), line(rewriteSel),
@@ -518,6 +566,8 @@
       label('Voice'), line(voiceSel, voiceLoad),
       label('Speech model'), line(modelSel),
       element(doc, 'p', 'Voice and speech model apply to readings made from now on; ↻ Regenerate re-reads a saved one. Kept on the pane server, the same on the phone and the desktop.', 'ra-set-hint'),
+      label('Listening prompt'), line(promptReset),
+      element(doc, 'p', 'New readings use section headings. A saved prompt override can keep the older plain-text rewrite; restoring these defaults affects this browser only, not Refine or saved audio.', 'ra-set-hint'),
       status);
     let view = null, busy = false;
     const say = (text, kind = '') => { status.textContent = text; status.dataset.kind = kind; };
@@ -580,6 +630,13 @@
       void save({ voiceId: voiceSel.value, voiceName: pick ? pick.name : null }, 'Voice ' + (pick ? pick.name : voiceSel.value));
     };
     modelSel.onchange = () => { void save({ modelId: modelSel.value }, 'Speech model ' + modelSel.value); };
+    promptReset.onclick = () => {
+      try {
+        const storage = store(); if (!storage) throw plain('Browser storage is unavailable.');
+        for (const p of READ_ALOUD_PARTS) storage.removeItem(p.storage);
+        say('Read Aloud prompt defaults restored in this browser. ↻ Regenerate a reading to use them.', 'ok');
+      } catch (e) { say('Could not restore the listening prompt: ' + e.message, 'error'); }
+    };
     let loaded = false;
     box.addEventListener('toggle', () => { if (box.open && !loaded) { loaded = true; void load(); } });
     host.append(box);
@@ -601,7 +658,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Open the Read Aloud pop-over for one turn at once, inside the click (its audio element unlocked there for iOS): a saved reading replays (GET /api/read-aloud/item; one whose rewrite stopped part-way is rewritten again), else the rewrite job runs with live status and elapsed time, and the text and the player appear with its first pass, playing while the rest is rewritten (each pass's parts appended as it lands, the progress on the line beneath; a failure or Cancel there keeps what already plays); the player: ⏮ −10s ▶ +10s, seek bar, time (+ while more is coming); ←/→ skip 10 s too. The speed select (0.75–2×, default 1.35×, kept in this browser) is filled and enabled from the start and sets playbackRate at once. Regenerate, Cancel, Read without the conversation, Copy text; closing stops playback while a rewrite keeps going and saves.,
+  //   comment=Shared phone/desktop Read Aloud sheet: opens and unlocks audio inside the tap; saved readings replay unchanged, new pass parts append as soon as saved. Paragraph-sized keyboard/touch targets render real headings safely, ignore scroll/long-press/text selection and don't auto-scroll a reader inspecting blocks. Tap starts that part with immediate synthesis priority; unrevised future text stays labelled until its pass lands. Existing seek/skips/speed/Regenerate/Cancel/Copy remain; closing stops audio but not the rewrite.,
   // ]
   function open(spec) {
     close();
@@ -630,7 +687,8 @@
     const rate = element(doc, 'select', null, 'ra-rate', { 'aria-label': 'Speed', title: 'Playback speed (kept in this browser)' });
     controls.append(restart, back, play, forward, seek, time, rate);
     const textBox = element(doc, 'div', null, 'ra-text', { tabindex: '0' });
-    textBox.append(element(doc, 'p', 'The spoken version appears here when it is ready.', 'ra-placeholder'));
+    const placeholder = 'Blocks become tappable as each rewrite pass arrives. Tap a block to listen from there.';
+    textBox.append(element(doc, 'p', placeholder, 'ra-placeholder'));
     const foot = element(doc, 'div', null, 'ra-foot');
     const regen = element(doc, 'button', '↻ Regenerate', 'ra-regenerate', { type: 'button', title: 'Rewrite this turn again and make new audio (replaces the saved reading)' });
     const cancel = element(doc, 'button', 'Cancel', 'ra-cancel', { type: 'button', title: 'Stop the rewrite (what is already rewritten stays in this player)' });
@@ -645,6 +703,10 @@
 
     const view = { spec, doc, audio, overlay, item: null, config: null, player: null, generation: 0, startedAt: Date.now(), readyAt: null,
       rate: 1.35, dragging: false, job: null, detach: null, closed: false };
+    let textTouched = false;
+    const selection = () => !!(win.getSelection && String(win.getSelection()));
+    // A deliberate browse/selection owns this scroller until a block tap or restart, not playback's part changes.
+    for (const type of ['pointerdown', 'touchstart', 'wheel']) textBox.addEventListener(type, () => { textTouched = true; }, { passive: true });
     const setState = (text, kind = '') => { stateText.textContent = text; statusRow.dataset.kind = kind; };
     const jobLine = (text, kind = '') => { jobText.textContent = text; jobText.dataset.kind = kind; };
     view.status = text => { if (!view.closed) setState(text); };
@@ -657,9 +719,12 @@
     };
     function paintElapsed() { elapsed.textContent = (view.readyAt === null ? '' : 'after ') + clock(((view.readyAt || Date.now()) - view.startedAt) / 1000); }
     view.highlight = i => {
-      for (const p of textBox.querySelectorAll('.ra-chunk')) p.classList.toggle('ra-current', Number(p.dataset.index) === i);
+      for (const p of textBox.querySelectorAll('.ra-chunk')) {
+        const on = Number(p.dataset.index) === i;
+        p.classList.toggle('ra-current', on); p.setAttribute('aria-current', String(on));
+      }
       const node = textBox.querySelector('.ra-chunk[data-index="' + i + '"]');
-      if (node && typeof node.scrollIntoView === 'function') { try { node.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) {} }
+      if (!textTouched && !selection() && node && typeof node.scrollIntoView === 'function') { try { node.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) {} }
     };
     view.paint = () => {
       const p = view.player;
@@ -673,16 +738,40 @@
     };
     function showText(item) {
       textBox.replaceChildren();
-      if (!item) { textBox.append(element(doc, 'p', 'The spoken version appears here when it is ready.', 'ra-placeholder')); return; }
+      if (!item) { textBox.append(element(doc, 'p', placeholder, 'ra-placeholder')); return; }
       appendText(item, 0);
     }
-    // The text by part from part `from` on (0 replaces the placeholder): a later pass only appends its own parts.
+    // Each new part IS a tap block; legacy readings retain their original parts. Safe DOM text, never innerHTML.
     function appendText(item, from) {
       if (!from) textBox.replaceChildren();
       item.chunks.slice(from).forEach((chunk, j) => {
-        const i = from + j, block = element(doc, 'div', null, 'ra-chunk', { 'data-index': String(i), title: 'Play from here' });
-        for (const para of chunk.text.split(/\n[ \t]*\n/)) block.append(element(doc, 'p', para));
-        block.addEventListener('click', () => { if (view.player && !(win.getSelection && String(win.getSelection()))) view.player.jump(i); });
+        const i = from + j, block = element(doc, 'div', null, 'ra-chunk', { 'data-index': String(i), title: 'Play from here',
+          role: 'button', tabindex: '0', 'aria-label': 'Play from block ' + (i + 1) });
+        let prose = [];
+        const flush = () => { if (prose.length) block.append(element(doc, 'p', prose.join('\n'))); prose = []; };
+        for (const line of chunk.text.split('\n')) {
+          const h = line.match(/^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/);
+          if (h) { flush(); block.append(element(doc, 'h' + h[1].length, h[2])); }
+          else if (!line.trim()) flush(); else prose.push(line);
+        }
+        flush();
+        let gesture = null, suppress = false;
+        const activate = () => { if (view.player && !selection()) { textTouched = false; view.player.jump(i); } };
+        // Native click only: never prevent touch/pointer defaults, capture the pointer, or disable selection. iOS
+        // cancels a scrolling tap; the explicit movement/hold check also rejects synthetic clicks after a drag/hold.
+        block.addEventListener('pointerdown', e => { if (e.isPrimary === false || e.button > 0) return; suppress = false;
+          gesture = { x: e.clientX, y: e.clientY, at: Date.now(), scroll: textBox.scrollTop }; });
+        block.addEventListener('pointermove', e => { if (gesture && Math.hypot(e.clientX - gesture.x, e.clientY - gesture.y) > 10) suppress = true; });
+        block.addEventListener('pointercancel', () => { suppress = true; gesture = null; });
+        block.addEventListener('contextmenu', () => { suppress = true; });
+        block.addEventListener('click', e => {
+          if (e.button > 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+          if (gesture && (Date.now() - gesture.at > 450 || Math.abs(textBox.scrollTop - gesture.scroll) > 8)) suppress = true;
+          gesture = null;
+          if (suppress) { suppress = false; return; }
+          activate();
+        });
+        block.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); activate(); } });
         textBox.append(block);
       });
     }
@@ -740,7 +829,7 @@
         // Until the first pass lands the rewrite's progress is the status line; once the voice plays, the line beneath.
         const listen = (phase, text) => {
           if (generation !== view.generation) return;
-          if (view.item) jobLine(text); else setState(text);
+          if (view.item) jobLine(text + (phase === 'rewrite' ? ' · More blocks become tappable when this pass arrives.' : '')); else setState(text);
           cancel.hidden = !['context', 'rewrite'].includes(phase);
         };
         const land = reply => show(reply.item, reply.config, generation);
@@ -774,7 +863,7 @@
       if (view.closed) return;
       if (event.key === 'Escape') { event.preventDefault(); close(); return; }
       const t = event.target, typing = t && (t.tagName === 'SELECT' || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'BUTTON'
-        || (typeof t.closest === 'function' && t.closest('.ra-settings')));
+        || (typeof t.closest === 'function' && t.closest('.ra-settings, .ra-chunk')));
       if (!view.player || typing && event.key !== 'Home') return;
       if (event.key === ' ') { event.preventDefault(); view.player.toggle(); }
       else if (event.key === 'Home') { event.preventDefault(); view.player.restart(); }
@@ -797,7 +886,7 @@
     };
     overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
     play.onclick = () => view.player && view.player.toggle();
-    restart.onclick = () => view.player && view.player.restart();
+    restart.onclick = () => { textTouched = false; if (view.player) view.player.restart(); };
     back.onclick = () => view.player && view.player.skip(-SKIP_SECONDS);
     forward.onclick = () => view.player && view.player.skip(SKIP_SECONDS);
     seek.addEventListener('input', () => { view.dragging = true; view.paint(); });
@@ -824,6 +913,6 @@
   function close() { const view = current; current = null; if (view) view.dispose(); }
 
   globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, ownSettings, itemKey, sha256, createPlayer,
-    settingsPanel, mountSettings, refineModels, withChoice, splitPasses, PASSES,
+    settingsPanel, mountSettings, refineModels, withChoice, splitPasses, continueHeadings, PASSES,
     get current() { return current; }, get jobs() { return jobs; } });
 })();

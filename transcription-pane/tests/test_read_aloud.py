@@ -197,6 +197,50 @@ class QuickStartTests(unittest.TestCase):
         self.assertEqual(chunks[0] + " " + chunks[1], head)
 
 
+class ListeningBlockTests(unittest.TestCase):
+    def test_paragraphs_are_independent_even_when_they_would_fit_together(self):
+        self.assertEqual(ra.listening_chunks("First point.\n\nSecond point.\n\nThird point.", 1000, 350),
+                         ["First point.", "Second point.", "Third point."])
+
+    def test_headings_stay_with_prose_even_without_blank_lines_and_never_share_a_previous_block(self):
+        text = "Opening.\n## The plan\n\nThe first paragraph.\n\nAnother paragraph.\n### Tests\nA final paragraph."
+        self.assertEqual(ra.listening_chunks(text, 1000, 250),
+                         ["Opening.", "## The plan\n\nThe first paragraph.", "Another paragraph.", "### Tests\n\nA final paragraph."])
+        self.assertEqual(ra.listening_chunks("## Plan\n\n### Now\n\nRead this.", 1000, 250),
+                         ["## Plan\n\n### Now\n\nRead this."])
+
+    def test_long_paragraphs_keep_every_word_with_a_short_opening_and_no_orphan_heading(self):
+        text = "## A title\n\n" + sentences(24)
+        chunks = ra.listening_chunks(text, 1000, 250)
+        self.assertTrue(chunks[0].startswith("## A title\n\nSentence"))
+        self.assertLessEqual(len(chunks[0]), 250)
+        self.assertTrue(all(len(chunk) <= ra.BLOCK_CHARS for chunk in chunks))
+        self.assertEqual(" ".join(" ".join(chunks).split()), " ".join(text.split()))
+        self.assertTrue(all(len(c) <= 300 for c in ra.listening_chunks(text, 300, 200)))
+
+    def test_paragraph_separation_does_not_undo_the_old_fast_first_sentence_cut(self):
+        opening = sentences(3)
+        text = opening + "\n\n" + sentences(6)
+        legacy = ra.quick_start(ra.split_chunks(text, 1000), 250)
+        blocks = ra.listening_chunks(text, 1000, 250)
+        self.assertTrue(legacy[0].startswith(blocks[0]))
+        self.assertLessEqual(len(blocks[0]), len(legacy[0]))
+        headed = ra.listening_chunks("## Playback\n\n" + text, 1000, 250)
+        self.assertEqual(headed[0], "## Playback\n\n" + blocks[0])
+
+    def test_a_heading_only_pass_is_still_a_spoken_label_and_empty_input_has_no_blocks(self):
+        self.assertEqual(ra.listening_chunks("## A title", 1000, 250), ["## A title"])
+        self.assertEqual(ra.speech_text("## A title"), "A title.")
+        self.assertEqual(ra.listening_chunks(" \n\n ", 1000, 250), [])
+
+    def test_voice_has_plain_titles_once_and_no_heading_or_inline_markdown(self):
+        text = "## **The plan** ##\n\nRead the `new` [player](https://example.test) &amp; _listen_.\n\n### Next?\n\n> Not **markup**."
+        spoken = ra.speech_text(text)
+        self.assertEqual(spoken, "The plan.\n\nRead the new player & listen.\n\nNext?\n\nNot markup.")
+        self.assertNotRegex(spoken, r"[#*`_]|heading|https://")
+        self.assertEqual(ra.speech_text("## &#35; **Plan**\n\n&lt;b&gt;Ready&lt;/b&gt;"), "Plan.\n\nReady")
+
+
 class KeyTests(unittest.TestCase):
     def test_a_key_is_backend_conversation_message_and_part(self):
         self.assertEqual(ra.check_key(dict(KEY)), KEY)
@@ -493,9 +537,9 @@ class StoreTests(unittest.TestCase):
         head = sentences(9)
         saved = store.save(dict(KEY), SOURCE_HASH, head)
         chunks = saved["item"]["chunks"]
-        self.assertEqual(len(chunks), 2)
+        self.assertGreaterEqual(len(chunks), 2)
         self.assertLessEqual(chunks[0]["chars"], 350)
-        self.assertEqual(chunks[0]["text"] + " " + chunks[1]["text"], head)
+        self.assertEqual(" ".join(c["text"] for c in chunks), head)
         self.assertEqual(chunks[0]["index"], 0)
         self.assertEqual(chunks[1]["index"], 1)
 
@@ -564,7 +608,66 @@ class StoreTests(unittest.TestCase):
         chunks = later["item"]["chunks"]
         self.assertEqual(chunks[0]["text"], "Short opening pass.")
         self.assertLessEqual(chunks[1]["chars"], 350)
-        self.assertEqual(chunks[1]["text"] + " " + chunks[2]["text"], sentences(9))
+        self.assertEqual(" ".join(c["text"] for c in chunks[1:]), sentences(9))
+
+    def test_new_display_headings_and_speech_are_separate_in_every_synthesis_context(self):
+        store = self.store(config=fixed_config(chunk_chars=1000))
+        saved = store.save(dict(KEY), SOURCE_HASH, "## The plan\n\nFirst point.\n\n### Testing\n\nSecond point.")
+        self.assertEqual([c["text"] for c in saved["item"]["chunks"]],
+                         ["## The plan\n\nFirst point.", "### Testing\n\nSecond point."])
+        store.audio(saved["id"], 1)
+        call = self.voice.calls[0]
+        self.assertEqual(call["text"], "Testing.\n\nSecond point.")
+        self.assertEqual(call["previous"], "The plan.\n\nFirst point.")
+        self.assertEqual(call["next"], "")
+        self.assertEqual(saved["item"]["chunks"][1]["chars"], len(call["text"]))
+        self.assertNotIn("#", call["text"] + call["previous"])
+
+    def test_legacy_items_keep_their_exact_parts_and_cached_mp3s_without_migration(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, "First.\n\nSecond.")
+        legacy = store._read(saved["id"])
+        legacy.pop("speech")
+        legacy["chunks"] = ["First.\n\nSecond."]  # the previous server merged these paragraphs
+        store._write(legacy)
+        directory = store._audio_dir(saved["id"])
+        directory.mkdir(parents=True)
+        (directory / "0.mp3").write_bytes(PAYLOAD)
+        before = store.get(dict(KEY))["item"]
+        self.assertEqual([c["text"] for c in before["chunks"]], legacy["chunks"])
+        self.assertEqual(store.audio(saved["id"], 0)[0:2], (PAYLOAD, True))
+        self.assertEqual(self.voice.calls, [])
+        self.assertNotIn("speech", store._read(saved["id"]))
+        (directory / "0.mp3").unlink()
+        store.audio(saved["id"], 0)
+        self.assertEqual(self.voice.calls[0]["text"], legacy["chunks"][0])
+
+    def test_a_requested_far_block_synthesizes_while_an_earlier_prefetch_is_still_in_flight(self):
+        gate, started = threading.Event(), threading.Event()
+        parent = self
+
+        class IndependentVoice(FakeVoice):
+            def synthesize(self, config, voice, text, previous_text="", next_text=""):
+                if text == "One.":
+                    started.set()
+                    parent.assertTrue(gate.wait(5))
+                return super().synthesize(config, voice, text, previous_text, next_text)
+
+        voice = IndependentVoice()
+        store = self.store(voice=voice)
+        saved = store.save(dict(KEY), SOURCE_HASH, "One.\n\nTwo.\n\nThree.\n\nFour.")
+        earlier = threading.Thread(target=store.audio, args=(saved["id"], 0))
+        earlier.start()
+        try:
+            self.assertTrue(started.wait(2))
+            store.audio(saved["id"], 3)
+            self.assertEqual([c["text"] for c in voice.calls], ["Four."])
+            self.assertTrue(earlier.is_alive())
+            self.assertFalse((store._audio_dir(saved["id"]) / "1.mp3").exists())
+            self.assertFalse((store._audio_dir(saved["id"]) / "2.mp3").exists())
+        finally:
+            gate.set()
+            earlier.join(5)
 
     def test_a_pass_of_another_run_out_of_order_or_after_the_end_is_refused_as_replaced(self):
         store = self.store()
@@ -653,7 +756,7 @@ class StoreTests(unittest.TestCase):
         store = self.store(config=config)
         saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
         self.assertIsNone(saved["item"]["voice"])
-        self.assertEqual(len(saved["item"]["chunks"]), 1)  # the default 1000-char chunker, not the fake config's 300
+        self.assertEqual(len(saved["item"]["chunks"]), 3)  # each paragraph is a tap part, even before setup
         self.assertIs(saved["config"]["configured"], False)
         self.assertIs(store.get(dict(KEY))["found"], True)
         with self.assertRaises(ra.ReadAloudError) as error:

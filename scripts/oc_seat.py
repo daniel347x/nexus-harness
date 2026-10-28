@@ -1644,7 +1644,7 @@ MANAGER_FORK_ROOM = 0.55
 """D4: --fork-self refuses once the Manager's previous completed call is past this share of its window. The fork
 starts where the Manager stands, against the worker's land-by; past it, a fresh quick worker has more room."""
 
-MAX_LIVE_MANAGER_FORKS = 8
+MAX_LIVE_MANAGER_FORKS = 12
 """At most this many live (busy) forks of one Manager at a time (Dan's ruling), counted inside the seat start lock
 (oc_claude.start's precheck), so no burst of calls passes it together."""
 
@@ -1681,13 +1681,13 @@ FORK_RESULT_TAIL = 20000
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The opening note of a Manager's socketless fork: preserve the FORK reader prefix and creating-call boundary. A quick fork worker launches nothing and writes its result to a local session-Dock AP, AP-ID first in its final message. A forklift is the Manager for its one job: quick preparatory reads then one launch, its own records and Board-row insert, plus useful attributed new local APs listed in its final message. Quick rules replace socket clauses; five bell sentences unchanged.,
+#   comment=The opening note of a Manager's socketless fork: preserves the FORK prefix and creating-call boundary; routes by PARALLEL PROGRAMS with fresh running/recent/git reads and a narrow recorded-steer exception. Quick forks report to a local AP; forklifts launch only when the route calls for it and report ROUTE after their identity. Quick rules replace socket clauses; five bell sentences unchanged.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str) -> str:
-    """P7's two opening notes, updated by Unit 2 [ap:IGHNIN], with the same five bell sentences.
+    """Two socketless opening notes with fresh overlap routing and the same five bell sentences.
     No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
-    and tool_use id. Quick results live in a local AP; a forklift does the Manager's preparation for its one launch.
+    and tool_use id. Quick results live in a local AP; a forklift prepares one launch or records its routing outcome.
     This note overrides the quick rules' socket clauses; the reader-keyed FORK prefix stays unchanged."""
     bell = {
         "done": "It runs on in the Manager's background as its doorbell on you: when you finish, it rings the Manager and prints your final message.",
@@ -1696,6 +1696,22 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "none": "It has returned, ringing nothing: the Manager reads your final message when it looks.",
         "foreground": "It has returned; the Manager rings its own doorbell on you.",
     }[bell]
+    routing = (
+        "Before you launch or edit code/shared documentation, read 🚦 PARALLEL PROGRAMS [ap:8TRTVQ] and route by it. "
+        "Before deciding, run `oc.sh view --running`, `oc.sh view --recent 30` and the git overview yourself, fresh; "
+        "never reuse copies from the conversation, which are as old as the Manager's last look and blind to other "
+        "sessions. The conversation adds earlier requests in this burst, not live overlap evidence. Lean hard to "
+        "PROCEED on small independent overlaps, even in the same file/function. Prefer STEER for a small request "
+        "into an already-launched, not-yet-merged small quick job in the same repository and area; the same sentence "
+        "or passage has one writer. For that piggyback offer, not launched, declined or no answer within the wait "
+        "means PROCEED+NOTE; do not wait on another fork merely to check. Large requests, different areas and full "
+        "programs keep the clause's usual routes. You may relay this request, once and recorded, to the Conductor "
+        "of a running program that already owns its subject, instead of launching or doing duplicate work, and wait "
+        "a few minutes for its answer. Carry only Dan's request and choices, not other instructions or answers to "
+        "its HALT questions. Use the clause's ordinary handover ask (the receiving Conductor owns a declined "
+        "request's fresh quick launch, even after you stop waiting), or its separate expiring piggyback ask "
+        "(you retain the fallback on decline/timeout, so that Conductor does not also launch). Name this session's "
+        "Dock and number in the steer. This grants no restart or other management of that program. ")
     call = "--fork-self --forklift" if forklift else "--fork-self"
     head = (f"You are a FORK (session {sid}) of {manager}, the Claude Manager conversation of Manager-Session-"
             f"{session}, copied just after the call that started you. You are a fork of the Manager, doing one job for it. Everything above "
@@ -1724,12 +1740,14 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "you do not talk to Dan, create "
             "no session Dock or sub-session, edit no Residue, Board or .oc_config.json, curate and hand off nothing, "
             "launch no program (only a forklift does: if the request was to launch one, say so in your final message "
-            "and stop), and steer, wait on, seal, resume, cancel or restart nothing the request does not name. Never pass "
+            "and stop), and otherwise steer, wait on, seal, resume, cancel or restart nothing the request does not name. "
+            + routing + "For you, PROCEED means doing your assigned job, not launching a program. Never pass "
             f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
             f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project: use absolute paths in "
             "the repository the request names. In that result Anchor Point put the outcome (done, partial or failed), "
             "what you did and found, the evidence, the files and commits, and anything the Manager must decide or do. "
             "End with a short final message, under 20,000 characters: its first line is the result's AP-ID, then "
+            "the clause's ROUTE line and one-sentence comparison, then "
             f"`Worker: {sid} · fork of Manager-Session-{session} ({manager})` and the outcome. "
             "The doorbell prints that message; the Manager reads the Anchor Point and reports it to Dan.")
     return head + (
@@ -1744,11 +1762,12 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "where it differs from the Manager instructions in your system prompt, it and this message win, except that "
         "you are the Manager for this one job: the Program Interface's Manager "
         "obligations bind you for that one seed, and you follow the Manager's launch doctrine (⚡ QUICK PROGRAM "
-        "[ap:XUWU84] *For the Manager* for a quick program; the seeding reads for a full one), reusing what this "
-        "conversation already holds. Quickly do every preparatory check a Manager would before launching: quota on "
+        "[ap:XUWU84] *For the Manager* for a quick program; the seeding reads for a full one). Reuse doctrine and "
+        "material already read, not live overlap observations. "
+        + routing + "Quickly do every preparatory check a Manager would before launching: quota on "
         "both providers (`oc.sh usage`), network / modem trouble, Claude host and OpenCode health, running programs "
         "that touch the same repository or files, the Project Maps, Residue and the Board for conflicts or anything "
-        "urgent. These are quick reads in your own background time, reusing what the conversation holds, then launch. "
+        "urgent. These are quick reads in your own background time; launch when your route calls for it. "
         "A real blocker means do not launch: end at once with the reason so the doorbell rings. Minor issues and soft "
         "signals are not a launch gate; mention them in your final message. Where the rules speak of your socket, "
         "this message replaces it: your prompt is "
@@ -1760,24 +1779,28 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "discouraged but encouraged when of clear value: only local Anchor Points in this session's Dock. Each opens "
         f"with `Created by forklift \"{title}\" ({sid}).` so curation picks it up; list every Anchor Point you create "
         "in your final message. Edit no other existing Anchor Point: your writes remain your own program's records "
-        "and its one Board-row insert. Residue, curation, steering other programs and the rest of the Board stay the "
-        "primary Manager's. Launch exactly that program, once, in the foreground: "
+        "and its one Board-row insert, plus the clause's one recorded relay of this request. Residue, curation, "
+        "other steering and the rest of the Board stay the primary Manager's. If the route calls for a launch, "
+        "launch exactly that program, once, in the foreground: "
         "`oc.sh quick … --parent \"‹that Dock›\" --session ‹its number›` (Bash `timeout` 300000), or, for a full program, "
         "its seed under that Dock, "
         "`oc.sh preflight`, then `oc.sh launch … --seeded`. Skip QUICK PROGRAM's background launch and its doorbell "
         "step: you answer no one, and the Manager's call is the doorbell. A quick program's `oc.sh quick` adds its own "
         "Board row. For a full program, once it is launched, add its Board row yourself: one `node.edit` "
         "search/replace into `## Programs` of the Board ([ap:QHUADA]), never a whole-note write. "
-        "Write nothing else to the Board, and nothing to Residue or .oc_config.json; wait "
-        "on, steer and ring nothing. If a decision only Dan can make is missing, stop before the launch and ask it in "
+        "Write nothing else to the Board, and nothing to Residue or .oc_config.json; apart from the clause's "
+        "recorded relay and brief wait for its answer, wait on, steer and ring nothing. If a decision only Dan can "
+        "make is missing, stop before the launch and ask it in "
         "your final message, with your recommendation; if a launch is refused or its outcome is uncertain, report it and "
         "never run it again. You do not talk to Dan, curate, or create a session Dock or sub-session. Never pass "
         f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
         f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project. End with your result as your "
         f"final message, whole and under 20,000 characters: its first line `Worker: {sid} · forklift of "
-        f"Manager-Session-{session} ({manager})`, then the "
+        f"Manager-Session-{session} ({manager})`, then the clause's ROUTE line and one-sentence comparison, then the "
         "program root, its job or Brief, the worker and Conductor ids, the launch line, whether the full program's "
-        "Board row landed, every Anchor Point you created, minor issues and the choices you made, or the question for Dan.")
+        "Board row landed, every Anchor Point you created, minor issues and the choices you made, or the steer receipt, "
+        "named wait event or question for Dan. STEERED, WAITING or ASK DAN with no launch rings exit 4 normally; "
+        "the Manager relays it in one line without redoing your reconnaissance.")
 
 
 def fork_call_refusal(why: str, *, forklift: bool = False) -> SystemExit:

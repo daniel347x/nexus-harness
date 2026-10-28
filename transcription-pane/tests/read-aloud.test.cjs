@@ -363,8 +363,25 @@ function settingsPage(views) {
   const context = { btoa, localStorage: store, fetch, URLSearchParams, setTimeout, clearTimeout };
   vm.createContext(context);
   vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
-  return { api: context.opcReadAloud, page, calls };
+  return { api: context.opcReadAloud, page, calls, store };
 }
+
+test('phone/pop-over prompt reset removes only Read Aloud overrides and never regenerates or changes Refine', async () => {
+  const f = settingsPage({ '/api/read-aloud/settings': VIEW });
+  f.store.setItem('refine_read_aloud_system_prompt', 'old plain-text prompt');
+  f.store.setItem('refine_read_aloud_final_fence', 'old fence');
+  f.store.setItem('refine_system_prompt', 'my own Refine prompt');
+  const host = f.page.doc.createElement('div');
+  f.api.settingsPanel(host, { doc: f.page.doc, open: true });
+  await settle();
+  const before = f.calls.length;
+  host.all().find(n => n.tagName === 'BUTTON' && n.textContent === 'Restore Read Aloud prompt defaults').onclick();
+  assert.equal(f.store.getItem('refine_read_aloud_system_prompt'), null);
+  assert.equal(f.store.getItem('refine_read_aloud_final_fence'), null);
+  assert.equal(f.store.getItem('refine_system_prompt'), 'my own Refine prompt');
+  assert.equal(f.calls.length, before);
+  assert.match(host.querySelector('.ra-set-status').textContent, /restored in this browser.*Regenerate/);
+});
 
 const VIEW = { configured: true, key: { set: true, masked: '…WXYZ' }, voiceId: 'v-old', voiceName: 'Rachel', modelId: 'eleven_multilingual_v2',
   defaultModelId: 'eleven_multilingual_v2', rewrite: { provider: null, model: null }, voices: null,
@@ -471,7 +488,7 @@ function skipRig({ seconds = [30, 30, 30], header = seconds, chars = null, held 
   const fetch = async (url, init) => {
     const { chunk } = JSON.parse(init.body);
     fetched.push(chunk);
-    if (held.includes(chunk)) await new Promise(r => release.set(chunk, r));
+    if (held.includes(chunk)) await new Promise((resolve, reject) => release.set(chunk, error => error ? reject(error) : resolve()));
     return { ok: true, blob: async () => new Blob(['part ' + chunk]), headers: { get: k => (k === 'X-Read-Aloud-Seconds' ? String(header[chunk]) : null) } };
   };
   const context = { btoa, localStorage: storage(), fetch, Blob, URL, setTimeout, clearTimeout, setInterval, clearInterval };
@@ -482,8 +499,77 @@ function skipRig({ seconds = [30, 30, 30], header = seconds, chars = null, held 
   const item = { id: 'item-1', chunks: seconds.map((s, i) => ({ text: 'Part ' + i + '.', chars: chars ? chars[i] : 450,
     seconds: held.includes(i) || header[i] !== s ? null : s, cached: !held.includes(i) })) };
   const player = context.opcReadAloud.createPlayer(view, item);
-  return { player, audio, statuses, failures, fetched, release: i => release.get(i)(), item };
+  return { player, audio, statuses, failures, fetched, release: (i, error) => release.get(i)(error), item };
 }
+
+test('a far block tap requests that exact part immediately, bypassing all intervening synthesis', async () => {
+  const r = skipRig({ seconds: [30, 30, 30, 30, 30, 30], held: [0] });
+  r.player.start(); await settle();                       // the first audio is still being made
+  r.player.jump(4); await settle();
+  assert.deepEqual(r.fetched, [0, 4, 5]);                 // selected part, then only its immediate neighbour
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing], [4, 0, true]);
+  r.release(0, new Error('superseded first synthesis failed')); await settle();
+  assert.equal(r.player.index, 4);
+  assert.equal(r.statuses.at(-1), 'Playing part 5 of 6');
+  assert.deepEqual(r.failures, []);                       // old failure cannot overwrite the successful tap
+  r.player.destroy();
+});
+
+test('tapping an unsynthesized block silences the old audio at once and newest tap wins', async () => {
+  const r = skipRig({ seconds: [30, 30, 30, 30, 30, 30], held: [1, 4] });
+  r.player.start(); await settle();                       // part 1 plays while part 2 prefetch is blocked
+  assert.equal(r.audio.paused, false);
+  r.player.jump(4);
+  assert.equal(r.audio.paused, true);                    // don't keep speaking the wrong paragraph
+  await settle();
+  assert.deepEqual(r.fetched, [0, 1, 4]);
+  r.player.jump(2); await settle();                      // a second tap does not wait for the first target
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing], [2, 0, true]);
+  r.release(4); r.release(1); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime], [2, 0]);
+  assert.ok(!r.fetched.includes(5));                     // superseded targets don't prefetch
+  const fetched = r.fetched.slice();
+  r.player.jump(0); await settle();                      // already-loaded part replays without a fetch
+  assert.deepEqual(r.fetched, fetched);
+  assert.equal(r.player.index, 0);
+  r.player.destroy();
+});
+
+test('pause during a tapped block synthesis keeps that block paused on arrival without prefetching more', async () => {
+  const r = skipRig({ held: [2] });
+  r.player.start(); await settle();
+  r.player.jump(2); await settle();
+  assert.equal(r.player.playing, true);                  // pause icon reflects pending play intent
+  r.player.toggle();
+  assert.equal(r.player.playing, false);
+  r.release(2); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.audio.paused, r.player.playing], [2, 0, true, false]);
+  assert.equal(r.statuses.at(-1), 'Paused · part 3 of 3');
+  r.player.destroy();
+});
+
+test('closing a pending block drops late audio and errors without restarting playback', async () => {
+  const r = skipRig({ held: [0] });
+  r.player.start(); await settle();
+  r.player.destroy();
+  r.release(0, new Error('late failure')); await settle();
+  assert.equal(r.audio.paused, true);
+  assert.deepEqual(r.failures, []);
+});
+
+test('after a selected block fails, Play retries that block rather than replaying the old audio', async () => {
+  const r = skipRig({ held: [2] });
+  r.player.start(); await settle();
+  r.player.jump(2); await settle();
+  r.release(2, new Error('temporary selected-part failure')); await settle();
+  assert.equal(r.audio.paused, true);
+  assert.equal(r.failures.length, 1);
+  r.player.toggle(); await settle();
+  assert.deepEqual(r.fetched, [0, 1, 2, 2]);
+  r.release(2); await settle();
+  assert.deepEqual([r.player.index, r.audio.currentTime, r.player.playing], [2, 0, true]);
+  r.player.destroy();
+});
 
 test('−10s from 3 s into a part lands 7 s before the end of the part before it', async () => {
   const r = skipRig();
@@ -638,7 +724,7 @@ test('a later pass carries the message spoken so far and the rest still to rewri
 // An inert OpenRouter (JSON) provider answering pass k with "SPOKEN k.", and an item store that keeps one part per pass
 // the way the server appends them; `gates` holds a pass's answer until the test opens it, `fail` makes one pass fail.
 function pipeline({ fail = null } = {}) {
-  const calls = [], posts = [], gates = new Map(), item = { id: 'item-1', chunks: [], text: '', complete: true };
+  const calls = [], systems = [], posts = [], gates = new Map(), item = { id: 'item-1', chunks: [], text: '', complete: true };
   const json = data => ({ ok: true, status: 200, json: async () => data });
   const fetch = async (url, init = {}) => {
     url = String(url);
@@ -648,6 +734,8 @@ function pipeline({ fail = null } = {}) {
     if (url.startsWith('https://openrouter.ai/')) {
       const k = calls.length, content = body.messages[1].content;
       calls.push(Array.isArray(content) ? content.map(part => part.text).join('') : content);
+      const system = body.messages[0].content;
+      systems.push(Array.isArray(system) ? system.map(part => part.text).join('') : system);
       if (gates.has(k)) await gates.get(k);
       if (fail === k) return { ok: false, status: 400, json: async () => ({ error: { message: 'bad pass' } }) };
       return json({ choices: [{ finish_reason: 'stop', message: { content: 'SPOKEN ' + k + '.' } }], usage: { cost: 0.01 } });
@@ -664,7 +752,7 @@ function pipeline({ fail = null } = {}) {
     throw new Error('unexpected ' + url);
   };
   const hold = k => { let open; gates.set(k, new Promise(r => { open = r; })); return () => open(); };
-  return { fetch, calls, posts, hold };
+  return { fetch, calls, systems, posts, hold };
 }
 
 function bootWith(fetch, page = null) {
@@ -672,10 +760,61 @@ function bootWith(fetch, page = null) {
     setTimeout, clearTimeout, localStorage: storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or' }) };
   vm.createContext(context);
   vm.runInContext(defaults + '\n' + core + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
-  return { api: context.opcReadAloud, page };
+  return { api: context.opcReadAloud, page, store: context.localStorage };
 }
 async function until(cond) { for (let i = 0; i < 400 && !cond(); i++) await settle(); assert.ok(cond(), 'condition never held'); }
 const SPEC = { backend: 'claude', conversation: 'c1', message: 'm1', text: LONG, contextNote: 'none' };
+
+test('pass seams keep one active heading hierarchy without repeating or deleting prose', () => {
+  const { api } = boot();
+  const before = '## The plan\n\nOld plan.\n\n### The tests\n\nFirst tests.';
+  assert.equal(api.continueHeadings('## The plan\n\n### The tests\n\nMore tests.', before), 'More tests.');
+  assert.equal(api.continueHeadings('### The tests\n\nMore tests.', before), 'More tests.');
+  assert.equal(api.continueHeadings('## The plan\n\n### Activation\n\nReload.', before), '### Activation\n\nReload.');
+  assert.equal(api.continueHeadings('## A new topic\n\n### The tests\n\nNew tests.', before), '## A new topic\n\n### The tests\n\nNew tests.');
+  assert.equal(api.continueHeadings('Continuing prose.\n\n## The plan\n\nA return.', before), 'Continuing prose.\n\n## The plan\n\nA return.');
+  assert.equal(api.continueHeadings('## The plan\n\nFirst.', ''), '## The plan\n\nFirst.');
+});
+
+test('blocks show semantic headings safely and support tap and keyboard without hijacking scroll or selection', async () => {
+  const page = fakePage(), fetched = [];
+  const texts = ['## The plan\n\nFirst paragraph.', '### Tests\n\nSecond paragraph.', '## <img onerror=bad()>\n\nLast paragraph.'];
+  const item = { id: 'item-blocks', text: texts.join('\n\n'), sourceHash: 'x',
+    chunks: texts.map(text => ({ text, chars: text.length, cached: false, seconds: 3 })) };
+  const fetch = async (url, init = {}) => {
+    if (String(url).startsWith('/api/read-aloud/item?')) return { ok: true, json: async () => ({ found: true, item, config: { configured: true } }) };
+    fetched.push(JSON.parse(init.body).chunk);
+    return { ok: true, blob: async () => new Blob(['audio']), headers: { get: () => '3' } };
+  };
+  const f = bootWith(fetch, page);
+  f.api.open({ doc: page.doc, ...SPEC, text: item.text });
+  try {
+    await settle();
+    const blocks = page.body.querySelectorAll('.ra-chunk');
+    assert.equal(blocks.length, 3);
+    assert.deepEqual(blocks[0].children.map(n => [n.tagName, n.textContent]), [['H2', 'The plan'], ['P', 'First paragraph.']]);
+    assert.equal(blocks[1].children[0].tagName, 'H3');
+    assert.equal(blocks[2].children[0].textContent, '<img onerror=bad()>'); // safe text, no Markdown renderer/HTML
+    assert.equal(blocks[2].getAttribute('role'), 'button');
+    assert.equal(blocks[2].getAttribute('tabindex'), '0');
+    const click = (b, extra = {}) => b.listeners.click[0]({ button: 0, ...extra });
+    const down = b => b.listeners.pointerdown[0]({ button: 0, clientX: 10, clientY: 10 });
+    down(blocks[2]); blocks[2].listeners.pointermove[0]({ clientX: 10, clientY: 60 }); click(blocks[2]); await settle();
+    assert.equal(f.api.current.player.index, 0);           // a swipe is never a play command
+    down(blocks[2]); blocks[2].listeners.pointercancel[0](); click(blocks[2]); await settle();
+    assert.equal(f.api.current.player.index, 0);
+    page.win.getSelection = () => 'selected text'; click(blocks[2]); await settle();
+    assert.equal(f.api.current.player.index, 0);
+    page.win.getSelection = () => ''; click(blocks[2], { ctrlKey: true }); await settle();
+    assert.equal(f.api.current.player.index, 0);
+    down(blocks[2]); click(blocks[2]); await settle();
+    assert.equal(f.api.current.player.index, 2);
+    let prevented = false, stopped = false;
+    blocks[1].listeners.keydown[0]({ key: 'Enter', preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } }); await settle();
+    assert.ok(prevented && stopped);
+    assert.equal(f.api.current.player.index, 1);
+  } finally { f.api.close(); }
+});
 
 test('a long message is rewritten pass by pass: each pass saved and handed on as it lands, with the spoken text so far', async () => {
   const p = pipeline(), f = bootWith(p.fetch);
@@ -700,6 +839,18 @@ test('a long message is rewritten pass by pass: each pass saved and handed on as
   assert.equal(meta.passes, passes.length);
   assert.ok(meta.firstMs <= meta.ms);
   assert.equal(meta.cost.toFixed(2), (0.01 * passes.length).toFixed(2));
+});
+
+test('restoring the prompt mid-reading changes the next rewrite, not later passes of the current run', async () => {
+  const p = pipeline(), release = p.hold(1), f = bootWith(p.fetch);
+  f.store.setItem('refine_read_aloud_system_prompt', 'One consistent prompt for this run.');
+  const job = f.api.rewrite(SPEC);
+  await until(() => p.calls.length === 2);
+  f.store.removeItem('refine_read_aloud_system_prompt');
+  release(); await job.promise;
+  assert.ok(p.calls.length >= 3);
+  assert.ok(p.systems.every(s => s === 'One consistent prompt for this run.'));
+  assert.match(f.api.parts().read_aloud_system, /SECTION HEADINGS/);
 });
 
 test('a short message is still one rewrite and one whole save, exactly as before', async () => {

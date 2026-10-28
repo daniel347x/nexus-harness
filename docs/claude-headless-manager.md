@@ -389,12 +389,23 @@ On "forklift X", the Manager does zero preparation: one background call with a t
 a one-line "which title does what" for several, and back to Dan in under 15 s. Any check the forklift
 can do, the Manager does not. The forklift quickly checks both providers' quota (`oc.sh usage`),
 network / modem trouble, Claude host and OpenCode health, running programs touching the same repository
-or files, Project Maps, Residue and Board for conflicts or anything urgent, then launches. A real
+or files, Project Maps, Residue and Board for conflicts or anything urgent, then routes and launches when called for. A real
 blocker means no launch and an immediate final message; minor issues are mentioned, not a launch gate.
 Its writes remain its own program's records and one Board-row insert; no other existing AP, no Residue.
 New APs are allowed, slightly discouraged but encouraged when of clear value: local, in the session
 Dock, each opening with `Created by forklift "‹title›" (cc-…).`, all listed in its final message.
-Residue, curation, steering other programs and the rest of the Board stay the primary Manager's. The call
+Both fork kinds read PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation:
+fresh `oc.sh view --running`, `oc.sh view --recent 30` and the git overview, never conversation copies.
+Small independent overlaps ordinarily proceed; small requests prefer STEER into an already-launched,
+unmerged small quick job in the same repository/area, keeping one writer for a sentence or passage.
+They may relay this request once and recorded to the Conductor of a running program that already owns
+its subject, instead of launching, and wait a few minutes for its answer. The clause distinguishes an
+ordinary handover (that Conductor owns any declined request's fresh quick launch, even late) from a
+piggyback offer (the fork retains decline/timeout fallback, so the Conductor does not also launch).
+That is the only steering exception; no other management or HALT/restart authority. Residue, curation,
+other steering and the rest of the Board stay the primary Manager's. The final message puts ROUTE and
+one sentence of comparison after its first line; a forklift's STEERED, WAITING or ASK DAN exit-4 ring
+is normal: the Manager relays it in one line without redoing reconnaissance. The call
 is its doorbell. Its start (the proof, the ready wait, the first message; normally under 10 s) runs
 before it waits, inside the background task's 1 h ceiling, and only the Manager's own process ending (a
 guarded restart, a crash) stops it unheard, as it stops every waiter today; the fork runs on, and
@@ -405,7 +416,7 @@ if it launched nothing; with `--doorbell program` it then waits on its quick pro
 one whose `launched_by` label names the forklift, and rings when it stops. `--doorbell none` rings
 nothing. Exit 2 prints the re-arm (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`). Refused with
 `Nothing started`: a caller that is not a Manager (a fork never forks), a call the transcript does not
-hold, a Manager past 55% of its window, 8 live forks of the same Manager (counted under the seat start
+hold, a Manager past 55% of its window, 12 live forks of the same Manager (counted under the seat start
 lock), a call that already made a fork, `--socket` (there is no socket form; a Manager meeting this
 refusal has an old system prompt from before the merge, and a fresh Manager Session has the new one); then the quota guard and
 seat cap. Run in the foreground by mistake, it forks and returns with a warning instead of waiting.
