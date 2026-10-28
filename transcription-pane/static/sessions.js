@@ -11,6 +11,8 @@
   // Program tree: PROGRAM_PAGE programs per home group behind "show more" (favorites unpaged); expander choices (program,
   // Conductor, seat) persist by stable key; OpenCode program rows refresh every OC_POLL_MS on their own.
   const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 1000, OC_POLL_MS = 15000, CALL_TURNS = 32;
+  // The programs whose heading auto toggle is on (autoFold), remembered in this browser.
+  const PROGRAM_AUTO = 'pane_program_auto', PROGRAM_AUTO_MAX = 200;
   // Busy/tool evidence must not wait for the full inventory's background scan.
   const OC_ACTIVITY_MS = 2000, OC_EVIDENCE_MS = 15000;
   // A selected, server-validated OpenCode Manager refreshes its own readback (activity, model, context) on this lane.
@@ -87,7 +89,7 @@
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
       detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0,
       focus:null, focusBusy:false, focusNextPoll:0,
-      tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
+      tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false, auto:new Set(storedList(PROGRAM_AUTO)), autoSeen:new Map(),
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:sidebarOnly && storedOpen(PINNED_OPEN), pinnedFold:null,
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
@@ -1428,7 +1430,7 @@
     //   id=opc-pane@minimalOpen,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one minimal-active-subtree rule for program toggles and active-only overlays: active programs open, members open only over busy/waiting tree descendants, quiet-run bars closed; native lists stay untouched.,
+    //   comment=The one minimal-active-subtree rule for program toggles, auto (autoFold) and active-only overlays: active programs open, members open only over busy/waiting tree descendants, quiet-run bars closed; native lists stay untouched.,
     // ]
     function minimalOpen(key) {
       if(key.startsWith('fold:'))return false;
@@ -1461,18 +1463,22 @@
     //   kind=ast,
     //   comment=One tree level's quiet runs (a program's first level or the sessions any session started): two or more consecutive children that are neither busy nor waiting, hold nothing busy or waiting at any depth and are not selected fold into one bar keyed fold:‹first member›. Numbered Conductors run only with Conductors and only within one block of 25 by number (-001 – -025, -026 – -050 …), every other session only with the others. Fresh every render; under the pointer a shown row or an open bar is held.,
     // ]
+    // A tree node holding the conversation on screen (or its selected native child, or a reveal) at any depth: never folded
+    // into a quiet run, and never closed by auto (autoFold).
+    function holdsSelection(it) {
+      return (it.backend==='claude' && (isSelected(it.row) || (state.session && role(state.session)==='subagent' && state.childParent && identityOf(state.childParent)===identityOf(it.row)))) ||
+        (it.backend==='opencode' && ocSelected(it.row.id)) || revealing(it.key) || it.children.some(holdsSelection);
+    }
     // Fresh runs, never retained: activity/selection split them. Under the pointer,
     // preserve shown rows AND their open ribbon, rather than dissolving the ribbon
     // because its own members were drawn. An explicit fold click releases just its own held rows.
     function quietRuns(list,entry) {
-      const selected=it=>(it.backend==='claude' && (isSelected(it.row) || (state.session && role(state.session)==='subagent' && state.childParent && identityOf(state.childParent)===identityOf(it.row)))) ||
-        (it.backend==='opencode' && ocSelected(it.row.id)) || revealing(it.key) || it.children.some(selected);
       const numbered=it=>it.lin.kind==='conductor' && Number.isSafeInteger(it.lin.conductorN) && it.lin.conductorN>0;
       const block=it=>Math.floor((it.lin.conductorN-1)/25); // Conductors -001 – -025, -026 – -050, …
       const runs=[];let run=[],expanded=false;
       const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run,conductors:numbered(run[0])});run=[];expanded=false;};
       for(const it of list) {
-        if(activityOf(it.key).any || selected(it)){flush();continue;}
+        if(activityOf(it.key).any || holdsSelection(it)){flush();continue;}
         if(run.length && (numbered(run[0])!==numbered(it) || numbered(it) && block(run[0])!==block(it)))flush();
         const opensRibbon=state.sidebarHover && viewOpen('fold:'+it.key,false,entry);
         // A newly quiet predecessor must not swallow an already open ribbon into a
@@ -1545,6 +1551,37 @@
       for(const [keys,entry] of overlaid)setViewOpen(keys,open,entry);
       state.sections.collapsed.delete('programs:running');storeSections();
       inventory();
+    }
+    // @beacon[
+    //   id=opc-pane@autoFold,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=A program's auto toggle (state.auto, remembered in this browser), run on every drawn render: it acts only on activity transitions since its last look, never on what was opened or closed by hand. Busy or waiting work appearing beneath an expander (the program, a session) opens it; the last of it going quiet closes it; a session gone quiet closes the run bar it now folds into. Closes wait while the pointer is over the sidebar or the expander holds the conversation on screen (retried on later renders); half-known evidence (a loading list, stale OpenCode or failed host activity in that program) is no transition.,
+    // ]
+    function autoFold(tree) {
+      for(const key of [...state.autoSeen.keys()])if(!state.auto.has(key))state.autoSeen.delete(key);
+      const unsure=it=>it.backend==='opencode'?ocEvidence(it.row).busy==null:!!hostActivityFailure(it.row);
+      for(const p of tree.programs) {
+        if(!state.auto.has(p.key) || state.listPartial || p.members.some(unsure))continue;
+        // What auto watches: each expander's "busy or waiting beneath" (minimalOpen), each session's own "anything active".
+        const seen=new Map([[p.key,minimalOpen(p.key)]]);
+        for(const it of p.members){seen.set(it.key,activityOf(it.key).any);if(it.children.length)seen.set('under:'+it.key,minimalOpen(it.key));}
+        const was=state.autoSeen.get(p.key);state.autoSeen.set(p.key,seen);
+        if(!was)continue; // the first look (auto just turned on, or a page load): a baseline, no action
+        const opens=[],shuts=[],retry=key=>seen.set(key,was.get(key)),turned=key=>was.has(key) && was.get(key)!==seen.get(key);
+        const follow=(key,watched,holds)=>{
+          if(!turned(watched))return;
+          if(seen.get(watched))opens.push(key);else if(state.sidebarHover || holds())retry(watched);else shuts.push(key);
+        };
+        follow(p.key,p.key,()=>revealing(p.key) || p.top.some(holdsSelection));
+        for(const it of p.members)if(it.children.length)follow(it.key,'under:'+it.key,()=>holdsSelection(it));
+        for(const it of p.members)if(was.get(it.key)===true && seen.get(it.key)===false) {
+          if(state.sidebarHover){retry(it.key);continue;}
+          const run=quietRuns(it.parent?it.parent.children:p.top,p).find(r=>r.members.includes(it));if(run)shuts.push(run.key);
+        }
+        if(opens.length)setViewOpen(opens,true,p);
+        if(shuts.length)setViewOpen(shuts,false,p);
+      }
     }
     // @beacon[
     //   id=opc-pane@cyclePhoneTree,
@@ -2284,7 +2321,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with a sticky Manager family above Running now/Favorites/homes (on phone Programs behind its one-line fold, paintPinnedFold). A program heading has ◉ (fold to what is running, fresh each click) and ⊟ (collapse everything); every tree level folds quiet runs into bars (drawLevel, quietRuns); rows with sessions under them show ▸ children/descendants. Desktop session rows toggle launch/native children without expanders; a separate icon opens conversations and Manager validation, copy includes drawn facts. Phone taps/expanders, glance, paging, anchors, stars and detail lanes stay independent.,
+    //   comment=Rebuild shared sidebar trees with a sticky Manager family above Running now/Favorites/homes (on phone Programs behind its one-line fold, paintPinnedFold). A program heading has ◉ (fold to what is running, fresh each click), ⊟ (collapse everything) and an auto toggle (autoFold, applied before each draw); every tree level folds quiet runs into bars (drawLevel, quietRuns) drawn one level out from their members; rows with sessions under them show ▸ children/descendants. Desktop session rows toggle launch/native children without expanders; a separate icon opens conversations and Manager validation, copy includes drawn facts. Phone taps/expanders, glance, paging, anchors, stars and detail lanes stay independent.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2322,6 +2359,7 @@
       // or once it has been held LIST_HOLD_MS.
       if(now!==true && !state.listHint && listBusy()){state.inventoryDirty=true;if(!state.listHeldAt)state.listHeldAt=Date.now();settleList();return;}
       state.inventoryDirty=false;state.listHeldAt=0;state.teleWanted=new Map();state.detailWanted=new Map();
+      autoFold(tree); // before the runs and the open states are read for this draw
       const folds=new Map(tree.programs.map(p=>[p.key,quietRuns(p.top,p)]));
       const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
@@ -2568,7 +2606,19 @@
         const fold=element('span','◉','program-fold');fold.title='Show what is running: close everything in this program, then open only what shows each busy or waiting session';
         pressable(fold,()=>foldTo(minimalOpen));
         const shut=element('span','⊟','program-collapse');shut.title='Collapse everything: close this program and everything beneath it (opening it again shows only its first level)';
-        pressable(shut,()=>foldTo(false));title.append(fold,shut);
+        pressable(shut,()=>foldTo(false));
+        // A third control, a toggle remembered in this browser: auto keeps the program folded to what is running (autoFold).
+        // Turning it on is one ◉; from then on only activity changes move anything.
+        const autoOn=state.auto.has(p.key),auto=element('span','auto','program-auto');auto.setAttribute('aria-pressed',String(autoOn));
+        auto.title=(autoOn?'Auto is on':'Auto (off)')+': keep this program folded to what is running by itself. As work comes and goes, the path to new busy or waiting work opens, '+
+          'a row closes once nothing busy or waiting is left beneath it, and a session gone quiet folds back into its bar; never under the mouse pointer or over the conversation on screen. '+
+          'What you open or close by hand stays as you left it until its own activity changes.\n'+(autoOn?'Click to turn auto off (nothing moves).':'Click to turn it on: it first shows what is running now, as ◉ does.');
+        pressable(auto,()=>{
+          if(autoOn)state.auto.delete(p.key);else{state.auto.delete(p.key);state.auto.add(p.key);state.autoSeen.delete(p.key);}
+          const kept=[...state.auto].slice(-PROGRAM_AUTO_MAX);state.auto=new Set(kept);storeList(PROGRAM_AUTO,kept);
+          if(autoOn)inventory();else foldTo(minimalOpen);
+        });
+        title.append(fold,shut,auto);
         const star=starButton('program:'+p.core,true);if(star)title.append(star);
         const meters=element('span',undefined,'program-meters');
         const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');

@@ -2323,6 +2323,52 @@ test('demo: quiet Conductor bars come in blocks of 25 by number (-001 – -025, 
   ownState(f,cs[24],true);ownState(f,cs[60]);ownState(f,cs[26],true);f.api.inventory();
   assert.deepEqual(find(programOf(f,core),'conductor-fold').map(n=>n.textContent),['▸ Conductors -001 – -024','▸ Conductors -028 – -050','▸ Conductors -051 – -061'],'-026 alone in its block stays a row beside the busy -025 and -027');
 });
+test('demo: auto keeps a program folded to what is running: on = one ◉; a session gone quiet refolds into its bar, a row whose last busy work went quiet closes, new work opens its path; hand-opened quiet bars, the pointer and the selected conversation are left alone; remembered per program',async()=>{
+  const core='DEMO05',c=cond(1000,core,1,{...quietLive,liveState:{primary_turn_open:true}}),storage=memoryStorage();
+  const agents=Array.from({length:7},(_,i)=>seat(1001+i,{program:core,kind:'seat',quick:true,conductorN:1,title:'agent '+(i+1)},{...quietLive,displayRole:'quick-worker'}));
+  agents[2].liveState={primary_turn_open:true};agents[5].liveState={primary_turn_open:true};agents[6].liveState={primary_turn_open:true};
+  const helper=seat(1010,{program:core,kind:'helper',parentSeat:agents[5].executionId,title:'helper of agent 6'},{...quietLive,displayRole:'helper',liveState:{primary_turn_open:true}});
+  const f=fixture(sessionsOf(c,...agents,helper),{storage});await f.api.list();
+  const level=()=>treeOf(f,c).children.find(n=>n.className==='tree-children').children.map(n=>n.className==='quiet-fold'?n.textContent:find(n,'name-text')[0].textContent.replace(/^.*(agent \d+)$/,'$1'));
+  const auto=()=>find(programOf(f,core),'program-auto')[0],bar=i=>find(treeOf(f,c),'quiet-fold')[i],open=row=>f.api.state.lineageOpen.get('s:'+row.executionId);
+  assert.equal(auto().textContent,'auto');assert.equal(auto().getAttribute('role'),'button');assert.equal(auto().getAttribute('aria-pressed'),'false','off by default');
+  const controls=find(programOf(f,core),'program-title')[0].children;
+  assert.equal(controls.indexOf(auto()),controls.indexOf(find(programOf(f,core),'program-collapse')[0])+1,'right of ⊟');
+  assert.deepEqual(level(),['▸ 2 inactive quick workers','agent 3','▸ 2 inactive quick workers','agent 6','agent 7']);
+  bar(1).onclick();assert.equal(level()[2],'▾ 2 inactive quick workers');
+  // On: one ◉ (the hand-opened bar folds), then remembered.
+  auto().onclick();assert.equal(auto().getAttribute('aria-pressed'),'true');assert.match(auto().title,/^Auto is on/);
+  assert.deepEqual(level(),['▸ 2 inactive quick workers','agent 3','▸ 2 inactive quick workers','agent 6','agent 7'],'turning it on shows what is running, as ◉ does');
+  assert.equal(storage.data.get('pane_program_auto'),'["p:'+core+'"]');assert.ok(treeOf(f,helper));
+  // A bar opened by hand while auto is on stays open: no activity changed.
+  bar(0).onclick();f.api.inventory();assert.deepEqual(level().slice(0,3),['▾ 2 inactive quick workers','agent 1','agent 2']);
+  // Agent 3 goes quiet: it joins that bar, and auto folds the bar it joined (without auto it would show open, five rows).
+  ownState(f,agents[2]);f.api.inventory();
+  assert.deepEqual(level(),['▸ 5 inactive quick workers','agent 6','agent 7'],'a session gone quiet folds back into its bar');
+  assert.equal(f.api.state.lineageOpen.get('fold:s:'+agents[0].executionId),false);
+  // Agent 6 stays busy itself; its helper's going quiet leaves nothing busy beneath it, so it closes; new work there opens it again.
+  ownState(f,helper);f.api.inventory();assert.equal(open(agents[5]),false,'a row closes when its last busy session goes quiet');assert.equal(treeOf(f,helper),undefined);
+  assert.ok(treeOf(f,agents[5]),'the busy agent itself stays in view');
+  ownState(f,helper,true);f.api.inventory();assert.equal(open(agents[5]),true,'new busy work opens the path to it');assert.ok(treeOf(f,helper));
+  // Never under the pointer: the close waits until the pointer leaves.
+  f.api.setSidebarHover(true);ownState(f,helper);f.api.inventory();assert.ok(treeOf(f,helper),'nothing closes under the pointer');assert.equal(open(agents[5]),true);
+  f.api.setSidebarHover(false);assert.equal(treeOf(f,helper),undefined,'it closes once the pointer leaves');
+  // Never over the conversation on screen: held while the helper's conversation is selected, closed once it is not.
+  ownState(f,helper,true);f.api.inventory();assert.ok(treeOf(f,helper));
+  f.api.state.session=helper;ownState(f,helper);f.api.inventory();assert.ok(treeOf(f,helper),'the selected conversation\'s path stays open');
+  f.api.state.session=null;f.api.inventory();assert.equal(treeOf(f,helper),undefined,'and closes once another conversation is on screen');
+  // The whole program goes quiet: it closes; work starting again opens it.
+  ownState(f,c);ownState(f,agents[5]);ownState(f,agents[6]);f.api.inventory();
+  assert.equal(f.api.state.lineageOpen.get('p:'+core),false,'the program closes when nothing in it is busy or waiting');assert.equal(sidebarItems(f).length,0);
+  ownState(f,c,true);f.api.inventory();assert.equal(f.api.state.lineageOpen.get('p:'+core),true);assert.ok(treeOf(f,c));
+  // Remembered: a new page with the same storage has auto on and moves nothing on its first look.
+  const g=fixture(sessionsOf(c,...agents,helper),{storage});g.api.state.lineageOpen.set('s:'+agents[5].executionId,true);await g.api.list();
+  assert.equal(find(programOf(g,core),'program-auto')[0].getAttribute('aria-pressed'),'true');assert.equal(g.api.state.lineageOpen.get('s:'+agents[5].executionId),true);
+  // Off: nothing moves at the click, and activity changes no longer fold anything.
+  auto().onclick();assert.equal(auto().getAttribute('aria-pressed'),'false');assert.equal(storage.data.get('pane_program_auto'),'[]');
+  f.api.state.lineageOpen.set('s:'+agents[5].executionId,true);ownState(f,agents[5],true);ownState(f,helper,true);f.api.inventory();
+  ownState(f,helper);f.api.inventory();assert.equal(open(agents[5]),true,'with auto off a row stays open after its work goes quiet');
+});
 test('T3.4: a quiet Conductor containing the selected session or its selected native child never folds',async()=>{
   const core='U3SELE',{rows,conductors,leads}=threeBranches(core,470),f=fixture(sessionsOf(...rows));
   f.api.state.lineageOpen.set('p:'+core,true);await f.api.list();assert.equal(find(programOf(f,core),'conductor-fold').length,1);

@@ -113,6 +113,35 @@
     check('one more click opens one more level: its bars and its two busy workers, closed · '+JSON.stringify(level()),
       JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers'])&&
       rowOf('recon card 3').querySelector('.session-open').getAttribute('aria-expanded')==='false'&&!visible().some(t=>t.includes('sweep')));
+    // Auto, the third control: a lit toggle that keeps the program folded to what is running as activity changes.
+    const auto=()=>head().querySelector('.program-auto'),as=()=>style(auto()),fresh=async()=>{api.state.oc.observedAt=Date.now();api.inventory();await sleep(10);};
+    const open=text=>rowOf(text)?.querySelector('.session-open').getAttribute('aria-expanded'),wbar=i=>rowOf('-030').closest('.tree-node').querySelectorAll(':scope > .tree-children > .quiet-fold')[i];
+    check('auto sits right of ⊟ inside the heading: a button, off by default, dim · '+JSON.stringify([auto()?.textContent,as().color,as().opacity]),
+      auto()?.textContent==='auto'&&shut().nextElementSibling===auto()&&auto().getAttribute('role')==='button'&&auto().getAttribute('aria-pressed')==='false'&&as().cursor==='pointer'&&
+      parseFloat(as().opacity)<1&&auto().getBoundingClientRect().left>=shut().getBoundingClientRect().right-1&&auto().getBoundingClientRect().right<=head().getBoundingClientRect().right);
+    rows.conductors[29].liveState={primary_turn_open:true}; // the newest Conductor is busy itself from here on
+    auto().click();await sleep(10);
+    check('auto on: lit (activity yellow in an outlined pill) and at once folded to what is running, as ◉ · '+JSON.stringify([as().color,as().borderTopColor,level()]),
+      auto().getAttribute('aria-pressed')==='true'&&as().color==='rgb(233, 196, 121)'&&as().borderTopColor!=='rgba(0, 0, 0, 0)'&&parseFloat(as().opacity)===1&&
+      JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers']));
+    wbar(0).click();await sleep(10);await fresh();
+    check('a bar opened by hand while auto is on stays open while nothing changes · '+JSON.stringify(level()),level()[0]==='▾ 2 inactive quick workers'&&level()[3]==='recon card 3');
+    rows.workers[2].busy=false;await fresh();
+    check('a quiet run refolds: recon card 3, gone quiet, joins the open bar and auto folds it · '+JSON.stringify(level()),
+      JSON.stringify(level())===JSON.stringify(['▸ 6 inactive quick workers','recon card 7','▸ 3 inactive quick workers']));
+    const scroll=d.getElementById('sessions-scroll');scroll.dispatchEvent(new w.PointerEvent('pointerenter',{pointerType:'mouse'}));
+    rows.workers[6].busy=false;await fresh();
+    check('nothing folds under the pointer: the last busy worker goes quiet, and it stays a row with its Conductor open · '+JSON.stringify([api.state.sidebarHover,level()]),
+      api.state.sidebarHover===true&&level().includes('recon card 7')&&open('-030')==='true');
+    scroll.dispatchEvent(new w.PointerEvent('pointerleave',{pointerType:'mouse'}));await sleep(10);
+    check('once the pointer leaves, the Conductor whose last busy worker went quiet closes; its own busy row stays · '+JSON.stringify([open('-030'),visible().length]),
+      api.state.sidebarHover===false&&open('-030')==='false'&&!visible().some(t=>t.includes('recon card'))&&!!rowOf('-030'));
+    rows.workers[4].busy=true;await fresh();
+    check('new busy work opens the path to it: the Conductor opens on recon card 5 · '+JSON.stringify(level()),
+      open('-030')==='true'&&JSON.stringify(level())===JSON.stringify(['▸ 4 inactive quick workers','recon card 5','▸ 5 inactive quick workers']));
+    auto().click();await sleep(10);rows.workers[4].busy=false;await fresh();
+    check('auto off: unlit, and a row whose work goes quiet stays as it is · '+JSON.stringify([auto().getAttribute('aria-pressed'),open('-030')]),
+      auto().getAttribute('aria-pressed')==='false'&&open('-030')==='true'&&parseFloat(as().opacity)<1);
     check('all fixture operations were reads; no source errors · '+JSON.stringify(errors),calls.every(([,method])=>method==='GET')&&errors.length===0);
     document.body.dataset.testPassed='true';
   }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}
