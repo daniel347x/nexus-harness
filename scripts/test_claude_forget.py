@@ -328,7 +328,7 @@ def test_backfill_rechecks_archive_after_its_yield(tmp_path, monkeypatch):
                 backend.save()
             pages = []
 
-            def page(store, sid, backend):
+            def page(store, sid, backend, **kwargs):
                 pages.append(sid)
                 return backend  # queued; a second page would run after the await
             monkeypatch.setattr('claude_headless.host.backfill_rows_page', page)
@@ -336,7 +336,10 @@ def test_backfill_rechecks_archive_after_its_yield(tmp_path, monkeypatch):
             await asyncio.sleep(0)
             assert pages == [record['native_uuid']]
             await call(host, 'forget', execution_ids=[record['execution_id']])
-            await backfill
+            await until(lambda: host.rows_backfill_status == 'complete')
+            assert not backfill.done()  # The projection worker now sleeps until the next queued set.
+            backfill.cancel()
+            await asyncio.gather(backfill, return_exceptions=True)
             await host.forget_task
             assert pages == [record['native_uuid']]
             assert all(counts(host.store)[t].get(record['native_uuid'], 0) == 0 for t in TABLES)

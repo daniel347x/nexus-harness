@@ -368,6 +368,38 @@ def test_driver_stop_before_pages_and_events_and_stalled_continuation():
     assert idx.cursor == 'store:3'
 
 
+@pytest.mark.parametrize('spent_by', ['page-read', 'one-event'])
+def test_driver_elapsed_stop_preserves_event_boundary_and_at_least_one_progress(spent_by):
+    source = MemoryStore([event(n, 'process_started') for n in range(1, 4)])
+    idx = memory_index()
+    backend = TraceRows(idx)
+    projector = RowProjector(backend)
+    clock, checks = [0.0], []
+    replay, project = source.replay, projector.project
+    def slow_page(**kwargs):
+        page = replay(**kwargs)
+        if spent_by == 'page-read':
+            clock[0] += .030
+        return page
+    def slow_event(*args):
+        project(*args)
+        if spent_by == 'one-event':
+            clock[0] += .030  # One event may exceed 20 ms, but must still advance once.
+    source.replay, projector.project = slow_page, slow_event
+    def stop(e):
+        checks.append(None if e is None else e['cursor'])
+        return clock[0] >= .020
+    assert not project_through(source, SID, projector, limit=250, stop=stop, ensure_progress=True)
+    assert idx.cursor == 'store:1' and idx.revision == 1
+    assert backend.hooks == [('begin', 'store:1'), ('advance', 'store:1')]
+    assert checks == [None, 'store:1', 'store:2']
+    assert project_through(source, SID, projector)
+    assert idx.cursor == 'store:3' and idx.revision == 3
+    assert len([hook for hook, _ in backend.hooks if hook == 'begin']) == 3
+    # Existing callers may stop before any work; explicit count zero never promises progress.
+    assert not project_through(source, SID, projector, limit=0, stop=stop, ensure_progress=True)
+
+
 @pytest.mark.parametrize('fault', ['total', 'start', 'next_start', 'incomplete', 'no-progress'])
 def test_read_frame_retains_slice_witness_failures(fault):
     source = MemoryStore([], {'store:1': b'{"n":1.2300}'})

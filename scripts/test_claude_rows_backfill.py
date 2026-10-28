@@ -25,6 +25,20 @@ def close(host):
     os.close(host.host_lock)
 
 
+async def backfill_to_idle(host):
+    """Exercise a long-lived worker through one drain, then cancel it as serve's shutdown does."""
+    task = asyncio.create_task(host.backfill_rows())
+    try:
+        await asyncio.sleep(0)
+        async def idle():
+            while host.rows_backfill_status not in ('complete', 'failed'):
+                await asyncio.sleep(0)
+        await asyncio.wait_for(idle(), 10)  # fixture deadline only, never host policy
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def append(host, sid, value=None, *, kind='native_frame', detail=None, generation=1, frames=True):
     store = host.store
     with store.batch():
@@ -77,7 +91,7 @@ def drain(store, sid):
     return backend
 
 
-def test_u6_cf08_failed_second_projection_invalidates_until_post_rollback_sync(tmp_path, monkeypatch):
+def test_u6_cf08_failed_second_projection_keeps_raw_and_reloads_at_savepoint(tmp_path, monkeypatch):
     from types import SimpleNamespace
     host = host_at(tmp_path)
     sid = str(uuid.uuid4())
@@ -86,7 +100,6 @@ def test_u6_cf08_failed_second_projection_invalidates_until_post_rollback_sync(t
         with host.store.batch():
             backend.save()
         host.sessions[sid] = SimpleNamespace(rows=backend)  # retained cache, no native process
-        stored = copy.deepcopy(backend.data)
         advance = backend.advance
         observations, reload_calls = [], []
         reload = backend.reload
@@ -97,42 +110,49 @@ def test_u6_cf08_failed_second_projection_invalidates_until_post_rollback_sync(t
         def fail_before_save(event):
             observations.append((host.store.depth, backend.data['incidents'], backend.state()['incidents']))
             raise OSError('synthetic second advance before save')
-        with pytest.raises(OSError, match='second advance before save'):
-            with host.store.batch():
-                host.store.event(sid, 1, 'incident', {'incident_id': 'first', 'category': 'fixture'})
-                monkeypatch.setattr(backend, 'advance', fail_before_save)
-                host.store.event(sid, 1, 'incident', {'incident_id': 'second', 'category': 'fixture'})
+        with host.store.batch():
+            # The projector only writes its row tables, not this pending session record.
+            host.store.put('sessions', sid, {'fixture': 'pending caller record'})
+            first = host.store.event(sid, 1, 'incident', {'incident_id': 'first', 'category': 'fixture'})
+            monkeypatch.setattr(backend, 'advance', fail_before_save)
+            host.store.event(sid, 1, 'incident', {'incident_id': 'second', 'category': 'fixture'})
+            host.store.event(sid, 1, 'incident', {'incident_id': 'third', 'category': 'fixture'})
         assert observations == [(2, 2, 1)]  # first append was saved, but not committed
         assert not host.store.depth and not host.store.db.in_transaction
-        assert backend.state() == stored
-        assert host.store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid,)).fetchone()[0] == 0
-        assert host.store.db.execute('SELECT COUNT(*) FROM row_incidents WHERE sid=?', (sid,)).fetchone()[0] == 0
-        # YKI67H: only the next sync must restore the counters; never reload inside the failed batch.
-        assert reload_calls == []
+        assert backend.state()['status'] == 'unreadable'
+        assert backend.state()['reason'] == 'OSError: synthetic second advance before save'
+        assert type(backend.state()['at']) is int
+        assert backend.built_through == first
+        assert host.store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid,)).fetchone()[0] == 3
+        assert host.store.db.execute('SELECT COUNT(*) FROM row_incidents WHERE sid=?', (sid,)).fetchone()[0] == 1
+        assert host.store.get('sessions', sid) == {'fixture': 'pending caller record'}
+        # Deliberate contract change: reload AFTER savepoint rollback, still inside the append batch.
+        assert reload_calls == [(2, True)]
         backend.sync()
-        assert reload_calls == [(0, False)]
-        assert backend.data == stored
+        assert reload_calls == [(2, True)]
         assert backend.data == SqliteRows(host.store, sid).data
         monkeypatch.setattr(backend, 'advance', advance)
         host.store.event(sid, 1, 'incident', {'incident_id': 'after', 'category': 'fixture'})
         assert backend.data['incidents'] == backend.state()['incidents'] == 1
         assert [r[0] for r in host.store.db.execute('SELECT n FROM row_incidents WHERE sid=?', (sid,))] == [0]
-        assert host.rows('cc-' + sid)['incidents'][0]['incident_id'] == 'after'
-        # Also fail before the first save in a batch: no earlier advance changed cache_tag.
-        # Unlike the two-append control above, the old sync cannot detect this rollback itself.
-        stored = copy.deepcopy(backend.data)
+        assert host.rows('cc-' + sid)['incidents'][0]['incident_id'] == 'first'
+        assert host.row_state('cc-' + sid)[1]['status'] == 'unreadable'
+        assert host.rows_changed('cc-' + sid)['status'] == 'unreadable'
+        # Fail before a first save too: cache_tag has not changed, but the savepoint reload must undo Python state.
+        other = str(uuid.uuid4())
+        other_backend = SqliteRows(host.store, other)
+        with host.store.batch():
+            other_backend.save()
+        host.sessions[other] = SimpleNamespace(rows=other_backend)
         reload_calls.clear()
-        monkeypatch.setattr(backend, 'advance', fail_before_save)
-        with pytest.raises(OSError, match='second advance before save'):
-            host.store.event(sid, 1, 'incident', {'incident_id': 'first-save-fails', 'category': 'fixture'})
-        assert backend.state() == stored and reload_calls == []
-        backend.sync()
-        assert backend.data == stored
-        assert reload_calls == [(0, False)]
-        monkeypatch.setattr(backend, 'advance', advance)
-        host.store.event(sid, 1, 'incident', {'incident_id': 'after-first-save-failure', 'category': 'fixture'})
-        assert backend.data['incidents'] == backend.state()['incidents'] == 2
-        assert [r[0] for r in host.store.db.execute('SELECT n FROM row_incidents WHERE sid=? ORDER BY n', (sid,))] == [0, 1]
+        monkeypatch.setattr(other_backend, 'advance', lambda event: (_ for _ in ()).throw(OSError('first save')))
+        host.store.event(other, 1, 'incident', {'incident_id': 'first-save-fails', 'category': 'fixture'})
+        assert other_backend.data['status'] == 'unreadable' and other_backend.data['incidents'] == 0
+        assert other_backend.data == other_backend.state()
+        good = str(uuid.uuid4())
+        host.store.event(good, 1, 'incident', {'incident_id': 'unaffected', 'category': 'fixture'})
+        assert SqliteRows(host.store, good).data['status'] == 'complete'
+        assert host.rows('cc-' + good)['incidents'][0]['incident_id'] == 'unaffected'
     finally:
         close(host)
 
@@ -156,20 +176,22 @@ def test_u6_cf18_backfill_task_failures_name_failed_health_without_retry(tmp_pat
                 if fault == 'first-select':
                     class FirstSelectFailure:
                         def execute(self, sql, *args):
-                            if sql.startswith('SELECT r.sid, COALESCE(MAX(e.seq),0)'):
+                            if sql.startswith('SELECT sid, body FROM row_sets'):
                                 fail()
                             return db.execute(sql, *args)
                         def __getattr__(self, name):
                             return getattr(db, name)
                     inject.setattr(host.store, 'db', FirstSelectFailure())
                 elif fault == 'constructor':
-                    inject.setattr(module, 'SqliteRows', lambda *a, **kw: fail())
+                    inject.setattr('claude_headless.rows.SqliteRows', lambda *a, **kw: fail())
                 else:
                     def page_failure(*args, **kwargs):
                         raise OSError('synthetic page error before recovery')
-                    inject.setattr(module, 'backfill_rows_page', page_failure)
-                    inject.setattr(SqliteRows, 'save', lambda *a, **kw: fail())
-                asyncio.run(host.backfill_rows())
+                    inject.setattr(RowProjector, 'project', page_failure)
+                    save = SqliteRows.save
+                    inject.setattr(SqliteRows, 'save', lambda backend: fail()
+                                   if backend.data['status'] == 'unreadable' else save(backend))
+                asyncio.run(backfill_to_idle(host))
             health = host.rows_health()
             assert raised == [fault]  # task ends; no retries or timeout
             assert health['status'] == 'failed'
@@ -177,7 +199,7 @@ def test_u6_cf18_backfill_task_failures_name_failed_health_without_retry(tmp_pat
             assert health['remaining_sessions'] == 1 and health['unreadable'] == []
             assert view(host.store, sid) == before and not host.store.db.in_transaction
             # A separately invoked clean walk clears the prior error; this is not an automatic retry.
-            asyncio.run(host.backfill_rows())
+            asyncio.run(backfill_to_idle(host))
             assert host.rows_health()['status'] == 'complete'
             assert host.rows_health()['error'] is None
         finally:
@@ -195,7 +217,7 @@ def test_backfill_rederives_writer_sessions_and_interruption_resumes_exactly(tmp
         for sid in sids:
             queue(host.store, sid, empty=True)
             backend = backfill_rows_page(host.store, sid)
-            assert backend.data['status'] == 'running' and sum(backend.data['counts'].values()) == 250
+            assert backend.data['status'] == 'running' and 1 <= sum(backend.data['counts'].values()) <= 250
             # Throw away the driver, exactly the durable interruption boundary.
             backend = drain(host.store, sid)
             assert backend.data['status'] == 'complete'
@@ -340,7 +362,7 @@ def test_backfill_yields_without_a_batch_and_streaming_queued_session_is_exactly
                 assert (await host.dispatch({'method': 'list', 'params': {}})) == []
             await real_sleep(0)
         monkeypatch.setattr(asyncio, 'sleep', yielded)
-        asyncio.run(host.backfill_rows())
+        asyncio.run(backfill_to_idle(host))
         assert len(observations) >= 3
         health = asyncio.run(host.dispatch({'method': 'health', 'params': {}}))
         assert health['row_schema'] == 1 and health['rows_backfill']['status'] == 'complete'
@@ -352,7 +374,7 @@ def test_backfill_yields_without_a_batch_and_streaming_queued_session_is_exactly
         close(host)
 
 
-def test_raw_read_failure_is_queued_named_unreadable_and_walk_continues(tmp_path):
+def test_raw_read_failure_is_persisted_unreadable_and_walk_continues(tmp_path, monkeypatch):
     host = host_at(tmp_path)
     good, bad = str(uuid.uuid4()), str(uuid.uuid4())
     try:
@@ -361,13 +383,6 @@ def test_raw_read_failure_is_queued_named_unreadable_and_walk_continues(tmp_path
         for sid in (bad, good):
             queue(host.store, sid, empty=True)
         host.store.path(bad, 1, 'stdout').unlink()  # scratch fixture only
-        with pytest.raises(ReaderError) as live_error:
-            with host.store.batch():
-                backend = SqliteRows(host.store, bad)
-                backend.data['status'] = 'complete'  # inject a failed first raw read into the live driver seam
-                backend.save()
-                host.append_rows(bad)
-        assert live_error.value.code == 502 and live_error.value.status == 'read-failure'
         assert view(host.store, bad)['rows'] == [] and view(host.store, bad)['diagnostics'] == []
         with pytest.raises(ReaderError) as error:
             idx = memory_index()
@@ -375,13 +390,27 @@ def test_raw_read_failure_is_queued_named_unreadable_and_walk_continues(tmp_path
             project_through(RowsSource(host.store), bad, RowProjector(MemoryRows(idx)))
         assert error.value.code == 502 and error.value.status == 'read-failure'
         assert not idx.rows and not idx.diagnostics and idx.cursor is None
-        asyncio.run(host.backfill_rows())
-        assert SqliteRows(host.store, bad).data['status'] == 'queued'
+        asyncio.run(backfill_to_idle(host))
+        failed = SqliteRows(host.store, bad).data
+        assert failed['status'] == 'unreadable' and failed['reason'].startswith('ReaderError: ')
+        assert type(failed['at']) is int
         assert view(host.store, bad)['rows'] == []
         assert SqliteRows(host.store, good).data['status'] == 'complete'
         assert len(view(host.store, good)['rows']) == 1
         assert host.rows_health()['unreadable'] == ['cc-' + bad]
         assert host.rows_health()['remaining_sessions'] == 1
+        close(host)
+        host = host_at(tmp_path)  # Startup/requeue must preserve the very same persisted failure.
+        assert SqliteRows(host.store, bad).data == failed
+        def forbidden(*a, **kw):
+            raise AssertionError('unreadable must never be retried')
+        monkeypatch.setattr('claude_headless.host.backfill_rows_page', forbidden)
+        asyncio.run(backfill_to_idle(host))
+        assert host.rows_health()['status'] == 'complete'
+        assert host.rows_health()['unreadable'] == ['cc-' + bad]
+        append(host, bad, assistant('raw-still-commits'))
+        assert SqliteRows(host.store, bad).data == failed
+        assert host.store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (bad,)).fetchone()[0] == 2
     finally:
         close(host)
 
@@ -442,7 +471,7 @@ def test_backfill_serves_list_state_and_send_between_pages(tmp_path, monkeypatch
                     sent.append(receipt)
                 await real_sleep(0)
             monkeypatch.setattr(asyncio, 'sleep', yielded)
-            await host.backfill_rows()
+            await backfill_to_idle(host)
             assert len(sent) == 1 and SqliteRows(host.store, session.sid).data['status'] == 'complete'
             assert len(view(host.store, session.sid)['rows']) == 530
         finally:
@@ -489,14 +518,174 @@ def test_backfill_chooses_live_sessions_before_newer_ended_logs(tmp_path, monkey
             queue(host.store, sid, empty=True)
         host.sessions[live] = object()  # ordering only; no NativeSession/process is started
         actual, real = [], module.backfill_rows_page
-        def page(store, sid, backend=None):
+        def page(store, sid, backend=None, **kwargs):
             actual.append(sid)
-            return real(store, sid, backend)
+            return real(store, sid, backend, **kwargs)
         monkeypatch.setattr(module, 'backfill_rows_page', page)
-        asyncio.run(host.backfill_rows())
+        asyncio.run(backfill_to_idle(host))
         assert actual == [live, ended]
     finally:
         close(host)
+
+
+def test_backfill_round_robins_three_sets_one_page_each_live_first(tmp_path, monkeypatch):
+    import claude_headless.host as module
+    host = host_at(tmp_path)
+    sids = [str(uuid.uuid4()) for _ in range(3)]
+    try:
+        host.store.rows_writer = None
+        with host.store.batch():
+            for sid in sids:
+                for _ in range(503):
+                    host.store.event(sid, 1, 'ignored')
+                queue(host.store, sid)
+        host.store.rows_writer = host.append_rows
+        host.sessions[sids[1]] = object()  # Live first even though its row set was not inserted first.
+        host.monotonic = lambda: 0  # Count-bound proof independent of machine speed.
+        pages, sql, real = [], [], module.backfill_rows_page
+        def page(store, sid, backend=None, **kwargs):
+            before = (backend or SqliteRows(store, sid)).data['revision']
+            result = real(store, sid, backend, **kwargs)
+            pages.append((sid, result.data['revision'] - before))
+            return result
+        monkeypatch.setattr(module, 'backfill_rows_page', page)
+        host.store.db.set_trace_callback(sql.append)
+        asyncio.run(backfill_to_idle(host))
+        host.store.db.set_trace_callback(None)
+        expected_round = [sids[1], sids[0], sids[2]]
+        assert [sid for sid, _ in pages] == expected_round * 3
+        assert [count for _, count in pages] == [250] * 6 + [3] * 3
+        inventories = [s for s in sql if s.startswith('SELECT sid, body FROM row_sets')]
+        assert len(inventories) == 1  # Not a metadata scan or event join for every page/round.
+        assert not any('JOIN events' in s or 'json_extract' in s for s in sql)
+        assert all(SqliteRows(host.store, sid).data['status'] == 'complete' for sid in sids)
+    finally:
+        close(host)
+
+
+def test_backfill_wakes_for_sets_queued_after_start_and_after_a_completed_round(tmp_path):
+    from test_claude_headless_host import until
+    async def scenario():
+        host = host_at(tmp_path)
+        task = asyncio.create_task(host.backfill_rows())
+        try:
+            await until(lambda: host.rows_backfill_status == 'complete')
+            assert not task.done()
+            for _ in range(2):
+                sid = str(uuid.uuid4())
+                host.store.rows_writer = None
+                with host.store.batch():
+                    SqliteRows(host.store, sid).save()  # A newly stale complete set while the worker sleeps.
+                    for _ in range(251):
+                        host.store.event(sid, 1, 'ignored')
+                host.store.rows_writer = host.append_rows
+                cursor = host.store.event(sid, 1, 'append-wakes-projection')
+                assert SqliteRows(host.store, sid).data['status'] == 'queued'
+                await until(lambda: host.rows_backfill_status == 'complete' and
+                            SqliteRows(host.store, sid).built_through == cursor)
+                assert SqliteRows(host.store, sid).data['revision'] == 252
+                assert not task.done() and not host.rows_backfill_wake.is_set()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            close(host)
+    asyncio.run(scenario())
+
+
+def test_backfill_elapsed_budget_stops_each_page_at_an_event_boundary(tmp_path, monkeypatch):
+    import claude_headless.host as module
+    host = host_at(tmp_path)
+    sid, clock = str(uuid.uuid4()), [0.0]
+    try:
+        host.store.rows_writer = None
+        with host.store.batch():
+            for _ in range(7):
+                host.store.event(sid, 1, 'ignored')
+            queue(host.store, sid)
+        host.store.rows_writer = host.append_rows
+        host.monotonic = lambda: clock[0]
+        project, real, pages = RowProjector.project, module.backfill_rows_page, []
+        def charged(self, *args):
+            project(self, *args)
+            clock[0] += .011
+        def page(store, sid, backend=None, **kwargs):
+            result = real(store, sid, backend, **kwargs)
+            pages.append(result.data['revision'])
+            return result
+        monkeypatch.setattr(RowProjector, 'project', charged)
+        monkeypatch.setattr(module, 'backfill_rows_page', page)
+        asyncio.run(backfill_to_idle(host))
+        assert pages == [2, 4, 6, 7]  # Check before each event, not only before the 250-event page.
+        assert SqliteRows(host.store, sid).data['status'] == 'complete'
+        assert SqliteRows(host.store, sid).data['built_through'] == 7
+    finally:
+        close(host)
+
+
+def test_backfill_failed_page_rolls_back_its_prefix_and_persists_unreadable_in_one_batch(tmp_path, monkeypatch):
+    host = host_at(tmp_path)
+    sid = str(uuid.uuid4())
+    try:
+        host.store.rows_writer = None
+        with host.store.batch():
+            for n in range(3):
+                host.store.event(sid, 1, 'incident', {'incident_id': str(n), 'category': 'fixture'})
+            queue(host.store, sid)
+        host.store.rows_writer = host.append_rows
+        project, projected, sql = RowProjector.project, [], []
+        def failed(self, event, frame):
+            projected.append(event['cursor'])
+            if len(projected) == 2:
+                raise OSError('background projection failure')
+            return project(self, event, frame)
+        monkeypatch.setattr(RowProjector, 'project', failed)
+        host.store.db.set_trace_callback(sql.append)
+        asyncio.run(backfill_to_idle(host))
+        host.store.db.set_trace_callback(None)
+        state = SqliteRows(host.store, sid).data
+        assert state['status'] == 'unreadable' and state['reason'] == 'OSError: background projection failure'
+        assert state['revision'] == state['built_through'] == state['incidents'] == 0
+        assert view(host.store, sid)['incidents'] == []
+        assert host.store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid,)).fetchone()[0] == 3
+        assert len(projected) == 2 and host.rows_health()['unreadable'] == ['cc-' + sid]
+        assert sql.count('BEGIN ') == sql.count('COMMIT') == 1
+        assert sql.count('SAVEPOINT rows_page') == sql.count('ROLLBACK TO rows_page') == 1
+        assert sql.count('RELEASE rows_page') == 1 and 'ROLLBACK' not in sql
+    finally:
+        close(host)
+
+
+def test_backfill_does_not_recreate_a_set_deleted_between_pages(tmp_path, monkeypatch):
+    import claude_headless.host as module
+    from test_claude_headless_host import until
+    async def scenario():
+        host = host_at(tmp_path)
+        sid = str(uuid.uuid4())
+        host.store.rows_writer = None
+        with host.store.batch():
+            for _ in range(530):
+                host.store.event(sid, 1, 'ignored')
+            queue(host.store, sid)
+        first_page, real = asyncio.Event(), module.backfill_rows_page
+        def page(*args, **kwargs):
+            result = real(*args, **kwargs)
+            first_page.set()
+            return result
+        monkeypatch.setattr(module, 'backfill_rows_page', page)
+        task = asyncio.create_task(host.backfill_rows())
+        try:
+            await first_page.wait()
+            assert not host.store.depth and not host.store.db.in_transaction
+            with host.store.batch():
+                host.store.db.execute('DELETE FROM row_sets WHERE sid=?', (sid,))
+            await until(lambda: host.rows_backfill_status == 'complete')
+            assert SqliteRows(host.store, sid).state() is None
+            assert host.store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid,)).fetchone()[0] == 530
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            close(host)
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('residency', ['live', 'evicted', 'ended'])
@@ -573,8 +762,8 @@ def test_host_wide_event_gets_no_row_set_and_a_stale_one_is_never_walked(tmp_pat
         walked = []
         real_page = backfill_rows_page
         monkeypatch.setattr('claude_headless.host.backfill_rows_page',
-                            lambda store, s, backend=None: walked.append(s) or real_page(store, s, backend))
-        asyncio.run(host.backfill_rows())
+                            lambda store, s, backend=None, **kw: walked.append(s) or real_page(store, s, backend, **kw))
+        asyncio.run(backfill_to_idle(host))
         assert '' not in walked
         assert host.rows_health()['status'] == 'complete'
         assert host.rows_health()['remaining_sessions'] == 0

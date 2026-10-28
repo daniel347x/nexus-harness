@@ -78,6 +78,117 @@ async def send(client, row, text, mid=None, original=None):
     return mid, result
 
 
+@pytest.mark.parametrize('backlog', [249, 250, 2500])
+def test_append_stale_complete_projects_only_one_page_or_queues_raw(tmp_path, monkeypatch, backlog):
+    import claude_headless.host as module
+    from claude_headless.rows import SqliteRows
+    host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
+    sid = str(uuid.uuid4())
+    try:
+        host.store.rows_writer = None  # Old-writer/restored complete set, with no derived prefix.
+        with host.store.batch():
+            SqliteRows(host.store, sid).save()
+            for _ in range(backlog):
+                host.store.event(sid, 1, 'ignored')
+        host.store.rows_writer = host.append_rows
+        host.rows_backfill_wake.clear()
+        calls, sql = [], []
+        real = module.project_through
+        def bounded(*args, **kwargs):
+            assert kwargs.get('limit') == 250  # No unbounded replay remains reachable from an append.
+            calls.append(kwargs)
+            return real(*args, **kwargs)
+        monkeypatch.setattr(module, 'project_through', bounded)
+        host.store.db.set_trace_callback(sql.append)
+        cursor = host.store.event(sid, 1, 'appended-raw-evidence')
+        host.store.db.set_trace_callback(None)
+        state = SqliteRows(host.store, sid).data
+        assert not host.store.db.in_transaction and not host.store.depth
+        assert host.store.replay(cursor=host.store.cursor(backlog), sid=sid)['events'][0]['cursor'] == cursor
+        assert any('SELECT seq FROM events WHERE sid=' in s and 'LIMIT 251' in s for s in sql)
+        assert not any('COUNT(' in s.upper() for s in sql)
+        plan = ' '.join(str(tuple(row)) for row in host.store.db.execute(
+            'EXPLAIN QUERY PLAN SELECT seq FROM events WHERE sid=? AND seq>? ORDER BY seq LIMIT 251', (sid, 0)))
+        assert 'SEARCH' in plan and 'events_by_session' in plan
+        if backlog < 250:
+            assert state['status'] == 'complete' and state['built_through'] == backlog + 1
+            assert len(calls) == 1 and not host.rows_backfill_wake.is_set()
+        else:
+            assert state['status'] == 'queued' and state['built_through'] == 0
+            assert calls == [] and host.rows_backfill_wake.is_set()
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
+
+
+def test_append_page_admission_counts_session_entries_not_global_seq(tmp_path):
+    from claude_headless.rows import SqliteRows
+    host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
+    sid, other = str(uuid.uuid4()), str(uuid.uuid4())
+    try:
+        first = host.store.event(sid, 1, 'ignored')
+        host.store.rows_writer = None
+        with host.store.batch():
+            for _ in range(1000):
+                host.store.event(other, 1, 'ignored')
+        host.store.rows_writer = host.append_rows
+        cursor = host.store.event(sid, 1, 'ignored')
+        backend = SqliteRows(host.store, sid)
+        assert int(cursor.rsplit(':', 1)[1]) - int(first.rsplit(':', 1)[1]) > 250
+        assert backend.data['status'] == 'complete' and backend.built_through == cursor
+        assert backend.data['revision'] == 2
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
+
+
+@pytest.mark.parametrize('failure', ['rollback', 'mark'])
+def test_append_projection_storage_failure_still_rolls_back_the_whole_read(tmp_path, monkeypatch, failure):
+    from types import SimpleNamespace
+    from claude_headless.rows import SqliteRows
+    host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
+    sid = str(uuid.uuid4())
+    backend = SqliteRows(host.store, sid)
+    try:
+        with host.store.batch():
+            backend.save()
+        host.sessions[sid] = SimpleNamespace(rows=backend)
+        before = dict(backend.data)
+        def failed_advance(event):
+            raise OSError('projection failed before its first save')
+        monkeypatch.setattr(backend, 'advance', failed_advance)
+        db = host.store.db
+        if failure == 'rollback':
+            class RollbackFailure:
+                def execute(self, sql, *args):
+                    if sql == 'ROLLBACK TO rows_append':
+                        raise OSError('storage rollback failure')
+                    return db.execute(sql, *args)
+                def __getattr__(self, name):
+                    return getattr(db, name)
+            monkeypatch.setattr(host.store, 'db', RollbackFailure())
+        else:
+            save = backend.save
+            def failed_mark():
+                if backend.data['status'] == 'unreadable':
+                    raise OSError('storage mark failure')
+                return save()
+            monkeypatch.setattr(backend, 'save', failed_mark)
+        with pytest.raises(OSError, match='storage ' + failure + ' failure'):
+            with host.store.batch():
+                host.store.put('sessions', sid, {'must': 'roll back too'})
+                host.store.event(sid, 1, 'incident', {'incident_id': 'failed', 'category': 'fixture'})
+        assert host.store.get('sessions', sid) is None
+        assert db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid,)).fetchone()[0] == 0
+        assert db.execute('SELECT COUNT(*) FROM row_incidents WHERE sid=?', (sid,)).fetchone()[0] == 0
+        backend.sync()
+        assert backend.data == before == backend.state()
+        assert not db.in_transaction and not host.store.depth
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
+
+
 def test_two_turns_idempotent_exact_original_and_lifecycle(tmp_path):
     async def scenario():
         host, serving, client, row, session = await setup(tmp_path)
