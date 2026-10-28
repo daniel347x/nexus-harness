@@ -216,7 +216,7 @@ class InspectorLaneTests(unittest.TestCase):
                 record(2, 1, content=[{'type': 'tool_result', 'tool_use_id': 'call',
                     'content': 'result'}], sourceToolAssistantUUID=uid(1))]
         path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
-        self.history = ClaudeReader([{'id': 'test', 'root': scratch.name}])
+        self.history = ClaudeReader([{'id': 'test', 'root': scratch.name, 'native': True}])
         row = self.history.sessions()['sessions'][0]
         page = self.history.events(sessionRef=row['sessionRef'], scopeRef=row['scopes'][0]['scopeRef'])
         host = seeded(SlowClock(), rows=1, per_call=0)
