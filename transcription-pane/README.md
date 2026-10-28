@@ -333,7 +333,7 @@ health reply; Everything live also makes this optional health read, while the fa
 stays list-only. There is no new browser poll, control/history lock, setting, dialog or work gate.
 An older host/server without load simply shows no caption. Host and pane activate independently:
 a guarded host restart, then the guarded pane-server restart and a desktop/phone page reload.
-It is page-local (no URL/storage preference); reloading returns to 7 days. A **☆/★** on every
+The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. A **☆/★** on every
 row and program header keeps that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
 In the every-session live view, a **program header's ★** also puts it in **Favorite programs**,
