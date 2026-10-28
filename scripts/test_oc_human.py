@@ -51,7 +51,7 @@ class Shape(unittest.TestCase):
         self.assertEqual(human.parcel(UUID), {
             "kind": "lightning_rod", "root_uuid": UUID,
             "match_scope": "name",
-            "lightning": {"mode": "render_tags", "tags": ["prog-human", "fog-dan"], "postfix_policy": "slice"},
+            "lightning": {"mode": "render_tags", "match_scope": "name", "tags": ["prog-human", "fog-dan"], "postfix_policy": "slice"},
             "sort_by": "modified", "sort_direction": "asc",
         })
 

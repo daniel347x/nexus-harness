@@ -94,7 +94,7 @@ def parcel(root: str) -> dict:
     return {
         "kind": "lightning_rod", "root_uuid": root,
         "match_scope": "name",
-        "lightning": {"mode": "render_tags", "tags": list(TAGS), "postfix_policy": "slice"},
+        "lightning": {"mode": "render_tags", "match_scope": "name", "tags": list(TAGS), "postfix_policy": "slice"},
         "sort_by": "modified", "sort_direction": "asc",
     }
 
