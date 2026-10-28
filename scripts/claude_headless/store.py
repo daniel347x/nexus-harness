@@ -149,6 +149,7 @@ class RowSetCounters:
 # ]
 class Store:
     def __init__(self, root):
+        opened_at = time.monotonic()
         self.root = private_dir(root)
         self.db = sqlite3.connect(self.root / 'host.sqlite3')
         (self.root / 'host.sqlite3').chmod(0o600)
@@ -232,8 +233,12 @@ class Store:
         # the first cached_sessions() (the host's, at open) and changed only when a record write commits. None = not
         # filled yet, or dropped by a failed write or a rollback (the next read decodes the table again).
         self.session_cache = None
+        migrate_at = time.monotonic()
         self.migrate(indexing)
+        migrate_ms = (time.monotonic() - migrate_at) * 1000
         self.row_counters()  # one committed metadata/pending-range recount after startup requeue
+        self.startup_timings = {'store_open_ms': round((time.monotonic() - opened_at) * 1000 - migrate_ms, 3),
+                                'migrate_ms': round(migrate_ms, 3)}
 
     def row_counters(self):
         """The committed row-health projection, filled at open or after a failed cache update."""

@@ -30,6 +30,8 @@ SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
 ROW_SLICE_MS = 20
 ROW_COMMIT_HEADROOM_MS = 10  # FULL-sync commits/checkpoints are part of the measured page, not free work.
 ROW_YIELD_TURNS = 8  # Let socket accept/read/dispatch/write finish before another projection slice.
+LOOP_LAG_TICK_SECONDS = 1
+LOOP_LAG_WINDOW_SECONDS = 60
 KNOWN_TYPES = {'user', 'assistant', 'result', 'system', 'stream_event', 'control_request',
                'control_response', 'control_cancel_request', 'command_lifecycle',
                'rate_limit_event', 'tool_progress', 'tool_use_summary', 'auth_status'}
@@ -1716,7 +1718,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open the one Store, reconstruct independent fresh record copies in per-record transactions, mark failures only after their rollback, then reconcile exact frozen retirements; socket binding remains after reconstruction.,
+    #   comment=Time the one Store's open/migrate and per-record reconstruction, expose this start's committed stream-end seeds, then reconcile frozen retirements; initialize cheap loop/debt health without binding early or changing reconstruction failures.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -1741,8 +1743,13 @@ class Host:
         self.ready_probe, self.ready_task = ready_probe, None
         self.start_receipt = None
         self.start_receipt_error = None
+        self.startup = {'store_open_ms': None, 'migrate_ms': None, 'reconstruct_ms': None,
+                        'bound_at': None, 'stream_ends_seeded': 0}
+        self.loop_lag_samples = deque()
+        self.loop_lag_task = None
         self.publish_start_receipt('initializing')  # BEFORE Store open/reconstruction, never an early endpoint
         self.store = Store(self.root)
+        self.startup.update(self.store.startup_timings)
         self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
         self.rows_backfill_wake = asyncio.Event()
@@ -1776,21 +1783,28 @@ class Host:
         # plus PID/start witness survives host death. Uncertain claims NEVER replay.
         # reconstruct owns one batch per record. Its failure has already rolled back before the
         # separate reconstruction_failed marker; the next record never shares that transaction.
+        stream_ends_before = self.store.db.execute('SELECT COUNT(*) FROM stream_ends').fetchone()[0]
+        reconstruct_at = time.monotonic()
         for _, stored, text in self.store.cached_sessions():
             record = self.store.fresh(stored, text)  # never mutate the committed record cache before commit
             try:
                 self.reconstruct(record)
             except Exception as error:
                 self.reconstruction_failed(record, error)
+        self.startup['reconstruct_ms'] = round((time.monotonic() - reconstruct_at) * 1000, 3)
+        self.startup['stream_ends_seeded'] = self.store.db.execute(
+            'SELECT COUNT(*) FROM stream_ends').fetchone()[0] - stream_ends_before
         self.observations.recover_frozen_retirements()
 
     def publish_start_receipt(self, phase):
-        """Optional ownership diagnostics; a failed update never kills a usable host."""
+        """Optional ownership diagnostics; load's bound time is this receipt's exact observation."""
         from .host_start import write_start_receipt
         try:
             self.start_receipt = write_start_receipt(self.root, self.socket_path,
                 operation_id=self.start_operation, start_token=self.start_token, phase=phase,
                 account=(self.start_receipt or {}).get('account'))
+            if phase == 'bound':
+                self.startup['bound_at'] = self.start_receipt['observed_at']
             self.start_receipt_error = None
         except Exception as error:
             self.start_receipt_error = type(error).__name__
@@ -2089,6 +2103,50 @@ class Host:
                 'remaining_sessions': counters.remaining_sessions,
                 'built_through': dict(counters.built_through),
                 'unreadable': list(counters.unreadable)}
+
+    # @beacon[
+    #   id=opc@Host.measure_loop_lag,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Serve-owned one-second ticker records wake-up lateness over the last 60 seconds; reschedule from each observed wake rather than busy-looping missed ticks, with no control, restart or recovery action.,
+    # ]
+    async def measure_loop_lag(self):
+        """Observe the loop only; a delayed wake never authorizes an action or a work limit."""
+        due = self.monotonic() + LOOP_LAG_TICK_SECONDS
+        while True:
+            await asyncio.sleep(max(0, due - self.monotonic()))
+            observed = self.monotonic()
+            self.loop_lag_samples.append((observed, max(0, observed - due) * 1000))
+            while self.loop_lag_samples and self.loop_lag_samples[0][0] < observed - LOOP_LAG_WINDOW_SECONDS:
+                self.loop_lag_samples.popleft()
+            due = observed + LOOP_LAG_TICK_SECONDS
+
+    # @beacon[
+    #   id=opc@Host.load_health,
+    #   slice_labels=opc-basic,opc-rows,
+    #   kind=ast,
+    #   comment=Additive cheap load facts: committed queued/running set and exact event debt, 60-second ticker lag maximum, this start's timings/seed count and existing bound-receipt instant, plus WAL stat and available filesystem bytes; unreadable sets are not perpetual catch-up debt.,
+    # ]
+    def load_health(self):
+        """Small counters and filesystem facts; unknown stat failures stay unknown, never gate health."""
+        now = self.monotonic()
+        while self.loop_lag_samples and self.loop_lag_samples[0][0] < now - LOOP_LAG_WINDOW_SECONDS:
+            self.loop_lag_samples.popleft()
+        counters = self.store.row_counters()
+        try:
+            wal_bytes = (self.root / 'host.sqlite3-wal').stat().st_size
+        except FileNotFoundError:
+            wal_bytes = 0
+        except OSError:
+            wal_bytes = None
+        try:
+            volume = os.statvfs(self.root)
+            free_bytes = volume.f_bavail * volume.f_frsize
+        except OSError:
+            free_bytes = None
+        return {'loop_lag_ms_max_60s': round(max((lag for _, lag in self.loop_lag_samples), default=0), 3),
+                'rows_behind_sets': counters.behind_sets, 'rows_behind_events': counters.behind_events,
+                'startup': dict(self.startup), 'wal_bytes': wal_bytes, 'free_bytes': free_bytes}
 
     def row_state(self, execution_id):
         sid = native_id(execution_id)
@@ -3229,7 +3287,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One local verb branch per capability; health advertises forget and its six in-memory progress fields (no deletion row counts), while state/list keep answering committed tombstones from the ordinary store and record cache.,
+    #   comment=One local verb branch per capability; health preserves its existing fields and row watermarks while adding cheap committed debt, loop lag, startup and disk facts; state/list and every control remain independent of those observations.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
@@ -3252,6 +3310,7 @@ class Host:
                     'forget': self.forget_health(),
                     'five_hour_recovery_check': 1,
                     'row_schema': 1, 'rows_backfill': self.rows_health(),
+                    'load': self.load_health(),
                     # `list` answers the last two weeks plus anything live or busy unless `all`/`window_days`.
                     'list_window_days': LIST_WINDOW_DAYS,
                     # Open escalations go on a Send's receipt for every role, never a refusal (oc_* scripts
@@ -3510,7 +3569,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=After reconstruction bind the private socket, resume background forget, publish bound and start ordinary-endpoint readiness beside supervision/backfill; shutdown cancels and gathers readiness and forget without waiting for deletion, retaining unfinished lifecycle and forget markers.,
+    #   comment=After reconstruction bind the private socket, resume forget and publish the one bound receipt, then own readiness, supervision, backfill and the one-second lag ticker; shutdown cancels and gathers each without waiting for deletion or using load as a gate.,
     # ]
     async def serve(self):
         private_dir(self.socket_path.parent)
@@ -3534,6 +3593,7 @@ class Host:
         self.ready_task = asyncio.create_task(self.finalize_start_ready())
         self.supervisor_task = asyncio.create_task(self.supervisor.run())
         self.rows_backfill_task = asyncio.create_task(self.backfill_rows())
+        self.loop_lag_task = asyncio.create_task(self.measure_loop_lag())
         try:
             async with self.server:
                 await self.server.serve_forever()
@@ -3545,6 +3605,8 @@ class Host:
             await asyncio.gather(self.ready_task, return_exceptions=True)
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
+            self.loop_lag_task.cancel()
+            await asyncio.gather(self.loop_lag_task, return_exceptions=True)
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.
             alarm_tasks = [task for task in self.supervisor.quota_wake.tasks.values() if not task.done()]
             for task in alarm_tasks:

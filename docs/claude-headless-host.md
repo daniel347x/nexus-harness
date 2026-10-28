@@ -829,6 +829,21 @@ Both dumps must use the same copy; they contain private previews and belong unde
 The rows source loads stored structure, parts, diagnostics and agent attribution through the same pane
 wire/body renderers, without replaying the projector. It refuses absent/building/behind row sets.
 
+Health also adds `load:{loop_lag_ms_max_60s,rows_behind_sets,rows_behind_events,startup,wal_bytes,free_bytes}`.
+`rows_behind_sets` counts queued/running sets only, never unreadable sets; `rows_behind_events` is the
+exact number of their session events after each set's watermark. It counts indexed per-session suffixes
+once at open, then updates over newly appended or projected ranges and bounded forget deletions, never
+subtracting global sequence numbers or recounting history on each health call/backfill page.
+The serve-owned 1-second ticker measures how late each wake fires; the lag field is the maximum over
+the last 60 seconds (zero before a sample). It observes only, never kills, restarts or gates work.
+`startup` carries this process's exclusive `store_open_ms`, `migrate_ms`, `reconstruct_ms`, and
+`stream_ends_seeded` (committed new stream-end entries in reconstruction: zero on an ordinary start).
+`bound_at` is exactly the existing bound start receipt's `observed_at`, in epoch seconds; a later ready
+receipt does not replace that instant. These are phase timings, not a claim that they sum to all launch
+overhead. The first start after the stream-end schema/older writer may seed it once; later starts do not.
+WAL size comes from a file stat (zero if absent), free bytes from the root filesystem's available blocks;
+an unavailable filesystem stat is null, never a new health failure. Older consumers ignore the new block.
+
 U04 extends `NativeSession.project/control`, `Host.dispatch/launch`, Store projections and one
 `Supervisor`; existing raw/result/control evidence and same-UUID locks remain authoritative.
 Results retain input UUID(s), origin, result_index, text/errors/denials, generation and raw cursor.
