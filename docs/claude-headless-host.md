@@ -699,8 +699,13 @@ result's summary), written once and never
 part of the session record. An ended session leaves memory once its exit is journaled (owner gone, no
 durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_receipt`, `release_input`,
 `resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. The
-`events_by_session` index lets startup's per-session gap check (and per-session replay/incidents) read
-only that session's events. The first start of this version builds it and moves old records' result
+`events_by_session` index lets per-session replay/incidents and a missing stream-end seed read
+only that session's events. `stream_ends(sid,generation,stream,end)` is a rowid table, forgotten with
+the other per-session tables. Each offset-bearing event advances its nondecreasing end in that event's
+transaction. A small `meta.stream_ends_through` event watermark detects a pre-U4.1 writer: a later event
+head invalidates only these derived ends, so the next gap check seeds them again rather than inventing
+a gap over already indexed bytes. A lowered head after forget does not invalidate other sessions' ends.
+The first start of this version builds the session index and moves old records' result
 copies into rows (fresh-copy timings below), journaled in `meta` and `service.log`.
 
 ### Durable conversation rows (prepared; operator activation remains gated)
@@ -744,7 +749,12 @@ The `(sid,ordinal)` index bounds the read to that window, rather than replaying 
 
 On first open, migration registers `row_schema:1`, seeds queued sets using the session-events index,
 and journals `migration_rows` plus one service-log line; it does not build rows on the startup path.
-Startup requeues a complete set left behind its log by an older host, without changing epoch or positions.
+Startup inventories `sessions` plus `row_sets`, excluding sid `''`, and seeks `MAX(seq)` once per known
+conversation instead of grouping every event. Tombstones and conversations without events seed nothing.
+It requeues a complete set left behind its log by an older host, without changing epoch or positions.
+Unparseable or unusable row-set metadata becomes that set's persisted `unreadable` status with a short
+reason and timestamp in the detecting batch, using the full empty metadata shape. Raw events and stored
+row witnesses are retained. Requeue never turns `unreadable` back into `queued`.
 `Host.backfill_rows` starts after the supervisor: live sessions first, then newest logs, at most 250
 events per transaction, with an await **between** pages so list/state/Send keep running. The page that
 reaches the log tail marks complete in the same transaction. Interruption resumes at built_through.

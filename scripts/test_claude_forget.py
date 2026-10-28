@@ -19,7 +19,7 @@ from test_claude_headless_host import auth, builder, until
 
 
 TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', 'recoveries', 'results',
-          'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets')
+          'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets', 'stream_ends')
 ROW_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 
 
@@ -50,11 +50,13 @@ def seed(store, sid, count=1):
     """At least one row in each table, including the tables that no current fixture event fills."""
     with store.batch():
         for table in TABLES:
-            if table == 'row_sets':
+            if table == 'events':
+                store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=7)
+                continue
+            if table in ('row_sets', 'stream_ends'):
+                # Store.event already seeded its exact stream end and writer watermark.
                 continue
             columns = [row['name'] for row in store.db.execute(f'PRAGMA table_info({table})')]
-            if table == 'events':
-                columns.remove('seq')  # SQLite allocates globally unique event cursors
             for n in range(count if table == 'row_diagnostics' else 1):
                 body = {'execution_id': 'cc-' + sid, 'recovery_id': 'fixture', 'status': 'completed',
                         'message_uuid': 'fixture', 'completed': True, 'fixture': n}
@@ -80,7 +82,7 @@ async def call(host, method, **params):
     return await host.dispatch({'method': method, 'params': params})
 
 
-def test_forget_thirteen_tables_files_cache_and_every_list_mode(tmp_path, monkeypatch):
+def test_forget_per_sid_tables_files_cache_and_every_list_mode(tmp_path, monkeypatch):
     async def scenario():
         with offline_host(tmp_path) as host:
             record, other = ended(host), ended(host)
@@ -271,7 +273,7 @@ def test_forget_delete_plans_use_rowid_not_a_whole_composite_sid_range(tmp_path)
         for table in TABLES:
             store.forget_batch(table, '', 64)
         deletes = [sql for sql in trace if sql.startswith('DELETE')]
-        assert len(deletes) == 13
+        assert len(deletes) == len(TABLES)
         for sql in deletes:
             assert "WHERE sid='' LIMIT" in sql  # every statement names even the empty sid by equality
             plan = [row[3] for row in store.db.execute('EXPLAIN QUERY PLAN ' + sql)]

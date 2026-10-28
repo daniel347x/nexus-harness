@@ -478,3 +478,84 @@ def test_compare_detects_fields_and_activity_without_printing_private_values(cap
     assert 'PRIVATE_VALUE_MUST_NOT_PRINT' not in output
     assert 'MISMATCH ' + SID + '/main/rows/0/status' in output
     assert 'MISMATCH ' + SID + '/main/activityPages/0/subagentActivity/0/after' in output
+
+
+def test_requeue_seeks_known_sids_and_never_seeds_tombstones_empty_logs_or_host_events(tmp_path):
+    store = Store(tmp_path / 'state')
+    try:
+        for sid in ('known', 'no-events', 'archived'):
+            store.put('sessions', sid, {'native_uuid': sid, **({'archived': {'by': 'forget'}} if sid == 'archived' else {})})
+        for sid in ('known', 'archived', 'set-only', 'events-only', ''):
+            store.event(sid, 1, 'fixture')
+        with store.batch():
+            backend = SqliteRows(store, 'set-only')
+            epoch = backend.data['epoch']
+            backend.data['status'] = 'running'
+            backend.save()
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        with store.batch():
+            assert SqliteRows.requeue(store) == 2
+        states = {sid: json.loads(body) for sid, body in store.db.execute('SELECT sid,body FROM row_sets')}
+        assert set(states) == {'known', 'set-only'}
+        assert all(state['status'] == 'queued' for state in states.values())
+        assert states['set-only']['epoch'] == epoch
+        reads = [sql for sql in trace if 'FROM events' in sql]
+        assert reads and all('WHERE sid=' in sql and 'GROUP BY' not in sql for sql in reads)
+        for sql in reads:
+            plan = ' '.join(row[3] for row in store.db.execute('EXPLAIN QUERY PLAN ' + sql))
+            assert 'SEARCH events USING COVERING INDEX events_by_session (sid=?)' in plan, plan
+        with store.batch():
+            assert SqliteRows.requeue(store, 'no-events') == 0
+            assert SqliteRows.requeue(store, 'archived') == 0
+            assert SqliteRows.requeue(store, '') == 0
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('body', ['{not-json', 'null', '[]', '{}',
+    json.dumps({**SqliteRows.empty(), 'built_through': 'bad'}),
+    json.dumps({key: value for key, value in SqliteRows.empty().items() if key != 'counts'}),
+    json.dumps({**SqliteRows.empty(), 'counts': []}),
+    json.dumps({**SqliteRows.empty(), 'agent_tasks': [None]})])
+def test_requeue_isolates_unusable_row_sets_as_durable_unreadable(tmp_path, body):
+    root = tmp_path / 'state'
+    store = Store(root)
+    for sid in ('bad', 'good'):
+        store.put('sessions', sid, {'native_uuid': sid})
+        store.event(sid, 1, 'fixture')
+    store.db.execute('INSERT INTO row_sets VALUES (?,?)', ('bad', body))
+    store.db.commit()
+    store.db.close()
+    store = Store(root)  # startup migration, not a caller that first repairs the malformed body
+    try:
+        bad = SqliteRows(store, 'bad').state()
+        assert bad['status'] == 'unreadable' and bad['reason'] and isinstance(bad['at'], (int, float))
+        assert SqliteRows.empty().keys() <= bad.keys() and bad['counts'] == {} and bad['built_through'] == 0
+        assert SqliteRows(store, 'good').state()['status'] == 'queued'
+        with store.batch():
+            assert SqliteRows.requeue(store, 'bad') == 0
+        assert SqliteRows(store, 'bad').state() == bad  # never silently retry or replace its epoch
+        assert store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 2
+        store.db.close()
+        store = Store(root)
+        assert SqliteRows(store, 'bad').state() == bad
+    finally:
+        store.db.close()
+
+
+def test_requeue_unreadable_detection_shares_its_callers_batch(tmp_path):
+    store = Store(tmp_path / 'state')
+    try:
+        store.put('sessions', 's', {'native_uuid': 's'})
+        store.event('s', 1, 'fixture')
+        store.db.execute('INSERT INTO row_sets VALUES (?,?)', ('s', '{broken'))
+        store.db.commit()
+        with pytest.raises(RuntimeError, match='rollback'):
+            with store.batch():
+                SqliteRows.requeue(store, 's')
+                assert SqliteRows(store, 's').state()['status'] == 'unreadable'
+                raise RuntimeError('rollback')
+        assert store.db.execute('SELECT body FROM row_sets WHERE sid=?', ('s',)).fetchone()[0] == '{broken'
+    finally:
+        store.db.close()
