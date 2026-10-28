@@ -813,7 +813,10 @@ built_through,unreadable}`. Backfill status is idle/running/complete/failed; a t
 its exception class and message (cropped to 200 characters) in error, otherwise null. Complete means
 no queued/running set remains, not that unreadable sessions were silently accepted or the task ended.
 remaining_sessions includes those not complete;
-built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. The pane reads
+built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. These answers
+come from in-memory counters/maps filled once after startup requeue and updated only after an outer
+`Store.batch` commits, including row-set replacements and forget/junk deletions. A rolled-back batch
+never publishes its changes; health does not decode every row-set body on every call. The pane reads
 complete rows first, cold-opening at the newest page; missing/building/unreadable rows or an older host
 use the same full forward replay from event zero. That fallback retains its two-second budget and
 continuations, 32-index LRU and aggregate summary-byte eviction, but no per-conversation refusing bound.

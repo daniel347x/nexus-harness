@@ -48,7 +48,7 @@ def _row_json(value):
 #   id=opc@SqliteRows,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Durable RowBackend on the host connection and current batch: indexed keys, stable scope positions, raw witnesses and watermark; reload after rollback or ownership change, with one persisted unreadable status/reason/time for projection failures or unusable startup metadata.,
+#   comment=Durable RowBackend on the host connection and current batch: indexed keys, stable positions, raw witnesses and watermark; saves touch committed row-health counters, reload undoes rollback or ownership changes, and one persisted unreadable status/reason/time names projection failures or unusable startup metadata.,
 # ]
 class SqliteRows:
     def __init__(self, store, sid):
@@ -91,6 +91,8 @@ class SqliteRows:
         self.data.update(agent_tasks=list(self.agent_tasks.items()), child_tasks=list(self.child_tasks.items()),
                          agent_info=list(self.agent_info.items()))
         self.store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)', (self.sid, _row_json(self.data)))
+        if self.sid:
+            self.store.rows_changed.add(self.sid)
         self.cache_tag = self.tag(self.data)
 
     def mark_unreadable(self, error):
@@ -316,7 +318,7 @@ class SqliteRows:
     #   id=opc@SqliteRows.requeue,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Seed/requeue the sessions-union-row_sets inventory with one indexed event head per sid; no empty-sid, tombstone or eventless seed, and unusable metadata (decoder depth failures included) becomes that set's persisted unreadable fact in the caller's batch.,
+    #   comment=Seed/requeue known sessions with one indexed event head per sid; no empty-sid, tombstone or eventless seed, unusable metadata becomes that set's persisted unreadable fact, and every replacement touches row-health counters for publication at the caller's commit.,
     # ]
     @classmethod
     def requeue(cls, store, sid=None):
@@ -356,6 +358,7 @@ class SqliteRows:
                     data = cls.empty('unreadable')
                     data.update(reason='invalid row-set metadata', at=time.time())
                     store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)', (found_sid, _row_json(data)))
+                    store.rows_changed.add(found_sid)
                     continue
                 if data['status'] == 'unreadable':
                     continue
@@ -372,6 +375,7 @@ class SqliteRows:
                 data = data if data is not None else cls.empty()
                 data['status'] = 'queued'
                 store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)', (found_sid, _row_json(data)))
+                store.rows_changed.add(found_sid)
                 changed += 1
         return changed
 

@@ -2075,14 +2075,20 @@ class Host:
         finally:
             gc.unfreeze()
 
+    # @beacon[
+    #   id=opc@Host.rows_health,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=The existing five-key rows-health answer from committed in-memory counters and maps, never decoding row-set bodies per call; unreadable stays in remaining_sessions and its own list, while complete still means no queued worker debt.,
+    # ]
     def rows_health(self):
-        """Report durable progress and unreadable sets; complete means no queued work, not task termination."""
-        states = [(sid, json.loads(body)) for sid, body in self.store.db.execute("SELECT sid, body FROM row_sets WHERE sid!=''")]
+        """Report committed progress without row-set reads; unreadable still counts as not complete."""
+        counters = self.store.row_counters()
         return {'status': self.rows_backfill_status,
                 'error': getattr(self, 'rows_backfill_error', None),
-                'remaining_sessions': sum(body['status'] != 'complete' for _, body in states),
-                'built_through': {'cc-' + sid: body['built_through'] for sid, body in states},
-                'unreadable': ['cc-' + sid for sid, body in states if body['status'] == 'unreadable']}
+                'remaining_sessions': counters.remaining_sessions,
+                'built_through': dict(counters.built_through),
+                'unreadable': list(counters.unreadable)}
 
     def row_state(self, execution_id):
         sid = native_id(execution_id)
