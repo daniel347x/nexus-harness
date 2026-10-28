@@ -2950,6 +2950,21 @@ API transport, isolated Chrome profiles, never production 9911):
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
+
+**New Manager / ↳ acceptance also needs the real pane.** The fixture suites substitute small catalogs;
+the desktop OpenCode fixture even places the frame's form in the editor document. Their green receipts
+do not prove real catalog requests, production startup/script loading or the actual sessions-frame wiring.
+After integration, run the read-only cold-page gate (Windows Node + isolated headless Chrome; WSL paths
+passed to Windows Node must use `E:/…`). From the checkout, in Windows:
+
+    node transcription-pane/tests/run_manager_choices_live.cjs http://127.0.0.1:9911 E:/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/receipts/manager-choices-live
+
+It opens `/` and `/m`, opens ↳ first with Native Claude, chooses OpenCode · manager-gpt ·
+`openai/gpt-6.1-sol-fast` · xhigh, then checks New Manager has the identical populated choices and
+switches back to Claude. It never presses Send/Start/Launch, selects a conversation or permits any
+non-GET/HEAD request. `live.json` retains every option/value, console/exception, failed request and
+choice-ready latency; PNGs show both boxes. A green fake-server run is not a substitute. A real
+launch, first reply and working tools still need Dan's deliberate live click.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
 covers user/assistant tables/lists/code, malicious HTML/links, plain streaming to
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout,

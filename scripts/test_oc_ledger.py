@@ -148,6 +148,11 @@ class ReadWorkflowy:
         pass
 
     async def call(self, family, verb, params):
+        if (family, verb) == ("node", "scry"):
+            handle = params["root_handle"]
+            self.calls.append(("cached_note", handle))
+            return json.dumps({"success": True, "root": {"id": handle, "name": f"[ap:LEDG{handle[:2].upper()}] Ledger #prog-ledger",
+                                                         "note": self.notes[handle]}})
         self.calls.append((family, verb))
         assert (family, verb) == ("lightning_rod", "render_tags")
         return self.RENDER
@@ -166,7 +171,7 @@ def test_default_cli_view_heading_counts_group_lines_and_the_old_call_budget(mon
                      "- BR-01, BR-02 · curated · M · d · hold · until N08 · group=N08\n")
     wf = ReadWorkflowy({"aaaaaaaa": grouped, "bbbbbbbb": ledger({1: "forgotten"}, "- BR-01 · curated · M · d · "
                                                                                     "forgotten · x\n")})
-    monkeypatch.setattr(S, "Workflowy", lambda: wf)
+    monkeypatch.setattr(S, "WorkflowyHTTP", lambda: wf)
     assert asyncio.run(S.cmd_ledgers(argparse.Namespace(root="adee3c89"),
                                      argparse.Namespace(program=None, full=False))) == 0
     text = capsys.readouterr().out
@@ -174,7 +179,7 @@ def test_default_cli_view_heading_counts_group_lines_and_the_old_call_budget(mon
     assert "## Ledger [ap:LEDGAA] · program [ap:PROGAA] (Program A) · 2 held · 1 needs a fate\n" \
            "- N08 · 2 held · 1 closed\n- BR-03 · HARDENING · summary 3 · needs fate · open\n\n" in text
     assert "Ledger [ap:LEDGBB] · program [ap:PROGBB] (Program B): nothing to curate\n\n" in text
-    assert wf.calls == [("lightning_rod", "render_tags"), ("read_note", "aaaaaaaa"), ("read_note", "bbbbbbbb")]
+    assert wf.calls == [("lightning_rod", "render_tags"), ("cached_note", "aaaaaaaa"), ("cached_note", "bbbbbbbb")]
     assert len(text.encode()) < 1000
 
 
@@ -280,12 +285,13 @@ class WriteWorkflowy:
     """Program root [ap:PROG01] with one Ledger child; records every call; capture and append replies settable."""
 
     def __init__(self, note, kids=None, capture=None, append=None, root="[ap:PROG01] 🧪 Test program #prog-root"):
-        self.note, self.calls, self.root = note, [], root
+        self.note, self.calls, self.root, self.reads = note, [], root, []
         self.kids = [{"uuid": "led-uuid-1", "name": "[ap:LEDGR1] 📒 Ledger #prog-ledger"}] if kids is None else kids
         self.capture = capture or json.dumps({"success": True, "detail": {"ap_id": "NEWAP1", "uuid": "new-uuid"}})
         self.append = append or json.dumps({"success": True, "detail": {"note_chars": 9}})
 
     async def __aenter__(self):
+        self.enters = getattr(self, "enters", 0) + 1
         return self
 
     async def __aexit__(self, *args):
@@ -298,6 +304,14 @@ class WriteWorkflowy:
         return "[name: not editable] [ap:LEDGR1] 📒 Ledger #prog-ledger", self.note
 
     async def call(self, family, verb, params):
+        if (family, verb) == ("glimpse", "run"):
+            self.reads.append((family, verb, params))
+            return json.dumps({"rows": [{"uuid": "[ap:PROG01]", "name": self.root, "depth": 0}] +
+                                      [{**r, "depth": 1} for r in self.kids]})
+        if (family, verb) == ("node", "scry"):
+            self.reads.append((family, verb, params))
+            return json.dumps({"success": True, "root": {"id": "led-uuid-1", "name": "[ap:LEDGR1] 📒 Ledger #prog-ledger",
+                                                         "note": self.note}})
         self.calls.append((f"{family}.{verb}", params))
         return {"anchor.point.capture": self.capture, "node.append_note": self.append}[f"{family}.{verb}"]
 
@@ -317,7 +331,7 @@ def write(monkeypatch):
             seen.append((nnn, source))
             return "ok", nnn
 
-        monkeypatch.setattr(S, "Workflowy", lambda: wf)
+        monkeypatch.setattr(S, "WorkflowyHTTP", lambda: wf)
         monkeypatch.setattr(S, "rows_of", rows)
         monkeypatch.setattr(S, "verify_manager_session", verify)
         monkeypatch.setattr(S, "load_config", lambda: dict(config or {}))
@@ -445,24 +459,68 @@ def test_bundle_failed_append_prints_the_new_handle_and_the_lines(write, capsys)
                              actor="T", append=json.dumps({"success": False, "error": "boom"}))
     assert code == 1 and wf.calls[0][1]["name"] == "MCI · follow-ups"
     assert ("The new AP [ap:NEWAP1] exists; these lines still need appending to Ledger [ap:LEDGR1]:\n"
-            "- BR-04 · re-opened · T · 2026-10-28 · promoted → [ap:NEWAP1]") in out
+             "- BR-04 · re-opened · T · 2026-10-28 · promoted → [ap:NEWAP1]") in out
+
+
+def test_batch_shares_connection_program_note_and_stamp_reads_and_advances_own_appends(write, capsys, tmp_path):
+    path = tmp_path / "pass.json"
+    path.write_text(json.dumps([
+        ["curate", "--program", "[ap:PROG01]", "--ids", "BR-05", "--fate", "hold · until next pass",
+         "--set-group", "New"],
+        ["curate", "--program", "[ap:PROG01]", "--group", "New", "--fate", "forgotten · done"],
+        ["bundle", "--program", "[ap:PROG01]", "--ids", "BR-05"],
+    ]))
+    code, wf, out, seen = write(capsys, argv=["batch", "--file", str(path), "--session", "227"])
+    assert code == 0 and wf.enters == 1
+    assert len(wf.reads) == 2 and seen == [("227", "--session")]
+    writes = appended(wf)
+    assert len(writes) == 2
+    assert writes[0]["text"] == "- BR-05 · curated · Manager-Session-227 · 2026-10-28 · hold · until next pass · group=New"
+    assert writes[1]["text"] == "- BR-05 · re-opened · Manager-Session-227 · 2026-10-28 · forgotten · done"
+    assert "← [ap:PROG01] BR-05" in out
+
+
+def test_batch_bundle_capture_and_append_keep_their_original_order(write, capsys, tmp_path):
+    path = tmp_path / "pass.json"
+    path.write_text(json.dumps([
+        ["bundle", "--program", "[ap:PROG01]", "--ids", "BR-05", "--parent", "scratch"],
+        ["curate", "--program", "[ap:PROG01]", "--ids", "BR-05", "--set-group", "promoted"],
+    ]))
+    code, wf, _, _ = write(capsys, argv=["batch", "--file", str(path), "--actor", "Tester"])
+    assert code == 0 and [name for name, _ in wf.calls] == ["anchor.point.capture", "node.append_note", "node.append_note"]
+    assert appended(wf)[1]["text"] == "- BR-05 · re-opened · Tester · 2026-10-28 · promoted → [ap:NEWAP1] · group=promoted"
+
+
+def test_batch_stops_after_failed_append_without_retry_or_later_writes(write, capsys, tmp_path):
+    path = tmp_path / "pass.json"
+    path.write_text(json.dumps([["curate", "--program", "[ap:PROG01]", "--ids", "BR-05", "--fate", "x"]] * 3))
+    code, wf, out, _ = write(capsys, argv=["batch", "--file", str(path), "--actor", "T"],
+                             append=json.dumps({"success": False, "error": "lost"}))
+    assert code == 1 and len(appended(wf)) == 1 and "Nothing landed" in out
+
+
+@pytest.mark.parametrize("payload", [{}, ["curate"], [["batch"]], [["items"]], [[123]]])
+def test_invalid_batch_file_writes_nothing(write, capsys, tmp_path, payload):
+    path = tmp_path / "pass.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(SystemExit, match="batch"):
+        write(capsys, argv=["batch", "--file", str(path), "--actor", "T"])
 
 
 # ----------------------------------------------------------------------------- 7 · finding a program's Ledger
 
 class RootWorkflowy:
-    def __init__(self, root_name):
-        self.root_name = root_name
+    def __init__(self, root_name, kids):
+        self.root_name, self.kids = root_name, kids
 
-    async def read_note(self, handle):
-        return f"[name: not editable] {self.root_name}", ""
+    async def call(self, family, verb, params):
+        assert (family, verb) == ("glimpse", "run")
+        return json.dumps({"rows": [{"uuid": "[ap:PROG01]", "name": self.root_name, "depth": 0}] +
+                                  [{**r, "depth": 1} for r in self.kids]})
 
 
 def program_ledger(monkeypatch, kids, root_name="[ap:PROG01] Program #prog-root"):
-    async def rows(wf, handle):
-        return kids
-    monkeypatch.setattr(S, "rows_of", rows)
-    return asyncio.run(S._program_ledger(RootWorkflowy(root_name), "[ap:PROG01]"))
+    return asyncio.run(S._program_ledger(RootWorkflowy(root_name, kids), "[ap:PROG01]"))
 
 
 def test_a_tagged_child_wins_over_a_spec_titled_ledger(monkeypatch):

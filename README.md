@@ -27,6 +27,12 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
 - **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
   is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
 - `oc.sh session ledgers` shows each Ledger's held items as groups (name and count; an item joins a group with ` · group=‹name›` on its Curation line) and every open item still needing a fate; `items` lists a group's items by condition, `curate` appends fates or groups for chosen items or whole groups, `bundle` promotes any chosen items into one new AP. `--full` prints whole notes; repeatable `--program "[ap:X]"` scopes any of them. Details: `oc.sh session ledgers --help`.
+  Ledger content, discovery and stamp checks read the daemon's existing in-memory cache, not the Workflowy API.
+  For a multi-command pass, `oc.sh session ledgers batch --file curations.json --session 227` takes a JSON array of
+  argument arrays, e.g. `[["curate", "--program", "[ap:P]", "--ids", "CF-01", "--fate", "forgotten · done"]]`.
+  It shares one daemon connection and one invocation-local read set (never a persistent cache), runs in file order,
+  updates later selections after its own successful appends, and stops at the first unsuccessful command. Existing
+  single-command forms and their output are unchanged.
 - **Tests:** `python -X utf8 -m pytest scripts -q --ignore=scripts/test_opencode_server.py --ignore=scripts/oc_mcp_silence_test.py`
   (Windows; `oc_mcp_silence_test.py` is a live check that pytest would collect by its name) and
   `python3 -m pytest scripts/test_opencode_server.py -q` (WSL).

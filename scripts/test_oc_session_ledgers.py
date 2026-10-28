@@ -5,6 +5,7 @@ No server/Workflowy calls: the CLI integration tests use a read-only fake.
 """
 import argparse
 import asyncio
+import json
 from pathlib import Path
 import sys
 
@@ -181,6 +182,17 @@ class FakeWorkflowy:
 
     async def call(self, family, verb, params):
         self.calls.append((family, verb, params))
+        if (family, verb) == ("node", "scry"):
+            handle = params["root_handle"]
+            name, note = self.notes[handle]
+            return json.dumps({"success": True, "root": {"id": handle, "name": name, "note": note}})
+        if (family, verb) == ("glimpse", "run"):
+            handle = params["root_handle"]
+            name = self.notes.get(handle, ("Ledger", ""))[0]
+            kids = ([{"uuid": "ac5cbb9a", "name": "Ledger"}] if handle == "[ap:FCNR6R]"
+                    else [{"uuid": "dddddddd", "name": "child evidence"}])
+            return json.dumps({"rows": [{"uuid": handle, "name": name, "depth": 0}] +
+                                      [{**r, "depth": 1} for r in kids]})
         assert (family, verb) == ("lightning_rod", "render_tags")
         return RENDER
 
@@ -208,7 +220,7 @@ def test_slice_discovery_preserves_program_handles_and_four_metrics():
 
 def test_default_compact_cli_has_handles_and_one_line_for_empty_ledger(monkeypatch, capsys):
     wf = FakeWorkflowy()
-    monkeypatch.setattr(S, "Workflowy", lambda: wf)
+    monkeypatch.setattr(S, "WorkflowyHTTP", lambda: wf)
     assert asyncio.run(S.cmd_ledgers(argparse.Namespace(root="adee3c89"),
                                     argparse.Namespace(program=None, full=False))) == 0
     text = capsys.readouterr().out
@@ -223,13 +235,8 @@ def test_default_compact_cli_has_handles_and_one_line_for_empty_ledger(monkeypat
 
 def test_full_notes_and_unusual_children_preserved_with_program_selector(monkeypatch, capsys):
     wf = FakeWorkflowy()
-    monkeypatch.setattr(S, "Workflowy", lambda: wf)
+    monkeypatch.setattr(S, "WorkflowyHTTP", lambda: wf)
 
-    async def rows(wf, handle):
-        assert handle == "[ap:FCNR6R]"
-        return [{"uuid": "ac5cbb9a", "name": "Ledger"}]
-
-    monkeypatch.setattr(S, "rows_of", rows)
     assert asyncio.run(S.cmd_ledgers(None, argparse.Namespace(program=["[ap:FCNR6R]"], full=True))) == 0
     text = capsys.readouterr().out
     assert fixture("sample-signal-live.md").strip() in text

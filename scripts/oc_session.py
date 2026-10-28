@@ -54,6 +54,9 @@ from oc_common import (  # noqa: E402
     CONFIG_SOURCE,
     MANAGER_SESSIONS_DOCK,
     Workflowy,
+    WorkflowyHTTP,
+    cached_children,
+    cached_note,
     load_config,
     normalize_session_id,
     note_json,
@@ -500,9 +503,7 @@ async def _program_ledger(wf: Workflowy, handle: str) -> list[dict]:
     """The program root's direct child(ren) tagged #prog-ledger (plain or any --postfix); only when no child carries
     the tag, the child(ren) whose title contains 'Ledger'. None found: one placeholder, `is_ledger` when the handle
     is itself a Ledger."""
-    prog, _ = await wf.read_note(handle)
-    prog = re.sub(r"^\[name:[^\]]*\]\s*", "", prog)
-    kids = await rows_of(wf, handle)
+    prog, kids = await cached_children(wf, handle)
     rows = ([r for r in kids if _LEDGER_TAG_ANY.search(r.get("name") or "")]
             or [r for r in kids if "ledger" in bare(r.get("name", "")).lower()])
     return [{"uuid": r["uuid"], "name": r.get("name", ""), "program": prog, "root": handle,
@@ -515,19 +516,22 @@ async def _program_ledger(wf: Workflowy, handle: str) -> list[dict]:
 #   id=oc-session@cmd_ledgers,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The ledgers entry point, over every slice Ledger or --program roots. Default: per Ledger one line per group of held items (name · count · subgroups · closed), per ungrouped hold condition and per open item needing a fate; items: the selection under its groups with every fate whole; curate and bundle go to ledgers_write; --full keeps whole notes and unusual child pointers. Always prints Ledger and program handles.,
+#   comment=Ledger views over the slice or --program roots, using the lightweight client and concurrent cache-only notes in output order. Default: held groups and items needing a fate; items: the selection with every fate whole; curate/bundle go to ledgers_write; --full keeps whole notes and unusual child pointers. Always prints Ledger and program handles.,
 # ]
 async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
     action = getattr(a, "action", None)
+    if action == "batch":
+        return await ledgers_batch(a)
     if action in ("curate", "bundle"):
         return await ledgers_write(a)
-    async with Workflowy() as wf:
+    async with WorkflowyHTTP() as wf:
         if a.program:
-            found = []
-            for h in a.program:
-                found += await _program_ledger(wf, h)
+            found = [f for rows in await asyncio.gather(*(_program_ledger(wf, h) for h in a.program)) for f in rows]
         else:
             found = await _all_ledgers(wf, ctx)
+        # All content comes from the daemon cache. Collect independently but render (or raise) in the old order.
+        notes = iter(await asyncio.gather(*(cached_note(wf, f["uuid"]) for f in found if f["uuid"]),
+                                          return_exceptions=True))
         scope = "program(s) " + ", ".join(a.program) if a.program else "every open Ledger (#prog-ledger slice)"
         print(f"# Ledgers: {scope} · {len([f for f in found if f['uuid']])} found\n")
         if a.full:
@@ -549,7 +553,10 @@ async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
                       "(A program with `fixtures: root-note` keeps its Ledger items, if any, in the root's own "
                       "note: node.read it.)\n")
                 continue
-            name, note = await wf.read_note(f["uuid"])
+            result = next(notes)
+            if isinstance(result, BaseException):
+                raise result
+            name, note = result
             name = re.sub(r"^\[name:[^\]]*\]\s*", "", name)
             if not a.full:
                 label = (f"Ledger {_ledger_handle(name, f['uuid'])} · "
@@ -566,7 +573,7 @@ async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
             print(note.strip() or "(empty note)")
             kids = f["kids"]
             if kids is None or kids > 0:
-                sub = await wf.children(f["uuid"])
+                _, sub = await cached_children(wf, f["uuid"])
                 if sub:
                     print("\n**Children of this Ledger** (unusual; node.read each if relevant):")
                     for r in sub:
@@ -615,7 +622,7 @@ async def _append_curation(wf: Workflowy, ledger: str, handle: str, note: str, l
 #   id=oc-session@ledgers_write,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=curate and bundle, the only Ledger writes: one program's one Ledger, the selection (--group / --ids / --closed), the stamp (--actor verbatim, else Manager-Session-NNN checked as oc_seal checks it), then ONE node.append_note of Curation lines (a ## Curation heading first only when the note ends outside one). bundle without --parent prints its Markdown and writes nothing; with --parent it captures one AP, then appends promoted → [ap:X]. A failure prints the lines that did not land.,
+#   comment=curate and bundle over cache-only reads and the stdlib MCP client, optionally sharing a batch's reads. Selection and stamps unchanged; ONE append of Curation lines, heading only if needed. bundle without --parent prints only; with --parent captures an AP then appends promoted → [ap:X]. Successful own appends advance the batch's note; failures print the lines that did not land.,
 # ]
 async def ledgers_write(a: argparse.Namespace) -> int:
     """`curate` and `bundle`: append Curation lines for the selection; nothing already written is ever edited."""
@@ -627,8 +634,10 @@ async def ledgers_write(a: argparse.Namespace) -> int:
     if act == "curate" and a.fate is None and a.set_group is None:
         print("Nothing to write: give --fate TEXT, --set-group NAME, or both.")
         return 1
-    async with Workflowy() as wf:
-        found = await _program_ledger(wf, a.program[0])
+    shared = getattr(a, "_ledger_reads", None)
+    async with (shared if shared is not None else WorkflowyHTTP()) as wf:
+        reads = shared if shared is not None else _LedgerReads(wf)
+        found = await reads.program(a.program[0])
         ledgers = [f for f in found if f["uuid"]]
         if len(ledgers) != 1:
             if ledgers:
@@ -643,7 +652,7 @@ async def ledgers_write(a: argparse.Namespace) -> int:
                           f"printed on the view's Ledger line.")
             return 1
         led = ledgers[0]
-        name, note = await wf.read_note(led["uuid"])
+        name, note = await reads.note(led["uuid"])
         handle = _ledger_handle(re.sub(r"^\[name:[^\]]*\]\s*", "", name), led["uuid"])
         program = _ledger_handle(led["program"], led["root"])
         print(f"Ledger {handle} · program {program} ({_ledger_program(led['program'])})")
@@ -660,7 +669,7 @@ async def ledgers_write(a: argparse.Namespace) -> int:
             if not a.parent:
                 print(markdown)
                 return 0
-        actor = await _ledger_actor(wf, a)
+        actor = await reads.actor(a)
         if actor is None:
             print("Nothing written: no Manager session number. Pass --session NNN (a sub-session: --session NNN-x) "
                   "or --actor TEXT.")
@@ -675,7 +684,59 @@ async def ledgers_write(a: argparse.Namespace) -> int:
             print(f"✅ created {created} under {a.parent}: {title}")
             fate = f"promoted → {created}"
         lines = oc_ledger.curation_lines(chosen, actor, today(), fate, group)
-        return await _append_curation(wf, led["uuid"], handle, note, lines, created)
+        code = await _append_curation(wf, led["uuid"], handle, note, lines, created)
+        if code == 0:
+            text, separator = oc_ledger.append_text(note, lines)
+            reads.notes[led["uuid"]] = (name, note + separator + text)
+        return code
+
+
+class _LedgerReads:
+    """One invocation's read set, never persisted or reused by another command; own successful appends advance it."""
+    def __init__(self, wf):
+        self.wf, self.programs, self.notes, self.actors = wf, {}, {}, {}
+
+    async def __aenter__(self):
+        return self.wf
+
+    async def __aexit__(self, *exc):
+        pass  # borrowed connection: the batch owns its lifetime
+
+    async def program(self, handle):
+        if handle not in self.programs:
+            self.programs[handle] = await _program_ledger(self.wf, handle)
+        return self.programs[handle]
+
+    async def note(self, handle):
+        if handle not in self.notes:
+            self.notes[handle] = await cached_note(self.wf, handle)
+        return self.notes[handle]
+
+    async def actor(self, a):
+        key = (a.actor, a.session)
+        if key not in self.actors:
+            self.actors[key] = await _ledger_actor(self.wf, a)
+        return self.actors[key]
+
+
+# @beacon[
+#   id=oc-session@ledgers_batch,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Several existing curate/bundle argv forms in file order, on one MCP connection and one invocation-local read set. Own acknowledged appends update later selections; stop at the first unsuccessful command without retrying any write. No persistent cache.,
+# ]
+async def ledgers_batch(a: argparse.Namespace) -> int:
+    """A curation pass: one connection, shared program/notes/stamp reads, original per-command output."""
+    if not a.commands:
+        return 0
+    async with WorkflowyHTTP() as wf:
+        reads = _LedgerReads(wf)
+        for command in a.commands:
+            command._ledger_reads = reads
+            code = await ledgers_write(command)
+            if code:
+                return code
+    return 0
 
 
 # ----------------------------------------------------------------------------- CLI
@@ -705,6 +766,13 @@ fate = forgotten · ‹why› | promoted → [ap:X] | hold · until ‹condition
       to fold into an existing to-do (then curate --fate 'promoted → [ap:X]'); with --parent one new AP is created
       under H and `promoted → [ap:X]` appended for every item
       oc.sh session ledgers bundle --program '[ap:Z362II]' --ids 'CF-62, CF-134, CF-157' --parent '‹session Dock›' --name 'MCI · follow-ups'
+  ledgers batch --file PATH [--session NNN[-x] | --actor TEXT]
+      PATH is a JSON array of argument arrays, each an existing curate or bundle form (without `ledgers`).
+      One connection and one read set for the pass; commands run in file order, stopping at the first failure.
+      Later commands see earlier successful appends. The outer stamp is the default for entries without one.
+      Example file: [["curate", "--program", "[ap:P]", "--ids", "CF-01", "--fate", "forgotten · done"],
+                     ["curate", "--program", "[ap:P]", "--ids", "CF-02", "--set-group", "N16/docs"]]
+      oc.sh session ledgers batch --file curations.json --session 227
 """
 
 _LEDGERS_RULES = """Selection (items, curate, bundle): --group takes the group and its subgroups, case-insensitively: its held
@@ -727,7 +795,7 @@ scripts/.oc_config.json, checked as oc_seal checks it (while a sub-session is li
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Manager sub-session mechanics and the Ledger curation command: ledgers peeks every Ledger (held groups and items needing a fate); items / curate / bundle list a selection, append fates or groups, and promote chosen items; --full prints whole notes; --program scopes roots. Judgment stays with the agents.,
+#   comment=Manager sub-session mechanics and cache-read Ledger commands: views/items, curate/bundle, and a file-ordered batch sharing one connection/read set. Existing selection/output/stamps and --full/--program forms stay unchanged. Judgment stays with the agents.,
 # ]
 def main() -> int:
     for s in (sys.stdout, sys.stderr):
@@ -775,7 +843,7 @@ def main() -> int:
                                        "items · curate · bundle",
                        description=_LEDGERS_FORMS, epilog=_LEDGERS_RULES,
                        formatter_class=argparse.RawDescriptionHelpFormatter)
-    lg.add_argument("action", nargs="?", choices=("items", "curate", "bundle"),
+    lg.add_argument("action", nargs="?", choices=("items", "curate", "bundle", "batch"),
                     help="omit for the default view; items lists a selection; curate and bundle append")
     lg.add_argument("--full", action="store_true", help="print the full Ledger notes and child pointers")
     lg.add_argument("--program", action="append", metavar="HANDLE",
@@ -791,9 +859,25 @@ def main() -> int:
     lg.add_argument("--name", metavar="TEXT", help="bundle: the new AP's name")
     lg.add_argument("--session", metavar="NNN", help="the stamp: Manager-Session-NNN, or NNN-x for a sub-session")
     lg.add_argument("--actor", metavar="TEXT", help="the stamp, written verbatim (instead of --session)")
+    lg.add_argument("--file", metavar="PATH", help="batch: JSON array of curate/bundle argument arrays")
     lg.set_defaults(fn=cmd_ledgers)
     a = ap.parse_args()
     try:
+        if a.cmd == "ledgers" and a.action == "batch":
+            if not a.file:
+                raise ValueError("ledgers batch needs --file PATH (JSON array of curate/bundle argument arrays)")
+            payload = json.loads(Path(a.file).read_text(encoding="utf-8"))
+            if not isinstance(payload, list) or any(not isinstance(row, list) or
+                                                   any(not isinstance(s, str) for s in row) for row in payload):
+                raise ValueError("batch file must be a JSON array of argument arrays")
+            a.commands = []
+            for row in payload:
+                command = lg.parse_args(row)
+                if command.action not in ("curate", "bundle"):
+                    raise ValueError("each batch entry must be an existing curate or bundle form")
+                if command.session is None and command.actor is None:
+                    command.session, command.actor = a.session, a.actor
+                a.commands.append(command)
         return asyncio.run(a.fn(Ctx(a), a))
     except ValueError as e:
         raise SystemExit(f"❌ {e}")

@@ -67,10 +67,11 @@ from oc_view import (  # noqa: E402  — the boom is the reference Workflowy plu
     Workflowy,
     ago,
     extract_yaml_block,
+    _mcp_url,
 )
 
 __all__ = [
-    "AP_RE", "OPENCODE_BASE", "Workflowy", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
+    "AP_RE", "OPENCODE_BASE", "Workflowy", "WorkflowyHTTP", "cached_children", "cached_note", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
     "oc_request", "oc_call", "oc_messages", "oc_recent_messages", "oc_inbox", "oc_session", "oc_children",
     "oc_create_session", "oc_update_session", "oc_switch_model",
     "oc_prompt", "oc_wait", "oc_interrupt", "oc_fork", "oc_delete", "OpenCodeError", "confirm_prompt",
@@ -480,7 +481,7 @@ def save_config(d: dict) -> None:
 # (oc_steer's "(relayed by Manager-Session-NNN)" → the conductor's DECISION `authority:` line · oc_seal's
 # actor · oc_seat's seat metadata). A stale number fails nothing and silently misattributes rulings,
 # so the scripts check it against the ground truth: the newest `Manager-Session-NNN` Dock among the direct
-# children of the Manager Sessions Dock — the same `anchor.dock.peek` the Manager runs at session start.
+# children of the Manager Sessions Dock, read from the daemon's in-memory cache without a browser round trip.
 # To-do [ap:HTOWLO] (Manager-Session-054); built Manager-Session-055. Since Manager-Session-057 (Dan's ruling) a
 # stale CONFIG number is no longer refused: the script rewrites .oc_config.json to the newest Dock's number and acts
 # as that session. A number given deliberately (--session, a prompt) is still only warned about, never changed.
@@ -553,16 +554,14 @@ def judge_manager_session(nnn: str, source: str, newest: int | None) -> tuple[st
 #   role=newest_manager_session,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Highest Manager-Session number from cache-only direct-child names; no live Workflowy read, Dock vocabulary or subtree sizing.,
 # ]
 async def newest_manager_session(wf: Workflowy | None = None) -> int | None:
-    """One `anchor.dock.peek` of the Manager Sessions Dock → the highest Manager-Session-NNN index.
+    """One cache-only child inventory → the highest Manager-Session-NNN index.
     Raises on an unreadable Dock (so a failed read is never mistaken for 'no session Docks')."""
     async def _peek(client: Workflowy) -> int | None:
-        txt = await client.call("anchor", "dock.peek", {"dock_handle": MANAGER_SESSIONS_DOCK, "detail": "full"})
-        j = note_json(txt)
-        if not j or not j.get("success") or not isinstance(j.get("rows"), list):
-            raise RuntimeError(f"dock.peek of the Manager Sessions Dock failed: {txt[:200]}")
-        return newest_session_index(r.get("name", "") for r in j["rows"] if isinstance(r, dict))
+        _, rows = await cached_children(client, MANAGER_SESSIONS_DOCK)
+        return newest_session_index(r.get("name", "") for r in rows)
 
     if wf is not None:
         return await _peek(wf)
@@ -633,13 +632,10 @@ def live_page_ids(rows: Any) -> list[str]:
 
 
 async def live_sub_sessions(wf: Workflowy | None = None) -> list[str]:
-    """One `anchor.dock.peek` of the 🧩 SUB-SESSIONS container → the live sub-session ids. Raises on an unreadable Dock."""
+    """Cache-only direct children of 🧩 SUB-SESSIONS → live ids. Raises on an unreadable container."""
     async def _peek(client: Workflowy) -> list[str]:
-        txt = await client.call("anchor", "dock.peek", {"dock_handle": SUB_SESSIONS_CONTAINER, "detail": "full"})
-        j = note_json(txt)
-        if not j or not j.get("success") or not isinstance(j.get("rows"), list):
-            raise RuntimeError(f"dock.peek of the SUB-SESSIONS container failed: {txt[:200]}")
-        return live_page_ids(j["rows"])
+        _, rows = await cached_children(client, SUB_SESSIONS_CONTAINER)
+        return live_page_ids(rows)
 
     if wf is not None:
         return await _peek(wf)
@@ -674,6 +670,156 @@ async def guard_sub_sessions(nnn: str, *, wf: Workflowy | None = None) -> None:
 
 
 # ----------------------------------------------------------------------------- Workflowy helpers
+
+
+# @beacon[
+#   id=oc-common@WorkflowyHTTP,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Stdlib Streamable-HTTP MCP client for short Ledger commands: one initialized connection/session, JSON or SSE replies, no SDK/server imports and never a retry of a tool call. Cancelled waiters leave in-flight framing owned until it drains. Other Workflowy callers retain their existing client.,
+# ]
+class WorkflowyHTTP(Workflowy):
+    """The Workflowy call interface without importing FastMCP's server stack on every short command.
+
+    Requests share one HTTP connection and MCP session. The lock serializes HTTP framing, not Workflowy writes;
+    the daemon remains the sole write/governance authority. A lost reply is an error, never an automatic resend.
+    """
+    def __init__(self):
+        super().__init__(lightweight=True)
+        self._request_id = 0
+        self._headers = {**self._auth_headers, "Content-Type": "application/json",
+                         "Accept": "application/json, text/event-stream"}
+        self._lock = asyncio.Lock()
+        self._pending = set()
+
+    async def __aenter__(self):
+        import http.client
+        from urllib.parse import urlsplit
+        url = urlsplit(_mcp_url())
+        connection = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        self._http = connection(url.hostname, url.port, timeout=3600)
+        self._path = url.path or "/"
+        if url.query:
+            self._path += "?" + url.query
+        try:
+            result = await self._rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                                    "clientInfo": {"name": "oc-ledgers", "version": "1"}})
+            self._headers["MCP-Protocol-Version"] = result["protocolVersion"]
+            await self._rpc("notifications/initialized", {}, notification=True)
+        except BaseException:
+            self._http.close()
+            raise
+        return self
+
+    def _post(self, body):
+        self._http.request("POST", self._path, json.dumps(body).encode("utf-8"), self._headers)
+        response = self._http.getresponse()
+        session = response.getheader("Mcp-Session-Id")
+        if session:
+            self._headers["Mcp-Session-Id"] = session
+        raw = response.read().decode("utf-8")
+        if response.status not in (200, 202, 204):
+            raise RuntimeError(f"Workflowy MCP HTTP {response.status}: {raw[:300]}")
+        if "id" not in body:
+            return None
+        if response.getheader("Content-Type", "").split(";", 1)[0] == "text/event-stream":
+            # MCP SSE events can carry progress before the reply and multi-line data fields.
+            messages = []
+            for event in raw.replace("\r\n", "\n").split("\n\n"):
+                data = "\n".join(line[5:].lstrip(" ") for line in event.splitlines() if line.startswith("data:"))
+                if data:
+                    messages.append(json.loads(data))
+        else:
+            messages = [json.loads(raw)] if raw else []
+        for message in messages:
+            if message.get("id") == body["id"]:
+                if "error" in message:
+                    raise RuntimeError(f"Workflowy MCP: {json.dumps(message['error'])[:400]}")
+                return message["result"]
+        raise RuntimeError("Workflowy MCP response ended without the request's reply; not retried")
+
+    async def _rpc(self, method, params, notification=False):
+        async def send():
+            async with self._lock:
+                body = {"jsonrpc": "2.0", "method": method, "params": params}
+                if not notification:
+                    self._request_id += 1
+                    body["id"] = self._request_id
+                return await asyncio.to_thread(self._post, body)
+        # wait_for (the 20s stamp check) may cancel its waiter, but cannot stop a socket-reading thread.
+        # Keep that transaction and lock alive so a later append cannot corrupt its response framing.
+        task = asyncio.create_task(send())
+        self._pending.add(task)
+        def done(future):
+            self._pending.discard(future)
+            if not future.cancelled():
+                future.exception()  # retrieve failures even when the original waiter timed out
+        task.add_done_callback(done)
+        return await asyncio.shield(task)
+
+    async def call(self, family, verb, params=None):
+        self.calls += 1
+        result = await self._rpc("tools/call", {"name": family, "arguments": {"verb": verb, "params": params or {}}})
+        structured = result.get("structuredContent")
+        if isinstance(structured, (dict, list)):
+            return json.dumps(structured)
+        return "\n".join(c["text"] for c in result.get("content", []) if c.get("type") == "text")
+
+    async def __aexit__(self, *exc):
+        if self._pending:
+            await asyncio.gather(*self._pending, return_exceptions=True)
+        def close():
+            try:
+                if "Mcp-Session-Id" in self._headers:
+                    self._http.request("DELETE", self._path, headers=self._headers)
+                    self._http.getresponse().read()
+            except Exception:
+                pass  # best-effort MCP session cleanup must not mask a tool's result or error
+            finally:
+                self._http.close()
+        await asyncio.to_thread(close)
+
+
+# @beacon[
+#   id=oc-common@cached_children,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Root name and uncompleted direct-child identities from a depth-capped raw cache render. No API, tab, Dock vocabulary or metrics; current daemon also renders unused notes because no names-only structured primitive exists.,
+# ]
+async def cached_children(wf: Workflowy, handle: str) -> tuple[str, list[dict]]:
+    """Cache-only (root name, direct children), in document order; completed children are excluded.
+
+    include_rows preserves exact names/UUIDs without parsing a rendered outline. headings_only=False avoids
+    the daemon's whole-subtree size computation. The unused Markdown is the current API's unavoidable overhead.
+    allow_anchor_dock=True and descend_policy=all bypass both live Dock-vocabulary reads.
+    """
+    txt = await wf.call("glimpse", "run", {"root_handle": handle, "recursive": False, "descend_policy": "all",
+                                          "allow_anchor_dock": True, "headings_only": False, "include_rows": True})
+    j = note_json(txt)
+    if not j or j.get("error") or j.get("success") is False or not isinstance(j.get("rows"), list):
+        raise RuntimeError(f"cache child inventory of {handle} failed: {txt[:200]}")
+    rows = j["rows"]
+    roots = [r for r in rows if r.get("depth") == 0]
+    if len(roots) != 1 or not roots[0].get("uuid"):
+        raise RuntimeError(f"cache child inventory of {handle} has no unique root")
+    return roots[0]["name"], [r for r in rows if r.get("depth") == 1]
+
+
+# @beacon[
+#   id=oc-common@cached_note,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Exact semantic name/note from cache-only SCRY with only the requested root retained; bypasses the browser Dock guard. Never calls node.read or refreshes.,
+# ]
+async def cached_note(wf: Workflowy, handle: str) -> tuple[str, str]:
+    """An exact cached note, not rendered Markdown. SCRY's legacy `_source: api` label is not its read provenance."""
+    txt = await wf.call("node", "scry", {"root_handle": handle, "depth": 0, "size_limit": 1,
+                                        "allow_anchor_dock": True})
+    j = note_json(txt)
+    root = j.get("root") if j else None
+    if not j or j.get("error") or j.get("success") is False or not isinstance(root, dict) or not root.get("id"):
+        raise RuntimeError(f"cache note read of {handle} failed: {txt[:200]}")
+    return root.get("name") or "", root.get("note") or ""
 
 
 async def current_conductor(program: str) -> tuple[str, int] | None:
