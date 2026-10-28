@@ -388,18 +388,21 @@ class BatchedRawTests(unittest.TestCase):
             next_page = reader.events(targetRef=target)
         self.assertEqual((next_page['rowSource'], len(next_page['events'])), ('host', 100))
 
-    def test_p6_history_lock_hold_measurement_with_and_without_batching(self):
-        """One history read's facade-lock hold is Send/state's queue wait, not lock isolation.
+    def test_p6_history_lane_cost_with_and_without_batching(self):
+        """Keep the history cost measurement, no longer mislabel it Send/state's queue wait.
 
         c39c905 baseline receipt: 62 calls / 16.12 fake seconds, replay fallback with 6 rows.
         Batching: 7 / 1.82, all 100 rows. Old host + CF-12: 47 / 12.22, honest failure.
-        The two small state/send host calls themselves would add 0.52 seconds after this wait.
+        U4.4's control lane is independent: test_claude_lane_http measures the real HTTP
+        state/target/Send latency while this work is in flight (a fake clock cannot do that).
         """
         measurements = []
         for batching in (True, False):
             clock = SlowClock()
             host = seeded(clock, batching=batching)
             reader, target = self.facade(host)
+            self.assertIsNot(reader.lock, reader.history.lock)
+            self.assertIs(reader.lock, reader.control_lock)
             start = clock.now
             with patch.object(live, 'time', clock):
                 try:

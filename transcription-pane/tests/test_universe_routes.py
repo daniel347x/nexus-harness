@@ -48,7 +48,9 @@ class RecordingFacade(ClaudeFacade):
     """isinstance(ClaudeFacade) inventory stand-in that records the filters it was handed."""
 
     def __init__(self):
-        self.history, self.names = None, None
+        # Keep this an inert recorder, but initialize the facade's real per-thread
+        # observation scope now used by the Handler. object() can never call IPC.
+        super().__init__(types.SimpleNamespace(lock=threading.RLock()), host_client=object())
         self.store_ref = 'fixture-host-store'
         self.calls = []
 
