@@ -29,7 +29,8 @@ it never loads the NEXUS example harness or its private catalogs.
 The temporary HTTP origin serves the app’s real `index.html`, `sessions.html`,
 `m.html` and `m-programs.html`. `fixture.js` supplies the made-up inventory,
 conversation, tool snapshot, quota/telemetry values and View document. There are
-no styling substitutes or banners. The only source instrumentation exposes the
+no styling substitutes or banners; the one style rule `fixture.js` adds hides the
+header's Claude account switcher, so the shots show no account names. The only source instrumentation exposes the
 existing sidebar/phone controller for navigation; the app renders every widget.
 
 `capture.cjs` uses Chrome’s DevTools protocol with desktop 1600 × 1000 CSS pixels

@@ -3,6 +3,10 @@
  * No production server, provider, Workflowy account or browser profile is consulted. */
 (()=>{
   'use strict';
+  // The header's Claude account switcher is left out of the shots (the README shows no account names).
+  const hide=document.createElement('style');
+  hide.textContent='#claude-account{display:none!important}';
+  (document.head||document.documentElement).appendChild(hide);
   const NativeDate=Date, NOW=1793216280000;
   class ShotDate extends NativeDate {constructor(...a){super(...(a.length?a:[NOW]));}static now(){return NOW;}}
   window.Date=ShotDate;
@@ -41,14 +45,15 @@
     ...['Sharper tool previews','Favorite programs','Read Aloud headings'].map((title,i)=>seat(50+i,'[ap:QUICK'+i+']-001 · '+title,'conductor',{
       lifecycle:'ended',createdAt:now-5000-i*100,lineage:{program:'QUICK'+i,kind:'conductor',conductorN:1,quickProgram:true,managerSession:'228',title:'[ap:QUICK'+i+']-001 · '+title}}))];
   const str=v=>({kind:'string',characters:Array.from(String(v)).length,jsonCharacters:JSON.stringify(String(v)).length,head:String(v).slice(0,128),tail:String(v).slice(-128)});
-  const preview=entries=>({schemaVersion:1,status:'available',value:{kind:'object',entries:entries.map(([k,v])=>[k,str(v)])}});
+  const val=v=>v&&typeof v==='object'?{kind:'object',entries:Object.entries(v).map(([k,x])=>[k,val(x)])}:typeof v==='boolean'?{kind:String(v)}:str(v);
+  const preview=entries=>({schemaVersion:1,status:'available',value:{kind:'object',entries:entries.map(([k,v])=>[k,val(v)])}});
   const call=(id,name,entries,size=2300)=>({id,block:0,callRef:'call-'+id,name,status:'stored',previewData:preview(entries),
     inputBytes:bytes(JSON.stringify(Object.fromEntries(entries))),outputBytes:size,time:now-360,resultTime:now-358.6});
   const calls={
-    peek:call('peek','mcp__workflowy__anchor',[['verb','dock.peek'],['dock_handle','[ap:MCI012]'],['recursive','true']]),
+    peek:call('peek','mcp__workflowy__anchor',[['verb','dock.peek'],['params',{dock_handle:'[ap:MCI012]',recursive:true}]]),
     receipt:call('receipt','Bash',[['command','bash scripts/oc.sh seat info cc-'+uid(12)],['description','Read the wave 2 worker receipt']],814),
-    node:call('node','mcp__workflowy__node',[['verb','read'],['node_handle','[ap:AUDIT1]']],1850),
-    write:call('write','mcp__workflowy__node',[['verb','append_note'],['node_handle','[ap:HALT01]'],['text','HALT: choose the rollout order. Both audits and the rollback plan are attached.']],143),
+    node:call('node','mcp__workflowy__node',[['verb','read'],['params',{node_handle:'[ap:AUDIT1]'}]],1850),
+    write:call('write','mcp__workflowy__node',[['verb','append_note'],['params',{node_handle:'[ap:HALT01]',text:'HALT: choose the rollout order. Both audits and the rollback plan are attached.'}]],143),
   };
   const event=(seq,kind,text,extra={})=>({seq,uuid:'event-'+seq,recordRef:'record-'+seq,scope:'main',kind,status:'stored',text,
     calls:[],thinking:[],time:now-900+seq*55,model:kind==='assistant'?'claude-opus-5-5':null,effort:kind==='assistant'?'high':null,...extra});
@@ -68,7 +73,7 @@
   const identity={storeRef:'store-readme',sessionRef:manager.sessionRef,scopeRef:'scope-1',leafRef:'leaf-readme',recordRef:'record-2',sessionUuid:manager.uuid,
     scope:'main',leafUuid:'event-7',recordUuid:'event-2',recordHash:'a'.repeat(64),blockIndex:0,callId:'peek',callRef:calls.peek.callRef,fileEpoch:'epoch-readme'};
   const selection={backend:'claude',source:'host',toolName:calls.peek.name,callRef:calls.peek.callRef,fileEpoch:'epoch-readme',identity};
-  const rawInput=JSON.stringify({verb:'dock.peek',dock_handle:'[ap:MCI012]',recursive:true},null,2);
+  const rawInput=JSON.stringify({verb:'dock.peek',params:{dock_handle:'[ap:MCI012]',recursive:true}},null,2);
   const rawOutput='# MCI · wave 2\n\n## Running\n\n- Conductor -002 · waiting on workers\n- Coherent reads · implementing\n- Receipt edge cases · checking\n- Audit B · reader coherence\n\n## Complete\n\n- Wave 1 · mutation receipts\n- Audit A · mutation ordering\n\n## Human decision\n\n**HALT:** choose the rollout order.\n\n[ap:HALT01] · reader first or writer first\n';
   const snapshot=env({callRef:calls.peek.callRef,fileEpoch:'epoch-readme',provenance:'host-durable-feed',input:rawInput,output:rawOutput,
     inputBytes:bytes(rawInput),outputBytes:bytes(rawOutput),inputAvailability:'stored',outputAvailability:'stored',status:'stored',live:false,terminal:true,inputFinal:true,time:now-360,resultTime:now-358.6});

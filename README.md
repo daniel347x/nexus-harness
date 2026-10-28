@@ -2,7 +2,7 @@
 
 **Run a swarm. Keep the thread.**
 
-NEXUS Harness runs knowledge work and agent swarms through [Workflowy](https://workflowy.com), the outliner. You think out loud with one agent, the **Manager**, in a conversation that files itself into your outline as it goes. When the thinking turns into work, the Manager launches a **program**: a **Conductor** agent that plans it, hands each piece to a worker agent, has the results checked by other agents, and stops to ask you whenever a decision is yours. Programs run for an hour or for weeks, on Claude Code and OpenCode, and every plan, prompt, result and decision lands in Workflowy, where you read it as easily as the agents do. The **Manager App**, a local web app for your desk and your phone, shows the whole swarm live.
+NEXUS Harness runs knowledge work and agent swarms through [Workflowy](https://workflowy.com), the outliner. You think out loud with one agent, the **Manager**, in a conversation that files itself into your outline as it goes. When the thinking turns into work, the Manager launches a **program**: a **Conductor** agent that plans it, hands each piece to a worker agent, has the results checked by other agents, and stops to ask you whenever a decision is yours. Programs run for an hour or for weeks, on Claude Code and OpenCode; the longest has used more than a thousand agent sessions. Every plan, prompt, result and decision lands in Workflowy, where you read it as easily as the agents do. The **Manager App**, a local web app for your desk and your phone, shows the whole swarm live.
 
 ![The Manager App on the desktop. Left: a dictated reply above the Refine and Send buttons, and a Workflowy tool call open in the inspector. Middle: Running now, with the MCI program's tree: two Conductor sessions, a worker with its helper, two independent audits and a HALT, each row with its context and time. Right: the Manager's conversation, a table of the program's audit tracks and the HALT's question with its recommendation.](docs/readme/desktop-hero.png)
 
@@ -14,7 +14,7 @@ NEXUS Harness runs knowledge work and agent swarms through [Workflowy](https://w
 >
 > **Agents:** you never work out of sight; you write it all down.
 
-It is built on [NEXUS](https://github.com/daniel347x/workflowy-nexus), the Workflowy MCP tooling that turns one outline into the shared, visible memory of a person and their agents. This repository adds what runs on top: an advanced skill for managing knowledge work and agent swarms, which lives in Workflowy itself; the command-line tools that launch, watch and steer agents in Claude Code and OpenCode; and the Manager App. One person built it, it is used every day, it still has some raw edges, and it works very well.
+It is built on [NEXUS](https://github.com/daniel347x/workflowy-nexus), the Workflowy MCP tooling that turns one outline into the shared, visible memory of a person and their agents. This repository adds what runs on top: an advanced skill for managing knowledge work and agent swarms, which lives in Workflowy itself; the command-line tools that launch, watch and steer agents in Claude Code and OpenCode; and the Manager App. One person built it, for others to use too: it runs every day, it still has some raw edges, and it works very well.
 
 **On this page:** [In Workflowy terms](#in-workflowy-terms) · [The Manager Session stream](#the-manager-session-stream) · [Programs](#programs) · [Quick programs and forklifts](#quick-programs-and-forklifts) · [One night](#one-night-from-the-records) · [The Manager App](#the-manager-app) · [Claude Code and OpenCode](#claude-code-and-opencode) · [The skill is a Workflowy subtree](#the-skill-is-a-workflowy-subtree) · [Install (preview)](#install-preview) · [Status](#status-and-honest-limits)
 
@@ -54,7 +54,7 @@ The Manager is also your one point of contact for every program. It launches the
 
 *where the work gets done*
 
-A program is a Dock with a Conductor. You give it a purpose and a spine: what to build, roughly in what pieces, what must not change, where to stop and ask. The Conductor supplies everything else: the plan, the casting, the prompts, the audits and the repairs. There is one prompt to start it, and it never changes:
+A program is a Dock with a Conductor. You give it a purpose and a spine: what to build, roughly in what pieces, what must not change, where to stop and ask. The Conductor supplies everything else: the plan, the casting, the prompts, the audits and the repairs. A full program's Conductor always starts from the same line (the launcher adds the program's handle):
 
 ```text
 You are the CONDUCTOR. Read [ap:QE4RXD] and follow it.
@@ -91,7 +91,7 @@ Early in the evening, one sentence to the Manager launched two forklifts, and th
 
 One quick program's result was a launch package for an impact assessment. When it finished, the doorbell rang 28 seconds later, and within a minute the Manager had read the package and launched the assessment with a second forklift. The assessment will plan the next waves of MCI. So one forklift's program wrote the plan for a second program, a second forklift launched it, and its job is to plan the waves of a third: *"quadruply nested"*, in its author's phrase. Orchestration is work you can hand off too.
 
-One of the night's last forklifts launched the program that wrote this page.
+The seventeenth, one of the night's last, launched the program that wrote this page.
 
 ## The Manager App
 
@@ -123,10 +123,10 @@ The Manager App is a local web app that sits beside your agents on the desktop a
 
 Both runtimes are supported, and one program can use both.
 
-- **Claude Code** runs headless on your Claude subscription through this repository's host (`scripts/claude_host.sh`), a local owner of the official Claude Code CLI. It starts and supervises Managers, Conductors and workers, keeps exact send receipts and replayable records, offers interrupt, model and effort controls that read back what was applied, and halts in plain view at a usage limit instead of retrying blind.
+- **Claude Code** runs headless on your Claude Max subscription through this repository's host (`scripts/claude_host.sh`), a local owner of the official Claude Code CLI. It starts and supervises Managers, Conductors and workers, keeps exact send receipts and replayable records, offers interrupt, model and effort controls that read back what was applied, and halts in plain view at a usage limit instead of retrying blind.
 - **OpenCode** runs as one local server, with any provider; on it, GPT-6.1 Sol does most of the doing. This repository adds a layer around it: a payload proxy in front of every model provider (prompt caching under control, and rate limits ridden out for about 25 minutes before OpenCode sees one), five plugins (`context_status` among them), a master configuration with auto-compaction off, a restart that proves every new configuration on a throwaway server first, and upgrades checked against the new OpenCode source, with rollback.
-- **One set of tools drives both:** 49 `oc_*` scripts behind one launcher, `scripts/oc.sh`. A session is `ses_…` on OpenCode and `cc-…` on Claude Code, and the tools take either.
-- **The cast:** 71 agent files, one per model and thinking level, across Claude, GPT, DeepSeek, Gemini, GLM, Grok, Kimi and Qwen: model wrappers for this setup, not drop-in files. On Claude Code, the prompts are composed at launch from the same sources, and composition refuses to run if they have drifted apart.
+- **One set of tools drives both:** more than 30 `oc_*` commands behind one launcher, `scripts/oc.sh`. A session is `ses_…` on OpenCode and `cc-…` on Claude Code, and the tools take either.
+- **The cast:** 71 agent files, most of them one per model and thinking level, across Claude, GPT, DeepSeek, Gemini, GLM, Grok, Kimi and Qwen: model wrappers for this setup, not drop-in files. On Claude Code, the prompts are composed at launch from the same sources, with a drift check that warns loudly if the two have come apart.
 - **CodeNomad:** a small Chrome extension tells the app which session is on screen in CodeNomad, a third-party OpenCode web client. It is used less now that the Manager runs on Claude Code.
 
 ## The skill is a Workflowy subtree
@@ -149,12 +149,13 @@ Then change it to suit you. It is an outline.
 > [!NOTE]
 > NEXUS Harness runs every day on its author's machines, and installing it elsewhere is still being smoothed. The steps below describe what installation is expected to look like; they are not yet a tested path for others.
 
-**You need** [NEXUS](https://github.com/daniel347x/workflowy-nexus) with a Workflowy account, set up as its README describes; Windows with WSL (the harness runs in WSL, beside NEXUS on Windows); Python 3.10 or newer; Chrome; and Claude Code with a Claude subscription, or OpenCode, or both.
+**You need** [NEXUS](https://github.com/daniel347x/workflowy-nexus) with a Workflowy account, set up as its README describes; Windows with WSL (the harness runs in WSL, beside NEXUS on Windows); Python 3.10 or newer; Chrome; and Claude Code with a Claude Max subscription, or OpenCode, or both.
 
 **1 · Clone** this repository inside WSL:
 
 ```bash
 git clone https://github.com/daniel347x/nexus-harness.git
+cd nexus-harness
 ```
 
 
@@ -171,13 +172,13 @@ Details: [`docs/REFERENCE.md`](docs/REFERENCE.md) (every command) and [`transcri
 
 ## Status and honest limits
 
-**Working, and used daily:** the Manager App on desktop and phone; the Manager CLI and its seats; the OpenCode layer; the Claude Code host (the youngest piece, from October 2026); and the two Workflowy subtrees, Manager Sessions and the Toolkit.
+**Working, and used daily:** the Manager App on desktop and phone; the Manager CLI and its seats (agent sessions started warm from a shared reading); the OpenCode layer; the Claude Code host (the youngest piece, from October 2026); and the two Workflowy subtrees, Manager Sessions and the Toolkit.
 
 **Next:** the public skill subtree, with a Markdown copy beside it for any agent to read; instructions made generic; configurable paths and a one-line install; a short video of a program running.
 
 **Limits, said plainly:** one person built it, for one person's machines. It assumes Windows with WSL, Chrome, a Workflowy account with NEXUS, and Claude Code or OpenCode, and many scripts still carry that machine's paths. The instructions were written for their author's setup and are being made generic. The agent files are wrappers for one setup. Swarms spend real model quota: the harness shows how much, and stops at a usage limit rather than pressing on.
 
-**By the numbers:** 49 command-line tools · 71 agent files across eight model families · about 3,200 Python test functions and 55 JavaScript test files, including headless-Chrome checks of the app's real pages · 228 Manager Sessions · MCI: 1,145 agent sessions in 26 days · 17 forklifts in one night.
+**By the numbers (October 28, 2026 snapshot):** more than 30 command-line tools · 71 agent files at that snapshot (grown to 140+ wrappers since) across eight model families · about 3,200 Python test functions and 55 JavaScript test files, including headless-Chrome checks of the app's real pages · 228 Manager Sessions · MCI: 1,145 agent sessions in 26 days · 17 forklifts in one night. (Counts from the program records, October 28, 2026.)
 
 ## Who made this
 
