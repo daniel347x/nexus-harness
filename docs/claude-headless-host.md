@@ -80,7 +80,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 
 | Method | Exact params / result |
 |---|---|
-| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2) and `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots). |
+| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), the unchanged five-key `rows_backfill`, and additive `load` observations (row debt, loop lag, startup and disk facts; Durable conversation rows below). |
 | `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `launch` with `fork_from` | A **fork** of the base `fork_from` (`cc-` id): a new session holding the base's whole conversation (`--resume BASE --fork-session --session-id NEW`; the base is untouched), built from the base's stored snapshot (prompt, settings and role policy byte-identical, MCP with only the Workflowy URL migrated; a fork of a Manager also carries the base's stored `agents.json` and recorded `request_env` byte-identically), so its first call reads the base from the prompt cache. The base must be host-owned, have a completed turn and its own turn closed now (`fork_blockers`: not starting, no input awaiting its result, no open turn, no pending recovery, ownership known; an idle live base or an ended one is fine) — except a **Manager base**, admitted only by that Manager's own self-fork: `fork_self_binding` is the context binding of the Manager's live generation (which only its own process tree holds), the call must ask for `role: worker` (a fork is never a second Manager), and the Manager's open turn is the conversation being copied, its transcript on disk standing for a completed turn; a self-fork of any other role refuses (`a fork never forks`). The fork has the base's role and cwd (Claude Code finds the base's transcript by cwd); `system_prompt` may be omitted (the base's is used), given it must equal it; model and effort are the caller's (a level change keeps the cache, a model change writes the base again). Records carry `forked_from`, `fork_base_call` (the base's last completed call when forked) and `fork_first_call` (the fork's own first completed call, the evidence for `oc_seat info`'s HIT/MISS line). A fork has no transcript before its first message: resuming one whose process ended first forks it from its base again (`resume_strategy: re-fork`), never an empty `--session-id` history; after its first turn it resumes its own conversation. Health `seat_fork: 1`; a Manager self-fork also needs `manager_fork: 1`. |
@@ -813,7 +813,10 @@ built_through,unreadable}`. Backfill status is idle/running/complete/failed; a t
 its exception class and message (cropped to 200 characters) in error, otherwise null. Complete means
 no queued/running set remains, not that unreadable sessions were silently accepted or the task ended.
 remaining_sessions includes those not complete;
-built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. The pane reads
+built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. These answers
+come from in-memory counters/maps filled once after startup requeue and updated only after an outer
+`Store.batch` commits, including row-set replacements and forget/junk deletions. A rolled-back batch
+never publishes its changes; health does not decode every row-set body on every call. The pane reads
 complete rows first, cold-opening at the newest page; missing/building/unreadable rows or an older host
 use the same full forward replay from event zero. That fallback retains its two-second budget and
 continuations, 32-index LRU and aggregate summary-byte eviction, but no per-conversation refusing bound.
@@ -825,6 +828,21 @@ and the same command with `--source rows --out ROWS`, then `compare REPLAY ROWS`
 Both dumps must use the same copy; they contain private previews and belong under `/tmp/opencode/`.
 The rows source loads stored structure, parts, diagnostics and agent attribution through the same pane
 wire/body renderers, without replaying the projector. It refuses absent/building/behind row sets.
+
+Health also adds `load:{loop_lag_ms_max_60s,rows_behind_sets,rows_behind_events,startup,wal_bytes,free_bytes}`.
+`rows_behind_sets` counts queued/running sets only, never unreadable sets; `rows_behind_events` is the
+exact number of their session events after each set's watermark. It counts indexed per-session suffixes
+once at open, then updates over newly appended or projected ranges and bounded forget deletions, never
+subtracting global sequence numbers or recounting history on each health call/backfill page.
+The serve-owned 1-second ticker measures how late each wake fires; the lag field is the maximum over
+the last 60 seconds (zero before a sample). It observes only, never kills, restarts or gates work.
+`startup` carries this process's exclusive `store_open_ms`, `migrate_ms`, `reconstruct_ms`, and
+`stream_ends_seeded` (committed new stream-end entries in reconstruction: zero on an ordinary start).
+`bound_at` is exactly the existing bound start receipt's `observed_at`, in epoch seconds; a later ready
+receipt does not replace that instant. These are phase timings, not a claim that they sum to all launch
+overhead. The first start after the stream-end schema/older writer may seed it once; later starts do not.
+WAL size comes from a file stat (zero if absent), free bytes from the root filesystem's available blocks;
+an unavailable filesystem stat is null, never a new health failure. Older consumers ignore the new block.
 
 U04 extends `NativeSession.project/control`, `Host.dispatch/launch`, Store projections and one
 `Supervisor`; existing raw/result/control evidence and same-UUID locks remain authoritative.

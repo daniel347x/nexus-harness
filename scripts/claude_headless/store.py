@@ -66,13 +66,90 @@ def private_file(path, data):
 
 
 # @beacon[
+#   id=opc@RowSetCounters,
+#   slice_labels=opc-rows,
+#   kind=ast,
+#   comment=Committed in-memory row-set metadata and exact event debt: one initial pending-range recount, then only changed sets and newly appended or projected index ranges; Store.batch publishes after commit and discards rollback touches, including bounded forget deletions.,
+# ]
+class RowSetCounters:
+    """Small committed projections, never row-set bodies or history work on a health read.
+
+    Each entry is (status, built_through, pending event count, event head). Global seqs
+    bound index ranges; their difference is never used as an event count. Only the
+    initial load (or a newly created set) counts its whole unprojected suffix.
+    """
+    def __init__(self, store):
+        self.store = store
+        self.states, self.built_through, self.unreadable = {}, {}, {}
+        self.remaining_sessions = self.behind_sets = self.behind_events = 0
+        for sid, body in store.db.execute("SELECT sid, body FROM row_sets WHERE sid!=''"):
+            state = json.loads(body)
+            built = state['built_through']
+            head = self.head(sid)
+            self.replace(sid, (state['status'], built, self.count(sid, built), head))
+
+    def head(self, sid):
+        return self.store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
+
+    def count(self, sid, after, through=None):
+        sql, args = 'SELECT COUNT(*) FROM events WHERE sid=? AND seq>?', (sid, after)
+        if through is not None:
+            sql, args = sql + ' AND seq<=?', (*args, through)
+        return self.store.db.execute(sql, args).fetchone()[0]
+
+    def replace(self, sid, entry):
+        previous = self.states.pop(sid, None)
+        for value, sign in ((previous, -1), (entry, 1)):
+            if value is not None:
+                status, _, pending, _ = value
+                behind = status in ('queued', 'running')
+                self.remaining_sessions += sign * (status != 'complete')
+                self.behind_sets += sign * behind
+                self.behind_events += sign * pending * behind
+        execution = 'cc-' + sid
+        self.built_through.pop(execution, None)
+        self.unreadable.pop(execution, None)
+        if entry is not None:
+            self.states[sid] = entry
+            self.built_through[execution] = entry[1]
+            if entry[0] == 'unreadable':
+                self.unreadable[execution] = None
+
+    def update(self, sids, deleted):
+        """Read each touched set's final SQL state, so projection SAVEPOINT rollbacks count too."""
+        for sid in sids:
+            row = self.store.db.execute('SELECT body FROM row_sets WHERE sid=?', (sid,)).fetchone()
+            if row is None:
+                self.replace(sid, None)
+                continue
+            state = json.loads(row[0])
+            built, previous = state['built_through'], self.states.get(sid)
+            head = self.head(sid)
+            if previous is None:
+                pending = self.count(sid, built)
+            else:
+                _, old_built, pending, old_head = previous
+                # A native read adds only its new range. A backfill page consumes only
+                # its bounded prefix, never COUNTs the still-large suffix every page.
+                if head > max(old_head, old_built):
+                    pending += self.count(sid, max(old_head, old_built), head)
+                pending -= deleted.get(sid, 0)
+                if built > old_built:
+                    pending -= self.count(sid, old_built, built)
+                elif built < old_built:
+                    pending += self.count(sid, built, old_built)
+            self.replace(sid, (state['status'], built, pending, head))
+
+
+# @beacon[
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only native bytes with durable event cursors and exact send receipts; stream ends, task-input frame indexes and their coverage commit with their events in each native read after raw fsync; old generations back-fill task inputs only on lookup; independent quota_checks, observations and observer_recoveries retain alarms and exact obligations without session holds; batch() commits each native read once; cached_sessions changes only when a record write commits.,
+#   comment=Private append-only native bytes with durable event cursors and exact send receipts; stream ends and task-input indexes commit with their events after raw fsync; old task generations back-fill only on lookup; independent alarms and observations retain exact obligations without session holds; batch() commits each native read once and only then updates session-record and row-health caches.,
 # ]
 class Store:
     def __init__(self, root):
+        opened_at = time.monotonic()
         self.root = private_dir(root)
         self.db = sqlite3.connect(self.root / 'host.sqlite3')
         (self.root / 'host.sqlite3').chmod(0o600)
@@ -150,11 +227,24 @@ class Store:
         self.seq_floor = 0      # after a rolled-back batch: no later event reuses a seq it handed out
         self.synced = set()     # raw files whose directory entry this process has fsynced
         self.rows_writer = None  # the host installs its synchronous append hook, never a second connection
+        self._rows_counters = None
+        self.rows_changed, self.rows_deleted = set(), {}  # touched sids / pending events deleted in this batch
         # sid -> (record, its committed JSON) in table order: the session records as the table holds them, filled by
         # the first cached_sessions() (the host's, at open) and changed only when a record write commits. None = not
         # filled yet, or dropped by a failed write or a rollback (the next read decodes the table again).
         self.session_cache = None
+        migrate_at = time.monotonic()
         self.migrate(indexing)
+        migrate_ms = (time.monotonic() - migrate_at) * 1000
+        self.row_counters()  # one committed metadata/pending-range recount after startup requeue
+        self.startup_timings = {'store_open_ms': round((time.monotonic() - opened_at) * 1000 - migrate_ms, 3),
+                                'migrate_ms': round(migrate_ms, 3)}
+
+    def row_counters(self):
+        """The committed row-health projection, filled at open or after a failed cache update."""
+        if self._rows_counters is None:
+            self._rows_counters = RowSetCounters(self)
+        return self._rows_counters
 
     # @beacon[
     #   id=opc@Store.migrate,
@@ -233,7 +323,7 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One SQLite transaction for everything inside (one stdout/stderr read, one writer step): events, receipts, projections and ONE whole-record write per session, committed at the end, and only then copied into the session-record cache; any failure rolls all of it back (dropping that cache) and no later event reuses a cursor it handed out.,
+    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session; only a successful outer commit publishes session-record and row-health caches, rollback discards row touches and drops the record cache, and no later event reuses a rolled-back cursor.,
     # ]
     @contextmanager
     def batch(self):
@@ -246,7 +336,8 @@ class Store:
         Any exception rolls the whole transaction back and re-raises: the caller declares the durability failure,
         and the bytes of that read become a gap once storage works again. The rollback also drops the record cache,
         so the next read decodes the table as it now is. Cursors handed out inside a rolled-back batch are never
-        reused (``seq_floor``)."""
+        reused (``seq_floor``). Row-health touches publish only after this commit; a
+        rollback leaves their previously committed counters/maps untouched."""
         if self.depth:
             self.depth += 1
             try:
@@ -273,9 +364,16 @@ class Store:
             raise
         else:
             self.cache_sessions(written)
+            if self._rows_counters is not None:
+                try:
+                    self._rows_counters.update(self.rows_changed, self.rows_deleted)
+                except Exception:
+                    self._rows_counters = None  # committed SQL is truth; recount on the next read
         finally:
             self.depth, self.batch_high = 0, 0
             self.dirty.clear()
+            self.rows_changed.clear()
+            self.rows_deleted.clear()
 
     def commit(self):
         if not self.depth:
@@ -285,7 +383,7 @@ class Store:
     #   id=opc@Store.forget_batch,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Delete one exact sid from one forget table on the host connection: indexed sid-equality subquery selects at most 64 rowids per SQL step and the outer DELETE uses only rowid lookups (an outer sid predicate would scan that sid's whole range); at most 2000 rows and a 2 ms work budget in one measured Store.batch including commit, then the worker yields.,
+    #   comment=Delete one exact sid with indexed 64-rowid steps and rowid-only outer DELETEs, at most 2000 rows and a 2 ms work budget per committed batch; bounded deleted-event witnesses keep row-health debt exact until row_sets itself is forgotten, then the worker yields.,
     # ]
     def forget_batch(self, table, sid, limit=2000):
         """One committed deletion slice; the caller yields before asking for another.
@@ -293,7 +391,7 @@ class Store:
         Small indexed rowid steps with a 2 ms work budget leave room for FULL-sync commit inside the 20 ms
         slice target. Return the actual transaction time too, including that commit;
         the worker reduces its next row budget after a slow slice. No replay, second
-        connection, row counts, or transaction spanning an await.
+        connection, history recounts, or transaction spanning an await.
 
         Keep sid equality in the LIMIT subquery, NOT redundantly on the outer
         DELETE: with a composite sid index SQLite otherwise scans all 13.48 M
@@ -308,8 +406,16 @@ class Store:
         with self.batch():
             while deleted < limit:
                 step = min(64, limit - deleted)
+                if sid and table == 'events' and self._rows_counters is not None:
+                    previous = self._rows_counters.states.get(sid)
+                    if previous is not None:
+                        removed = self.db.execute('SELECT seq FROM events WHERE rowid IN '
+                            '(SELECT rowid FROM events WHERE sid=? LIMIT ?)', (sid, step)).fetchall()
+                        self.rows_deleted[sid] = self.rows_deleted.get(sid, 0) + sum(r[0] > previous[1] for r in removed)
                 changed = self.db.execute(f'DELETE FROM {table} WHERE rowid IN '
                     f'(SELECT rowid FROM {table} WHERE sid=? LIMIT ?)', (sid, step)).rowcount
+                if sid and table in ('events', 'row_sets') and changed:
+                    self.rows_changed.add(sid)
                 deleted += changed
                 if changed < step or time.monotonic() - started >= .002:
                     break
@@ -567,7 +673,7 @@ class Store:
     #   id=opc@Store.event,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=The one event insert: its nondecreasing stream end, writer watermark and rows hook share the caller's batch and rollback; a rolled-back cursor is never reused.,
+    #   comment=The one event insert: stream end, writer watermark and rows hook share the caller's batch and rollback; a row-health touch publishes exact per-session event debt only after commit, and a rolled-back cursor is never reused.,
     # ]
     def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None,
               _frame=None, _task_frame=None):
@@ -587,6 +693,8 @@ class Store:
             cursor = self.db.execute('INSERT INTO events(seq,sid,generation,time,kind,detail,stream,offset,length) '
                                      'VALUES (?,?,?,?,?,?,?,?,?)', (seq, *values))
             self.batch_high = max(self.batch_high, cursor.lastrowid)
+            if sid:
+                self.rows_changed.add(sid)
             if stream is not None and offset is not None and length is not None:
                 self.db.execute('INSERT INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?) '
                                 'ON CONFLICT(sid,generation,stream) DO UPDATE SET end=MAX(stream_ends.end,excluded.end)',

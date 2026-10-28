@@ -536,7 +536,9 @@ def test_requeue_seeks_known_sids_and_never_seeds_tombstones_empty_logs_or_host_
         assert reads and all('WHERE sid=' in sql and 'GROUP BY' not in sql for sql in reads)
         for sql in reads:
             plan = ' '.join(row[3] for row in store.db.execute('EXPLAIN QUERY PLAN ' + sql))
-            assert 'SEARCH events USING COVERING INDEX events_by_session (sid=?)' in plan, plan
+            # The post-commit health counters may also read a bounded rowid range
+            # inside that same sid's covering index, never any other session's history.
+            assert 'SEARCH events USING COVERING INDEX events_by_session (sid=?' in plan, plan
         with store.batch():
             assert SqliteRows.requeue(store, 'no-events') == 0
             assert SqliteRows.requeue(store, 'archived') == 0
