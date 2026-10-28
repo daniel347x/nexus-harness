@@ -10,8 +10,12 @@ const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
-function fixture(transport,{opencode,telemetry,storage,pins,sidebarOnly=false}={}) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[];let selection=null,clock=null;
+function fixture(transport,{opencode,telemetry,storage,pins,sidebarOnly=false,family}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],familyRequests=[];let selection=null,clock=null,familyPending=false;
+  // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
+  // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
+  const familyClaude=url=>url.startsWith('/api/claude/sessions') && /[?&]role=Manager(?:&|$)/.test(url);
+  const familyAnswer=async(url,opts)=>{familyRequests.push([url,opts]);const data=await family?.(url,opts);return new Response(JSON.stringify(data ?? env({sessions:[],status:'complete',hasMore:false})));};
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.content='';this.attributes={};this.dataset={};this.value='';this.scrollTop=0;this.clientHeight=100;this.style={setProperty:(k,v)=>this.attributes[k]=v};const cls=new Set();this.classList={add:x=>cls.add(x),toggle:(x,on)=>on?cls.add(x):cls.delete(x),contains:x=>cls.has(x)};}
     set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
@@ -31,6 +35,12 @@ function fixture(transport,{opencode,telemetry,storage,pins,sidebarOnly=false}={
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
     // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
     if(url==='/api/pins'){pinRequests.push([url,opts]);const d=await pins?.(url,opts) ?? {schemaVersion:1,pins:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
+    // The list cadence's unwindowed Manager summary read (loadManagerFamily) is its own lane: never a
+    // conversation page nor a windowed inventory read, so count-based tests keep counting what they mean.
+    // Its Claude half is answered here (a test's `family` rows, else an empty complete Manager inventory);
+    // the paired OpenCode programs read keeps the test's own rows.
+    if(familyClaude(url)){familyPending=true;return familyAnswer(url,opts);}
+    if(familyPending && url==='/api/opencode/programs'){familyPending=false;familyRequests.push([url,opts]);const d=await opencode?.(url,url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'complete',observedAt:(clock ?? Date.now())/1000,sessions:[]}));}
     if(url.startsWith('/api/opencode/')){ocRequests.push(url);const legacy=url.startsWith('/api/opencode/programs?')?'/api/opencode/programs':url;let d=await opencode?.(legacy,url);if(d instanceof Response)return d;if(legacy==='/api/opencode/programs' && d?.status==='complete')d={observedAt:(clock ?? Date.now())/1000,...d};return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
     // Telemetry reads are their own channel too (never counted with the Claude reads): offline unless a test answers.
     if(url.startsWith('/api/telemetry')){teleRequests.push(url);const d=await telemetry?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'telemetry',status:'unavailable',error:'offline fixture',sessions:{}}));}
@@ -40,7 +50,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,sidebarOnly=false}={
   }};
   vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
-  return {api,doc,el,requests,ocRequests,teleRequests,pinRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,requests,ocRequests,teleRequests,pinRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('Programs opens host summaries only; native history is one deliberate read and stays through later host refreshes',async()=>{
   const native={...host,source:'linux-history',sessionRef:'native-old',executionId:null,uuid:'native-old',title:'An unmanaged transcript'};
@@ -114,6 +124,69 @@ test('native children appear live under their parent; child clicks/polls/Inspect
   f.api.state.nextPoll=0;await f.api.poll();assert.match(f.el('history-events').textContent,/child done/);
   assert.equal(f.messages.length,0);assert.ok(f.requests.every(([url])=>!url.includes('/send')&&!url.includes('/control')&&!url.includes('/context')));
   f.doc.hidden=true;const reads=f.requests.length;await f.api.poll();assert.equal(f.requests.length,reads);
+});
+test('a native expander requires known children: the watch discovers silently, an empty answer draws no footer, and More/Refresh page on the row',async()=>{
+  const parent={...host,sessionRef:'exp-parent',uuid:U(210),executionId:cc(210),sessionLabel:'Manager-Session-210',role:'Manager',
+    capabilities:{nativeInput:true,subagents:true},liveState:{}};
+  const childOf=(id,uuid,agentId)=>({...host,source:'native',role:'subagent',parentUuid:uuid,agentId,sessionRef:id,
+    title:'▸ ⚡ quick helper · '+id,scopes:[{label:'agent:'+agentId,scopeRef:id+'-scope'}]});
+  const childA=childOf('exp-a',parent.uuid,'a1'),childB=childOf('exp-b',parent.uuid,'a2');
+  let stage='empty',failNext=false;
+  const f=fixture(url=>{
+    if(url.startsWith('/api/claude/sessions'))return env({sessions:[parent],status:'complete',hasMore:false});
+    if(url.startsWith('/api/claude/subagents')){
+      const q=new URLSearchParams(url.split('?')[1]),ref=q.get('sessionRef');
+      if(ref==='peek-row')return env({sessions:[childOf('peek-child',U(220),'p1')],hasMore:false,status:'complete'});
+      if(failNext){failNext=false;throw new Error('discovery offline');}
+      if(stage==='empty')return env({sessions:[],hasMore:false,status:'complete'});
+      return q.get('cursor')?env({sessions:[childB],hasMore:false,status:'complete'})
+        :env({sessions:[childA],hasMore:true,nextCursor:'kids-2',status:'complete'});
+    }
+    if(url.startsWith('/api/claude/events'))return page([event(1)],{sessionRef:new URLSearchParams(url.split('?')[1]).get('sessionRef')});
+  });
+  await f.api.browse(parent);f.api.state.inventory=[parent];f.api.inventory();
+  const rowOf=name=>sidebarItems(f).find(n=>find(n,'name-text')[0]?.textContent===name);
+  // The selected parent is watched: its successful empty answer is silent, draws no expander, no footer
+  // and no '(no subagents)' line.
+  await f.api.poll();
+  assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/subagents')).length,1);
+  assert.equal(f.api.state.childLoaded,true);assert.equal(f.el('subagents-status').textContent,'');assert.equal(f.el('subagents-block').hidden,true);
+  assert.equal(find(rowOf('Manager-Session-210'),'session-toggle').length,0);
+  assert.doesNotMatch(f.el('sessions-list').textContent+f.el('sessions-pinned').textContent,/no subagents/);
+  // Real children draw one expander and the live child list; success leaves the status line empty.
+  stage='page';f.api.state.childNextPoll=0;await f.api.poll();
+  assert.equal(find(rowOf('Manager-Session-210'),'session-toggle')[0].textContent,'▾');
+  assert.equal(find(rowOf('Manager-Session-210'),'session-toggle')[0].title,'Hide native subagents (1)');
+  assert.match(f.el('subagents-list').textContent,/exp-a/);assert.equal(f.el('subagents-status').textContent,'');
+  assert.equal(f.el('subagents-more').hidden,false);assert.equal(f.el('subagents-refresh').hidden,true);
+  const controlBox=f.el('subagents-more').parentNode;
+  assert.equal(controlBox.className,'session-child-controls','paging controls ride the row metadata');
+  assert.equal(controlBox.parentNode.className,'session-meta');assert.equal(controlBox.parentNode.parentNode.className,'session-open');
+  assert.equal(f.el('subagents-block').hidden,false);
+  // More is real paging: the next cursor page replaces the shown page, then More disappears and
+  // Refresh (the way back to the first page) becomes live.
+  f.el('subagents-more').onclick({stopPropagation(){}});await f.flush();
+  assert.match(f.el('subagents-list').textContent,/exp-b/);assert.doesNotMatch(f.el('subagents-list').textContent,/exp-a/);
+  assert.equal(f.el('subagents-status').textContent,'');assert.equal(f.api.state.childNext,null);
+  assert.equal(f.el('subagents-more').hidden,true);assert.equal(f.el('subagents-refresh').hidden,false);
+  // A failed deliberate refresh keeps the known page, the real warning and the retry control.
+  failNext=true;f.el('subagents-refresh').onclick({stopPropagation(){}});await f.flush();await f.flush();
+  assert.match(f.el('subagents-status').textContent,/Subagent discovery unavailable: discovery offline · last page retained/);
+  assert.equal(f.el('subagents-status').dataset.error,'true');
+  assert.equal(f.el('subagents-block').hidden,false);assert.match(f.el('subagents-list').textContent,/exp-b/);
+  assert.equal(f.el('subagents-refresh').hidden,false);
+  // A visible non-watched capable row is discovered once through the optional queue, then draws its expander.
+  const peekable={...host,sessionRef:'peek-row',uuid:U(220),executionId:cc(220),role:'worker',displayRole:'quick-worker',
+    capabilities:{nativeInput:false,subagents:true},title:'peek row',cwd:'/r/quick-worker'};
+  f.api.state.inventory=[parent,peekable];f.api.inventory();
+  assert.equal(find(rowOf('peek row'),'session-toggle').length,0,'a capability flag alone never draws an expander');
+  assert.ok(f.api.state.detailWanted.has('children:'+f.api.identityOf(peekable)));
+  f.api.detailFlush();await f.flush();await f.flush();
+  assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/subagents')&&url.includes('sessionRef=peek-row')).length,1);
+  assert.equal(find(rowOf('peek row'),'session-toggle').length,1);assert.equal(find(rowOf('peek row'),'session-toggle')[0].textContent,'▸');
+  f.api.inventory();f.api.detailFlush();await f.flush();
+  assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/subagents')&&url.includes('sessionRef=peek-row')).length,1,'a cached row is never re-read');
+  assert.equal(f.messages.length,0);
 });
 test('forty dense bars consume only event summaries; long Unicode preview tails use the shared core',async()=>{
   const value='🌈'.repeat(100001)+'TAIL\nnext';const f=fixture(()=>page(Array.from({length:40},(_,i)=>tool(i,'streaming',value))));await f.api.browse(host);
@@ -350,18 +423,49 @@ test('large thinking bodies obey window budget and cannot silently crop selected
   const f=fixture(()=>page([{...event(1),thinking:[thinking('a'.repeat(5*1024*1024))]}]));await f.api.browse(host);const row=f.api.state.rows.get('r1'),used=f.api.state.used;f.select(row.thinking[0].body);
   assert.throws(()=>f.api.reconcile([{...event(1),thinking:[thinking('b'.repeat(5*1024*1024))]}],'delta','epoch'),/view limit/);assert.equal(row.thinking[0].body.textContent[0],'a');assert.equal(f.api.state.used,used);
 });
-test('activity labels are explicit and event age ticks; silence does not infer idle or cause actions',async()=>{
+test('activity is an age, not a state: silence never infers idle and no activity word or background count reaches the ribbon',async()=>{
   const liveState={state:'ready',owner:'owned',activity:{state:'thinking',thinkingTokens:1234,tool:null,attempt:null,lastEventAt:100},silence_observation:{duration:601}};
   const f=fixture(()=>page([event(1)],{liveState}));await f.api.browse(host);
-  for(const [state,label,extra]of [['idle','Idle'],['thinking','Thinking (1,234 tokens)'],['writing','Writing'],['tool','Running tool workflowy',{tool:'workflowy'}],['retrying','Retrying (attempt 3)',{attempt:3}],['permission','Waiting for permission'],['unknown','Activity unknown']]){
-    Object.assign(f.api.state.liveState.activity,{state,...extra});f.api.activity(105000);assert.ok(f.el('history-activity').textContent.startsWith(label));assert.match(f.el('history-activity').textContent,/last event 5 s ago/);
+  for(const [state,extra] of [['idle'],['thinking'],['writing'],['tool',{tool:'workflowy'}],['retrying',{attempt:3}],['permission'],['unknown']]){
+    Object.assign(f.api.state.liveState.activity,{state,...extra});f.api.activity(105000);
+    assert.equal(f.el('history-activity').textContent,'last event 5 s ago','state '+state+' is never a ribbon word');
+    assert.doesNotMatch(f.el('history-activity').textContent,/Idle|Thinking|Writing|Running tool|Retrying|Waiting for permission|Activity unknown/);
   }
-  f.api.activity(112000);assert.match(f.el('history-activity').textContent,/12 s ago/);assert.equal(f.requests.length,1);assert.equal(f.messages.length,0);
+  f.api.activity(112000);assert.match(f.el('history-activity').textContent,/^last event 12 s ago$/);assert.equal(f.requests.length,1);assert.equal(f.messages.length,0);
   f.api.activity(99950);assert.match(f.el('history-activity').textContent,/last event 0 s ago/);
   f.api.activity(94000);assert.match(f.el('history-activity').textContent,/last event time unknown/);
-  f.api.state.observationError='lost connection';f.api.state.liveState.activity.state='idle';f.api.activity(112000);assert.match(f.el('history-activity').textContent,/Offline.*activity unknown/);assert.doesNotMatch(f.el('history-activity').textContent,/^Idle/);
+  // A real observation failure still says so; it never turns silence into a guessed idle.
+  f.api.state.observationError='lost connection';f.api.state.liveState.activity.state='idle';f.api.activity(112000);
+  assert.match(f.el('history-activity').textContent,/^Offline \/ observation unavailable/);assert.doesNotMatch(f.el('history-activity').textContent,/^Idle/);
   f.api.state.observationError=null;f.api.state.liveState.activity.lastEventAt=null;f.api.activity(112000);assert.match(f.el('history-activity').textContent,/last event time unknown/);
-  await f.api.browse({...host,source:'linux-history'});assert.match(f.el('history-activity').textContent,/Stored history.*unknown/);
+  // Open background work keeps its count on the row, never on the ribbon.
+  f.api.state.liveState.background_tasks={a:{task_type:'local_bash'}};f.api.activity(112000);
+  assert.doesNotMatch(f.el('history-activity').textContent,/in background/);
+  await f.api.browse({...host,source:'linux-history'});assert.match(f.el('history-activity').textContent,/^Stored history/);assert.doesNotMatch(f.el('history-activity').textContent,/unknown|Idle/);
+});
+test('the conversation ribbon names the viewed session beside the pie and hides with no session, for either backend',async()=>{
+  const liveState={state:'ready',owner:'owned',settings_unverified:true,activity:{state:'thinking',thinkingTokens:1234,tool:null,attempt:null,lastEventAt:100}};
+  const row={...host,sessionLabel:'Manager-Session-262',title:'Manager-Session-262',liveState};
+  const f=fixture(()=>page([event(1)],{liveState}));f.setNow(105000);await f.api.browse(row);
+  const name=f.el('history-session-name'),banner=f.el('history-activity');
+  assert.equal(name.textContent,'Manager-Session-262');assert.equal(name.title,'Manager-Session-262');assert.equal(name.hidden,false);
+  assert.doesNotMatch(banner.textContent,/Manager-Session-262/,'the name is its own element, not part of the activity line');
+  assert.match(banner.textContent,/^last event 5 s ago · ⚠ settings unverified$/,'only the genuine warning rides the age');
+  // A chosen name (the shared rename store) reaches the ribbon on the next render without a read.
+  const before=f.requests.length;row.sessionLabel='Renamed by Dan';f.api.activity(106000);
+  assert.equal(name.textContent,'Renamed by Dan');assert.equal(name.title,'Renamed by Dan');assert.equal(f.requests.length,before);
+  // An archived conversation keeps its name and its honest read-only state.
+  f.api.state.session={...row,storeRef:'history',key:'claude:archived'};f.api.activity(112000);
+  assert.equal(name.textContent,'Renamed by Dan');assert.match(banner.textContent,/^📦 Archived conversation · read-only$/);
+  // No session: no invented name.
+  f.api.state.session=null;f.api.activity(112000);assert.equal(name.hidden,true);assert.equal(name.textContent,'');assert.equal(banner.textContent,'Choose a session');
+  // OpenCode's own readback is an age, never a busy/idle word; a failed read names itself.
+  const oc={backend:'opencode',id:'ses_ribbon0001',title:'OpenCode ribbon row',sessionRef:'ses_ribbon0001'};
+  f.api.state.session=oc;f.api.state.ocObservedAt=100000;f.api.state.ocBusyFact=null;f.api.activity(112000);
+  assert.equal(name.textContent,'OpenCode ribbon row');assert.match(banner.textContent,/^read 12 s ago · view only$/);
+  assert.doesNotMatch(banner.textContent,/busy|idle/i);
+  f.api.state.observationError='read refused';f.api.activity(112000);
+  assert.match(banner.textContent,/^last read failed: read refused · last good read 12 s ago · view only$/);
 });
 test('native result is a small keyed end-of-turn marker, never repeated assistant prose or untrusted receipt bodies',async()=>{
   const reply='U06B-STREAM-OK unique final reply',result={...event(2,reply),kind:'result',receipt:{subtype:'success',is_error:false,total_cost_usd:0.0123,usage:{input_tokens:100,output_tokens:40,cache_read_input_tokens:0,cache_creation_input_tokens:20},permission_denials:[{tool_name:'secret detail'}],result:reply,errors:['<img src=x> private body']}};
@@ -392,7 +496,7 @@ test('a measured context readout rides the live activity line with its as-of tim
   const progress={indexedBytes:2516582,indexedRecords:120,sourceBytes:5029000,status:'indexing',kind:'host-raw'};
   const liveState={state:'ready',owner:'owned',activity:{state:'idle',thinkingTokens:null,tool:null,attempt:null,lastEventAt:100}};
   const f=fixture(()=>page([event(1)],{liveState,contextReadout:readout,sourceProgress:progress}));await f.api.browse(host);
-  assert.match(f.el('history-activity').textContent,/^Idle · last event \d+ s ago · context 294K \/ 1M \(29%\) · as of \d{2}:\d{2}$/);
+  assert.match(f.el('history-activity').textContent,/^last event \d+ s ago · context 294K \/ 1M \(29%\) · as of \d{2}:\d{2}$/);
   assert.equal(f.el('history-activity').dataset.context,'measured');
   assert.equal(f.el('history-activity').title,readout.label);
   assert.match(f.el('history-window').textContent,/viewer memory \d+ bytes \(resident rows, not context\)/);
@@ -548,19 +652,20 @@ test('rename from the sidebar: the pencil turns the name into an input; Enter wr
   const posts=[];
   const f=fixture((url,opts)=>{if(url==='/api/claude/rename'){const body=JSON.parse(opts.body);posts.push(body);return env({uuid:body.uuid,name:body.name.trim()||null});}
     if(url.startsWith('/api/claude/sessions'))return env({sessions:[row],status:'complete',hasMore:false});});
-  await f.api.list();assert.match(f.el('sessions-list').textContent,/Session 00000009/);
-  const findClass=cls=>{const found=[];const walk=n=>{if(n.className===cls)found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found;};
+  await f.api.list();assert.match(f.el('sessions-pinned').textContent+f.el('sessions-list').textContent,/Session 00000009/);
+  const findClass=cls=>{const found=[];const walk=n=>{if(n.className===cls)found.push(n);for(const c of n.children||[])walk(c);};for(const root of [f.el('sessions-pinned'),f.el('sessions-list')])walk(root);return found;};
   const key=(k)=>({key:k,preventDefault(){},stopPropagation(){}});
   findClass('session-rename')[0].onclick({stopPropagation(){}});
   let input=findClass('session-rename-input')[0];assert.ok(input);assert.equal(input.value,'');assert.equal(findClass('session-open')[0].hidden,true);
   f.api.inventory();assert.ok(findClass('session-rename-input')[0],'a refresh never wipes a rename in progress');
   input.value='Manager-Session-185';input.onkeydown(key('Enter'));await f.flush();await f.flush();
   assert.deepEqual(posts,[{schemaVersion:1,backend:'claude',uuid:U(9),name:'Manager-Session-185'}]);
-  assert.match(f.el('sessions-list').textContent,/Manager-Session-185/);assert.equal(findClass('session-rename-input').length,0);assert.match(f.el('sessions-notice').textContent,/Renamed: Manager-Session-185/);
+  assert.match(f.el('sessions-pinned').textContent+f.el('sessions-list').textContent,/Manager-Session-185/);assert.equal(findClass('session-rename-input').length,0);assert.match(f.el('sessions-notice').textContent,/Renamed: Manager-Session-185/);
   findClass('session-rename')[0].onclick({stopPropagation(){}});input=findClass('session-rename-input')[0];assert.equal(input.value,'Manager-Session-185');
-  input.value='something else';input.onkeydown(key('Escape'));await f.flush();assert.equal(posts.length,1);assert.match(f.el('sessions-list').textContent,/Manager-Session-185/);
+  input.value='something else';input.onkeydown(key('Escape'));await f.flush();assert.equal(posts.length,1);assert.match(f.el('sessions-pinned').textContent+f.el('sessions-list').textContent,/Manager-Session-185/);
   findClass('session-rename')[0].onclick({stopPropagation(){}});input=findClass('session-rename-input')[0];input.value='  ';input.onkeydown(key('Enter'));await f.flush();await f.flush();
-  assert.equal(posts[1].name,'');assert.match(f.el('sessions-list').textContent,/Session 00000009/);assert.match(f.el('sessions-notice').textContent,/automatic name/);
+  assert.equal(posts[1].name,'');assert.match(f.el('sessions-pinned').textContent+f.el('sessions-list').textContent,/Session 00000009/);assert.match(f.el('sessions-notice').textContent,/automatic name/);
+  f.api.state.session=row;f.api.activity();assert.equal(f.el('history-session-name').textContent,'Session 00000009','the chosen name store reaches the conversation ribbon');
   assert.equal(f.messages.length,0);
 });
 
@@ -576,6 +681,35 @@ const ocEnv=sessions=>({schemaVersion:1,backend:'opencode',status:'complete',ses
 const find=(root,cls)=>{const out=[];const walk=n=>{if(String(n.className).split(' ').includes(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(root);return out;};
 const sessionsOf=(...rows)=>url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined;
 
+test('every row keeps its controls in one .session-actions band and every row has a glance, including phone leaves',async()=>{
+  const manager={...host,sessionRef:'band-manager',uuid:U(230),executionId:cc(230),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-230',
+    cwd:'/r/manager-sessions',capabilities:{subagents:true},liveState:{}};
+  const leaf={...host,sessionRef:'band-leaf',uuid:U(231),executionId:cc(231),role:'worker',displayRole:'worker',title:'band leaf',cwd:'/r/x'};
+  for(const sidebarOnly of [false,true]){
+    const oc=ocRow('bandoc',{program:null,kind:'seat',quick:true,title:'OC band row'});
+    const f=fixture(sessionsOf(manager,leaf),{sidebarOnly,opencode:()=>ocEnv([oc])});
+    await f.api.list();await f.api.ocList();
+    const rows=[...find(f.el('sessions-pinned'),'session-item'),...find(f.el('sessions-list'),'session-item')];
+    assert.equal(rows.length,3,sidebarOnly?'phone: manager pin, worker leaf and the OC row':'desktop: manager pin, worker leaf and the OC row');
+    const direct=row=>row.children.filter(n=>['session-copy','session-rename','session-glance-chip','oc-glance-chip'].includes(n.className));
+    for(const row of rows){
+      const actions=row.children.find(n=>n.className==='session-actions');
+      assert.ok(actions,'every row owns one action band');
+      assert.equal(direct(row).length,0,'no control is a direct child icon any more');
+      assert.equal(find(actions,'session-copy').length,1);
+      const glance=find(actions,'session-glance-chip').length+find(actions,'oc-glance-chip').length;
+      assert.equal(glance,1,'every row has its own glance chip');
+      assert.equal(find(actions,'session-rename').length,(sidebarOnly||String(row.className).split(' ').includes('oc-item'))?0:1);
+    }
+    // A phone leaf (nothing under it) now has the chip too, where the whole row used to be the glance tap.
+    const leafRow=rows.find(row=>find(row,'name-text')[0].textContent==='band leaf');
+    assert.equal(find(leafRow,'session-glance-chip').length,1);
+    assert.equal(find(leafRow,'oc-glance-chip').length,0);
+    // The OpenCode row's band carries copy and its own glance, never a Claude pencil.
+    const ocRowItem=rows.find(row=>String(row.className).split(' ').includes('oc-item'));
+    assert.equal(find(ocRowItem,'session-copy').length,1);assert.equal(find(ocRowItem,'oc-glance-chip').length,1);assert.equal(find(ocRowItem,'session-rename').length,0);
+  }
+});
 test('U2.2 setView owns week/month/all queries, stays page-local, and never filters server rows in the browser',async()=>{
   const writes=[],storage={getItem:()=>null,setItem:(key,value)=>writes.push([key,value])};
   const old={...host,sessionRef:'ancient',createdAt:1},f=fixture(sessionsOf(old),{storage,opencode:()=>ocEnv([])});
@@ -1050,12 +1184,15 @@ test('one definition of active: a turn open or waiting (turn closed, a backgroun
     {...live,liveState:{primary_turn_open:true}});                                   // only its worker is busy: the whole program is active
   const f=fixture(sessionsOf(manager,idleC,waitingC,busyC,busySeat));await f.api.list();
   const heads=f.el('sessions-list').children.map(g=>headingText(g.children[0]));
-  assert.deepEqual(heads,['Running now · 2 programs · 1 session','Favorite programs · 0','Manager Sessions · 1','Quick programs · 3 programs']);
+  assert.deepEqual(heads,['Running now · 2 programs','Favorite programs · 0','Manager Sessions · 1','Quick programs · 3 programs']);
+  // The one Manager is the remembered newest fallback, so it is pinned rather than lifted, and its
+  // own waiting flag travels with it: the pin outranks Running now.
+  assert.equal(f.el('sessions-pinned').hidden,false);assert.equal(f.el('sessions-pinned').children.length,1);
   const running=f.el('sessions-list').children[0],programs=find(running,'program');
   assert.ok(programs.every(p=>p.classList.contains('active-program')),'every active program is outlined');
   assert.match(running.textContent,/BBBBBB/);assert.match(running.textContent,/CCCCCC/);
   assert.ok(!find(f.el('sessions-list').children.find(g=>g.dataset.group==='programs:quick'),'program')[0].classList.contains('active-program'),'an idle program has no outline');
-  const flags=find(f.el('sessions-list'),'waiting-flag');
+  const flags=[...find(f.el('sessions-pinned'),'waiting-flag'),...find(f.el('sessions-list'),'waiting-flag')];
   assert.equal(flags.length,2,'the waiting Manager and the waiting Conductor; the busy worker spins instead');
   assert.match(flags[0].title,/Waiting \(waiting, not blocked\): its turn is closed; it is woken when one of its 1 background task completes\./);
   const busyRow=sidebarItems(f).find(n=>/busy/.test(n.textContent));assert.ok(busyRow.classList.contains('active'));assert.equal(find(busyRow,'waiting-flag').length,0);
@@ -1610,7 +1747,10 @@ test('U10.fade scope: only Running-now and home root names fade on both backends
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[quick,host],status:'complete',hasMore:false,listWindowDays:14}):undefined,{opencode:()=>({...ocEnv([oc]),windowDays:45})});f.setNow(now*1000);await f.api.list();await f.api.ocList();
   assert.equal(f.api.state.tree.programs.find(p=>p.core==='U10HOM').facts.nameFade,.5,'OpenCode roots share the host setting, not their separate 45-day filter');
   for(const title of find(f.el('sessions-list'),'program-title'))assert.equal(title.children[0].getAttribute('style'),'--program-name-fade:50%');
-  assert.equal(find(f.el('sessions-list'),'program-title').length,2);assert.equal(find(f.el('sessions-list'),'session-stub').length,1);
+  assert.equal(find(f.el('sessions-list'),'program-title').length,2);
+  // The host Manager row is this page's remembered fallback pin, so its home stub joins the running program's.
+  assert.equal(find(f.el('sessions-list'),'session-stub').length,2);
+  assert.ok(find(f.el('sessions-list'),'session-stub').some(n=>/↑ Manager · pinned at top/.test(n.textContent)));
   for(const root of [...sidebarItems(f),...find(f.el('sessions-list'),'oc-item'),...find(f.el('sessions-list'),'session-stub')]) {
     const walk=n=>{assert.equal(n.classList.contains('program-name-age'),false);assert.equal(n.getAttribute('style'),undefined);for(const child of n.children)walk(child);};walk(root);
   }
@@ -1861,7 +2001,7 @@ const assertStub=(group,text)=>{
   for(const key of ['tabindex','aria-hidden','role'])assert.equal(stub.attributes[key],undefined);
   return stub;
 };
-test('T2.1: the selected live Manager is pinned once with its watched children and an inert home stub; a Conductor clears the pin',async()=>{
+test('T2.1: the selected live Manager is pinned once with its watched children and an inert home stub; a Conductor keeps the remembered pin',async()=>{
   const manager={...host,sessionRef:'u2-manager',uuid:U(201),executionId:cc(201),sessionLabel:'Manager-Session-201',
     lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{primary_turn_open:true}},c=cond(202,'U2PINS',1);
   const child={...host,source:'native',role:'subagent',sessionRef:'u2-native',parentUuid:manager.uuid,agentId:'a1',title:'native task',scopes:[{scopeRef:'child-scope',label:'agent:a1'}]};
@@ -1884,19 +2024,30 @@ test('T2.1: the selected live Manager is pinned once with its watched children a
   assert.equal(f.el('sessions-pinned').hidden,false);
   await f.api.browse(c);
   assert.equal(f.api.state.blocked,false);
-  assert.equal(f.el('sessions-pinned').hidden,true);assert.equal(f.el('sessions-pinned').children.length,0);
-  assert.equal(find(sidebarGroup(f,'Running now'),'session-item').length,1,'former pin now lifts normally, since still busy');
-  assertStub(sidebarGroup(f,'Manager Sessions'),'↑ Manager-Session-201 · shown at top');
+  // A Conductor selection never replaces the remembered Manager family: the whole pin stays, only the
+  // browsed Conductor is selected, and the Manager's own home row keeps its pinned stub.
+  assert.equal(f.el('sessions-pinned').hidden,false);assert.equal(find(f.el('sessions-pinned'),'session-item').length,1);
+  assert.match(f.el('sessions-pinned').textContent,/Manager-Session-201/);
+  assert.equal(sidebarItems(f).filter(n=>n.classList.contains('selected')).length,1);
+  assertStub(sidebarGroup(f,'Manager Sessions'),'↑ Manager-Session-201 · pinned at top');
+  assert.equal(sidebarGroup(f,'Running now'),undefined,'a pinned Manager is not also lifted into Running now');
 });
 test('T2.2: a non-selected Manager waiting on one background task lifts into Running now and keeps its home stub',async()=>{
   const manager={...host,sessionRef:'u2-wait',uuid:U(211),executionId:cc(211),sessionLabel:'Manager-Session-211',
     lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}};
-  const f=fixture(sessionsOf(manager));await f.api.list();
+  // An explicit Manager choice elsewhere keeps this waiting Manager non-selected; the no-choice fallback
+  // would instead pin the only Manager and lift nothing.
+  const chosen={...host,sessionRef:'u2-chosen',uuid:U(209),executionId:cc(209),sessionLabel:'Manager-Session-209',createdAt:1,lifecycle:'sleeping',state:'collected'};
+  const f=fixture(sessionsOf(manager,chosen));await f.api.list();
+  f.api.state.topManager=chosen;f.api.inventory();
   const running=sidebarGroup(f,'Running now');assert.ok(running,'waiting root Manager is in Running now');
   assert.equal(headingText(running.children[0]),'Running now · 1 session');
   assert.equal(running.children[0].title,'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.');
-  assert.equal(find(running,'waiting-flag').length,1);assert.equal(sidebarItems(f).length,1);
-  assert.equal(f.el('sessions-pinned').hidden,true);assertStub(sidebarGroup(f,'Manager Sessions'),'↑ Manager-Session-211 · shown at top');
+  assert.equal(find(running,'waiting-flag').length,1);assert.equal(sidebarItems(f).length,2);
+  assert.equal(f.el('sessions-pinned').hidden,false);assert.match(f.el('sessions-pinned').textContent,/Manager-Session-209/);
+  const stubs=find(sidebarGroup(f,'Manager Sessions'),'session-stub').map(n=>n.textContent);
+  assert.ok(stubs.includes('↑ Manager-Session-211 · shown at top'),'the running Manager keeps its home stub');
+  assert.ok(stubs.includes('↑ Manager-Session-209 · pinned at top'),'the chosen pin keeps its home stub');
 });
 test('T2.3: an active host quick worker without program lineage lifts from its folder into Running now',async()=>{
   const quick=seat(221,{}, {lineage:undefined,title:'unowned quick job',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
@@ -1939,6 +2090,8 @@ test('T2.6: the first and only complete cold-start list already lifts an active 
   const quick=seat(251,{}, {lineage:undefined,title:'cold quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
   const f=fixture(sessionsOf(quick));await f.api.list();
   assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/sessions')).length,1);
+  // The list cadence's unwindowed Manager summary read pair lives in its own lane, never in the inventory count.
+  assert.equal(f.familyRequests.length,2);assert.ok(f.familyRequests.some(([url])=>/role=Manager/.test(url)));
   assert.equal(f.api.state.listPartial,false);assert.equal(headingText(f.el('sessions-list').children[0].children[0]),'Running now · 1 session');
   assert.equal(sidebarItems(f).length,1);assert.equal(f.api.state.placed.get('r:'+f.api.identityOf(quick)),'running');
   assertStub(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'↑ cold quick · shown at top');
@@ -1958,9 +2111,13 @@ test('U2 partial first scans cannot seed the hold, and filtered grouping ignores
 test('U2 Running now orders Managers, paged programs, then unpaged other roots, with home paging and counts intact',async()=>{
   const live={lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}};
   const managers=[2,1].map(n=>({...host,sessionRef:'u2-order-m'+n,uuid:U(270+n),executionId:cc(270+n),sessionLabel:'Manager-Session-'+n,createdAt:n,...live}));
+  // A quiet chosen Manager elsewhere keeps the two active ones non-selected, so both stay in Running now
+  // (the no-choice fallback would pin the highest of them instead).
+  const chosen={...host,sessionRef:'u2-order-chosen',uuid:U(274),executionId:cc(274),sessionLabel:'Manager-Session-3',createdAt:3,lifecycle:'sleeping',state:'collected'};
   const programs=Array.from({length:13},(_,i)=>cond(280+i,'P'+String(i).padStart(5,'0'),1,{...live,createdAt:100+i}));
   const roots=Array.from({length:31},(_,i)=>seat(300+i,{}, {...live,lineage:undefined,title:'root '+i,createdAt:200+i}));
-  const f=fixture(sessionsOf(...roots,...programs,...managers));await f.api.list();
+  const f=fixture(sessionsOf(...roots,...programs,...managers,chosen));f.api.state.topManager=chosen;await f.api.list();
+  assert.equal(f.el('sessions-pinned').hidden,false);assert.match(f.el('sessions-pinned').textContent,/Manager-Session-3/);
   const running=sidebarGroup(f,'Running now');assert.equal(headingText(running.children[0]),'Running now · 13 programs · 33 sessions');
   const entries=running.children.filter(n=>['session-item','program'].includes(n.className));
   assert.deepEqual(entries.slice(0,2).map(n=>find(n,'name-text')[0].textContent),['Manager-Session-2','Manager-Session-1']);
@@ -1974,20 +2131,24 @@ test('U2 Running now orders Managers, paged programs, then unpaged other roots, 
   assert.equal(find(sidebarGroup(f,'Running now'),'program').length,13,'selectedIn keeps a selected program visible beyond PROGRAM_PAGE');
   assert.equal(find(sidebarGroup(f,'Quick programs'),'session-stub').length,13,'its selected home stub also stays visible beyond the page');
   find(sidebarGroup(f,'Running now'),'group-foot')[0].children[0].onclick();
-  assert.equal(find(sidebarGroup(f,'Running now'),'program').length,13);assert.equal(sidebarItems(f).length,46);
+  assert.equal(find(sidebarGroup(f,'Running now'),'program').length,13);assert.equal(sidebarItems(f).length,47,'the pinned chosen Manager rides beside the 46 running rows');
 });
-test('U2 the detached watched block stays in the scroll container; hovering never pins or retains an old pin',()=>{
+test('U2 the detached watched block stays in the scroll container; a worker selection keeps the remembered pin and its watched children',()=>{
   const manager={...host,sessionRef:'u2-detached',uuid:U(341),executionId:cc(341),sessionLabel:'Manager-Session-341',capabilities:{subagents:true}};
+  const child={...host,source:'native',role:'subagent',sessionRef:'u2-detached-child',parentUuid:manager.uuid,agentId:'a1',title:'watched child',scopes:[{scopeRef:'child-scope',label:'agent:a1'}]};
   const quick=seat(342,{}, {lineage:undefined,title:'selected worker'}),f=fixture();
   f.el('sessions-scroll').append(f.el('sessions-info'),f.el('sessions-list'));
-  f.api.state.childParent=manager;f.api.state.session=manager;f.api.inventory();
+  f.api.state.childParent=manager;f.api.state.session=manager;f.api.state.children=[child];f.api.state.childLoaded=true;f.api.inventory();
   assert.equal(f.el('subagents-block').parentNode,f.el('sessions-scroll'));assert.equal(f.el('subagents-block').hidden,false);
   f.api.setSidebarHover(true);f.api.state.inventory=[manager,quick];f.api.inventory();
   assert.equal(f.el('subagents-block').parentNode,f.el('sessions-pinned').children[0]);assert.equal(f.el('sessions-pinned').hidden,false);
   f.api.state.session=quick;f.api.inventory();
-  assert.equal(f.el('sessions-pinned').hidden,true);assert.equal(f.el('sessions-pinned').children.length,0);
+  // Browsing a worker keeps the chosen Manager family pinned; only the worker is selected.
+  assert.equal(f.el('sessions-pinned').hidden,false);assert.match(f.el('sessions-pinned').textContent,/Manager-Session-341/);
+  assert.equal(sidebarItems(f).filter(n=>n.classList.contains('selected')).length,1);
   assert.equal(sidebarGroup(f,'Running now'),undefined,'a previous pin is not held or made running by hover');
-  assert.equal(find(sidebarGroup(f,'Manager Sessions'),'session-stub').length,0);assert.equal(sidebarItems(f).length,2);
+  assertStub(sidebarGroup(f,'Manager Sessions'),'↑ Manager-Session-341 · pinned at top');
+  assert.equal(sidebarItems(f).length,2);
   assert.equal(f.el('subagents-block').hidden,false,'watched children remain inside their normal expanded row');
 });
 
@@ -2048,6 +2209,7 @@ test('T3.2: quiet numbered Conductor runs fold on the first complete render, spl
   const core='U3RUNS',cs=Array.from({length:11},(_,i)=>cond(430+i,core,i+1,quietLive));cs[8].liveState={primary_turn_open:true};
   const f=fixture(sessionsOf(...cs));await f.api.list();
   assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/sessions')).length,1);
+  assert.equal(f.familyRequests.length,2,'the list cadence reads both unwindowed Manager summaries, in their own lane');
   assert.deepEqual(find(programOf(f,core),'conductor-fold').map(n=>n.textContent),['▸ Conductors -001 – -008','▸ Conductors -010 – -011']);
   assert.equal(sidebarItems(f).length,1);assert.match(sidebarItems(f)[0].textContent,/Conductor:\[ap:U3RUNS\]-009/);
   find(programOf(f,core),'conductor-fold')[0].onclick();
@@ -2156,7 +2318,8 @@ test('U3 active-only works on flattened Claude/OC members and root stubs without
   assert.equal(sidebarItems(flatView).length,0);ownState(flatView,flat,true);flatView.api.inventory();assert.equal(sidebarItems(flatView).length,1);ownState(flatView,flat);flatView.api.inventory();assert.equal(sidebarItems(flatView).length,1,'once shown also holds in the filtered view');
   const root=seat(614,{}, {...quietLive,lineage:undefined,title:'native root',capabilities:{subagents:true},liveState:{primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}}}),g=fixture(sessionsOf(root));await g.api.list();
   sectionControl(g,'Quick workers and helpers · quick-worker','section-active').onclick();assert.equal(find(sidebarGroup(g,'Quick workers and helpers · quick-worker'),'session-stub').length,1);ownState(g,root);g.api.inventory();
-  assert.equal(find(sidebarItems(g)[0],'session-toggle')[0].getAttribute('aria-expanded'),'false');assert.equal(g.api.state.expanded.size,0);
+  // A capability alone never draws an empty native expander: with no child ever read, the row has none.
+  assert.equal(find(sidebarItems(g)[0],'session-toggle').length,0,'no known children, no expander');assert.equal(g.api.state.expanded.size,0);
   const numbered=[1,2].map(n=>cond(615+n,'U3UNKN',n,quietLive)),unknown=cond(618,'U3UNKN',null,quietLive),h=fixture(sessionsOf(...numbered,unknown));await h.api.list();
   assert.equal(find(programOf(h,'U3UNKN'),'conductor-fold').length,1);assert.ok(treeOf(h,unknown));
 });
@@ -2325,7 +2488,8 @@ test('a Manager\'s doorbell on a freestanding quick worker names it, its role, "
   const r=forestRows(),manager={...host,sessionRef:'fs-bell',uuid:U(904),executionId:cc(904),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-193',
     cwd:'/r/manager-sessions',lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{bell:u4Task('bash /x/scripts/oc_seat.sh wait '+r.ocWorker.id+' --max 540')}}};
   const f=forestFixture(r,{rows:[manager,...r.claude]});await f.api.list();await f.api.ocList();
-  const bell=()=>find(f.el('sessions-list'),'waiting-flag').find(n=>n.textContent==='🔔 Doorbell');
+  const bell=()=>[...find(f.el('sessions-pinned'),'waiting-flag'),...find(f.el('sessions-list'),'waiting-flag')].find(n=>n.textContent==='🔔 Doorbell');
+  assert.equal(f.el('sessions-pinned').hidden,false,'the only numbered Manager is the remembered fallback pin');
   assert.equal(bell().title.split('\n')[1],'🔔 waits on Research: Sol vs Astra · Quick worker · no program · socket [ap:SOCKOC] — not blocking: wakes when that session stops');
   f.api.state.inventory.find(x=>x.executionId===manager.executionId).liveState.background_tasks={bell:u4Task('oc.sh seat wait '+r.lead.executionId)};f.api.inventory();
   assert.equal(bell().title.split('\n')[1],'🔔 waits on Claude lead · Quick worker · no program · socket [ap:SOCKCC] — not blocking: wakes when that session stops');

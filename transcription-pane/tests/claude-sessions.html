@@ -81,12 +81,18 @@
        .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(reading)}<\/script><script>${safe(quotaHalt)}<\/script><script>${safe(managerOrder)}<\/script><script>${safe(refineDefaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(readAloud)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(100);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api;
+    // The unwindowed Manager-family lane (role=Manager summaries and the OpenCode program inventory) is not a
+    // history read: every desktop list read starts it, and it must not disturb the real read counts.
+    const familyRead=([u])=>/[?&]role=Manager\b/.test(String(u)) || String(u).startsWith('/api/opencode/programs');
+    const otherReads=()=>w.fixture.requests.filter(([u])=>u!=='/api/pins' && !familyRead([u]));
     check('production initializes without errors',w.fixture.errors.length===0);
     check('inventory labels unknown/workspace and read-only source',el('sessions-list').textContent.includes('windows-history')&&el('sessions-list').textContent.includes('unknown'));
-    check('collected Manager row reads sleeping (reconnects on Send) and stays a Send target',
-      el('sessions-list').textContent.includes('Collected Manager')&&
-      el('sessions-list').textContent.includes('sleeping (reconnects on Send) · Send reconnects it'));
-    check('list does not automatically browse/target/inspect',api.state.session===null&&w.fixture.messages.length===0&&w.fixture.requests.filter(([u])=>u!=='/api/pins').length===1);
+    const pinnedDefault=el('sessions-pinned');
+    check('with nothing selected the only (unnumbered) Manager pins by the newest fallback and its home row is a stub',
+      !pinnedDefault.hidden&&pinnedDefault.textContent.includes('Collected Manager')&&
+      pinnedDefault.textContent.includes('sleeping (reconnects on Send) · Send reconnects it')&&
+      el('sessions-list').textContent.includes('↑ Collected Manager · pinned at top')&&api.state.session===null);
+    check('list does not automatically browse/target/inspect',api.state.session===null&&w.fixture.messages.length===0&&otherReads().length===1);
     [...el('sessions-list').querySelectorAll('.session-open')].find(b=>!b.textContent.includes('Collected Manager')).click();await sleep(50);
     check('full >200K safe prose and physical whitespace',el('history-events').textContent.endsWith('🌈'.repeat(100001))&&el('history-events').querySelector('.event-prose').nextSibling!==null);
     check('HTML-looking prose stays text',!el('history-events').querySelector('img')&&el('history-events').textContent.includes('<img'));
@@ -94,7 +100,7 @@
     check('known empty versus missing stored sizes',el('history-events').textContent.includes('In stored: 0 KiB')&&el('history-events').textContent.includes('Out stored: —'));
     check('three-line default',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='3');
     el('history-density').value='5';el('history-density').dispatchEvent(new w.Event('change'));
-    check('five-line display-only choice',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='5'&&w.fixture.requests.filter(([u])=>u!=='/api/pins').length===2);
+    check('five-line display-only choice',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='5'&&otherReads().length===2);
     el('history-tools').checked=true;el('history-tools').dispatchEvent(new w.Event('change'));
     check('tools filter retains underlying events/cursor',api.state.order.length===2&&getComputedStyle(el('history-events').children[1]).display==='none');
     el('history-tools').checked=false;el('history-tools').dispatchEvent(new w.Event('change'));
@@ -128,7 +134,8 @@
       contextReadout:{state:'measured',occupancy_tokens:294246,window_tokens:null,measured_at:1792005183.797},
       sourceProgress:{indexedBytes:1888752,sourceBytes:1888752,status:'complete',kind:'native-transcript'}};
     await api.browse(w.fixture.session);
-    check('actual history markup shows measured tokens, as-of time and transcript source progress',
+    check('actual history markup shows measured tokens, as-of time and transcript source progress, and the ribbon names the viewed session',
+      el('history-session-name').textContent==='Safe history'&&
       el('history-activity').textContent.endsWith(' · context 294K · as of '+new Date(1792005183.797*1000).toTimeString().slice(0,5))&&
       el('history-window').textContent.includes('viewer memory')&&!el('history-window').textContent.includes('stored view bytes')&&
       /viewer source 1\.9 MB \/ 1\.9 MB indexed \(transcript\)/.test(el('history-window').textContent));
@@ -232,17 +239,20 @@
       read:{mode:'tail',bytes:1048576,window:1000,size:4000000,ms:4.1}};
     const focusFetch=w.fetch;w.fetch=async(url,opts)=>{if(String(url).startsWith('/api/claude/glance?')){claudeGlances.push(String(url));return new Response(JSON.stringify(w.fixture.claudeGlance));}return focusFetch(url,opts);};
     const leadItem=()=>[...d.querySelector('.program').querySelectorAll('.session-item')].find(i=>i.querySelector('.role-word')?.textContent==='Quick worker:');
-    const chip=leadItem().querySelector(':scope > .session-glance-chip'),copyChip=leadItem().querySelector(':scope > .session-copy');
-    check('glance parity: a Claude row has a 💬 chip under its ⧉, inside the row\'s right margin, closed',
-      chip?.textContent==='💬'&&chip.getAttribute('aria-expanded')==='false'&&chip.getBoundingClientRect().top>=copyChip.getBoundingClientRect().bottom-2&&
-      Math.abs(chip.getBoundingClientRect().right-copyChip.getBoundingClientRect().right)<2&&!leadItem().querySelector('.claude-glance'));
+    const leadChip=()=>leadItem().querySelector('.session-actions > .session-glance-chip');
+    const rail=leadItem().querySelector(':scope > .session-actions'),chip=rail?.querySelector('.session-glance-chip'),copyChip=rail?.querySelector('.session-copy'),pencil=rail?.querySelector('.session-rename');
+    const chipBox=chip?.getBoundingClientRect(),copyBox=copyChip?.getBoundingClientRect(),pencilBox=pencil?.getBoundingClientRect(),leadBox=leadItem().getBoundingClientRect();
+    check('glance parity: a Claude row\'s ✎ ⧉ 💬 are one horizontal rail beside its first two lines, inside the row, closed',
+      !!rail&&chip?.textContent==='💬'&&chip.getAttribute('aria-expanded')==='false'&&!!pencil&&!!copyChip&&
+      pencilBox.right<=copyBox.left+1&&copyBox.right<=chipBox.left+1&&Math.abs(chipBox.top-copyBox.top)<2&&Math.abs(chipBox.bottom-copyBox.bottom)<2&&
+      chipBox.top>=leadBox.top-1&&chipBox.bottom<=leadBox.bottom+1&&chipBox.right<=leadBox.right+1&&!leadItem().querySelector('.claude-glance'));
     const generationNow=api.state.generation,sessionNow=api.state.session;
     chip.click();await sleep(80);
     const cg=()=>leadItem()?.querySelector('.claude-glance');
     check('glance parity: the 💬 reads /api/claude/glance once for that UUID (its folder as the hint); the conversation view is untouched',
       claudeGlances.length===1&&claudeGlances[0]==='/api/claude/glance?uuid='+lead.uuid+'&cwd=%2Fhome%2Fdan'&&!!cg()&&
       api.state.session===sessionNow&&api.state.generation===generationNow&&
-      leadItem().querySelector(':scope > .session-glance-chip').getAttribute('aria-expanded')==='true'&&leadItem().classList.contains('glancing'));
+      leadChip().getAttribute('aria-expanded')==='true'&&leadItem().classList.contains('glancing'));
     check('glance parity: the Claude glance shows its messages as the OpenCode one does, its head the row\'s state, model and newest record, its UUID with copy, no CodeNomad button',
       [...cg().querySelectorAll('.glance-msg .glance-text')].map(n=>n.textContent).join('|')==='go now|Checking the tree first.'&&
       cg().querySelector('.glance-msg[data-role=assistant] .glance-who').textContent.startsWith('said')&&cg().querySelector('.glance-id').textContent===lead.uuid&&
@@ -269,7 +279,7 @@
       callBox().dataset.state==='running'&&/^1m 0[4-7]s so far$/.test(callBox().querySelector('.glance-call-time').textContent)&&
       callBox().querySelector('.glance-who').textContent.startsWith('tool call running')&&/busy/.test(cg().querySelector('.glance-head').textContent));
     lead.primary_turn_open=false;
-    leadItem().querySelector(':scope > .session-glance-chip').click();await sleep(50);
+    leadChip().click();await sleep(50);
     check('glance parity: the 💬 closes it, and a closed glance is never read again',!cg()&&(api.state.glanceNextPoll=0,await api.pollGlances(),claudeGlances.length===3));
     // The OpenCode glance shows its call the same way (its busy fact decides running).
     // This assertion exercises a pre-activity server's legacy glance shape; fast activity is tested separately.
@@ -293,14 +303,14 @@
     check('usage-limit halt: a halted worker\'s row carries ⛔ after its name, the whole line on hover',
       flag()?.textContent==='⛔'&&workerLine.test(flag().title)&&leadItem().querySelector('.session-name').contains(flag())&&
       leadItem().querySelector('.session-open').title.split('\n')[0]===flag().title&&leadItem().classList.contains('halted'));
-    leadItem().querySelector(':scope > .session-glance-chip').click();await sleep(80);
+    leadChip().click();await sleep(80);
     check('usage-limit halt: its glance says the same line under its head',workerLine.test(cg()?.querySelector('.glance-halt')?.textContent || '')&&
       cg().querySelector('.glance-halt').previousElementSibling===cg().querySelector('.glance-head'));
     lead.quota_halt=halt({generation:0});api.inventory();
     check('usage-limit halt: a halt of an older generation (resumed since) shows nothing',!flag()&&!cg()?.querySelector('.glance-halt'));
     lead.quota_halt=null;lead.last_quota_halt=halt({cleared_by_input:'m1'});api.inventory();
     check('usage-limit halt: cleared (quota_halt null, last_quota_halt kept) the row and glance lose it',!flag()&&!leadItem().classList.contains('halted')&&!cg()?.querySelector('.glance-halt'));
-    leadItem().querySelector(':scope > .session-glance-chip').click();await sleep(30);
+    leadChip().click();await sleep(30);
     const manager={sessionRef:'halted-manager',uuid:'0000000f-0000-4000-8000-000000000000',executionId:'cc-0000000f-0000-4000-8000-000000000000',generation:3,source:'host',role:'Manager',displayRole:'manager',
       state:'ready',lifecycle:'live',cwd:'/home/dan',createdAt:3000,title:'Manager-Session-208',capabilities:{history:true},scopes:[{scopeRef:'hm-scope',label:'main'}],
       liveState:{state:'ready',quota_halt:halt({generation:3,rate_limit_type:'seven_day',status:'closed'})}};

@@ -332,8 +332,8 @@
     if(glare)check('the Programs frame follows the page\u2019s glare mode',pd.documentElement.dataset.glare==='on');
     if(shot==='programs-glance'||shot==='glance-large'){
       // The busy quick worker's 💬: its newest messages and its running tool call, shown under its row.
-      const worker=[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('tool and thinking views')&&n.querySelector(':scope > .session-glance-chip'));
-      worker.querySelector(':scope > .session-glance-chip').click();
+      const worker=[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('tool and thinking views')&&n.querySelector('.session-actions > .session-glance-chip'));
+      worker.querySelector('.session-actions > .session-glance-chip').click();
       check('glance open with its messages and running call',await until(()=>worker.isConnected?worker.querySelector('.claude-glance .glance-call'):
         pd.querySelector('.claude-glance .glance-call')));
       const glanceNode=pd.querySelector('.claude-glance'),scroller=pd.getElementById('sessions-scroll');

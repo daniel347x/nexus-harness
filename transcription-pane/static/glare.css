@@ -20,7 +20,7 @@
   --dim: #f1f4f9; --faint: #d3dae5; --control-border: #8796ad;
   /* sessions.css (the Programs sidebar) */
   --text: #fff; --text-2: #f1f4f9; --text-dim: #dbe1ea; --text-faint: #c3cbd7; --line-strong: #8796ad; --error-text: #ffd0d0;
-  --side-label: #fff; --side-meta: #e3e8ef; --side-group: #ccd4df; --side-child-label: #f4f6fa;
+  --side-label: #fff; --side-meta: #e3e8ef; --side-meta-color: #eef1f6; --side-group: #ccd4df; --side-child-label: #f4f6fa;
   --section-heading-color: #c9d2ff; --stub-text: #f0dfae; --note-color: #dbe1ea; --meta-color: #c3cbd7; --copy-color: #dbe1ea;
   --flag-color: #c3cbd7; --flag-mark: #ecc978; --more-color: #d3dae5; --thinking-note: #c3cbd7;
   --program-title: #fff; --program-meta: #e3e8ef; --program-name-faded: #b9c2cf;

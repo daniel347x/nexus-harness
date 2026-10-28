@@ -60,6 +60,11 @@
   --side-fs:13px; --side-item-bg:transparent; --side-item-hover:#20262f; --side-item-selected:#283245;
   --side-selected-border:#7fb2ff; --side-label:#e6eaf0; --side-meta:#9ba3b1; --side-live:#4fd98a; --side-group:#7d8594;
   --side-child-label:#c9cfd8; --side-selected-outline:rgba(169,201,255,.75);
+  /* session rows: --row-gutter is the one left edge every row's text starts at, flat or under a .tree-node
+     (the program head's own inset, so a program's title and its sessions line up); the row's second line is a
+     point above the shared micro size, a little brighter, and its action band one fixed target per control. */
+  --row-gutter:var(--tree-gutter); --side-meta-fs:calc(var(--fs-micro) + 1pt); --side-meta-color:#aeb6c3;
+  --row-open-pad:4px; --row-action-w:30px; --row-action-fs:19px;
   /* top-level sections only: distinct from the white-to-grey age scale and yellow activity */
   --section-heading-color:#a9b8ff; --section-heading-fs:15px; --section-heading-toggle-fs:12px;
   --stub-text:#a39670;
@@ -115,7 +120,7 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
 /* ------------------------------------------------------------------ sidebar */
 /* overflow-anchor:none: the list keeps its own reading position across redraws (sessions.js listAnchor); iOS WebKit has no native one. */
 #sessions-scroll { flex:1 1 auto; min-height:0; overflow:auto; overflow-anchor:none; }
-.session-stub { color:var(--stub-text); font-size:var(--fs-micro); padding:3px 6px 3px 20px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.session-stub { color:var(--stub-text); font-size:var(--fs-micro); padding:3px 6px 3px var(--row-gutter); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .program > .program-head { position:sticky; top:0; z-index:1; }
 .program > .program-head:not(:hover) { background:var(--bg); }
 /* New Manager and the list controls stay in view while the list scrolls under them */
@@ -196,13 +201,45 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 #sessions-list h3 { margin:10px 2px 3px; font-size:var(--fs-micro); font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--side-group); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #sessions-list > .session-group > h3 { font-size:var(--section-heading-fs); font-weight:650; color:var(--section-heading-color); }
 #sessions-list > .session-group > h3 > .section-toggle { font-size:var(--section-heading-toggle-fs); color:var(--section-heading-color); opacity:1; }
-.session-item { position:relative; border-left:2px solid transparent; border-radius:4px; margin:1px 0; }
+/* One row: the open button spans the row, reserving its controls (✎ ⧉ 💬) beside the name and metadata
+   only; the controls occupy the final column over those two lines. Everything else (waits, children, glances) spans the row's
+   full width in the rows below. */
+.session-item { position:relative; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; border-left:2px solid transparent; border-radius:4px; margin:1px 0; --row-action-count:0; --row-read-space:0px; }
+.session-item:has(> .session-actions > :nth-child(1)) { --row-action-count:1; }
+.session-item:has(> .session-actions > :nth-child(2)) { --row-action-count:2; }
+.session-item:has(> .session-actions > :nth-child(3)) { --row-action-count:3; }
 .session-item:hover { background:var(--side-item-hover); }
 .session-item.selected { background:var(--side-item-selected); border-left-color:var(--side-selected-border); }
-.session-item > .session-open { display:block; width:100%; text-align:left; background:transparent; border:0; padding:4px 42px 4px 20px; border-radius:4px; }
+/* Text starts at --row-gutter: the row's 2px selection border sits inside that figure, and the gutter is
+   reserved whether an expander is present or not, so every row (flat, tree, either backend) aligns. */
+.session-item > .session-open { grid-column:1 / -1; grid-row:1; display:block; width:100%; text-align:left; background:transparent; border:0; padding:var(--row-open-pad) 4px var(--row-open-pad) calc(var(--row-gutter) - 2px); border-radius:4px; }
+/* Reserve the action rail beside the first two text lines only. Telemetry and other real lines below them
+   retain the row's full width instead of being squeezed by large targets (especially on narrow phones). */
+.session-open > .session-name,.session-open > .session-meta { margin-right:calc(var(--row-action-count) * var(--row-action-w) + 3px + var(--row-read-space)); }
 .session-item > .session-open[hidden] { display:none; }
+/* Everything that is not the open button or its band spans the row under the text lines. */
+.session-item > :not(.session-open,.session-actions,.session-toggle,.session-copy,.session-rename,.session-glance-chip,.oc-glance-chip,.session-read,.session-rename-input) { grid-column:1 / -1; }
+/* The action band: one horizontal run at the right, as tall as the first two text lines (never the waits,
+   children or glances below), each control a full-height fixed-width target; its width never changes. */
+.session-item > .session-actions { grid-column:2; grid-row:1; display:flex; align-items:stretch; align-self:start; padding-right:3px;
+  height:calc(1.45 * var(--side-fs) + 1.35 * var(--side-meta-fs) + 2 * var(--row-open-pad)); }
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip) { position:static; display:flex; flex:none; align-items:center; justify-content:center;
+  width:var(--row-action-w); height:100%; padding:0; text-align:center; font-size:var(--row-action-fs); line-height:1; border-radius:4px; cursor:pointer; user-select:none; }
+.session-actions > :is(.session-rename,.session-copy) { color:var(--side-meta); }
+/* ✎ ⧉ 💬 left to right, whatever order the row appended them in. */
+.session-actions > .session-rename { order:0; }
+.session-actions > .session-copy { order:1; }
+.session-actions > :is(.session-glance-chip,.oc-glance-chip) { order:2; }
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip):hover { color:var(--text); background:var(--surface-3); }
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip):focus-visible,
+.session-actions > :is(.session-glance-chip,.oc-glance-chip)[aria-expanded=true] { background:var(--surface-3); }
+/* 💬 stays visible; ✎ and ⧉ appear on hover or on the selected row, as they always have. */
+.session-actions > :is(.session-glance-chip,.oc-glance-chip) { opacity:.55; }
+.session-actions > :is(.session-glance-chip,.oc-glance-chip):hover,
+.session-actions > :is(.session-glance-chip,.oc-glance-chip):focus-visible,
+.session-actions > :is(.session-glance-chip,.oc-glance-chip)[aria-expanded=true] { opacity:1; }
 #sessions-list h3 .group-count { font-weight:400; letter-spacing:0; text-transform:none; }
-.group-foot { display:flex; flex-wrap:wrap; gap:10px; padding:2px 6px 6px 20px; }
+.group-foot { display:flex; flex-wrap:wrap; gap:10px; padding:2px 6px 6px var(--row-gutter); }
 /* line 1 of each row: the role word, then the name on one line (ellipsis; the whole name is on hover) */
 .session-item .session-name { display:flex; align-items:baseline; gap:0 .35em; min-width:0; white-space:nowrap; }
 .session-item .session-name > .name-text { min-width:0; overflow:hidden; text-overflow:ellipsis; }
@@ -250,8 +287,11 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .program-meter-age[data-age=old] { color:var(--program-age-old); }
 .program-meter-tail { flex:none; width:var(--program-meter-live-space); }
 .tree-children { margin-left:var(--tree-indent); border-left:1px solid var(--tree-line); }
-.tree-node { position:relative; padding-left:var(--tree-gutter); }
-.tree-toggle { position:absolute; left:1px; top:5px; cursor:pointer; user-select:none; width:13px; text-align:center; font-size:10px; line-height:16px; border-radius:3px; color:var(--side-group); }
+.tree-node { position:relative; }
+/* If a row has both launch-tree and native-subagent expanders, stack them in the SAME reserved gutter;
+   even this row's role word and metadata keep the common text edge. */
+.tree-node:has(> .tree-toggle) > .session-item > .session-toggle { top:23px; }
+.tree-toggle { position:absolute; left:0; top:5px; cursor:pointer; user-select:none; width:12px; text-align:center; font-size:10px; line-height:16px; border-radius:3px; color:var(--side-group); }
 .tree-toggle:hover { color:var(--text); background:var(--surface-3); }
 .program-fold { flex:none; align-self:center; margin-left:auto; padding-left:6px; font-size:11px; font-weight:400; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .section-toggle { display:inline-block; margin-right:5px; font-size:10px; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
@@ -261,12 +301,7 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .oc-unavailable { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--error-text); opacity:.85; }
 /* a session row's inline glance, either backend (never the conversation view); on the desktop its 💬 chip opens it, the row opens the conversation */
 .session-item.glancing { background:var(--side-item-hover); }
-body:not(.phone-programs) .oc-item > .oc-glance-chip { position:absolute; top:3px; right:4px; width:20px; line-height:20px; text-align:center; font-size:12px; cursor:pointer; user-select:none; border-radius:3px; opacity:.55; }
-body:not(.phone-programs) .oc-item > .oc-glance-chip:hover,body:not(.phone-programs) .oc-item > .oc-glance-chip:focus-visible,body:not(.phone-programs) .oc-item > .oc-glance-chip[aria-expanded=true] { opacity:1; background:var(--surface-3); }
-/* a Claude row's 💬 sits under its ⧉, in the row's right margin on its second line (✎ and ⧉ hold the first) */
-body:not(.phone-programs) .session-item > .session-glance-chip { position:absolute; top:22px; right:4px; width:16px; line-height:18px; text-align:center; font-size:11px; cursor:pointer; user-select:none; border-radius:3px; opacity:.55; }
-body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.phone-programs) .session-item > .session-glance-chip:focus-visible,body:not(.phone-programs) .session-item > .session-glance-chip[aria-expanded=true] { opacity:1; background:var(--surface-3); }
-.oc-glance,.claude-glance { margin:0 4px 5px 20px; padding:4px 6px; border:1px solid var(--glance-border); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-micro); color:var(--text-2); }
+.oc-glance,.claude-glance { margin:0 4px 5px var(--row-gutter); padding:4px 6px; border:1px solid var(--glance-border); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-micro); color:var(--text-2); }
 .glance-head { color:var(--side-meta); margin-bottom:3px; overflow-wrap:anywhere; }
 .glance-error { color:var(--error-text); margin-right:6px; }
 .glance-msg { margin:3px 0; padding-left:6px; border-left:2px solid var(--line); }
@@ -305,12 +340,12 @@ body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.p
 .session-star.starred { color:#e8bd58; }
 .session-star:hover,.session-star:focus-visible { background:var(--surface-3); outline:1px solid var(--side-selected-outline); }
 .phone-programs .session-star { min-width:28px; min-height:28px; line-height:28px; text-align:center; touch-action:manipulation; }
-.session-rename-input { display:block; width:calc(100% - 44px); margin:3px 0 3px 20px; font:inherit; font-weight:600; background:var(--surface-3); color:var(--text); border:1px solid var(--focus); border-radius:4px; padding:2px 6px; }
-.session-twin { display:block; margin:0 0 3px 20px; width:max-content; max-width:calc(100% - 20px); cursor:pointer; font-size:var(--fs-micro); color:var(--link); opacity:.75; border-radius:3px; padding:0 4px; }
+.session-rename-input { display:block; grid-column:1; grid-row:1; width:auto; margin:3px 4px 3px var(--row-gutter); font:inherit; font-weight:600; background:var(--surface-3); color:var(--text); border:1px solid var(--focus); border-radius:4px; padding:2px 6px; }
+.session-twin { display:block; margin:0 0 3px var(--row-gutter); width:max-content; max-width:calc(100% - var(--row-gutter)); cursor:pointer; font-size:var(--fs-micro); color:var(--link); opacity:.75; border-radius:3px; padding:0 4px; }
 .session-twin:hover,.session-twin:focus-visible { opacity:1; background:var(--surface-3); }
 .session-twin[aria-pressed=true] { opacity:1; outline:1px solid var(--side-selected-outline); }
 .session-item .session-name { color:var(--side-label); font-weight:600; }
-.session-item .session-meta { display:block; color:var(--side-meta); font-size:var(--fs-micro); line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.session-item .session-meta { display:block; color:var(--side-meta-color); font-size:var(--side-meta-fs); line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 /* With its first/latest-turn times the status line may wrap, but only between its parts: the status, its
    models and each half of its times are one unit (a status too long for the list keeps its ellipsis), so
    a narrow list moves the times down instead of cutting the models or a time. */
@@ -322,9 +357,10 @@ body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.p
 .program-meta.meta-times > .meta-status { display:inline-block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom; }
 .program-meta > .session-times { color:var(--program-meta); }
 .session-times { color:var(--side-meta); font-variant-numeric:tabular-nums; }
+.session-meta > .session-times { color:inherit; }
 .session-times > .times-part { white-space:nowrap; }
 .child-times { display:block; font-size:var(--fs-micro); opacity:.9; }
-/* Telemetry (oc.sh telemetry) has its own lines under the times line, in the same gray and size: one line per run,
+/* Telemetry (oc.sh telemetry) keeps its own micro-size lines under the brighter/larger metadata: one line per run,
    oldest first, each opened by its mark (▶️ the fresh start, ↪️ each follow-up that resumed it); "so far" ends the live
    run's line. A row's runs are one grid, a column per cell (mark | moment → moment → moment → moment | ⚑ | so far), with
    tabular figures, so the columns line up from line to line; the 1fr last column keeps the others at their own width.
@@ -347,13 +383,15 @@ body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.p
 .session-tele .tele-phases { grid-column:2 / -1; white-space:normal; }
 .session-tele .tele-phase { white-space:nowrap; }
 .session-tele.tele-wrap .tele-phases { display:block; }
-.tele-detail { margin:0 6px 4px 20px; padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
+.tele-detail { margin:0 6px 4px var(--row-gutter); padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-item.active { background:var(--running-bg); }
 .session-item.active .session-name::before,.child-list > button.active .child-title::before { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }
+/* Activity stays visible after the name, rather than pushing only a busy row's role word to the right. */
+.session-item.active .session-name::before { order:1; align-self:center; margin:0 0 0 5px; }
 .child-list > button.active { background:var(--running-bg); }
 @keyframes pane-spin { to { transform:rotate(360deg); } }
 .session-item .session-bg { display:block; color:var(--running-text); font-size:var(--fs-micro); opacity:.8; }
-.session-waits { display:flex; flex-direction:column; gap:3px; padding:0 28px 5px 12px; font-size:var(--fs-micro); }
+.session-waits { display:flex; flex-direction:column; gap:3px; padding:0 6px 5px var(--row-gutter); font-size:var(--fs-micro); }
 .session-waits .wait-target { color:var(--running-text); overflow-wrap:anywhere; }
 .session-waits .wait-target[role=button] { cursor:pointer; text-decoration:underline; text-underline-offset:2px; }
 .session-item.live .session-name::after { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-left:6px; border-radius:50%; background:var(--side-live); vertical-align:1px; }
@@ -368,12 +406,13 @@ body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.p
 .manager-gauge[data-open=false] { box-shadow:inset 0 0 0 1.5px var(--side-meta); background:conic-gradient(var(--side-meta) calc(var(--gauge-fill, 0) * 1%), transparent 0); }
 .manager-gauge[data-open=false][data-known=false] { background:transparent; }
 .session-toggle,.session-copy { position:absolute; top:4px; cursor:pointer; user-select:none; color:var(--thinking-marker); font-size:11px; line-height:18px; width:16px; text-align:center; border-radius:3px; }
-.session-toggle { left:2px; }
+/* The row's left gutter holds its expander, right beside the text's fixed start. */
+.session-toggle { left:0; width:12px; }
 .session-copy { right:4px; color:var(--side-meta); opacity:0; }
 .session-item:hover .session-copy,.session-copy:focus-visible { opacity:1; }
 .session-copy:hover { color:var(--text); background:var(--surface-3); }
 .session-copy.copied { opacity:1; color:var(--side-live); }
-.session-children { margin:0 0 4px 18px; padding-left:6px; border-left:1px solid var(--line); }
+.session-children { margin:0 0 4px var(--row-gutter); padding-left:6px; border-left:1px solid var(--line); }
 .child-list > button { display:block; width:100%; text-align:left; margin:1px 0; padding:3px 6px; background:transparent; border:0; border-radius:3px; font-size:12px; color:var(--side-child-label); overflow-wrap:anywhere; }
 .child-list > button:hover { background:var(--side-item-hover); }
 .child-list > button[aria-pressed=true] { background:var(--side-item-selected); color:var(--text); }
@@ -382,7 +421,11 @@ body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.p
 .session-children .child-title { font-weight:600; }
 .session-children .child-sub { display:block; color:var(--side-meta); font-size:var(--fs-micro); }
 .children-foot { font-size:var(--fs-micro); color:var(--side-meta); display:flex; flex-wrap:wrap; gap:6px; align-items:baseline; padding:1px 6px; }
+/* The detached subagent block's foot disappears while its status is empty and it has no control to offer
+   (Refresh and More move onto a row's meta while they have a purpose). */
+.children-foot:has(#subagents-status:empty):not(:has(button:not([hidden]))) { display:none; }
 .children-foot [role=status] { flex:1; min-width:0; }
+.session-child-controls { display:inline-flex; gap:6px; margin-right:6px; }
 button.link { background:none; border:0; padding:0; color:var(--link); font-size:var(--fs-micro); }
 #subagents-block[data-detached] { margin:10px 0 0; border-top:1px solid var(--line); border-left:0; padding:4px 0 0; }
 #subagents-block[data-detached]::before { content:"Subagents of the selected session"; display:block; font-size:var(--fs-micro); color:var(--side-group); text-transform:uppercase; letter-spacing:.04em; margin:0 0 2px 2px; }
@@ -399,15 +442,21 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .desktop-view[hidden] { display:none; }
 #desktop-view-frame { flex:1; display:block; width:100%; height:100%; border:0; background:var(--bg); }
 body.side-dragging #desktop-view-frame { pointer-events:none; }
-#history-topbar { flex:none; position:sticky; top:0; z-index:1; }
-.context-gauge { position:absolute; z-index:2; left:24px; top:calc(50% - var(--gauge-size) / 2); width:var(--gauge-size); height:var(--gauge-size); border-radius:50%; cursor:help;
+/* The status topbar is one row: the context pie, the conversation's name immediately beside it, then the
+   activity banner (whose own state dot stays inside it). The name alone may shrink; the pie never does. */
+#history-topbar { flex:none; position:sticky; top:0; z-index:1; display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+#history-session-name { order:1; flex:0 1 auto; min-width:0; max-width:min(35%,28ch); color:var(--link); font-size:var(--fs-base); font-weight:650; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#history-session-name:empty { display:none; }
+.context-gauge { order:0; flex:none; position:relative; z-index:auto; left:auto; top:auto; width:var(--gauge-size); height:var(--gauge-size); border-radius:50%; cursor:help;
   box-shadow:0 0 0 1px var(--gauge-ring);
   --gauge-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-orange-at)) / (var(--gauge-red-at) - var(--gauge-orange-at)), 1) * 100%),
     color-mix(in oklch, var(--gauge-orange) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-green-until)) / (var(--gauge-orange-at) - var(--gauge-green-until)), 1) * 100%), var(--gauge-green)));
   background:conic-gradient(var(--gauge-color) calc(var(--gauge-fill, 0) * 1%), var(--gauge-rest) 0); }
 .context-gauge[data-known=false] { background:var(--gauge-unknown); opacity:.55; }
 .context-gauge[data-known=tokens] { background:repeating-conic-gradient(var(--gauge-unknown) 0 10deg, var(--gauge-rest) 10deg 20deg); }
-#history-activity { flex:none; position:relative; padding:6px 10px 6px 48px; border:1px solid var(--activity-border); border-radius:5px; background:var(--activity-bg); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; }
+#history-activity { position:relative; padding:6px 10px 6px 26px; border:1px solid var(--activity-border); border-radius:5px; background:var(--activity-bg); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; }
+/* In the status row the banner takes the remaining width after the pie and the name. */
+#history-topbar > #history-activity { order:2; flex:1 1 240px; min-width:0; }
 #history-activity::before { content:""; position:absolute; left:10px; top:calc(50% - 4px); width:8px; height:8px; border-radius:50%; background:var(--activity-dot-unknown); }
 #history-activity[data-state=idle]::before { background:var(--activity-dot-idle); }
 #history-activity[data-state=thinking]::before { background:var(--activity-dot-thinking); box-shadow:0 0 6px var(--activity-dot-thinking); }
@@ -417,6 +466,8 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-activity[data-state=permission]::before { background:var(--activity-dot-permission); }
 #history-activity[data-state=busy]::before { background:var(--activity-dot-tool); box-shadow:0 0 6px var(--activity-dot-tool); }
 #history-halt { flex:none; margin:4px 0 0; padding:5px 10px; border:1px solid var(--halt-border); border-radius:5px; background:var(--halt-bg); color:var(--halt-text); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; white-space:pre-line; }
+/* While the halt line still sits inside the status topbar, it takes a whole second row of it. */
+#history-topbar > #history-halt { order:3; flex:0 0 100%; }
 #history-halt[hidden] { display:none; }
 /* the OpenCode conversation header: where Dan is (title, ses_ id with copy, Open in CodeNomad) */
 .oc-header { flex:none; margin:3px 0 2px; padding:3px 8px; border:1px solid var(--glance-border); border-left:2px solid var(--backend-opencode); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-small); }

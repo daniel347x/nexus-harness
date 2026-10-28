@@ -9,8 +9,12 @@ const session={sessionRef:'session',uuid:'native-uuid',title:'Test',cwd:'unknown
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
 const callEvent=n=>({...event(n),calls:[{callRef:'call'+n,block:0,id:'id'+n,name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:env({status:'unavailable',reason:'test'})}]});
 const page=(events,extra={})=>env({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',...extra});
-function fixture(transport,{embedded=true,opencode}={}) {
-  const elements=new Map(),requests=[],messages=[],timers=new Map(),ocRequests=[];let time=100000,timerId=0;
+function fixture(transport,{embedded=true,opencode,family}={}) {
+  const elements=new Map(),requests=[],messages=[],timers=new Map(),ocRequests=[],familyRequests=[];let time=100000,timerId=0,familyPending=false;
+  // loadManagerFamily's unwindowed Manager summary read (role=Manager) is its own lane, never counted as a
+  // conversation page or a windowed inventory read. Its paired OpenCode programs read keeps the test's rows.
+  const familyClaude=url=>url.startsWith('/api/claude/sessions') && /[?&]role=Manager(?:&|$)/.test(url);
+  const familyAnswer=async(url,options)=>{familyRequests.push([url,options]);const data=await family?.(url,options);return new Response(JSON.stringify(data ?? env({sessions:[],status:'complete',hasMore:false})));};
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v};
       const classes=new Set();this.classList={add:k=>classes.add(k),contains:k=>classes.has(k),toggle:(k,v)=>{if(v===undefined)v=!classes.has(k);v?classes.add(k):classes.delete(k);}};}
@@ -32,13 +36,17 @@ function fixture(transport,{embedded=true,opencode}={}) {
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,Date:class extends Date{static now(){return time;}},
     setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
     BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{
+      // The list cadence's unwindowed Manager summary read is its own lane, never a conversation page nor a
+      // windowed inventory read; its paired OpenCode programs read keeps the test's own rows.
+      if(familyClaude(url)){familyPending=true;return familyAnswer(url,options);}
+      if(familyPending && url==='/api/opencode/programs'){familyPending=false;familyRequests.push([url,options]);const d=await opencode?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'complete',sessions:[]}));}
       // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
       if(url.startsWith('/api/opencode/')){ocRequests.push(url);const d=await opencode?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
       requests.push([url,options]);
       let data=await transport?.(url,options);if(data===undefined){if(url==='/api/tool-selection')data=box;else if(url.startsWith('/api/claude/sessions'))data=env({sessions:[session],hasMore:false,status:'complete'});else data=page([event(1)]);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
   vm.runInNewContext(shared+'\n'+core+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
-  const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,ocRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
+  const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,ocRequests,familyRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('real page loads only shared pure helpers and one history owner, no scanner/editor/second inspector',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
@@ -56,6 +64,12 @@ test('T5.7: the one Reload chip is on the ribbon directly after Subagents, not i
   assert.match(ribbon,/<button id="ribbon-subagents"[^>]*>Subagents<\/button>\s*<button id="history-reload" class="chip" disabled title="Read this conversation again from the server and land on its newest turn, Following">Reload<\/button>/);
   const more=html.slice(html.indexOf('<details id="history-more-info"'),html.indexOf('<div id="history-ribbon"'));
   assert.doesNotMatch(more,/id="history-reload"/);
+});
+test('T5.8: the desktop ribbon names the viewed conversation in its own element beside the context pie, apart from the activity line',()=>{
+  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
+  assert.match(html,/<div id="history-topbar"><span id="context-gauge"[^>]*><\/span>\s*<span id="history-session-name" hidden><\/span>\s*<div id="history-activity" role="status" aria-live="off">Choose a session<\/div>/);
+  assert.equal((html.match(/id="history-session-name"/g)||[]).length,1,'one name element, never a second readback');
+  assert.match(source,/\$\('history-session-name'\)/,'activity() owns the name text/title, not the sidebar');
 });
 test('T2.7: sidebar markup pins above its own scroll container and program heads stick without changing hover',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
@@ -385,7 +399,13 @@ test('Dan 216: native workers and stored history never auto-target the editor; o
 test('Dan: inventory follows fresh launches on its modest automatic cadence without retargeting existing editor intent',async()=>{
   let launched=false,lists=0;const fresh={...session,sessionRef:'new',title:'Fresh Manager',source:'host',role:'Manager',state:'ready',capabilities:{nativeInput:true,controls:true}};
   const f=fixture(url=>{if(url.startsWith('/api/claude/sessions')){lists++;return env({sessions:launched?[session,fresh]:[session],status:'complete',hasMore:false});}return page([]);});await f.api.list();launched=true;
-  for(let i=0;i<4;i++)f.advance();await f.api.poll();await f.flush();assert.equal(lists,2);assert.match(f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children[1].textContent,/Fresh Manager.*live/);assert.equal(f.messages.length,0);
+  for(let i=0;i<4;i++)f.advance();await f.api.poll();await f.flush();
+  assert.equal(lists,2,'the launch cadence reads the windowed inventory twice, never the Manager lane');
+  assert.equal(f.familyRequests.length,2,'the unwindowed Manager summaries ride their own lane');
+  // The fresh Manager is the remembered newest fallback, so it pins at the top and leaves a home stub.
+  assert.equal(f.el('sessions-pinned').hidden,false);assert.match(f.el('sessions-pinned').textContent,/Fresh Manager/);assert.match(f.el('sessions-pinned').textContent,/live/);
+  assert.equal(f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children[1].textContent,'↑ Fresh Manager · pinned at top');
+  assert.equal(f.messages.length,0);
 });
 test('ended Manager successor link works even when the live row is outside the mounted inventory page',async()=>{
   const live={...session,sessionRef:'live-session',uuid:'live-uuid',title:'Live outside this page',source:'host',role:'Manager',state:'ready',lifecycle:'live',executionId:'cc-live',targetRef:'N'.repeat(32),scopes:[{label:'main',scopeRef:'live-scope'}],capabilities:{nativeInput:true,controls:true}},old={...session,source:'host',role:'Manager',state:'exited',lifecycle:'ended',successor:live};
@@ -484,9 +504,12 @@ test('ownership-unknown, worker and archived history rows gain no reconnect word
   const worker={...session,source:'host',role:'worker',state:'exited',lifecycle:'ended',executionId:'cc-worker',uuid:'worker-uuid',title:'Worker row',capabilities:{nativeInput:false,controls:false,reconnect:false}};
   const history={...session,title:'Archived history',state:'unmanaged-history'};
   const f=fixture(()=>env({sessions:[unknown,worker,history],status:'complete',hasMore:false}));await f.api.list();
-  const rows=f.el('sessions-list').children.flatMap(group=>group.children.slice(1)).map(n=>n.textContent);
-  assert.equal(rows.length,3);
+  // The ownership-unknown row is a Manager: the remembered fallback pins it, so its row lives above the groups.
+  const pinned=f.el('sessions-pinned').children.map(n=>n.textContent);
+  const rows=[...pinned,...f.el('sessions-list').children.flatMap(group=>group.children.slice(1)).filter(n=>n.className==='session-item').map(n=>n.textContent)];
+  assert.equal(rows.length,3);assert.match(pinned[0],/Unknown owner/);
   for(const row of rows){assert.doesNotMatch(row,/reconnects on Send|Send reconnects it/);assert.match(row,/history \/ context only/);}
+  assert.equal(f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children[1].textContent,'↑ Unknown owner · pinned at top');
 });
 
 // ---------------------------------------------------------------- round 2: Dan's first real use

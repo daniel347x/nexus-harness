@@ -37,6 +37,10 @@
         lifecycle:'live',capabilities:{},liveState:{},...extra});
       const manager=seat(1,{role:'manager',displayRole:'manager',title:'Manager with native subagents',createdAt:1010,
         capabilities:{nativeInput:true,controls:true,reconnect:true,subagents:true}});
+      // The newest numbered Manager of the whole inventory: with no Manager picked it is the one pinned above the
+      // list (the unnumbered Manager below keeps its ordinary Manager Sessions row).
+      const pinnedManager=seat(13,{role:'manager',displayRole:'manager',title:'Manager-Session-184',createdAt:1009,
+        capabilities:{nativeInput:true,controls:true,reconnect:true},liveState:{}});
       const conductor=seat(2,{role:'conductor',displayRole:'conductor',createdAt:1011,liveState:{primary_turn_open:true},
         title:'[ap:TREE01]-001 · ⚡ Phone programs: one sidebar renderer',
         lineage:{program:'TREE01',kind:'conductor',conductorN:1,quickProgram:true,managerSession:'184',entryAction:'start',title:'[ap:TREE01]-001 · ⚡ Phone programs: one sidebar renderer'},
@@ -78,7 +82,7 @@
         directory:'/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker'};
       const ocFreeHelper={id:'ses_freehp01',program:null,kind:'helper',quick:true,parentSeat:'ses_freeqw01',
         title:'[ap:FREE01]-001 ▸ ⚡ quick helper · under the OpenCode worker',busy:false,agent:'build',createdAt:1023,updatedAt:1792302100,idleAt:1792302100};
-      fixture.rows={manager:manager,conductor:conductor,freeWorker:freeWorker,ocHelper:ocHelper,ocFreeWorker:ocFreeWorker,ocFreeHelper:ocFreeHelper};
+      fixture.rows={manager:manager,pinnedManager:pinnedManager,conductor:conductor,freeWorker:freeWorker,ocHelper:ocHelper,ocFreeWorker:ocFreeWorker,ocFreeHelper:ocFreeHelper};
       // oc.sh telemetry as the pane server answers it (scripted): a program's rows, or freestanding Claude sessions.
       const teleSeg=(full,short,over)=>({key:'k#0',segment:0,kind:'fresh',label:'fresh',full,short:short||full,line:'fresh · '+full,flags:[],notes:[],live:false,...over});
       const teleEntry=(sid,role,phases,segments)=>({sid,backend:sid.startsWith('cc-')?'claude':'opencode',role,roleSource:'title',phases,unit:phases?'U01':null,lastT:1,segments});
@@ -92,7 +96,7 @@
             if(q.cursor!=='phone-programs-2')throw new Error('unexpected inventory cursor '+q.cursor);
             if(fixture.laterPageFails)return new Response('{}',{status:503});
             data=env({sessions:[quietBranch,quietLeaf,freeWorker,freeHelper,twin,history,runningChild],hasMore:false,status:'complete'});
-           }else data=env({sessions:[manager,conductor,worker,helper,...fixture.extra],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
+           }else data=env({sessions:[manager,pinnedManager,conductor,worker,helper,...fixture.extra],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
         }else if(u.pathname==='/api/pins'){
           const body=options.method==='POST'&&options.body?JSON.parse(options.body):null;
           if(body){const pins={...fixture.pins};if(body.pinned)pins[body.key]={pinned_at:Date.now()/1000};else delete pins[body.key];fixture.pins=pins;fixture.pinPosts.push(body);}
@@ -198,11 +202,11 @@
       await until(()=>$('sessions-status').textContent.includes('host inventory')&&d.querySelector('.oc-item')&&$('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'))&&
       fx.sessionPages.slice(0,2).join('|')==='|phone-programs-2'&&coldClaude?.[0]==='/api/claude/sessions?details=0&native=0&view=week'&&coldClaude?.[1]==='GET'&&fx.ocReads>=1&&
       $('sessions-status').textContent.includes('stored native history loads on request (2 server pages)')&&
-      $('sessions-filter-status').textContent==='12 shown · 12 listed · 11 in the whole inventory · OpenCode: 3 sessions'&&
-      $('sessions-pinned').hidden&&$('sessions-notice').hidden);
+      $('sessions-filter-status').textContent==='13 shown · 13 listed · 12 in the whole inventory · OpenCode: 3 sessions'&&
+      !$('sessions-pinned').hidden&&$('sessions-pinned').textContent.includes('Manager-Session-184')&&fx.history.state.session===null&&$('sessions-notice').hidden);
 
     check('Running now leads with the busy program; the quiet work keeps its home sections in the desktop order',
-      groupLabels()==='Running now · 1 program · 2 sessions|Favorite programs · 0|Manager Sessions · 1|Quick programs · 1 program|Quick workers and helpers · quick-worker · 4|Other · 1');
+      groupLabels()==='Running now · 1 program · 2 sessions|Favorite programs · 0|Manager Sessions · 2|Quick programs · 1 program|Quick workers and helpers · quick-worker · 4|Other · 1');
 
     const program=groupOf('Running now').querySelector('.program');
     check('the program row names its Conductor, core, Manager Session and size, and stays open while anything in it is active',
@@ -256,12 +260,13 @@
     await until(()=>!!teleOf(itemOf('a nested worker'))&&!!teleOf(ocHelperRow())&&!!teleOf(itemOf('freestanding, outside any program')));
     const condTele=[...d.querySelectorAll('#sessions-list .session-item')].map(teleOf).find(t=>runs(t).some(r=>r.includes('context 35.6 → 522 KT · 126 min')));
     const timesOf=t=>t?.previousElementSibling?.querySelector('.session-times'),inside=(n,box)=>{const r=n.getBoundingClientRect();return r.left>=box.left-0.5&&r.right<=box.right+0.5;};
-    check('telemetry: one read for the program and one for the freestanding tree; it starts on its own line directly under the times line, in the same (brighter) gray and size as the times',
+    check('telemetry: one read for the program and one for the freestanding tree; it keeps its own micro line directly under the times line, while that second line above is one point larger and brighter',
       fx.teleReads.includes('?program=TREE01')&&fx.teleReads.some(x=>x.startsWith('?sid='))&&!!condTele&&
       condTele.previousElementSibling.classList.contains('session-meta')&&!!timesOf(condTele)&&
       condTele.getBoundingClientRect().top>=timesOf(condTele).getBoundingClientRect().bottom-0.5&&
-      w.getComputedStyle(condTele).color===w.getComputedStyle(timesOf(condTele)).color&&
-      w.getComputedStyle(condTele).color==='rgb(155, 163, 177)'&&w.getComputedStyle(condTele).fontSize===w.getComputedStyle(timesOf(condTele)).fontSize);
+      w.getComputedStyle(condTele).color==='rgb(155, 163, 177)'&&w.getComputedStyle(condTele).fontSize==='10.5px'&&
+      Math.abs(parseFloat(w.getComputedStyle(condTele.previousElementSibling).fontSize)-10.5-4/3)<.1&&
+      w.getComputedStyle(condTele.previousElementSibling).color==='rgb(174, 182, 195)'&&w.getComputedStyle(timesOf(condTele)).color==='rgb(174, 182, 195)');
     const wTele=teleOf(itemOf('a nested worker')),wOpen=wTele.parentNode.getBoundingClientRect();
     // A run has no box of its own in the grid (display:contents): its cells are the grid items (flex items when the row wraps).
     const box=n=>n.getBoundingClientRect(),runsOf=t=>[...t.querySelectorAll('.tele-run')];
@@ -318,10 +323,12 @@
     check('a wider list shows the same chain as one grid, each run on one line, the columns lined up',
       !wideTele.classList.contains('tele-wrap')&&runsOf(wideTele).every(r=>lines(r)===1)&&JSON.stringify(runs(wideTele))===JSON.stringify(W_RUNS)&&columns(wideTele)&&
       w.getComputedStyle(wideTele).display==='grid'&&w.getComputedStyle(wideTele).fontVariantNumeric==='tabular-nums');
+    // Even below a normal phone width, the action rail reserves only the first two lines: telemetry keeps
+    // the full row width and still wraps with every cell whole instead of shrinking into the icon column.
     frame.style.width='290px';
     await redrawTele(()=>nested().classList.contains('tele-wrap'));
-    const tightTele=nested();
-    check('narrower than its grid, the row wraps between moments rather than drop a bracket: every cell whole and inside the row, each moment with its arrow, and the runs still line up',
+    const tightTele=nested(),tightMeasure='('+tightTele.clientWidth+' px text / '+tightTele.scrollWidth+' px content, '+runsOf(tightTele).map(r=>lines(r)).join(',')+' lines)';
+    check('narrower than its grid, the row wraps between moments rather than drop a bracket: every cell whole and inside the row, each moment with its arrow, and the runs still line up '+tightMeasure,
       tightTele.classList.contains('tele-wrap')&&JSON.stringify(runs(tightTele))===JSON.stringify(W_RUNS)&&cellsWhole(tightTele)&&pairsWhole(tightTele)&&runsOf(tightTele).some(r=>lines(r)>1)&&
       tightTele.scrollWidth<=tightTele.clientWidth+1&&columns(tightTele)&&ordered(tightTele)&&runsOf(tightTele).every(r=>lines(r)===lines(runsOf(tightTele)[0])));
     // The phone's Programs frame hidden behind Chat: a redraw then cannot measure (Chrome lays out nothing there; WebKit
@@ -337,9 +344,10 @@
     check('shown again, its rows are fitted',nested().classList.contains('tele-wrap')&&nested().scrollWidth<=nested().clientWidth+1&&columns(nested())&&cellsWhole(nested()));
     frame.style.width='390px';await sleep(60);
 
-    check('an OpenCode row with sessions under it toggles them on tap, so its glance sits on a 💬 chip; a leaf row has no chip',
+    check('an OpenCode row with sessions under it toggles them on tap, and every OpenCode row now carries its own 💬 chip',
       ocFree().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&!!ocFreeHelperRow()&&
-      ocFree().querySelector('.oc-glance-chip')?.getAttribute('aria-expanded')==='false'&&!ocHelperRow().querySelector('.oc-glance-chip'));
+      ocFree().querySelector('.session-actions > .oc-glance-chip')?.getAttribute('aria-expanded')==='false'&&
+      ocHelperRow().querySelector('.session-actions > .oc-glance-chip')?.getAttribute('aria-expanded')==='false');
     await click(ocFree().querySelector('.session-open'),()=>!ocFreeHelperRow());
     check('tapping the OpenCode worker row closes the helper under it without a glance read',
       ocFree().querySelector('.session-open').getAttribute('aria-expanded')==='false'&&fx.glanceReads.length===0&&!ocFree().querySelector('.oc-glance'));
@@ -361,15 +369,16 @@
     check('tapping the chip again closes the glance and leaves the read-only list in place',
       ocFree().querySelector('.oc-glance-chip').getAttribute('aria-expanded')==='false'&&!ocFree().classList.contains('glancing')&&!!ocFreeHelperRow());
     await click(ocHelperRow().querySelector('.session-open'),()=>ocHelperRow()?.querySelector('.glance-msg[data-role=assistant]'));
-    check('an OpenCode row with nothing under it still opens its glance with a tap on the row',
+    check('an OpenCode leaf row also carries its 💬 chip, and a tap on the row still opens its glance',
+      ocHelperRow().querySelector('.session-actions > .oc-glance-chip')?.getAttribute('aria-expanded')==='true'&&
       ocHelperRow().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&fx.glanceReads.at(-1)==='ses_treehelp1');
     await click(ocHelperRow().querySelector('.session-open'),()=>!ocHelperRow().querySelector('.oc-glance'));
 
-    // A Claude row's glance, with the OpenCode row's gesture: a row with nothing under it is its own glance tap; a row
-    // with sessions (or native subagents) under it keeps that tap and carries the glance on a 💬 chip under its ⧉.
+    // A Claude row's glance, with the OpenCode row's gesture: every row carries the 💬 chip on its one action rail;
+    // a row with nothing under it is still its own glance tap.
     const oldRow=()=>itemOf('An old transcript with no host record'),glanceReqs=fx.requests.length;
-    check('a Claude row with nothing under it has no 💬 chip: a tap on the row is its glance',
-      !oldRow().querySelector('.session-glance-chip')&&oldRow().querySelector('.session-open').getAttribute('role')==='button'&&
+    check('a Claude leaf row carries its 💬 chip on the rail, and a tap on the row is still its glance',
+      !!oldRow().querySelector('.session-actions > .session-glance-chip')&&oldRow().querySelector('.session-open').getAttribute('role')==='button'&&
       oldRow().querySelector('.session-open').getAttribute('aria-expanded')==='false'&&!oldRow().querySelector('.claude-glance'));
     await click(oldRow().querySelector('.session-open'),()=>oldRow()?.querySelector('.claude-glance .glance-call'));
     const cg=oldRow().querySelector('.claude-glance');
@@ -382,14 +391,15 @@
       oldRow().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&oldRow().classList.contains('glancing'));
     await click(oldRow().querySelector('.session-open'),()=>!oldRow().querySelector('.claude-glance'));
     check('a second tap closes it with no further read',fx.claudeGlanceReads.length===1&&fx.requests.length===glanceReqs+1);
-    // A row with sessions under it: its tap still opens or closes them; the 💬 chip under its ⧉ is its glance.
+    // A row with sessions under it: its tap still opens or closes them; its action rail carries the glance chip.
     const conductorItem=()=>[...d.querySelectorAll('#sessions-list .session-item')].find(n=>n.querySelector('.role-word')?.textContent==='Conductor:');
     fx.claudeCall={name:'Bash',status:'pending-or-missing',open:true,time:Date.now()/1000-65,resultTime:null,
       previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['command',{kind:'string',characters:9,jsonCharacters:11,head:'pytest -q',tail:'pytest -q'}]]}}};
-    const cChip=conductorItem().querySelector(':scope > .session-glance-chip'),cCopy=conductorItem().querySelector(':scope > .session-copy');
-    check('a Claude row with sessions under it carries the 💬 chip under its ⧉, inside the row, closed',
-      !!cChip&&cChip.getAttribute('aria-expanded')==='false'&&cChip.getBoundingClientRect().top>=cCopy.getBoundingClientRect().bottom-1&&
-      cChip.getBoundingClientRect().bottom<=conductorItem().querySelector('.session-open').getBoundingClientRect().bottom+1&&
+    const cRail=conductorItem().querySelector(':scope > .session-actions'),cChip=cRail?.querySelector('.session-glance-chip'),cCopy=cRail?.querySelector('.session-copy');
+    const cChipBox=cChip?.getBoundingClientRect(),cCopyBox=cCopy?.getBoundingClientRect();
+    check('a Claude row with sessions under it carries ⧉ 💬 as one horizontal rail inside the row, closed',
+      !!cRail&&!!cChip&&!!cCopy&&cChip.getAttribute('aria-expanded')==='false'&&cChipBox.left>=cCopyBox.right-1&&Math.abs(cChipBox.top-cCopyBox.top)<2&&
+      cChipBox.bottom<=conductorItem().querySelector('.session-open').getBoundingClientRect().bottom+1&&
       conductorItem().querySelector('.session-open').getAttribute('aria-expanded')==='true');
     await click(cChip,()=>conductorItem()?.querySelector('.claude-glance .glance-call'));
     const runningCall=conductorItem().querySelector('.claude-glance .glance-call');
@@ -422,11 +432,11 @@
     await click($('glance-large').querySelector('.glance-large-close'),()=>!$('glance-large'));
     check('Close puts the sheet away and leaves the glance open under its row',!!conductorItem().querySelector('.claude-glance')&&!fx.history.state.glanceLarge);
     await click(conductorItem().querySelector('.claude-glance .glance-large-open'),()=>$('glance-large'));
-    await click(conductorItem().querySelector(':scope > .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
+    await click(conductorItem().querySelector('.session-actions > .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
     check('closing the glance closes its sheet too',!$('glance-large')&&!fx.history.state.glanceLarge);
     fx.claudeGlanceText='Checking the tree first.';
     // Outdoor glare mode: this frame follows the phone page around it (opcGlare.apply); its glance turns bright and larger, and back.
-    await click(conductorItem().querySelector(':scope > .session-glance-chip'),()=>conductorItem()?.querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text'));
+    await click(conductorItem().querySelector('.session-actions > .session-glance-chip'),()=>conductorItem()?.querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text'));
     const gText=()=>conductorItem().querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text'),normal=[glanceStyle(gText()).fontSize,glanceStyle(gText()).color];
     w.opcGlare.apply(true);await sleep(30);
     check('in glare mode the frame\'s glance is bright and larger ('+normal.join(' ')+' → '+glanceStyle(gText()).fontSize+' '+glanceStyle(gText()).color+'), with no storage of its own',
@@ -434,13 +444,20 @@
       !fx.storage.some(([,key])=>/glare/.test(key)));
     w.opcGlare.apply(false);await sleep(30);
     check('and back to the normal glance',!d.documentElement.dataset.glare&&glanceStyle(gText()).fontSize==='10.5px'&&glanceStyle(gText()).color==='rgb(184, 191, 203)');
-    await click(conductorItem().querySelector(':scope > .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
+    await click(conductorItem().querySelector('.session-actions > .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
     fx.claudeCall=null;
     const before=fx.requests.length;
     check('a Claude row still offers its copy control',itemOf('Manager with native subagents').querySelector('.session-copy').getAttribute('aria-label')==='Copy session UUID');
     itemOf('Manager with native subagents').querySelector('.session-copy').click();await sleep(10);
     check('the copy control copies the UUID through the inert clipboard and makes no other request',
       fx.clipboardWrites.length===1&&fx.clipboardWrites[0]===fx.rows.manager.uuid&&fx.requests.length===before);
+
+    // The capability alone no longer draws an expander: the visible capable row's own optional-detail queue reads
+    // its native children once (peekChildren), and only then does it offer the expander these taps use.
+    itemOf('Manager with native subagents').scrollIntoView({block:'center'});await sleep(0);
+    const discovered=await until(()=>!!itemOf('Manager with native subagents')?.querySelector('.session-toggle')&&fx.subagentReads.some(([ref])=>ref==='session-1'));
+    check('a visible capable row with no known children discovers them once, and only then offers its expander',
+      discovered&&fx.subagentReads.filter(([ref])=>ref==='session-1').length===1&&!itemOf('Manager with native subagents').querySelector('.children-foot'));
 
     const manager=()=>itemOf('Manager with native subagents').querySelector('.session-open');
     let reads=fx.subagentReads.length;
@@ -452,10 +469,11 @@
 
     reads=fx.subagentReads.length;
     await click(itemOf('Manager with native subagents').querySelector('.session-toggle'),()=>fx.subagentReads.length===reads+1&&!!itemOf('Read the archive folder'));
-    check('the expand control reads that session’s native subagents once, as inert read-only child rows',
+    check('the expand control reads that session’s native subagents once, as inert read-only child rows, with no status or empty footer on success',
       fx.subagentReads[reads][0]==='session-1'&&fx.subagentReads[reads][1]==='GET'&&
       [...d.querySelectorAll('#sessions-list .sidebar-child')].map(n=>n.tagName).join(',')==='DIV,DIV'&&
       [...d.querySelectorAll('#sessions-list .sidebar-child')].every(n=>!n.onclick&&!n.onkeydown)&&
+      !itemOf('Manager with native subagents').querySelector('.children-foot')&&
       itemOf('Manager with native subagents').querySelector('.session-toggle').getAttribute('aria-expanded')==='true');
 
     await click(itemOf('waits on its Conductor').querySelector('.session-toggle'),()=>!!kidsOf('Counting the waiting tasks'));
@@ -467,15 +485,15 @@
     select.value='quick-worker';select.dispatchEvent(new w.Event('change'));
     await until(()=>$('sessions-filter-status').textContent.startsWith('3 shown'));
     check('the role filter re-homes the tree as flat breadcrumb rows, marks the active program and keeps OpenCode rows',
-      $('sessions-filter-status').textContent==='3 shown · 3 match the filter · 11 in the whole inventory · OpenCode: 3 sessions'&&
+      $('sessions-filter-status').textContent==='3 shown · 3 match the filter · 12 in the whole inventory · OpenCode: 3 sessions'&&
       groupLabels()==='Running now · 1|Quick workers and helpers · quick-worker · 2'&&[...d.querySelectorAll('#sessions-list .session-item')].length===3&&
       itemOf('a nested worker').querySelector('.session-crumb').textContent==='[ap:TREE01] ▸ -001 ▸'&&itemOf('a nested worker').classList.contains('in-active-program')&&
       ocFree().querySelector('.session-crumb').textContent==='Quick workers ▸');
 
     select.value='all';select.dispatchEvent(new w.Event('change'));
-    await until(()=>$('sessions-filter-status').textContent.startsWith('12 shown'));
+    await until(()=>$('sessions-filter-status').textContent.startsWith('13 shown'));
     check('clearing the filter restores every group over the full tree',
-      groupLabels().startsWith('Running now · 1 program · 2 sessions|Favorite programs · 0|Manager Sessions · 1|')&&!!itemOf('-001'));
+      groupLabels().startsWith('Running now · 1 program · 2 sessions|Favorite programs · 0|Manager Sessions · 2|Quick programs · 1 program|')&&!!itemOf('-001'));
 
     const rowOf=text=>itemOf(text).querySelector('.session-open');
     await click(rowOf('quiet branch that folds away'),()=>!itemOf('quiet leaf under the quiet branch'));
@@ -681,7 +699,7 @@
     // A glance open above the row being read re-reads on its own (its refresh, pollGlances, run here at once instead of
     // after GLANCE_POLL_MS) and grows: that row stays put.
     const runningConductor=()=>[...groupOf('Running now').querySelectorAll('.session-item')].find(n=>n.querySelector('.role-word')?.textContent==='Conductor:');
-    runningConductor().querySelector(':scope > .session-glance-chip').click();
+    runningConductor().querySelector('.session-actions > .session-glance-chip').click();
     await until(()=>!!runningConductor()?.querySelector('.claude-glance .glance-msg'));
     scroller.scrollTop+=at()-y0;await sleep(60);
     const yG=at(),readsG=fx.claudeGlanceReads.length;
@@ -693,7 +711,7 @@
       !!runningConductor()?.querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text')?.textContent.startsWith('A longer latest'));
     check('the open glance re-reads by itself (one read) and grows above the row being read; that row stays where it was ('+Math.round((at()-yG)*100)/100+' px)',
       grew&&Math.abs(at()-yG)<1.5);
-    runningConductor().querySelector(':scope > .session-glance-chip').click();await until(()=>!runningConductor()?.querySelector('.claude-glance'));
+    runningConductor().querySelector('.session-actions > .session-glance-chip').click();await until(()=>!runningConductor()?.querySelector('.claude-glance'));
     fx.claudeGlanceText='Checking the tree first.';scroller.scrollTop+=at()-y0;await sleep(60);
     // WebKit (Chrome on iOS) keeps whole-pixel scroll positions and drops the fraction of any it is given, so each
     // correction landed up to a pixel low and the next started from there: a creep. Emulated on the list's scroller here

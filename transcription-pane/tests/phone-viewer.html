@@ -129,7 +129,7 @@
     el('view-programs').click();
      const item=t=>[...pd.querySelectorAll('#sessions-list .session-item, #sessions-pinned .session-item')].find(n=>n.querySelector('.role-word')?.textContent===t);
     await until(()=>(pd=programs.contentDocument)&&item('Conductor:')&&item('Quick worker:')&&pd.querySelector('.oc-item'),'Programs list');
-    const conductorRow=item('Conductor:'),chip=conductorRow.querySelector(':scope > .session-read'),copy=conductorRow.querySelector(':scope > .session-copy');
+    const conductorRow=item('Conductor:'),chip=conductorRow.querySelector(':scope > .session-read'),copy=conductorRow.querySelector('.session-actions > .session-copy');
     const pw=programs.contentWindow,name=conductorRow.querySelector('.name-text').getBoundingClientRect(),chipBox=chip.getBoundingClientRect();
     check('Programs: every Claude row has a small Read › chip beside ⧉, clear of the name; OpenCode rows have none on the row',
       chip?.textContent==='Read ›'&&chip.getAttribute('role')==='button'&&chipBox.right<=copy.getBoundingClientRect().left+1&&name.right<=chipBox.left+1&&

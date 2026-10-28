@@ -52,7 +52,7 @@
 <div id="sessions-list"></div>
 </div>
 <section id="subagents-block" class="session-children" aria-label="Selected parent subagents" hidden><div id="subagents-list" class="child-list"></div>
-<div class="children-foot"><span id="subagents-status" role="status">Choose a primary session to watch its subagents.</span><button id="subagents-refresh" class="link" title="Refresh subagents">refresh</button><button id="subagents-more" class="link" disabled>more</button></div></section>
+<div class="children-foot"><span id="subagents-status" role="status"></span><button id="subagents-refresh" class="link" title="Refresh subagents: return to the first page and resume automatic discovery" hidden>refresh</button><button id="subagents-more" class="link" disabled hidden>more</button></div></section>
 </aside>
 <div id="sessions-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Session list width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow the session list; remembered in this browser"></div>
 <section id="history" aria-label="Stored conversation" data-pane="conversation">
@@ -64,7 +64,8 @@
 </div>
 <div id="desktop-view" class="desktop-view" role="tabpanel" aria-label="View" hidden><iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe></div>
 <div id="history-topbar"><span id="context-gauge" class="context-gauge" data-known="false" role="img" aria-label="Context gauge: unknown" title="Context: no figure known yet"></span>
-<div id="history-activity" role="status" aria-live="off">Choose a session · activity unknown</div>
+<span id="history-session-name" hidden></span>
+<div id="history-activity" role="status" aria-live="off">Choose a session</div>
 <div id="history-halt" role="status" hidden></div></div>
 <div id="oc-header" class="oc-header" aria-label="OpenCode conversation" hidden></div>
 <details id="history-more-info"><summary><span class="more-label">more info &amp; options</span><span class="more-alert" title="A status line below reports a problem">●</span></summary>

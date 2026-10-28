@@ -48,11 +48,13 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared desktop viewer/sidebar and phone Programs owner: selected Manager families stay primary-first, Running now leads Favorite programs from existing program stars, and stored Conductor labels need no enrichment. Page-local universe views, legacy lists, Manager validation, paging, Inspect and optional details retain their independent authority and readable anchors.,
+  //   comment=Shared desktop viewer/sidebar and phone Programs owner: the remembered Manager family stays primary-first while browsing other work, newest-number fallback survives reload, and the desktop ribbon names its conversation beside the pie. Running now and Favorite programs keep their own placements; targeting and optional details stay independent.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
     const sidebarOnly=doc.body?.dataset?.view === 'programs';
+    // Retain these actual controls when a redraw moves them out of the empty child footer into row metadata.
+    const childControls={refresh:$('subagents-refresh'),more:$('subagents-more')};
     const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
     const origin = view?.origin || view?.location?.origin;
     const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),doc);
@@ -293,12 +295,13 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Selected-session activity and last-observation age; OpenCode uses its timestamped busy fact only while fresh and readable, otherwise explicit unknown with the last read age. A validated OpenCode Manager adds its own target/context readback; an ordinary OpenCode conversation stays view only. Claude keeps its host-observed activity/context, and no display state drives controls; the ⛔ usage-limit halt banner below it is haltBanner's.,
+    //   comment=Desktop conversation ribbon names the viewed session beside its context pie, with event/read age and context/as-of but no activity words or background count. Keeps real offline/read, lifecycle and settings warnings; OpenCode context remains its validated Manager's own. Phone Chat is separate and unchanged; no display state drives controls.,
     // ]
     function activity(now=Date.now()) {
       haltBanner(now);
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
+      const name=$('history-session-name');if(name){const label=row?sessionName(row):'';text(name,label);name.title=label;name.hidden=!label;}
       if(archived(row)) {
         text(banner,'📦 Archived conversation · read-only');banner.dataset.state='archived';banner.dataset.context='none';
         banner.title='Read from 📦 History: prompts, answers and a one-line preview of each tool call as they were archived. Nothing live is observed for it.';
@@ -307,8 +310,7 @@
       if(isOpenCode(row)) {
         const fact=ocEvidence(row),at=fact.at ?? state.ocObservedAt,busy=fact.busy,manager=row?.manager;
         const age=Number.isFinite(at)?Math.max(0,Math.floor((now-at)/1000))+' s ago':'not read yet';
-        const label='OpenCode'+(manager?' Manager':'')+' · '+(busy===true?'busy':busy===false?'idle':'activity unknown')+
-          (fact.error?' · last read failed: '+String(fact.error).slice(0,160)+' · last good read '+age:' · read '+age)+
+        const label=(fact.error?'last read failed: '+String(fact.error).slice(0,160)+' · last good read '+age:'read '+age)+
           (manager?' · '+openCodeContextText(manager.context)+' · target validated':' · view only');
         text(banner,label);banner.dataset.state=busy===true?'busy':busy===false?'idle':'unknown';
         contextGauge();
@@ -317,30 +319,17 @@
           'OpenCode reports only busy or idle; following reads it every '+(busy===true?'second':'3 seconds')+'.';
         return;
       }
-      let label='Choose a session · activity unknown';
-      if(row && role(row)==='subagent')label='Native subagent transcript · following recorded messages · completion/activity unknown';
-      else if(row && row.source!=='host')label='Stored history · live activity unknown';
+      let label='Choose a session';
+      if(row && role(row)==='subagent')label='Native subagent transcript';
+      else if(row && row.source!=='host')label='Stored history';
       else if(row) {
         const offline=!!state.observationError || ['offline','disconnected','exited','stopped','failed'].includes(live?.state);
         if(ended(row))label=sleeping(row)?'sleeping (reconnects on Send)':endedText(row);
-        else if(offline)label='Offline / observation unavailable · activity unknown';
-        else switch(observed?.state) {
-          case 'idle':label='Idle';break;
-          case 'thinking':label='Thinking'+(Number.isSafeInteger(observed.thinkingTokens)&&observed.thinkingTokens>=0?' ('+observed.thinkingTokens.toLocaleString('en-US')+' tokens)':' (tokens unknown)');break;
-          case 'writing':label='Writing';break;
-          case 'tool':label='Running tool '+(typeof observed.tool==='string'&&observed.tool?observed.tool:'(name unknown)');break;
-          case 'retrying':label='Retrying'+(Number.isSafeInteger(observed.attempt)&&observed.attempt>=0?' (attempt '+observed.attempt+')':' (attempt unknown)');break;
-          case 'permission':label='Waiting for permission';break;
-          default:label='Activity unknown';
-        }
+        else label=offline?'Offline / observation unavailable':'';
         const at=observed?.lastEventAt;
         // WSL host and Windows browser wall clocks can differ by milliseconds.
         // Small forward skew displays zero; a genuinely future timestamp is unknown.
-        label+=' · '+(typeof at==='number'&&Number.isFinite(at)&&at>0&&at*1000<=now+5000?'last event '+Math.max(0,Math.floor((now-at*1000)/1000))+' s ago':'last event time unknown');
-        if(offline && observed?.state)label+=' · last observed: '+observed.state;
-        // Secondary: native background tasks/subagents still pending (never the Manager's own turn).
-        const background=ended(row)?0:backgroundCount(row);
-        if(background)label+=' · ◌ '+background+' in background';
+        label+=(label?' · ':'')+(typeof at==='number'&&Number.isFinite(at)&&at>0&&at*1000<=now+5000?'last event '+Math.max(0,Math.floor((now-at*1000)/1000))+' s ago':'last event time unknown');
         // The host could not confirm this session's model and thinking level; its Sends still go through.
         if(live?.settings_unverified===true && !live.settings_mismatch)label+=' · ⚠ settings unverified';
       }
@@ -830,10 +819,21 @@
     // An OpenCode tree row (an /api/opencode/programs row, or its 📦 History copy) is outlined by its own ses_ id.
     function ocSelected(id) { return (isOpenCode(state.session) || state.session?.archivedBackend==='opencode') && state.session.id===id; }
     function managerNames(row) { return isOpenCode(row)?[row.title]:[row?.sessionLabel,row?.title]; }
+    function isManagerRow(row) {
+      return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent');
+    }
+    // The top group is a browsing preference, never the editor's Send target. Explicit Manager choices
+    // stick until another Manager is chosen; with none, every new inventory can improve the newest-index fallback.
     function selectedManager() {
       if(state.archive)return null;
       const row=sidebarOnly?state.sidebarManager:state.session;
-      return row && !archived(row) && (isOpenCode(row)?!row.parentId && (openCodeManagerClaim(row) || row.ocRole==='manager'):realRole(row)==='manager' && role(row)!=='subagent')?row:null;
+      if(isManagerRow(row))state.topManager=row;
+      if(state.topManager)return state.topManager;
+      if(state.fallbackManager)return state.fallbackManager;
+      const rows=[...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])].filter(isManagerRow);
+      const key=r=>({names:managerNames(r),created:r.createdAt,id:identityOf(r)}),compare=globalThis.opcManagerOrder?.compare;
+      rows.sort((a,b)=>compare?compare(key(a),key(b)):(b.createdAt || 0)-(a.createdAt || 0));
+      return state.fallbackManager=rows[0] || null;
     }
     function sameManagerFamily(row,selected=selectedManager()) {
       if(!selected)return false;
@@ -847,29 +847,28 @@
     //   id=opc-pane@selectManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The phone's existing Manager picker shares its selected identity and already-read summaries with Programs; only that Manager's whole numbered family is lifted, without targeting or changing drafts, stars or saved folds.,
+    //   comment=Phone Programs keeps the last chosen Manager family while reading other sessions; the already-read full picker supplies every sibling and the newest-index fallback when no Manager is chosen. No extra reads, targeting, draft, star or fold changes.,
     // ]
     function selectManagerFamily(row,rows=[]) {
       if(!sidebarOnly)return;
       const signature=JSON.stringify([row,rows]);if(signature===state.sidebarManagerSignature)return;
-      state.sidebarManagerSignature=signature;state.sidebarManager=row;
-      state.managerFamilyRows={claude:familyRows(rows.filter(r=>!isOpenCode(r))),opencode:familyRows(rows.filter(isOpenCode),true)};
+      state.sidebarManagerSignature=signature;
+      if(isManagerRow(row))state.sidebarManager=row;
+      state.managerFamilyRows={claude:rows.filter(r=>!isOpenCode(r) && isManagerRow(r)),opencode:rows.filter(r=>isOpenCode(r) && isManagerRow(r))};
       inventory();
     }
     // @beacon[
     //   id=opc-pane@loadManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop selection loads its complete Manager family from existing unwindowed summary inventories (both backends), at most once per list cadence; old closed siblings outside the view window stay at the top. No transcripts, Workflowy reads, targeting or universe preference changes; late selections and History cannot publish.,
+    //   comment=Desktop reads existing unwindowed Manager summaries on the list cadence, keeping every numbered family available for sticky browsing and newest-index reload fallback, including closed old siblings. Both backends publish independently; no transcripts, targeting or universe changes, and superseded sources/History cannot publish.,
     // ]
     async function loadManagerFamily() {
-      const selected=selectedManager();if(sidebarOnly || state.archive || !selected)return;
-      const index=globalThis.opcManagerOrder?.parse(...managerNames(selected))?.index;
-      if(index===undefined)return;
-      const source=state.sourceGeneration,key=String(index);
+      if(sidebarOnly || state.archive)return;
+      const source=state.sourceGeneration,key='all';
       if(state.familyLoad?.key===key || state.familyRead?.key===key && Date.now()-state.familyRead.at<10000)return;
       const load={key};state.familyLoad=load;
-      const current=()=>!state.archive && source===state.sourceGeneration && globalThis.opcManagerOrder?.parse(...managerNames(selectedManager()))?.index===index;
+      const current=()=>!state.archive && source===state.sourceGeneration;
       const previous=state.managerFamilyRows || {claude:[],opencode:[]};
       await Promise.all([
         (async()=>{try {
@@ -880,15 +879,15 @@
             if(!Array.isArray(data.sessions) || data.hasMore && (!ref(data.nextCursor) || seen.has(data.nextCursor)))throw new Error('invalid Manager inventory');
             rows.push(...data.sessions);cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
           } while(cursor);
-          if(current()){state.managerFamilyRows={...(state.managerFamilyRows || previous),claude:familyRows(rows)};inventory();}
+          if(current()){state.managerFamilyRows={...(state.managerFamilyRows || previous),claude:rows.filter(isManagerRow)};inventory();}
         } catch(_){/* Keep the last family summaries; ordinary inventory/activity still runs independently. */}})(),
         (async()=>{try {
           const data=await json('/api/opencode/programs');
           if(current() && data.status==='complete' && Array.isArray(data.sessions)){
-            state.managerFamilyRows={...(state.managerFamilyRows || previous),opencode:familyRows(data.sessions,true)};inventory();}
+            state.managerFamilyRows={...(state.managerFamilyRows || previous),opencode:data.sessions.filter(isManagerRow)};inventory();}
         } catch(_){/* An unavailable backend must not hide the other half of the family. */}})()
       ]);
-      if(current())state.familyRead={key,at:Date.now()};
+      if(current()){state.familyRead={key,at:Date.now()};if(!state.topManager)state.topManager=selectedManager();}
       if(state.familyLoad===load)state.familyLoad=null;
     }
     function programStarred(entry) { return !state.archive && entry.key.startsWith('p:') && Object.hasOwn(state.stars,'program:'+entry.core); }
@@ -896,7 +895,7 @@
     //   id=opc-pane@placeOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole all-view placement decision: selected Manager family pinned, active or pointer-held work in Running now, otherwise a program with its existing program star in Favorite programs, everything else home. Session stars and History never create favorite placements.,
+    //   comment=The sole all-view placement decision: remembered Manager family (newest index until one is chosen) pinned independently of the viewed worker, active or pointer-held work in Running now, starred programs in Favorite programs, everything else home. Session stars and History never create favorites.,
     // ]
     function placeOf(entry) {
       if(($('sessions-role').value || 'all')==='all' && entry.node?.backend==='opencode' && !entry.node.parent && entry.node.lin.kind==='manager' && sameManagerFamily(entry.node.row))return 'pinned';
@@ -971,8 +970,12 @@
       const fallback=()=>{try{const area=doc.createElement('textarea');area.value=value;doc.body.append(area);area.select();const ok=doc.execCommand('copy');area.remove();done(ok);}catch(_){done(false);}};
       try{const clip=view?.navigator?.clipboard;if(clip?.writeText)clip.writeText(value).then(()=>done(true),fallback);else fallback();}catch(_){fallback();}
     }
-    // Subagents of sessions other than the watched parent: one read of the existing
-    // parent-scoped endpoint per deliberate expand; never polled, never a target.
+    // @beacon[
+    //   id=opc-pane@peekChildren,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Discover a visible capable row's native children once through the optional-detail queue (or refresh on deliberate expansion), so a capability alone never draws an empty expander. Parent-scoped summaries only, never a poll or target; errors keep the known children.,
+    // ]
     async function peekChildren(row) {
       if(archived(row))return; // its archived children are already on its page, nested under it by parentUuid
       const key=row.sessionRef,prior=state.childCache.get(key);state.childCache.set(key,{rows:prior?.rows || [],loading:true});inventory();
@@ -1830,15 +1833,15 @@
     //   id=opc-pane@sidebarDetails,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Two optional sidebar detail reads at most; only viewport rows qualify, active work and newest activity lead, and a redraw discards queued collapsed/offscreen work. Inventory and activity never join this queue or wait for telemetry.,
+    //   comment=Two optional sidebar detail reads at most: visible pinned Managers qualify above the scroller, other rows inside its viewport. Active/newest work leads; queued collapsed/offscreen work is discarded on redraw. Turns, child discovery and telemetry share these slots; inventory/activity never wait for them.,
     // ]
     function detailFlush() {
-      // Every queued read here is live (turns, telemetry); 📦 History rows bring their own facts.
+      // Every queued read here is live (turns, child discovery, telemetry); 📦 History brings its own facts.
       if(state.archive || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
       const onScreen=node=>{
         if(!node || node.isConnected===false)return false;
         if(typeof node.getBoundingClientRect!=='function')return true;
-        const r=node.getBoundingClientRect(),scroll=$('sessions-scroll')?.getBoundingClientRect?.();
+        const r=node.getBoundingClientRect(),scroll=node.closest?.('#sessions-pinned')?null:$('sessions-scroll')?.getBoundingClientRect?.();
         return r.bottom>Math.max(0,scroll?.top || 0) && r.top<Math.min(view?.innerHeight || 1000,scroll?.bottom || Infinity);
       };
       const pending=[...state.detailWanted].filter(([key,w])=>!state.detailRunning.has(key) && w.nodes.some(onScreen))
@@ -2037,7 +2040,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode row with a durable whole-unit star, timestamped activity and viewport-only optional facts without moving readable anchors. Desktop Manager selection validates its direct Send target; workers remain view-only. Phone Programs keeps its glance/tree/Read adapter and the same star.,
+    //   comment=OpenCode row shares the sidebar's left gutter and a full-two-line action rail (copy and glance), with durable star, fresh activity and viewport-only details. Actual children alone get a tree expander. Desktop Manager selection validates Send; phone keeps its glance/tree/Read adapter.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -2081,6 +2084,8 @@
       const hover=()=>{detailWant('turn:'+r.id,button,entry.any,r.updatedAt || r.createdAt,()=>ocTurns(r).then(()=>{button.title=title();showTimes();}));detailFlush();};
       button.onpointerenter=hover;button.onfocus=hover;
       detailWant('turn:'+r.id,button,entry.any,r.updatedAt || r.createdAt,()=>ocTurns(r).then(()=>{button.title=title();showTimes();}));
+      const actions=element('span',undefined,'session-actions'),copy=element('span','⧉','session-copy');
+      copy.title='Copy session ID '+r.id;copy.setAttribute('aria-label','Copy session ID');pressable(copy,()=>copyText(copy,r.id));actions.append(copy);
       const glanceChip=()=>{
         const chip=element('span','💬','oc-glance-chip');chip.title=(open?'Close':'Open')+' a glance at this OpenCode session';
         chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(open));pressable(chip,()=>void toggleGlance(r.id));return chip;
@@ -2091,14 +2096,15 @@
         button.onclick=()=>void toggleGlance(r.id);
         item.append(button);
         // Phone: a row with sessions under it opens or closes them; its glance moves to a small chip.
-        if(tap){button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));item.append(glanceChip());}
+        if(tap){button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));}
       } else {
         // Desktop: the row opens its whole conversation in the same viewer; the 💬 chip alone opens the glance.
         const selected=ocSelected(r.id);item.classList.toggle('selected',selected);
         button.setAttribute('aria-pressed',String(selected));
         button.onclick=()=>{showPane('conversation');void openOpenCode(r);};
-        item.append(button,glanceChip());
+        item.append(button);
       }
+      actions.append(glanceChip());item.append(actions);
       const links=waitLinks(waits);if(links)item.append(links);
       const star=starButton('session:opencode:'+r.id);if(star)line.append(star);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
@@ -2187,9 +2193,10 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild the shared desktop/phone tree: Running now, then unpaged Favorite programs from existing program stars (full before quick), then homes and the pinned Manager family. Running favorites leave top favorite stubs and chronological home stubs; other favorites leave home stubs. Existing rows, overlays, readable anchors, detail lanes and home paging stay with their owners.,
+    //   comment=Rebuild shared desktop/phone rows with a sticky Manager family above Running now, Favorites and homes. Equal left gutters and two-line action rails replace tiny corner icons; native expanders require known children, paging/retry controls sit on metadata, and an empty child footer never draws. Waits, anchors, stars, detail lanes and home paging stay independent.,
     // ]
     function inventory(now=false) {
+      state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -2294,7 +2301,8 @@
       function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest,tap=null}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key);
-        const canExpand=role(row)!=='subagent' && (row.capabilities?.subagents===true || kids.length || isWatched);
+        const nativeKids=isWatched && state.childLoaded?state.children:[...(cached?.rows || []),...kids];
+        const canExpand=role(row)!=='subagent' && nativeKids.length>0;
         const expanded=!!canExpand && (isWatched?!state.collapsed.has(key):state.expanded.has(key));
         item.classList.toggle('selected',isSelected(row));item.classList.toggle('live',writable(row));item.classList.toggle('active',entry.own==='busy');
         item.classList.toggle('in-active-program',inActive);
@@ -2331,10 +2339,20 @@
         if(facts){const used=element('span',' ('+facts.models+(facts.levels.length?' · '+facts.levels.join(', '):'')+')','session-models');used.title=facts.title;meta.append(used);}
         const times=rowTimes(row.turnFacts?.firstAt,row.turnFacts?.lastAt,claudeTurnTimes(row));
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
+        // More is real paging; Refresh is needed to return from a later page or retry discovery. Ordinary
+        // first-page refresh is redundant with the three-second watch, so it takes no space on the row.
+        if(isWatched){const controls=element('span',undefined,'session-child-controls');
+          for(const [id,show] of [['refresh',state.childPaged || !!state.childError],['more',!!state.childNext]]){
+            const control=childControls[id];if(control){control.hidden=!show;control.disabled=state.childBusy || id==='more' && !state.childNext;if(show)controls.append(control);}
+          }
+          if(controls.children.length)meta.prepend(controls); // useful controls precede any clipped status text
+        }
         // A tree row's telemetry (oc.sh telemetry) on its own lines under that one, one line per run.
         const treeRow=!!(node || crumb) && typeof row.executionId==='string',tele=treeRow?teleSpan(row.executionId,entry.own!=='quiet'):null;
         if(treeRow)teleWant(row.executionId,open);
         if(row.source==='host' && CLAUDE_UUID.test(row.uuid || ''))detailWant('turn:'+row.uuid,open,entry.any,row.turnFacts?.lastAt || row.createdAt,()=>claudeTurns(row));
+        if(!isWatched && row.capabilities?.subagents===true && role(row)!=='subagent' && !cached && !kids.length)
+          detailWant('children:'+identityOf(row),open,entry.any,row.createdAt,()=>peekChildren(row));
         open.append(meta);
         if(tele)open.append(tele);
         if(node?.note)open.append(element('span',node.note,'session-note'));
@@ -2346,12 +2364,13 @@
         const star=starButton(starKey(row));if(star)line.append(star);
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
-        if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
+        const actions=element('span',undefined,'session-actions');
         if(readable(row)){item.classList.add('readable');item.append(readChip(claudeOpen(row,displayName(row))));}
         if(!sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
           const pencil=element('span','✎','session-rename');pencil.title='Rename this session (display name only; an empty name restores the automatic one)';
-          pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));item.append(pencil);
+          pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));actions.append(pencil);
         }
+        if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));actions.append(copy);}
         if(twin) {
           const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
           link.setAttribute('aria-pressed',String(isSelected(twin)));if(!sidebarOnly)pressable(link,()=>{showPane('conversation');void browse(twin);});item.append(link);
@@ -2359,11 +2378,12 @@
         // Its glance (toggleGlance), as on an OpenCode row: the 💬 chip, or on the phone a tap on a row with nothing under it.
         const glanceId=role(row)!=='subagent' && CLAUDE_UUID.test(row.uuid || '')?row.uuid:null,glancing=!!glanceId && state.glances.has(glanceId);
         const glanceTap=!!glanceId && sidebarOnly && !(tap || canExpand);item.classList.toggle('glancing',glancing);
-        if(glanceId && !glanceTap) {
+        if(glanceId) {
           const chip=element('span','💬','session-glance-chip');chip.title=(glancing?'Close':'Open')+' a glance at this session: its latest messages and tool call';
           chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(glancing));pressable(chip,()=>void toggleGlance(glanceId,row.cwd || null));
-          item.classList.add('has-glance-chip');item.append(chip);
+          item.classList.add('has-glance-chip');actions.append(chip);
         }
+        if(actions.children.length)item.append(actions);
         if(glancing) {
           const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:readable(row)?claudeOpen(row,displayName(row)):null,halt:halted?.line || null});
           glance.dataset.anchor=activityKey+':glance';item.append(glance);
@@ -2377,19 +2397,21 @@
         if(sidebarOnly && (tap || canExpand)){pressable(open,tap?tap.toggle:toggleNative);open.setAttribute('aria-expanded',String(tap?tap.open:expanded));}
         else if(glanceTap){pressable(open,()=>void toggleGlance(glanceId,row.cwd || null));open.setAttribute('aria-expanded',String(glancing));}
         if(canExpand) {
-          const known=isWatched?state.children.length:cached?.rows ? new Set([...cached.rows,...kids].map(r=>r.sessionRef)).size:kids.length;
+          const known=new Set(nativeKids.map(r=>r.sessionRef)).size;
           const toggle=element('span',expanded?'▾':'▸','session-toggle');toggle.title=(expanded?'Hide':'Show')+' native subagents';
           toggle.setAttribute('aria-expanded',String(expanded));if(known)toggle.title+=' ('+known+')';
           pressable(toggle,toggleNative);
           item.append(toggle);
-          if(expanded && isWatched && block){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
+          if(expanded && isWatched && state.childLoaded && block){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
           else if(expanded) {
             const box=element('div',undefined,'session-children'),list=element('div',undefined,'child-list'),seen=new Set();
-            for(const child of [...(cached?.rows || []),...kids])if(!seen.has(child.sessionRef)){seen.add(child.sessionRef);list.append(childButton(child,row));}
-            const foot=element('div',cached?.loading?'loading…':cached?.error?'unavailable: '+cached.error:seen.size?(cached?.more?'more on the parent page':''):'(no subagents)','children-foot');
-            box.append(list,foot);item.append(box);
+            for(const child of nativeKids)if(!seen.has(child.sessionRef)){seen.add(child.sessionRef);list.append(childButton(child,row));}
+            box.append(list);
+            const notice=cached?.error?'unavailable: '+cached.error:cached?.more?'more on the parent page':'';
+            if(notice)box.append(element('div',notice,'children-foot'));item.append(box);
           }
         }
+        if(isWatched && state.childError && !placed && block){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
         shown++;
         return item;
       }
@@ -2544,7 +2566,7 @@
       $('sessions-list').replaceChildren(fragment);
       teleFit();restoreList(reading);rememberList();
       if(state.reveal?.opened && !state.reveal.done && Date.now()-state.reveal.at<REVEAL_MS)revealScroll();
-      if(block && !placed){block.hidden=!watched || !!watchedRow;block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
+      if(block && !placed){block.hidden=!watched || !!watchedRow || !(state.children.length || state.childError);block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
       collapseLabel();
       $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
@@ -2734,7 +2756,7 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view, preserving stored session titles without enrichment or an inventory page cap; old-server view 400 retries legacy. Stars and the selected Manager's unwindowed family refresh independently. Only deliberate Stored native history walks transcripts; superseded views cannot publish and failures retain rows.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view, preserving stored titles without enrichment or an inventory cap; old-server view 400 retries legacy. Stars and full unwindowed Manager summaries refresh independently for sticky-family/newest-index placement. Only deliberate Stored native history walks transcripts; failures retain rows.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
@@ -2904,9 +2926,12 @@
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens either backend in the one viewer, a different conversation newest Following and a same-session reload keeping follow. Manager selection lifts its complete numbered family via summary reads, never wakes it; Claude auto-targets only main-scope registered Managers, OpenCode GET-validates its full sid beside history first. Workers keep the editor target; History stays read-only with no live reads.,
+    //   comment=Opens either backend in the one viewer, newest Following on a switch. Manager selection remembers its whole numbered family at the top; browsing workers/children keeps that family and the editor target. Claude main Managers and GET-validated OpenCode Managers alone auto-target; History stays read-only and no browsing wakes a process.,
     // ]
     async function browse(session, scope=null, leaf=null) {
+      const childGeneration=state.childGeneration;
+      // A glance away from the default group remembers that visible group too, not just an explicit Manager click.
+      if(!state.topManager)state.topManager=selectedManager();
       if(archived(session) && session.backend!=='history')session=historySession(session);
       if(isOpenCode(session) || archived(session)) {
         // An OpenCode or archived conversation watches no native subagents: the Claude parent and its in-flight child reads go.
@@ -2927,7 +2952,10 @@
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
       if(switched){state.follow=true;state.followPaused=false;state.selectionPause=false;}
       $('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');ribbon();
-      reveal(session);disclosure();inventory();renderChildren();void loadManagerFamily();
+      if(isManagerRow(session))state.topManager=session;
+      if(childGeneration!==state.childGeneration){state.childError=null;state.childLoaded=false;message('subagents-status','');}
+      reveal(session);disclosure();inventory();renderChildren();
+      if(isManagerRow(session) && globalThis.opcManagerOrder?.parse(...managerNames(session)))void loadManagerFamily();
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
       if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
@@ -4468,7 +4496,7 @@
     //   id=opc-pane@pollClaudeSubagents,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Parent-scoped native child pages at the unchanged three-second cadence; rebuilds sidebar activity before rendering every answered page, including equal-size replacements, with independent paging, hidden-view pause and no target/selection changes. Every entry (poll, refresh, more) reads nothing while an OpenCode conversation is on screen or watched: its children open by their own links.,
+    //   comment=Parent-scoped native child pages keep the three-second watch and explicit More/Refresh paging; only actual children draw an expander and successful discovery leaves no empty/view-only footer. Failed discovery keeps its real warning and retry on metadata. OpenCode children stay on their existing inventory tree; no selection/target changes.,
     // ]
     async function children(cursor=null) {
       if(!state.childParent || state.childBusy || isOpenCode(state.childParent) || isOpenCode(state.session))return;
@@ -4477,12 +4505,12 @@
         const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(cursor?{cursor}:{})}));
         if(generation!==state.childGeneration)return;envelope(data);
         if(!Array.isArray(data.sessions) || data.sessions.length>8 || data.sessions.some(row=>!ref(row.sessionRef)||!row.parentUuid||row.role!=='subagent'||!Array.isArray(row.scopes)) || (data.hasMore&&!ref(data.nextCursor)))throw new Error('invalid subagent inventory schema');
-        state.children=data.sessions;state.childNext=data.hasMore?data.nextCursor:null;state.childPaged=!!cursor;
-        inventory();message('subagents-status',`${data.sessions.length?data.sessions.length+' subagent'+(data.sessions.length===1?'':'s'):'no subagents yet'}${data.hasMore?' · more available':''} · view-only`);
+        state.children=data.sessions;state.childNext=data.hasMore?data.nextCursor:null;state.childPaged=!!cursor;state.childLoaded=true;state.childError=null;
+        message('subagents-status','');inventory();
         $('subagents-status').title=`${parent.title || parent.uuid} · transcript growth is not task acceptance`;
         state.childNextPoll=Date.now()+3000;
-      } catch(e){if(generation===state.childGeneration){state.childNextPoll=Date.now()+15000;message('subagents-status','Subagent discovery unavailable: '+e.message+' · last page retained',true);}}
-      finally {state.childBusy=false;if($('subagents-more'))$('subagents-more').disabled=!state.childNext;}
+      } catch(e){if(generation===state.childGeneration){state.childNextPoll=Date.now()+15000;state.childError=e.message;message('subagents-status','Subagent discovery unavailable: '+e.message+' · last page retained',true);inventory();}}
+      finally {state.childBusy=false;if(childControls.more)childControls.more.disabled=!state.childNext;if(childControls.refresh)childControls.refresh.disabled=false;}
     }
     // Conversation polling cadence. OpenCode first: about 1 s while its page says busy, 3 s idle or unknown
     // (never the native-subagent 600 ms); a host or native subagent conversation 600 ms, else 3 s.
@@ -4614,8 +4642,8 @@
       for(const type of ['click','change','keydown'])doc.addEventListener?.(type,event=>{
         state.listHint={row:tappedAnchor(event.target)};
         setTimeout(()=>{state.listHint=null;if(state.inventoryDirty && !state.renaming)inventory(true);},0);},true);
-      if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
-      if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
+      if(childControls.refresh)childControls.refresh.onclick=event=>{event?.stopPropagation?.();state.childPaged=false;void children();};
+      if(childControls.more)childControls.more.onclick=event=>{event?.stopPropagation?.();void children(state.childNext);};
       // ⟳ reads the list's own source again: 📦 History from its first page, the live list as before.
       $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));

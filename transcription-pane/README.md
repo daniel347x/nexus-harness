@@ -46,9 +46,12 @@ generation and capabilities are explicit, with honest incidents,
 native retries, silence, background tasks and unknown ownership—not inferred
 busy/idle or task acceptance. Browsing cannot launch/resume/control a process; only an
 Send reconnects a collected/ended registered Manager conversation (including the host's scheduled five-hour recovery notice).
-The selected-session banner stays visible above the viewer: Idle, Thinking (observed
-tokens), Writing, Running tool, Retrying or Waiting for permission, with a ticking
-last-event age and the context figure. It is the only status line always shown: the
+The desktop ribbon names the **conversation being viewed** immediately after its context pie,
+in blue, with a maximum width, ellipsis and the whole name on hover. It keeps the ticking
+last-event age (OpenCode: read age), context and as-of time, without activity words or
+background counts. Offline/observation failures, sleeping/ended states and settings-unverified
+warnings remain because they describe a real limitation, not routine activity. The phone's
+Chat ribbon is unchanged. It is the only status line always shown: the
 session details, scope/leaf, target, paging controls, Tools only, preview lines, status
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
 means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (five-hour), resets 14:50.* The host's five-hour `quota_recovery_check` adds one line: *Manager recovery check due at … / sent / delivery problem …*. The current Manager receives one labelled notice at the structured reset + 5 min and coordinates Conductors; no interrupted turn is replayed. Manual Send/account switching and resume remain available. Other windows have no automatic notice. The row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that text on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
@@ -152,7 +155,7 @@ rows, leaf, cursor or Refine context. **Running now** (host signals only): the l
 result-less call in its still-open turn and a running subagent's result-less calls are yellow; the
 sidebar row of a working Manager (its own turn open, however it started, or a Send unanswered) and of a
 running subagent (in the Manager's native background-task registry) gets a yellow spinner; pending
-background tasks show as a secondary `◌ N in background` on the row and the banner. Missing evidence/history/offline is explicitly unknown; silence
+background tasks show as a secondary `◌ N in background` on the sidebar row, not the desktop ribbon. Missing evidence/history/offline is explicitly unknown in the detailed evidence; silence
 never triggers an action. Host assistant text and tool starts update the same keyed
 rows until their final replacements. A complete stored conversation opens at its newest ≤100 rows;
 scrolling up, Load earlier and ⤒ First still reach position zero. Its epoch survives a pane-server restart;
@@ -232,7 +235,9 @@ and **never fall through to OpenCode Send** or provider context. All OpenCode
 Send/Refine/inspection behavior in this pane is unchanged.
 
 Native Claude subagents appear nested under their parent session in the same list,
-with a ▸/▾ toggle per session. The selected primary session expands and discovers new
+with a ▸/▾ toggle **only when children are known to exist**, never for the capability alone.
+Visible capable rows discover their children once through the optional-detail queue; the
+selected primary session expands and discovers new
 children every three seconds (paused while hidden), each shown as its description
 (bright) over its agent type (the `.meta.json` `agentType`, e.g. `manager-quick-high`) with the model and level its own
 turns recorded (dim: `manager-quick · Opus 5.5 · high`; the type's level suffix is dropped only when it is exactly the
@@ -242,7 +247,11 @@ Click one to follow its recorded messages, thinking summaries and tool calls at
 600ms cadence. This is the contained JSONL reader, not another process or viewer;
 native transcripts record completed message blocks, not every streaming token.
 More subagents pages through every discovered child; a later page stays put until
-Refresh subagents rather than being replaced by the automatic first-page watch.
+Refresh subagents rather than being replaced by the automatic first-page watch. **More** sits
+at the start of the parent's metadata line only when another page exists; **Refresh** appears
+there after paging or a discovery failure (return to page one/resume polling, or retry).
+Ordinary first-page polling needs neither a Refresh button nor a footer. Empty discovery
+draws no “No subagents yet · view-only” line; a genuine failed discovery keeps its warning.
 Child browsing cannot change the editor's existing Manager target, grant Send or
 controls, or supply Refine context. Parent history/leaf/context and child tool
 snapshots remain file-and-scope isolated, even when native tool IDs are reused.
@@ -358,10 +367,14 @@ Claude Code and OpenCode together, live or not (liveness never moves a row), eac
 rows with the same name. The name only orders: it never makes a session a Manager. A Claude Manager row carries a small **context gauge** where the green live dot was (`managerGauge`): while live, the status bar's pie in a green ring (a plain green dot until a share is known); once closed, a gray ring, filled gray with its last share when the list row already carries it (`lastContext`: the host record's last completed call of that generation over its window, computed with the list, never a transcript read).
 In the every-session view, selecting any Manager pins its **whole numbered family** above the scrolling list:
 the primary first, then `a`, `b`, `c` …, Claude and OpenCode together, every closed sibling included.
-Desktop selection refreshes the existing unwindowed Manager summaries so a sibling outside the view's age window
-is not lost; phone Programs uses `/m`'s already-read full Manager picker. Native subagent expanders stay with their
+Desktop list refreshes read the existing unwindowed Manager summaries so a sibling outside the view's age window
+is not lost; phone Programs uses `/m`'s already-read full Manager picker. With no chosen family (including a fresh
+page load), the highest Manager-Session index's whole group is pinned; if no name is numbered, the newest Manager
+is used. Native subagent expanders stay with their
 rows; only the clicked conversation is selected, and drafts, stars and saved folds are unchanged. Selecting a
-non-Manager conversation on desktop clears this placement. Line 1 of every row starts with the session's real
+non-Manager conversation **keeps the last chosen Manager family at the top**, on desktop and phone.
+Only choosing another Manager or one of its sub-sessions swaps that family; the previous group returns to its normal
+home/Running now placement. This is list placement only, never a Send target change. Line 1 of every row starts with the session's real
 **role word** (`displayRole`: Manager · Conductor · Lead seat · Quick worker · Helper · Worker ·
 History), then its name on one line (ellipsis; the whole name, UUID, folder and role source on
 hover); the host registry role, refined by the oc_* seat labels — `labels.quick` → quick worker,
@@ -480,7 +493,11 @@ sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first
 otherwise its recorded or seat title, otherwise a short UUID; the full UUID is on hover and behind a
 small copy button. **✎ Rename** (on hover and on the selected row) turns the name into an input:
 Enter or leaving it saves, Escape cancels, an empty name restores the automatic one; it writes the
-same display-only `session-names.json` as New Manager. A thin outline marks the entry (session or
+same display-only `session-names.json` as New Manager. The role word and metadata share one left edge for Claude
+and OpenCode rows, with the expander in a reserved gutter. The second line is one point larger and a little brighter
+(phone Programs and glare follow). **✎ · ⧉ · 💬** sit side by side at the right, larger targets spanning the first two
+text lines without adding a control-only third line; ✎ remains Claude-only, ⧉ and 💬 are on both backends.
+A thin outline marks the entry (session or
 subagent) whose conversation is on screen. The host list refreshes ten seconds after its preceding
 scan finishes while visible, and after an observed launch/readiness transition. Claude running/waiting
 marks refresh independently every three seconds through transcript-free `live=1` host-only summaries:
@@ -618,8 +635,8 @@ shows OpenCode, its title (else the bare id), the `ses_…` id with copy and **O
 row's **💬** chip alone opens a **glance** under the row — busy/idle, outcome, model,
 cost, its last five text messages (each clipped), then its **tool call**, and its `ses_…` id with a copy button — and never
 selects, browses or targets anything in the conversation view. On the phone's Programs page a row tap
-is still the glance and no conversation opens there. **Claude rows have the same glance** (their 💬 sits under the
-row's ⧉; on the phone a Claude row with nothing under it opens it with a tap on the row): the same five newest text
+is still the glance and no conversation opens there. **Claude rows have the same glance** (their 💬 sits beside
+the row's ✎ and ⧉; on the phone a Claude row with nothing under it also opens it with a tap on the row): the same five newest text
 messages by the same rule (`opencode_programs.glance_messages`, over what the conversation view calls a record's prose:
 human prompts and assistant text, never tool results, reminders, meta or subagent records), the row's busy/idle,
 model and newest record, its UUID with copy, and on the phone **Read conversation ›**. The server reads only the

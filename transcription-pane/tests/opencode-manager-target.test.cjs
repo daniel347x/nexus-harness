@@ -104,7 +104,9 @@ test('a listed root OpenCode Manager GET-validates by its full sid and auto-targ
   const f=fixture({programs:[managerRow(SID),workerRow(WORKER)],managers:{
     [SID]:{page:()=>openCodePage(SID,{title:'Manager-Session-216'}), reply:()=>managerState(SID)}}});
   await f.api.ocList();
-  const items=find(f.el('sessions-list'),'oc-item');
+  // No Manager was chosen yet: the newest numbered Manager is the remembered fallback pin.
+  assert.equal(f.el('sessions-pinned').hidden,false);
+  const items=[...find(f.el('sessions-pinned'),'oc-item'),...find(f.el('sessions-list'),'oc-item')];
   const managerItem=items.find(item=>/Manager:/.test(item.textContent));
   assert.ok(managerItem,'the root Manager row is listed as a Manager');
   assert.match(managerItem.children[0].title,/selecting a validated Manager targets Send\/Refine/);
@@ -116,7 +118,7 @@ test('a listed root OpenCode Manager GET-validates by its full sid and auto-targ
   assert.equal(f.el('history-target').disabled,false,'a validated Manager is selectable for Send');
   assert.equal(f.el('context-gauge').dataset.known,'true');
   assert.match(f.el('context-gauge').title,/120,000 tokens of 1,000,000 \(12\.0%\).*as of.*input \+ cache read \+ cache write \+ output \+ reasoning/);
-  assert.match(f.el('history-activity').textContent,/^OpenCode Manager · .*target validated$/);
+  assert.match(f.el('history-activity').textContent,/^read \d+ s ago · .*target validated$/);
   assert.ok(f.requests.some(r=>r.url==='/api/opencode/manager?id='+SID),'the full sid is validated over GET');
   const hello=helloOf(f);assert.ok(hello,'the viewer discovers its actual parent editor');
   applyPresence(f,hello);
@@ -150,7 +152,11 @@ test('OpenCode Managers share the Manager Sessions home, pin when selected, and 
   const f=fixture({programs:[managerRow(SID),child,workerRow(WORKER)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
   await f.api.ocList();
   const groups=find(f.el('sessions-list'),'session-group'),managers=groups.find(g=>g.dataset.group==='managers'),quick=groups.find(g=>g.dataset.group==='folder:quick-worker');
-  assert.ok(managers);assert.match(managers.textContent,/Manager-Session-216/);assert.match(managers.textContent,/Manager child/);
+  assert.ok(managers);
+  // The highest numbered Manager is this page's fallback pin: it sits at the top with its listed subagent,
+  // and its home group keeps only the inert stub.
+  assert.match(f.el('sessions-pinned').textContent,/Manager-Session-216/);assert.match(f.el('sessions-pinned').textContent,/Manager child/);
+  assert.match(managers.textContent,/↑ Manager-Session-216 · pinned at top/);
   assert.ok(quick);assert.doesNotMatch(quick.textContent,/Manager-Session-216|Manager child/);
   await f.api.openOpenCode(SID);await f.flush();
   assert.match(f.el('sessions-pinned').textContent,/Manager-Session-216/);
@@ -186,26 +192,31 @@ test('Manager Sessions lists by Manager-Session number, each primary before its 
   const f=fixture({programs,claude});
   await f.api.list();await f.api.ocList();
   const managers=find(f.el('sessions-list'),'session-group').find(g=>g.dataset.group==='managers');assert.ok(managers);
-  const names=find(managers,'session-item').map(item=>[find(item,'name-text')[0].textContent,item.classList.contains('oc-item')?'oc':'cc',item.classList.contains('live')]);
+  const describe=item=>[find(item,'name-text')[0].textContent,item.classList.contains('oc-item')?'oc':'cc',item.classList.contains('live')];
+  // With no choice made, the newest numbered family is the reload fallback pin; the home group keeps stubs.
+  const pinned=find(f.el('sessions-pinned'),'session-item').map(describe);
+  assert.deepEqual(pinned,[['Manager-Session-218','cc',true],['Manager-Session-218-a','cc',true]]);
+  assert.equal(find(managers,'session-stub').map(n=>n.textContent).join('|'),'↑ Manager-Session-218 · pinned at top|↑ Manager-Session-218-a · pinned at top');
+  const names=find(managers,'session-item').map(describe);
   assert.deepEqual(names,[
-    ['Manager-Session-218','cc',true],['Manager-Session-218-a','cc',true],['Manager-Session-217','cc',true],
+    ['Manager-Session-217','cc',true],
     ['Manager-Session-217-a','cc',false],['Manager-Session-217-d','oc',false],['Manager-Session-217-d','cc',true],['Manager-Session-217-e','oc',false],
     ['Manager-Session-216','cc',true],['Manager-Session-216-a','oc',false],['Manager-Session-216-b','oc',false],
     ['Manager-Session-168 Anchor Dock instructions','oc',false],['Session 00000007','cc',false]]);
   assert.match(managers.children[0].title,/by Manager-Session number, highest first, each primary followed by its sub-sessions .*never moves a row/);
   // The same names, in that order, are what the editor's ↳ New sub-session reads (opcSidebar.managerNames).
   assert.deepEqual(JSON.parse(JSON.stringify(f.api.state.managerNames.map(n=>n.find(x=>typeof x==='string' && /Manager-Session/.test(x)) || null))),
-    names.map(([name])=>/Manager-Session/.test(name)?name:null));
+    [...pinned,...names].map(([name])=>/Manager-Session/.test(name)?name:null));
 });
 
 test('clicking any Manager sub-session pins the complete cross-backend family, primary then letters, including closed siblings outside the view window',async()=>{
   const cc=(n,title)=>({sessionRef:'family-'+n,uuid:CLAUDE_UUID.replace(/^1/,String(n)),executionId:'cc-'+CLAUDE_UUID.replace(/^1/,String(n)),generation:1,
     source:'host',role:'manager',displayRole:'manager',sessionLabel:title,title,cwd:'/fixture/manager-sessions',
     scopes:[{scopeRef:'scope',label:'main'}],createdAt:100+n,lifecycle:'sleeping',state:'collected',capabilities:{reconnect:true},liveState:{}});
-  const primary=cc(2,'Manager-Session-226'),b=cc(3,'Manager-Session-226-b'),other=cc(4,'Manager-Session-227');
+  const primary=cc(2,'Manager-Session-226'),b=cc(3,'Manager-Session-226-b'),other=cc(4,'Manager-Session-227'),old=cc(5,'Manager-Session-205');
   const a=managerRow(SID,{title:'Manager-Session-226-a',createdAt:200}),c=managerRow('ses_family226c',{title:'Manager-Session-226-c',createdAt:300});
   const impostor=workerRow(WORKER,{title:'Manager-Session-226-d mentioned by a worker'});
-  const f=fixture({programs:[a,impostor],allPrograms:[a,c,impostor],claude:[primary,other],allClaude:[primary,b,other],managers:{
+  const f=fixture({programs:[a,impostor],allPrograms:[a,c,impostor],claude:[primary,other],allClaude:[primary,b,other,old],managers:{
     [SID]:{page:()=>openCodePage(SID,{title:a.title}),reply:()=>managerState(SID,{title:a.title})},
     [c.id]:{page:()=>openCodePage(c.id,{title:c.title}),reply:()=>managerState(c.id,{title:c.title})}}});
   await f.api.list();await f.api.ocList();
@@ -222,8 +233,16 @@ test('clicking any Manager sub-session pins the complete cross-backend family, p
   clickC.children[0].onclick();await f.flush();assert.deepEqual(names(),expected,'clicking a different sub-session never changes family order');
   const reads=f.requests.length;f.api.inventory();f.api.inventory();assert.equal(f.requests.length,reads,'rendering makes no family reads');
   f.api.state.session=primary;f.api.inventory();assert.deepEqual(names(),expected,'a primary click uses exactly the same family');
+  // A worker or a child never takes the remembered Manager family away, even through the real browse path.
+  await f.api.openOpenCode(WORKER);assert.deepEqual(names(),expected,'browsing a helper keeps the chosen family');
+  await f.api.openOpenCode('ses_familychild');assert.deepEqual(names(),expected,'browsing a child keeps the chosen family');
+  const browseReads=f.requests.length;f.api.inventory();assert.equal(f.requests.length,browseReads,'the browse reads were the conversation, not the family');
+  // No session at all (a reload, a closed editor): the remembered 226 family still outranks the newest 227.
+  f.api.state.session=null;f.api.inventory();assert.deepEqual(names(),expected,'an explicit choice is retained with no selection');
   f.api.state.session=other;f.api.inventory();assert.deepEqual(names(),['Manager-Session-227'],'another numbered family replaces it');
-  f.api.state.session=null;f.api.inventory();assert.deepEqual(names(),[],'no selection, no selected-family pin');
+  f.api.state.session=null;f.api.inventory();assert.deepEqual(names(),['Manager-Session-227'],'the newer choice is the one retained');
+  // A deliberate swap to an older, closed family outside the window comes from the same unwindowed summaries.
+  f.api.state.session=old;f.api.inventory();assert.deepEqual(names(),['Manager-Session-205'],'an old closed numbered family replaces it too');
   assert.equal(f.requests.filter(r=>r.method==='POST').length,0,'family placement never sends or changes saved choices');
 });
 
@@ -418,4 +437,59 @@ test('selecting another Manager revokes the previous one at once: a failed or ti
   assert.equal(editor.api.state.ocManagerTarget.sessionId,SID);
   ocValid=false;await action(5,{backend:'opencode',sessionId:SID});
   assert.equal(editor.api.state.ocManagerTarget?.sessionId,SID,'a failed revalidation of the same Manager is not a switch');
+});
+
+// ---------------------------------------------------------------- 7 · unwindowed Manager summaries: reload fallback
+const claudeManagerRow=(n,name,{lifecycle='sleeping',createdAt=1792000000}={})=>({sessionRef:'reload-'+n,uuid:n.toString(16).padStart(8,'0')+'-0000-4000-8000-000000000000',
+  executionId:'cc-'+n.toString(16).padStart(8,'0')+'-0000-4000-8000-000000000000',generation:1,
+  source:'host',role:'manager',displayRole:'manager',sessionLabel:name,title:name,nameSource:'chosen',cwd:'/fixture/manager-sessions',
+  targetRef:'target-'+n,scopes:[{scopeRef:'main-'+n,label:'main'}],createdAt,lifecycle,state:lifecycle==='live'?'ready':'collected',capabilities:{},liveState:{}});
+test('the list cadence reads both unwindowed Manager summaries once and the fallback pins the highest, even an old closed one outside the window',async()=>{
+  // The windowed pages (list /m style) hold only what is recent; the full Manager summaries hold the
+  // closed older rows too. No Manager is chosen: the highest number wins, whatever its age or backend.
+  const rows={
+    windowed:claudeManagerRow(1010,'Manager-Session-216'),
+    outside:claudeManagerRow(1011,'Manager-Session-221',{createdAt:1790000000}),
+    ocWindowed:managerRow('ses_reload218x',{title:'Manager-Session-218',createdAt:1791000000}),
+    ocOutside:managerRow('ses_reload220x',{title:'Manager-Session-220',createdAt:1789000000})};
+  const f=fixture({claude:[rows.windowed],allClaude:[rows.windowed,rows.outside],programs:[rows.ocWindowed],allPrograms:[rows.ocWindowed,rows.ocOutside]});
+  await f.api.list();await f.api.ocList();await f.flush();
+  assert.equal(f.requests.filter(r=>r.url.includes('role=Manager')).length,1,'one full Manager summary read on the list cadence');
+  assert.equal(f.requests.filter(r=>r.url==='/api/opencode/programs').length,1,'the full OpenCode program inventory is read on the same cadence');
+  assert.ok(f.requests.filter(r=>r.url.includes('view=')).every(r=>!r.url.includes('role=Manager')),'the windowed inventory never carries the unwindowed role=Manager read');
+  assert.deepEqual(Array.from(f.api.state.inventory,r=>r.sessionLabel),['Manager-Session-216'],'the windowed page still holds only the recent Manager');
+  assert.deepEqual(Array.from(f.api.state.oc.rows,r=>r.title),['Manager-Session-218'],'the windowed OpenCode page still holds only its recent Manager');
+  assert.deepEqual(Array.from(f.api.state.managerFamilyRows.claude,r=>r.sessionLabel),['Manager-Session-216','Manager-Session-221']);
+  assert.deepEqual(Array.from(f.api.state.managerFamilyRows.opencode,r=>r.title),['Manager-Session-218','Manager-Session-220']);
+  const pinned=()=>find(f.el('sessions-pinned'),'session-item').map(item=>find(item,'name-text')[0].textContent);
+  assert.deepEqual(pinned(),['Manager-Session-221'],'the highest numbered Manager, closed and outside the window, is the reload fallback pin');
+  assert.match(f.el('sessions-list').textContent,/↑ Manager-Session-221 · pinned at top/);
+  const windowed=f.requests.length;await f.api.list();
+  assert.equal(f.requests.filter(r=>r.url.includes('role=Manager')).length,1,'a second list inside the cadence never re-reads the full summaries');
+  assert.equal(f.requests.filter(r=>r.url==='/api/opencode/programs').length,1,'nor the full OpenCode inventory');
+  assert.ok(f.requests.length>windowed,'the ordinary windowed inventory still refreshes');
+  assert.deepEqual(pinned(),['Manager-Session-221']);
+});
+test('phone Programs retains the last chosen Manager family and falls back to the newest number from the full picker rows',async()=>{
+  const recent=claudeManagerRow(1012,'Manager-Session-216'),higher=claudeManagerRow(1013,'Manager-Session-219',{createdAt:1790000000});
+  const worker=workerRow('ses_phonepeek',{title:'⚡ quick worker · phone'});
+  const f=fixture({sidebarOnly:true,claude:[recent],allClaude:[recent,higher],programs:[],allPrograms:[]});
+  await f.api.list();
+  const before=f.requests.length;
+  const pinned=()=>find(f.el('sessions-pinned'),'session-item').map(item=>find(item,'name-text')[0].textContent);
+  // No picker choice yet: the full rows' highest number is the fallback pin, even outside the window.
+  f.api.selectManagerFamily(null,[recent,higher]);
+  assert.deepEqual(pinned(),['Manager-Session-219']);
+  assert.equal(f.api.state.managerFamilyRows.claude.length,2,'the phone keeps every full picker row, not only the selected family');
+  assert.equal(f.api.state.session,null,'Programs never becomes a second viewer or Send target');
+  // A chosen Manager sticks even when the picker answers null or a non-Manager row.
+  f.api.selectManagerFamily(recent,[recent,higher]);
+  assert.deepEqual(pinned(),['Manager-Session-216']);
+  f.api.selectManagerFamily(null,[recent,higher]);
+  assert.deepEqual(pinned(),['Manager-Session-216'],'null keeps the last chosen Manager');
+  f.api.selectManagerFamily(worker,[recent,higher]);
+  assert.deepEqual(pinned(),['Manager-Session-216'],'a non-Manager row never replaces the choice');
+  f.api.selectManagerFamily(higher,[recent,higher]);
+  assert.deepEqual(pinned(),['Manager-Session-219']);
+  assert.equal(f.requests.length,before,'the phone reuses its already-read picker rows: no extra reads');
 });
