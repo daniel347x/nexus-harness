@@ -202,6 +202,10 @@ oc.sh starred [--clear [CORE…]] [--keep CORE… | --unkeep CORE…] [--sync] [
 
 Births require inline `--purpose` before any write; optional `--owed` seeds the
 same card. The Manager may update Owed on Dan's word through this same door.
+`--owed` is repeatable. `--by T` sets the writer stamp (otherwise the caller's
+session environment, or `oc.sh card`); `--why T` names a Purpose revision's reason
+(default `revised`). Without a supplied part, the command opens/heals the card;
+`--show` prints it after a write and `--json` prints the shared projection.
 Quick Result state is inferred; full Result uses `--done|--halted`.
 Resume/steer lifecycle hooks call `resume`; no Workflowy write is needed.
 `starred` asks the pane for groups when available, otherwise uses the existing
