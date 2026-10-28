@@ -165,6 +165,15 @@ def test_read_side_does_not_refuse_long_or_informal_hand_edits():
     assert parsed['owed']['items'] == ['An informal reminder.']
 
 
+def test_hand_edit_after_footer_excludes_footer_and_none_and_accepts_done_case():
+    note = pc.render_note(parts(result='Landed')).replace(' · done', ' · Done') + '\n\nDan: try it.'
+    parsed = pc.parse_note(note)
+    assert parsed['result']['state'] == 'done'
+    assert parsed['owed']['items'] == ['Dan: try it.']
+    rendered = pc.render_note(parsed)
+    assert rendered.count(pc.FOOTER) == 1 and '- none' not in rendered
+
+
 @pytest.mark.parametrize('title,expected', [
     ('[ap:ABC123] ⚡ QUICK PROGRAM · Our title: whole — tail #prog-root #other', 'Our title: whole — tail'),
     ('[ap:ABC123] PROGRAM · Full title #prog-root', 'Full title'),
@@ -198,7 +207,9 @@ def test_done_and_halted_outrank_liveness(live):
 
 def test_group_precedence_seal_owed_keep_question_and_no_card():
     kwargs = {'live': True, 'quiet_since': None, 'sealed': True, 'mark': 'keep'}
-    assert pc.group(None, **kwargs) == ('unjudged', 'no card')
+    assert pc.group(None, **{**kwargs, 'sealed': False, 'mark': None}) == ('unjudged', 'no card')
+    assert pc.group(None, **kwargs) == ('needs_you', 'kept')
+    assert pc.group(None, **{**kwargs, 'mark': None}) == ('forgettable', 'sealed completed')
     assert pc.group(card_for_group(**parts(result='Done', owed='Dan: review')), **kwargs) == ('needs_you', 'owed')
     assert pc.group(card_for_group(), **kwargs) == ('needs_you', 'kept')
     halt = card_for_group(**parts(result='Ask', state='halted'),
@@ -224,6 +235,9 @@ def test_quick_done_without_result_and_full_promotion():
     assert pc.group({**done, 'resumed_at': AT + 1}, **kwargs)[0] == 'running'
     assert pc.group({**done, 'kind': 'full'}, **kwargs)[0] == 'running'
     assert pc.group(card_for_group(resumed_at=AT + 60), **kwargs)[0] == 'forgettable'  # equal isn't older
+    assert pc.group(done, **{**kwargs, 'mark': 'keep'}) == ('needs_you', 'kept')
+    assert pc.group(done, **{**kwargs, 'sealed': True}) == ('forgettable', 'sealed completed')
+    assert pc.group({**done, 'owed': {'items': ['Dan: review'], 'at': AT, 'by': 'M'}}, **kwargs) == ('needs_you', 'owed')
 
 
 def test_birth_creates_plain_tagged_top_card_and_exact_local_schema(tmp_path):
@@ -264,6 +278,32 @@ def test_repeat_writes_reuse_card_and_live_read_preserves_hand_edit(tmp_path):
     assert len(wf.children) == 1
     assert sum((c[0], c[1]) == ('anchor', 'point.capture') for c in wf.calls) == 1
     assert any((c[0], c[1]) == ('live', 'read') for c in wf.calls)
+
+
+@pytest.mark.parametrize('damaged', [
+    '**Result** · 2026-10-28 19:31 · Conductor',
+    '**Result** · 2026-10-28 19:31 · Conductor · pending',
+    '**Result** · 28 Oct 19:31 · Conductor · done',
+])
+def test_door_repairs_a_damaged_result_stamp_without_losing_other_parts(tmp_path, damaged):
+    original = parts(result='Old', owed='Dan: try it')
+    note = pc.render_note(original).replace('**Result** · 2026-10-28 19:31 · Conductor -001 · done', damaged)
+    wf, cards = Workflowy(existing=[record(note=note)]), store(tmp_path)
+    wf.root['note'] = quick_note('done')
+    fixed = run(cards.write(wf, ROOT, by='C', result='Repaired'))
+    assert fixed['purpose']['text'] == original['purpose']['text']
+    assert fixed['owed']['items'] == original['owed']['items']
+    assert fixed['result']['text'] == 'Repaired' and fixed['result']['state'] == 'done'
+    assert pc.parse_note(wf.children[0]['note'])['result']['text'] == 'Repaired'
+
+
+def test_door_repairs_a_damaged_purpose_stamp_with_last_local_revision(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='M', purpose='First'))
+    run(cards.write(wf, ROOT, by='M', purpose='Second'))
+    wf.children[0]['note'] = wf.children[0]['note'].replace('2026-10-28 19:32', '28 Oct 19:32')
+    fixed = run(cards.write(wf, ROOT, by='C', purpose='Repaired', why='discovery'))
+    assert fixed['purpose']['rev'] == 3 and fixed['purpose']['text'] == 'Repaired'
 
 
 def test_purpose_revision_then_result_keeps_reason_out_of_json(tmp_path):
@@ -378,6 +418,17 @@ def test_sync_state_seen_and_promotion_even_if_card_not_modified(tmp_path):
     promoted = run(cards.sync(wf, ROOT))
     assert promoted['kind'] == 'full' and promoted['state_seen'] is None
     assert promoted['card'] == CARD and len(wf.children) == 1
+
+
+@pytest.mark.parametrize('updated', ['"2026-10-28 19:30:50.125"', '2026-10-28T23:30:50.125Z'])
+def test_synced_quick_done_accepts_seconds_iso_and_yaml_datetime(tmp_path, updated):
+    wf, cards = Workflowy(), store(tmp_path)
+    run(cards.write(wf, ROOT, by='M', purpose='First'))
+    cards.resume(ROOT, at=AT + 30.5)
+    wf.root['note'] = quick_note('done').replace('"2026-10-28 19:31"', updated)
+    seen = run(cards.sync(wf, ROOT))
+    assert seen['state_seen']['at'] == AT + 50.125
+    assert pc.group(seen, live=True, quiet_since=None, sealed=False, mark=None) == ('unjudged', 'done without a Result')
 
 
 def test_same_minute_resume_then_crashed_result_write_heals_current_verdict(tmp_path):

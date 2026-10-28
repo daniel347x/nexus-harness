@@ -37,6 +37,7 @@ _CORE = re.compile(r'(?:\[ap:([A-Z0-9]{6})\]|([A-Z0-9]{6}))\Z')
 _AP = re.compile(r'\[ap:([A-Z0-9]{6})\]')
 _TAGS = re.compile(r'(?:\s+#[\w-]+)+\s*\Z')
 _HEADER = re.compile(r'^\*\*(Purpose|Result|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$', re.M)
+_SECTION = re.compile(r'^\*\*(Purpose|Result|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M)
 
 
 def core_of(handle: str) -> str:
@@ -59,7 +60,8 @@ def _stamp(at):
 
 
 def _at(stamp):
-    return datetime.strptime(stamp, '%Y-%m-%d %H:%M').replace(tzinfo=EASTERN).timestamp()
+    value = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+    return (value if value.tzinfo else value.replace(tzinfo=EASTERN)).timestamp()
 
 
 def _text(value, part, warn):
@@ -92,36 +94,41 @@ def _owed(value):
 #   id=program-cards@parse_note,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Parse the one stamped Purpose/Result/Owed grammar without length gates on hand edits; keeps Purpose revision reasons internally for lossless part replacement.,
+#   comment=Parse stamped Purpose/Result/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax.,
 # ]
-def parse_note(note: str) -> dict:
+def parse_note(note: str, *, replacing=()) -> dict:
     """Return purpose/result/owed (None when absent), including purpose.why.
 
     Empty notes are useful before birth. Read-side parsing does not enforce the
     writer's length advice/refusal: a long hand edit is still Dan's readable text.
+    The door can skip parts it is explicitly replacing, so a damaged stamp in
+    that part never prevents its repair; other parts remain read verbatim.
     """
     parts = {'purpose': None, 'result': None, 'owed': None}
-    body = note.strip()
-    if body.endswith(FOOTER):
-        body = body[:-len(FOOTER)].rstrip()
-    matches = list(_HEADER.finditer(body))
+    body = '\n'.join(line for line in note.strip().splitlines() if line.strip() != FOOTER)
+    matches = list(_SECTION.finditer(body))
     for index, match in enumerate(matches):
         key = match.group(1).lower()
+        if key in replacing:
+            continue
+        header = _HEADER.fullmatch(match.group())
+        if not header:
+            raise ValueError(f'{key.title()} stamp is not recognized; replace it with oc.sh card --{key}')
         text = body[match.end():matches[index + 1].start() if index + 1 < len(matches) else len(body)].strip()
-        by, extra = match.group(3), {}
+        by, extra = header.group(3), {}
         if key == 'purpose':
             rev = re.fullmatch(r'(.+?) · rev (\d+) · (.+)', by)
             by, extra = (rev.group(1), {'rev': int(rev.group(2)), 'why': rev.group(3)}) if rev else (by, {'rev': 1})
         elif key == 'result':
             by, sep, state = by.rpartition(' · ')
-            if not sep or state not in ('done', 'halted'):
-                raise ValueError('Result stamp needs done or halted')
-            extra = {'state': state}
-        part = {'at': _at(match.group(2)), 'by': by, **extra}
+            if not sep or state.lower() not in ('done', 'halted'):
+                raise ValueError('Result stamp needs done or halted; replace it with oc.sh card --result')
+            extra = {'state': state.lower()}
+        part = {'at': _at(header.group(2)), 'by': by, **extra}
         if key == 'owed':
             # Keep informal hand-edited items visible, rather than rejecting a card.
             lines = [re.sub(r'^\s*-\s*', '', line).strip() for line in text.splitlines() if line.strip()]
-            part['items'] = [] if text.lower() == 'none' else lines
+            part['items'] = lines[1:] if lines and lines[0].lower() == 'none' else lines
         else:
             part['text'] = text
         parts[key] = part
@@ -216,28 +223,31 @@ def find_card(children: list[dict], *, warn=_warn) -> dict | None:
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The sole four-group rule: missing/unjudged and resumed Results, ten-minute quiet grace, stamped halt then Owed then Keep then done/completed seal; liveness is input only and cannot override a current verdict.,
+#   comment=The sole four-group rule: resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank unjudged fallbacks; a cardless completed seal is forgettable unless kept, and liveness never overrides a current verdict.,
 # ]
 def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
 
-    No card and quick done-without-Result are the explicit unjudged exceptions
-    to the no-current-Result running/stuck rule. Unknown liveness never proves
-    a death. A seal is a completed seal, not merely a root-note seal pointer.
+    No card and quick done-without-Result fall back to unjudged only after the
+    applicable Owed/Keep/completed-seal rules. Unknown liveness never proves a
+    death. A seal is a completed seal, not merely a root-note seal pointer.
     """
     if not card or not card.get('purpose'):
+        if mark == 'keep':
+            return 'needs_you', 'kept'
+        if sealed:
+            return 'forgettable', 'sealed completed'
         return 'unjudged', 'no card'
     result = card.get('result')
     resumed = card.get('resumed_at')
     seen = card.get('state_seen') or {}
-    if (result is None and card.get('kind') == 'quick' and seen.get('value') == 'done'
-            and not (resumed and resumed > (seen.get('at') or 0))):
-        return 'unjudged', 'done without a Result'
-    if result is None or (resumed is not None and result['at'] < resumed):
+    done_without_result = (result is None and card.get('kind') == 'quick' and seen.get('value') == 'done'
+                           and not (resumed and resumed > (seen.get('at') or 0)))
+    if (result is None and not done_without_result) or (result and resumed is not None and result['at'] < resumed):
         if live is False and quiet_since is not None and time.time() - quiet_since >= QUIET_GRACE:
             return 'needs_you', 'stuck'
         return 'running', 'resumed; previous Result superseded' if result else 'no result yet'
-    if result.get('state') == 'halted':
+    if result and result.get('state') == 'halted':
         question = seen.get('question') if seen.get('value') == 'halted' else None
         return 'needs_you', f'halted · {question}' if question else 'halted'
     owed = card.get('owed')
@@ -245,11 +255,11 @@ def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
         return 'needs_you', 'owed'
     if mark == 'keep':
         return 'needs_you', 'kept'
-    if result.get('state') == 'done' and owed is not None and not owed.get('items'):
+    if result and result.get('state') == 'done' and owed is not None and not owed.get('items'):
         return 'forgettable', 'done; nothing owed'
     if sealed:
         return 'forgettable', 'sealed completed'
-    return 'unjudged', 'not yet judged'
+    return 'unjudged', 'done without a Result' if done_without_result else 'not yet judged'
 
 
 async def _call(wf, family, verb, params):
@@ -288,6 +298,10 @@ def _state(root):
             at = _at(at)
         except ValueError:
             at = None
+    elif isinstance(at, datetime):
+        at = (at if at.tzinfo else at.replace(tzinfo=EASTERN)).timestamp()
+    elif type(at) not in (int, float):
+        at = None
     return 'quick', {'value': state.get('state'), 'question': state.get('question'), 'at': at}
 
 
@@ -442,14 +456,15 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the program flock find-or-create its one plain tagged card, live-read and retain unchanged parts' precise clocks before replacing supplied parts, move it to top, then publish acknowledged text and Workflowy modifiedAt locally; never retry writes.,
+    #   comment=Under the program flock find-or-create its plain tagged card, live-read and retain untouched parts' precise clocks, repair/replace supplied parts even with damaged stamps, move to top, then publish acknowledged text and Workflowy modifiedAt locally; never retry writes.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, result=None, owed=None, state=None, why='revised', kind=None):
         """Plumbing for oc.sh card and births; errors leave the last local card.
 
         A failure after a Workflowy acknowledgement is healed by sync, never by
         blindly repeating create. Untouched parts retain their precise local
-        clocks. Owed can be updated alone by the Manager.
+        clocks. Supplied parts can repair their own damaged stamp syntax. Owed
+        can be updated alone by the Manager.
         Birth may pass kind='quick' before oc_quick has written the root policy.
         """
         # Validate supplied text before ANY mutation (even lock-file creation).
@@ -466,8 +481,18 @@ class ProgramCards:
             parts = {'purpose': None, 'result': None, 'owed': None}
             if found:
                 _, note = await wf.read_note(found['id'])
-                parts = _retain_precision(parse_note(note), previous,
+                replacing = {key for key, value in (('purpose', purpose), ('result', result), ('owed', owed))
+                             if value is not None}
+                parts = _retain_precision(parse_note(note, replacing=replacing), previous,
                                           found.get('modifiedAt', found.get('modified')))
+                # Purpose still needs its prior revision number when replaced.
+                # A malformed Purpose stamp is repairable from its last local
+                # revision, without inventing a second Purpose or a new gate.
+                if purpose is not None:
+                    try:
+                        parts['purpose'] = parse_note(note, replacing={'result', 'owed'})['purpose']
+                    except ValueError:
+                        parts['purpose'] = (previous or {}).get('purpose')
             _, seen = _state(identity)
             updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, result=result,
                                     owed=owed, state=state, state_seen=seen, why=why,

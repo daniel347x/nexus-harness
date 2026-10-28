@@ -42,6 +42,12 @@ Instead of `none`, Owed contains `- Dan: …` / `- Manager: …` lines. A writer
 above **700** characters and refuses above **1,400**, per supplied part. Reading
 never rejects a long/informal hand edit for that reason. Short paragraphs are
 the writing instruction, not a new paragraph-count gate. Stamps are **Eastern**.
+The reader excludes the footer even when Dan appends a reminder below it and
+accepts `Done`/`Halted` case variants. A part with damaged stamp syntax can be
+repaired by explicitly replacing that part through the door; no hand repair of
+the node is required, and its other well-formed parts are retained. The grammar
+is still the contract: arbitrary replacement of headings/stamps is not inferred
+into a new program verdict.
 
 ## Module usage
 
@@ -102,6 +108,8 @@ program title, not cropped. All JSON times are **epoch seconds** (`at` preserves
 sub-second precision on scripted writes); unknown/absent times are null. The
 first Purpose has rev 1. `items: []` is Owed none. `state_seen` is an observation
 of quick_state, not another owner of its state or a second Owed record.
+Its `updated` stamp may be minute-, second- or ISO-precision (including a YAML
+datetime); the recorded precision is retained, not rounded to the minute.
 
 Writes hold `program-cards/CORE.lock` (fcntl flock; separate stable file, never
 the replaced JSON inode), read the live note before editing, then write the
@@ -129,8 +137,10 @@ no polling, process management, liveness probe or independent timeout.
 Stable keys, in display order: **needs_you · running · forgettable · unjudged**.
 Titles: **Needs you · Running · Finished and forgettable · Not yet judged**.
 
-The explicit unjudged cases are no card and a synced quick `done` without a
-Result (unless resumed after that done observation). Otherwise, in order:
+No card and a synced quick `done` without a Result (unless resumed after that
+done observation) fall back to unjudged after applicable Owed/Keep/seal rules.
+Thus a cardless completed seal is forgettable, unless kept; a completed quick
+program missing its Result can still owe Dan something. Otherwise, in order:
 
 1. No Result, or Result older than `resumed_at`: running while live or during
    the quiet grace; **needs_you / stuck** after **600 seconds** known not live.
