@@ -76,11 +76,23 @@ export, seal or pin. OpenCode bytes are the archive's `raw_bytes` (message JSON,
 not measured database pages); Claude estimates count transcripts, subagent and
 run folders. Host database and OpenCode legacy-copy sizes are not measured.
 
-The single `trim_plan` rule requires a program still sealed for at least
-`trim_sealed_days`, nothing live or waiting on either backend, and no star on
-the program or any member. Managers and `#oc-persist` programs stay. Every
-conversation a deletion removes, including recursive OpenCode children and
-Claude subagents, must pass the same archived-witness-and-backup verification.
+The single `trim_plan` rule reports the first failing rule, in this order:
+
+1. **R1:** only a program's conversations may go; freestanding history stays.
+2. **R2:** the ledger must say the program was sealed at least
+   `trim_sealed_days` ago, and its seal note must still say `state: sealed`.
+   Reopened or unsealed programs stay; seal-node creation time is not the age.
+3. **R3:** nothing in the program may be live or waiting on either backend.
+   Claude uses the existing busy and owner-proved-gone predicates; OpenCode
+   uses its active-session API.
+4. **R4:** no star on the program or any member, including a descendant.
+5. **R5:** Managers never go, with either backend's role spelling.
+6. **R6:** a program carrying `#oc-persist` stays.
+7. **R7:** every conversation the deletion removes must be archived, unchanged
+   and backed up, with no pinned or Manager descendant. That includes recursive
+   OpenCode children and the Claude subagent folder. A kept child keeps its
+   ancestors, and an unarchived live member reports `not-archived`.
+
 The report ends with the explicit Managers / unsealed / pinned / unverified
 check. Cheap exclusions name known archive/OpenCode members; the host is read
 only for programs that pass the ledger-age and current-seal checks.
@@ -138,8 +150,9 @@ The first sweep (or full `archive --all`) also runs
 the pre-ledger seal backfill once. It reads each known program root and uses
 `oc_sessions.seal_created_ms` for sealed roots: two Workflowy reads per sealed
 core. Reopened roots receive no ledger line. An unavailable seal creation time
-uses the program's last activity, logged explicitly. A failed backfill remains
-pending for the next sweep; `seals --backfill` can also run it explicitly.
+uses the program's last activity, logged explicitly. A source-census failure
+keeps the first-backfill marker pending even when some cores were discovered;
+`seals --backfill` can also run it explicitly.
 
 The CLI and seal trigger activate when these scripts are merged. The daily
 thread activates at the Manager App's next normal restart; its first production
@@ -179,11 +192,14 @@ program, or a freestanding conversation and its source-level descendants.
 Session keys are `claude:cc-<canonical uuid>`,
 `claude:cc-<parent uuid>/agent-<id>`, and `opencode:<session id>`.
 Session metadata, its zlib-level-6 JSON body, and its aggregate unit commit in
-one transaction. Metadata retains names, source records, costs/tokens, models,
+one transaction. A changed attribution also removes the old aggregate if its
+last member left, in that same transaction. A concurrent record-only capture
+cannot overwrite a conversation already captured from its transcript.
+Metadata retains names, source records, costs/tokens, models,
 effort, telemetry and seals. Archive columns use epoch milliseconds; the
 live-compatible `turn_facts_json` uses seconds and the existing `TurnLedger`
 summary shape (which excludes a native fork's copied base from its own facts).
-If neither records nor host supply a clock, `created_at` and `last_at` use the source file's `st_mtime_ns // 1_000_000` at archive time, not a zero sentinel; a changed witness republishes both old and new periods, including an old period now empty.
+If neither records nor host supply a clock, `created_at` and `last_at` use the source file's `st_mtime_ns // 1_000_000` at archive time, not a zero sentinel; a subagent never borrows its parent's host clock. A changed witness republishes both old and new periods, including an old period now empty.
 
 Bodies are dense source-order turns (`seq`, `role`, `ts`, `text`, then optional
 assistant `tools`, `model`, `effort`, or user `origin`). The SHA-256 is of the

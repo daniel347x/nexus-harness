@@ -640,6 +640,7 @@ def _upsert(con, table, columns, row):
 def refresh_unit(con, key, ledger, telemetry, at):
     members = con.execute('SELECT created_at,last_at,cost_usd,backend FROM sessions WHERE unit_key=?', (key,)).fetchall()
     if not members:
+        con.execute('DELETE FROM units WHERE unit_key=?', (key,))
         return
     core = key.removeprefix('program:') if key.startswith('program:') else None
     seal = ledger.get(core, {})
@@ -651,6 +652,14 @@ def refresh_unit(con, key, ledger, telemetry, at):
              'sealed_at': seal.get('sealed_at'), 'seal': seal.get('seal'),
              'telemetry_json': compact(telemetry) if telemetry is not None else None, 'archived_at': at}
     _upsert(con, 'units', UNIT_COLUMNS, value)
+
+
+def _witness_kind(value):
+    try:
+        witness = json.loads(value)
+        return witness.get('kind') if isinstance(witness, dict) else None
+    except (ValueError, TypeError, RecursionError):
+        return None
 
 
 def write_session(con, row, reduced, *, ledger, unit_telemetry):
@@ -666,12 +675,18 @@ def write_session(con, row, reduced, *, ledger, unit_telemetry):
     con.execute('BEGIN IMMEDIATE')
     try:
         old = con.execute('SELECT * FROM sessions WHERE key=?', (row['key'],)).fetchone()
+        # A concurrent transcript capture may have landed after this run's
+        # census. A record-only launch must never replace that conversation.
+        if old and _witness_kind(row['witness']) == 'claude-record' and _witness_kind(old['witness']) != 'claude-record':
+            con.rollback()
+            return False
         # Recheck under SQLite's transaction: overlapping runs may already have landed it.
         if old and old['witness'] == row['witness'] and old['archive_version'] == ARCHIVE_VERSION:
             con.rollback()
             return False
-        unit = con.execute('SELECT archived_at FROM units WHERE unit_key=?', (row['unit_key'],)).fetchone()
-        row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, unit[0] + 1 if unit else 0)
+        unit = con.execute('SELECT max(archived_at) FROM units WHERE unit_key IN (?,?)',
+                           (row['unit_key'], old['unit_key'] if old else row['unit_key'])).fetchone()
+        row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, (unit[0] or 0) + 1)
         row['pruned_at'] = old['pruned_at'] if old else None
         if old and period_for(old['created_at']) != period_for(row['created_at']):
             _remember_export_periods(con, [period_for(value, grain)
@@ -732,7 +747,7 @@ def session_times(created_at, last_at, source_file):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Archive selected conversations from transcripts plus host selected LISTs and OpenCode GETs; record-only program launches are written only for new or claude-record rows, preserving stored conversations when transcripts are gone. Preserve source clocks and use file mtime only when record/host clocks are both absent, with all meta-named child links. Equal witnesses read no histories/telemetry; changed session/body/unit commit together and host failure never fabricates unmanaged metadata.,
+#   comment=Archive selected conversations through host selected LISTs and OpenCode GETs; source-census failures stay explicit for seal backfill. Record-only launches cannot replace stored transcripts, rechecked inside the writer transaction. Preserve each transcript's own clocks (subagents never borrow the host's); wholly clockless files take mtime. Equal witnesses read no histories/telemetry; session/body/unit changes and empty-old-unit removal commit together.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None):
     sources = sources or Sources()
@@ -740,7 +755,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
     owned_telemetry = telemetry is None
     telemetry = telemetry or Telemetry(metrics)
     report = {'archived': 0, 'unchanged': 0, 'failed': 0, 'skipped': 0, 'written': [], 'failures': [],
-              'source_counts': {'claude': 0, 'subagents': 0, 'opencode': 0}, 'forks': []}
+              'source_counts': {'claude': 0, 'subagents': 0, 'opencode': 0}, 'source_failures': [], 'forks': []}
     old = {r['key']: dict(r) for r in con.execute('SELECT * FROM sessions')}
     transcripts, records, unavailable = sources.transcripts(), {}, set()
     wanted = selection.sessions
@@ -757,6 +772,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
                        if list_program(r) == selection.program}
         except Exception as error:
             failed('claude:program:' + selection.program, error)
+            report['source_failures'].append({'source': 'claude', 'program': selection.program, 'reason': str(error)})
             unavailable.update(main_ids)
     else:
         for offset in range(0, len(main_ids), 200):
@@ -766,6 +782,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
                                 if r.get('execution_id') in ids})
             except Exception as error:
                 unavailable.update(ids)
+                report['source_failures'].append({'source': 'claude', 'execution_ids': ids, 'reason': str(error)})
                 for t in transcripts.values():
                     if (t.parent_key or t.key).removeprefix('claude:') in ids and (not wanted or t.key in wanted):
                         failed(t.key, error)
@@ -774,6 +791,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
     except Exception as error:
         infos = []
         failed('opencode:*', error)
+        report['source_failures'].append({'source': 'opencode', 'reason': str(error)})
     by_id = {s['id']: s for s in infos}
     attributed = {sid: program_for_opencode(s, by_id) for sid, s in by_id.items()}
     parents = {t.key: t.parent_key for t in transcripts.values()}
@@ -836,9 +854,10 @@ def archive(con, selection, *, sources=None, telemetry=None):
                     source, role, title = record, record.get('role'), fields.get('title')
                 else:
                     source, role, title = {'native': True, 'cwd': reduced.cwd}, None, t.native_uuid
+                clock_record = (record or {}) if not t.parent_key else {}
                 created_at, last_at = session_times(
-                    reduced.created_at if reduced.created_at is not None else stamp_ms((record or {}).get('first_launched_at')),
-                    reduced.last_at if reduced.last_at is not None else stamp_ms(list_recency(record or {})),
+                    reduced.created_at if reduced.created_at is not None else stamp_ms(clock_record.get('first_launched_at')),
+                    reduced.last_at if reduced.last_at is not None else stamp_ms(list_recency(clock_record)),
                     t.path)
                 row = {'key': key, 'unit_key': unit_key(key, core, parents, cores), 'backend': 'claude',
                        'id': key.removeprefix('claude:'), 'native_uuid': t.native_uuid, 'program_core': core,
@@ -861,16 +880,11 @@ def archive(con, selection, *, sources=None, telemetry=None):
                     continue
                 report['source_counts']['claude'] += 1
                 previous = old.get(key)
-                if previous:
-                    try:
-                        witness = json.loads(previous['witness'])
-                    except (ValueError, TypeError, RecursionError):
-                        witness = None
-                    if not isinstance(witness, dict) or witness.get('kind') != 'claude-record':
-                        # A missing transcript is not evidence of a never-written launch.
-                        report['unchanged'] += 1
-                        report.setdefault('source_gone', []).append(key)
-                        continue
+                if previous and _witness_kind(previous['witness']) != 'claude-record':
+                    # A missing transcript is not evidence of a never-written launch.
+                    report['unchanged'] += 1
+                    report.setdefault('source_gone', []).append(key)
+                    continue
                 try:
                     reduced = Reduced(created_at=int((record.get('first_launched_at') or 0) * 1000),
                                       last_at=int((list_recency(record) or 0) * 1000),
@@ -979,13 +993,14 @@ def source_programs(sources):
 #   id=opc-history@backfill_seals,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one-time seals --backfill path: archive/encountered program cores without a ledger line, root-note registry then oc_sessions.seal_created_ms under its READ_CONCURRENCY; two reads for sealed roots, reopened roots stay unsealed, zero creation time uses logged last activity. Only the existing ledger module writes the index; Workflowy is never mutated.,
+#   comment=The one-time seals --backfill path: discovered/archive cores without a ledger line, root registry then oc_sessions.seal_created_ms; reopened roots stay unsealed and zero creation time uses logged last activity. Source-census failures from the archive run or this census keep the completion marker pending; complete reads alone close it. The existing ledger module writes the index; Workflowy is read only.,
 # ]
-def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, settings=None):
+def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, settings=None, source_failures=None):
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
-    start, discovered, failures = time.perf_counter(), {}, []
+    start, discovered, failures = time.perf_counter(), {}, list(source_failures or [])
     if programs is None:
-        discovered, failures = source_programs(sources)
+        discovered, census_failures = source_programs(sources)
+        failures.extend(census_failures)
     else:
         discovered.update(programs)
     for row in con.execute('SELECT program_core,max(last_at) FROM sessions WHERE program_core IS NOT NULL GROUP BY program_core'):
@@ -1063,7 +1078,8 @@ def refresh_seals(con):
 def finish_archive_run(con, settings, result, *, sources=None, backfill=False, workflowy_factory=None):
     if backfill and not meta_get(con, 'seals_backfilled_at'):
         result['seals'] = backfill_seals(con, programs=result['programs'], sources=sources,
-                                        workflowy_factory=workflowy_factory, settings=settings)
+                                        workflowy_factory=workflowy_factory, settings=settings,
+                                        source_failures=result.get('source_failures', []))
     result['seal_units_updated'] = refresh_seals(con)
     result['exports'] = export_archive(con, settings)
     return result

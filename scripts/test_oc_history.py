@@ -1497,3 +1497,108 @@ def test_trim_explicit_program_scope_is_a_selection_not_another_rule(trim_env, m
     assert calls == [SID] and result['deleted'] == [OC]
     assert [g['core'] for g in result['plan']['programs']] == ['ABC123']
     assert not any(handle == '[ap:DEF456]' for _, handle in e.wf.calls)
+
+
+def test_unit_move_removes_empty_aggregate_atomically_and_republishes(archive_env):
+    e = archive_env
+    archive_and_export(e)
+    future = e.con.execute('SELECT archived_at FROM units').fetchone()[0] + 10000
+    e.con.execute('UPDATE units SET archived_at=?', (future,))
+    h.export_archive(e.con)
+    e.sources.records[0]['program'] = '[ap:DEF456]'
+    e.sources.infos[0]['metadata']['program'] = '[ap:DEF456]'
+    e.sources.infos[0]['time']['updated'] += 1
+    with e.path.open('ab') as output:
+        output.write((json.dumps(record('user', 'new attributed turn')) + '\n').encode())
+    trace = []
+    e.con.set_trace_callback(trace.append)
+    result = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    e.con.set_trace_callback(None)
+    assert result['archived'] == 2 and not result['failed']
+    assert [r[0] for r in e.con.execute('SELECT unit_key FROM units')] == ['program:DEF456']
+    assert e.con.execute('SELECT sessions FROM units').fetchone()[0] == 2
+    deleted = next(i for i, sql in enumerate(trace) if sql.startswith('DELETE FROM units'))
+    assert max(i for i, sql in enumerate(trace[:deleted]) if sql == 'BEGIN IMMEDIATE') < deleted
+    assert any(sql == 'COMMIT' for sql in trace[deleted + 1:])
+    published = h.export_archive(e.con)
+    assert len(published['exported']) == 1 and published['exported'][0]['through'] > future
+    restored = h.rebuild(h.oc_history_settings.load().export_dir, e.tmp / 'moved-units.sqlite3')
+    rebuilt = h.open_archive(restored['path'], readonly=True)
+    try:
+        assert data_rows(rebuilt) == data_rows(e.con)
+    finally:
+        rebuilt.close()
+
+
+@pytest.mark.parametrize('source', ['claude', 'opencode'])
+def test_first_backfill_waits_for_complete_source_census_and_next_sweep_catches_up(archive_env, monkeypatch, source):
+    e = archive_env
+    e.sources.records[0]['program'] = '[ap:DEF456]'
+    wf = FakeWorkflowy({'ABC123': root_note('[ap:SEALED]', 'sealed'),
+                       'DEF456': root_note('[ap:SEALED]', 'sealed')}, {'ABC123': 321, 'DEF456': 654})
+    original = e.sources.opencode_sessions
+    if source == 'claude':
+        e.sources.host_error = 'temporarily offline'
+    else:
+        monkeypatch.setattr(e.sources, 'opencode_sessions', lambda: (_ for _ in ()).throw(OSError('temporarily offline')))
+    first = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry, workflowy_factory=lambda: wf)
+    assert first['failed'] and h.meta_get(e.con, 'seals_backfilled_at') is None
+    assert first['source_failures'][0]['source'] == source
+    assert first['seals']['failures'][0]['source'] == source
+    assert len(h.oc_seal_ledger.read()) == 1
+    e.sources.host_error = None
+    monkeypatch.setattr(e.sources, 'opencode_sessions', original)
+    second = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry, workflowy_factory=lambda: wf)
+    assert not second['failed'] and not second['seals']['failures']
+    assert h.meta_get(e.con, 'seals_backfilled_at') is not None
+    assert set(h.oc_seal_ledger.read()) == {'ABC123', 'DEF456'}
+
+
+def test_clockless_subagent_uses_own_mtime_not_parent_host_clock(archive_env):
+    e = archive_env
+    path = e.path.with_suffix('') / 'subagents/agent-clockless.jsonl'
+    jsonl(path, [{'type': 'mode', 'mode': 'fixture'}, {'type': 'cost-state', 'totalCostUSD': 0}])
+    modified = h.stamp_ms('2026-09-06T12:13:14.567Z') * 1000000 + 765432
+    os.utime(path, ns=(modified, modified))
+    expected = path.stat().st_mtime_ns // 1000000
+    result = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    key = CC + '/agent-clockless'
+    row = e.con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()
+    assert result['archived'] == 3 and not result['failed']
+    assert row['created_at'] == row['last_at'] == expected != MS
+    assert row['kind'] == 'subagent' and body(e.con, key) == []
+    assert {p['period'] for p in h.export_archive(e.con)['exported']} == {'2026-09', '2026-10'}
+    assert h.verified(key, con=e.con, sources=e.sources) == (True, 'ok')
+
+
+def test_record_only_write_rechecks_fresh_witness_under_transaction_two_connections(archive_env):
+    e = archive_env
+    content = e.path.read_bytes()
+    e.path.unlink()
+    e.sources.infos = []
+    captured = []
+    original = e.telemetry.session
+
+    def overlapping_capture(sid):
+        if sid == 'cc-' + UUID and not captured:
+            # A has already taken its empty run-start snapshot/census and
+            # prepared a record-only row; B lands the first transcript capture.
+            e.path.write_bytes(content)
+            other = h.open_archive(h.oc_history_settings.load().archive_path)
+            try:
+                sources = FakeSources(e.sources.projects, records=copy.deepcopy(e.sources.records))
+                result = h.archive(other, h.Selection(sessions={CC}), sources=sources, telemetry=FakeTelemetry())
+                assert result['written'] == [CC]
+                captured.append(data_rows(other))
+            finally:
+                other.close()
+            e.path.unlink()  # now the stored conversation must remain permanent
+        return original(sid)
+
+    e.telemetry.session = overlapping_capture
+    changes = e.con.total_changes
+    result = h.archive(e.con, h.Selection(program='ABC123'), sources=e.sources, telemetry=e.telemetry)
+    assert len(captured) == 1 and result['archived'] == 0 and result['unchanged'] == 1 and not result['failed']
+    assert data_rows(e.con) == captured[0] and e.con.total_changes == changes
+    assert [t['text'] for t in body(e.con, CC)] == ['prompt', 'answer']
+    assert h.verified(CC, con=e.con, sources=e.sources) == (False, 'source-gone')
