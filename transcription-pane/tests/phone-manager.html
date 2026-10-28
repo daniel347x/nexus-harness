@@ -8,10 +8,10 @@
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records,desktop,seenLatest,highlighter,diffView,diffCss,statusToastCss,statusToast]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records,desktop,seenLatest,highlighter,diffView,diffCss,statusToastCss,statusToast,readAloudCss,readAloud]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','diff-view.css','status-toast.css','status-toast.js'].map(read));
+      'vendor/highlight.min.js','diff-view.js','diff-view.css','status-toast.css','status-toast.js','read-aloud.css','read-aloud.js'].map(read));
     const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
@@ -31,6 +31,9 @@
           thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'THINKING_SECRET <script>not markup<\/script>'},{blockIndex:1,availability:'omitted',streaming:false,text:''}]}),
         event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET'),event(15,'assistant','Final **answer** after the tools.')],eventQueue:[],failStorage:null,clipboardWrites:[],
       readouts:{},contextReads:[],usageReads:[],usage:null,launches:[],
+      // Read Aloud: one inert saved reading, its audio served as seconds-bearing blobs, and a deterministic audio element.
+      ra:{item:null,config:{configured:true,voiceId:'fixturevoice',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000},
+        audios:[],fetches:[],releases:new Map(),hold:[],seconds:[],posts:[],holdProvider:false,providerRelease:null},
       accountPosts:[],accountCancels:[],accountUsageReads:[],accountOperation:null,accountPhase:'waiting',accountUsage:{},
       // Native model/thinking controls: the host's applied readback, its control receipts and what was saved before each POST.
       effective:{model:'claude-opus-5-5',effort:'high'},controlMode:'applied',controlReceipts:new Map(),controlReceiptReads:[],controlSaved:[],controlRefusal:null,
@@ -46,6 +49,21 @@
         return Promise.resolve(fixture.clipboardText);
       },writeText:value=>{fixture.clipboardWrites.push(String(value));return Promise.resolve();}}});
       Date.now=()=>fixture.now;
+      // A deterministic audio element: metadata arrives a turn after src, real lengths come from the fixture's
+      // X-Read-Aloud-Seconds header, and play/pause are observable without a device.
+      class FixtureAudio {
+        constructor(){this._src='';this.readyState=0;this.duration=NaN;this.currentTime=0;this.paused=true;this.error=null;
+          this.playbackRate=1;this.defaultPlaybackRate=1;this.listeners={};fixture.ra.audios.push(this);}
+        get src(){return this._src;}
+        set src(v){this._src=v;this.readyState=0;this.currentTime=0;if(!v)return;
+          setTimeout(()=>{if(this._src===v){this.readyState=1;for(const f of this.listeners.loadedmetadata||[])f();}},0);}
+        addEventListener(t,f){(this.listeners[t]=this.listeners[t]||[]).push(f);}
+        removeEventListener(t,f){this.listeners[t]=(this.listeners[t]||[]).filter(g=>g!==f);}
+        play(){this.paused=false;if(this.onplay)this.onplay();return Promise.resolve();}
+        pause(){this.paused=true;if(this.onpause)this.onpause();}
+        removeAttribute(){this._src='';} load(){}
+      }
+      window.Audio=FixtureAudio;
       const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
       Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});fixture.viewport=viewport;
       const programsFrame=document.getElementById('m-programs-frame');
@@ -71,6 +89,7 @@
           fixture.providers.push(JSON.parse(options.body));
           if(fixture.providerMode==='defer')await new Promise((resolve,reject)=>{fixture.providerRelease=resolve;options.signal.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true});});
           if(fixture.providerMode==='reject')return new Response(JSON.stringify({error:{message:'fixture rejected key'}}),{status:401});
+          if(fixture.ra.holdProvider)await new Promise((resolve,reject)=>{fixture.ra.providerRelease={resolve,reject};options.signal?.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true});});
           return new Response(JSON.stringify({choices:[{finish_reason:fixture.providerMode==='incomplete'?'length':'stop',message:{content:'Use [ap:ABC123] and buildContext.'}}]}));
         }
         const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null;
@@ -189,6 +208,19 @@
           return new Response(JSON.stringify(data),{status:409,headers:{'Content-Type':'application/json'}});
         }else if(u.pathname==='/api/opencode/manager-models'){
           data={schemaVersion:1,backend:'opencode',target:null,models:[]};
+        }else if(u.pathname==='/api/read-aloud/item'){
+          const ra=fixture.ra;
+          if(options.method==='POST'){ra.posts.push(body);data={schemaVersion:1,backend:'read-aloud',found:true,id:'item-phone',item:{...ra.item,text:body.text,complete:true},config:ra.config};}
+          else data={schemaVersion:1,backend:'read-aloud',found:!!ra.item,id:ra.item?ra.item.id:'none',...(ra.item?{item:ra.item}:{}),config:ra.config};
+        }else if(u.pathname==='/api/read-aloud/audio'){
+          const ra=fixture.ra,payload=body;ra.fetches.push(payload.chunk);
+          if(ra.hold.includes(payload.chunk))await new Promise((resolve,reject)=>{ra.releases.set(payload.chunk,{resolve,reject});options.signal?.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true});});
+          return new Response(new Blob(['RA '+payload.chunk]),{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(ra.seconds[payload.chunk]||3)}});
+        }else if(u.pathname==='/api/read-aloud/settings'){
+          data={schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:'fixturevoice',voiceName:'Fixture voice',
+            modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',voices:[],models:[],rewrite:{provider:null,model:null,thinking:null}};
+        }else if(u.pathname==='/api/read-aloud/context'){
+          data={schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:q.historyMode,excluded:0};
         }else throw new Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };
@@ -199,8 +231,8 @@
     let w,d,api,box;
     const frame=document.getElementById('phone');
     const mount=async()=>{
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,coreProbe,seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style></head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,readAloud,refineView,coreProbe,seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -1725,7 +1757,91 @@
     phoneFixture.failStorage=(method,key)=>method==='set'&&key===interruptSlot;await api.interrupt();phoneFixture.failStorage=null;
     check('failed journal readback makes no unjournaled Interrupt and says not submitted',interruptCount()===interruptedBefore&&el('status').textContent.startsWith('Interrupt not submitted:')&&box.value===keptDraft);
     phoneFixture.live=idle();await api.observeState();
-    check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url==='https://openrouter.ai/api/v1/chat/completions'));
+    // ---- Read Aloud on the actual phone page: the real shared read-aloud.js/css, an inert saved reading and audio,
+    // and the deterministic audio element the mock installs (no device, no provider, no ElevenLabs).
+    phoneFixture.store.set('refine_provider','openrouter');phoneFixture.store.set('refine_openrouter_api_key','offline-not-a-key');
+    phoneFixture.store.set('refine_openrouter_model','fixture/model');phoneFixture.store.set('refine_think_level','medium');
+    const ra=phoneFixture.ra,raUntil=async(fn,ms=3000)=>{const end=Date.now()+ms;while(Date.now()<end){if(fn())return;await sleep(10);}throw new Error('read-aloud fixture wait did not settle');};
+    ra.audios=[];ra.fetches=[];ra.hold=[3];ra.seconds=[2.5,3,2.5,2.5,2.5];
+    const raTexts=['## The plan\n\nFirst paragraph of the rewrite.','### Tests\n\nSecond paragraph, with <img src=x onerror=bad()> kept as text.',
+      '## Results\n\nThird paragraph about the results.','## Next steps\n\nFourth paragraph about what follows.','A closing paragraph.'];
+    ra.item={id:'item-phone',key:{backend:'claude',conversation:A.uuid,message:'event-15',part:'text'},sourceHash:'0'.repeat(64),
+      text:raTexts.join('\n\n'),chunks:raTexts.map((text,i)=>({index:i,text,chars:text.length,cached:i<2,bytes:i<2?100:null,seconds:ra.seconds[i]})),
+      meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:2,contextBytes:2048,cost:0.01},createdAt:1,complete:true,voice:null};
+    await api.selectManager(A.executionId);await raUntil(()=>el('messages').querySelector('article'));
+    const speakRow=[...el('messages').querySelectorAll('article')].find(n=>n.querySelector('.m-speak')&&n.textContent.includes('Final answer after the tools'));
+    const speak=speakRow?.querySelector('.m-speak');
+    check('Read Aloud: the actual phone message row carries a real 🔊 button',!!speak&&!speak.hidden&&speak.tagName==='BUTTON'&&speak.getAttribute('aria-label')==='Read this message aloud');
+    speak.click();await raUntil(()=>d.querySelector('.ra-overlay'));
+    const overlay=d.querySelector('.ra-overlay'),panel=overlay.querySelector('.ra-panel'),textBox=overlay.querySelector('.ra-text');
+    const blocks=()=>[...overlay.querySelectorAll('.ra-chunk')],stateText=()=>overlay.querySelector('.ra-state').textContent,audio=()=>ra.audios[0],idx=()=>w.opcReadAloud.current.player.index;
+    await raUntil(()=>blocks().length===5&&/^Playing part 1 of 5/.test(stateText()));
+    const visible=d.documentElement.clientWidth;
+    check('Read Aloud on the phone: the sheet fills the visible narrow viewport with no sideways overflow',
+      Math.abs(panel.getBoundingClientRect().width-visible)<=1&&panel.getBoundingClientRect().right<=visible+1&&
+      d.documentElement.scrollWidth<=visible+1&&overlay.scrollWidth<=overlay.clientWidth+1);
+    check('Read Aloud on the phone: paragraph chunks render real h2/h3 headings and their text is safe text',
+      blocks()[0].querySelector('h2')?.textContent==='The plan'&&blocks()[1].querySelector('h3')?.textContent==='Tests'&&
+      blocks()[1].textContent.includes('<img src=x onerror=bad()>')&&!overlay.querySelector('.ra-text img')&&
+      overlay.getAttribute('role')==='dialog'&&overlay.getAttribute('aria-modal')==='true');
+    check('Read Aloud on the phone: listening blocks are thumb-sized targets with selectable text',blocks().every(b=>b.getBoundingClientRect().height>=44)&&
+      w.getComputedStyle(blocks()[0]).userSelect==='text'&&blocks()[0].getAttribute('role')==='button');
+    check('Read Aloud on the phone: the saved reading starts on its first part',idx()===0&&audio().paused===false);
+    blocks()[3].dispatchEvent(new w.PointerEvent('pointerdown',{button:0,isPrimary:true,pointerId:1,clientX:20,clientY:20,bubbles:true}));
+    blocks()[3].click();
+    check('Read Aloud on the phone: a far uncached block silences the old audio inside the tap',audio().paused===true);
+    await raUntil(()=>ra.fetches.includes(3));
+    check('Read Aloud on the phone: that tap asks for exactly that part, never the parts between ['+ra.fetches.join(',')+']',ra.fetches.at(-1)===3&&!ra.fetches.includes(2));
+    blocks()[1].dispatchEvent(new w.PointerEvent('pointerdown',{button:0,isPrimary:true,pointerId:1,clientX:20,clientY:20,bubbles:true}));
+    blocks()[1].click();await raUntil(()=>idx()===1&&stateText()==='Playing part 2 of 5');
+    ra.releases.get(3).resolve();await sleep(40);
+    check("Read Aloud on the phone: the newest tap wins; the skipped part's late audio never replaces it",idx()===1&&stateText()==='Playing part 2 of 5');
+    const fetched=ra.fetches.join(',');
+    blocks()[4].dispatchEvent(new w.PointerEvent('pointerdown',{button:0,isPrimary:true,pointerId:1,clientX:20,clientY:20,bubbles:true}));
+    blocks()[4].dispatchEvent(new w.PointerEvent('pointermove',{isPrimary:true,pointerId:1,clientX:20,clientY:80,bubbles:true}));
+    blocks()[4].click();await sleep(30);
+    check('Read Aloud on the phone: a drag across a block is not a play command',idx()===1&&ra.fetches.join(',')===fetched);
+    blocks()[4].dispatchEvent(new w.PointerEvent('pointerdown',{button:0,isPrimary:true,pointerId:1,clientX:20,clientY:20,bubbles:true}));
+    phoneFixture.now+=500;blocks()[4].click();phoneFixture.now-=500;await sleep(30);
+    check('Read Aloud on the phone: a long press is not a play command',idx()===1&&ra.fetches.join(',')===fetched);
+    frame.style.height='360px';await sleep(60);
+    check('Read Aloud on the phone: the listening text scrolls inside the sheet',textBox.scrollHeight>textBox.clientHeight);
+    textBox.scrollTop=0;
+    blocks()[4].dispatchEvent(new w.PointerEvent('pointerdown',{button:0,isPrimary:true,pointerId:1,clientX:20,clientY:20,bubbles:true}));
+    textBox.scrollTop=40;blocks()[4].click();await sleep(30);
+    check('Read Aloud on the phone: a scroll during the tap is never a play command',idx()===1&&ra.fetches.join(',')===fetched);
+    frame.style.height='1000px';await sleep(30);
+    const sel=w.getSelection(),raRange=d.createRange();raRange.selectNodeContents(blocks()[4]);sel.removeAllRanges();sel.addRange(raRange);
+    blocks()[4].click();await sleep(30);
+    check('Read Aloud on the phone: selecting text and tapping the block never starts playback',String(sel)!==''&&idx()===1&&ra.fetches.join(',')===fetched);
+    sel.removeAllRanges();
+    blocks()[2].focus();blocks()[2].dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+    await raUntil(()=>idx()===2&&/^Playing part 3 of 5/.test(stateText()));
+    check('Read Aloud on the phone: Enter starts the focused block',/^Playing part 3 of 5/.test(stateText()));
+    blocks()[0].focus();blocks()[0].dispatchEvent(new w.KeyboardEvent('keydown',{key:' ',bubbles:true,cancelable:true}));
+    await raUntil(()=>idx()===0&&/^Playing part 1 of 5/.test(stateText()));
+    check('Read Aloud on the phone: Space starts the focused block',/^Playing part 1 of 5/.test(stateText()));
+    const seek=overlay.querySelector('.ra-seek');seek.value='1';seek.dispatchEvent(new w.Event('input',{bubbles:true}));seek.dispatchEvent(new w.Event('change',{bubbles:true}));
+    await raUntil(()=>idx()===0&&Math.abs(audio().currentTime-1)<0.3&&/^Playing part 1 of 5/.test(stateText()));
+    check('Read Aloud on the phone: the existing seek bar still moves playback',Math.abs(Number(seek.value)-1)<0.5);
+    overlay.querySelector('.ra-forward').click();await raUntil(()=>idx()===4);
+    overlay.querySelector('.ra-back').click();await raUntil(()=>idx()===0&&/^Playing part 1 of 5/.test(stateText()));
+    check('Read Aloud on the phone: +10s and −10s still cross part boundaries',idx()===0);
+    const rate=overlay.querySelector('.ra-rate');rate.value='1.75';rate.dispatchEvent(new w.Event('change',{bubbles:true}));
+    check('Read Aloud on the phone: the existing speed control applies at once and is kept',audio().playbackRate===1.75&&phoneFixture.store.get('pane_read_aloud_rate_v1')==='1.75');
+    overlay.querySelector('.ra-restart').click();await raUntil(()=>idx()===0&&audio().currentTime===0);
+    check('Read Aloud on the phone: ⏮ restarts the reading',idx()===0&&audio().currentTime===0);
+    ra.holdProvider=true;ra.providerRelease=null;
+    overlay.querySelector('.ra-regenerate').click();
+    await raUntil(()=>overlay.querySelector('.ra-cancel').hidden===false);
+    check('Read Aloud on the phone: ↻ Regenerate offers Cancel while it rewrites',/Rewriting for listening/.test(stateText()));
+    overlay.querySelector('.ra-cancel').click();
+    await raUntil(()=>/^Cancelled · nothing was saved\./.test(stateText()));
+    check('Read Aloud on the phone: Cancel stops it and says nothing was saved',/^Cancelled · nothing was saved\./.test(stateText())&&overlay.querySelector('.ra-cancel').hidden===true);
+    ra.holdProvider=false;
+    overlay.querySelector('.ra-close').click();await sleep(20);
+    check('Read Aloud on the phone: ✕ closes the sheet and stops its audio',!d.querySelector('.ra-overlay')&&ra.audios.every(a=>a.paused));
+    check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url.startsWith('/api/read-aloud/')||url==='https://openrouter.ai/api/v1/chat/completions'));
     // ---- iPad Mini (744×1133): the existing growing editor, unchanged — even with a keyboard-height visual viewport under
     // 500 px, because the rule is the LAYOUT viewport's smaller dimension, not the keyboard's height.
     frame.style.width='744px';frame.style.height='1133px';await mount();
@@ -1740,7 +1856,7 @@
       Math.abs(padKeyboard-padGrown)<=1&&d.body.dataset.thumb==='on'&&w.getComputedStyle(el('page')).position==='fixed');
     box.blur();phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));await sleep(20);
     check('the iPad pass kept its inert transports and no uncaught errors',phoneFixture.errors.length===0&&
-      phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url==='https://openrouter.ai/api/v1/chat/completions'));
+      phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/chatgpt/')||url.startsWith('/api/usage')||url.startsWith('/api/read-aloud/')||url==='https://openrouter.ai/api/v1/chat/completions'));
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.every(x=>x.passed));

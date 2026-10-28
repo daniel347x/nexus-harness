@@ -1,8 +1,8 @@
 """Read Aloud's server half: the ElevenLabs settings, the saved results and their audio.
 
 A conversation turn rewritten for listening (the browser runs the rewrite with Dan's own Refine provider, the way
-Refine runs) is saved here, keyed to its conversation and message, split into the old TypingMind widget's paragraph
-chunks, and synthesized chunk by chunk through ElevenLabs on demand. Each chunk's MP3 is cached beside its item, so
+Refine runs) is saved here, keyed to its conversation and message, split into paragraph-sized tap blocks (each also
+one synthesis part), and synthesized through ElevenLabs on demand. Each part's MP3 is cached beside its item, so
 the next click on the same turn replays at once. A long turn's rewrite arrives in passes and is saved as each lands
 (an incomplete item that grows), so its first parts play while the rest is rewritten. The ElevenLabs key lives only in Dan's local config
 (~/.config/opencode-companion/elevenlabs.json, mode 600): it never reaches the browser, a response or a log.
@@ -14,6 +14,7 @@ passes the configured ceiling (cache_max_mb, default 512), and the oldest items 
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -47,6 +48,8 @@ MAX_ITEMS = 3000
 TEXT_LIMIT = 400_000          # one rewritten turn; the widget had no length limit either
 KEY_PART = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
 RUN_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")  # one multi-pass rewrite (the browser's random id); a pass appends only to its run
+BLOCK_CHARS = 600  # a long paragraph becomes several thumb-sized parts, never a third seek/alignment layer
+HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 BACKENDS = ("claude", "opencode")
 RETRY_DELAYS = (0.5, 1, 2, 4, 8)  # the widget's elevenFetchChunk backoff, transient failures only
 # The settings section (ReadAloudSettings): the rewrite's own provider/model, beside elevenlabs.json.
@@ -111,17 +114,81 @@ def split_chunks(text, limit):
     return chunks
 
 
-def quick_start(chunks, first):
+def quick_start(chunks, first, *, force=False):
     """Split a long first chunk at its last sentence end (or paragraph break) within `first` characters, so playback
-    can start on a short part; the remainder becomes the second part. Short or unbreakable openings stay as they are."""
-    if not first or not chunks or len(chunks[0]) <= first * 1.5:
+    can start on a short part. `force` retains this short start after paragraph separation removed the old merged
+    chunk's tail; short messages and unbreakable openings stay as they are."""
+    if not first or not chunks or (not force and len(chunks[0]) <= first * 1.5):
         return chunks
     head = chunks[0]
     window = head[:first]
     cut = max(window.rfind(". "), window.rfind(".\n"), window.rfind("! "), window.rfind("? "), window.rfind("\n\n"))
     if cut < first * 0.4:
         return chunks
-    return [head[:cut + 1].strip(), head[cut + 1:].strip()] + chunks[1:]
+    return [piece for piece in [head[:cut + 1].strip(), head[cut + 1:].strip()] if piece] + chunks[1:]
+
+
+# @beacon[
+#   id=opc-pane@listening_chunks,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=New readings use paragraph-sized tap blocks as synthesis parts: never merge paragraphs; split a long one at sentence/word boundaries up to 600 characters or chunk_chars, keep headings with the following prose, and retain the short first-audio part for each rewrite pass. Saved legacy parts are never rechunked.,
+# ]
+def listening_chunks(text, limit, first):
+    """One tap = one exact synthesis start; heading labels stay attached to their first paragraph."""
+    chunks, headings, lines = [], [], []
+
+    def flush():
+        if not lines:
+            return
+        paragraph = "\n".join(lines).strip()
+        prefix = "\n\n".join(headings)
+        room = max(1, min(limit, BLOCK_CHARS) - (len(prefix) + 2 if prefix else 0))
+        pieces = split_chunks(paragraph, room)
+        if not chunks:
+            # Cut the prose, not the heading's blank line: a title must never become a tiny orphan part.
+            opening = max(1, first - (len(prefix) + 2 if prefix else 0)) if first else 0
+            pieces = quick_start(pieces, opening, force=bool(first and len(text) > first * 1.5))
+        if prefix:
+            pieces[0] = prefix + "\n\n" + pieces[0]
+        chunks.extend(pieces)
+        headings.clear()
+        lines.clear()
+
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if HEADING.fullmatch(line):
+            flush()
+            headings.append(line.strip())
+        elif not line.strip():
+            flush()
+        else:
+            lines.append(line)
+    flush()
+    if headings:
+        chunks.append("\n\n".join(headings))
+    return chunks
+
+
+def speech_text(text):
+    """Voice a heading's title once, with a pause; formatting never goes to ElevenLabs, including its neighbours."""
+    text = html.unescape(text)
+    lines = []
+    for line in text.splitlines():
+        heading = HEADING.fullmatch(line)
+        if heading:
+            title = heading[2].strip()
+            line = title + ("" if title.endswith((".", "!", "?", ":", "…")) else ".")
+        elif re.match(r"^\s*(?:`{3,}|~{3,}|[-*_]{3,}\s*$)", line):
+            continue
+        else:
+            line = re.sub(r"^\s*(?:>\s*|[-*+]\s+)", "", line)
+        lines.append(line)
+    text = "\n".join(lines)
+    text = re.sub(r"!?\[([^\]]*)\]\([^\n)]*\)", r"\1", text)
+    text = re.sub(r"</?[A-Za-z][^>]*>", "", text)
+    text = re.sub(r"[`*~#]", "", text)
+    text = re.sub(r"(?<!\w)_+|_+(?!\w)", "", text)
+    return text.strip()
 
 
 def check_key(key):
@@ -471,7 +538,7 @@ def mp3_seconds(size, output_format):
 #   id=opc-pane@ReadAloudStore,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Saved read-aloud results keyed to conversation + message + part: the rewritten text in widget paragraph chunks (saved even before ElevenLabs is set up) with the voice fixed at save or first synthesis; a long message's rewrite saved pass by pass (one run's segments append to an incomplete item, so its parts never move and play while the rest is rewritten); each chunk's MP3 synthesized once on demand (one in flight per chunk) and cached; LRU audio ceiling and item count bound the folder.,
+#   comment=Saved readings keyed to conversation + message + part: new paragraph-sized tap/synthesis parts retain display headings and separate markup-free speech; legacy items keep their original parts and MP3s. Passes append stable parts while playback continues; each part synthesizes independently on demand (one in flight per part), with spoken neighbours for continuity, so a tapped part never waits for intervening ones. Voice fixed at save/first synthesis; LRU cache bounds unchanged.,
 # ]
 class ReadAloudStore:
     def __init__(self, root=STATE_DIR, config=None, voice=None, clock=time.time):
@@ -506,14 +573,15 @@ class ReadAloudStore:
         os.replace(tmp, path)
 
     def _view(self, item):
-        """The browser's copy: text, chunks with their cached state and lengths, never a path or a key."""
+        """Display text and cached-part lengths (spoken characters for estimates), never a path or a key."""
         voice = item.get("voice") or {}
         fmt = voice.get("output_format", DEFAULTS["output_format"])
         chunks = []
         for index, chunk in enumerate(item["chunks"]):
             audio = self._audio_dir(item["id"]) / f"{index}.mp3"
             size = audio.stat().st_size if audio.is_file() else None
-            chunks.append({"index": index, "text": chunk, "chars": len(chunk), "cached": size is not None,
+            spoken = item.get("speech", item["chunks"])[index]
+            chunks.append({"index": index, "text": chunk, "chars": len(spoken), "cached": size is not None,
                            "bytes": size, "seconds": mp3_seconds(size, fmt) if size else None})
         return {"id": item["id"], "key": item["key"], "sourceHash": item["sourceHash"], "text": item["text"],
                 "chunks": chunks, "meta": item.get("meta") or {}, "createdAt": item["createdAt"],
@@ -538,8 +606,9 @@ class ReadAloudStore:
 
         A long message's rewrite arrives in passes, saved as each lands so its audio can start: segment 0 of a run
         starts a new, incomplete item; each later segment of the same run appends its text and its own parts (each
-        pass split on its own, its first part short like the first pass's), so the parts already handed to the voice
-        never move and a replay reuses every MP3; `done` on the last completes it."""
+        pass split on its own into paragraph-sized tap/synthesis parts, with its first part short), so the parts
+        already handed to the voice never move and a replay reuses every MP3; `done` on the last completes it.
+        Headings remain in display text; the separately saved speech has no Markdown. Old items are read as-is."""
         key = check_key(key)
         if not isinstance(source_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", source_hash):
             raise ReadAloudError(400, "schema", "sourceHash must be the message text's SHA-256 (64 hex)")
@@ -561,8 +630,9 @@ class ReadAloudStore:
         except ReadAloudError:
             config = None  # the rewrite is kept anyway; its voice is chosen when ElevenLabs is set up
         ident = item_id(key)
-        chunks = quick_start(split_chunks(text, (config or DEFAULTS)["chunk_chars"]), (config or DEFAULTS)["first_chunk_chars"])
-        if not chunks:
+        chunks = listening_chunks(text, (config or DEFAULTS)["chunk_chars"], (config or DEFAULTS)["first_chunk_chars"])
+        speech = [speech_text(chunk) for chunk in chunks]
+        if not chunks or not all(speech):
             raise ReadAloudError(400, "schema", "nothing to read: the rewritten text has no words")
         if segment:
             with self.lock:
@@ -574,6 +644,9 @@ class ReadAloudStore:
                 if len(item["text"]) + 2 + len(text) > TEXT_LIMIT:
                     raise ReadAloudError(413, "too-large", "the rewritten text is too long to save")
                 item["text"] += "\n\n" + text
+                # An in-flight rewrite begun by the previous server may still append after activation.
+                # Its existing speech is its original chunk text; never rechunk or invalidate cached audio.
+                item["speech"] = item.get("speech", item["chunks"]).copy() + speech
                 item["chunks"] += chunks
                 item["segments"].append(len(chunks))
                 item["complete"] = done
@@ -582,7 +655,7 @@ class ReadAloudStore:
                 self._write(item)
                 return {"found": True, "id": ident, "item": self._view(item), "config": self.config.public()}
         now = self.clock()
-        item = {"schemaVersion": 1, "id": ident, "key": key, "sourceHash": source_hash, "text": text, "chunks": chunks,
+        item = {"schemaVersion": 1, "id": ident, "key": key, "sourceHash": source_hash, "text": text, "chunks": chunks, "speech": speech,
                 "voice": voice_of(config) if config else None,
                 "continuity": (config or DEFAULTS)["continuity_chars"], "meta": meta, "createdAt": now, "usedAt": now, "costs": {}}
         if segment is not None:
@@ -594,7 +667,7 @@ class ReadAloudStore:
             return {"found": True, "id": ident, "item": self._view(item), "config": self.config.public()}
 
     def audio(self, ident, index):
-        """One chunk's MP3: from the cache, else synthesized now (one synthesis per chunk at a time)."""
+        """One requested part now, independently of earlier parts; new items voice speech, legacy items their old text."""
         if not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}", ident) or type(index) is not int or index < 0:
             raise ReadAloudError(400, "schema", "audio needs an item id and a chunk number")
         with self.lock:
@@ -612,7 +685,7 @@ class ReadAloudStore:
                 return data, True, mp3_seconds(len(data), (item.get("voice") or DEFAULTS)["output_format"])
             config = self.config.load()  # no key: a plain-words "set it up" error, the saved text untouched
             voice = item.get("voice") or voice_of(config)
-            chunks, keep = item["chunks"], int(item.get("continuity", 0))
+            chunks, keep = item.get("speech", item["chunks"]), int(item.get("continuity", 0))
             previous = "\n\n".join(chunks[:index])[-keep:] if keep and index else ""
             following = "\n\n".join(chunks[index + 1:])[:keep] if keep else ""
             data, cost = self.voice.synthesize(config, voice, chunks[index], previous, following)

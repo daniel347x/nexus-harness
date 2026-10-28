@@ -1770,7 +1770,8 @@ and read by ElevenLabs in a pop-over player.
   there; on the phone `/m`, beside the message's Copy (Manager chats and viewed sessions; no thinking button).
 - **The pop-over** opens at once over the conversation: a status line (looking for a saved reading · reading the
   conversation before this message · rewriting · synthesizing part N of M · playing), the elapsed time, then the spoken
-  text by part (the playing part highlighted; click a part to play from there) and the player: ⏮ back to the
+  text in bordered **paragraph-sized tap blocks**, with real `##`/`###` section headings (the playing block highlighted),
+  and the player: ⏮ back to the
   beginning, **−10s / +10s**, ▶/⏸, one seek bar over the whole text, speed 0.75–2× (a native select, live from the moment the pop-over opens and
   applied to the playing audio at once; default `playback_rate`, 1.35×; a choice is kept in this browser as
   `pane_read_aloud_rate_v1`). **−10s / +10s** (and ←/→) move 10 s of the audio itself, whatever the speed, across
@@ -1782,6 +1783,15 @@ and read by ElevenLabs in a pop-over player.
   running carries on and is saved, and reopening the same turn attaches to it (what is already rewritten plays at once). ↻ Regenerate (a new rewrite and new
   audio), Cancel (while rewriting: the passes left are not sent; what already plays stays), Read without the conversation (offered when the context read fails), Copy text. On a
   phone-sized screen the pop-over is a full-screen sheet.
+- **Tap a block to start there:** playback of the old block stops immediately. Ready audio plays at once; an
+  unsynthesized block is requested directly, ahead of the intervening parts, even while an earlier prefetch is still
+  in flight. The most recent tap wins late replies and errors. Each block is one synthesis part, so its start is exact,
+  not an estimated time inside another part; only its next neighbour is prefetched while it plays. A pass not yet
+  rewritten has no blocks to show: the progress line says more blocks become tappable when it arrives, and they append
+  as soon as it is saved. Taps never start another rewrite. Targets are at least 44 px high, support Enter/Space, and
+  leave scrolling, press-and-hold and text selection alone. Browsing the blocks stops playback's automatic scrolling;
+  tapping a block or ⏮ resumes it. Existing saved readings keep their old, possibly coarser parts; **↻ Regenerate**
+  gives them the new blocks and headings.
 - **The rewrite is Refine's call** (`refine-core.js`: provider, model, key, thinking, output cap, retry, Anthropic prompt
   caching under its own cache key `read-aloud:<backend>:<conversation>`), with the desktop editor's own Refine settings
   (`opcRefineSettings` in `app.js`; the phone uses its own) and the same whole/budgeted history choice. **Context:** the
@@ -1812,10 +1822,17 @@ and read by ElevenLabs in a pop-over player.
   `READ_ALOUD_PARTS`). Edit it in ⚙ Refine settings → 📜 Prompt, the four **Read aloud ·** parts; overrides are saved as
   `refine_read_aloud_*` (imported/exported with the other `refine_*` settings), and Restore default deletes one. It turns
   handles, hashes, paths, code, tables, lists and emoji into spoken English while keeping every point, the order and the
-  speaker's voice. A pass's two extra blocks have fixed wrappers (`READ_ALOUD_SPOKEN_BEFORE_PREAMBLE`,
+  speaker's voice. **Section headings are strongly requested**, even when the original has none: short `##` topic
+  labels, `###` only for useful subsections, not a heading over every paragraph or a sentence or two. The player displays
+  them as headings and voices each label once as a short lead-in, without the hash marks or the word “heading”; other
+  Markdown is stripped before synthesis too. A pass's two extra blocks have fixed wrappers (`READ_ALOUD_SPOKEN_BEFORE_PREAMBLE`,
   `READ_ALOUD_MESSAGE_AFTER_PREAMBLE`; not editable parts, so they stay labelled under older overrides), and the default
-  system prompt explains parts and seams (continue straight on, nothing said twice, no wrap-up before the last pass);
-  restore its default to adopt that if it is overridden.
+  system prompt explains parts and seams (continue the active section and its heading hierarchy, nothing said twice,
+  no restarted headings or wrap-up before the last pass). Identical active headings echoed at a pass's start are removed
+  without editing the saved prefix or prose. Saved prompt overrides still win: **⚙ → Restore Read Aloud prompt defaults**
+  in the pop-over (also in phone Refine setup and desktop settings) removes only this browser's four listening-prompt
+  overrides, not Refine's. Then **↻ Regenerate**; a page reload alone does not update an overridden prompt or saved reading.
+  The desktop Prompt editor can still restore/edit each part separately.
 - **Saved results:** on the pane server, `~/.local/state/opencode-companion/read-aloud/` (`items/<id>.json`: the text,
   its parts, the voice and how it was made; `audio/<id>/<n>.mp3`), keyed by backend + conversation + message + part
   (`text` or `thinking:N`). A long turn's reading is saved pass by pass (`POST` with `run`, `segment`, `done`: an
@@ -1824,9 +1841,12 @@ and read by ElevenLabs in a pop-over player.
   and a pass from a run that was replaced meanwhile (another tab) is refused. A second click replays at once; a message that changed since is flagged. Bounded: least
   recently used items lose their audio past `cache_max_mb` (512 MB), and at most 3,000 items are kept; delete the folder
   to clear it.
-- **ElevenLabs is called by the server only** (`read_aloud.py`), the widget's request and chunking: Multilingual v2,
-  stability 0.5, similarity 0.75, speed 1.2, paragraph parts merged up to `chunk_chars`, a short first part
-  (`first_chunk_chars`) so audio starts sooner, the next part synthesized while one plays, network/429/5xx retried with
+- **ElevenLabs is called by the server only** (`read_aloud.py`), with the widget's request: Multilingual v2,
+  stability 0.5, similarity 0.75, speed 1.2. New parts never merge paragraphs; a long paragraph splits at sentence/word
+  boundaries up to 600 characters (or `chunk_chars` if smaller), with its headings attached to its first piece. A short
+  first part (`first_chunk_chars`) is retained for every pass, including when paragraph separation would otherwise
+  remove that fast opening cut. Display headings and markup-free speech are saved separately; existing items are not
+  migrated or rechunked. The next part synthesizes while one plays, network/429/5xx retried with
   backoff. Neighbouring text goes along as `previous_text`/`next_text` (not billed: the `character-cost` header counts
   the part alone). **Settings:** `~/.config/opencode-companion/elevenlabs.json` (mode 600, never in the repository):
   `api_key`, `voice_id`, `voice_name`, `model_id`, `voice_settings`, `chunk_chars` (1000), `first_chunk_chars` (350),

@@ -36,10 +36,16 @@
   font-size:15px; line-height:1.55; overscroll-behavior:contain; }
 .ra-text p { margin:0 0 .7em; }
 .ra-text .ra-placeholder { color:var(--ra-faint); font-style:italic; }
-.ra-chunk { padding:4px 6px; margin:0 -6px 4px; border-radius:6px; border-left:3px solid transparent; cursor:pointer; }
+.ra-chunk { padding:10px 9px; margin:0 -6px 8px; min-height:44px; box-sizing:border-box;
+  border-radius:6px; border:1px solid var(--ra-line); border-left:3px solid transparent; cursor:pointer; touch-action:manipulation;
+  user-select:text; -webkit-user-select:text; }
 .ra-chunk:hover { background:rgba(255,255,255,.03); }
+.ra-chunk:focus-visible { outline:2px solid var(--ra-accent); outline-offset:2px; }
 .ra-chunk.ra-current { background:var(--ra-current); border-left-color:var(--ra-accent); }
 .ra-chunk p:last-child { margin-bottom:0; }
+.ra-chunk h1, .ra-chunk h2, .ra-chunk h3, .ra-chunk h4, .ra-chunk h5, .ra-chunk h6 { margin:0 0 .5em; line-height:1.25; color:var(--ra-text); }
+.ra-chunk h1, .ra-chunk h2 { font-size:1.2em; }
+.ra-chunk h3, .ra-chunk h4, .ra-chunk h5, .ra-chunk h6 { font-size:1.05em; }
 .ra-foot { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
 .ra-info { font-size:11.5px; color:var(--ra-faint); overflow-wrap:anywhere; }
 /* ⚙ in the pop-over's head opens the 🔊 Read Aloud settings section between the head and the status line. */
