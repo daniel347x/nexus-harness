@@ -1104,10 +1104,12 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat fork`: cc stays native Claude; sb keeps snapshot semantics; completed ses pre-passes copy full native reading with actual model/agent and explicitly restamped lead identity; announce id then switch level before one new-socket authority message.,
+#   comment=`oc_seat fork`: cc stays native Claude; sb keeps snapshot semantics; completed ses pre-passes copy full reading with native model/agent/level (including unspecified level) and restamped lead identity; announce id then switch before one new-socket authority message.,
 # ]
 def cmd_fork(a) -> int:
-    """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner."""
+    """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
+    A native unspecified level stays unspecified in metadata and announcements, never re-resolved from a cast file.
+    """
     if oc_backend.is_claude_handle(a.base):
         return fork_claude(a)
     if getattr(a, "model", None):
@@ -1183,8 +1185,9 @@ def cmd_fork(a) -> int:
             raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
         meta["context_target"] = target
     sid = fork_session(s["id"], title, metadata=meta)
+    level = level_label(variant, agent) if variant or not conversation else "native default (no variant)"
     print(f"🚀 {kind.upper()} {sid} · forked from {base} ({agent}|{model} · "
-          f"{level_label(variant, agent)}) · socket {a.socket}"
+          f"{level}) · socket {a.socket}"
           + (f" · lead {a.parent_seat}" if a.parent_seat else ""), flush=True)
     if want and want != base_variant:
         set_model(sid, parse_model_ref(f"{model}#{want}"))
@@ -3367,10 +3370,12 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat resume`: same-session follow-up/context/busy/level behavior; a marked OpenCode pre-pass deliberately extends only with --extend (check-only read-only), retaining original socket/identity; cc keeps its native owner.,
+#   comment=`oc_seat resume`: same-session follow-up/context/busy behavior and native level reporting, never a cast-default guess; marked OpenCode pre-passes extend only with --extend (check-only read-only), retaining original socket/identity; cc keeps its native owner.,
 # ]
 def cmd_resume(a) -> int:
-    """Existing follow-up owner; --extend deliberately sends added background to a marked pre-pass in place."""
+    """Existing follow-up owner; --extend deliberately adds background in place and reports the native level,
+    including an unspecified native default, rather than rereading a cast file.
+    """
     if oc_backend.is_claude_handle(a.sid):
         return cmd_resume_claude(a)
     if getattr(a, "model", None):
@@ -3416,7 +3421,8 @@ def cmd_resume(a) -> int:
     if variant != prior:
         set_model(a.sid, {"providerID": provider, "id": model_id, **({"variant": variant} if variant else {})})
     send(a.sid, follow_up_prompt(a.sid, a.socket))
-    print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · {level_label(variant, agent)} · clause {FOLLOW_UP_CLAUSE}")
+    level = level_label(variant, agent) if variant else "native default (no variant)"
+    print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · {level} · clause {FOLLOW_UP_CLAUSE}")
     if a.no_wait:
         print(f"   --no-wait: `oc_seat wait {a.sid} --max 540` until it exits 0 (it reports every own turn)")
         return 0

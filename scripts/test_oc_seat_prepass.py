@@ -244,6 +244,18 @@ def test_plain_resume_with_extend_stays_ordinary_and_level_switches_before_send(
     assert [e[0] for e in native.events] == ["switch", "send"]
 
 
+def test_native_unspecified_variant_never_reads_a_cast_default_even_for_announcement(native, monkeypatch):
+    native.sessions[BASE]["model"].pop("variant")
+    monkeypatch.setattr(S, "agent_variant", lambda agent: pytest.fail("native choice replaced by a cast default"))
+    code, out = run(S.cmd_fork, fork_args())
+    sid = native.events[-1][1]
+    assert code == 0 and native.sessions[sid]["metadata"]["variant"] is None
+    assert "native default (no variant)" in out and not any(e[0] == "switch" for e in native.events)
+    code, out = run(S.cmd_resume, resume_args(extend=True))
+    assert code == 0 and "native default (no variant)" in out
+    assert native.sessions[BASE]["model"] == {"providerID": "openai", "id": "gpt-6.1-sol-fast"}
+
+
 def test_cache_evidence_absence_never_prevents_a_completed_base_fork(native):
     for message in native.messages[BASE]:
         message.pop("tokens", None)
