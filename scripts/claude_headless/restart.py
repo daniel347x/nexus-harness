@@ -443,7 +443,7 @@ def native_identity(record):
 #   id=opc@RestartLifecycle,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Phase-aware canonical transition driver: retains exact native/host actions and selector/stop/start reply gaps, records definite pre-stop recovery when the exact old host is absent and restores post-stop old service only from selector proof; no blind failed-switch replay or socket-silence inference.,
+#   comment=Canonical driver retains exact actions and selector/stop/start gaps; same-ID reattempts mark pending before effects so prior refusals cannot release an unfinished stop, absent-old-host pre-stop recovery records refusal and post-stop restoration needs selector proof; no blind replay.,
 # ]
 class RestartLifecycle:
     """Physical lifecycle driver; existing _guarded_restart remains the native stop proof owner.
@@ -691,6 +691,12 @@ class RestartLifecycle:
                     selected, self.operation_id, self.transition['recipe']['target_epoch'])
                 if truth != 'old':
                     raise RestartRefused('selection changed before old-host stop; reconcile this operation')
+                if not self.transition.get('host_stop_intended') and self.transition.get('requested_transition') in ('refused', 'cancelled'):
+                    # This new attempt is not the preceding recorded refusal. Commit pending
+                    # before any stopping gate/effect so a coordinator gap keeps exclusivity;
+                    # all earlier errors, exact action receipts and sticky gates stay intact.
+                    self.patch(fields={'requested_transition': 'pending',
+                        'retry': {'classification': 'none', 'safe_pre_stop_retry': False, 'reason': None}})
             return _guarded_restart(self.client, close_idle=self.close_idle, timeout=self.timeout,
                 state_root=self.root, witness_fn=self.witness, clock=self.clock, sleep=self.sleep,
                 interval=self.interval, kill_fn=self.kill, starter=self.starter,

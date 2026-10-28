@@ -604,6 +604,41 @@ def test_finished_partial_refusal_same_id_retry_does_not_repeat_its_close(recove
     assert current['events'][:len(old_close['events'])] == old_close['events']
 
 
+def test_same_id_reattempt_gap_is_not_the_preceding_finished_refusal(recovery, monkeypatch):
+    from claude_headless import host as host_module
+    from claude_headless.host_start import start_admission
+    from claude_headless.restart_state import physical_pending
+    h = recovery
+    gate = pre_stop_record(h, monkeypatch, 'refused')
+    original = row(h)
+    h.rows[1].update(state='exited', owner='gone')
+    h.witnesses.pop(9002)
+    monkeypatch.setattr(host_module, 'witness', h.witness)
+    before_effects = restart.RestartLifecycle.before_effects
+    def interrupted(lifecycle):
+        before_effects(lifecycle)
+        raise CoordinatorGone('new same-ID attempt admitted stopping; no new outcome')
+    with monkeypatch.context() as m:
+        m.setattr(restart.RestartLifecycle, 'before_effects', interrupted)
+        with pytest.raises(CoordinatorGone):
+            invoke(h, control=gate)
+    current = row(h)
+    assert current['transition']['requested_transition'] == 'pending' and physical_pending(current)
+    assert current['transition']['errors'][:len(original['transition']['errors'])] == original['transition']['errors']
+    assert current['pages'] == original['pages'] and gate.phase() == 'stopping'
+    with pytest.raises(RuntimeError, match='unfinished physical transition'):
+        with start_admission(h.state_root):
+            pytest.fail('the reattempt is not the completed refusal')
+    operation = h.operation_id
+    h.operation_id = 'not-after-reattempt-gap'
+    with pytest.raises(restart.RestartRefused, match='unfinished physical transition'):
+        invoke(h)
+    h.operation_id = operation
+    result = invoke(h, recover=True)
+    assert result['requested_transition'] == 'succeeded' and h.starts == 1
+    assert h.kills == [HOST_PID] and len(h.client.params_for('close_input')) == 1
+
+
 @pytest.mark.parametrize('outcome', ['refused', 'cancelled', 'interrupted'])
 def test_absent_old_host_without_stop_intent_recovers_to_recorded_pre_stop_outcome(recovery, monkeypatch, capsys, outcome):
     from claude_headless import host as host_module
