@@ -395,7 +395,10 @@ Its writes remain its own program's records and one Board-row insert; no other e
 New APs are allowed, slightly discouraged but encouraged when of clear value: local, in the session
 Dock, each opening with `Created by forklift "‹title›" (cc-…).`, all listed in its final message.
 Both fork kinds read PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation:
-fresh `oc.sh view --running`, `oc.sh view --recent 30` and the git overview, never conversation copies.
+fresh `oc.sh view --running --records`, `oc.sh view --recent 30 --records` and the git overview, never conversation copies.
+The opt-in cached-root records line points to SkyView, current Briefs, StageConfiguration, quick job
+and seal; doubtful routing/conflict calls for reading the related SkyView/Brief and job/config as
+needed, spending the throwaway fork's context rather than guessing.
 Small independent overlaps ordinarily proceed; small requests prefer STEER into an already-launched,
 unmerged small quick job in the same repository/area, keeping one writer for a sentence or passage.
 They may relay this request once and recorded to the Conductor of a running program that already owns

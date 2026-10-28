@@ -880,8 +880,11 @@ final message; minor issues are mentioned there. It writes only its own program 
 insert, edits no other existing AP and never Residue. Useful new local APs in the session Dock are allowed,
 slightly discouraged but encouraged when of clear value, each opening with `Created by forklift "‹title›"
 (cc-…).` and all listed in its final message. Both fork kinds read PARALLEL PROGRAMS [ap:8TRTVQ]
-before launching or editing code/shared documentation, running `oc.sh view --running`,
-`oc.sh view --recent 30` and the clause's git overview fresh, not reusing conversation copies.
+before launching or editing code/shared documentation, running `oc.sh view --running --records`,
+`oc.sh view --recent 30 --records` and the clause's git overview fresh, not reusing conversation copies.
+The opt-in records line gives SkyView, current Briefs, StageConfiguration, quick job and seal from a
+bounded cached root-note read; doubtful routing/conflict calls for reading the related purpose/Brief
+and job/config as needed. The throwaway fork is meant to spend that context.
 Small independent overlaps usually proceed; small requests prefer piggybacking into an already-launched,
 unmerged small quick job in the same repository/area, with one writer for a sentence or passage.
 The narrow steering exception is one recorded relay of this request to a running program's Conductor

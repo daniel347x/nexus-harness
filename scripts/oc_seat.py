@@ -1681,11 +1681,11 @@ FORK_RESULT_TAIL = 20000
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The opening note of a Manager's socketless fork: preserves the FORK prefix and creating-call boundary; routes by PARALLEL PROGRAMS with fresh running/recent/git reads and a narrow recorded-steer exception. Quick forks report to a local AP; forklifts launch only when the route calls for it and report ROUTE after their identity. Quick rules replace socket clauses; five bell sentences unchanged.,
+#   comment=The opening note of a Manager's socketless fork: preserves the FORK prefix and creating-call boundary; routes by PARALLEL PROGRAMS with fresh running/recent record pointers and git, reads related purpose/contracts when doubtful, and grants one recorded-steer exception. Quick forks report to a local AP; forklifts launch only when the route calls for it and report ROUTE after their identity. Quick rules replace socket clauses; five bell sentences unchanged.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str) -> str:
-    """Two socketless opening notes with fresh overlap routing and the same five bell sentences.
+    """Two socketless opening notes with fresh record-pointer overlap routing and the same five bell sentences.
     No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
     and tool_use id. Quick results live in a local AP; a forklift prepares one launch or records its routing outcome.
     This note overrides the quick rules' socket clauses; the reader-keyed FORK prefix stays unchanged."""
@@ -1698,9 +1698,12 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     }[bell]
     routing = (
         "Before you launch or edit code/shared documentation, read 🚦 PARALLEL PROGRAMS [ap:8TRTVQ] and route by it. "
-        "Before deciding, run `oc.sh view --running`, `oc.sh view --recent 30` and the git overview yourself, fresh; "
+        "Before deciding, run `oc.sh view --running --records`, `oc.sh view --recent 30 --records` and the git overview yourself, fresh; "
         "never reuse copies from the conversation, which are as old as the Manager's last look and blind to other "
-        "sessions. The conversation adds earlier requests in this burst, not live overlap evidence. Lean hard to "
+        "sessions. Each program's records line gives its SkyView, current Briefs, StageConfiguration, quick job and "
+        "seal state from the cached root note. Whenever routing or a conflict is doubtful, read the related "
+        "SkyView and/or current Brief, and its job or StageConfiguration as needed; spending context in this "
+        "throwaway fork is intended. The conversation adds earlier requests in this burst, not live overlap evidence. Lean hard to "
         "PROCEED on small independent overlaps, even in the same file/function. Prefer STEER for a small request "
         "into an already-launched, not-yet-merged small quick job in the same repository and area; the same sentence "
         "or passage has one writer. For that piggyback offer, not launched, declined or no answer within the wait "

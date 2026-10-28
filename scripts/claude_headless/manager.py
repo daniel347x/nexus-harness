@@ -133,7 +133,10 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   title and `cc-…` id as creator, and its final message lists every AP it created. Residue, curation,
   other steering and the rest of the Board remain yours. Both fork kinds read 🚦 PARALLEL PROGRAMS
   [ap:8TRTVQ] and route by it before launching or editing code/shared documentation: fresh
-  `oc.sh view --running`, `oc.sh view --recent 30` and git, not copied observations. Small independent
+  `oc.sh view --running --records`, `oc.sh view --recent 30 --records` and git, not copied observations.
+  The records line gives SkyView, current Briefs, StageConfiguration, quick job and seal from the cached
+  root note; when routing/conflict is doubtful, the fork reads the related SkyView/Brief and job/config
+  as needed. Spending its throwaway context is intended. Small independent
   overlaps usually PROCEED; small requests prefer piggyback STEER into an already-launched, unmerged
   small quick job in the same repository/area, with one writer for a sentence or passage. The clause
   separates that offer's fork-owned decline/timeout fallback from an ordinary handover's

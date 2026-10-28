@@ -27,6 +27,8 @@ Joins the two sources of truth the Manager otherwise stitches by hand:
 Usage:
     oc.sh view                                  # server-wide running sessions, one line each; no histories or modal
     oc.sh view --running                        # same; --verify-programs optionally verifies small program roots
+    oc.sh view --running --records              # + one cache-only records line under each program header
+    oc.sh view --recent 30 --records            # same, under each recent program header
     oc.sh view "[ap:PROG]"                      # state + last three conductors/reports + newest finished/live workers + modal
     oc.sh view "[ap:PROG]" --conductors 2 --finished 3
     oc.sh view --recent 5 --detail               # restore detailed compact blocks/rosters/messages
@@ -51,10 +53,19 @@ Running/recent share lean headers and session rows; recent shows active sessions
     into one line. Program-wide --finished workers plus every live worker show human accounts or last
     assistant text. Excerpts preserve both ends; account lookups are guarded and deadline/count/byte bounded.
     --detail restores compact blocks, rosters and pointers. --full retains exhaustive session tails.
+    --records (with --running or --recent N) adds a pointer line under each program header: SkyView · the newest
+    session's Briefs · StageConfiguration · a quick program's job/state · seal, all from the program root note.
+    It reads each program root once, cache-only (node.scry, depth 0: no live read, no metrics, no Dock vocabulary,
+    no browser), bounded in roots, bytes and wall clock, and never blocks the list: an unreadable root says
+    `records: unknown`, a root with no program_interface says so. In recent mode that one cached read replaces the
+    small live root verification; without --records recent is unchanged. With --running, --verify-programs is not
+    entered either when --records is given (records replaces its live enrichment); alone it is unchanged.
+    Default running makes no Workflowy call.
 
 Options:
     --running        server-wide active sessions (also the bare-command default); no histories or modal
     --verify-programs  running only: optional bounded small-root registry/name verification
+    --records        running / --recent N: one cache-only records pointer line under each program header
     --full           the old output: a --bytes tail per session, every seat and helper included
     --detail         detailed compact blocks/rosters/messages for recent or named programs
     --conductors N   named program: last N registry conductors (default 3)
@@ -87,11 +98,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import glob
 import html
+import io
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -427,6 +441,259 @@ def summarize_state(note: str, width: int = 160) -> list[str]:
     return lines
 
 
+# ----------------------------------------------------------------------------- program records (--records)
+#
+# The opt-in pointer line under a program header: where its SkyView, current Brief(s), StageConfiguration,
+# quick job/state and seal live, so a fork can decide what to read next without hunting. Everything comes from
+# the program ROOT NOTE that the daemon already holds in memory: one `node.scry` per root, depth 0 (the note and
+# nothing else), never a live node.read, subtree render, Dock-vocabulary read, size computation or browser tab.
+
+RECORDS_LIMIT = 32                 # program roots read per invocation: a dozen running jobs, and every
+                                   # program in --recent 30; the display order wins
+RECORDS_SECONDS = 12.0             # soft wall clock inside the probe: the daemon's own MCP handshake costs
+                                   # seconds when it is busy, and each cached scry then ~0.3 s
+RECORDS_PROCESS_SECONDS = 15.0     # hard deadline on the throwaway probe process
+RECORDS_NOTE_BYTES = 64 * 1024     # one root note larger than this is not parsed
+RECORDS_TOTAL_BYTES = 384 * 1024   # all root notes of one invocation together (≈12 KB per root at the limit)
+RECORDS_BRIEFS = 3                 # Brief handles shown before "+N more"
+RECORDS_UNKNOWN = "records: unknown"
+RECORDS_NO_INTERFACE = "records: no program_interface"
+PROGRAM_HEADER_RE = re.compile(r"^(?:Program|Group) (\S+) · ")
+
+
+def _record_handle(value) -> str:
+    """One handle from a seed/quick field — `{handle: …}`, a bare string, or an unquoted YAML flow list.
+
+    Handles are rendered in the house style (`[ap:XXXXXX]`, else a UUID's first 8 hex). Anything else, and any
+    absent value, is '' — the field is simply none, never guessed."""
+    if isinstance(value, dict):
+        value = value.get("handle")
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str):
+        value = value[0]                      # YAML reads a hand-written [ap:XXXX] as a one-item flow list
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    ap = AP_RE.search(text)
+    if ap:
+        return f"[ap:{ap.group(1).upper()}]"
+    bare = re.fullmatch(r"ap:([A-Za-z0-9]+)", text, re.I)
+    if bare:
+        return f"[ap:{bare.group(1).upper()}]"
+    uuid = re.match(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", text, re.I)
+    return uuid.group(0)[:8] if uuid else ""
+
+
+def _record_number(row) -> int:
+    try:
+        return int(row.get("number"))
+    except (TypeError, ValueError, AttributeError):
+        return -1
+
+
+def _record_briefs(row) -> list[str]:
+    """The Brief handles a registry row names: a list, one string (a single handle is accepted), or nothing."""
+    raw = row.get("briefs") if isinstance(row, dict) else None
+    values = [raw] if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+    return [handle for handle in (_record_handle(v) for v in values) if handle]
+
+
+# @beacon[
+#   id=oc-view@program_records,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one records pointer line from a program root note (Program Interface §3): SkyView · newest registry row's Briefs · StageConfiguration · a quick root's job and quick_state · seal; any structural surprise is records: unknown, never a guess.,
+# ]
+def program_records(note: str) -> str:
+    """The pointer line from a program root note, from its two YAML blocks only.
+
+    `seed.skyview.handle`, `seed.stage_configuration.handle` and `seal` are the Program Interface's own fields; the
+    Briefs are the NEWEST registry row's (`sessions[].briefs` — an older row's brief is history, [ap:O2QNOF] §6b);
+    a quick root ([ap:XUWU84]) adds `policy.job` and `quick_state.state`. A root with no `program_interface` block
+    is said to be one; a block that will not parse, or any other surprise, is `records: unknown`."""
+    try:
+        block = extract_yaml_block(note or "", "program_interface")
+        interface = (block or {}).get("program_interface")
+        if not isinstance(interface, dict):
+            # A block that is present but will not parse is unknown; a legacy/hand-led root simply has none.
+            return RECORDS_UNKNOWN if re.search(r"^\s*program_interface\s*:", note or "", flags=re.M) \
+                else RECORDS_NO_INTERFACE
+        seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
+        rows = interface.get("sessions") if isinstance(interface.get("sessions"), list) else []
+        newest = max((row for row in rows if isinstance(row, dict)), key=_record_number, default={})
+        briefs = _record_briefs(newest)
+        parts = [
+            "SkyView " + (_record_handle(seed.get("skyview")) or "none"),
+            "Briefs " + (" ".join(briefs[:RECORDS_BRIEFS]) or "none")
+            + (f" +{len(briefs) - RECORDS_BRIEFS} more" if len(briefs) > RECORDS_BRIEFS else ""),
+            "StageConfiguration " + (_record_handle(seed.get("stage_configuration")) or "none"),
+        ]
+        from oc_common import quick_policy
+        quick = quick_policy(note)
+        if quick:
+            from oc_running import brief
+            policy, state = quick
+            parts.append("job " + (_record_handle(policy.get("job")) or "none"))
+            parts.append("quick " + brief(state.get("state") or "unknown", 40))
+        parts.append("seal " + (_record_handle(interface.get("seal")) or "none"))
+        return "records: " + " · ".join(parts)
+    except Exception:  # noqa: BLE001 — a surprising root must never break the list
+        return RECORDS_UNKNOWN
+
+
+def record_handles(handles) -> list[str]:
+    """Distinct program roots in first-seen order: AP-IDs uppercased, UUIDs lowercase (one read per root)."""
+    from oc_running import program_handle
+    out: list[str] = []
+    for handle in handles or []:
+        if not isinstance(handle, str) or not handle.strip():
+            continue
+        key = program_handle(handle) or handle.strip()
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def record_for(records: dict[str, str], handle: str) -> str:
+    """The records line this run holds for one program handle ('' when it holds none)."""
+    return records.get(record_handles([handle])[0], "") if handle else ""
+
+
+# @beacon[
+#   id=oc-view@read_program_records,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Cache-only records pointers for program roots: oc_common.cached_note (node.scry depth 0) once per distinct root, no live read/render/metrics/browser; bounded in roots, note bytes, total bytes and wall clock; every requested root comes back, unknown when unread.,
+# ]
+async def read_program_records(handles) -> tuple[dict[str, str], list[str]]:
+    """{root: records line} for cache-only root notes, plus honest notes; every requested root is present.
+
+    The read is one `node.scry` per root (`oc_common.cached_note`, depth 0, allow_anchor_dock), so the only
+    payload is the root note the daemon already holds: no `node.read`, no subtree render, no Dock vocabulary,
+    no size computation, no browser round trip. A root missing from the cache, a note over RECORDS_NOTE_BYTES,
+    the total over RECORDS_TOTAL_BYTES, or the deadline leaves that root `records: unknown`."""
+    from oc_common import cached_note
+    wanted = record_handles(handles)[:RECORDS_LIMIT]
+    result = {handle: RECORDS_UNKNOWN for handle in wanted}
+    notes: list[str] = []
+
+    async def read() -> None:
+        total = 0
+        async with Workflowy(lightweight=True) as wf:
+            for handle in wanted:
+                try:
+                    _, note = await cached_note(wf, handle)
+                except Exception:  # noqa: BLE001 — absent from cache/error is unknown, never fatal
+                    notes.append("some program roots are not in the daemon cache; they show records: unknown")
+                    continue
+                size = len(note.encode("utf-8"))
+                if size > RECORDS_NOTE_BYTES or total + size > RECORDS_TOTAL_BYTES:
+                    notes.append("program root notes over the records byte budget show records: unknown")
+                    continue
+                total += size
+                result[handle] = program_records(note)
+
+    if wanted:
+        try:
+            await asyncio.wait_for(read(), timeout=RECORDS_SECONDS)
+        except Exception:  # noqa: BLE001 — timeout/setup failure is unknown, never a failed boom
+            notes.append("program records unavailable/timed out; unread roots show records: unknown")
+    return result, list(dict.fromkeys(notes))
+
+
+# @beacon[
+#   id=oc-view@read_program_records_bounded,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The --records probe: distinct roots, one throwaway subprocess (MCP cleanup can outlive cancellation) with a hard deadline, capped by RECORDS_LIMIT; every requested root returns a line, unknown when unread, and it never falls back to the live verification read.,
+# ]
+async def read_program_records_bounded(handles) -> tuple[dict[str, str], list[str]]:
+    """The boom's records probe: distinct roots, one throwaway subprocess, a hard deadline.
+
+    Isolation mirrors `oc_running.verify_running_roots`: the Workflowy client's cleanup can outlive asyncio
+    cancellation, so a stalled probe must not hold the list. Roots past RECORDS_LIMIT are counted, not read.
+    Every requested root returns a line, so each program header still gets one (unknown when unread). The probe
+    is the ONLY Workflowy read a `--records` path makes: it never falls back to the live verification read."""
+    wanted = record_handles(handles)
+    result = {handle: RECORDS_UNKNOWN for handle in wanted}
+    notes: list[str] = []
+    if len(wanted) > RECORDS_LIMIT:
+        notes.append(f"records read for the first {RECORDS_LIMIT} of {len(wanted)} program roots (--records cap)")
+        wanted = wanted[:RECORDS_LIMIT]
+    if not wanted:
+        return result, notes
+    code = ("import asyncio,json,sys; from oc_view import read_program_records; "
+            "print(json.dumps(asyncio.run(read_program_records(json.loads(sys.argv[1])))))")
+    try:
+        probe = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-c", code, json.dumps(wanted)],
+            cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True,
+            text=True, encoding="utf-8", timeout=RECORDS_PROCESS_SECONDS, check=True)
+        found, extra = json.loads(probe.stdout)
+        if isinstance(found, dict):
+            result.update({handle: line for handle, line in found.items()
+                           if handle in result and isinstance(line, str)})
+        if isinstance(extra, list):
+            notes.extend(str(note) for note in extra)
+    except Exception:  # noqa: BLE001 — unavailable records never fail the boom
+        notes.append("program records unavailable/deadline exceeded; every root shows records: unknown")
+    return result, list(dict.fromkeys(notes))
+
+
+def insert_records(lines: list[str], records: dict[str, str]) -> list[str]:
+    """`lines` with one indented records line under each program header that has one; all else unchanged."""
+    out: list[str] = []
+    for line in lines:
+        out.append(line)
+        header = PROGRAM_HEADER_RE.match(line)
+        record = record_for(records, header.group(1)) if header else ""
+        if record:
+            out.append("  " + record)
+    return out
+
+
+# @beacon[
+#   id=oc-view@run_running_records,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=--running --records: the unchanged running list, rendered by oc_running.run_running and then given one cache-only records line under each program header; the legacy live --verify-programs enrichment is replaced (never entered), and status, notes and the default Workflowy-free path are untouched.,
+# ]
+async def run_running_records(args: argparse.Namespace) -> int:
+    """--running --records: the running renderer's own output, plus one records line per program header.
+
+    `oc_running.run_running` owns the inventory, the headers and the notes, so it runs first into a buffer and the
+    records lines are inserted beneath its own program headers ('Program'/'Group'); everything else is byte-exact.
+    Records come from one bounded cache-only probe (read_program_records_bounded); its notes join the top.
+
+    `--verify-programs` is NOT forwarded: that optional enrichment is the legacy LIVE read (`node.read size_only`
+    + `node.read`), and the records bound is one plain cached root read per program with no live read even when
+    both flags are given. The probe replaces it, and a note says so; --verify-programs alone is unchanged."""
+    from oc_running import brief, run_running
+    verify_requested = bool(getattr(args, "verify_programs", False))
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        code = await run_running(no_workflowy=args.no_workflowy, verify_programs=False)
+    lines = buffer.getvalue().splitlines()
+    handles = []
+    for line in lines:
+        header = PROGRAM_HEADER_RE.match(line)
+        if header:
+            handles.append(header.group(1))
+    records, notes = await read_program_records_bounded(handles)
+    if verify_requested:
+        notes.insert(0, "--verify-programs not entered: --records reads each root once from the daemon cache "
+                        "(no live verification read)")
+    lines = insert_records(lines, records)
+    if notes:
+        # Join the renderer's own banner block: after the RUNNING line and the omitted-Managers line (if any).
+        index = 1
+        while index < len(lines) and (lines[index].startswith("note: ")
+                                      or lines[index].endswith("their jobs remain eligible.")):
+            index += 1
+        lines[index:index] = [f"note: {brief(note, 200)}" for note in notes]
+    print("\n".join(lines))
+    return code
+
+
 _HEAD_RE = re.compile(r"^(#+)\s+\[([0-9a-f-]{8,36})\]\s+(.*)$")
 
 
@@ -704,12 +971,14 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Lean running/recent jobs and named-program conductors/reports; detail restores nested blocks and full retains exhaustive histories; modal unchanged.,
+#   comment=Lean running/recent jobs and named-program conductors/reports; detail restores nested blocks and full retains exhaustive histories; modal unchanged. Running with --records keeps the same renderer and adds one cache-only records line per program header.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     if getattr(args, "running", False):
         from oc_running import run_running
-        return await run_running(no_workflowy=args.no_workflowy, verify_programs=getattr(args, "verify_programs", False))
+        if not getattr(args, "records", False):
+            return await run_running(no_workflowy=args.no_workflowy, verify_programs=getattr(args, "verify_programs", False))
+        return await run_running_records(args)
     from contextlib import AsyncExitStack
     async with AsyncExitStack() as stack:
         wf, error = None, ""
@@ -725,10 +994,15 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One observed inventory and selector pass; projects lean recent or named conductors/reports while preserving exact SID/detail/full and modal semantics. Worker/helper roster titles share the 180-character session-header budget so socket role/task tails remain readable. A named program's compact view ends with its newest implementer telemetry rows (oc_telemetry.view_lines).,
+#   comment=One observed inventory and selector pass; projects lean recent or named conductors/reports while preserving exact SID/detail/full and modal semantics. Worker/helper roster titles share the 180-character session-header budget so socket role/task tails remain readable. A named program's compact view ends with its newest implementer telemetry rows (oc_telemetry.view_lines). With --records, each recent program header is followed by its one cache-only records line.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
-    """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget."""
+    """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
+
+    `--records` (recent only here; running has its own entry point) reads each candidate program root once,
+    cache-only, and puts its `records:` line directly under that program's header. On that path it REPLACES
+    recent's small live verification read (`verify_running_roots`, node.read size_only + node.read), so the
+    records path makes no live Workflowy read at all; without the flag nothing about recent changes."""
     programs: list[str] = list(args.program or [])
     modal_note = ""
     program_infos: list[dict[str, Any]] = []
@@ -778,12 +1052,19 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                                  "registry": [row_session_id(r) for r in info.get("registry") or [] if isinstance(r, dict) and row_session_id(r)]}
     inventory = ViewEntries(sessions, roots)
     verification_notes = []
+    records: dict[str, str] = {}
+    record_notes: list[str] = []
     if args.recent and not args.no_workflowy:
         # Only small identity/registry reads for recent candidates, never a global snapshot.
         candidates = [e.key[1] for e in inventory.job_recent[:args.recent] if e.key[0] == "program" and e.key[1] not in roots]
-        facts, verification_notes = await verify_running_roots(candidates)
-        roots.update(facts)
-        inventory = ViewEntries(sessions, roots)
+        if getattr(args, "records", False):
+            # One cache-only plain note read per candidate root serves the records lines; the old live
+            # --verify-programs read (node.read size_only + node.read) is not entered on this path.
+            records, record_notes = await read_program_records_bounded(candidates)
+        else:
+            facts, verification_notes = await verify_running_roots(candidates)
+            roots.update(facts)
+            inventory = ViewEntries(sessions, roots)
     sessions = list(inventory.by_id.values())
 
     def st_of(sid: str, t: dict) -> str:
@@ -937,6 +1218,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         print(f"Recent: {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries, grouped BEFORE limiting; Manager conversations excluded BEFORE selecting N; newest update/activity first, not creation.")
     for note in verification_notes:
         print(f"note: {note}")
+    for note in record_notes:
+        print(f"note: {note}")
     if workflowy_err:
         print(workflowy_err)
     if modal_note:
@@ -950,11 +1233,20 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         info = info_by_key.get(key)
         if e and why == "recent activity" and not args.full and not getattr(args, "detail", False):
             from oc_running import render_lean_entry
-            for line in render_lean_entry(inventory, e, status_ok, status):
+            lines = render_lean_entry(inventory, e, status_ok, status)
+            print(lines[0])
+            record = record_for(records, key[1]) if key[0] == "program" else ""
+            if record:
+                print("  " + record)
+            for line in lines[1:]:
                 print(line)
             print(RULE)
             continue
         print(e.label if e else inventory.owners.label(Owner("program", key[-1], "selector")))
+        if key[0] == "program":
+            record = record_for(records, key[1])
+            if record:
+                print("  " + record)
         if e:
             print(f"  {len(e.members)} observed sessions · latest activity {ago(e.updated)} · [{why}]")
         if info:
@@ -1032,7 +1324,13 @@ def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="one boom: lean running/recent jobs; named-program conductors and reports + unchanged modal push")
     ap.add_argument("--running", action="store_true", help="server-wide one-line active-job inventory (also the bare-command default); identified Manager conversations omitted; no histories or modal")
-    ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification")
+    ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
+    ap.add_argument("--records", action="store_true",
+                    help="running / --recent N only: one cache-only records line under each program header — SkyView · "
+                         "newest session Briefs · StageConfiguration · quick job/state · seal, read once per root from "
+                         "the program root note in the daemon cache (no live read, metrics or browser); an unreadable "
+                         "root says records: unknown; replaces --verify-programs' live enrichment; default running stays "
+                         "Workflowy-free")
     ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one chronological modal")
     ap.add_argument("--title", action="append", help="select sessions whose title contains this (repeatable)")
     ap.add_argument("--sid", action="append", help="select an explicit session id, OpenCode ses_… or Claude cc-… (repeatable)")
@@ -1069,8 +1367,13 @@ def main(argv: list[str] | None = None) -> None:
     args.running = args.running or not selected
     if args.verify_programs and (not args.running or args.no_workflowy):
         ap.error("--verify-programs requires running mode and cannot be combined with --no-workflowy")
+    if args.records:
+        if args.no_workflowy:
+            ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
+        if not (args.running or args.recent):
+            ap.error("--records applies to --running or --recent N")
     if args.running:
-        allowed_flags = {"--running", "--verify-programs", "--no-workflowy", "--no-modal"}
+        allowed_flags = {"--running", "--verify-programs", "--no-workflowy", "--no-modal", "--records"}
         if any(arg not in allowed_flags for arg in argv):
             ap.error("running mode has no detail/modal options; give an explicit program/title/sid/recent selector for those")
     sys.exit(asyncio.run(run(args)))
