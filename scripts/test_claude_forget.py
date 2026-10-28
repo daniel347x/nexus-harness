@@ -508,3 +508,28 @@ def test_native_fixture_send_does_not_wait_for_forget(tmp_path):
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
+
+
+def test_exit_bookkeeping_failure_still_releases_owner_so_forget_answers_archived(tmp_path, monkeypatch):
+    from test_claude_headless_host import setup, teardown
+
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        def broken(*args):
+            raise RuntimeError('fixture exit bookkeeping failed')
+        monkeypatch.setattr(host.supervisor, 'exited', broken)
+        try:
+            await client.acall('close_input', execution_id=row['execution_id'], generation=1)
+            await until(lambda: session.tasks[3].done())
+            errors = await asyncio.gather(session.tasks[3], return_exceptions=True)
+            assert isinstance(errors[0], RuntimeError) and session.record['owner'] == 'gone'
+            result = await client.acall('forget', execution_ids=[row['execution_id']])
+            assert result['accepted'] == [row['execution_id']]
+            await host.forget_task
+            assert (await client.acall('state', execution_id=row['execution_id']))['archived']['by'] == 'forget'
+            listed = await client.acall('list', execution_ids=[row['execution_id']])
+            assert listed[0]['archived']['by'] == 'forget' and session.sid not in host.sessions
+        finally:
+            host.sessions.pop(session.sid, None)  # fixture-only cleanup of the deliberately raising ended task
+            await teardown(host, serving)
+    asyncio.run(scenario())

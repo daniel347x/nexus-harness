@@ -559,3 +559,64 @@ def test_requeue_unreadable_detection_shares_its_callers_batch(tmp_path):
         assert store.db.execute('SELECT body FROM row_sets WHERE sid=?', ('s',)).fetchone()[0] == '{broken'
     finally:
         store.db.close()
+
+
+def test_requeue_marks_eventless_set_without_seeding_an_eventless_record(tmp_path):
+    store = Store(tmp_path / 'state')
+    try:
+        store.put('sessions', 'empty-log', {'native_uuid': 'empty-log'})
+        store.db.execute('INSERT INTO row_sets VALUES (?,?)', ('set-only', '{broken'))
+        store.db.commit()
+        with store.batch():
+            SqliteRows.requeue(store)
+        assert SqliteRows(store, 'set-only').state()['status'] == 'unreadable'
+        assert SqliteRows(store, 'empty-log').state() is None
+    finally:
+        store.db.close()
+
+
+def test_malformed_row_set_still_binds_and_health_keeps_unreadable_after_backfill(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    import uuid
+    from claude_headless.client import Client
+    from claude_headless.host import Host
+    from claude_headless.store import private_dir
+    from test_claude_headless_host import auth, builder, teardown, until
+    from claude_headless.rows import backfill_rows_page
+
+    async def scenario():
+        root = tmp_path / 'state'
+        store = Store(root)
+        bad, good = str(uuid.uuid4()), str(uuid.uuid4())
+        for sid in (bad, good):
+            private_dir(root / sid / 'g000001')
+            store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
+            store.event(sid, 1, 'fixture')
+        store.db.execute('INSERT INTO row_sets VALUES (?,?)', (bad, '{broken'))
+        store.db.commit()
+        store.db.close()
+        visited = []
+        def checked_page(store, sid, backend):
+            visited.append(sid)
+            assert sid != bad
+            return backfill_rows_page(store, sid, backend)
+        monkeypatch.setattr('claude_headless.host.backfill_rows_page', checked_page)
+        host = Host(root, tmp_path / 'host.sock', builder, auth)
+        assert host.rows_health()['unreadable'] == ['cc-' + bad]
+        serving = asyncio.create_task(host.serve())
+        try:
+            await until(lambda: host.socket_path.exists())
+            await host.rows_backfill_task
+            client = Client(host.socket_path)
+            health = (await client.acall('health'))['rows_backfill']
+            assert health['status'] == 'complete' and health['error'] is None
+            assert health['unreadable'] == ['cc-' + bad] and health['remaining_sessions'] == 1
+            assert health['built_through']['cc-' + bad] == 0 and visited == [good]
+            rows = await client.acall('rows', execution_id='cc-' + bad)
+            assert rows['status'] == 'unreadable' and rows['rows'] == [] and rows['counts'] == {}
+            assert (await client.acall('state', execution_id='cc-' + good))['owner'] == 'gone'
+            assert {row['execution_id'] for row in await client.acall('list', all=True)} == {'cc-' + bad, 'cc-' + good}
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())

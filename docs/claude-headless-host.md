@@ -41,7 +41,9 @@ Defaults:
   Startup and the recheck take one record at a time: a pruned `<uuid>/` directory marks that record
   `session_directory_missing` (owner gone once its witness is; never resumed, its scheduled recovery
   cancelled, an unfinished input escalated for `release_input`), and a record that cannot be
-  reconstructed is marked `reconstruction_error`. Neither stops the host from starting.
+   reconstructed is marked `reconstruction_error`. Each non-archived record's gaps, receipts, incidents,
+   schedules and final record commit once in one `Store.batch`; a failure rolls back only that record,
+   then its failure mark is recorded outside the rolled-back batch. Neither stops the host from starting.
 
 Operator-only test overrides: `--socket-path /short/private/host.sock --state-root /private/state`
 go **before** `start`, `serve` or `call`. Use one canonical state root in normal operation. These
@@ -698,13 +700,18 @@ of their own (`results`: each native result's identity for duplicate detection, 
 result's summary), written once and never
 part of the session record. An ended session leaves memory once its exit is journaled (owner gone, no
 durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_receipt`, `release_input`,
-`resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. The
+`resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. That
+release still runs if final Supervisor bookkeeping raises, so a later forget is visible immediately.
+The
 `events_by_session` index lets per-session replay/incidents and a missing stream-end seed read
 only that session's events. `stream_ends(sid,generation,stream,end)` is a rowid table, forgotten with
 the other per-session tables. Each offset-bearing event advances its nondecreasing end in that event's
 transaction. A small `meta.stream_ends_through` event watermark detects a pre-U4.1 writer: a later event
 head invalidates only these derived ends, so the next gap check seeds them again rather than inventing
 a gap over already indexed bytes. A lowered head after forget does not invalidate other sessions' ends.
+Startup checks each stream by primary key; only a missing row runs the old per-session stream aggregate,
+then persists even a zero end. First activation (or the first start after an older writer) fills that
+small table once; subsequent starts do not revisit already indexed stream history.
 The first start of this version builds the session index and moves old records' result
 copies into rows (fresh-copy timings below), journaled in `meta` and `service.log`.
 
@@ -725,7 +732,7 @@ and `as_of`. The last two watermarks are numeric global event seqs, not cursor s
 is the consumed prefix, as_of the newest committed event of this session when the synchronous read
 answered. No await splits a reply's reads. The backend's internal built_through property converts its
 stored number to `identity:seq` for replay; this does not change event cursor semantics.
-Epochs are durable `rows-…` identities; `complete|queued|running` records exclusive ownership.
+Epochs are durable `rows-…` identities; `complete|queued|running|unreadable` records exclusive ownership.
 Absent rows answer `epoch:null,status:"queued",built_through:0,counts:{}`; a consumer falls back.
 Only a complete set is current; while queued/running the live writer appends events but never projects
 them, and only the background backfill does. A new session starts complete and empty.
@@ -754,11 +761,16 @@ conversation instead of grouping every event. Tombstones and conversations witho
 It requeues a complete set left behind its log by an older host, without changing epoch or positions.
 Unparseable or unusable row-set metadata becomes that set's persisted `unreadable` status with a short
 reason and timestamp in the detecting batch, using the full empty metadata shape. Raw events and stored
-row witnesses are retained. Requeue never turns `unreadable` back into `queued`.
+row witnesses are retained. Requeue never turns `unreadable` back into `queued`. There is no rebuild verb:
+removing that sid's `row_sets` row lets the next start seed a fresh queued set. A full offline re-projection
+also clears that sid's other five derived row tables (not events or raw files), so old keys/positions
+are not reused.
 `Host.backfill_rows` starts after the supervisor: live sessions first, then newest logs, at most 250
 events per transaction, with an await **between** pages so list/state/Send keep running. The page that
 reaches the log tail marks complete in the same transaction. Interruption resumes at built_through.
-An unreadable session stays queued, is named in health, and never stops the remaining walk.
+A persisted unreadable set is skipped, not retried; health derives its unreadable IDs from the stored
+status even before backfill starts, after its in-memory list resets, and after restart. The existing
+per-page failure list is retained too. Neither stops the remaining walk.
 
 Health advertises the four methods, `row_schema:1`, and `rows_backfill:{status,error,remaining_sessions,
 built_through,unreadable}`. Backfill status is idle/running/complete/failed; a task-wide failure names

@@ -583,3 +583,47 @@ def test_stream_ends_invalidate_only_when_an_older_writer_appended_unindexed_eve
         assert store.db.execute('SELECT end FROM stream_ends').fetchone()[0] == 23
     finally:
         store.db.close()
+
+
+def test_every_startup_event_read_uses_one_sid_index_range_or_the_event_primary_key(tmp_path, monkeypatch):
+    root = tmp_path / 'state'
+    sid = str(uuid.uuid4())
+    store = Store(root)
+    private_dir(root / sid / 'g000001')
+    store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
+    store.append_bytes(sid, 1, 'stdout', b'abc')
+    store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=3)
+    store.db.execute('DROP TABLE IF EXISTS stream_ends')  # first U4.1 start over an older store
+    store.db.commit()
+    store.db.close()
+    connect = sqlite3.connect
+    trace = []
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(trace.append)
+        return db
+    monkeypatch.setattr(sqlite3, 'connect', traced)
+    for start in (1, 2):
+        trace.clear()
+        host = Host(root, tmp_path / 'host.sock', builder, auth)
+        host.store.db.set_trace_callback(None)
+        try:
+            reads = [sql for sql in trace if sql.lstrip().upper().startswith('SELECT') and 'FROM events' in sql]
+            assert reads
+            for sql in reads:
+                plan = ' '.join(row[3] for row in host.store.db.execute('EXPLAIN QUERY PLAN ' + sql))
+                assert 'SCAN events' not in plan and 'GROUP BY' not in sql, (sql, plan)
+                if 'WHERE sid=' in sql:
+                    assert 'events_by_session' in plan or 'INTEGER PRIMARY KEY' in plan, (sql, plan)
+                else:
+                    assert 'MAX(seq)' in sql and 'SEARCH events' in plan, (sql, plan)  # rowid MAX is a PK seek
+            stream_reads = [sql for sql in trace if sql.startswith('SELECT end FROM stream_ends')]
+            assert len(stream_reads) == 3
+            for sql in stream_reads:
+                plan = ' '.join(row[3] for row in host.store.db.execute('EXPLAIN QUERY PLAN ' + sql))
+                assert 'sqlite_autoindex_stream_ends_1 (sid=? AND generation=? AND stream=?)' in plan, plan
+            aggregates = [sql for sql in reads if 'MAX(offset+length)' in sql]
+            assert len(aggregates) == (3 if start == 1 else 0)
+        finally:
+            host.store.db.close()
+            os.close(host.host_lock)
