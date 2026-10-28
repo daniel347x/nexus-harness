@@ -539,28 +539,58 @@ class IntegrationContractTests(SwitchFixture):
 
 @pytest.mark.parametrize('gate_phase', ['cancelled', 'stopping'])
 def test_pane_projects_existing_gate_facts_even_with_canonical_row(tmp_path, monkeypatch, gate_phase):
+    from claude_headless import accounts, host as host_module, restart
+    from claude_headless.restart_state import read_receipt, read_operations
+    from test_claude_accounts import native
+    from test_claude_observer_switch import ObserverAwareHarness, invoke
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    native(home)
+    native(home, home / '.claude-work', 'work@example.test')
+    accounts._write(accounts.registry_path(), {'emails': {
+        'personal': 'personal@example.test', 'work': 'work@example.test'}})
+    monkeypatch.setattr(accounts, 'resolve_account', lambda label: {
+        **accounts._folder_identity(home / '.claude-work', accounts._read(accounts.registry_path())), 'label': label})
+    h = ObserverAwareHarness(tmp_path / 'host', hold_at='prepare' if gate_phase == 'stopping' else 'inventory')
+    monkeypatch.setattr(host_module, 'witness', h.witness)
     machine = Machine()
     monkeypatch.setattr(claude_accounts, '_proc_start', lambda pid: 'inert-worker-start')
     switch = claude_accounts.AccountSwitch(state_path=tmp_path / 'switch.json', log_path=tmp_path / 'switch.log',
         run_status=machine.status, spawn=machine.spawn, alive=machine.is_alive, clock=machine.clock,
-        read_operation=lambda operation: machine.receipts.get(operation))
-    switch.switch('work', 'gate-facts-R')
+        read_operation=lambda operation: read_receipt(h.state_root, operation, public=True))
+    switch.switch('work', 'switch-one')
     record = switch._read_record()
-    machine.receipts[record['id']] = machine.receipt(record, 3, requested_transition='pending',
-        direction='normal', retry={'classification': 'none', 'safe_pre_stop_retry': False})
     gate = claude_accounts.RestartControl(record['controlPath'])
-    gate.cancel() if gate_phase == 'cancelled' else gate.begin_stopping()
-    before = json.dumps(machine.receipts, sort_keys=True)
     expected = 'cancelled' if gate_phase == 'cancelled' else 'switching'
-    for reader in (switch.operation, lambda: switch.status(force=True)):
-        projected = reader()['operation']
-        assert projected['id'] == 'gate-facts-R' and projected['phase'] == expected
-        assert not projected['canCancel'] and projected['service']['state'] == 'unchecked'
+    projections = []
+    def inspect():
+        before = read_operations(h.state_root)
+        for reader in (switch.operation, lambda: switch.status(force=True)):
+            projected = reader()['operation']
+            assert projected['id'] == 'switch-one' and projected['phase'] == expected
+            assert not projected['canCancel'] and projected['service']['state'] == 'unchecked'
+            projections.append(projected)
+        assert read_operations(h.state_root) == before and len(machine.spawns) == 1
     if gate_phase == 'stopping':
-        with pytest.raises(claude_accounts.AccountError) as error:
-            switch.cancel(record['id'])
-        assert (error.value.code, error.value.status) == (409, 'too-late')
-    assert len(machine.spawns) == 1 and json.dumps(machine.receipts, sort_keys=True) == before
+        before_effects = restart.RestartLifecycle.before_effects
+        def admitted(lifecycle):
+            before_effects(lifecycle)
+            inspect()  # canonical pending row, stopping admission, but no host stop/effect yet
+            with pytest.raises(claude_accounts.AccountError) as error:
+                switch.cancel(record['id'])
+            assert (error.value.code, error.value.status) == (409, 'too-late')
+        monkeypatch.setattr(restart.RestartLifecycle, 'before_effects', admitted)
+    try:
+        with pytest.raises(restart.RestartRefused):
+            invoke(h, control=gate)
+        if gate_phase == 'cancelled':
+            gate.cancel()  # won gate write with no pane receipt rewrite, real canonical refusal still present
+            inspect()
+        assert len(projections) == 2 and not h.kills and h.starts == 0
+        assert 'prepare_observer_switch' in h.implemented
+    finally:
+        h.close()
 
 
 class HttpTests(SwitchFixture):

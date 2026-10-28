@@ -54,6 +54,33 @@ def row(h):
     return read_operations(h.state_root, h.operation_id)
 
 
+def pre_stop_record(h, monkeypatch, outcome):
+    """Drive a real recorded outcome or the retained no-outcome gate/phase gap; no signals."""
+    gate = restart.RestartControl(Path(h.state_root).parent / 'pre-stop-control.json')
+    gate.initialize()
+    if outcome == 'refused':
+        h.rows = [rec(9001, state='ready', owner='host'), rec(9002, state='initializing', owner='host',
+            execution_id='cc-22222222-2222-4222-8222-222222222222',
+            native_uuid='22222222-2222-4222-8222-222222222222')]
+        h.witnesses.update({9001: wit(9001), 9002: wit(9002)})
+    elif outcome == 'cancelled':
+        gate.cancel()
+    if outcome == 'interrupted':
+        def gap(self):
+            self.control.begin_stopping()
+            raise CoordinatorGone('stopping gate won; no phase acknowledgement/outcome')
+        with monkeypatch.context() as m:
+            m.setattr(restart.RestartLifecycle, 'before_effects', gap)
+            with pytest.raises(CoordinatorGone):
+                invoke(h, control=gate)
+    else:
+        with pytest.raises(restart.RestartRefused) as error:
+            invoke(h, control=gate)
+        assert error.value.report['requested_transition'] == outcome
+    assert not row(h)['transition'].get('host_stop_intended') and not h.kills and h.starts == 0
+    return gate
+
+
 def crash_after_stop(h):
     original = h.kill
     def stop(pid):
@@ -531,3 +558,108 @@ def test_plain_success_after_pre_stop_hold_does_not_invent_a_failure_notice(reco
         [episode] = owner.store.records('quota_checks')
         assert episode['due_at'] is None and episode['status'] == 'pending_switch'
     assert not {'send', 'steer'} & set(h.client.methods)
+
+
+@pytest.mark.parametrize('outcome', ['refused', 'cancelled'])
+def test_finished_pre_stop_outcome_releases_different_request_and_keeps_history(recovery, monkeypatch, outcome):
+    from claude_headless import host as host_module
+    from claude_headless.restart_state import physical_pending, read_receipt
+    h = recovery
+    monkeypatch.setattr(host_module, 'witness', h.witness)
+    gate = pre_stop_record(h, monkeypatch, outcome)
+    original_id, original = h.operation_id, row(h)
+    assert not physical_pending(original)
+    if outcome == 'refused':
+        assert gate.phase() == 'stopping' and original['transition']['physical_active']
+        [effect] = original['transition']['effects'].values()
+        assert effect['kind'] == 'close_native' and effect['target']['pid'] == 9001
+        assert len(h.client.params_for('close_input')) == 1
+        h.rows[1].update(state='exited', owner='gone')
+        h.witnesses.pop(9002)
+    h.operation_id = 'new-after-' + outcome
+    result = invoke(h)
+    assert result['operation_id'] == h.operation_id and result['requested_transition'] == 'succeeded'
+    assert h.starts == 1 and h.kills == [HOST_PID]
+    assert read_operations(h.state_root, original_id) == original
+    old = read_receipt(h.state_root, original_id)
+    assert old['requested_transition'] == outcome and old['service']['state'] != 'ready'
+    assert gate.phase() == ('stopping' if outcome == 'refused' else 'cancelled')
+
+
+def test_finished_partial_refusal_same_id_retry_does_not_repeat_its_close(recovery, monkeypatch):
+    h = recovery
+    gate = pre_stop_record(h, monkeypatch, 'refused')
+    original = row(h)
+    h.rows[1].update(state='exited', owner='gone')
+    h.witnesses.pop(9002)
+    result = invoke(h, control=gate)
+    assert result['operation_id'] == h.operation_id and result['requested_transition'] == 'succeeded'
+    assert len(h.client.params_for('close_input')) == 1 and h.starts == 1 and h.kills == [HOST_PID]
+    assert row(h)['pages'] == original['pages'] and gate.phase() == 'stopping'
+    with journal(h.state_root) as owner:
+        [episode] = owner.store.records('quota_checks')
+        assert episode['message_uuid'] == result['notice']['message_uuid']
+    [old_close] = original['transition']['effects'].values()
+    current = row(h)['transition']['effects'][old_close['action_id']]
+    assert current['events'][:len(old_close['events'])] == old_close['events']
+
+
+@pytest.mark.parametrize('outcome', ['refused', 'cancelled', 'interrupted'])
+def test_absent_old_host_without_stop_intent_recovers_to_recorded_pre_stop_outcome(recovery, monkeypatch, capsys, outcome):
+    from claude_headless import host as host_module
+    from claude_headless.restart_state import physical_pending
+    h = recovery
+    monkeypatch.setattr(host_module, 'witness', h.witness)
+    gate = pre_stop_record(h, monkeypatch, outcome)
+    original = row(h)
+    h.witnesses.pop(HOST_PID)
+    h.phase = 'new'  # endpoint refuses health until a fixture starter runs
+    assert not physical_pending(row(h))
+    monkeypatch.setattr(restart, 'open_client', lambda args: h.client)
+    monkeypatch.setattr(restart, '_posix_witness', h.witness)
+    monkeypatch.setattr(restart, '_sigterm', lambda pid: pytest.fail('no signal authorized'))
+    monkeypatch.setattr(restart, 'start_host_fresh', lambda *a, **kw: pytest.fail('pre-stop recover is not a new start'))
+    before_calls = len(h.client.calls)
+    for _ in range(2):
+        assert restart.main(['--state-root', h.state_root, '--recover', h.operation_id]) == (4 if outcome == 'cancelled' else 3)
+        receipt = json.loads(capsys.readouterr().out)
+        expected = 'cancelled' if outcome == 'cancelled' else 'refused'
+        assert receipt['operation_id'] == h.operation_id and receipt['requested_transition'] == expected
+        assert receipt['retry']['safe_pre_stop_retry'] is False
+        assert 'claude_host.sh start' in receipt['retry']['reason']
+        final = row(h)
+        assert final['transition']['requested_transition'] == expected
+        assert final['transition']['effects'] == original['transition']['effects']
+        assert final['pages'] == original['pages'] and final['observations'] == original['observations']
+        assert not physical_pending(final)
+    assert len(h.client.calls) == before_calls and not h.kills and h.starts == 0
+    assert gate.phase() == ('cancelled' if outcome == 'cancelled' else 'stopping')
+    before = row(h)
+    assert restart.main(['--state-root', h.state_root, '--status', h.operation_id]) == 0
+    assert json.loads(capsys.readouterr().out)['requested_transition'] == expected
+    assert restart.main(['--state-root', h.state_root, '--operations']) == 0
+    assert [r['operation_id'] for r in json.loads(capsys.readouterr().out)['operations']] == [h.operation_id]
+    assert row(h) == before and accounts.selected_account()['epoch'] == 7
+
+
+@pytest.mark.parametrize('evidence', ['alive', 'unreadable', 'missing_witness'])
+def test_unfinished_gate_gap_keeps_ownership_without_exact_absence_proof(recovery, monkeypatch, evidence):
+    from claude_headless import host as host_module
+    from claude_headless.host_start import start_admission
+    from claude_headless.restart_state import physical_pending
+    h = recovery
+    pre_stop_record(h, monkeypatch, 'interrupted')
+    if evidence == 'unreadable':
+        def unknown(pid):
+            raise OSError('not absence')
+        h.witness = unknown
+    elif evidence == 'missing_witness':
+        with journal(h.state_root) as owner:
+            record = owner.read(h.operation_id)
+            record['transition']['recipe']['old_host']['process_witness'] = None
+            owner._save(record)
+    monkeypatch.setattr(host_module, 'witness', h.witness)
+    assert physical_pending(row(h))
+    with pytest.raises(RuntimeError, match='unfinished physical transition'):
+        with start_admission(h.state_root):
+            pytest.fail('unfinished live/uncertain gap must not pass admission')

@@ -73,16 +73,37 @@ def read_receipt(root, operation_id, *, public=False):
     return envelope(record, episode=episode, public=public)
 
 
-def physical_pending(record):
-    """Durable ownership, including gate-stopping before the journal phase acknowledgement.
+def old_host_absent(transition, *, witness_fn=None):
+    """Exact recorded PID/start/boot absence only; missing or unreadable proof is not absence."""
+    old = (transition.get('recipe') or {}).get('old_host') or {}
+    if not old.get('host_pid') or not old.get('process_witness'):
+        return False
+    if witness_fn is None:
+        from .host import witness as witness_fn
+    try:
+        return witness_fn(old['host_pid']) != old['process_witness']
+    except OSError:
+        return False
+
+
+def physical_pending(record, *, witness_fn=None):
+    """Unfinished physical ownership, including gate-stopping before phase acknowledgement.
 
     The gate file is atomic; this pure read neither acquires/creates its lock nor interprets
-    stopping as host exit. Ready physical service releases ownership even if its gate stays sticky.
+    stopping as host exit. Ready service or a recorded pre-stop refusal/cancellation releases
+    ownership without clearing sticky gates/effects. Without stop intent, exact old-host absence
+    also releases it; a live/unknown old host with an unfinished stopping admission still owns R.
     """
     transition = record.get('transition') or {}
     if not transition or transition.get('service', {}).get('state') == 'ready':
         return False
-    if transition.get('physical_active') or transition.get('host_stop_intended'):
+    if transition.get('host_stop_intended'):
+        return True
+    if transition.get('requested_transition') in ('refused', 'cancelled'):
+        return False
+    if old_host_absent(transition, witness_fn=witness_fn):
+        return False
+    if transition.get('physical_active'):
         return True
     gate = transition['request'].get('control_path')
     if not gate:

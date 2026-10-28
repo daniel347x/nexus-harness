@@ -12,6 +12,7 @@ from claude_headless import accounts, restart
 from claude_headless.host import owner_lock
 from claude_headless.restart_state import lock_free, journal
 from test_claude_restart_recovery import recovery, invoke, row, crash_after_stop, CoordinatorGone
+from test_claude_restart_recovery import pre_stop_record
 from test_claude_headless_restart import HOST_PID, NEW_PID, wit
 
 
@@ -319,3 +320,41 @@ def test_external_start_reports_unfinished_operation_instead_of_bypassing_recove
     monkeypatch.setattr(claude_host.subprocess, 'Popen', lambda *a, **kw: pytest.fail('must reconcile R, not spawn'))
     assert claude_host.main() == 1
     assert h.operation_id in capsys.readouterr().err and h.starts == 0
+
+
+@pytest.mark.parametrize('command', ['start', 'serve'])
+@pytest.mark.parametrize('outcome,old_absent', [
+    ('refused', False), ('refused', True), ('cancelled', False), ('cancelled', True), ('interrupted', True)])
+def test_finished_or_absent_pre_stop_operation_allows_ordinary_host_admission(recovery, monkeypatch, command, outcome, old_absent):
+    from types import SimpleNamespace
+    from claude_headless import host as host_module
+    h = recovery
+    gate = pre_stop_record(h, monkeypatch, outcome)
+    original = row(h)
+    if old_absent:
+        h.witnesses.pop(HOST_PID)
+    monkeypatch.setattr(host_module, 'witness', h.witness)
+    monkeypatch.setattr(claude_host, 'witness', h.witness)
+    spawned, served = [], []
+    def spawn(argv, **kw):
+        assert not lock_free(Path(h.state_root) / 'host.lock')
+        assert kw['pass_fds'] and argv[-1] == 'serve'
+        spawned.append(argv)
+        return SimpleNamespace(pid=NEW_PID)
+    async def serve(host):
+        served.append(host)
+        assert not lock_free(Path(h.state_root) / 'host.lock')
+    monkeypatch.setattr(claude_host.subprocess, 'Popen', spawn)
+    monkeypatch.setattr(host_module.Host, 'serve', serve)
+    monkeypatch.setattr(sys, 'argv', ['claude_host.py', '--state-root', h.state_root,
+                                     '--socket-path', h.client.socket_path, command])
+    try:
+        assert claude_host.main() == 0
+        assert (len(spawned), len(served)) == ((1, 0) if command == 'start' else (0, 1))
+        assert row(h) == original  # admission is not a finalizer or a history rewrite
+        assert gate.phase() == ('cancelled' if outcome == 'cancelled' else 'stopping')
+        assert not h.kills and h.starts == 0
+    finally:
+        for host in served:
+            host.store.db.close()
+            os.close(host.host_lock)

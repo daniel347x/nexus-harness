@@ -373,7 +373,7 @@ def _posix_witness(pid):
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One durable lifecycle entry for ordinary restarts and switches: binds request/recipe before effects under the existing transition lock, replays or recovers the same ID, preserves preflight/settlement and restores old service only from verified persisted old selection.,
+#   comment=One durable lifecycle entry for restarts/switches: checks unfinished ownership with the exact old-host witness under the existing transition lock, binds before effects and replays/recovers the same ID; retains preflight/settlement and selector-proved old-service restoration.,
 # ]
 def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
@@ -387,7 +387,8 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
     inspection = None
     try:
         candidate_root = root or Path.home() / '.local/state/opencode-companion/claude-headless'
-        unfinished = any(physical_pending(record) for record in read_operations(candidate_root))
+        unfinished = any(physical_pending(record, witness_fn=witness_fn or _posix_witness)
+                         for record in read_operations(candidate_root))
         if unfinished and root is None:
             root = candidate_root
         if not recover and not unfinished and not (root and read_operations(root, operation_id)):
@@ -412,7 +413,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
             existing = read_operations(root, operation_id)
             for pending in read_operations(root):
                 transition = pending.get('transition') or {}
-                if pending['operation_id'] != operation_id and physical_pending(pending):
+                if pending['operation_id'] != operation_id and physical_pending(pending, witness_fn=witness_fn or _posix_witness):
                     problem = RestartRefused('unfinished physical transition ' + pending['operation_id'] +
                         '; inspect/recover that operation, not a new restart', classification='evidence_reconciliation')
                     problem.operation = pending
@@ -442,13 +443,14 @@ def native_identity(record):
 #   id=opc@RestartLifecycle,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Phase-aware driver over ObserverRecovery's canonical transition: journals exact native/host actions, reconciles selector write/stop/start reply gaps and automatically restores old service without retrying a failed uncommitted switch; never selects from a phase word or socket silence.,
+#   comment=Phase-aware canonical transition driver: retains exact native/host actions and selector/stop/start reply gaps, records definite pre-stop recovery when the exact old host is absent and restores post-stop old service only from selector proof; no blind failed-switch replay or socket-silence inference.,
 # ]
 class RestartLifecycle:
     """Physical lifecycle driver; existing _guarded_restart remains the native stop proof owner.
 
     Injected witnesses/signals/starters are exclusively for inert tests. The row's immutable
-    recipe, not this object's lifetime, supplies restart/recovery authority.
+    recipe, not this object's lifetime, supplies restart/recovery authority. Pre-stop recovery
+    of an absent old host records refusal and leaves ordinary host-start admission available.
     """
     def __init__(self, owner, client, *, operation_id, root, close_idle, account, notify_manager,
                  manager_policy, control, timeout, witness_fn, clock, sleep, interval, kill_fn, starter,
@@ -628,6 +630,7 @@ class RestartLifecycle:
 
     def run(self, existing, *, recover):
         from . import accounts
+        from .restart_state import old_host_absent
         self.record = existing
         # A conflicting caller has no authority to mutate/recover the bound operation.
         # Keep this outside the admitted-operation exception/restoration handler.
@@ -662,7 +665,12 @@ class RestartLifecycle:
                     # A lost signal reply is NOT authorization to signal a reused/different
                     # owner. The original stop proof below must run freshly on the same host.
                 elif recover:
-                    self.fail(RuntimeError('coordinator interrupted before proved host exit'))
+                    if old_host_absent(self.transition, witness_fn=self.witness):
+                        raise RestartRefused('the recorded old host is absent without host-stop intent; '
+                            'this operation did not stop it. Start service with claude_host.sh start; '
+                            'the recorded pre-stop effects remain on this ID', classification='evidence_reconciliation')
+                    if self.transition.get('requested_transition') not in ('refused', 'cancelled'):
+                        self.fail(RuntimeError('coordinator interrupted before proved host exit'))
             elif recover:
                 raise RestartRefused('unknown operation ID; no durable before-stop recipe')
 
