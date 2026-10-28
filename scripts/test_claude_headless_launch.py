@@ -516,7 +516,9 @@ def test_subscription_preflight_strips_parent_context_without_changing_max_verdi
         assert argv[1:] == ('--version',)
         return Process(b"native-version-fixture\n")
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    result = asyncio.run(subscription_preflight())
+    # Deliberately clearing HOME must not make this sanitization fixture sample the
+    # real user's selected login. The account is synthetic and default-unset explicitly.
+    result = asyncio.run(subscription_preflight(account={'config_dir': None}))
     assert result['subscriptionType'] == 'max'
     assert result['cli_version'] == 'native-version-fixture'
     assert len(seen) == 2

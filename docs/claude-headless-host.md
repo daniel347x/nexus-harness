@@ -19,9 +19,17 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_ho
 printf '{}' | bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.sh call health
 ```
 
-`start` detaches a new service and reports `start_requested`, **not readiness**; `health` verifies
-the actual endpoint and returns the host PID/start witness. Duplicate hosts refuse; none is
-implicitly reused or restarted. For foreground operation use `serve`. Reloading a browser, closing
+`start` acquires the existing root `host.lock` **before Popen** and passes that same open lock FD
+to `serve`; the child adopts it before Store open/reconstruction and holds it for its lifetime.
+The launcher closes its own copy without unlocking the child's. It reports `start_requested`,
+**not readiness**, with operation/start-attempt identity and the private receipt location.
+Before reconstruction the child atomically writes `host-start-receipt.json` (root/socket,
+PID/start/boot witness, selected account observation, initializing); it advances to bound and
+ready, or retains a terminal initialization error when possible. These timestamps are diagnostic,
+never a lease/TTL. A failed optional receipt update never kills usable service. Socket binding
+still follows reconstruction. After binding an asynchronous probe of the **ordinary endpoint**
+health/list calls the same factual ready finalizer as the restart coordinator; merely binding
+is not health confirmation. Duplicate hosts cannot compete. For foreground operation use `serve`. Reloading a browser, closing
 a client or restarting the pane does not close CLI stdin. Nothing starts at boot or on history browsing.
 
 Defaults:
@@ -330,8 +338,8 @@ sends the current Manager one labelled automated recovery check at the structure
 (*Five-hour recovery check* below). It carries no original input, reconnects only the current Manager if needed,
 and carries Dan's standing quota-only recovery authorization [ap:TEUN9Y]; it asks the Manager to inspect current
 work and coordinate Conductors at existing program authority.
-An explicit Manager-owned account switch with `--notify-manager` also sends one labelled outcome
-through that same reconnect/exact-receipt path (below). Generic crash, interrupt, restart and
+The lifecycle's observer-switch/explicit-notify outcome and specific post-stop failure/recovery
+notice use that same current-Manager reconnect/exact-receipt path (below). Generic crash, interrupt, restart and
 weekly-window Manager continuations stay banned; the host never decides to switch accounts.
 
 ### Usage-limit lockout: halted, never resumed automatically
@@ -489,8 +497,12 @@ ownership have separate index sections. Reports resolve current extant Conductor
 publication/recovery time; a historical Conductor SID is provenance, not the destination. Independent
 background publication never holds the switch. A verified switch stages one exact-UUID index notice to the
 current registered Manager through the existing receipt/reconnect path; it does not wake/resume every leaf.
-The index and notice can remain locally pending while Workflowy or a Manager is unavailable. A partial/failed
-switch retains its index but does not trigger exhausted-account recovery inference. The Manager coordinates
+The index and notice can remain locally pending while Workflowy or a Manager is unavailable. Pre-stop
+refusal/cancellation retains partial effects but does not trigger exhausted-account recovery inference.
+A post-stop failure is deliberately eligible once verified service returns: old-selector restoration
+is a failed switch with old service ready, not completion; committed-target recovery continues there.
+The shared finalizer handles normal/recover/restore/bound-host evidence without waiting for publication.
+The Manager coordinates
 current Conductors, inspects actual results/errors/sockets and re-arms only obligations still wanted.
 
 Page AP-IDs and create intent are durable before publication. Lost create replies reconcile the same AP-ID;
@@ -499,24 +511,25 @@ permission to create a duplicate. Such a create stays explicitly uncertain with 
 This is not a promise of automatic exactly-once page creation after a request whose admission cannot be
 determined. No account/credential or OpenCode in-flight Authorization migration is inferred from these records.
 
-The optional legacy `--notify-manager --resume UUID` path below remains for an older host without observer
-support. On the current explicit full-switch path, the one current-Manager recovery-index notice replaces a
-second historical-recipient outcome notice; ordinary non-account restart/resume still sends nothing.
+New restart/switch recipes and action evidence extend `observer_recoveries.transition`; there
+is no sidecar selector or parallel notice authority. `facts` is its sanitized derived summary.
+One `observer-switch:<operation ID>` episode is retained before stop, not yet due. Observer-switch
+success or explicit notify authorizes completion delivery; a failed post-stop lifecycle authorizes
+its narrow labelled recovery outcome once service is usable. Plain successful restart/resume
+sends no turn by default. Previously admitted legacy `account-switch` episodes keep their exact
+UUID/recipient receipts, never migrate into a second semantic notice.
 
-`claude_restart.sh --account LABEL --close-idle --resume UUID --notify-manager` opts into one
-labelled message to the exact resumed Manager. The restart stages a `kind:account_switch` record
-in the same independent `quota_checks` store before SIGTERM (not yet due), then finalizes its
-success or post-stop failure with the active account, quota reading and closed/stopped sessions.
-The restart can finalize that durable record while the host is down. A restored host reads it;
-no second transport, native timer, session recovery or settlement hold is introduced.
-
-`QuotaWake.advance` uses its existing reconnect/readiness/steer/receipt path for both kinds.
-Five-hour checks still choose the current Manager; an explicit switch notice keeps the requested
-same-UUID recipient. Labels are `AUTOMATED ACCOUNT SWITCH COMPLETE` and `AUTOMATED ACCOUNT SWITCH
-FAILED`, both followed by `— not a new message from Dan.` and [ap:XLM018]/[ap:4Y02WI]. No uncertain
-admitted input is replayed. When startup fails, delivery must wait until a host is available;
-the detached restart's log/pop-up already reports failure. Without the flag, restart/resume still
-sends nothing. Dan's weekly-watch judgment lives in the Manager, not a quota threshold in this host.
+`QuotaWake.advance` owns current-Manager reconnect and initialized/writable/settings observation.
+No registered Manager means pending, not a newly invented conversation. The exact recipient,
+generation, text and message UUID become immutable before possible Send admission; every existing
+receipt, uncertain included, reconciles first and prevents semantic replay/retarget. Labels are
+`AUTOMATED ACCOUNT SWITCH COMPLETE`, `AUTOMATED ACCOUNT SWITCH FAILED — SERVICE RESTORED`, or
+`AUTOMATED RESTART RECOVERY`, all followed by “not a new message from Dan.” They retain actual
+account/epoch, original failures, exit/service proofs, Manager state, partial obligations and local
+status/recover/publication facts; fresh quota is optional, not a recovery dependency. Scheduled is
+not delivered, and ACK/started/completed is transport delivery, never accepted task completion.
+Exact defer/cancel survives finalization and late admitted receipts. Five-hour reset+300s behavior
+is separate and unchanged; the host never decides to switch accounts or resume all watched work.
 
 Launch/control models are `haiku`, `sonnet`, `opus`, `fable` or explicit
 `claude-{haiku,sonnet,opus,fable}-VERSION` names (Claude Code 2.1.299 offers Fable 5.1 on Max as
