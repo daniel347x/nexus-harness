@@ -144,6 +144,19 @@ class Pins(Routes):
         self.assertEqual((status, reply), (200, {'schemaVersion': 1, 'pins': {}}))
         self.assertFalse(self.pins_path.exists())        # a read never creates the store
 
+    def test_keep_mark_set_cleared_and_missing_star_never_created(self):
+        self.assertEqual(self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'mark': 'keep'})[0], 200)
+        self.assertEqual(self.pins.all(), {})
+        self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'pinned': True})
+        original = self.pins.get(self.PROGRAM)['pinned_at']
+        code, data = self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'mark': 'keep'})
+        self.assertEqual((code, data['pins'][self.PROGRAM]), (200, {'pinned_at': original, 'mark': 'keep'}))
+        code, data = self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'mark': None})
+        self.assertEqual((code, data['pins'][self.PROGRAM]), (200, {'pinned_at': original}))
+        for mark in ('clear', True, {}, []):
+            self.assertEqual(self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'mark': mark})[0], 400)
+        self.assertEqual(self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'mark': 'keep', 'pinned': True})[0], 400)
+
     def test_session_program_and_subagent_pins_set_then_unset(self):
         keys = (self.SESSION, self.SUBAGENT, self.PROGRAM, self.OPENCODE)
         for key in keys:

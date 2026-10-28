@@ -1,0 +1,88 @@
+"""Pane projections of the shared card/pin owners; no card text writes or polling."""
+import asyncio
+import threading
+import time
+
+from program_cards import GROUPS, core_of, group
+
+
+def snapshot(cards, pins, evidence, core=None):
+    """Join local files with existing evidence, never consult Workflowy."""
+    stored = cards.all()
+    stars = pins.all()
+    rows = [row for side in evidence.snapshot() for row in side if type(row.get('live')) is bool]
+    ledger = evidence.ledger()
+
+    def project(identity):
+        card = stored.get(identity) or {}
+        entry = stars.get('program:' + identity)
+        members = [row for row in rows if row.get('program') == identity]
+        live = any(row['live'] for row in members) if members else None
+        clocks = [row['last_at'] / 1000 for row in members if row.get('last_at')]
+        quiet_since = max(clocks) if clocks and live is False else None
+        sealed = identity in ledger
+        mark = (entry or {}).get('mark')
+        key, reason = group(card or None, live=live, quiet_since=quiet_since, sealed=sealed, mark=mark)
+        return {'core': identity, 'title': card.get('title') or identity,
+                'kind': card.get('kind'), 'group': key, 'reason': reason, 'live': live,
+                'sealed': sealed, 'mark': mark, 'starred': entry is not None,
+                **{part: card.get(part) for part in ('purpose', 'result', 'owed', 'card')},
+                'root': card.get('root') or f'[ap:{identity}]',
+                'from_workflowy_at': card.get('workflowy_modified')}
+
+    answer = {'schemaVersion': 1, 'as_of': time.time(), 'card_cores': list(stored)}
+    if core is not None:
+        return {**answer, 'program': project(core_of(core))}
+    grouped = {key: [] for key in GROUPS}
+    # Preserve the original star chronology (Undo restores this order, too).
+    for key in sorted(stars, key=lambda key: stars[key]['pinned_at']):
+        if key.startswith('program:'):
+            program = project(key[len('program:'):])
+            grouped[program['group']].append(program)
+    return {**answer, 'groups': [{'key': key, 'programs': grouped[key]} for key in GROUPS]}
+
+
+class FreshWorkflowy:
+    """Thin async adapter for A's sync; a late transport read cannot heal a file.
+
+    The request's two-second deadline covers initialization, transport and waiting
+    for A's program lock. A synchronous MCP read runs in a daemon thread so an
+    unresponsive observer cannot make asyncio.run wait for executor shutdown.
+    Cancellation leaves that thread read-only; only the awaiting sync can save.
+    """
+    def __init__(self, factory, deadline):
+        self.factory, self.deadline = factory, deadline
+
+    async def call(self, family, verb, params):
+        ready, result = threading.Event(), []
+
+        def read():
+            try:
+                client = self.factory()
+                client.timeout = max(.001, self.deadline - time.monotonic())
+                result.append((True, client.call(family, verb, params)))
+            except Exception as error:
+                result.append((False, error))
+            finally:
+                ready.set()
+
+        threading.Thread(target=read, daemon=True).start()
+        while not ready.is_set():
+            await asyncio.sleep(.01)
+        success, value = result[0]
+        if not success:
+            raise value
+        return value
+
+
+def fresh(cards, core, factory, seconds=2):
+    """Fail soft, using A's locked heal and never a second parser or save path."""
+    async def read():
+        try:
+            await asyncio.wait_for(cards.sync(FreshWorkflowy(factory, time.monotonic() + seconds),
+                                             f'[ap:{core}]', source='fresh'), timeout=seconds)
+            return 'checked'
+        except Exception:
+            return 'unavailable'
+
+    return asyncio.run(read())

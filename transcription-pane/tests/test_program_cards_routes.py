@@ -1,0 +1,251 @@
+"""Actual-wire cards API, isolated stores and inert Workflowy; never the live pane."""
+import fcntl
+import http.client
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+from oc_pins import SessionPins
+from program_cards import ProgramCards, render_note
+from universe import UniverseEvidence
+
+
+class CardsRoutes(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / 'session-pins.json'
+        self.pins = SessionPins(self.path, clock=lambda: 1234.5)
+        self.cards = ProgramCards(self.path)
+        self.ledger = {}
+        self.evidence = UniverseEvidence(pins=self.pins, ledger=lambda: self.ledger)
+        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        self.httpd.session_pins = self.pins
+        self.httpd.program_cards = self.cards
+        self.httpd.session_universe = self.evidence
+        self.calls = []
+        self.httpd.glimpse_client_factory = self.client
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.close)
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join()
+        self.temp.cleanup()
+
+    def client(self):
+        raise AssertionError('a local read contacted Workflowy')
+
+    def request(self, route='/api/program-cards', method='GET', data=None, headers=None, raw=None):
+        connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=5)
+        body = raw if raw is not None else json.dumps(data).encode() if data is not None else None
+        fields = {'Content-Type': 'application/json'} if body is not None else {}
+        fields.update(headers or {})
+        connection.request(method, route, body=body, headers=fields)
+        response = connection.getresponse()
+        reply = response.status, json.loads(response.read())
+        self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
+        connection.close()
+        return reply
+
+    def seed(self, core, result='done', owed=(), starred=True):
+        at = time.time() - 1200
+        value = {'schemaVersion': 1, 'core': core, 'root': f'[ap:{core}]', 'card': '11111111-2222-4333-8444-555555555555',
+                 'title': 'Program ' + core, 'kind': 'quick',
+                 'purpose': {'text': 'A useful purpose 雪', 'at': at, 'by': 'fixture', 'rev': 1},
+                 'result': {'text': 'A useful result', 'at': at, 'by': 'fixture', 'state': result} if result else None,
+                 'owed': {'items': list(owed), 'at': at, 'by': 'fixture'} if owed is not None else None,
+                 'state_seen': None, 'resumed_at': None, 'workflowy_modified': at,
+                 'written_at': at, 'source': 'write'}
+        self.cards.folder.mkdir(exist_ok=True)
+        (self.cards.folder / f'{core}.json').write_text(json.dumps(value), encoding='utf-8')
+        if starred:
+            self.pins.set('program:' + core)
+        return value
+
+    def single(self, core='CARD01', fresh=False):
+        code, data = self.request(f'/api/program-cards?core={core}' + ('&fresh=1' if fresh else ''))
+        self.assertEqual(code, 200, data)
+        return data
+
+    def change(self, action, **args):
+        return self.request('/api/program-cards/' + action, 'POST', {'schemaVersion': 1, **args})
+
+    def fake_workflowy(self, card, *, delay=0, fail=False):
+        calls = self.calls
+
+        class Client:
+            def call(self, family, verb, params):
+                calls.append((family, verb, params, self.timeout))
+                if delay:
+                    time.sleep(delay)
+                if fail:
+                    raise server.GlimpseError('offline')
+                return json.dumps({'root': {'id': 'root-id', 'name': '[ap:CARD01] ⚡ QUICK PROGRAM · Edited title', 'note': ''},
+                                   'children': [{'id': card['card'], 'name': '📇 Card #prog-card',
+                                                 'note': render_note(card), 'modifiedAt': card['workflowy_modified']}]})
+
+        self.httpd.glimpse_client_factory = Client
+
+    def test_local_groups_and_order_include_every_favorite(self):
+        self.seed('CARD01', 'halted')
+        self.seed('CARD02', None)
+        self.seed('CARD03')
+        self.pins.set('program:CARD04')
+        self.seed('CARD05', starred=False)
+        self.pins.set('session:opencode:ses_fixture')
+        code, data = self.request()
+        self.assertEqual(code, 200)
+        self.assertEqual([g['key'] for g in data['groups']], ['needs_you', 'running', 'forgettable', 'unjudged'])
+        self.assertEqual([[p['core'] for p in g['programs']] for g in data['groups']], [['CARD01'], ['CARD02'], ['CARD03'], ['CARD04']])
+        self.assertCountEqual(data['card_cores'], ['CARD01', 'CARD02', 'CARD03', 'CARD05'])
+        self.assertEqual(data['groups'][3]['programs'][0]['purpose'], None)
+        self.assertEqual(self.single('CARD05')['program']['starred'], False)
+        self.assertIsInstance(data['as_of'], float)
+
+    def test_no_evidence_is_unknown_not_a_dead_program(self):
+        self.seed('CARD01', None)
+        program = self.single()['program']
+        self.assertEqual((program['live'], program['group']), (None, 'running'))
+        self.evidence.publish_idle('claude', {'CARD01': 1}, time.time() * 1000)
+        self.assertEqual(self.single()['program']['live'], None, 'slow activity alone is not liveness')
+
+    def test_known_quiet_grace_and_live_join_both_backends(self):
+        self.seed('CARD01', None)
+        self.evidence.publish('opencode', [{'program': 'CARD01', 'live': False, 'last_at': (time.time() - 601) * 1000}])
+        self.assertEqual(self.single()['program']['reason'], 'stuck')
+        self.evidence.publish('claude', [{'program': 'CARD01', 'live': True, 'last_at': time.time() * 1000}])
+        self.assertEqual((self.single()['program']['group'], self.single()['program']['live']), ('running', True))
+
+    def test_completed_seal_is_input_not_a_short_circuit(self):
+        self.seed('CARD01', owed=['Dan: decide'])
+        self.ledger['CARD01'] = {'sealed_at': 1}
+        self.assertEqual(self.single()['program']['reason'], 'owed')
+        self.pins.set('program:CARD02')
+        self.ledger['CARD02'] = {'sealed_at': 1}
+        self.assertEqual(self.single('CARD02')['program']['group'], 'forgettable')
+
+    def test_fresh_heals_newer_workflowy_without_a_text_write(self):
+        value = self.seed('CARD01')
+        value['workflowy_modified'] += 600
+        value['purpose']['text'] = 'Hand edited 雪'
+        value['purpose']['at'] = value['workflowy_modified']
+        self.fake_workflowy(value)
+        data = self.single(fresh=True)
+        self.assertEqual(data['fresh_status'], 'checked')
+        self.assertEqual(data['program']['purpose']['text'], 'Hand edited 雪')
+        self.assertEqual(self.cards.load('CARD01')['source'], 'fresh')
+        self.assertEqual([(f, v) for f, v, _, _ in self.calls], [('node', 'scry')])
+        self.assertTrue(0 < self.calls[0][3] <= 2)
+        self.assertEqual(self.calls[0][2]['depth'], 1)
+
+    def test_older_workflowy_cannot_replace_newer_file(self):
+        value = self.seed('CARD01')
+        original = self.cards.load('CARD01')
+        value['workflowy_modified'] -= 600
+        value['purpose']['text'] = 'Older'
+        self.fake_workflowy(value)
+        self.assertEqual(self.single(fresh=True)['program']['purpose'], original['purpose'])
+        self.assertEqual(self.cards.load('CARD01'), original)
+
+    def test_failed_fresh_keeps_the_card_and_stamp_visible(self):
+        value = self.seed('CARD01')
+        self.fake_workflowy(value, fail=True)
+        data = self.single(fresh=True)
+        self.assertEqual(data['fresh_status'], 'unavailable')
+        self.assertEqual(data['program']['from_workflowy_at'], value['workflowy_modified'])
+        self.assertEqual(data['program']['purpose'], value['purpose'])
+
+    def test_slow_fresh_returns_in_two_seconds_and_never_heals_late(self):
+        value = self.seed('CARD01')
+        original = self.cards.load('CARD01')
+        value['workflowy_modified'] += 600
+        value['purpose']['text'] = 'Too late'
+        self.fake_workflowy(value, delay=2.3)
+        start = time.monotonic()
+        data = self.single(fresh=True)
+        self.assertLess(time.monotonic() - start, 2.2)
+        self.assertEqual(data['fresh_status'], 'unavailable')
+        time.sleep(.4)
+        self.assertEqual(self.cards.load('CARD01'), original)
+
+    def test_program_lock_wait_is_also_bounded(self):
+        value = self.seed('CARD01')
+        fd = self.cards._lock_fd('CARD01')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.fake_workflowy(value)
+            start = time.monotonic()
+            self.assertEqual(self.single(fresh=True)['fresh_status'], 'unavailable')
+            self.assertLess(time.monotonic() - start, 2.2)
+            self.assertEqual(self.calls, [])
+        finally:
+            import os
+            os.close(fd)
+
+    def test_clear_group_clears_only_forgettable_never_seals(self):
+        self.seed('CARD01')
+        self.seed('CARD02', 'halted')
+        self.pins.set('session:opencode:ses_fixture')
+        code, data = self.change('clear', group='forgettable')
+        self.assertEqual((code, data['cleared']), (200, [{'core': 'CARD01', 'pinned_at': 1234.5}]))
+        self.assertEqual(set(self.pins.all()), {'program:CARD02', 'session:opencode:ses_fixture'})
+        self.assertEqual(self.ledger, {})
+        self.assertIsNotNone(self.cards.load('CARD01'))
+
+    def test_clear_explicit_cores_is_exact_even_if_group_changed(self):
+        self.seed('CARD01', 'halted')
+        self.seed('CARD02')
+        code, data = self.change('clear', cores=['CARD01', 'CARD01', 'GONE01'])
+        self.assertEqual((code, [r['core'] for r in data['cleared']]), (200, ['CARD01']))
+        self.assertIn('program:CARD02', self.pins.all())
+
+    def test_restore_retains_timestamp_mark_fields_and_respects_a_restar(self):
+        self.seed('CARD01')
+        self.seed('CARD02')
+        self.pins.mark('program:CARD01', 'keep')
+        old = self.pins.all()
+        code, data = self.change('clear', cores=['CARD01', 'CARD02'])
+        self.assertEqual(code, 200)
+        self.pins.clock = lambda: 9999
+        self.pins.set('program:CARD02')
+        code, restored = self.change('restore', cleared=data['cleared'])
+        self.assertEqual(code, 200)
+        self.assertEqual(self.pins.get('program:CARD01'), old['program:CARD01'])
+        self.assertEqual(self.pins.get('program:CARD02'), {'pinned_at': 9999})
+        self.assertEqual([p['core'] for p in restored['restored']], ['CARD01'])
+
+    def test_malformed_queries_and_methods(self):
+        for q in ('fresh=1', 'core=', 'core=bad', 'core=CARD01&core=CARD02', 'core=CARD01&fresh=0', 'core=CARD01&x=1'):
+            self.assertEqual(self.request('/api/program-cards?' + q)[0], 400, q)
+        for route, method, code in (('/api/program-cards', 'POST', 405), ('/api/program-cards/clear', 'GET', 405),
+                                     ('/api/program-cards/restore', 'PUT', 405), ('/api/program-cards/missing', 'GET', 404)):
+            self.assertEqual(self.request(route, method)[0], code)
+
+    def test_malformed_bodies_are_atomic(self):
+        self.seed('CARD01')
+        for action, body in [('clear', {'schemaVersion': True, 'cores': ['CARD01']}), ('clear', {'schemaVersion': 1, 'group': 'needs_you'}),
+                             ('clear', {'schemaVersion': 1, 'cores': ['CARD01', 'bad']}), ('clear', {'schemaVersion': 1, 'cores': 'CARD01'}),
+                             ('restore', {'schemaVersion': 1, 'cleared': [{'core': 'CARD02', 'pinned_at': 1}, {'core': 'CARD03'}]}),
+                             ('restore', {'schemaVersion': 1, 'cleared': [None]}), ('restore', {'schemaVersion': 1, 'cleared': 'bad'})]:
+            self.assertEqual(self.request('/api/program-cards/' + action, 'POST', body)[0], 400, body)
+        self.assertEqual(set(self.pins.all()), {'program:CARD01'})
+        self.assertEqual(self.request('/api/program-cards/clear', 'POST', raw=b'not json')[0], 400)
+
+    def test_same_origin_and_loopback_without_origin(self):
+        self.assertEqual(self.request()[0], 200)
+        for route in ('/api/program-cards', '/api/program-cards?core=CARD01', '/api/program-cards/clear', '/api/program-cards/restore'):
+            self.assertEqual(self.request(route, headers={'Origin': 'https://foreign.invalid'})[0], 403)
+            self.assertEqual(self.request(route, 'OPTIONS')[0], 403)
+        self.assertEqual(self.request('/api/program-cards/clear', 'POST', {'schemaVersion': 1, 'cores': []}, {'Content-Type': 'text/plain'})[0], 403)
+
+
+if __name__ == '__main__':
+    unittest.main()

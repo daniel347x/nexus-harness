@@ -212,6 +212,34 @@ class PhoneRemoteTests(unittest.TestCase):
             self.assertEqual(self.request(route, fields)[0], 403)
         self.assertEqual(self.host.writes, [])
 
+    def test_cards_reads_clear_restore_and_keep_share_the_phone_policy(self):
+        from oc_pins import SessionPins
+        from program_cards import ProgramCards
+        from universe import UniverseEvidence
+        pins = SessionPins(Path(self.temp.name) / 'session-pins.json')
+        self.httpd.session_pins = pins
+        self.httpd.program_cards = ProgramCards(pins.path)
+        self.httpd.session_universe = UniverseEvidence(pins=pins, ledger=lambda: {})
+        self.httpd.glimpse_client_factory = lambda: (_ for _ in ()).throw(server.GlimpseError('fixture offline'))
+        routes = [('/api/program-cards', 'GET', None), ('/api/program-cards?core=CARD01', 'GET', None),
+                  ('/api/program-cards?core=CARD01&fresh=1', 'GET', None),
+                  ('/api/program-cards/clear', 'POST', {'schemaVersion': 1, 'cores': []}),
+                  ('/api/program-cards/restore', 'POST', {'schemaVersion': 1, 'cleared': []}),
+                  ('/api/pins', 'POST', {'schemaVersion': 1, 'key': 'program:CARD01', 'mark': 'keep'})]
+        for route, method, data in routes:
+            self.assertEqual(self.request(route, self.headers(), method, data)[0], 403)
+        self.enable()
+        for route, method, data in routes:
+            code, headers, reply = self.request(route, self.headers(), method, data)
+            self.assertEqual(code, 200, reply)
+            self.assertNotIn('Access-Control-Allow-Origin', headers)
+            for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
+                           self.headers(origin='https://foreign.invalid'), self.headers() + [('Origin', ORIGIN)]):
+                self.assertEqual(self.request(route, fields, method, data)[0], 403)
+            self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+        self.assertEqual(pins.all(), {})
+        self.assertEqual(self.host.writes, [])
+
     def test_phone_reuses_existing_read_only_opencode_sidebar_routes_with_no_policy_change(self):
         calls = []
 

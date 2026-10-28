@@ -28,8 +28,14 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   same origin policy as /m, read-only, local records only
   GET  /api/pins                  every ★ pin in the one SessionPins store (session and program keys);
                                   same origin policy as /m, read-only
-  POST /api/pins                  {schemaVersion 1, key, pinned}: set or clear one ★ pin and answer the
-                                  store's pins; same origin policy as /m
+  POST /api/pins                  {schemaVersion 1, key, pinned} or {schemaVersion 1, key, mark keep|null}:
+                                  set/clear one ★ pin or its Keep mark and answer the
+                                   store's pins; same origin policy as /m
+  GET  /api/program-cards          every favorite grouped from local cards, pins and existing live/seal evidence
+  GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
+                                  failing soft to the local copy; same origin policy as /m on every card route
+  POST /api/program-cards/clear    {schemaVersion 1, group forgettable | cores [...]}: unstar, never seal
+  POST /api/program-cards/restore  {schemaVersion 1, cleared [...]}: Undo with original pin timestamps/fields
   GET  /api/view/roots            View's recent roots (the outer history), shared by the phone and the desktop:
                                   each root's card, most recently used first; same origin policy as /m
   POST /api/view/roots            {schemaVersion 1, op visit|open|save|note|remove|limit, …}: one change, answered
@@ -114,11 +120,14 @@ from read_aloud import ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa
 from history_archive import HistoryArchive, encode_answer  # noqa: E402
 from history_sweep import HistorySweep  # noqa: E402  (the pane's daily history sweep; started in main only)
 from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
+from program_cards import ProgramCards, core_of as program_card_core  # noqa: E402
+import pane_program_cards  # noqa: E402
 from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots, _description as view_root_description  # noqa: E402
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
 _session_universe = UniverseEvidence()
+_program_cards = ProgramCards(_session_universe.pins.path)
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -1702,7 +1711,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files (the image lightbox and PhotoSwipe included), Dan's local files for View's images (/files/, /api/files/meta), the one ★ pin store (/api/pins) and View's recent roots shared by phone and desktop (/api/view/roots); observation remains separate from the inspector mailbox and Send/control.,
+#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files, local View images, the one ★ pin/Keep store and local program-card groups with bounded single-card healing and Clear/Undo, and shared View recent roots; observation remains separate from inspector and Send/control.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -2263,10 +2272,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._pins_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/pins: the pane's one ★ pin store behind the /api/claude/rename origin guard — GET answers every pin, POST sets or clears exactly {schemaVersion 1, key, pinned} through SessionPins and answers the store's pins; a malformed key is a 400, no query, no cap and no second store.,
+    #   comment=GET/POST /api/pins behind the /m origin guard: GET answers every pin; POST sets/clears a pin or sets/removes its Keep mark through SessionPins without inventing a missing star. Exact schema, no query, no cap and no second store.,
     # ]
     def _pins_route(self, query):
-        """The ★ pin store: reads answer every pin; one strict same-origin JSON write sets or clears one."""
+        """The one ★ store: set/unset a pin or mark/unmark an existing pin as Keep."""
         store = getattr(self.server, 'session_pins', None) or _session_universe.pins
         try:
             self._claude_origin()
@@ -2280,11 +2289,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(403, 'origin', 'same-origin JSON pin request only')
             args = self._bounded_json(64 * 1024)
             if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1
-                    or set(args) != {'schemaVersion', 'key', 'pinned'}
-                    or not isinstance(args['key'], str) or type(args['pinned']) is not bool):
-                raise ReaderError(400, 'schema', 'a pin needs exactly schemaVersion 1, key and pinned true|false')
+                    or not isinstance(args.get('key'), str)
+                    or not ((set(args) == {'schemaVersion', 'key', 'pinned'} and type(args['pinned']) is bool)
+                            or (set(args) == {'schemaVersion', 'key', 'mark'} and args['mark'] in ('keep', None)))):
+                raise ReaderError(400, 'schema', 'a pin needs schemaVersion 1, key and pinned true|false or mark keep|null')
             try:
-                store.set(args['key'], args['pinned'])
+                if 'mark' in args:
+                    store.mark(args['key'], args['mark'])
+                else:
+                    store.set(args['key'], args['pinned'])
             except ValueError as error:
                 raise ReaderError(400, 'schema', str(error)) from error
             return self._json(200, {'schemaVersion': 1, 'pins': store.all()})
@@ -2296,6 +2309,81 @@ class Handler(BaseHTTPRequestHandler):
                                            'error': str(error)})
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'pin store write failed'})
+
+    # @beacon[
+    #   id=opc-pane@Handler._program_cards_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The /m-guarded card API: favorites and single cards join local files with the one pin store and existing universe/seal evidence through A's group rule. Only a deliberate single fresh read heals through A's locked sync with a two-second fail-soft deadline; atomic Clear/Undo retain exact pin fields and never seal.,
+    # ]
+    def _program_cards_route(self, path, query):
+        """Local quick-glance cards, one bounded fresh read, and the shared store's Clear/Undo."""
+        try:
+            self._claude_origin()
+            evidence = getattr(self.server, 'session_universe', _session_universe)
+            pins = getattr(self.server, 'session_pins', None) or evidence.pins
+            cards = getattr(self.server, 'program_cards', _program_cards)
+            if path == '/api/program-cards':
+                if self.command != 'GET':
+                    raise ReaderError(405, 'method', 'program cards is GET only')
+                try:
+                    q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
+                    if q and (set(q) not in ({'core'}, {'core', 'fresh'}) or any(len(v) != 1 for v in q.values())):
+                        raise ValueError('one core and optional fresh=1')
+                    core = program_card_core(q['core'][0]) if q else None
+                    if 'fresh' in q and q['fresh'] != ['1']:
+                        raise ValueError('fresh must be 1')
+                except ValueError as error:
+                    raise ReaderError(400, 'schema', str(error)) from error
+                checked = None
+                if 'fresh' in q:
+                    checked = pane_program_cards.fresh(cards, core,
+                                getattr(self.server, 'glimpse_client_factory', GlimpseClient))
+                answer = pane_program_cards.snapshot(cards, pins, evidence, core)
+                if checked is not None:
+                    answer['fresh_status'] = checked
+                return self._json(200, answer)
+            if path not in ('/api/program-cards/clear', '/api/program-cards/restore'):
+                raise ReaderError(404, 'missing', 'unknown card route')
+            if self.command != 'POST':
+                raise ReaderError(405, 'method', 'clear and restore are POST only')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON card change only')
+            args = self._bounded_json(TOOL_UPSTREAM_LIMIT)
+            if not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1:
+                raise ReaderError(400, 'schema', 'a card change needs schemaVersion 1')
+            try:
+                if path.endswith('/clear'):
+                    if set(args) == {'schemaVersion', 'group'} and args['group'] == 'forgettable':
+                        groups = pane_program_cards.snapshot(cards, pins, evidence)['groups']
+                        cores = next(g['programs'] for g in groups if g['key'] == 'forgettable')
+                        cores = [program['core'] for program in cores]
+                    elif set(args) == {'schemaVersion', 'cores'} and isinstance(args['cores'], list):
+                        cores = [program_card_core(core) for core in args['cores']]
+                    else:
+                        raise ValueError('clear needs group forgettable or cores')
+                    removed = pins.remove_many('program:' + core for core in cores)
+                    result = {'cleared': [{'core': key[len('program:'):], **entry} for key, entry in removed.items()]}
+                else:
+                    if set(args) != {'schemaVersion', 'cleared'} or not isinstance(args['cleared'], list):
+                        raise ValueError('restore needs the cleared list')
+                    entries = {}
+                    for entry in args['cleared']:
+                        if not isinstance(entry, dict) or 'core' not in entry:
+                            raise ValueError('a cleared entry needs core and pinned_at')
+                        core = program_card_core(entry['core'])
+                        entries['program:' + core] = {key: value for key, value in entry.items() if key != 'core'}
+                    restored = pins.restore(entries)
+                    result = {'restored': [{'core': key[len('program:'):], **entry} for key, entry in restored.items()]}
+                return self._json(200, {'schemaVersion': 1, **result, 'pins': pins.all()})
+            except (ValueError, TypeError) as error:
+                raise ReaderError(400, 'schema', str(error)) from error
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': 'request', 'error': str(error)})
+        except (OSError, UnicodeError):
+            return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'card or pin store unavailable'})
 
     # @beacon[
     #   id=opc-pane@Handler._view_roots_route,
@@ -3241,6 +3329,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._read_aloud_route(parsed.path, parsed.query)
         if parsed.path == "/api/pins":
             return self._pins_route(parsed.query)
+        if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
+            return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == "/api/view/roots":
             return self._view_roots_route(parsed.query)
         if parsed.path.startswith("/api/claude/"):
@@ -3350,6 +3440,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pins":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "pins grant no cross-origin preflight"})
+        if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
+            return self._json(403, {'schemaVersion': 1, 'status': 'origin',
+                                    'error': 'program cards grant no cross-origin preflight'})
         if path == "/api/view/roots":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "recent roots grant no cross-origin preflight"})
