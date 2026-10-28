@@ -81,7 +81,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `quota_pause` | Real launch-guard pause only: `rate_limit_type:"five_hour"`, structured numeric `resets_at`, optional `program`, `socket_handle`, `role` → coalesced durable recovery-check episode. Never called by preflight/dry-run/usage reads. |
 | `quota_checks` | `{}` → durable five-hour episodes and their exact notification UUID, recipient, deadline and delivery status; read-only inspection, no Send/replay. |
 | `quota_check_control` | `episode` (exact retained ID), `action:"defer"|"cancel"`, nonempty `authority` → durable operator status, null due time, original deadline, history and actual admitted receipt. `oc.sh claude_notices list`, `defer EPISODE`, `cancel EPISODE` are the supported operator CLI. Other episodes are unchanged. |
-| `observer_inventory`, `observations` | Inventory full executed native Bash inputs into typed timer/session/socket/read-only-poll obligations, with exact owner/backend/generation/task/run/tool-use/raw/process witnesses and immediate ancestry. `observations` reads/reconciles the durable records (optional exact `observation_id`). Display summaries/descriptions never authorize stopping. |
+| `observer_inventory`, `observations` | Inventory full executed native Bash inputs into typed timer/session/socket/read-only-poll obligations, with exact owner/backend/generation/task/run/tool-use/raw/process witnesses and immediate ancestry. Task/run and tool-use cursor indexes select the exact raw frames without repeated generation-wide scans; ownership uses cached session records. `observations` reads/reconciles the durable records (optional exact `observation_id`). Display summaries/descriptions never authorize stopping. |
 | `stop_task` | Exact `execution_id`, integer `generation`, inventoried `observation_id`, nonempty `authority`. Revalidates the full task incarnation/input/process witness, commits intent, issues at most one native `stop_task` for that run and returns pending. Native empty success is not cancellation; reconcile terminal, later task-level and original-process receipts. Never stops the watched job. |
 | `observer_switch_inventory`, `prepare_observer_switch` | Whole-host exact blocker disclosure; prepare takes retained `operation_id`, `requested_account`, `authority`, stages the recovery index and fences new Send admissions only when every owner is settled or observer-only. Genuine work, ambiguous inputs/retries/ownership remain holds. |
 | `retire_observer_owner`, `observer_retirement` | Exact switch `operation_id`, `execution_id`, `generation` (retire also requires `authority`). Only an entirely proven observer-only native owner qualifies. Durable intent → freeze its exact native callbacks → drain/revalidate task/process population → exact native shutdown → original observer process exit and durable owner/drain/lock proof. Query retirement after a lost reply; no new stop is issued. |
@@ -123,7 +123,7 @@ and gives pending socket I/O eight zero-delay loop turns before the next batch.
 The sid-equality subquery selects a bounded rowid set; the outer delete uses only
 primary-key lookups, never a scan of that sid's entire range. It deletes from
 `events`, `receipts`, `permissions`, `controls`, `incidents`, `recoveries`,
-`results`, `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`
+`results`, `task_inputs`, `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`
 and `row_sets`, then removes `<state>/<uuid>/`, the recorded transcript and its
 sibling `<uuid>/` subagent folder in an executor. Missing paths are already gone.
 Only afterwards does one committed record write clear `forget_pending`.
@@ -693,7 +693,8 @@ records (`Store.cached_sessions`: filled once at start, after the store's migrat
 reconstruction): a record write enters it only when it commits (a batch's records at its commit), a
 failed record write or any rollback drops it (the next read decodes the table again), and readers get
 fresh copies, never the cached objects. `list`, the 60 s orphan recheck and the five-hour notice's
-choice of Manager read it; `state` and every other reader still read the table. Result copies are rows
+choice of Manager, and the observation ownership/switch inventories read it; `state` and other readers
+still read the table. Result copies are rows
 of their own (`results`: each native result's identity for duplicate detection, and a background
 result's summary), written once and never
 part of the session record. An ended session leaves memory once its exit is journaled (owner gone, no
@@ -702,6 +703,14 @@ durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_recei
 `events_by_session` index lets startup's per-session gap check (and per-session replay/incidents) read
 only that session's events. The first start of this version builds it and moves old records' result
 copies into rows (fresh-copy timings below), journaled in `meta` and `service.log`.
+
+`task_inputs` retains every matching assistant tool-use and task/run lifecycle frame's sequence,
+including sidechains and Agent scopes, in that frame's native-read batch. A per-generation coverage
+sentinel makes a missing key authoritative only after complete coverage: new generations start covered;
+an old or partially indexed generation back-fills lazily in one batch on its first lookup, never at
+startup. An unindexed append (including an older host's) invalidates coverage; an unavailable index
+uses the original scan. Raw-input deduplication, first-frame cursors and all task-proof reasons stay
+unchanged. `forget` removes both the frame pointers and coverage with the session's other rows.
 
 ### Durable conversation rows (prepared; operator activation remains gated)
 

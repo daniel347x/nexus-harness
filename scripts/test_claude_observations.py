@@ -416,3 +416,209 @@ def test_watched_target_completion_failure_race_is_evidence_not_worker_acceptanc
     foreign = obs.watched_snapshot(host, {'backend': 'opencode', 'session': 'ses_worker'})
     assert foreign['availability'] == 'unknown' and foreign['execution_action'].startswith('none')
     host.store.db.close()
+
+
+def _input_frame(*, tool='tool-one', command='sleep 60', name='Bash', scope=None, sidechain=False, blocks=None):
+    return {'type': 'assistant', 'parent_tool_use_id': scope, 'isSidechain': sidechain,
+            'message': {'content': blocks if blocks is not None else [
+                {'type': 'tool_use', 'id': tool, 'name': name, 'input': {'command': command}}]}}
+
+
+def _task_frame(*, tool='tool-one', task='task-one', run='run-one', subtype='task_started'):
+    return {'type': 'system', 'subtype': subtype, 'task_id': task, 'run_id': run, 'tool_use_id': tool}
+
+
+def _retain_input_frame(store, sid, event, *, generation=1, detail=None, kind='native_frame'):
+    private_dir(store.root / sid / f'g{generation:06d}')
+    raw = (json.dumps(event) + '\n').encode()
+    offset = store.append_bytes(sid, generation, 'stdout', raw)
+    return store.event(sid, generation, kind, detail, stream='stdout', offset=offset, length=len(raw))
+
+
+def _input_store(tmp_path):
+    store = Store(tmp_path / 'state')
+    session = SimpleNamespace(sid=str(uuid.uuid4()), generation=1)
+    return SimpleNamespace(store=store), session
+
+
+def _input_cases():
+    direct, lifecycle = {'tool_use_id': 'tool-one'}, {'task_id': 'task-one', 'run_id': 'run-one'}
+    ambiguous = 'missing or ambiguous full scoped tool input'
+    no_identity = 'task has no unique exact task/run to tool-use identity'
+    not_bash = 'task input is not native Bash (Agent work is not an observer)'
+    return [
+        ('repeated-identical-frames-first-cursor', [_input_frame(), _input_frame()], direct, None),
+        ('sidechain-duplicate-ambiguous', [_input_frame(), _input_frame(sidechain=True)], direct, ambiguous),
+        ('agent-scope-duplicate-ambiguous', [_input_frame(), _input_frame(scope='agent-one')], direct, ambiguous),
+        ('child-bash-retained', [_input_frame(scope='agent-one', sidechain=True)], direct, None),
+        ('different-full-inputs-ambiguous', [_input_frame(), _input_frame(command='touch work')], direct, ambiguous),
+        ('missing-tool', [], direct, ambiguous),
+        ('agent-not-bash', [_input_frame(name='Agent')], direct, not_bash),
+        ('non-object-bash-input', [_input_frame(blocks=[
+            {'type': 'tool_use', 'id': 'tool-one', 'name': 'Bash', 'input': ['sleep', '60']}])], direct, not_bash),
+        ('two-blocks-in-one-frame', [_input_frame(blocks=[
+            {'type': 'tool_use', 'id': 'tool-one', 'name': 'Bash', 'input': {'command': command}}
+            for command in ('sleep 60', 'touch work')])], direct, ambiguous),
+        ('unique-task-run', [_input_frame(), _task_frame(), _task_frame(run='another-run', tool='another-tool')],
+            lifecycle, None),
+        ('two-task-run-candidates', [_input_frame(), _task_frame(), _task_frame(tool='another-tool')],
+            lifecycle, no_identity),
+        ('no-task-run-candidate', [_input_frame(), _task_frame(run='another-run')], lifecycle, no_identity),
+        ('null-metadata-system-subtype', [_input_frame(), _task_frame(subtype='legacy_other')], lifecycle, None),
+        ('missing-task-and-run', [_input_frame(), _task_frame(task=None, run=None)], {}, None),
+        ('json-numeric-equality', [_input_frame(), _task_frame(task=True, run=1.0)],
+            {'task_id': 1, 'run_id': True}, None),
+    ]
+
+
+@pytest.mark.parametrize('_name,frames,task,reason', _input_cases(), ids=[c[0] for c in _input_cases()])
+def test_task_input_index_equals_original_scan(tmp_path, monkeypatch, _name, frames, task, reason):
+    host, session = _input_store(tmp_path)
+    try:
+        cursors = [_retain_input_frame(host.store, session.sid, frame) for frame in frames]
+        # This oracle is the original scan still owned by full_task_input, not a second proof implementation.
+        # On the base there is no task_input_rows method; adding this inert override is harmless there too.
+        with monkeypatch.context() as scan:
+            scan.setattr(host.store, 'task_input_rows', lambda *args: None, raising=False)
+            scanned = obs.full_task_input(host, session, task)
+        indexed = obs.full_task_input(host, session, task)
+        assert indexed == scanned
+        assert indexed[1] == reason
+        if reason is None:
+            assert indexed[0]['cursor'] == cursors[0]
+            assert indexed[0]['input'] == {'command': 'sleep 60'}
+    finally:
+        host.store.db.close()
+
+
+def test_task_input_metadata_generation_and_frame_kind_match_original_scan(tmp_path, monkeypatch):
+    host, session = _input_store(tmp_path)
+    try:
+        expected = _retain_input_frame(host.store, session.sid, _input_frame(), detail={'type': 'assistant'})
+        _retain_input_frame(host.store, session.sid, _input_frame(command='touch wrong-generation'), generation=2)
+        _retain_input_frame(host.store, session.sid, _input_frame(command='touch wrong-kind'), kind='unknown_frame')
+        _retain_input_frame(host.store, session.sid, _input_frame(command='touch wrong-metadata'),
+                            detail={'type': 'system', 'subtype': 'init'})
+        _retain_input_frame(host.store, session.sid, _task_frame(subtype='other'),
+                            detail={'type': 'system', 'subtype': 'other'})
+        with monkeypatch.context() as scan:
+            scan.setattr(host.store, 'task_input_rows', lambda *args: None, raising=False)
+            scanned = obs.full_task_input(host, session, {'tool_use_id': 'tool-one'})
+            lifecycle_scanned = obs.full_task_input(host, session, {'task_id': 'task-one', 'run_id': 'run-one'})
+        assert obs.full_task_input(host, session, {'tool_use_id': 'tool-one'}) == scanned
+        assert scanned[0]['cursor'] == expected
+        assert obs.full_task_input(host, session, {'task_id': 'task-one', 'run_id': 'run-one'}) == lifecycle_scanned
+        assert lifecycle_scanned == (None, 'task has no unique exact task/run to tool-use identity')
+    finally:
+        host.store.db.close()
+
+
+def _generation_scans(trace):
+    return [sql for sql in trace if sql.startswith('SELECT * FROM events WHERE sid=') and 'generation=' in sql]
+
+
+def test_pre_index_generation_backfills_once_then_only_exact_key_lookups(tmp_path):
+    host, session = _input_store(tmp_path)
+    store = host.store
+    try:
+        first = _retain_input_frame(store, session.sid, _input_frame())
+        _retain_input_frame(store, session.sid, _input_frame())
+        _retain_input_frame(store, session.sid, _task_frame())
+        for n in range(40):
+            _retain_input_frame(store, session.sid, _input_frame(tool=f'unrelated-{n}'))
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        direct = obs.full_task_input(host, session, {'tool_use_id': 'tool-one'})
+        assert direct[0]['cursor'] == first
+        assert len(_generation_scans(trace)) == 1
+        trace.clear()
+        assert obs.full_task_input(host, session, {'tool_use_id': 'tool-one'}) == direct
+        assert obs.full_task_input(host, session, {'task_id': 'task-one', 'run_id': 'run-one'}) == direct
+        assert obs.full_task_input(host, session, {'tool_use_id': 'absent'}) == (
+            None, 'missing or ambiguous full scoped tool input')
+        assert obs.full_task_input(host, session, {'task_id': 'absent', 'run_id': 'absent'}) == (
+            None, 'task has no unique exact task/run to tool-use identity')
+        assert not _generation_scans(trace), trace
+        assert store.db.execute("SELECT count(*) FROM task_inputs WHERE kind='tool' AND lookup_key='tool-one'").fetchone()[0] == 2
+    finally:
+        store.db.close()
+
+
+def test_older_writer_invalidates_coverage_and_partial_index_is_backfilled(tmp_path):
+    host, session = _input_store(tmp_path)
+    store = host.store
+    try:
+        _retain_input_frame(store, session.sid, _input_frame())
+        _retain_input_frame(store, session.sid, _task_frame())
+        direct = obs.full_task_input(host, session, {'tool_use_id': 'tool-one'})
+        assert store.task_inputs_complete(session.sid, 1)
+        # This is today's Store.event call shape: no parsed-frame indexing. Its database trigger must
+        # invalidate coverage even when that writer does not know the new table exists.
+        _retain_input_frame(store, session.sid, _task_frame(tool='another-tool'))
+        assert not store.task_inputs_complete(session.sid, 1)
+        # Leave partial rows as well: a missing key without coverage is not proof of absence.
+        store.db.execute("DELETE FROM task_inputs WHERE kind='tool'")
+        store.db.commit()
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        assert obs.full_task_input(host, session, {'tool_use_id': 'tool-one'}) == direct
+        assert len(_generation_scans(trace)) == 1
+        trace.clear()
+        assert obs.full_task_input(host, session, {'task_id': 'task-one', 'run_id': 'run-one'}) == (
+            None, 'task has no unique exact task/run to tool-use identity')
+        assert not _generation_scans(trace)
+    finally:
+        store.db.close()
+
+
+def test_missing_index_still_answers_by_original_scan(tmp_path):
+    host, session = _input_store(tmp_path)
+    try:
+        _retain_input_frame(host.store, session.sid, _input_frame())
+        _retain_input_frame(host.store, session.sid, _task_frame())
+        expected = obs.full_task_input(host, session, {'tool_use_id': 'tool-one'})
+        host.store.db.execute('DROP TABLE IF EXISTS task_inputs')
+        assert obs.full_task_input(host, session, {'tool_use_id': 'tool-one'}) == expected
+        assert obs.full_task_input(host, session, {'task_id': 'task-one', 'run_id': 'run-one'}) == expected
+    finally:
+        host.store.db.close()
+
+
+def test_failed_backfill_keeps_outer_native_batch_and_original_answer(tmp_path, monkeypatch):
+    import sqlite3
+    host, session = _input_store(tmp_path)
+    try:
+        cursor = _retain_input_frame(host.store, session.sid, _input_frame())
+        def unavailable(*args):
+            raise sqlite3.OperationalError('index unavailable (fixture)')
+        monkeypatch.setattr(host.store, 'index_task_frame', unavailable, raising=False)
+        with host.store.batch():
+            sibling = host.store.event(session.sid, 1, 'same_read_evidence')
+            source, reason = obs.full_task_input(host, session, {'tool_use_id': 'tool-one'})
+            assert reason is None and source['cursor'] == cursor
+            assert host.store.db.execute("SELECT 1 FROM events WHERE kind='same_read_evidence'").fetchone()
+        assert host.store.db.execute('SELECT 1 FROM events WHERE seq=?', (int(sibling.rsplit(':', 1)[1]),)).fetchone()
+    finally:
+        host.store.db.close()
+
+
+@pytest.mark.parametrize('switch', [False, True], ids=['inventory', 'switch-inventory'])
+def test_observation_inventories_use_read_only_cached_execution_id_map(tmp_path, monkeypatch, switch):
+    host, session, ledger, task, state = fixture(tmp_path, monkeypatch)
+    try:
+        parent_sid = str(uuid.uuid4())
+        parent = {'native_uuid': parent_sid, 'execution_id': 'cc-' + parent_sid, 'generation': 1,
+                  'role': 'Manager', 'state': 'exited', 'owner': 'gone'}
+        host.store.put('sessions', parent_sid, parent)
+        session.record['parent'] = parent['execution_id']
+        # The live overlay must still win over the stored parent, by execution_id rather than native UUID.
+        host.sessions[parent_sid] = SimpleNamespace(record={**parent, 'role': 'conductor'}, sid=parent_sid, generation=1)
+        before = json.dumps(host.store.cached_sessions(), sort_keys=True)
+        monkeypatch.setattr(host.store, 'sessions', lambda: pytest.fail('inventory decoded every session record'))
+        answer = ledger.switch_inventory()['observations'] if switch else ledger.inventory()
+        row = next(r for r in answer if r['owner']['session'] == session.record['execution_id'])
+        assert row['ownership_chain'][1]['session'] == parent['execution_id']
+        assert row['ownership_chain'][1]['role'] == 'conductor'
+        assert json.dumps(host.store.cached_sessions(), sort_keys=True) == before
+    finally:
+        host.store.db.close()

@@ -804,7 +804,8 @@ class NativeSession:
         typ = event.get('type')
         kind = 'native_frame' if typ in KNOWN_TYPES else 'unknown_frame'
         cursor = self.event(kind, {key: event.get(key) for key in
-            ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}, _frame=data, **raw_ref)
+            ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')},
+            _frame=data, _task_frame=event, **raw_ref)
         self.update(last_native_cursor=cursor)
         self.frame_number += 1
         if kind == 'unknown_frame' or unterminated:
@@ -2257,7 +2258,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; resumes/forks refuse tombstones, rechecked after auth yields, and preserve stored prompt/config/cwd. One selected account feeds auth and launch. fork_self_binding admits a Manager base for its own worker fork. Every initialize registers INITIALIZE_HOOKS and starts root_search_hook's witness.,
+    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; resumes/forks refuse tombstones, rechecked after auth yields, and preserve stored prompt/config/cwd. One selected account feeds auth and launch. Fresh generations start complete task-input coverage before stdout. fork_self_binding admits a Manager base for its own worker fork; initialize registers INITIALIZE_HOOKS and root_search_hook's witness.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -2270,7 +2271,9 @@ class Host:
         caller's CC_CONTEXT_BINDING) is a Manager forking itself into a worker from inside its own turn
         (``oc_seat quick --fork-self``; fork_base checks it); the fork carries the Manager's stored agent
         definitions and request environment (build_launch). Tombstones are refused before
-        path probes and again after asynchronous auth, never resurrected by an in-flight resume."""
+        path probes and again after asynchronous auth, never resurrected by an in-flight resume.
+        Each new process generation starts task-input coverage before its first stdout frame; old
+        generations are never swept here."""
         from .launch import build_launch
         from .context import validate_target
         from .accounts import launch_gate, selected_account
@@ -2446,7 +2449,9 @@ class Host:
                     'glob_honours_gitignore': ((spec.get('profile') or {}).get('env') or {}).get(
                         GLOB_IGNORE_ENV) == 'false'}
                 self.store.put('sessions', sid, record)
-                self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
+                with self.store.batch():
+                    self.store.mark_task_inputs_complete(sid, generation)
+                    self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
                 process = await asyncio.create_subprocess_exec(*spec['argv'], cwd=cwd, env=spec['env'],
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, pass_fds=(lock_fd,), start_new_session=True)
