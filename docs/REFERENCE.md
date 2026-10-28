@@ -143,6 +143,33 @@ Running mode cannot be combined with these selectors or detail/modal options. Sc
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
 A named program's compact view ends with its newest implementer telemetry rows (below).
 
+## One program's For-the-human pages
+
+```bash
+bash scripts/oc.sh human "Millions of events: keep"
+bash scripts/oc.sh human "pre-seeded" --modal
+bash scripts/oc.sh human "[ap:5CKYAT]" --no-view
+```
+
+`human` matches a literal, case-insensitive program-name fragment under Manager Sessions, or reads a root by
+AP-ID, UUID or its 8-hex handle. Several matches print every candidate's title, handle and Manager Session,
+then stop without pushing; use a longer fragment or a handle. Name lookup excludes exported archives.
+
+Stdout is one copy-pasteable formal parcel (a `render_spec` for `glimpse.run`, an estate entry, or View's
+**Parcel** box): the same `prog-human` + `fog-dan` slice as **📡 PROGRAMS**, rooted at this program, with full
+slice postfix policy and **modified, oldest first** saved in the parcel. Only human-account notes appear;
+ancestor headings keep their place in the program. Suppression above the root, or on the root itself,
+does not hide those accounts. Nothing creates a named group or changes PROGRAMS.
+
+By default it publishes a named card through the Manager App's existing `POST /api/view/roots` (`visit`).
+On either phone or desktop, open **View → 🕘 Recent roots** and choose the program's **🗣️ For the human** card;
+the phone opens the bodies too. This shares the root immediately, not an automatic switch of an already-open
+document. `--no-view` skips publication. `--modal` additionally uses the boom's existing modal push, with the
+same tags and modified order, in the daemon's connected/default Workflowy tab (`--tab ALIAS_OR_ENDPOINT` picks
+a particular connected tab). Diagnostics go to
+stderr; even if View is unavailable the parcel prints and a requested modal push is still attempted (exit 1
+reports a failed destination; exit 2 means no unique program). Script-only activation: no restart.
+
 ## Manager forks and forklifts
 
 A Manager on **any OpenCode model**, or on Claude Code, forks its own conversation in one call:

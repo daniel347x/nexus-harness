@@ -867,11 +867,11 @@ def _human_lens(handle: str) -> dict:
     return {"kind": "tags", "root_handle": handle, "tags": ["prog-human"]}
 
 
-async def _lens(wf: Workflowy, lens: dict, *, push: bool, tab: str) -> dict:
-    """slice_group.render one lens, chronologically. push=False = a headings-only probe (nothing pushed)."""
-    params: dict[str, Any] = {"lens": lens, "as_markdown": False, **CHRONO}
+async def _lens(wf: Workflowy, lens: dict, *, push: bool, tab: str | None, sort_by: str = "created") -> dict:
+    """Render one lens oldest first; push=False probes headings only, without pushing."""
+    params: dict[str, Any] = {"lens": lens, "as_markdown": False, **CHRONO, "sort_by": sort_by}
     if push:
-        params.update({"push_to_modal": True, "target_tab": tab})
+        params.update({"push_to_modal": True, **({"target_tab": tab} if tab else {})})
     else:
         params["headings_only"] = True
     txt = await wf.call("slice_group", "render", params)
@@ -889,10 +889,12 @@ async def _lens(wf: Workflowy, lens: dict, *, push: bool, tab: str) -> dict:
 #   role=push_modal,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Push the existing Navigator/human/tag slice oldest first (created by default, modified for oc_human), or the whole program in document order; an omitted tab uses the daemon default. Navigator fallback and multi-program unions share the same renderer; single-tag pushes report daemon failures.,
 # ]
-async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: str, mode: str = "navigator") -> str:
-    """One modal push. navigator / human / tags render CHRONOLOGICALLY (created, ascending); `all` stays in
-    document order.
+async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: str | None, mode: str = "navigator", *, sort_by: str = "created") -> str:
+    """One modal push. navigator / human / tags render oldest first (created by default;
+    oc_human requests modified to match PROGRAMS); `all` stays in document order.
+    An omitted tab uses the daemon's connected/default tab; a supplied alias/id stays explicit.
 
     mode='navigator' (default): only the Navigator's human accounts ([ap:SO7YTU]; #prog-navigator ∩ #prog-human).
         Each program is probed first (headings-only, nothing pushed); a program with NO Navigator account yet
@@ -904,20 +906,21 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
         and descend_policy='all' so nested local Docks (Working notes, Implementation, Audit) are entered.
     mode='tags': the tag-family slice (default family `prog`) — the pre-2026-09-21 view.
     """
+    destination = f"tab '{tab}'" if tab else "connected/default tab"
     if mode == "navigator":
         with_nav: list[str] = []
         without: list[str] = []
         for h in handles:
-            probe = await _lens(wf, _nav_lens(h), push=False, tab=tab)
+            probe = await _lens(wf, _nav_lens(h), push=False, tab=tab, sort_by=sort_by)
             (without if probe.get("empty_selection") else with_nav).append(h)
         inputs = [_nav_lens(h) for h in with_nav] + [_human_lens(h) for h in without]
         lens = inputs[0] if len(inputs) == 1 else {"kind": "merge", "operation": "union", "inputs": inputs}
-        await _lens(wf, lens, push=True, tab=tab)
+        await _lens(wf, lens, push=True, tab=tab, sort_by=sort_by)
         if not with_nav:
             who = handles[0] if len(handles) == 1 else f"any of {len(handles)} programs"
             return (f"modal ← ⚠️ NO NAVIGATOR ACCOUNT YET under {who} — showing EVERY human account instead "
-                    f"(#prog-human, chronological) → tab '{tab}'")
-        note = f"modal ← NAVIGATOR accounts under {', '.join(with_nav)} (chronological) → tab '{tab}'"
+                    f"(#prog-human, chronological) → {destination}")
+        note = f"modal ← NAVIGATOR accounts under {', '.join(with_nav)} (chronological) → {destination}"
         if without:
             note += (f"\n        ⚠️ no Navigator account yet under {', '.join(without)} — "
                      f"its human accounts are shown instead")
@@ -930,10 +933,10 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
                 "glimpse", "run",
                 {
                     "root_handle": handles[0], "allow_anchor_dock": True, "descend_policy": "all",
-                    "sort_by": "none", "push_to_modal": True, "target_tab": tab,
+                    "sort_by": "none", "push_to_modal": True, **({"target_tab": tab} if tab else {}),
                 },
             )
-            return f"modal ← EVERYTHING under {handles[0]} (raw GLIMPSE, Docks descended, document order) → tab '{tab}'"
+            return f"modal ← EVERYTHING under {handles[0]} (raw GLIMPSE, Docks descended, document order) → {destination}"
         lens = {
             "kind": "merge",
             "operation": "union",
@@ -941,29 +944,35 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
         }
         await wf.call(
             "slice_group", "render",
-            {"lens": lens, "sort_by": "none", "push_to_modal": True, "target_tab": tab},
+            {"lens": lens, "sort_by": "none", "push_to_modal": True, **({"target_tab": tab} if tab else {})},
         )
         shown = ", ".join(handles)
-        return f"modal ← EVERYTHING under {len(handles)} programs (subtree union, document order) → tab '{tab}' [{shown}]"
+        return f"modal ← EVERYTHING under {len(handles)} programs (subtree union, document order) → {destination} [{shown}]"
     label = "HUMAN VIEW" if mode == "human" else "tags"
     if len(handles) == 1:
-        await wf.call(
+        reply = await wf.call(
             "lightning_rod", "render_tags",
             {
                 "root_handle": handles[0], "tags": tags, "postfix_policy": "slice",
-                **CHRONO,
-                "push_to_modal": True, "target_tab": tab,
+                **CHRONO, "sort_by": sort_by,
+                "push_to_modal": True, **({"target_tab": tab} if tab else {}),
             },
         )
-        return f"modal ← {label} {tags} under {handles[0]} (chronological) → tab '{tab}'"
+        try:
+            result = json.loads(reply)
+        except json.JSONDecodeError:
+            result = {}
+        if isinstance(result, dict) and (result.get("success") is False or result.get("error")):
+            raise RuntimeError(json.dumps(result.get("error") or result))
+        return f"modal ← {label} {tags} under {handles[0]} (chronological) → {destination}"
     lens = {
         "kind": "merge",
         "operation": "union",
         "inputs": [{"kind": "tags", "root_handle": h, "tags": tags} for h in handles],
     }
-    await _lens(wf, lens, push=True, tab=tab)
+    await _lens(wf, lens, push=True, tab=tab, sort_by=sort_by)
     shown = ", ".join(handles)
-    return f"modal ← {label} union {tags} under {len(handles)} programs (chronological) → tab '{tab}' [{shown}]"
+    return f"modal ← {label} union {tags} under {len(handles)} programs (chronological) → {destination} [{shown}]"
 
 
 # @beacon[
