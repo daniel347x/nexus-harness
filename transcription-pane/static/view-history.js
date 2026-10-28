@@ -65,6 +65,7 @@ const opcViewHistory = (() => {
       if (comment) { if (line.includes('-->')) comment = false; continue; }
       if (line.startsWith('<!--')) { comment = !line.includes('-->'); continue; }
       if (!line || /^(?:↩|```|~~~|[-*_]{3,}\s*$)/.test(line)) continue;
+      if (/^#{1,6}\s+(?:Task|Purpose|Result|Overview|Description|Contents|Summary|Context|Background|Introduction)\s*$/i.test(line)) continue;
       return middle(line.replace(/^#{1,6}\s+/, '').replace(/^>\s?/, ''), DESC_MAX);
     }
     return '';

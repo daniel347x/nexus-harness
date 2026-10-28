@@ -186,7 +186,7 @@ class StoreTests(unittest.TestCase):
 
         def metadata(kind, handle):
             calls.append((kind, handle))
-            return 'Real root ' + 'x' * 2200 + ' trailing #tag', '\n↩ moved from here\n---\n## Description first\nLater'
+            return 'Real root ' + 'x' * 2200 + ' trailing #tag', '\n↩ moved from here\n---\n## Task\n\n## Description first\nLater'
 
         reply = self.store.describe(change('describe', keys=['node:ap:ROOT01']), metadata)
         root = reply['roots'][0]['root']

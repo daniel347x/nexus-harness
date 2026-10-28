@@ -1288,7 +1288,7 @@ test('root metadata: a broad render omitting its root note never erases a picker
   p.pick('dock',0);await flush();
   assert.equal(p.api.history().root().description,'The Dock description');
   p.setReply(body=>({status:200,body:{markdown:'# Dock Alpha\n\nChild body',request:body,rows:[{uuid:'child',name:'Dock Alpha'}],render_spec:{kind:'raw_root',root_uuid:'root',focus:{uuid:'child'}}}}));
-  p.el('g-row-list').children[1].click();await flush();
+  tapRow(p,1);await flush();
   assert.equal(p.api.history().root().name,'Project Dock');assert.equal(p.api.history().root().description,'The Dock description');
   assert.equal(roots.log.filter(x=>x.op==='describe').length,0);
 });

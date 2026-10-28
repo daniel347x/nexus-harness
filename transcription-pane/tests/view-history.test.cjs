@@ -79,6 +79,7 @@ test('names have a long 512-character middle ellipsis, preserving both ends and 
 test('description is the first meaningful note line, not provenance/fences/dividers or another rendered node',()=>{
   assert.equal(H.descriptionLine('\n↩ moved from somewhere\n<!-- hidden -->\n---\n## A useful description\nLater'),'A useful description');
   assert.equal(H.descriptionLine('<!--\nhidden\n-->\n> About this root'),'About this root');
+  assert.equal(H.descriptionLine('## Task\n\nBuild useful root names'),'Build useful root names');
   const held={markdown:'# Root name\n\nRoot description\n\n## Child name\n\nChild description',rows:[{name:'Root name'},{name:'Child name'}]};
   assert.equal(H.descriptionFrom(held),'Root description');
   held.markdown='# Root name\n\n## Child name\n\nChild description';assert.equal(H.descriptionFrom(held),'');

@@ -58,6 +58,8 @@ def _description(note):
             continue
         if not line or re.match(r'^(?:↩|```|~~~|[-*_]{3,}\s*$)', line):
             continue
+        if re.fullmatch(r'#{1,6}\s+(?:Task|Purpose|Result|Overview|Description|Contents|Summary|Context|Background|Introduction)\s*', line, re.I):
+            continue
         return _middle(re.sub(r'^>\s?', '', re.sub(r'^#{1,6}\s+', '', line)), DESCRIPTION_MAX)
     return ''
 
