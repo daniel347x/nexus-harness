@@ -1028,7 +1028,7 @@
     }
     // Copy the text already drawn, including late-arriving times and each telemetry line, not another read.
     function sessionSummary(id,line,meta,tele) {
-      const parts=(node,omit)=>[...(node?.children || [])].filter(n=>n.className!==omit).map(n=>n.textContent).join(' ').replace(/\s+/g,' ').trim();
+      const parts=(node,omit)=>[...(node?.children || [])].filter(n=>n.className!==omit && n.className!=='session-kids').map(n=>n.textContent).join(' ').replace(/\s+/g,' ').trim();
       return [id+' '+parts(line,'session-star'),parts(meta,'session-child-controls'),...[...(tele?.children || [])].map(n=>n.textContent)].filter(Boolean).join('\n');
     }
     function copyText(node,value) {
@@ -2102,13 +2102,22 @@
       if(!sidebarOnly || !entry || !state.teleOpen.has(sid))return null;
       return element('div',teleText(entry,entry.segments.at(-1)?.live===true || busy),'tele-detail');
     }
+    // A tree row's yellow ▸ children/descendants at the right end of its name line, just left of its controls: display only
+    // (the row click opens them), left out of ⧉'s copy; a row with nothing under it shows none.
+    function kidsMark(it) {
+      if(!it?.children.length)return null;
+      const all=subtree(it).length-1,mark=element('span',undefined,'session-kids');
+      mark.append(element('span','▸','kids-arrow'),element('span',it.children.length+'/'+all,'kids-count'));
+      mark.title=it.children.length+' session'+(it.children.length===1?'':'s')+' directly under it · '+all+' in all beneath it';mark.setAttribute('aria-label',mark.title);
+      return mark;
+    }
     // @beacon[
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode desktop row toggles its immediate children; the always-visible conversation icon alone opens the viewer and validates Manager Send selection. Copy includes the displayed name/status/times/telemetry; glance and phone tree/glance/Read behavior stay separate.,
+    //   comment=OpenCode desktop row toggles its immediate children; the always-visible conversation icon alone opens the viewer and validates Manager Send selection. A tree row shows its yellow ▸ children/descendants. Copy includes the displayed name/status/times/telemetry; glance and phone tree/glance/Read behavior stay separate.,
     // ]
-    function ocItem(it,crumb=null,treeHidden=false,tap=null) {
+    function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',entry.own==='busy');item.classList.toggle('glancing',open);
       const button=element('button',undefined,'session-open');button.type='button';button.dataset.anchor=it.key;
@@ -2173,7 +2182,7 @@
       }
       actions.append(glanceChip());item.append(actions);
       const links=waitLinks(waits);if(links)item.append(links);
-      const star=starButton('session:opencode:'+r.id);if(star)line.append(star);
+      const star=starButton('session:opencode:'+r.id);if(star)line.append(star);if(under)line.append(under);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
       if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
       return item;
@@ -2365,7 +2374,7 @@
         g.entries.some(e=>activityOf(e.key).any) || (g.programs || []).some(p=>activityOf(p.key).any)).map(g=>g.key));
       // freestanding: a node outside any program (no program row above it names its Manager Session).
       // tap: {open,toggle} of the launch tree under this row, shared by desktop clicks and phone taps.
-      function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest,tap=null}={}) {
+      function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest,tap=null,under=null}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key);
         const nativeKids=isWatched && state.childLoaded?state.children:[...(cached?.rows || []),...kids];
@@ -2428,7 +2437,7 @@
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;
         if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
-        const star=starButton(starKey(row));if(star)line.append(star);
+        const star=starButton(starKey(row));if(star)line.append(star);if(under)line.append(under);
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         const actions=element('span',undefined,'session-actions');
@@ -2502,7 +2511,8 @@
             toggle.setAttribute('aria-expanded',String(open));pressable(toggle,tap.toggle);box.append(toggle);
           }
         }
-        box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open,tap}):(shown++,ocItem(it,null,!!kids.length && !open,tap)));
+        const mark=kidsMark(it);
+        box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open,tap,under:mark}):(shown++,ocItem(it,null,!!kids.length && !open,tap,mark)));
         if(open){const sub=element('div',undefined,'tree-children');for(const kid of kids)sub.append(treeNode(kid,entry));box.append(sub);}
         return box;
       }

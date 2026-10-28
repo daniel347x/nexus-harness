@@ -90,6 +90,13 @@
        check('copy does not browse or fold '+name,f.api.state.session===before&&itemOf(name).querySelector('.session-open').getAttribute('aria-expanded')===expanded);
      }
      check('OpenCode summary keeps model/level, outcome and cost',copies.at(-1).includes('gpt-fixture#xhigh')&&copies.at(-1).includes('succeeded')&&copies.at(-1).includes('$0.125'));
+     // The yellow ▸ children/descendants: last on line 1, just left of the row's controls; display only, never in the copy.
+     const kMark=ocParent().querySelector('.session-name > .session-kids'),kRect=kMark?.getBoundingClientRect(),kRail=ocParent().querySelector('.session-actions').getBoundingClientRect();
+     const kArrow=kMark&&f.w.getComputedStyle(kMark.querySelector('.kids-arrow')).color,kLine=ocParent().querySelector('.session-name').getBoundingClientRect();
+     check('a row with children shows ▸ children/descendants at the right of its name line, just left of its controls · '+JSON.stringify([kMark?.textContent,kRect?.right,kRail.left,kArrow]),
+       kMark?.textContent==='▸1/1'&&kRect.right<=kRail.left+1&&kRail.left-kRect.right<24&&kRect.top>=kLine.top-1&&kRect.bottom<=kLine.bottom+1&&kArrow==='rgb(209, 173, 85)'&&
+       f.w.getComputedStyle(kMark).pointerEvents==='none'&&!kMark.closest('[role=button]:not(.session-open)')&&kMark.getAttribute('title')==='1 session directly under it · 1 in all beneath it');
+     check('a childless row shows no children marker, and copy leaves the marker out',!itemOf(f.rows.worker.title).querySelector('.session-kids')&&copies.length>0&&!copies.some(c=>c.includes('▸1/1')));
      check('desktop keeps refresh/collapse, removes expand-everything and points section headers',!!el('sessions-refresh')&&!!el('sessions-collapse')&&!el('sessions-expand')&&[...f.d.querySelectorAll('#sessions-list > .session-group > h3')].every(h=>f.w.getComputedStyle(h).cursor==='pointer'));
      f.api.state.tele.clear();f.api.inventory();
      const currentManagers=[...el('sessions-pinned').querySelectorAll('.session-item')];

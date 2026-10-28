@@ -2265,6 +2265,26 @@ test('demo: ◉ is fresh on every click (a newer Conductor holding the active wo
   assert.equal(sidebarItems(f).length,0);find(programOf(f,core),'program-head')[0].onclick();
   assert.equal(sidebarItems(f).length,2,'both Conductors, closed');assert.equal(treeOf(f,lead2),undefined);assert.equal(treeOf(f,lead1),undefined);
 });
+test('demo: a tree row with sessions under it shows a yellow ▸ children/descendants (display only, last on its name line); a childless row shows none',async()=>{
+  const core='DEMO02',c=cond(820,core,1,quietLive);
+  const leads=[1,2].map(n=>seat(820+n,{program:core,kind:'seat',seatRole:'lead',conductorN:1,title:'lead '+n},{...quietLive,displayRole:'lead-seat'}));
+  const helpers=[1,2,3].map(n=>seat(830+n,{program:core,kind:'helper',parentSeat:leads[0].executionId,title:'helper '+n},{...quietLive,displayRole:'helper'}));
+  helpers[1].liveState={primary_turn_open:true};
+  const oc=ocRow('demo02oc',{program:core,kind:'helper',parentSeat:helpers[0].executionId,title:'OC helper under helper 1'});
+  const ocChild=ocRow('demo02kid',{program:core,kind:'helper',parentSeat:oc.id,title:'OC helper under the OC helper'});
+  const f=fixture(sessionsOf(c,...leads,...helpers),{opencode:()=>ocEnv([oc,ocChild])});await f.api.list();await f.api.ocList();
+  const own=row=>treeOf(f,row)?.children.find(n=>n.className==='session-item'),mark=row=>find(own(row),'session-kids')[0];
+  assert.equal(mark(c)?.textContent,'▸2/7');assert.equal(mark(leads[0]).textContent,'▸3/5');assert.equal(mark(helpers[0]).textContent,'▸1/2');
+  assert.equal(mark(leads[1]),undefined,'a childless row shows nothing');assert.equal(mark(helpers[2]),undefined);
+  assert.equal(mark(c).title,'2 sessions directly under it · 7 in all beneath it');assert.ok(!mark(c).getAttribute('role'),'a display widget, not a button');
+  assert.equal(mark(c).onclick,undefined);assert.equal(find(mark(c),'kids-arrow')[0].textContent,'▸');
+  assert.equal(find(own(c),'session-name')[0].children.at(-1),mark(c),'last on the name line, beside the row controls');
+  const ocItemNode=find(f.el('sessions-list'),'oc-item').find(n=>n.textContent.includes('OC helper under helper 1'));
+  assert.equal(find(ocItemNode,'session-kids')[0]?.textContent,'▸1/1','OpenCode rows carry it too');
+  // Closed, the row keeps its count; its click (not the marker) opens it.
+  find(own(c),'session-open')[0].onclick();assert.equal(f.api.state.lineageOpen.get('s:'+c.executionId),false);assert.equal(mark(c).textContent,'▸2/7');
+  assert.equal(find(f.el('sessions-list'),'program-head')[0].children.some(n=>find(n,'session-kids').length),false,'program headings keep their own count');
+});
 test('T3.4: a quiet Conductor containing the selected session or its selected native child never folds',async()=>{
   const core='U3SELE',{rows,conductors,leads}=threeBranches(core,470),f=fixture(sessionsOf(...rows));
   f.api.state.lineageOpen.set('p:'+core,true);await f.api.list();assert.equal(find(programOf(f,core),'conductor-fold').length,1);

@@ -65,6 +65,8 @@
      point above the shared micro size, a little brighter, and its action band one fixed target per control. */
   --row-gutter:var(--tree-gutter); --side-meta-fs:calc(var(--fs-micro) + 1pt); --side-meta-color:#aeb6c3;
   --row-open-pad:4px; --row-action-w:30px; --row-action-fs:19px;
+  /* a tree row's ▸ children/descendants at the right of its name line: a muted yellow arrow, quiet numbers */
+  --kids-arrow:#d1ad55; --kids-text:#a3aab6; --kids-fs:10.5px;
   /* top-level sections only: distinct from the white-to-grey age scale and yellow activity */
   --section-heading-color:#a9b8ff; --section-heading-fs:15px; --section-heading-toggle-fs:12px;
   --stub-text:#a39670;
@@ -252,6 +254,11 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 /* line 1 of each row: the role word, then the name on one line (ellipsis; the whole name is on hover) */
 .session-item .session-name { display:flex; align-items:baseline; gap:0 .35em; min-width:0; white-space:nowrap; }
 .session-item .session-name > .name-text { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+/* ▸ children/descendants (sessions.js kidsMark): display only, last on the name line (after the busy spinner and live dot),
+   pushed to its right end beside the row's controls; a click on it is the row's own click. */
+.session-name > .session-kids { order:2; flex:none; align-self:center; margin-left:auto; padding-left:8px; font-size:var(--kids-fs); font-weight:500; line-height:1;
+  color:var(--kids-text); font-variant-numeric:tabular-nums; white-space:nowrap; pointer-events:none; }
+.session-kids > .kids-arrow { margin-right:3px; color:var(--kids-arrow); font-size:11px; }
 .role-word { flex:none; font-weight:650; color:var(--badge-other); }
 .role-word[data-role=manager] { color:var(--badge-manager); } .role-word[data-role=conductor] { color:var(--badge-conductor); }
 .role-word[data-role=quick-worker] { color:var(--badge-quick); } .role-word[data-role=helper] { color:var(--badge-helper); }
