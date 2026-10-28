@@ -3960,7 +3960,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMaximize,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view, its keyboard shell back at home when the text box still has the keyboard. The maximized text box scrolls as a panel (a runway below its buttons) and has a thumb margin beside the editor: a drag there scrolls, a tap blurs the editor (the escape from the iPad's floating keyboard bar). 'glimpse' (no button) is View's frame over the whole screen, edge to edge, while its image lightbox is open (opcViewImmersive); 'view' (View's own maximize button, inside its frame) is the same frame over the whole screen on View's own background, the top bar and tabs away until View restores (opcViewMaximized).,
+  //   comment=Independent text box/chat/programs maximize toggles reuse mounted DOM over the visual viewport, restoring the combined view and keyboard shell without moving the reader. View's immersive/maximized hooks and Programs' card-sheet hook lend their frames the whole screen; the card hook restores only a maximize it owns. The maximized text box retains its scroll runway and thumb margin.,
   // ]
   function setMaximized(kind) {
     const previous=state.maximized;
@@ -3997,6 +3997,21 @@ const phoneManager = (() => {
     if (on) { if (state.view === 'glimpse' && !state.maximized) setMaximized('view'); }
     else if (state.maximized === 'view') setMaximized(null);
     return state.maximized === 'view';
+  }
+  // Programs' own 📇 sheet, not View: lend the frame the full viewport and restore only our own maximize.
+  let cardsMaximized=false;
+  function phoneProgramCards(on) {
+    if(on) {
+      if(state.view!=='programs')return false;
+      if(!document.body.classList.contains('m-program-cards'))cardsMaximized=!state.maximized;
+      if(!state.maximized)setMaximized('programs');
+      document.body.classList.add('m-program-cards');
+    } else {
+      document.body.classList.remove('m-program-cards');
+      if(cardsMaximized && state.maximized==='programs')setMaximized(null);
+      cardsMaximized=false;
+    }
+    return document.body.classList.contains('m-program-cards');
   }
   // @beacon[
   //   id=opc-pane@phonePaste,
@@ -4168,7 +4183,7 @@ const phoneManager = (() => {
     paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
-    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,state,
+    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
     rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};
 })();
@@ -4183,5 +4198,6 @@ globalThis.opcShowTurn=turn=>phoneManager.showTurn(turn);
 // View's image lightbox (its frame): the whole screen while it is open; View maximized by its own button, the same.
 globalThis.opcViewImmersive=on=>phoneManager.viewImmersive(!!on);
 globalThis.opcViewMaximized=on=>phoneManager.viewMaximized(!!on);
+globalThis.opcProgramCards=on=>phoneManager.programCards(!!on);
 
 phoneManager.start();

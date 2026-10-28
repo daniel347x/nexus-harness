@@ -385,6 +385,10 @@ textarea[readonly] { background: #181e2a; }
 
 /* Programs: the desktop sidebar page, read-only, in a frame of its own */
 #m-programs-frame { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #151820; }
+/* Programs' card sheet fills the screen, not merely the space below the Programs heading. */
+body.m-program-cards #m-programs.m-maximized-panel { padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); gap:0; }
+body.m-program-cards #m-programs > .m-bar { display:none; }
+body.m-program-cards #m-programs-frame { border:0; border-radius:0; }
 /* View: the View page (glimpse.html) in a frame of its own; it scrolls its document inside itself */
 #m-glimpse-frame { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #151922; }
 

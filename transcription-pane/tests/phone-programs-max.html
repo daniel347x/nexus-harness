@@ -133,8 +133,17 @@
 
     el('programs-max').click();await sleep(200);
     check('restored, Programs is the ordinary view again and the family stays folded',api.state.maximized===null&&shown(el('top'))&&!el('programs').hidden&&thin()&&!shown(box()));
+    const draft=el('draft').value,viewBefore=api.state.view;
+    w.opcProgramCards(true);await sleep(100);
+    const cardFrame=rect(programsFrame),cardPanel=rect(el('programs'));
+    check('📇 lends Programs the entire visible screen, no Programs heading or frame border',api.state.maximized==='programs'&&d.body.classList.contains('m-program-cards')&&
+      Math.abs(cardFrame.top-cardPanel.top)<1&&Math.abs(cardFrame.height-cardPanel.height)<1&&Math.abs(cardFrame.width-cardPanel.width)<1&&api.state.view===viewBefore&&el('draft').value===draft);
+    w.opcProgramCards(false);await sleep(100);
+    check('closing 📇 restores only the maximize it started',api.state.maximized===null&&!d.body.classList.contains('m-program-cards')&&shown(el('top')));
     el('programs-max').click();await sleep(200);
     check('maximized again: still folded, the list '+Math.round(share()*100)+'% of the frame',api.state.maximized==='programs'&&thin()&&!shown(box())&&list().clientHeight===folded);
+    w.opcProgramCards(true);w.opcProgramCards(false);await sleep(100);
+    check('a pre-maximized Programs pane stays maximized after 📇 closes',api.state.maximized==='programs'&&!d.body.classList.contains('m-program-cards'));
 
     fx.viewport={top:60,less:180};w.__syncViewport();await sleep(250);
     const panned=rect(el('programs'));

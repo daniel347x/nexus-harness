@@ -101,3 +101,22 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 #glance-large .glance-foot button.link { padding: 6px 4px; font-size: 15px; color: #c9e0ff; }
 #glance-large .glance-read { font-size: 15px; line-height: 32px; padding: 0 14px; color: #d6e6ff; border-color: #7d9fd6; }
 #glance-large .glance-error { color: #ffd0d0; }
+
+/* 📇 uses the same renderer; /m lends its entire screen while this sheet is open. */
+.phone-programs .program-title > .program-card-open { min-width:30px; min-height:28px; font-size:18px; line-height:28px; }
+.phone-programs .program-cards-open { min-height:28px; font-size:13px; }
+.phone-programs .program-cards-overlay { padding:0; background:#151922; }
+.phone-programs .program-cards-panel { width:100%; height:100%; max-height:none; border:0; border-radius:0; box-shadow:none; }
+.phone-programs .program-cards-top { padding:8px 10px; gap:6px 10px; }
+.phone-programs .program-cards-title { font-size:17px; }
+.phone-programs .program-cards-counts { font-size:13px; }
+.phone-programs .program-cards-body { padding:10px 10px 80px; }
+.phone-programs .program-cards-grid { grid-template-columns:minmax(0,1fr); }
+.phone-programs .program-card-text { font-size:16px; line-height:1.45; }
+.phone-programs .program-card-name { font-size:16px; }
+.phone-programs .program-card-part > h3 { font-size:14px; }
+.phone-programs :is(.program-card-status,.program-card-stamp,.program-card-source,.program-cards-asof) { font-size:12.5px; }
+.phone-programs .program-card.collapsed .program-card-name { font-size:14px; }
+.phone-programs :is(.program-card-actions,.program-cards-top,.program-card-undo) button { min-width:48px; min-height:44px; font-size:15px; }
+.phone-programs .program-card.collapsed .program-card-actions button { min-width:48px; min-height:44px; font-size:14px; }
+.phone-programs .program-card-undo { bottom:max(10px,env(safe-area-inset-bottom)); }

@@ -89,6 +89,10 @@
 :root[data-glare="on"] :is(.glance-msg, .glance-call) { border-left-width: 3px; }
 :root[data-glare="on"] .glance-call-name { font-size: 14.5px; }
 :root[data-glare="on"] .glance-call-preview { font-size: 13px; color: #f1f4f9; }
+/* Program-card sheets: grey stamps stay readable, group-coloured stars keep their meaning. */
+:root[data-glare="on"] .phone-programs :is(.program-card-status,.program-card-stamp,.program-card-source,.program-cards-asof,.program-cards-counts) { color:#e3e8ef; font-size:14px; }
+:root[data-glare="on"] .phone-programs .program-card-text { color:#fff; font-size:17px; }
+:root[data-glare="on"] .phone-programs .session-star[data-card-group=unjudged] { color:#e3e8ef; }
 
 /* Shared diff reader: all dim text / gutters / comments and its 14px type scale. */
 :root[data-glare="on"] .opc-diff { --diff-fg: #fff; --diff-dim: #eef3fb; --diff-comment: #e1e9f5; --diff-border: #8796ad; --diff-green: #c0ffd0; --diff-red: #ffd0d0; font-size: 15px; }

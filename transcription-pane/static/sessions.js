@@ -78,6 +78,7 @@
       resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
+      cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
@@ -804,11 +805,19 @@
       if(role(row)==='subagent')return /^[A-Za-z0-9_-]+$/.test(row.agentId || '')?'session:claude:cc-'+uuid+'/agent-'+row.agentId:null;
       return 'session:claude:cc-'+uuid;
     }
+    // @beacon[
+    //   id=opc-pane@starButton,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The existing durable ★ control, coloured for program stars by the server's shared card group only: red needs you, green forgettable, grey unjudged, ordinary gold running. Session stars and the toggle's persistence/placement stay unchanged.,
+    // ]
     function starButton(key,program=false) {
       if(!key || state.starsAvailable!==true)return null;
       const on=Object.hasOwn(state.stars,key),button=element('span',on?'★':'☆','session-star');
       button.classList.toggle('starred',on);button.dataset.star=key;
+      const card=program && state.cards.byCore.get(key.slice(8));if(on && card)button.dataset.cardGroup=card.group;
       button.title=(on?'Unstar':'Star')+' this '+(program?'program · shown in Favorite programs when not running':'session')+' · a star keeps its whole unit in the live list';
+      if(on && card)button.title+='\n'+CARD_GROUP_NAMES[card.group]+' · '+card.reason;
       button.setAttribute('aria-label',(on?'Unstar':'Star')+' '+(program?'program':'session'));button.setAttribute('aria-pressed',String(on));
       pressable(button,()=>void toggleStar(key));return button;
     }
@@ -845,7 +854,171 @@
           message('sessions-status','Star was not saved: '+e.message,true);}
       }
       if(state.starQueues.get(key)===write)state.starQueues.delete(key);
-      inventory();
+      inventory();void loadProgramCards();
+    }
+    const CARD_GROUP_NAMES={needs_you:'Needs you',running:'Running',forgettable:'Finished and forgettable',unjudged:'Not yet judged'};
+    // Every periodic card read is local-only; a fresh Workflowy read exists only in openProgramCards(core).
+    async function loadProgramCards() {
+      const cards=state.cards;if(cards.busy || cards.available===false)return;
+      cards.busy=true;const revision=state.starRevision;
+      try {
+        const data=await json('/api/program-cards',{},Infinity);
+        if(data?.schemaVersion!==1 || !Array.isArray(data.groups))throw Error('invalid cards schema');
+        cards.available=true;
+        if(revision!==state.starRevision || state.starQueues.size)return;
+        cards.data=data;cards.cores=new Set(data.card_cores || []);
+        for(const group of data.groups)for(const program of group.programs)cards.byCore.set(program.core,program);
+        // A single open card may not be a favorite, but follows the same ten-second LOCAL cycle.
+        if(cards.popup?.core) {
+          const core=cards.popup.core,one=await json('/api/program-cards?core='+encodeURIComponent(core),{},Infinity);
+          if(revision===state.starRevision && one.program?.core===core)cards.byCore.set(core,one.program);
+        }
+        paintProgramCards();inventory();
+      } catch(e) {if(e.code===404)cards.available=false;/* retain every last usable card on failure */}
+      finally {cards.busy=false;}
+    }
+    function cardButton(label,cls,action) {
+      const button=element('button',label,cls);button.type='button';pressable(button,action);return button;
+    }
+    function closeProgramCards() {
+      const popup=state.cards.popup;if(!popup)return;
+      clearTimeout(popup.timer);state.cards.popup=null;$('program-cards-overlay')?.remove();
+      doc.removeEventListener?.('keydown',programCardsKey,true);
+      if(sidebarOnly)try{view.parent?.opcProgramCards?.(false);}catch(_){}
+      if(popup.opener?.isConnected)popup.opener.focus?.({preventScroll:true});
+    }
+    function programCardsKey(event) {if(event.key==='Escape' && state.cards.popup){event.preventDefault?.();event.stopPropagation?.();closeProgramCards();}}
+    // @beacon[
+    //   id=opc-pane@openProgramCards,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Instant local Purpose/Result/Owed cards outside the rebuilding sidebar: one card or every favorite in the server's four groups, never View or a conversation switch. Desktop pop-over closes outside/Esc; phone asks /m for the whole-screen sheet. Only a single open starts a fail-soft fresh heal; the existing list cycle refreshes local text while touch/scroll anchors preserve reading.,
+    // ]
+    function openProgramCards(core=null) {
+      closeProgramCards();
+      const popup={core,expanded:new Set(),shown:null,touch:false,scrolled:0,timer:null,opener:doc.activeElement};state.cards.popup=popup;
+      if(sidebarOnly)try{view.parent?.opcProgramCards?.(true);}catch(_){}
+      const overlay=element('div',undefined,'program-cards-overlay');overlay.id='program-cards-overlay';
+      const panel=element('section',undefined,'program-cards-panel'),top=element('header',undefined,'program-cards-top'),body=element('div',undefined,'program-cards-body');
+      panel.setAttribute('role','dialog');panel.setAttribute('aria-modal','true');panel.setAttribute('aria-label',core?'Program card':'Favorite program cards');
+      overlay.append(panel);panel.append(top,body);doc.body.append(overlay);
+      overlay.onclick=event=>{if(event.target===overlay)closeProgramCards();};
+      const settle=()=>{popup.touch=false;popup.scrolled=Date.now();clearTimeout(popup.timer);popup.timer=setTimeout(()=>paintProgramCards(),220);};
+      overlay.addEventListener('pointerdown',event=>{if(event.pointerType==='touch')popup.touch=true;},true);
+      overlay.addEventListener('touchstart',()=>{popup.touch=true;},{passive:true});
+      for(const event of ['pointerup','pointercancel','touchend','touchcancel'])overlay.addEventListener(event,settle,{passive:true});
+      body.addEventListener('scroll',()=>{popup.scrolled=Date.now();clearTimeout(popup.timer);popup.timer=setTimeout(()=>paintProgramCards(),220);},{passive:true});
+      doc.addEventListener?.('keydown',programCardsKey,true);paintProgramCards(true);
+      if(core) {
+        // Paint the already-read favorite synchronously, or fetch just this unstarred card locally first.
+        void (async()=>{
+          try {
+            const local=await json('/api/program-cards?core='+encodeURIComponent(core),{},Infinity);
+            if(state.cards.popup!==popup)return;
+            if(local.program)state.cards.byCore.set(core,local.program);paintProgramCards();
+            const fresh=await json('/api/program-cards?core='+encodeURIComponent(core)+'&fresh=1',{},Infinity);
+            if(state.cards.popup!==popup)return;
+            if(fresh.program)state.cards.byCore.set(core,fresh.program);paintProgramCards();
+          } catch(_) {/* local card and its Workflowy timestamp stay visible */}
+        })();
+      } else if(!state.cards.data)void loadProgramCards();
+    }
+    function paintProgramCards(force=false) {
+      const cards=state.cards,popup=cards.popup,overlay=$('program-cards-overlay');if(!popup || !overlay)return;
+      const selection=view?.getSelection?.(),selecting=selection && !selection.isCollapsed && overlay.contains(selection.anchorNode);
+      if(!force && (popup.touch || Date.now()-popup.scrolled<200 || selecting)) {
+        clearTimeout(popup.timer);popup.timer=setTimeout(()=>paintProgramCards(),250);return;
+      }
+      const groups=popup.core?[{key:'single',programs:[cards.byCore.get(popup.core)].filter(Boolean)}]:cards.data?.groups || [];
+      const shown=JSON.stringify([groups,[...popup.expanded],[...cards.pending]]);
+      const body=overlay.querySelector('.program-cards-body'),top=overlay.querySelector('.program-cards-top');
+      if(shown===popup.shown){const stamp=top.querySelector('.program-cards-asof');if(stamp)stamp.textContent='as of '+(clock(cards.data?.as_of) || 'now');return;}popup.shown=shown;
+      const oldTop=body.scrollTop,edge=body.getBoundingClientRect().top;
+      const anchor=[...body.querySelectorAll('.program-card')].find(n=>n.getBoundingClientRect().bottom>edge);
+      const reading=anchor?{core:anchor.dataset.core,offset:anchor.getBoundingClientRect().top-edge}:null;
+      const focused=doc.activeElement?.closest?.('[data-card-action]');
+      const focus=focused && overlay.contains(focused)?[focused.dataset.core,focused.dataset.cardAction]:null;
+      const title=element('strong',popup.core?'📇 Program card':'📇 Cards · Favorite programs','program-cards-title');
+      const close=cardButton('✕','program-cards-close',closeProgramCards);close.setAttribute('aria-label','Close program cards');
+      top.replaceChildren(title,close);
+      if(!popup.core) {
+        top.append(element('div',groups.map(g=>CARD_GROUP_NAMES[g.key]+' '+g.programs.length).join(' · '),'program-cards-counts'));
+        // Capture the rendered cores, NOT a group to be re-evaluated when the request arrives.
+        const cores=(groups.find(g=>g.key==='forgettable')?.programs || []).map(p=>p.core);
+        if(cores.length){const clear=cardButton('Clear all '+cores.length+' forgettable','program-cards-clear-all',()=>void changeProgramCards('clear',cores));
+          clear.disabled=cores.some(core=>cards.pending.has(core));top.append(clear);}
+      }
+      top.append(element('span','as of '+(clock(cards.data?.as_of) || 'now'),'program-cards-asof'));
+      const fragment=doc.createDocumentFragment();
+      for(const group of groups) {
+        if(!group.programs.length)continue;
+        const section=element('section',undefined,'program-cards-group');section.dataset.group=group.key;
+        if(group.key!=='single')section.append(element('h2',CARD_GROUP_NAMES[group.key]+' · '+group.programs.length));
+        const grid=element('div',undefined,'program-cards-grid');
+        for(const program of group.programs) {
+          const collapsed=!popup.core && ['forgettable','unjudged'].includes(group.key) && !popup.expanded.has(program.core);
+          const card=element('article',undefined,'program-card');card.dataset.core=program.core;card.dataset.group=program.group;card.classList.toggle('collapsed',collapsed);
+          const head=element('div',undefined,'program-card-head');
+          const name=cardButton((collapsed?'▸ ':'')+program.title,'program-card-name',()=>{if(popup.expanded.has(program.core))popup.expanded.delete(program.core);else popup.expanded.add(program.core);paintProgramCards(true);});
+          name.setAttribute('aria-expanded',String(!collapsed));name.title=program.root;head.append(name);card.append(head);
+          card.append(element('div',CARD_GROUP_NAMES[program.group]+' · '+program.reason,'program-card-status'));
+          const content=element('div',undefined,'program-card-content');
+          const part=(label,value,caption)=>{const block=element('section',undefined,'program-card-part');block.append(element('h3',label));
+            if(caption)block.append(element('div',caption,'program-card-stamp'));block.append(element('div',value,'program-card-text'));content.append(block);};
+          const stamp=p=>p?[clock(p.at),p.by,p.rev?'rev '+p.rev:null].filter(Boolean).join(' · '):'';
+          part('Purpose',program.purpose?.text || 'No card yet',stamp(program.purpose));
+          if(popup.core || group.key!=='running') {
+            part('Result',program.result?.text || 'No result yet',stamp(program.result));
+            part('Owed',program.owed ? program.owed.items.join('\n') || 'none':'Not yet recorded',stamp(program.owed));
+          } else content.append(element('div','No current result yet','program-card-stamp'));
+          content.append(element('div','from Workflowy, '+(clock(program.from_workflowy_at) || 'time not recorded'),'program-card-source'));card.append(content);
+          const actions=element('div',undefined,'program-card-actions');
+          for(const [action,label] of [['keep',program.mark==='keep'?'Kept ✓':'Keep'],['clear','Clear']]) {
+            const button=cardButton(label,'program-card-'+action,()=>void changeProgramCards(action,[program.core]));
+            button.dataset.cardAction=action;button.dataset.core=program.core;button.disabled=cards.pending.has(program.core);
+            if(action==='keep')button.setAttribute('aria-pressed',String(program.mark==='keep'));actions.append(button);
+          }
+          card.append(actions);grid.append(card);
+        }
+        section.append(grid);fragment.append(section);
+      }
+      if(!groups.some(g=>g.programs.length))fragment.append(element('p',cards.data?'No favorite programs':'Reading local cards…','program-cards-empty'));
+      body.replaceChildren(fragment);body.scrollTop=oldTop;
+      if(reading){const next=[...body.querySelectorAll('.program-card')].find(n=>n.dataset.core===reading.core);
+        if(next)body.scrollTop+=next.getBoundingClientRect().top-body.getBoundingClientRect().top-reading.offset;}
+      if(focus){const next=[...body.querySelectorAll('[data-card-action]')].find(n=>n.dataset.core===focus[0] && n.dataset.cardAction===focus[1]);next?.focus?.({preventScroll:true});}
+    }
+    // Share the star owner's per-key queues and revision discipline; no second store or JS grouping rule.
+    async function changeProgramCards(action,cores,cleared=null) {
+      const cards=state.cards,keys=cores.map(core=>'program:'+core),revision=++state.starRevision;
+      const previous=new Map(keys.map(key=>[key,state.stars[key]]));
+      for(const key of keys)state.starVersions.set(key,revision);
+      for(const core of cores)cards.pending.add(core);paintProgramCards(true);
+      const keep=action==='keep' && state.stars[keys[0]]?.mark!=='keep';
+      const path=action==='keep'?'/api/pins':'/api/program-cards/'+action;
+      const body=action==='keep'?{schemaVersion:1,key:keys[0],mark:keep?'keep':null}:action==='clear'?{schemaVersion:1,cores}:{schemaVersion:1,cleared};
+      const write=Promise.all(keys.map(key=>(state.starQueues.get(key) || Promise.resolve()).catch(()=>{})))
+        .then(()=>json(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},Infinity));
+      for(const key of keys)state.starQueues.set(key,write);
+      try {
+        const data=await write;if(data?.schemaVersion!==1 || !data.pins)throw Error('invalid pins schema');
+        for(const key of keys)if(state.starVersions.get(key)===revision){if(data.pins[key])state.stars[key]=data.pins[key];else delete state.stars[key];}
+        if(action==='clear' && data.cleared?.length)cards.undo.push(data.cleared);
+        if(action==='restore' && cards.undo.at(-1)===cleared)cards.undo.pop();
+      } catch(e) {for(const key of keys)if(state.starVersions.get(key)===revision){if(previous.get(key))state.stars[key]=previous.get(key);else delete state.stars[key];}
+        notice('Card action was not saved: '+e.message,true);
+      } finally {
+        for(const key of keys)if(state.starQueues.get(key)===write)state.starQueues.delete(key);
+        for(const core of cores)if(state.starVersions.get('program:'+core)===revision)cards.pending.delete(core);
+        cards.undoBusy=false;paintCardUndo();paintProgramCards(true);inventory();
+        await loadProgramCards();void list();void ocList();
+      }
+    }
+    function paintCardUndo() {
+      $('program-card-undo')?.remove();const cards=state.cards,cleared=cards.undo.at(-1);if(!cleared)return;
+      const toast=element('div',undefined,'program-card-undo');toast.id='program-card-undo';toast.setAttribute('role','status');
+      const undo=cardButton('Undo','program-card-undo-button',()=>{if(cards.undoBusy)return;cards.undoBusy=true;undo.disabled=true;void changeProgramCards('restore',cleared.map(p=>p.core),cleared);});
+      undo.disabled=cards.undoBusy;toast.append(element('span','Cleared '+cleared.length+' star'+(cleared.length===1?'':'s')),undo);doc.body.append(toast);
     }
     // An OpenCode tree row (an /api/opencode/programs row, or its 📦 History copy) is outlined by its own ses_ id.
     function ocSelected(id) { return (isOpenCode(state.session) || state.session?.archivedBackend==='opencode') && state.session.id===id; }
@@ -2321,7 +2494,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with a sticky Manager family above Running now/Favorites/homes (on phone Programs behind its one-line fold, paintPinnedFold). A program heading has ◉ (fold to what is running, fresh each click), ⊟ (collapse everything) and an auto toggle (autoFold, applied before each draw); every tree level folds quiet runs into bars (drawLevel, quietRuns) drawn one level out from their members; rows with sessions under them show ▸ children/descendants. Desktop session rows toggle launch/native children without expanders; a separate icon opens conversations and Manager validation, copy includes drawn facts. Phone taps/expanders, glance, paging, anchors, stars and detail lanes stay independent.,
+    //   comment=Rebuild shared sidebar trees with sticky Manager family and Running now/Favorites/homes, preserving folds, auto transitions, quiet-run bars, row anchors and separate conversation/glance/detail lanes. Program headings retain ◉ ⊟ auto ★ and add 📇 only for a local card; Favorite programs adds Cards beside active only. Pop-ups mount outside this rebuilding list.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2620,6 +2793,8 @@
         });
         title.append(fold,shut,auto);
         const star=starButton('program:'+p.core,true);if(star)title.append(star);
+        if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
+          card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';title.append(card);}
         const meters=element('span',undefined,'program-meters');
         const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');
         const countBucket=1+[4,8,16,32,64].filter(edge=>p.count>=edge).length;count.dataset.bucket=String(countBucket);
@@ -2689,6 +2864,7 @@
           active.title='Show only entries with something busy or waiting; once shown, an entry stays until you turn this off';
           pressable(active,()=>{if(on){state.sections.activeOnly.delete(group.key);state.activeOnly.delete(group.key);}else{state.sections.activeOnly.add(group.key);state.activeOnly.set(group.key,{shown:new Set(),open:new Map()});}storeSections();inventory();});heading.append(active);
         }
+        if(favorite && state.cards.available!==false)heading.append(cardButton('📇 Cards','program-cards-open',()=>openProgramCards()));
         box.append(heading);
         if(collapsed){fragment.append(box);continue;}
         const includeEntry=entry=>{
@@ -2922,12 +3098,12 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the first page paints its optional quiet host-load caption without an extra request and a failed first page clears unobserved load. Titles, stars, independent Manager-family placement, old-server fallback and deliberate native history keep their existing paths; failures retain rows.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle reads local stars and program cards, never Workflowy, beside independent Manager-family placement. First-page host load, old-server fallback and deliberate native history retain their existing paths; failures retain rows.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
       state.inventoryBusy=true;
-      void loadStars();void loadManagerFamily();const selectedView=setView();
+      void loadStars();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
       try {
@@ -4933,7 +5109,8 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn};
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn,
+      loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
