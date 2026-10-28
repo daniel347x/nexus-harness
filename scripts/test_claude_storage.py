@@ -521,3 +521,109 @@ def test_read_shapes_changes_tie_group_incident_pages_and_stored_session(tmp_pat
         assert sid not in host.sessions and host.rows(eid, from_seq=1, limit=2) == page
     finally:
         close(host)
+
+
+def test_stream_ends_follow_offsets_in_the_event_transaction_and_after_restart(tmp_path):
+    root = tmp_path / 'state'
+    store = Store(root)
+    try:
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        with store.batch():
+            store.event('s', 1, 'fixture', stream='stdout', offset=0, length=12)
+            store.event('s', 1, 'fixture', stream='stdout', offset=2, length=3)  # never decrease an end
+            store.event('s', 1, 'fixture', stream='stderr', offset=0, length=7)
+            store.event('s', 2, 'fixture', stream='stdout', offset=0, length=4)
+            store.event('other', 1, 'fixture', stream='stdout', offset=0, length=9)
+            store.event('s', 1, 'fixture_without_bytes')
+        assert trace.count('COMMIT') == 1
+        expected = [('other', 1, 'stdout', 9), ('s', 1, 'stderr', 7),
+                    ('s', 1, 'stdout', 12), ('s', 2, 'stdout', 4)]
+        ends = lambda: [tuple(row) for row in store.db.execute('SELECT * FROM stream_ends ORDER BY 1,2,3')]
+        assert ends() == expected
+        before = store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+        with pytest.raises(RuntimeError, match='rollback'):
+            with store.batch():
+                store.event('s', 1, 'fixture', stream='stdout', offset=12, length=30)
+                store.event('new', 1, 'fixture', stream='stdin', offset=0, length=99)
+                raise RuntimeError('rollback')
+        assert ends() == expected
+        assert store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == before
+        # An ordinary later append also exercises the seq_floor path after rollback.
+        store.event('s', 1, 'fixture_after_rollback')
+        store.db.close()
+        store = Store(root)
+        assert ends() == expected
+        actual = [tuple(row) for row in store.db.execute(
+            'SELECT sid,generation,stream,MAX(offset+length) FROM events '
+            'WHERE offset IS NOT NULL AND length IS NOT NULL GROUP BY sid,generation,stream ORDER BY 1,2,3')]
+        assert ends() == actual
+    finally:
+        store.db.close()
+
+
+def test_stream_ends_invalidate_only_when_an_older_writer_appended_unindexed_events(tmp_path):
+    root = tmp_path / 'state'
+    store = Store(root)
+    store.event('s', 1, 'fixture', stream='stdout', offset=0, length=12)
+    store.db.close()
+    store = Store(root)
+    assert store.db.execute('SELECT end FROM stream_ends').fetchone()[0] == 12
+    store.db.close()
+    # A pre-U4.1 Store knows nothing about the new table or its event watermark.
+    with sqlite3.connect(root / 'host.sqlite3') as old:
+        old.execute('INSERT INTO events(sid,generation,kind,detail,stream,offset,length) VALUES (?,?,?,?,?,?,?)',
+                    ('s', 1, 'old_writer', '{}', 'stdout', 12, 8))
+    store = Store(root)
+    try:
+        assert not store.db.execute('SELECT 1 FROM stream_ends').fetchone()  # next gap check seeds exact ends
+        assert store.db.execute('SELECT MAX(offset+length) FROM events WHERE sid=?', ('s',)).fetchone()[0] == 20
+        assert store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 2  # evidence was not invalidated
+        store.event('s', 1, 'fixture', stream='stdout', offset=20, length=3)
+        assert store.db.execute('SELECT end FROM stream_ends').fetchone()[0] == 23
+    finally:
+        store.db.close()
+
+
+def test_every_startup_event_read_uses_one_sid_index_range_or_the_event_primary_key(tmp_path, monkeypatch):
+    root = tmp_path / 'state'
+    sid = str(uuid.uuid4())
+    store = Store(root)
+    private_dir(root / sid / 'g000001')
+    store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
+    store.append_bytes(sid, 1, 'stdout', b'abc')
+    store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=3)
+    store.db.execute('DROP TABLE IF EXISTS stream_ends')  # first U4.1 start over an older store
+    store.db.commit()
+    store.db.close()
+    connect = sqlite3.connect
+    trace = []
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(trace.append)
+        return db
+    monkeypatch.setattr(sqlite3, 'connect', traced)
+    for start in (1, 2):
+        trace.clear()
+        host = Host(root, tmp_path / 'host.sock', builder, auth)
+        host.store.db.set_trace_callback(None)
+        try:
+            reads = [sql for sql in trace if sql.lstrip().upper().startswith('SELECT') and 'FROM events' in sql]
+            assert reads
+            for sql in reads:
+                plan = ' '.join(row[3] for row in host.store.db.execute('EXPLAIN QUERY PLAN ' + sql))
+                assert 'SCAN events' not in plan and 'GROUP BY' not in sql, (sql, plan)
+                if 'WHERE sid=' in sql:
+                    assert 'events_by_session' in plan or 'INTEGER PRIMARY KEY' in plan, (sql, plan)
+                else:
+                    assert 'MAX(seq)' in sql and 'SEARCH events' in plan, (sql, plan)  # rowid MAX is a PK seek
+            stream_reads = [sql for sql in trace if sql.startswith('SELECT end FROM stream_ends')]
+            assert len(stream_reads) == 3
+            for sql in stream_reads:
+                plan = ' '.join(row[3] for row in host.store.db.execute('EXPLAIN QUERY PLAN ' + sql))
+                assert 'sqlite_autoindex_stream_ends_1 (sid=? AND generation=? AND stream=?)' in plan, plan
+            aggregates = [sql for sql in reads if 'MAX(offset+length)' in sql]
+            assert len(aggregates) == (3 if start == 1 else 0)
+        finally:
+            host.store.db.close()
+            os.close(host.host_lock)

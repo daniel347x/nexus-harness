@@ -48,7 +48,7 @@ def _row_json(value):
 #   id=opc@SqliteRows,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Durable RowBackend on the host connection and current batch: indexed keys, stable scope positions, raw part witnesses and the event watermark; reload after rollback or ownership change, with one persisted unreadable status/reason/time for failed projection.,
+#   comment=Durable RowBackend on the host connection and current batch: indexed keys, stable scope positions, raw witnesses and watermark; reload after rollback or ownership change, with one persisted unreadable status/reason/time for projection failures or unusable startup metadata.,
 # ]
 class SqliteRows:
     def __init__(self, store, sid):
@@ -96,7 +96,7 @@ class SqliteRows:
     def mark_unreadable(self, error):
         """Persist this set's failure after its projection has been rolled back, in the caller's batch."""
         self.data.update(status='unreadable', reason=f'{type(error).__name__}: {str(error)[:200]}',
-                         at=int(time.time() * 1000))
+                         at=time.time())
         self.save()
 
     @property
@@ -312,26 +312,66 @@ class SqliteRows:
         self.data.update(built_through=self.stamp, as_of=self.stamp)
         self.save()
 
+    # @beacon[
+    #   id=opc@SqliteRows.requeue,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Seed/requeue the sessions-union-row_sets inventory with one indexed event head per sid; no empty-sid, tombstone or eventless seed, and unusable metadata (decoder depth failures included) becomes that set's persisted unreadable fact in the caller's batch.,
+    # ]
     @classmethod
     def requeue(cls, store, sid=None):
-        """Seed conversation logs and forward-only requeue; host-wide events never have row sets."""
+        """Forward-only row ownership, without a global event scan. Return the number queued.
+
+        Unusable derived metadata is replaced with the full empty unreadable shape, never a startup
+        failure or a retry loop. Raw evidence and existing row witnesses are untouched. There is no
+        automatic transition out of unreadable; a rebuild must first remove the damaged row set.
+        """
         if not store.depth:
             raise RuntimeError('rows migration requires Store.batch')
         changed = 0
-        sql, args = ('SELECT sid, MAX(seq) FROM events', ())
-        if sid is not None:
-            sql, args = sql + ' WHERE sid=?', (sid,)
-        for found_sid, newest in store.db.execute(sql + ' GROUP BY sid', args).fetchall():
+        known = [sid] if sid is not None else [row[0] for row in store.db.execute(
+            "SELECT sid FROM sessions WHERE sid!='' UNION SELECT sid FROM row_sets WHERE sid!=''")]
+        required = cls.empty().keys()
+        for found_sid in known:
             if found_sid == '':
                 continue  # the retained host-wide event is not a new empty-sid conversation after junk
-            backend = cls(store, found_sid)
-            if backend.state() is None or (backend.data['status'] == 'complete' and backend.data['built_through'] < newest):
-                backend.data['status'] = 'queued'
-                backend.save()
-                changed += 1
-            elif backend.data['status'] == 'running':
-                backend.data['status'] = 'queued'
-                backend.save()
+            row = store.db.execute('SELECT body FROM row_sets WHERE sid=?', (found_sid,)).fetchone()
+            data = None
+            if row is not None:
+                try:
+                    data = json.loads(row[0])
+                    if (not isinstance(data, dict) or not required <= data.keys()
+                            or not isinstance(data['epoch'], str) or not data['epoch']
+                            or data['status'] not in ('complete', 'queued', 'running', 'unreadable')
+                            or any(type(data[key]) is not int or data[key] < 0
+                                   for key in ('built_through', 'as_of', 'revision', 'incidents'))
+                            or any(not isinstance(data[key], dict) for key in ('counts', 'generations', 'diagnostics'))):
+                        raise ValueError('invalid row-set metadata')
+                    # These are the small serialized maps reload() needs even for a rows metadata read.
+                    for key in ('agent_tasks', 'child_tasks', 'agent_info'):
+                        if not isinstance(data[key], list):
+                            raise ValueError('invalid row-set maps')
+                        dict((tuple(k), value) for k, value in data[key])
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    data = cls.empty('unreadable')
+                    data.update(reason='invalid row-set metadata', at=time.time())
+                    store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)', (found_sid, _row_json(data)))
+                    continue
+                if data['status'] == 'unreadable':
+                    continue
+            try:
+                record = store.get('sessions', found_sid)
+            except (ValueError, TypeError):
+                record = None  # unreadable session records stay the reconstruction owner's concern, not a migration gate
+            if isinstance(record, dict) and record.get('archived'):
+                continue  # forget may already have removed both its events and set; never recreate them
+            newest = store.db.execute('SELECT MAX(seq) FROM events WHERE sid=?', (found_sid,)).fetchone()[0]
+            if newest is None:
+                continue
+            if data is None or (data['status'] == 'complete' and data['built_through'] < newest) or data['status'] == 'running':
+                data = data if data is not None else cls.empty()
+                data['status'] = 'queued'
+                store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)', (found_sid, _row_json(data)))
                 changed += 1
         return changed
 

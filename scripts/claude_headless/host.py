@@ -1490,6 +1490,12 @@ class NativeSession:
             except Exception as error:
                 self.failed_storage(error)
 
+    # @beacon[
+    #   id=opc@NativeSession.exited,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Journal PID exit before waiting for drain EOF, then release the settled owner even if Supervisor exit bookkeeping raises; a durability failure keeps its owner resident for reconciliation, never a timer-driven kill.,
+    # ]
     async def exited(self):
         # asyncio Process.wait can wait for pipe EOF as well as PID exit. A tool
         # descendant may retain a pipe: observe the actual native returncode without
@@ -1527,8 +1533,10 @@ class NativeSession:
             os.close(self.lock_fd)
             self.writes.put_nowait(None)
             if not self.infrastructure_error:
-                self.host.supervisor.exited(self, exit_cursor)
-                self.host.release_ended(self)
+                try:
+                    self.host.supervisor.exited(self, exit_cursor)
+                finally:
+                    self.host.release_ended(self)
 
     # @beacon[
     #   id=opc@NativeSession.send,
@@ -1703,6 +1711,12 @@ class NativeSession:
 #   comment=Independent native owner service: adopts existing host.lock before Store/reconstruction and publishes launch/bound receipts; after bind an ordinary-endpoint probe finalizes lifecycle readiness beside resumable background forget, without early readiness, deletion waits, semantic replay or independent process recovery.,
 # ]
 class Host:
+    # @beacon[
+    #   id=opc@Host.__init__,
+    #   slice_labels=opc-basic,opc-rows,
+    #   kind=ast,
+    #   comment=Open the one Store, reconstruct independent fresh record copies in per-record transactions, mark failures only after their rollback, then reconcile exact frozen retirements; socket binding remains after reconstruction.,
+    # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
                  collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
@@ -1759,8 +1773,10 @@ class Host:
         self.supervision_error = self.supervision_error_detail = self.last_supervision_error = None
         # A lost writer is NOT permission to spawn another process. Inherited flock
         # plus PID/start witness survives host death. Uncertain claims NEVER replay.
-        # One record that cannot be reconstructed never stops the host (reconstruction_failed).
-        for record in self.store.sessions():
+        # reconstruct owns one batch per record. Its failure has already rolled back before the
+        # separate reconstruction_failed marker; the next record never shares that transaction.
+        for _, stored, text in self.store.cached_sessions():
+            record = self.store.fresh(stored, text)  # never mutate the committed record cache before commit
             try:
                 self.reconstruct(record)
             except Exception as error:
@@ -1947,7 +1963,7 @@ class Host:
     #   id=opc@Host.run_forgets,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=The single background forget worker: one measured exact-sid Store.batch, at most 2000 rows with a 3 ms adaptive transaction target, then eight zero-delay loop turns so socket accept/read/dispatch/write can finish before another slice; thirteen tables then executor files and clear forget_pending for a session, exactly six row tables and complete the meta marker for empty sid. Failures keep the durable pending marker for restart.,
+    #   comment=The single background forget worker: one measured exact-sid Store.batch, at most 2000 rows with a 3 ms adaptive transaction target, then eight zero-delay loop turns so socket calls can finish before another slice; all per-sid tables then executor files and clear forget_pending, exactly six row tables for empty sid. Failures keep the durable restart marker.,
     # ]
     async def run_forgets(self):
         """No transaction crosses a yield; both session and junk markers survive cancellation.
@@ -2187,91 +2203,91 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Startup reconciliation: tombstones skip probes/writes and resume forget_pending only after bind; otherwise PID/start witness and UUID lock decide ownership, proved-no-process launch_failed survives for same-UUID reconnect, unindexed bytes become gaps and durable results settle stale inputs. Uncertain claims never replay; missing worked history never becomes empty genesis.,
+    #   comment=Startup reconciliation in one record batch: tombstones return before probes/writes; witness/UUID-lock ownership, proved-no-process launch_failed, stream ends, raw gaps, receipts, incidents and schedules commit once or roll back together. Uncertain claims never replay or turn missing worked history into empty genesis; the caller marks a failure after rollback.,
     # ]
     def reconstruct(self, record):
         if record.get('archived'):
             return
-        sid = record['native_uuid']
-        alive = bool(record.get('process_witness') and witness(record['pid']) == record['process_witness'])
-        missing = not (self.root / sid).is_dir()
-        held = False
-        if not missing:
-            try:
-                os.close(owner_lock(self.root / sid / 'owner.lock'))
-            except RuntimeError:
-                held = True
-        no_process = record.get('state') == 'launch_failed' and not record.get('process_witness')
-        record.update(owner='unknown' if alive or held else 'gone',
-                      state='ownership_unknown' if alive or held else 'launch_failed' if no_process else 'exited')
-        if missing:
-            # Pruned by hand (or never created): no lock to hold and no snapshot to resume from.
-            record['session_directory_missing'] = True
-        if not alive and not held:
-            # The old owner is proved absent and the UUID lock is free: the retry/background
-            # clearing events can no longer arrive, so those stale markers are dropped here
-            # too (values kept as evidence), never left to withhold Send/recovery/restart.
-            stale = clear_stale_native_markers(record)
-            if stale:
-                self.supervisor.incident(record, 'native_markers_cleared', 'retain',
-                    detail={'reason': 'host reconstruction observed the recorded PID/start witness '
-                                     'absent and the UUID lock free; the retry/background clearing '
-                                     'events can no longer arrive',
-                            'cleared': stale})
-        # A host crash between raw fsync and index commit leaves recoverable bytes,
-        # not permission to silently drop them or replay an uncertain intent.
-        if self.index_raw_gaps(record, reason='host stopped before indexing these retained bytes'):
-            record['protocol_attention'] = True
-        self.store.put('sessions', sid, record)
-        self.reconcile_pending_inputs(record)
-        for receipt in self.store.receipts(sid):
-            if not receipt.get('completed') and not released_receipt(receipt):
-                receipt['status'] = 'uncertain'
-                self.store.put('receipts', sid, receipt, receipt['message_uuid'])
-        for action in self.store.records('recoveries', sid):
-            if action['status'] in ('claimed', 'accepted'):
-                receipt = self.store.get('receipts', sid, action['action_uuid'])
-                if receipt and receipt.get('completed'):
-                    action['status'] = 'completed'
-                else:
-                    action['status'] = 'blocked'
-                    record['recovery_attempt_failed'] = True
-                    self.supervisor.incident(record, 'recovery_uncertain', 'escalate',
-                        action['incident_cursor'], action['source_message_uuids'],
-                        {'action_uuid': action['action_uuid'], 'semantic_replay': False}, True)
-                self.store.put('recoveries', sid, action, action['recovery_id'])
-            elif missing and action['status'] == 'scheduled':
-                action.update(status='cancelled', operator_disposition='session directory missing; nothing can resume it')
-                self.store.put('recoveries', sid, action, action['recovery_id'])
-                if record.get('pending_recovery') == action['recovery_id']:
-                    record['pending_recovery'] = None
-                    self.store.put('sessions', sid, record)
-        incomplete = [r['message_uuid'] for r in self.store.receipts(sid)
-                      if not r.get('completed') and not released_receipt(r)]
-        if incomplete and record.get('execution_id'):
-            if alive or held:
-                self.supervisor.incident(record, 'ownership_unknown', 'escalate', mids=incomplete,
-                    detail={'reason': 'old owner witness or inherited lock still held; no second writer'}, attention=True)
-            elif missing:
-                self.supervisor.incident(record, 'session_directory_missing', 'escalate', mids=incomplete,
-                    detail={'reason': 'its session directory is gone, so nothing can resume it; release the inputs '
-                                      '(release_input) or start a fresh session', 'semantic_replay': False},
-                    attention=True)
-            elif record.get('protocol_attention'):
-                self.supervisor.incident(record, 'reconciliation_uncertain', 'escalate', mids=incomplete,
-                    detail={'reason': 'retained unindexed/protocol evidence; never replay'}, attention=True)
-            elif record.get('initialized') and record.get('process_witness'):
-                incident = self.supervisor.incident(record, 'crash_missing_result', 'resume_same_uuid',
-                    mids=incomplete, detail={'reason': 'restart proved old PID/start witness absent and lock free'})
-                self.supervisor.schedule(record, incident, 'crash', incomplete,
-                                          self.supervisor.clock(), 'restart_proved_exit')
-            else:
-                self.supervisor.incident(record, 'startup_failure', 'alert_no_retry', mids=incomplete,
-                    detail={'reason': 'no initialized owner with proved missing-result exit'}, attention=True)
-        elif missing:
-            self.supervisor.incident(record, 'session_directory_missing', 'retain',
-                detail={'reason': 'its session directory is gone; the record stays as history and is never resumed'})
         with self.store.batch():
+            sid = record['native_uuid']
+            alive = bool(record.get('process_witness') and witness(record['pid']) == record['process_witness'])
+            missing = not (self.root / sid).is_dir()
+            held = False
+            if not missing:
+                try:
+                    os.close(owner_lock(self.root / sid / 'owner.lock'))
+                except RuntimeError:
+                    held = True
+            no_process = record.get('state') == 'launch_failed' and not record.get('process_witness')
+            record.update(owner='unknown' if alive or held else 'gone',
+                          state='ownership_unknown' if alive or held else 'launch_failed' if no_process else 'exited')
+            if missing:
+                # Pruned by hand (or never created): no lock to hold and no snapshot to resume from.
+                record['session_directory_missing'] = True
+            if not alive and not held:
+                # The old owner is proved absent and the UUID lock is free: the retry/background
+                # clearing events can no longer arrive, so those stale markers are dropped here
+                # too (values kept as evidence), never left to withhold Send/recovery/restart.
+                stale = clear_stale_native_markers(record)
+                if stale:
+                    self.supervisor.incident(record, 'native_markers_cleared', 'retain',
+                        detail={'reason': 'host reconstruction observed the recorded PID/start witness '
+                                         'absent and the UUID lock free; the retry/background clearing '
+                                         'events can no longer arrive',
+                                'cleared': stale})
+            # A host crash between raw fsync and index commit leaves recoverable bytes,
+            # not permission to silently drop them or replay an uncertain intent.
+            if self.index_raw_gaps(record, reason='host stopped before indexing these retained bytes'):
+                record['protocol_attention'] = True
+            self.store.put('sessions', sid, record)
+            self.reconcile_pending_inputs(record)
+            for receipt in self.store.receipts(sid):
+                if not receipt.get('completed') and not released_receipt(receipt):
+                    receipt['status'] = 'uncertain'
+                    self.store.put('receipts', sid, receipt, receipt['message_uuid'])
+            for action in self.store.records('recoveries', sid):
+                if action['status'] in ('claimed', 'accepted'):
+                    receipt = self.store.get('receipts', sid, action['action_uuid'])
+                    if receipt and receipt.get('completed'):
+                        action['status'] = 'completed'
+                    else:
+                        action['status'] = 'blocked'
+                        record['recovery_attempt_failed'] = True
+                        self.supervisor.incident(record, 'recovery_uncertain', 'escalate',
+                            action['incident_cursor'], action['source_message_uuids'],
+                            {'action_uuid': action['action_uuid'], 'semantic_replay': False}, True)
+                    self.store.put('recoveries', sid, action, action['recovery_id'])
+                elif missing and action['status'] == 'scheduled':
+                    action.update(status='cancelled', operator_disposition='session directory missing; nothing can resume it')
+                    self.store.put('recoveries', sid, action, action['recovery_id'])
+                    if record.get('pending_recovery') == action['recovery_id']:
+                        record['pending_recovery'] = None
+                        self.store.put('sessions', sid, record)
+            incomplete = [r['message_uuid'] for r in self.store.receipts(sid)
+                          if not r.get('completed') and not released_receipt(r)]
+            if incomplete and record.get('execution_id'):
+                if alive or held:
+                    self.supervisor.incident(record, 'ownership_unknown', 'escalate', mids=incomplete,
+                        detail={'reason': 'old owner witness or inherited lock still held; no second writer'}, attention=True)
+                elif missing:
+                    self.supervisor.incident(record, 'session_directory_missing', 'escalate', mids=incomplete,
+                        detail={'reason': 'its session directory is gone, so nothing can resume it; release the inputs '
+                                          '(release_input) or start a fresh session', 'semantic_replay': False},
+                        attention=True)
+                elif record.get('protocol_attention'):
+                    self.supervisor.incident(record, 'reconciliation_uncertain', 'escalate', mids=incomplete,
+                        detail={'reason': 'retained unindexed/protocol evidence; never replay'}, attention=True)
+                elif record.get('initialized') and record.get('process_witness'):
+                    incident = self.supervisor.incident(record, 'crash_missing_result', 'resume_same_uuid',
+                        mids=incomplete, detail={'reason': 'restart proved old PID/start witness absent and lock free'})
+                    self.supervisor.schedule(record, incident, 'crash', incomplete,
+                                              self.supervisor.clock(), 'restart_proved_exit')
+                else:
+                    self.supervisor.incident(record, 'startup_failure', 'alert_no_retry', mids=incomplete,
+                        detail={'reason': 'no initialized owner with proved missing-result exit'}, attention=True)
+            elif missing:
+                self.supervisor.incident(record, 'session_directory_missing', 'retain',
+                    detail={'reason': 'its session directory is gone; the record stays as history and is never resumed'})
             SqliteRows.requeue(self.store, sid)
 
     def reconstruction_failed(self, record, error):
@@ -2292,20 +2308,37 @@ class Host:
         except Exception:
             pass  # a record too malformed to store or journal is skipped; the host still starts
 
+    # @beacon[
+    #   id=opc@Host.index_raw_gaps,
+    #   slice_labels=opc-basic,opc-rows,
+    #   kind=ast,
+    #   comment=One primary-key stream-end lookup per stdout/stderr/stdin; only a missing end seeds from that sid's events, then retained unindexed bytes become visible non-replayed gap events in the same batch.,
+    # ]
     def index_raw_gaps(self, record, reason='retained bytes the index never recorded'):
         """Index retained bytes the event log never recorded (a stop or a storage failure between the raw fsync
-        and the index commit) as raw_reconciliation_gap events: kept and visible, never parsed or replayed."""
+        and the index commit) as raw_reconciliation_gap events: kept and visible, never parsed or replayed.
+        Cached stream ends are exact for this writer; migrate_rows invalidates them after an older writer.
+        A missing stream is aggregated once, then even a zero end is persisted in this batch.
+        """
         gaps = []
         sid, generation = record['native_uuid'], record['generation']
-        for stream in ('stdout', 'stderr', 'stdin'):
-            path = self.store.path(sid, generation, stream)
-            end = self.store.db.execute('SELECT COALESCE(MAX(offset+length),0) FROM events '
-                'WHERE sid=? AND generation=? AND stream=?', (sid, generation, stream)).fetchone()[0]
-            size = path.stat().st_size if path.exists() else 0
-            if size > end:
-                self.store.event(sid, generation, 'raw_reconciliation_gap',
-                    {'reason': reason, 'semantic_replay': False}, stream=stream, offset=end, length=size - end)
-                gaps.append({'stream': stream, 'offset': end, 'length': size - end})
+        with self.store.batch():
+            for stream in ('stdout', 'stderr', 'stdin'):
+                path = self.store.path(sid, generation, stream)
+                cached = self.store.db.execute('SELECT end FROM stream_ends WHERE sid=? AND generation=? AND stream=?',
+                                               (sid, generation, stream)).fetchone()
+                if cached is None:
+                    end = self.store.db.execute('SELECT COALESCE(MAX(offset+length),0) FROM events '
+                        'WHERE sid=? AND generation=? AND stream=?', (sid, generation, stream)).fetchone()[0]
+                    self.store.db.execute('INSERT INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?)',
+                                          (sid, generation, stream, end))
+                else:
+                    end = cached[0]
+                size = path.stat().st_size if path.exists() else 0
+                if size > end:
+                    self.store.event(sid, generation, 'raw_reconciliation_gap',
+                        {'reason': reason, 'semantic_replay': False}, stream=stream, offset=end, length=size - end)
+                    gaps.append({'stream': stream, 'offset': end, 'length': size - end})
         return gaps
 
     # @beacon[

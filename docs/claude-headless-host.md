@@ -49,7 +49,9 @@ Defaults:
   Startup and the recheck take one record at a time: a pruned `<uuid>/` directory marks that record
   `session_directory_missing` (owner gone once its witness is; never resumed, its scheduled recovery
   cancelled, an unfinished input escalated for `release_input`), and a record that cannot be
-  reconstructed is marked `reconstruction_error`. Neither stops the host from starting.
+   reconstructed is marked `reconstruction_error`. Each non-archived record's gaps, receipts, incidents,
+   schedules and final record commit once in one `Store.batch`; a failure rolls back only that record,
+   then its failure mark is recorded outside the rolled-back batch. Neither stops the host from starting.
 
 Operator-only test overrides: `--socket-path /short/private/host.sock --state-root /private/state`
 go **before** `start`, `serve` or `call`. Use one canonical state root in normal operation. These
@@ -711,9 +713,18 @@ of their own (`results`: each native result's identity for duplicate detection, 
 result's summary), written once and never
 part of the session record. An ended session leaves memory once its exit is journaled (owner gone, no
 durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_receipt`, `release_input`,
-`resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. The
-`events_by_session` index lets startup's per-session gap check (and per-session replay/incidents) read
-only that session's events. The first start of this version builds it and moves old records' result
+`resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. That
+release still runs if final Supervisor bookkeeping raises, so a later forget is visible immediately.
+The `events_by_session` index lets per-session replay/incidents and a missing stream-end seed read
+only that session's events. `stream_ends(sid,generation,stream,end)` is a rowid table, forgotten with
+the other per-session tables. Each offset-bearing event advances its nondecreasing end in that event's
+transaction. A small `meta.stream_ends_through` event watermark detects a pre-U4.1 writer: a later event
+head invalidates only these derived ends, so the next gap check seeds them again rather than inventing
+a gap over already indexed bytes. A lowered head after forget does not invalidate other sessions' ends.
+Startup checks each stream by primary key; only a missing row runs the old per-session stream aggregate,
+then persists even a zero end. First activation (or the first start after an older writer) fills that
+small table once; subsequent starts do not revisit already indexed stream history.
+An older store without the session index builds it once and moves old records' result
 copies into rows (fresh-copy timings below), journaled in `meta` and `service.log`.
 
 ### Durable conversation rows (prepared; operator activation remains gated)
@@ -741,7 +752,7 @@ Only a complete set is current. An append projects a complete set only when an i
 most 251 entries proves at most 250 events remain (global seq differences are not event counts).
 Otherwise it queues the set in that same batch and wakes backfill; no old-log catch-up runs inside
 the append. While queued/running the live writer appends raw events but never projects them, and
-only backfill does. An unreadable set retains a short `reason` and `at` (epoch ms) in its own row;
+only backfill does. An unreadable set retains a short `reason` and `at` (epoch seconds) in its own row;
 appends still commit raw events, and backfill never retries it. A new session starts complete and empty.
 
 `rows` returns `{rows,epoch,status,built_through,counts,incidents,incident_count,as_of,has_more,
@@ -763,7 +774,16 @@ The `(sid,ordinal)` index bounds the read to that window, rather than replaying 
 
 On first open, migration registers `row_schema:1`, seeds queued sets using the session-events index,
 and journals `migration_rows` plus one service-log line; it does not build rows on the startup path.
-Startup requeues a complete set left behind its log by an older host, without changing epoch or positions.
+Startup inventories `sessions` plus `row_sets`, excluding sid `''`, and seeks `MAX(seq)` once per known
+conversation instead of grouping every event. Tombstones and conversations without events seed nothing.
+It requeues a complete set left behind its log by an older host, without changing epoch or positions.
+Unparseable or unusable row-set metadata becomes that set's persisted `unreadable` status with a short
+reason and timestamp in the detecting batch, using the full empty metadata shape. Raw events and stored
+row witnesses are retained. Requeue never turns `unreadable` back into `queued`. There is no rebuild verb:
+removing that sid's `row_sets` row lets the next start seed a fresh queued set. A full offline re-projection
+also clears that sid's other five derived row tables (not events or raw files), so old keys/positions
+are not reused.
+
 `Host.backfill_rows` starts after the supervisor and stays alive, waking whenever an append queues a
 set. Its in-memory queue refreshes on wake, not by rescanning event history each round. It walks sets
 round-robin, live sessions first, one page per set per round: at most 250 events and a named host
@@ -1123,11 +1143,15 @@ conversation to resume. Use the state root reported by health (normally
 1. **Guarded host restart.** Run
    `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_restart.sh --close-idle --resume <Manager UUID>`
    (or queue `oc.sh claude_restart`). Respect a refusal: never force a host replacement or kill a
-   session. First start runs both additive migrations before serving. On the U4 fresh backup of
-   **106 sessions / 1,576,063 events**, the first `Store` open took **1.031 s**: events-index work
-   **0.890 s**, result-copy migration **0.020 s** (104 records), rows queue seed **0.113 s**.
-   This measures storage startup, not the whole guarded restart/resume. A second completed-copy
-   open was **0.117 s**, without another migration.
+    session. First activation seeds missing stream ends before serving; later starts use primary-key
+    stream lookups and indexed per-conversation event heads, with one reconstruction transaction per
+    record. On an isolated **1,070-record / 18,788,580-event** backup (14.70 GB, private empty run
+    folders, empty-sid junk retained), process start to socket bound was **16.57 s first / 2.30 s
+    second**, versus **18.72 s / 21.10 s** before U4.1. Standalone requeue took **90 ms** (five
+    samples, maximum 90.2 ms). This measures host startup, not the entire guarded account-switch,
+    native resume or history loading; the first fill and a later older-writer invalidation can still
+    pay the old per-stream scan cost. No earlier bind, second writer/connection, TTL or startup
+    event-index build is introduced.
 2. **Wait for backfill; allow its disk growth.** Read health with
    `printf '{}' | bash scripts/claude_host.sh call health`. Poll `rows_backfill.status` until `complete`, or until
    every set still not complete is named in `rows_backfill.unreadable`; report those execution IDs.

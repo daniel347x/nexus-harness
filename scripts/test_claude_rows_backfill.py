@@ -121,7 +121,7 @@ def test_u6_cf08_failed_second_projection_keeps_raw_and_reloads_at_savepoint(tmp
         assert not host.store.depth and not host.store.db.in_transaction
         assert backend.state()['status'] == 'unreadable'
         assert backend.state()['reason'] == 'OSError: synthetic second advance before save'
-        assert type(backend.state()['at']) is int
+        assert type(backend.state()['at']) in (int, float)
         assert backend.built_through == first
         assert host.store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid,)).fetchone()[0] == 3
         assert host.store.db.execute('SELECT COUNT(*) FROM row_incidents WHERE sid=?', (sid,)).fetchone()[0] == 1
@@ -393,7 +393,7 @@ def test_raw_read_failure_is_persisted_unreadable_and_walk_continues(tmp_path, m
         asyncio.run(backfill_to_idle(host))
         failed = SqliteRows(host.store, bad).data
         assert failed['status'] == 'unreadable' and failed['reason'].startswith('ReaderError: ')
-        assert type(failed['at']) is int
+        assert type(failed['at']) in (int, float)
         assert view(host.store, bad)['rows'] == []
         assert SqliteRows(host.store, good).data['status'] == 'complete'
         assert len(view(host.store, good)['rows']) == 1
@@ -486,6 +486,7 @@ def test_migration_only_seeds_existing_logs_and_second_open_is_write_free(tmp_pa
     store = Store(root)
     sids = [str(uuid.uuid4()) for _ in range(2)]
     for sid in sids:
+        store.put('sessions', sid, {'native_uuid': sid})  # S2: known logs belong to sessions or row_sets
         for _ in range(3):
             store.event(sid, 1, 'ignored')
     for table in ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets'):

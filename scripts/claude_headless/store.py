@@ -11,7 +11,7 @@ import uuid
 
 
 FORGET_TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', 'recoveries', 'results',
-                 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets')
+                 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets', 'stream_ends')
 JUNK_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 
 
@@ -47,7 +47,7 @@ def private_file(path, data):
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only native bytes with durable event cursors and exact send receipts; independent quota_checks, observations and observer_recoveries retain alarms, exact wait obligations and publication identities without session holds; batch() commits each native read once after raw fsync; an in-memory copy of the committed session records (cached_sessions) changes only when a record write commits.,
+#   comment=Private append-only native bytes with durable event cursors and exact send receipts; stream ends commit with their events, and independent quota_checks, observations and observer_recoveries retain alarms and exact obligations without session holds; batch() commits each native read once after raw fsync; the committed session-record cache changes only at commit.,
 # ]
 class Store:
     def __init__(self, root):
@@ -88,6 +88,8 @@ class Store:
         CREATE INDEX IF NOT EXISTS results_by_seq ON results(sid, background, seq);
         -- One session's events without walking every session's (startup gap checks, replay/incidents by session).
         CREATE INDEX IF NOT EXISTS events_by_session ON events(sid);
+        CREATE TABLE IF NOT EXISTS stream_ends(sid TEXT, generation INTEGER, stream TEXT, end INTEGER NOT NULL,
+          PRIMARY KEY(sid, generation, stream));
         CREATE TABLE IF NOT EXISTS rows(sid TEXT, scope TEXT, seq INTEGER, ordinal INTEGER,
           origin TEXT, generation INTEGER, kind TEXT, uuid TEXT, changed INTEGER, body_changed INTEGER,
           body TEXT NOT NULL, PRIMARY KEY(sid, scope, seq));
@@ -162,11 +164,29 @@ class Store:
         self.db.commit()
         print(f'claude host store: one-time migration {json.dumps(done)}', file=sys.stderr, flush=True)
 
+    # @beacon[
+    #   id=opc@Store.migrate_rows,
+    #   slice_labels=opc-rows,opc-basic,
+    #   kind=ast,
+    #   comment=Startup metadata only: one indexed head per known sid requeues rows and isolates unusable sets; a primary-key event watermark detects older writers and invalidates only the derived stream-end cache before its lazy per-stream seed.,
+    # ]
     def migrate_rows(self):
+        """Requeue known logs without a history scan; distrust stream ends after an older writer.
+
+        Every event from this version advances stream_ends_through in its own transaction. A larger
+        event head therefore proves a writer that did not maintain the cache. Drop only those derived
+        ends, never evidence: index_raw_gaps will seed each missing stream once. Deletion can lower the
+        event head, so a watermark beyond it is still valid (SQLite never reuses committed event seqs).
+        """
         from .rows import SqliteRows
         started = time.monotonic()
         registered = self.db.execute("SELECT value FROM meta WHERE key='row_schema'").fetchone()
         with self.batch():
+            newest = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+            through = self.db.execute("SELECT value FROM meta WHERE key='stream_ends_through'").fetchone()
+            if through is None or not str(through[0]).isdigit() or int(through[0]) < newest:
+                self.db.execute('DELETE FROM stream_ends')
+                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('stream_ends_through', str(newest)))
             queued = SqliteRows.requeue(self)
             if registered is None:
                 done = {'at': time.time(), 'queued_sessions': queued,
@@ -412,6 +432,12 @@ class Store:
             self.synced.add(path)
         return offset
 
+    # @beacon[
+    #   id=opc@Store.event,
+    #   slice_labels=opc-basic,opc-rows,
+    #   kind=ast,
+    #   comment=The one event insert: its nondecreasing stream end, writer watermark and rows hook share the caller's batch and rollback; a rolled-back cursor is never reused.,
+    # ]
     def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None,
               _frame=None):
         # CF-04: outside a read, the append and its rows share one batch too. Nested batches remain no-ops.
@@ -428,6 +454,12 @@ class Store:
             cursor = self.db.execute('INSERT INTO events(seq,sid,generation,time,kind,detail,stream,offset,length) '
                                      'VALUES (?,?,?,?,?,?,?,?,?)', (seq, *values))
             self.batch_high = max(self.batch_high, cursor.lastrowid)
+            if stream is not None and offset is not None and length is not None:
+                self.db.execute('INSERT INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?) '
+                                'ON CONFLICT(sid,generation,stream) DO UPDATE SET end=MAX(stream_ends.end,excluded.end)',
+                                (sid, generation, stream, offset + length))
+            self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
+                            ('stream_ends_through', str(cursor.lastrowid)))
             result = self.cursor(cursor.lastrowid)
             if self.rows_writer is not None:
                 self.rows_writer(sid, {result: _frame} if _frame is not None else None)

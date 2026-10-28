@@ -510,3 +510,161 @@ def test_compare_detects_fields_and_activity_without_printing_private_values(cap
     assert 'PRIVATE_VALUE_MUST_NOT_PRINT' not in output
     assert 'MISMATCH ' + SID + '/main/rows/0/status' in output
     assert 'MISMATCH ' + SID + '/main/activityPages/0/subagentActivity/0/after' in output
+
+
+def test_requeue_seeks_known_sids_and_never_seeds_tombstones_empty_logs_or_host_events(tmp_path):
+    store = Store(tmp_path / 'state')
+    try:
+        for sid in ('known', 'no-events', 'archived'):
+            store.put('sessions', sid, {'native_uuid': sid, **({'archived': {'by': 'forget'}} if sid == 'archived' else {})})
+        for sid in ('known', 'archived', 'set-only', 'events-only', ''):
+            store.event(sid, 1, 'fixture')
+        with store.batch():
+            backend = SqliteRows(store, 'set-only')
+            epoch = backend.data['epoch']
+            backend.data['status'] = 'running'
+            backend.save()
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        with store.batch():
+            assert SqliteRows.requeue(store) == 2
+        states = {sid: json.loads(body) for sid, body in store.db.execute('SELECT sid,body FROM row_sets')}
+        assert set(states) == {'known', 'set-only'}
+        assert all(state['status'] == 'queued' for state in states.values())
+        assert states['set-only']['epoch'] == epoch
+        reads = [sql for sql in trace if 'FROM events' in sql]
+        assert reads and all('WHERE sid=' in sql and 'GROUP BY' not in sql for sql in reads)
+        for sql in reads:
+            plan = ' '.join(row[3] for row in store.db.execute('EXPLAIN QUERY PLAN ' + sql))
+            assert 'SEARCH events USING COVERING INDEX events_by_session (sid=?)' in plan, plan
+        with store.batch():
+            assert SqliteRows.requeue(store, 'no-events') == 0
+            assert SqliteRows.requeue(store, 'archived') == 0
+            assert SqliteRows.requeue(store, '') == 0
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('body', ['{not-json', 'null', '[]', '{}',
+    json.dumps({**SqliteRows.empty(), 'built_through': 'bad'}),
+    json.dumps({key: value for key, value in SqliteRows.empty().items() if key != 'counts'}),
+    json.dumps({**SqliteRows.empty(), 'counts': []}),
+    json.dumps({**SqliteRows.empty(), 'agent_tasks': [None]})])
+def test_requeue_isolates_unusable_row_sets_as_durable_unreadable(tmp_path, body):
+    root = tmp_path / 'state'
+    store = Store(root)
+    for sid in ('bad', 'good'):
+        store.put('sessions', sid, {'native_uuid': sid})
+        store.event(sid, 1, 'fixture')
+    store.db.execute('INSERT INTO row_sets VALUES (?,?)', ('bad', body))
+    store.db.commit()
+    store.db.close()
+    store = Store(root)  # startup migration, not a caller that first repairs the malformed body
+    try:
+        bad = SqliteRows(store, 'bad').state()
+        assert bad['status'] == 'unreadable' and bad['reason'] and isinstance(bad['at'], (int, float))
+        assert SqliteRows.empty().keys() <= bad.keys() and bad['counts'] == {} and bad['built_through'] == 0
+        assert SqliteRows(store, 'good').state()['status'] == 'queued'
+        with store.batch():
+            assert SqliteRows.requeue(store, 'bad') == 0
+        assert SqliteRows(store, 'bad').state() == bad  # never silently retry or replace its epoch
+        assert store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 2
+        store.db.close()
+        store = Store(root)
+        assert SqliteRows(store, 'bad').state() == bad
+    finally:
+        store.db.close()
+
+
+def test_requeue_unreadable_detection_shares_its_callers_batch(tmp_path):
+    store = Store(tmp_path / 'state')
+    try:
+        store.put('sessions', 's', {'native_uuid': 's'})
+        store.event('s', 1, 'fixture')
+        store.db.execute('INSERT INTO row_sets VALUES (?,?)', ('s', '{broken'))
+        store.db.commit()
+        with pytest.raises(RuntimeError, match='rollback'):
+            with store.batch():
+                SqliteRows.requeue(store, 's')
+                assert SqliteRows(store, 's').state()['status'] == 'unreadable'
+                raise RuntimeError('rollback')
+        assert store.db.execute('SELECT body FROM row_sets WHERE sid=?', ('s',)).fetchone()[0] == '{broken'
+    finally:
+        store.db.close()
+
+
+def test_requeue_marks_eventless_set_without_seeding_an_eventless_record(tmp_path):
+    store = Store(tmp_path / 'state')
+    try:
+        store.put('sessions', 'empty-log', {'native_uuid': 'empty-log'})
+        store.db.execute('INSERT INTO row_sets VALUES (?,?)', ('set-only', '{broken'))
+        store.db.commit()
+        with store.batch():
+            SqliteRows.requeue(store)
+        assert SqliteRows(store, 'set-only').state()['status'] == 'unreadable'
+        assert SqliteRows(store, 'empty-log').state() is None
+    finally:
+        store.db.close()
+
+
+def test_malformed_row_set_still_binds_and_health_keeps_unreadable_after_backfill(tmp_path, monkeypatch):
+    import asyncio
+    import uuid
+    from claude_headless.client import Client
+    from claude_headless.host import Host
+    from claude_headless.store import private_dir
+    from test_claude_headless_host import auth, builder, teardown, until
+    from claude_headless.rows import backfill_rows_page
+
+    async def scenario():
+        root = tmp_path / 'state'
+        store = Store(root)
+        bad, good = str(uuid.uuid4()), str(uuid.uuid4())
+        for sid in (bad, good):
+            private_dir(root / sid / 'g000001')
+            store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
+            store.event(sid, 1, 'fixture')
+        store.db.execute('INSERT INTO row_sets VALUES (?,?)', (bad, '{broken'))
+        store.db.commit()
+        store.db.close()
+        visited = []
+        def checked_page(store, sid, backend):
+            visited.append(sid)
+            assert sid != bad
+            return backfill_rows_page(store, sid, backend)
+        monkeypatch.setattr('claude_headless.host.backfill_rows_page', checked_page)
+        host = Host(root, tmp_path / 'host.sock', builder, auth)
+        assert host.rows_health()['unreadable'] == ['cc-' + bad]
+        serving = asyncio.create_task(host.serve())
+        try:
+            await until(lambda: host.socket_path.exists())
+            await host.rows_backfill_task
+            client = Client(host.socket_path)
+            health = (await client.acall('health'))['rows_backfill']
+            assert health['status'] == 'complete' and health['error'] is None
+            assert health['unreadable'] == ['cc-' + bad] and health['remaining_sessions'] == 1
+            assert health['built_through']['cc-' + bad] == 0 and visited == [good]
+            rows = await client.acall('rows', execution_id='cc-' + bad)
+            assert rows['status'] == 'unreadable' and rows['rows'] == [] and rows['counts'] == {}
+            assert (await client.acall('state', execution_id='cc-' + good))['owner'] == 'gone'
+            assert {row['execution_id'] for row in await client.acall('list', all=True)} == {'cc-' + bad, 'cc-' + good}
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_requeue_isolates_json_nesting_decoder_failure(tmp_path):
+    root = tmp_path / 'state'
+    store = Store(root)
+    store.put('sessions', 'nested', {'native_uuid': 'nested'})
+    store.event('nested', 1, 'fixture')
+    body = '[' * 20_000 + '0' + ']' * 20_000  # exceeds CPython's C decoder depth too, not just Python's limit
+    store.db.execute('INSERT INTO row_sets VALUES (?,?)', ('nested', body))
+    store.db.commit()
+    store.db.close()
+    store = Store(root)
+    try:
+        assert SqliteRows(store, 'nested').state()['status'] == 'unreadable'
+        assert store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 1
+    finally:
+        store.db.close()

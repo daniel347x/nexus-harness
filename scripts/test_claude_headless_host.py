@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import subprocess
+import sqlite3
 import uuid
 
 import pytest
@@ -1115,6 +1116,103 @@ def test_unindexed_raw_tail_reconciliation_is_visible_not_replayed(tmp_path):
         assert gap['kind'] == 'raw_reconciliation_gap' and gap['detail']['semantic_replay'] is False
         assert base64.b64decode(host.store.raw(gap['cursor'])['base64']) == b'partial unindexed raw bytes'
         assert host.state(sid)['protocol_attention']
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
+
+
+def test_reconstruct_commits_one_record_once_including_receipts_incidents_and_schedule(tmp_path):
+    host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
+    sid, mid = str(uuid.uuid4()), str(uuid.uuid4())
+    private_dir(host.root / sid / 'g000001')
+    record = {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1, 'role': 'worker',
+              'pid': 999999999, 'process_witness': {'pid': 999999999}, 'initialized': True,
+              'pending_message_uuids': [mid], 'pending_escalations': [], 'native_retry_active': True}
+    host.store.put('sessions', sid, record)
+    host.store.put('receipts', sid, {'message_uuid': mid, 'generation': 1, 'completed': False,
+                                    'status': 'acknowledged', 'results': []}, mid)
+    trace = []
+    host.store.db.set_trace_callback(trace.append)
+    try:
+        host.reconstruct(record)
+        assert trace.count('COMMIT') == 1
+        assert len([sql for sql in trace if sql.startswith('INSERT OR REPLACE INTO sessions')]) == 1
+        assert host.store.get('receipts', sid, mid)['status'] == 'uncertain'
+        action, = host.store.records('recoveries', sid)
+        assert action['status'] == 'scheduled' and action['original_replay'] is False
+        assert host.store.get('sessions', sid)['pending_recovery'] == action['recovery_id']
+        assert {row['category'] for row in host.store.records('incidents', sid)} == {
+            'native_markers_cleared', 'crash_missing_result', 'recovery_scheduled'}
+        assert host.store.depth == 0 and not host.store.db.in_transaction
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
+
+
+def test_reconstruct_rolls_back_only_failed_record_then_marks_it_outside_the_batch(tmp_path, monkeypatch):
+    root = tmp_path / 'state'
+    store = Store(root)
+    bad, good = str(uuid.uuid4()), str(uuid.uuid4())
+    for sid in (bad, good):
+        private_dir(root / sid / 'g000001')
+        store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
+    store.append_bytes(bad, 1, 'stdout', b'unindexed crash tail')
+    store.db.close()
+    reconcile = Host.reconcile_pending_inputs
+    def fail_one(self, record, **kwargs):
+        reconcile(self, record, **kwargs)
+        if record['native_uuid'] == bad:
+            self.store.put('receipts', bad, {'message_uuid': 'partial', 'completed': False}, 'partial')
+            self.store.event(bad, 1, 'fixture_must_roll_back')
+            raise ValueError('one reconstruction failed')
+    monkeypatch.setattr(Host, 'reconcile_pending_inputs', fail_one)
+    host = Host(root, tmp_path / 'host.sock', builder, auth)
+    try:
+        assert host.state(bad)['reconstruction_error'] == 'ValueError'
+        assert host.state(good)['owner'] == 'gone' and 'reconstruction_error' not in host.state(good)
+        kinds = [row[0] for row in host.store.db.execute('SELECT kind FROM events WHERE sid=?', (bad,))]
+        assert kinds == ['incident']  # only reconstruction_failed, outside the rolled-back record
+        assert host.store.records('incidents', bad)[0]['category'] == 'reconstruction_failed'
+        assert host.store.get('receipts', bad, 'partial') is None
+        assert host.store.path(bad, 1, 'stdout').read_bytes() == b'unindexed crash tail'
+        assert host.store.db.execute('SELECT COUNT(*) FROM stream_ends WHERE sid=?', (bad,)).fetchone()[0] == 0
+        assert host.store.db.execute('SELECT COUNT(*) FROM stream_ends WHERE sid=?', (good,)).fetchone()[0] == 3
+        assert {row['execution_id'] for row in asyncio.run(host.dispatch({'method': 'list', 'params': {'all': True}}))} == {
+            'cc-' + bad, 'cc-' + good}
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
+
+
+def test_reconstruct_stream_cache_handles_old_writer_and_only_the_unindexed_raw_tail(tmp_path):
+    root = tmp_path / 'state'
+    sid = str(uuid.uuid4())
+    private_dir(root / sid / 'g000001')
+    store = Store(root)
+    store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
+    store.append_bytes(sid, 1, 'stdout', b'old!')
+    store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=4)
+    store.db.close()
+    host = Host(root, tmp_path / 'host.sock', builder, auth)
+    host.store.db.close()
+    os.close(host.host_lock)
+    with (root / sid / 'g000001/stdout.bin').open('ab') as raw:
+        raw.write(b'newTAIL')
+    with sqlite3.connect(root / 'host.sqlite3') as old:
+        old.execute('INSERT INTO events(sid,generation,kind,detail,stream,offset,length) VALUES (?,?,?,?,?,?,?)',
+                    (sid, 1, 'old_writer', '{}', 'stdout', 4, 3))
+    host = Host(root, tmp_path / 'host.sock', builder, auth)
+    try:
+        gap, = [event for event in host.store.replay(sid=sid, limit=100)['events']
+                if event['kind'] == 'raw_reconciliation_gap']
+        assert gap['offset'] == 7 and gap['length'] == 4 and gap['detail']['semantic_replay'] is False
+        assert base64.b64decode(host.store.raw(gap['cursor'])['base64']) == b'TAIL'
+        assert host.store.db.execute('SELECT end FROM stream_ends WHERE sid=? AND generation=? AND stream=?',
+                                     (sid, 1, 'stdout')).fetchone()[0] == 11
+        trace = []
+        host.store.db.set_trace_callback(trace.append)
+        assert host.index_raw_gaps(host.state(sid)) == []
+        assert not any('MAX(offset+length)' in sql for sql in trace)
     finally:
         host.store.db.close()
         os.close(host.host_lock)
