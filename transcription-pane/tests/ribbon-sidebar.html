@@ -136,8 +136,15 @@
      const p=await mount('phone',phone,phoneCss+'\n'+glareCss),pin=p.d.getElementById('sessions-pinned'),pn=()=>managerNames(pin);
      check('phone has no desktop conversation icons and retains its bare-id copy',!p.d.querySelector('.session-conversation')&&pin.querySelector('.session-copy').getAttribute('aria-label')==='Copy session UUID');
     check('phone Programs has the same newest-group reload fallback',pn()===family227&&p.api.state.session===null);
+    const fold=p.d.getElementById('sessions-pinned-fold'),shown=n=>n.getClientRects().length>0;
+    check('phone Programs folds the whole mixed-backend family into one line saying how many and which; the desktop has no line and keeps its family shown',
+      shown(fold)&&!shown(pin)&&fold.textContent==='▸3 Managers:Manager-Session-227, Manager-Session-227-a, Manager-Session-227-b'&&
+      !el('sessions-pinned-fold')&&el('sessions-pinned').dataset.folded===undefined&&shown(el('sessions-pinned')));
+    fold.click();await sleep(10);
+    check('one tap on that line shows the family under it',shown(pin)&&fold.getAttribute('aria-expanded')==='true'&&fold.textContent.startsWith('▾3 Managers:'));
     p.api.selectManagerFamily(p.rows.old,[...p.rows.claude,...p.rows.oc]);p.api.selectManagerFamily(p.rows.worker,[...p.rows.claude,...p.rows.oc]);p.api.selectManagerFamily(null,[...p.rows.claude,...p.rows.oc]);
-    check('phone non-Manager/null picker updates retain older chosen family',pn()==='Manager-Session-225|Manager-Session-225-a');
+    check('phone non-Manager/null picker updates retain older chosen family, and the line follows it',pn()==='Manager-Session-225|Manager-Session-225-a'&&
+      fold.textContent==='▾2 Managers:Manager-Session-225, Manager-Session-225-a');
     const proles=[...pin.querySelectorAll('.role-word[data-role=manager]')].map(n=>n.getBoundingClientRect().left);
     check('phone Claude and OpenCode Manager left edges align too',Math.max(...proles)-Math.min(...proles)<1);
     const pm=pin.querySelector('.session-meta'),normal=parseFloat(p.w.getComputedStyle(pm).fontSize);p.d.documentElement.dataset.glare='on';

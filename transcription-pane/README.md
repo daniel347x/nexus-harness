@@ -2794,6 +2794,13 @@ row (programs, freestanding trees, root rows' subagent lists; inner states kept)
 home sections, keeping Running now open; **Show running** then opens only what is busy
 or waiting, by the desktop's own per-program fold-to-active rule, applied to every program and
 freestanding tree, with only the sections that draw that work left open.
+On a phone-sized frame (either dimension under 500 CSS px, the compact draft's breakpoint; an iPhone
+upright or sideways, maximized or not) the pinned Manager family folds into **one thin line** above the
+list, so the programs get the screen: *▸ 3 Managers: Manager-Session-230, Manager-Session-230-a, …*
+(the count and the names as room allows), with **⛔** and an **N busy · N waiting** count for what it hides.
+A tap shows the family under it (▾), another folds it again; folded is the default, and the choice is
+kept on that device (`pane_sidebar_pinned_open`), independent of Collapse / Show running. An iPad-sized frame
+and the desktop sidebar show the family in full as before, with no line.
 
 **Reading other sessions (read-only).** **Read ›** on a Claude row in Programs (beside its ⧉; an
 expanded native subagent has its own) and **Read conversation ›** inside an OpenCode row's 💬 glance
@@ -3028,7 +3035,8 @@ view is visible; drafts and keys do not sync between devices. The phone's draft,
 last original, per-message journals and glare choice use only **`pane_m_v1:*`** keys, separate from the PC
 pane even when `/m` is opened on the same PC origin. Refine's **`refine_*`** settings are
 deliberately compatible. The reused Programs sidebar shares only its local display preferences
-(`pane_lineage_open` / `pane_sidebar_sections`) with that browser's desktop sidebar.
+(`pane_lineage_open` / `pane_sidebar_sections`) with that browser's desktop sidebar; its pinned-family
+fold (`pane_sidebar_pinned_open`) is the phone's own.
 Browser/profile/origin-local storage is not a server backup; quota
 failure prevents an unjournaled Send but keeps its full visible text. Refine can still run if
 its original backup fails, with the original retained on the page and a visible note.
@@ -3140,7 +3148,8 @@ also as replayed iPhone touch taps (touch pointer events, then the pointer leavi
 with the click delivered only if the tapped row is still the one under the finger), a glance's ⤢ Large sheet (over the whole
 frame, every message whole in large white type, no read of its own, following the glance's refresh at its newest end or
 at the place scrolled to, Close, closing with the glance) and the glance in glare mode (bright, larger, and back), with the
-frame storing nothing. `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
+frame storing nothing; and the pinned Manager family's one-line fold (folded by default, real touch taps showing and folding
+it, the kept choice, its busy count, sideways and iPad-sized frames). `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
 where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the four views
 keeping their thumb width and sliding on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
 greys near white, small print larger), a Programs frame and a View frame opened then starting lit with no storage of their own, a tap off
@@ -3177,6 +3186,11 @@ scroll offset during focus: keyboard resizes restore the previously visible end 
 while an already scrolled-up draft, a deliberate inner scroll, range selection or mid-text edit releases/avoids
 the pin. A compact box's opening tap may land short of the final character; a tall box's earlier caret is left native.
 Run just that check with `--suite phone-composer`.
+`phone-programs-max` runs the same way: the actual `/m` page with the actual Programs page in its frame (three Managers of
+one family, a dozen programs) at 390×844 with the visual viewport smaller than the layout viewport (664 px, as iOS reports
+it): Programs maximized fills exactly that visual viewport, the family is one line and the programs list keeps at least 70%
+of the frame and scrolls; one tap shows the family, another folds it, through restore, maximize again, a panned visual
+viewport and 844×390; an iPad Mini (744×1133) keeps the family in full with no line.
 `phone-keyboard-reading` runs the same way at Dan's iPhone page (428×751) with scroll anchoring off on the whole page,
 as on Safari ≤ 26 and as on his iPhone with iOS 27 (Chrome's anchoring hid the keyboard shell's jump from every other
 suite), and with iOS WebKit's coordinates (every box's client position counted from the visual viewport, `window.scrollY`

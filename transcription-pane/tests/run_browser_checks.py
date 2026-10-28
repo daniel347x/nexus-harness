@@ -24,11 +24,11 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-thinking', 'phone-glare', 'opencode-conversations',
           'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
-          'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'history', 'ribbon-sidebar')
+          'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'history', 'ribbon-sidebar', 'phone-programs-max')
 # Suites that need a real-time / trusted-event browser run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 CDP_SUITES = ('phone-caret', 'desktop-toast')
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
-DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-thinking')
+DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-thinking', 'phone-programs-max')
 
 
 def nexus_md_root():

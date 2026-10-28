@@ -21,6 +21,8 @@
   // A 📦 History session key (history_archive.SESSION_KEY): a Claude session or subagent, or an OpenCode ses_ id.
   const HISTORY_KEY = /^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})$/;
   const SIDEBAR_SECTIONS = 'pane_sidebar_sections';
+  // Phone Programs only: the pinned Manager family shown in full ('true') instead of folded to one line (the default).
+  const PINNED_OPEN = 'pane_sidebar_pinned_open';
   // "Open in CodeNomad": the request's state is read every FOCUS_POLL_MS until it is done, failed or expired.
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
@@ -54,7 +56,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: desktop rows fold children while separate conversation icons browse and validate Manager targets; phone taps stay unchanged. Inventory health, Manager-family/Running now/Favorites placement, glances, last-good rows and damaged-row notices stay independent.,
+  //   comment=Shared viewer/sidebar owner: desktop rows fold children while separate conversation icons browse and validate Manager targets; phone taps stay unchanged, and phone Programs remembers whether its pinned Manager family is folded to one line. Inventory health, Manager-family/Running now/Favorites placement, glances, last-good rows and damaged-row notices stay independent.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -84,7 +86,7 @@
       detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0,
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
-      sections:storedSections(), activeOnly:new Map(), unfolded:new Set(),
+      sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:sidebarOnly && storedOpen(PINNED_OPEN), pinnedFold:null,
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     // @beacon[
@@ -116,6 +118,7 @@
     function storedList(key) { try{const v=JSON.parse(doc.defaultView?.localStorage?.getItem(key) || '[]');return Array.isArray(v)?v.filter(x=>typeof x==='string'):[];}catch(_){return [];} }
     function storedPairs(key) { try{const v=JSON.parse(doc.defaultView?.localStorage?.getItem(key) || '[]');return new Map(Array.isArray(v)?v.filter(x=>Array.isArray(x)&&typeof x[0]==='string'&&typeof x[1]==='boolean'):[]);}catch(_){return new Map();} }
     function storeList(key,values) { try{doc.defaultView?.localStorage?.setItem(key,JSON.stringify(values));}catch(_){/* display preference only */} }
+    function storedOpen(key) { try{return doc.defaultView?.localStorage?.getItem(key)==='true';}catch(_){return false;} }
     function storedSections() {
       try{const value=JSON.parse(doc.defaultView?.localStorage?.getItem(SIDEBAR_SECTIONS) || '{}');
         if(!value || typeof value!=='object' || Array.isArray(value))return {collapsed:new Set(),activeOnly:new Set()};
@@ -864,6 +867,35 @@
     }
     function familyRows(rows,opencode=false) {
       return (rows || []).filter(row=>(opencode?openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent') && sameManagerFamily(row));
+    }
+    // @beacon[
+    //   id=opc-pane@paintPinnedFold,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Phone Programs: the pinned Manager family's one-line fold (m-programs.html #sessions-pinned-fold) above its rows. It says what it holds (how many Managers, their names as room allows) and the hidden rows' ⛔ and busy/waiting count; a tap shows or folds the family, folded by default and remembered on this device (pane_sidebar_pinned_open). m-programs.css folds phone-sized frames only, so an iPad and the desktop keep the family as it was. Repaints only when what it says changes, so a tap is never rebuilt under the finger.,
+    // ]
+    function paintPinnedFold(entries) {
+      const bar=$('sessions-pinned-fold'),box=$('sessions-pinned');
+      if(!sidebarOnly || !bar || !box)return;
+      const open=state.pinnedOpen,names=entries.map(entry=>entry.node?nodeName(entry.node):displayName(entry.row));
+      const own=entries.map(entry=>activityOf(entry.key).own),busy=own.filter(s=>s==='busy').length,waiting=own.filter(s=>s==='waiting').length;
+      const halted=entries.map(entry=>haltOf(entry.row || entry.node.row)?.line).filter(Boolean);
+      const doing=[busy?busy+' busy':null,waiting?waiting+' waiting':null].filter(Boolean).join(' · ');
+      box.dataset.folded=String(!open);bar.hidden=!entries.length;
+      const signature=JSON.stringify([open,names,doing,halted]);if(signature===state.pinnedFold)return;
+      state.pinnedFold=signature;
+      const word=element('span',(names.length>1?names.length+' Managers':'Manager')+':','role-word');word.dataset.role='manager';
+      bar.replaceChildren(element('span',open?'▾':'▸','pinned-fold-toggle'),word,element('span',names.join(', '),'pinned-fold-names'));
+      if(halted.length){const flag=element('span','⛔','halt-flag');flag.setAttribute('aria-label',halted.join('\n'));bar.append(flag);}
+      if(doing){const badge=element('span',doing,'rollup-badge');badge.dataset.state=waiting?'waiting':'busy';bar.append(badge);}
+      bar.setAttribute('aria-expanded',String(open));
+      bar.title=(open?'Fold the pinned Manager family into this line':'Show the pinned Manager family')+': '+names.join(', ');
+      bar.setAttribute('aria-label',bar.title+(halted.length?' · ⛔ usage limit':'')+(doing?' · '+doing:''));
+    }
+    function togglePinned() {
+      state.pinnedOpen=!state.pinnedOpen;
+      try{doc.defaultView?.localStorage?.setItem(PINNED_OPEN,String(state.pinnedOpen));}catch(_){/* display preference only */}
+      inventory(true);
     }
     // @beacon[
     //   id=opc-pane@selectManagerFamily,
@@ -2228,7 +2260,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with a sticky Manager family above Running now/Favorites/homes. Desktop session rows toggle launch/native children without expanders; a separate icon opens conversations and Manager validation, copy includes drawn facts. Phone taps/expanders, glance, paging, anchors, stars and detail lanes stay independent.,
+    //   comment=Rebuild shared sidebar trees with a sticky Manager family above Running now/Favorites/homes (on phone Programs behind its one-line fold, paintPinnedFold). Desktop session rows toggle launch/native children without expanders; a separate icon opens conversations and Manager validation, copy includes drawn facts. Phone taps/expanders, glance, paging, anchors, stars and detail lanes stay independent.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2317,8 +2349,8 @@
       for(const group of groups.values())group.entries.sort(group.programs?(a,b)=>b.created-a.created:homeOrder(group));
       // Pin in the SAME Manager order as home, not in backend/read/creation order; the selected sub-session never
       // jumps ahead of its primary, and a closed sibling never falls back into the lists below.
-      if(filter==='all')for(const entry of groups.get(MANAGER_SECTION.key)?.entries || [])if(placements.get(entry.key)==='pinned')
-        pinned.append(entry.node?treeNode(entry.node,{...entry,groupKey:MANAGER_SECTION.key}):item(entry.row));
+      const pinnedEntries=filter==='all'?(groups.get(MANAGER_SECTION.key)?.entries || []).filter(entry=>placements.get(entry.key)==='pinned'):[];
+      for(const entry of pinnedEntries)pinned.append(entry.node?treeNode(entry.node,{...entry,groupKey:MANAGER_SECTION.key}):item(entry.row));
       // The listed Managers' names, for the editor's ↳ New sub-session (opcSidebar.managerNames); a view filtered to
       // another role keeps the last full list.
       if(groups.has(MANAGER_SECTION.key) && ['all','manager'].includes(filter))state.managerNames=groups.get(MANAGER_SECTION.key).entries.map(entry=>managerKey(entry).names);
@@ -2608,6 +2640,7 @@
       }
       // The rows being read keep their place on screen across the swap (listAnchor), whatever moved above them.
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
+      paintPinnedFold(pinnedEntries); // before the telemetry fit and the detail reads measure the rows it may hide
       $('sessions-list').replaceChildren(fragment);
       teleFit();restoreList(reading);rememberList();
       if(state.reveal?.opened && !state.reveal.done && Date.now()-state.reveal.at<REVEAL_MS)revealScroll();
@@ -4707,6 +4740,7 @@
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
+      if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
       sideDivider();
       $('sessions-role').onchange=inventory;
       if($('sessions-view')){$('sessions-view').value=setView();$('sessions-view').onchange=()=>void setView($('sessions-view').value);}

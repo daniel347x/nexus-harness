@@ -571,6 +571,35 @@
       ocFree().querySelector('.session-meta').textContent.startsWith('OpenCode busy')&&
       $('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'));
 
+    // The pinned Manager family on a phone-sized frame: one thin line naming it, folded until tapped, so the programs get the screen.
+    const pinFold=$('sessions-pinned-fold'),pinBox=$('sessions-pinned'),onScreen=n=>!!n&&n.getClientRects().length>0;
+    check('on a 390 px phone the pinned Manager is one thin line naming it, folded by default with nothing stored, the list starting right under it',
+      onScreen(pinFold)&&!onScreen(pinBox)&&pinBox.dataset.folded==='true'&&pinFold.getAttribute('aria-expanded')==='false'&&
+      pinFold.textContent==='▸Manager:Manager-Session-184'&&pinFold.getBoundingClientRect().height<=40&&
+      w.getComputedStyle(pinFold.querySelector('.pinned-fold-names')).textOverflow==='ellipsis'&&
+      $('sessions-scroll').getBoundingClientRect().top-pinFold.getBoundingClientRect().bottom<12&&
+      !fx.storage.some(([op,key])=>op==='set'&&key==='pane_sidebar_pinned_open'));
+    const listFolded=$('sessions-scroll').clientHeight;
+    check('a real touch tap on the line shows the pinned Manager under it (▾), the choice kept on this device',
+      await touchTap(pinFold)&&await until(()=>onScreen(pinBox))&&pinFold.getAttribute('aria-expanded')==='true'&&pinFold.textContent.startsWith('▾')&&
+      pinBox.getBoundingClientRect().top>=pinFold.getBoundingClientRect().bottom-1&&pinBox.textContent.includes('Manager-Session-184')&&
+      $('sessions-scroll').clientHeight<listFolded&&fx.store.get('pane_sidebar_pinned_open')==='true');
+    check('a second real touch tap folds it back into the line, the list getting its room back',
+      await touchTap(pinFold)&&await until(()=>!onScreen(pinBox))&&pinFold.getAttribute('aria-expanded')==='false'&&
+      $('sessions-scroll').clientHeight===listFolded&&fx.store.get('pane_sidebar_pinned_open')==='false');
+    fx.rows.pinnedManager.liveState={primary_turn_open:true};
+    await click($('sessions-refresh'),()=>pinFold.querySelector('.rollup-badge')?.textContent==='1 busy');
+    check('folded, the line still says what its Manager is doing: busy shows as "1 busy" on it',
+      pinFold.querySelector('.rollup-badge')?.textContent==='1 busy'&&pinFold.querySelector('.rollup-badge').dataset.state==='busy'&&!onScreen(pinBox));
+    fx.rows.pinnedManager.liveState={};await click($('sessions-refresh'),()=>!pinFold.querySelector('.rollup-badge'));
+    frame.style.width='844px';frame.style.height='390px';await sleep(60);
+    check('a phone held sideways (844×390) folds it too',onScreen(pinFold)&&!onScreen(pinBox));
+    frame.style.width='744px';frame.style.height='1000px';await sleep(60);
+    check('an iPad-sized frame (744 px) never folds: no line, the pinned Manager shown in full as before, whatever this device chose',
+      !onScreen(pinFold)&&onScreen(pinBox)&&pinBox.dataset.folded==='true'&&pinBox.getBoundingClientRect().height>40);
+    frame.style.width='390px';await sleep(60);
+    check('back on the phone it is the folded line again',onScreen(pinFold)&&!onScreen(pinBox)&&$('sessions-scroll').clientHeight===listFolded);
+
     await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
     const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance','/api/pins']);
     check('every request the phone made was a read-only GET from the seven shared endpoints — no events, context, mailbox, send, rename, control, target or focus work',
@@ -605,8 +634,8 @@
       w.getComputedStyle(itemOf('freestanding, outside any program').querySelector('.session-twin')).cursor==='default');
 
     const sets=fx.storage.filter(([op])=>op==='set').map(([,key])=>key);
-    check('the phone wrote only its two display preferences and never a PC or phone-Manager key',
-      sets.length>0&&sets.every(key=>key==='pane_lineage_open'||key==='pane_sidebar_sections')&&
+    check('the phone wrote only its three display preferences and never a PC or phone-Manager key',
+      sets.length>0&&sets.every(key=>key==='pane_lineage_open'||key==='pane_sidebar_sections'||key==='pane_sidebar_pinned_open')&&
       !fx.storage.some(([,key])=>/pane_m_v1|refine_|pane_draft|pane_target|pane_journal/.test(key))&&fx.clipboardWrites.length===1);
 
     // The key to the telemetry: inside the collapsed "list info" block, plain words, laid out for a 390 px phone.

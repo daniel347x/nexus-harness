@@ -9,6 +9,20 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 /* One two-tap control: Collapse, then Show running (the smallest tree showing what is busy or waiting). */
 .phone-programs #sessions-cycle { flex: none; min-width: 112px; min-height: 40px; padding: 0 12px; font-size: 15px; font-weight: 600; white-space: nowrap; border-radius: 7px; }
 .phone-programs #sessions-cycle[data-next="running"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
+/* The pinned Manager family on a phone-sized frame (either dimension under 500 CSS px, /m's own compact breakpoint): one
+   line above the list (sessions.js paintPinnedFold) naming what it holds, folded until tapped, so the programs get the
+   screen; a tap shows the family under it, another folds it. A larger frame (iPad) never shows the line or folds. */
+#sessions-pinned-fold { display: none; }
+@media (max-width: 499px), (max-height: 499px) {
+  .phone-programs #sessions-pinned-fold:not([hidden]) { display: flex; align-items: center; gap: 0 6px; width: 100%; min-height: 34px; margin: 0 0 4px;
+    padding: 3px 8px; font: inherit; font-size: var(--side-fs); line-height: 1.3; text-align: left; white-space: nowrap; color: var(--side-label);
+    border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); cursor: pointer;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  .phone-programs #sessions-pinned-fold > .pinned-fold-toggle { flex: none; width: 12px; font-size: 11px; color: var(--side-group); }
+  .phone-programs #sessions-pinned-fold > .pinned-fold-names { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .phone-programs #sessions-pinned-fold > :is(.rollup-badge, .halt-flag) { margin-left: 0; }
+  .phone-programs #sessions-pinned[data-folded="true"] { display: none; }
+}
 /* A tap anywhere on a row with sessions under it opens or closes them. Rows, program names and
    headings are tap targets, not text: no double-tap selection or zoom (⧉ copies a UUID; glances stay selectable). */
 .phone-programs .session-open, .phone-programs .program-head, .phone-programs #sessions-list h3 {

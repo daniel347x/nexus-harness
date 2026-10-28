@@ -1,0 +1,159 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>iPhone Programs maximized: the pinned Manager family is one line and the programs get the screen — actual /m and Programs pages, real device metrics via CDP</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page at the emulated device"></iframe><pre id="results">running…</pre>
+<script>
+// Dan watches programs on his iPhone (Chrome on iOS 27, WebKit). The Manager family pinned above the Programs list took
+// two thirds of the screen, even with Programs maximized, leaving a sliver to scroll the programs in. Loads the ACTUAL
+// /m page (m.html with every stylesheet and script it names) with the ACTUAL Programs page in its frame (m-programs.html,
+// likewise), inert IO on both, three Managers of one family (230, 230-a, 230-b) and a dozen programs, at 390×844 through
+// run_phone_device_browser.cjs. iOS's visual viewport is smaller than the layout viewport (mocked at the page boundary as
+// iOS reports it: 664 of 844 px visible), and Programs maximized must fill exactly that. Inside it the family is one thin
+// line naming it, folded, and the programs list gets the rest of the frame and scrolls; one tap shows the family, another
+// folds it, and the choice holds across restore, maximize again, a panned visual viewport and the phone held sideways. An
+// iPad Mini (744×1133) keeps the family in full with no line, as before.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what='fixture wait',n=400)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw new Error((typeof what==='function'?what():what)+' did not settle');};
+  let seq=0;
+  try {
+    const statics=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',statics);
+    const SHARED=new Set(['tool-record-text.js','tool-preview-core.js']); // the pane serves these two from the extension's folder
+    const read=async name=>{const r=await fetch(new URL(name,SHARED.has(name)?shared:statics));if(!r.ok)throw new Error('missing '+name+' ('+r.status+')');return r.text();};
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    // A page as the pane serves it: every stylesheet and script it names inlined in its own order, the inert IO first.
+    const inline=async(page,mock,after={})=>{
+      let html=await read(page);
+      const styles=[...html.matchAll(/<link rel="stylesheet" href="\/([^"]+)">/g)],scripts=[...html.matchAll(/<script src="\/([^"]+)"><\/script>/g)];
+      const text=new Map(await Promise.all([...styles,...scripts].map(async m=>[m[1],await read(m[1])])));
+      for(const m of styles)html=html.replace(m[0],()=>'<style>'+text.get(m[1])+'</style>');
+      for(const m of scripts)html=html.replace(m[0],()=>'<script>'+safe(text.get(m[1])+(after[m[1]] || ''))+'<\/script>');
+      return html.replace(/<link [^>]*>/g,'').replace('<head>',()=>'<head><script>'+safe(mock)+'<\/script>');
+    };
+    const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000',now=Date.now()/1000;
+    const host=(n,extra)=>({source:'host',uuid:U(n),executionId:'cc-'+U(n),generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
+      scopes:[{scopeRef:'scope-'+n,label:'main'}],cwd:'/fixture/manager-sessions',createdAt:now-5000+n,lifecycle:'live',state:'ready',
+      capabilities:{nativeInput:true,controls:true,reconnect:true},liveState:{primary_turn_open:false,background_tasks:{}},...extra});
+    const manager=(n,title,extra={})=>host(n,{role:'Manager',displayRole:'manager',title,sessionLabel:title,nameSource:'chosen',...extra});
+    const family=[manager(1,'Manager-Session-230'),manager(2,'Manager-Session-230-a'),manager(3,'Manager-Session-230-b',{lifecycle:'closed'})];
+    const programs=Array.from({length:12},(_,i)=>{const core='PROG'+String(i+1).padStart(2,'0'),title='['+'ap:'+core+']-001 · ⚡ Program '+(i+1)+', a name long enough to wrap onto a second line on a phone';
+      return host(10+i,{role:'conductor',displayRole:'conductor',title,cwd:'/fixture/quick-worker',liveState:{primary_turn_open:i<2,background_tasks:{}},
+        lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:true,managerSession:'230',entryAction:'start',title}});});
+    const fx=window.programsMax={requests:[],frameRequests:[],pageErrors:[],frameErrors:[],frameStore:new Map(),viewport:{top:0,less:180},
+      managers:family,sessions:[...family.map(row=>({...row,role:'manager'})),...programs]};
+    // The /m page: its own reads answered inertly, and the visual viewport as iOS reports it (smaller than the layout viewport).
+    const outer=`
+      const fixture=parent.programsMax;
+      addEventListener('error',e=>fixture.pageErrors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.pageErrors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
+      const vv=new EventTarget();vv.offsetLeft=0;vv.pageLeft=0;vv.scale=1;
+      Object.defineProperty(vv,'pageTop',{get:()=>(document.scrollingElement?.scrollTop||0)+vv.offsetTop});
+      const sync=()=>{vv.width=innerWidth;vv.offsetTop=fixture.viewport.top;vv.height=innerHeight-fixture.viewport.top-fixture.viewport.less;vv.dispatchEvent(new Event('resize'));};
+      sync();Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
+      window.__syncViewport=sync;addEventListener('resize',sync);
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      window.fetch=async(url,options={})=>{
+        url=String(url);fixture.requests.push([url,options.method||'GET']);
+        const u=new URL(url,parent.location.href);let data;
+        if(u.pathname==='/api/claude/sessions')data=env({sessions:fixture.managers,hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        else throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };`;
+    // The Programs frame: the sidebar's own reads, inert; its display preferences in a store this fixture can read.
+    const inner=`
+      const fixture=window.top.programsMax;
+      addEventListener('error',e=>fixture.frameErrors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.frameErrors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=fixture.frameStore;
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x}),oc=x=>({schemaVersion:1,backend:'opencode',...x});
+      window.fetch=async(url,options={})=>{
+        url=String(url);fixture.frameRequests.push([url,options.method||'GET']);
+        const u=new URL(url,window.top.location.href),q=Object.fromEntries(u.searchParams);let data;
+        if(u.pathname==='/api/claude/sessions')data=env({sessions:fixture.sessions,hasMore:false,status:'complete',listWindowDays:7,diagnostics:[]});
+        else if(u.pathname==='/api/opencode/programs')data=oc({status:'complete',error:null,observedAt:Date.now()/1000,sessions:[]});
+        else if(u.pathname==='/api/opencode/activity')data=oc({status:'complete',observedAt:Date.now()/1000,active:[],sessions:[]});
+        else if(u.pathname==='/api/pins')data={schemaVersion:1,pins:{}};
+        else if(u.pathname==='/api/claude/turns')data=env({uuid:q.uuid,turnFacts:null});
+        else if(u.pathname==='/api/claude/subagents')data=env({sessionRef:q.sessionRef,sessions:[],hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/telemetry')data={schemaVersion:1,backend:'telemetry',status:'complete',program:q.program?'[ap:'+q.program+']':null,asOf:1,sessions:{}};
+        else throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };`;
+    const frame=document.getElementById('phone');
+    frame.srcdoc=await inline('m.html',outer,{'m.js':'\nfixture.api=phoneManager;'});
+    await new Promise(r=>frame.onload=r);
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),rect=n=>n.getBoundingClientRect(),shown=n=>!!n&&n.getClientRects().length>0;
+    await until(()=>fx.api,()=>'the actual /m page did not start: '+fx.pageErrors.join('; '));
+    const api=fx.api;
+    const device=async(width,height,viewport)=>{
+      fx.viewport=viewport;const token='d'+(++seq);window.deviceRequest={width,height,mobile:true,token};
+      await until(()=>window.deviceApplied===token,'device '+width+'x'+height);await sleep(250);
+      w.__syncViewport();await sleep(200);
+    };
+    check('the emulated device is an iPhone, 390×844 with touch, its visual viewport (664 px) smaller than its layout viewport as on iOS',
+      w.innerWidth===390&&w.innerHeight===844&&w.visualViewport.height===664&&w.matchMedia('(pointer: coarse)').matches);
+    // Programs: the actual sidebar page in the page's own frame (as phone-viewer mounts it), opened by the real view tab.
+    const programsFrame=el('programs-frame');
+    programsFrame.srcdoc=await inline('m-programs.html',inner);
+    el('view-programs').click();
+    let pd=null,pw=null;
+    await until(()=>(pd=programsFrame.contentDocument)&&pd.getElementById('sessions-pinned-fold')&&!pd.getElementById('sessions-pinned-fold').hidden&&
+      pd.querySelectorAll('#sessions-list .program').length>=12,()=>'the Programs list · '+fx.frameErrors.join('; ')+' · '+JSON.stringify(fx.frameRequests.slice(-4)));
+    pw=programsFrame.contentWindow;
+    const fold=()=>pd.getElementById('sessions-pinned-fold'),box=()=>pd.getElementById('sessions-pinned'),list=()=>pd.getElementById('sessions-scroll');
+    const family230='▸3 Managers:Manager-Session-230, Manager-Session-230-a, Manager-Session-230-b';
+    const thin=()=>shown(fold())&&rect(fold()).height<=40&&rect(list()).top-rect(fold()).bottom<12;
+    check('Programs on the iPhone: the pinned family of three is one thin line naming it ('+Math.round(rect(fold()).height)+' px), its rows hidden, the list right under it',
+      thin()&&!shown(box())&&fold().textContent===family230&&box().querySelectorAll('.session-item').length===3);
+
+    el('programs-max').click();await sleep(200);
+    const panel=rect(el('programs')),frameBox=rect(programsFrame);
+    check('maximized, Programs fills exactly the visual viewport ('+Math.round(panel.top)+'+'+Math.round(panel.height)+' px of 844), its frame inside it',
+      api.state.maximized==='programs'&&Math.abs(panel.top)<1&&Math.abs(panel.height-664)<1&&frameBox.top>=panel.top&&frameBox.bottom<=panel.bottom+1&&!shown(el('top')));
+    const share=()=>list().clientHeight/pw.innerHeight,folded=list().clientHeight;
+    check('inside it the programs get the screen: the list is '+Math.round(share()*100)+'% of the frame ('+folded+' of '+pw.innerHeight+' px) under the one-line family',
+      thin()&&!shown(box())&&share()>=0.7);
+    list().scrollTop=300;await sleep(50);
+    check('and the list scrolls the programs ('+list().scrollHeight+' px of rows in '+list().clientHeight+')',list().scrollHeight>list().clientHeight+200&&list().scrollTop>=299);
+    list().scrollTop=0;
+    fold().click();await until(()=>shown(box()),'the family shown');
+    const opened=list().clientHeight;
+    check('one tap on the line shows the whole family under it (▾), inside the maximized frame, the list keeping the rest ('+opened+' px)',
+      fold().getAttribute('aria-expanded')==='true'&&fold().textContent.startsWith('▾3 Managers:')&&[...box().querySelectorAll('.session-item')].every(shown)&&
+      rect(box()).top>=rect(fold()).bottom-1&&rect(box()).bottom<=pw.innerHeight&&opened<folded-100&&opened>0&&fx.frameStore.get('pane_sidebar_pinned_open')==='true');
+    fold().click();await until(()=>!shown(box()),'the family folded');
+    check('a second tap folds it into the line again and the list has its room back',thin()&&list().clientHeight===folded&&fx.frameStore.get('pane_sidebar_pinned_open')==='false');
+
+    el('programs-max').click();await sleep(200);
+    check('restored, Programs is the ordinary view again and the family stays folded',api.state.maximized===null&&shown(el('top'))&&!el('programs').hidden&&thin()&&!shown(box()));
+    el('programs-max').click();await sleep(200);
+    check('maximized again: still folded, the list '+Math.round(share()*100)+'% of the frame',api.state.maximized==='programs'&&thin()&&!shown(box())&&list().clientHeight===folded);
+
+    fx.viewport={top:60,less:180};w.__syncViewport();await sleep(250);
+    const panned=rect(el('programs'));
+    check('a panned, shorter visual viewport (60 px down, 604 tall): the panel follows it ('+Math.round(panned.top)+'+'+Math.round(panned.height)+'), the family one line, the list '+Math.round(share()*100)+'%',
+      Math.abs(panned.top-60)<1&&Math.abs(panned.height-604)<1&&thin()&&!shown(box())&&share()>=0.68);
+
+    await device(844,390,{top:0,less:0});
+    check('the iPhone held sideways (844×390): still one line, folded, the list under it',w.innerWidth===844&&api.state.maximized==='programs'&&thin()&&!shown(box()));
+
+    await device(744,1133,{top:0,less:0});
+    check('an iPad Mini (744×1133) keeps the family in full, as before: no line, all three rows shown above the list',
+      w.innerWidth===744&&!shown(fold())&&shown(box())&&[...box().querySelectorAll('.session-item')].every(shown)&&rect(list()).top>=rect(box()).bottom-1);
+    el('programs-max').click();await sleep(200);
+    check('and so in the iPad\'s ordinary view',api.state.maximized===null&&!shown(fold())&&shown(box()));
+
+    check('the Programs frame made only read-only GETs and raised no error ['+fx.frameErrors.join('; ')+']',
+      fx.frameErrors.length===0&&fx.frameRequests.length>0&&fx.frameRequests.every(([,method])=>method==='GET'));
+    document.body.dataset.testPassed='true';
+  } catch(e) { checks.push({name:'exception',passed:false,error:String(e.stack||e)}); document.body.dataset.testPassed='false'; }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);
+})();
+</script>
