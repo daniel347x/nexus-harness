@@ -534,7 +534,8 @@
     check('reopening reuses the mounted reader',diffStats.mounts===3&&diffRows().length===5);
     tool.querySelector('summary').click();phoneFixture.toolInput=null;phoneFixture.toolOutput=null;phoneFixture.toolDiff=undefined;
     phoneFixture.eventQueue.push({eventUpdates:[{...phoneFixture.events[2],thinking:[{blockIndex:0,availability:'stored',streaming:true,text:'Updated thinking summary 雪'}]}]});await api.readChat();
-    check('streamed thinking replacement preserves the mounted disclosure and open state',mixed.querySelector('.m-thinking')===thinking&&thinking.open&&
+    // The seen-badge probes above started a newer user round (27); updating old thinking must not reopen it.
+    check('streamed thinking replacement preserves the mounted disclosure and earlier-round collapsed state',mixed.querySelector('.m-thinking')===thinking&&!thinking.open&&
       thinking.querySelector('summary').textContent.includes('streaming')&&thinking.querySelector('pre').textContent==='Updated thinking summary 雪');
     check('reading does not wake or mutate a Manager',phoneFixture.posts.length===0&&phoneFixture.reconnects.length===0&&phoneFixture.controls.length===0);
     const partial=event(20,'assistant','streaming **start',{partial:true});
