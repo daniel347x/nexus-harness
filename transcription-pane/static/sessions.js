@@ -2517,9 +2517,16 @@
         if(facts.nameFade!==null){name.classList.add('program-name-age');name.setAttribute('style','--program-name-fade:'+facts.nameFade*100+'%');}
         title.append(name);
         const badge=rollupBadge(activityOf(p.key),{treeHidden:!open,agentsHidden:false});if(badge)title.append(badge);
-        const minimal=keys.every(key=>viewOpen(key,key===p.key?p.live || p.active:!key.startsWith('fold:'),entry)===minimalOpen(key));
-        const fold=element('span',minimal?'⊞':'⊟','program-fold');fold.title=minimal?'Open everything in this program':'Fold to what is active: everything busy or waiting stays visible';
-        pressable(fold,()=>{if(!minimal)for(const run of runs)for(const member of run.members)state.unfolded.delete(member.key);setViewOpen(keys,minimal?true:minimalOpen,entry);inventory();});title.append(fold);
+        // Two controls, each fresh on every click and neither an "open everything": ◉ closes everything in the program, then
+        // opens the least that shows every busy or waiting session; ⊟ closes the program and everything beneath it.
+        const foldTo=open=>{
+          for(const it of p.members){state.unfolded.delete(it.key);if(it.backend==='claude')state.expanded.delete(it.row.sessionRef);}
+          setViewOpen([...keys,...p.members.map(it=>'fold:'+it.key).filter(key=>!keys.includes(key) && viewOpen(key,false,entry))],open,entry);inventory();
+        };
+        const fold=element('span','◉','program-fold');fold.title='Show what is running: close everything in this program, then open only what shows each busy or waiting session';
+        pressable(fold,()=>foldTo(minimalOpen));
+        const shut=element('span','⊟','program-collapse');shut.title='Collapse everything: close this program and everything beneath it (opening it again shows only its first level)';
+        pressable(shut,()=>foldTo(false));title.append(fold,shut);
         const star=starButton('program:'+p.core,true);if(star)title.append(star);
         const meters=element('span',undefined,'program-meters');
         const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');

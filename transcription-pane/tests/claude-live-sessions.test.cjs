@@ -993,7 +993,7 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   assert.deepEqual(groups,['Running now · 1 program','Favorite programs · 0','Manager Sessions · 1','Quick programs · 1 program','Quick workers and helpers · quick-worker · 1']);
   const program=find(f.el('sessions-list'),'program')[0],head=program.children[0];
   assert.ok(program.classList.contains('active-program'),'an active program carries the outline');
-  assert.equal(find(head,'name-text')[0].textContent,'Pane round 7: programs');assert.equal(find(head,'program-fold')[0].textContent,'⊟');
+  assert.equal(find(head,'name-text')[0].textContent,'Pane round 7: programs');assert.equal(find(head,'program-fold')[0].textContent,'◉');assert.equal(find(head,'program-collapse')[0].textContent,'⊟');
   assert.equal(find(find(head,'program-meta')[0],'meta-status')[0].textContent,'[ap:UHZREM] · from Manager-Session-184 · 4 sessions');
   assert.ok(program.classList.contains('live'),'a busy OpenCode member keeps the program live (open)');
   const words=find(program,'role-word').map(n=>n.textContent);assert.deepEqual(words,['Conductor:','Lead seat:','Helper:','Worker:']);
@@ -2198,18 +2198,19 @@ test('desktop ⊟ is a two-state toggle read from what is open: first click clos
   head(core).onclick();assert.equal(button.dataset.next,'running');head(core).onclick();assert.equal(button.dataset.next,'collapse');
   button.onclick();assert.equal(open('p:'+core),false);assert.equal(open('s:'+a.leads[1].executionId),true);assert.equal(f.api.state.treeCycle,undefined);
 });
-test('T3.1: the program toggle folds to exactly the busy helper path and opens every tree node in one stored write',async()=>{
+test('T3.1: ◉ folds the program to exactly the busy helper path in one stored write, and every later click folds it the same way (never open everything)',async()=>{
   const core='U3PATH',{rows,conductors,leads,helpers}=threeBranches(core),storage=memoryStorage();
   helpers[1].liveState={primary_turn_open:true};const f=fixture(sessionsOf(...rows),{storage});await f.api.list();
-  assert.equal(programFold(f,core)?.textContent,'⊟');assert.equal(programFold(f,core).title,'Fold to what is active: everything busy or waiting stays visible');
+  assert.equal(programFold(f,core)?.textContent,'◉');assert.match(programFold(f,core).title,/^Show what is running: close everything in this program/);
   const before=storage.writes.length;programFold(f,core).onclick({stopPropagation(){}});
   assert.equal(storage.writes.length,before+1);assert.equal(storage.writes.at(-1)[0],'pane_lineage_open');
   const opens=f.api.state.lineageOpen;assert.equal(opens.get('p:'+core),true);
   conductors.forEach((c,i)=>assert.equal(opens.get('s:'+c.executionId),i===1));leads.forEach((lead,i)=>assert.equal(opens.get('s:'+lead.executionId),i===1));
   assert.equal(sidebarItems(f).length,5);assert.ok(sidebarItems(f).find(n=>n.classList.contains('active')).textContent.includes('helper 2'));
-  assert.equal(programFold(f,core).textContent,'⊞');assert.equal(programFold(f,core).title,'Open everything in this program');
+  assert.equal(programFold(f,core).textContent,'◉');
   let stopped=false;programFold(f,core).onkeydown({key:'Enter',preventDefault(){},stopPropagation(){stopped=true;}});assert.equal(stopped,true,'keyboard activation cannot bubble into the program head');
-  assert.equal(storage.writes.length,before+2);assert.ok([...opens.values()].every(Boolean));assert.equal(sidebarItems(f).length,9);
+  assert.equal(storage.writes.length,before+2);assert.equal(sidebarItems(f).length,5,'a second click is the same minimal fold, not open everything');
+  conductors.forEach((c,i)=>assert.equal(opens.get('s:'+c.executionId),i===1));
 });
 test('T3.2: quiet numbered Conductor runs fold on the first complete render, split around activity, and open with a label-less ribbon',async()=>{
   const core='U3RUNS',cs=Array.from({length:11},(_,i)=>cond(430+i,core,i+1,quietLive));cs[8].liveState={primary_turn_open:true};
@@ -2226,17 +2227,43 @@ test('T3.2: quiet numbered Conductor runs fold on the first complete render, spl
   assert.equal(find(programOf(f,core),'conductor-fold').length,1);
   assert.equal(f.api.state.activity.get('s:'+cs[9].executionId).own,'waiting','waiting splits runs just like busy');
 });
-test('T3.3: program minimal closes folds; program and setAllPrograms open them; global collapse preserves child and fold choices',async()=>{
+test('T3.3: ◉ closes open folds on every click; ⊟ closes the program and everything beneath it; setAllPrograms opens them; global collapse preserves child and fold choices',async()=>{
   const core='U3ALLS',cs=[1,2,3].map(n=>cond(450+n,core,n,quietLive));cs[2].liveState={primary_turn_open:true};
-  const f=fixture(sessionsOf(...cs));await f.api.list();const key='fold:s:'+cs[0].executionId;
-  assert.ok(find(programOf(f,core),'conductor-fold')[0]);find(programOf(f,core),'conductor-fold')[0].onclick();
+  const f=fixture(sessionsOf(...cs));await f.api.list();const key='fold:s:'+cs[0].executionId,ribbon=()=>find(programOf(f,core),'conductor-fold')[0];
+  assert.ok(ribbon());ribbon().onclick();
   assert.equal(f.api.state.lineageOpen.get(key),true);programFold(f,core).onclick();
-  assert.equal(f.api.state.lineageOpen.get(key),false);assert.equal(find(programOf(f,core),'conductor-fold')[0].textContent,'▸ Conductors -001 – -002');
-  assert.equal(programFold(f,core).textContent,'⊞');programFold(f,core).onclick();
-  assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(sidebarItems(f).length,3);
-  f.el('sessions-collapse').onclick();assert.equal(f.api.state.lineageOpen.get('p:'+core),false);assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(sidebarItems(f).length,0);
+  assert.equal(f.api.state.lineageOpen.get(key),false);assert.equal(ribbon().textContent,'▸ Conductors -001 – -002');
+  assert.equal(programFold(f,core).textContent,'◉');programFold(f,core).onclick();
+  assert.equal(f.api.state.lineageOpen.get(key),false,'a second ◉ never opens everything');assert.equal(sidebarItems(f).length,1);
+  ribbon().onclick();assert.equal(sidebarItems(f).length,3);
+  find(programOf(f,core),'program-collapse')[0].onclick();
+  assert.equal(f.api.state.lineageOpen.get('p:'+core),false);assert.equal(f.api.state.lineageOpen.get(key),false);assert.equal(sidebarItems(f).length,0);
+  find(programOf(f,core),'program-head')[0].onclick();assert.equal(ribbon().textContent,'▸ Conductors -001 – -002','reopened, only its first level shows');assert.equal(sidebarItems(f).length,1);
+  ribbon().onclick();f.el('sessions-collapse').onclick();assert.equal(f.api.state.lineageOpen.get('p:'+core),false);assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(sidebarItems(f).length,0);
   f.api.state.lineageOpen.set(key,false);f.api.setAllPrograms(true);
-  assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(find(programOf(f,core),'conductor-fold')[0].textContent,'▾');assert.equal(sidebarItems(f).length,3);
+  assert.equal(f.api.state.lineageOpen.get(key),true);assert.equal(ribbon().textContent,'▾');assert.equal(sidebarItems(f).length,3);
+});
+test('demo: ◉ is fresh on every click (a newer Conductor holding the active work closes the old one still open); ⊟ leaves only the first level, beside ◉',async()=>{
+  const core='DEMO01',cs=[1,2].map(n=>cond(800+n,core,n,quietLive));
+  const lead1=seat(803,{program:core,kind:'seat',seatRole:'lead',conductorN:1,title:'old lead'},{...quietLive,displayRole:'lead-seat'});
+  const helper1=seat(804,{program:core,kind:'helper',parentSeat:lead1.executionId,title:'old helper'},{...quietLive,displayRole:'helper'});
+  const lead2=seat(805,{program:core,kind:'seat',seatRole:'lead',conductorN:2,title:'new lead'},{...quietLive,displayRole:'lead-seat'});
+  helper1.liveState={primary_turn_open:true};
+  const f=fixture(sessionsOf(...cs,lead1,helper1,lead2));await f.api.list();const open=key=>f.api.state.lineageOpen.get(key);
+  const title=find(programOf(f,core),'program-title')[0],shut=()=>find(programOf(f,core),'program-collapse')[0];
+  assert.equal(title.children.indexOf(programFold(f,core))+1,title.children.indexOf(shut()),'⊟ sits just right of ◉');
+  assert.equal(shut().textContent,'⊟');assert.match(shut().title,/^Collapse everything/);assert.equal(find(f.el('sessions-list'),'program-fold').filter(n=>n.textContent==='⊞').length,0);
+  programFold(f,core).onclick();
+  assert.equal(open('s:'+cs[0].executionId),true);assert.equal(open('s:'+lead1.executionId),true);assert.ok(treeOf(f,helper1));
+  // The work moves on: the old helper finishes and the newer Conductor's lead takes over, while the old Conductor stays open.
+  ownState(f,helper1);ownState(f,lead2,true);f.api.inventory();assert.ok(treeOf(f,helper1),'nothing folds by itself');
+  programFold(f,core).onclick();
+  assert.equal(open('s:'+cs[0].executionId),false,'one click closes the old Conductor');assert.equal(open('s:'+lead1.executionId),false);
+  assert.equal(open('s:'+cs[1].executionId),true);assert.ok(treeOf(f,lead2));assert.equal(treeOf(f,helper1),undefined);
+  // ⊟: the program and everything beneath it close; opening it again shows only its first level.
+  shut().onclick();assert.equal(open('p:'+core),false);for(const row of [cs[0],cs[1],lead1])assert.equal(open('s:'+row.executionId),false);
+  assert.equal(sidebarItems(f).length,0);find(programOf(f,core),'program-head')[0].onclick();
+  assert.equal(sidebarItems(f).length,2,'both Conductors, closed');assert.equal(treeOf(f,lead2),undefined);assert.equal(treeOf(f,lead1),undefined);
 });
 test('T3.4: a quiet Conductor containing the selected session or its selected native child never folds',async()=>{
   const core='U3SELE',{rows,conductors,leads}=threeBranches(core,470),f=fixture(sessionsOf(...rows));
@@ -2257,7 +2284,7 @@ test('T3.5: active only admits active programs and stubs, keeps them after quiet
   assert.equal(find(sidebarGroup(f,'Full programs'),'program').length,0);assertStub(sidebarGroup(f,'Full programs'),'↑ Pane round 7: programs · shown at top');
   let overlay=f.api.state.activeOnly.get('programs:full');assert.deepEqual([...overlay.shown],['p:U3ACTA']);
   a.rows.forEach(row=>ownState(f,row));f.api.inventory();assert.ok(programOf(f,'U3ACTA'),'once shown, a now-quiet entry stays');assert.equal(programOf(f,'U3ACTB'),undefined);
-  assert.equal(programFold(f,'U3ACTA').textContent,'⊟','its original minimal busy path survives quiet');
+  assert.equal(programOf(f,'U3ACTA').children[0].getAttribute('aria-expanded'),'true','its original minimal busy path survives quiet');
   programFold(f,'U3ACTA').onclick();assert.equal(overlay.open.get('p:U3ACTA'),false);assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);
   ownState(f,b.helpers[1],true);f.api.inventory();
   assert.deepEqual([...overlay.shown],['p:U3ACTA','p:U3ACTB']);assert.equal(overlay.open.get('p:U3ACTB'),true);

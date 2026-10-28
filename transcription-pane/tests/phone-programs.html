@@ -215,7 +215,7 @@
       program.querySelector('.program-title .name-text').textContent==='Phone programs: one sidebar renderer'&&
       program.querySelector('.program-meta > .meta-status').textContent==='[ap:TREE01] · from Manager-Session-184 · 6 sessions'&&
       program.querySelector('.program-head').getAttribute('aria-expanded')==='true'&&
-      program.classList.contains('live')&&program.classList.contains('active-program')&&program.querySelector('.program-fold').textContent==='⊟');
+      program.classList.contains('live')&&program.classList.contains('active-program')&&program.querySelector('.program-fold').textContent==='◉'&&program.querySelector('.program-collapse').textContent==='⊟');
 
     const left=n=>n.getBoundingClientRect().left,text=program.textContent;
     check('the tree nests Conductor → quick worker → its helper and the OpenCode helper, each level indented and in creation order',
@@ -526,12 +526,19 @@
     check('a double tap cannot select row text: rows, program names and headings are non-selectable and tap-optimised',
       [rowOf('a nested worker'),head(),groupOf('Other').querySelector('h3')].every(n=>(style(n).webkitUserSelect || style(n).userSelect)==='none'&&style(n).touchAction==='manipulation'));
 
-    const fold=()=>groupOf('Running now').querySelector('.program-fold');
+    const fold=()=>groupOf('Running now').querySelector('.program-fold'),shut=()=>groupOf('Running now').querySelector('.program-collapse');
     await click(fold(),()=>!itemOf('quiet leaf under the quiet branch'));
-    check('fold-to-active keeps every busy/waiting row and hides only the quiet branch, and the control then offers to open everything',
-      !itemOf('quiet leaf under the quiet branch')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet branch that folds away')&&fold().textContent==='⊞');
-    await click(fold(),()=>!!itemOf('quiet leaf under the quiet branch'));
-    check('opening everything brings the quiet branch back',fold().textContent==='⊟'&&!!itemOf('a nested worker')&&!!itemOf('quiet leaf under the quiet branch'));
+    check('◉ keeps every busy/waiting row and hides only the quiet branch; it stays ◉, with ⊟ beside it and no open-everything control',
+      !itemOf('quiet leaf under the quiet branch')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet branch that folds away')&&fold().textContent==='◉'&&
+      shut()?.textContent==='⊟'&&fold().nextElementSibling===shut()&&![...d.querySelectorAll('.program-fold')].some(n=>n.textContent==='⊞'));
+    await click(shut(),()=>head().getAttribute('aria-expanded')==='false');
+    await click(head(),()=>!!itemOf('-001'));
+    check('⊟ closes the program and everything beneath it: opened again, only its first level shows',
+      !!itemOf('-001')&&!itemOf('a nested worker')&&rowOf('-001').getAttribute('aria-expanded')==='false');
+    await click(fold(),()=>!!itemOf('waits on its Conductor'));
+    await click(rowOf('quiet branch that folds away'),()=>!!itemOf('quiet leaf under the quiet branch'));
+    check('◉ again gives the same minimal tree, and a tap opens the quiet branch by hand',
+      fold().textContent==='◉'&&!!itemOf('a nested worker')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet leaf under the quiet branch'));
 
     const cycle=$('sessions-cycle'),section=text=>groupOf(text).querySelector('h3 .section-toggle').getAttribute('aria-expanded');
     check('the phone has one two-tap control in place of ⊟ ⊞, offering Collapse first',
@@ -553,7 +560,7 @@
       !!itemOf('quiet branch that folds away')&&!itemOf('quiet leaf under the quiet branch')&&
       rowOf('quiet branch that folds away').getAttribute('aria-expanded')==='false'&&!!itemOf('freestanding, outside any program')&&
       !itemOf('under the freestanding worker')&&section('Running now')==='true'&&section('Quick programs')==='false'&&section('Manager Sessions')==='false'&&
-      fold().textContent==='⊞');
+      fold().textContent==='◉');
     await click(cycle,()=>cycle.textContent==='Show running');
     await click(cycle,()=>cycle.textContent==='Collapse');
     check('the two taps give the same minimal view again from the collapsed state',

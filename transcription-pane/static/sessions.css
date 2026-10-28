@@ -299,6 +299,10 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .tree-toggle { position:absolute; left:0; top:5px; cursor:pointer; user-select:none; width:12px; text-align:center; font-size:10px; line-height:16px; border-radius:3px; color:var(--side-group); }
 .tree-toggle:hover { color:var(--text); background:var(--surface-3); }
 .program-fold { flex:none; align-self:center; margin-left:auto; padding-left:6px; font-size:11px; font-weight:400; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
+/* A program's two fold controls, left of its ★: ◉ show what is running (activity yellow), ⊟ collapse everything. */
+.program-collapse { flex:none; align-self:center; padding:0 2px 0 6px; font-size:11px; font-weight:400; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
+.program-title > .program-fold { color:var(--active-outline); }
+.program-title > :is(.program-fold,.program-collapse):is(:hover,:focus-visible) { opacity:1; }
 .section-toggle { display:inline-block; margin-right:5px; font-size:10px; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .section-active { float:right; margin-left:6px; font-size:9.5px; font-weight:400; letter-spacing:0; text-transform:none; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .section-active[aria-pressed=true] { color:var(--text-2); opacity:1; }
