@@ -261,7 +261,7 @@ class World:
             variant = args[args.index("--variant") + 1] if "--variant" in args else "xhigh"
             sid = self.make_fork(job, base, socket, variant)
             code = 1 if self.knobs.get("fork_exit") == job else 0
-            return code, (f"🚀 LEAD SEAT {sid} · forked from {base} ({AGENT}|openai/gpt-6.1-sol-fast · {variant}) · "
+            return code, (f"🚀 SEAT {sid} · forked from {base} ({AGENT}|openai/gpt-6.1-sol-fast · {variant}) · "
                           f"socket {socket}\n   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0\n"), ""
         if verb == "resume":
             base = args[1]

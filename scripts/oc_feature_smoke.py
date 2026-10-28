@@ -14,6 +14,8 @@ Claude host (no Claude session is created here at all).
 The Conductor supplies the owned inputs — this tool creates NO Workflowy node and writes NO socket. A manifest names
 the scratch sockets, the program, the read-only material and the expected markers; their notes are written by the
 Conductor before the run. It never stages/commits/merges and never signals a process.
+Only invocation-specific allocation announcements (or the fork owner's known-id re-tag failure) establish cleanup
+ownership; source/correction/wait/busy-holder references never do. A late failure keeps a positively known allocation.
 
 THE JOURNEY (TEST-03)
   1. dispatch a LEAD PRE-PASS on the pinned model/level (default pin: openai/gpt-6.1-sol-fast#xhigh),
@@ -599,22 +601,52 @@ class Smoke:
 
     # -- the CLI's returned id --------------------------------------------------------
 
+    # @beacon[
+    #   id=opc@smoke-allocation-provenance,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Smoke-owned ids come only from this invocation's source/socket-bound allocation announcement or the fork owner's returned-id re-tag failure; diagnostic/correction/wait/holder references never authorize cleanup.,
+    # ]
     def sid_from(self, rec: dict, step: str) -> tuple[str | None, str]:
-        text = (rec.get("stdout") or "") + "\n" + (rec.get("stderr") or "")
+        """Read allocation provenance, not arbitrary ids mentioned by the CLI.
+
+        Fresh/fork announcements bind the new id to this invocation's socket/source. Re-tagging can fail inside
+        fork_session before cmd_fork announces: that owner's first error line still identifies its returned fork.
+        Extension acknowledges an already-owned conversation and never allocates another session.
+        """
+        stdout, stderr = rec.get("stdout") or "", rec.get("stderr") or ""
         known = {v["id"] for v in self.sessions.values()}
-        tokens = list(dict.fromkeys(SES_RE.findall(text)))
-        new = [t for t in tokens if t not in known]
-        if len(new) == 1:
-            return new[0], "new"
-        if not new:
-            same = [t for t in tokens if t in known]
-            if len(same) == 1:
-                return same[0], "same"
-        if not tokens:
-            return None, f"{step}: no ses_ id in the output"
-        return None, f"{step}: ambiguous ses_ ids in the output: {tokens}"
+        sid = SES_RE.pattern
+        if step == "extension":
+            pattern = rf"^📨 FOLLOW-UP sent to ({sid}) · socket {re.escape(self.sockets['extension'])} ·"
+            ids = set(re.findall(pattern, stdout, re.MULTILINE))
+            return ((next(iter(ids)), "same") if ids == {self.sid("prepass")} else
+                    (None, "extension: no same-base follow-up acknowledgement"))
+        who = r"(?:LEAD SEAT|SEAT|WORKER|HELPER)"
+        if step == "dispatch":
+            pattern = (rf"^🚀 {who} ({sid}) · .+ · fresh, no seat base · socket "
+                       rf"{re.escape(self.sockets['prepass'])} · PRE-PASS(?:\s|$)")
+        elif step.startswith("fork-") and step[5:] in FORK_JOBS:
+            job = step[5:]
+            pattern = (rf"^🚀 {who} ({sid}) · forked from {re.escape(self.sid('prepass'))} "
+                       rf"\(.+\) · socket {re.escape(self.sockets[job])}(?:\s|$)")
+        else:
+            return None, f"{step}: not an allocation command"
+        evidence = [(s, f"{step} allocation announcement") for s in re.findall(pattern, stdout, re.MULTILINE)]
+        if step.startswith("fork-") and rec.get("exit") != 0:
+            # A busy diagnostic can contain holder titles/advice: only the error owner's FIRST error line counts.
+            first_error = next((line.strip() for line in stderr.splitlines() if line.lstrip().startswith("❌")), "")
+            retag = re.match(rf"^❌ re-tagging fork ({sid}) →", first_error)
+            if retag:
+                evidence.append((retag.group(1), "fork_session returned id before re-tag failure"))
+        ids = {s for s, _ in evidence}
+        if len(ids) == 1 and not ids.intersection(known):
+            allocation = next(iter(ids))
+            return allocation, "; ".join(dict.fromkeys(why for s, why in evidence if s == allocation))
+        return None, f"{step}: no unambiguous new allocation proof (diagnostic/reference ids are not ownership)"
 
     def record_session(self, name: str, sid: str, how: str) -> None:
+        """Record only an allocation established by sid_from, before any subsequent inspection/failure."""
         self.sessions[name] = {"id": sid, "recorded_at": _iso(self._clock()), "how": how}
         print(f"   {name} id recorded immediately: {sid}", flush=True)
 
@@ -835,6 +867,7 @@ class Smoke:
     # -- the journey ------------------------------------------------------------------
 
     def dispatch(self) -> None:
+        """Dispatch once, recording positively established allocation before testing the launch result."""
         model = f"{self.model['providerID']}/{self.model['id']}#{self.model['variant']}"
         args = ["dispatch", "--agent", self.m["agent"], "--lead", "--pre-pass",
                 "--socket", self.sockets["prepass"], "--program", self.m["program"],
@@ -993,6 +1026,7 @@ class Smoke:
     # -- fork / extension steps -------------------------------------------------------
 
     def fork_job(self, job: str, *, variant: str | None) -> None:
+        """Fork once through the CLI; keep known allocation after late errors, never own diagnostic/source ids."""
         base = self.sid("prepass")
         before = self.snapshot(f"base-before-{job}")
         args = ["fork", "--base", base, "--socket", self.sockets[job], "--no-wait"]
@@ -1008,7 +1042,7 @@ class Smoke:
         if not sid:
             raise SmokeError(f"fork {job} returned no usable session id ({how})")
         if rec["exit"] != 0:
-            raise SmokeError(f"fork {job} exited {rec['exit']} after announcing {sid}; the id is recorded for "
+            raise SmokeError(f"fork {job} exited {rec['exit']} after identifying allocation {sid} ({how}); recorded for "
                              "inspection and exact-id cleanup, and no job is assumed to have started")
         first = self.read_session(sid) or {}
         self.check_fork_identity(job, first, before, variant)
