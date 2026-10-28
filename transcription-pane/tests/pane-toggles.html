@@ -1,0 +1,153 @@
+<!doctype html><meta charset="utf-8"><title>Desktop pane toggles: actual pane markup, Claude mode</title>
+<style>body{margin:0}#pane{width:1400px;height:1000px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual pane markup, inert transport"></iframe><pre id="results">running…</pre>
+<script>
+// The header's four pane toggles (app.js paneToggles): every combination of hidden panes, the room the rest take,
+// dividers, nothing remounted, persistence across a reload, OpenCode mode, View re-showing the conversation, narrow stacking.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  try{
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,app,defaults,refineCore,refineView,historyHTML,historyJS,historyCSS]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','sessions.html','sessions.js','sessions.css'].map(read));
+    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
+    const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
+    // One store per page that outlives a reload of that page (the browser's localStorage, as far as this test needs).
+    window.inert={requests:[],channels:[],stores:{editor:new Map(),viewer:new Map()}};
+    const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
+      scope:'main',source:'host',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,title:'Fixture Manager',role:'Manager',generation:1,
+      executionId:'cc-11111111-1111-4111-8111-111111111111',contextIdentity:ref('C'),capabilities:{history:true,nativeInput:false,controls:false}};
+    const session={...t,cwd:'fixture only',status:'ready',scopes:[{scopeRef:t.scopeRef,label:'main'}]};
+    const events=Array.from({length:60},(_,n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text:'fixture prose '+n+'\n'+'a long line of conversation text. '.repeat(12),calls:[]}));
+    const page=env({...t,events,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('D'),targetInfo:t,liveState:{status:'ready',owner:'live'}});
+    inert.transport=async(url,opts)=>{
+      inert.requests.push([url,opts?.body]);let d;
+      if(url.startsWith('/api/claude/sessions'))d=env({sessions:[session],status:'complete',hasMore:false});
+      else if(url==='/api/pins')d={schemaVersion:1,pins:{}};
+      else if(url.startsWith('/api/claude/events')||url.startsWith('/api/claude/target'))d=page;
+      else if(url==='/api/tool-selection')d={epoch:'mail',revision:0,selection:null};
+      else if(url==='/api/claude/launch-defaults')d=env({name:'Manager-Session-185',model:'claude-opus-5-5',effort:'xhigh'});
+      else if(url==='/api/claude/first-messages')d=env({manager:'Hello, Manager-Session-{N}.',subSession:'Sub-session {N}-{letter}.'});
+      else if(url==='/api/active-session')d={sessionId:'ses_fixture',title:'CodeNomad',age_s:0,revision:1};
+      else if(url==='/oc/api/session/ses_fixture')d={data:{title:'CodeNomad',agent:'manager'}};
+      else throw new Error('No live route allowed '+url);
+      return new Response(JSON.stringify(d));
+    };
+    const mock=owner=>`
+      window.fixture={errors:[],owner:${JSON.stringify(owner)}};addEventListener('error',e=>fixture.errors.push(e.message));
+      const inert=top.inert,store=inert.stores[${JSON.stringify(owner)}];window.fetch=(...args)=>inert.transport(...args);
+      Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      window.BroadcastChannel=class{constructor(){inert.channels.push(this);}postMessage(data){for(const other of inert.channels)if(other!==this)queueMicrotask(()=>other.onmessage?.({data}));}close(){}};
+    `;
+    const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineView)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
+    const viewerMarkup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+    const frame=document.getElementById('pane');
+    let w,d,inner,hw,hd;
+    const el=id=>d.getElementById(id),he=id=>hd.getElementById(id),aside=()=>hd.querySelector('main > aside'),hmain=()=>hd.querySelector('main');
+    const load=async()=>{ // the editor page, then the sessions page in its conversation column (as the pane serves it)
+      frame.srcdoc=editorMarkup;await new Promise(r=>frame.onload=r);await sleep(80);
+      w=frame.contentWindow;d=w.document;
+      if(!d.body.classList.contains('claude-mode'))w.fixture.api.setBackend('claude');
+      inner=el('claude-sessions-frame');inner.srcdoc=viewerMarkup;await new Promise(r=>inner.onload=r);await sleep(120);
+      hw=inner.contentWindow;hd=hw.document;
+    };
+    await load();
+    const W=n=>n?n.getBoundingClientRect().width:0,shown=n=>!!n&&n.getClientRects().length>0&&n.getBoundingClientRect().width>0,near=(a,b)=>Math.abs(a-b)<=3;
+    const button=pane=>d.querySelector(`[data-pane-toggle="${pane}"]`),PANES=['dictation','tool','sidebar','conversation'];
+    const pressed=()=>PANES.filter(p=>button(p).getAttribute('aria-pressed')==='true');
+    const visible=()=>({dictation:shown(el('editor-main')),tool:shown(el('tool-column')),sidebar:shown(inner)&&shown(aside()),conversation:shown(inner)&&shown(he('history'))});
+    const setHidden=async hidden=>{for(const p of PANES)if((button(p).getAttribute('aria-pressed')==='false')!==hidden.includes(p))button(p).click();await sleep(40);};
+
+    // The header: four compact toggles right after 📄 View, all on by default; today's page unchanged.
+    const group=el('pane-toggles');
+    check('the four toggles sit right of 📄 View, before the status, all pressed (shown) by default',el('glimpse-link').nextElementSibling===group&&group.nextElementSibling===el('status')&&
+      group.getBoundingClientRect().left>=el('glimpse-link').getBoundingClientRect().right&&pressed().length===4&&PANES.every(p=>!button(p).disabled&&button(p).classList.contains('mini')));
+    const v0=visible();
+    check('default Claude layout is today\'s: every pane shown, three dividers shown',v0.dictation&&v0.tool&&v0.sidebar&&v0.conversation&&shown(el('tool-divider'))&&shown(el('main-divider'))&&shown(he('sessions-divider')));
+
+    // The conversation has a reading position, not following; the draft has a scrolled position too.
+    const waitFor=async(test,ms=3000)=>{for(const end=Date.now()+ms;Date.now()<end;await sleep(50))if(test())return true;return !!test();};
+    // Open the Manager through the viewer's own browse (the sidebar's row markup is not this suite's subject).
+    await hw.fixture.api.browse(session);await waitFor(()=>he('history-events').children.length>=40);
+    const box=el('transcript');box.value='unsaved dictation 😀\n'+'draft line\n'.repeat(200);box.scrollTop=300;
+    const viewport=he('history-viewport');hw.fixture.api.setFollow(false,{byScroll:true});viewport.scrollTop=120;await sleep(40);
+    const boxTop=box.scrollTop,viewTop=viewport.scrollTop,viewerWindow=inner.contentWindow,rows=he('history-events').children.length;
+    check('fixture: the conversation is loaded and scrolled, the draft scrolled',rows>=40&&viewTop>50&&boxTop>50);
+
+    // Every combination of hidden panes: the visible panes are exactly the pressed ones, the rest take the room, dividers follow.
+    const layoutOf=hidden=>{
+      const on=p=>!hidden.includes(p),vis=visible(),layout=W(el('pane-layout')),editor=on('dictation')||on('tool'),viewer=on('sidebar')||on('conversation'),why=[];
+      for(const p of PANES)if(vis[p]!==on(p))why.push(p+(vis[p]?' visible':' hidden'));
+      if(shown(el('tool-divider'))!==(on('dictation')&&on('tool')))why.push('tool divider');
+      if(shown(el('main-divider'))!==(editor&&viewer))why.push('main divider');
+      if(shown(he('sessions-divider'))!==(on('sidebar')&&on('conversation')&&viewer))why.push('side divider');
+      if(editor&&!viewer&&!near(W(el('pane-editor')),layout))why.push('editor not full width');
+      if(viewer&&!editor&&!near(W(inner),layout))why.push('conversation column not full width');
+      if(on('dictation')&&!on('tool')&&!near(W(el('editor-main')),W(el('pane-editor'))))why.push('dictation not its pair\'s width');
+      if(on('tool')&&!on('dictation')&&!near(W(el('tool-column')),W(el('pane-editor'))))why.push('tool not its pair\'s width');
+      if(on('sidebar')&&!on('conversation')&&!near(W(aside()),W(hmain())))why.push('sidebar not its pair\'s width');
+      if(on('conversation')&&!on('sidebar')&&!near(W(he('history')),W(hmain())))why.push('conversation not its pair\'s width');
+      if(d.documentElement.scrollWidth>frame.clientWidth+1)why.push('horizontal overflow');
+      return why;
+    };
+    for(let mask=1;mask<16;mask++){
+      const hidden=PANES.filter((_,i)=>mask&(1<<i));await setHidden(hidden);
+      const why=layoutOf(hidden);
+      check('hidden: '+hidden.join(' + ')+' → '+(why.join(', ')||'the visible panes take the room')+' · buttons '+(pressed().join(' ')||'none'),!why.length&&pressed().length===4-hidden.length);
+    }
+    check('all off: an empty window under the header (no editor, no conversation column, no divider)',
+      !shown(el('pane-editor'))&&!shown(el('claude-viewer'))&&!shown(el('main-divider'))&&shown(el('glimpse-link'))&&pressed().length===0);
+    check('the hidden set is remembered in this browser',JSON.stringify(JSON.parse(inert.stores.editor.get('pane_hidden_panes_v1')).sort())===JSON.stringify([...PANES].sort()));
+
+    // Named cases from the brief, each from all-off: only sidebar; sidebar+conversation; transcription only; tool only.
+    await setHidden(['dictation','tool','conversation']);
+    check('only the sidebar: the session list takes the whole window width',shown(aside())&&!shown(he('history'))&&near(W(inner),W(el('pane-layout')))&&near(W(aside()),W(hmain()))&&W(aside())>1000);
+    await setHidden(['dictation','tool']);
+    check('sidebar + conversation: the conversation column takes the whole width, with its own divider',near(W(inner),W(el('pane-layout')))&&shown(aside())&&shown(he('history'))&&shown(he('sessions-divider')));
+    await setHidden(['tool','sidebar','conversation']);
+    check('transcription only: the dictation column takes the whole width',near(W(el('editor-main')),W(el('pane-layout')))&&W(el('editor-main'))>1000);
+    await setHidden(['dictation','sidebar','conversation']);
+    check('tool only: the tool column takes the whole width',near(W(el('tool-column')),W(el('pane-layout')))&&W(el('tool-column'))>1000);
+
+    // Back to everything: nothing remounted, the draft, its scroll and the conversation's reading position as they were.
+    await setHidden([]);await sleep(80);
+    check('all on again: the same sessions page, the draft and its scroll position as they were',inner.contentWindow===viewerWindow&&he('history-events').children.length===rows&&
+      box.value.startsWith('unsaved dictation 😀')&&Math.abs(box.scrollTop-boxTop)<=1);
+    check('the conversation keeps its reading position (not following) across hide and show',Math.abs(viewport.scrollTop-viewTop)<=2&&!hw.fixture.api.state.follow);
+    check('dividers keep working for what remains: the main divider still resizes',(()=>{const before=W(el('pane-editor'));el('main-divider').focus();
+      el('main-divider').dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));return W(el('pane-editor'))>before+4;})());
+
+    // 📄 View lives in the conversation column: with that column hidden, View shows it again.
+    await setHidden(['sidebar','conversation']);
+    el('glimpse-link').click();await sleep(80);
+    check('📄 View with the conversation hidden shows the conversation column (its View pane), sidebar stays hidden',shown(inner)&&shown(he('history'))&&!shown(aside())&&
+      button('conversation').getAttribute('aria-pressed')==='true'&&button('sidebar').getAttribute('aria-pressed')==='false'&&he('history').dataset.pane==='view');
+    he('pane-conversation').click();
+
+    // A reload keeps the choice: the editor page, and the sessions page once it loads.
+    await setHidden(['dictation','conversation']);
+    await load();
+    check('after a reload the same panes are hidden, on the page and in the reloaded sessions page',pressed().join()==='tool,sidebar'&&!visible().dictation&&visible().tool&&visible().sidebar&&!visible().conversation&&
+      hd.documentElement.classList.contains('hide-conversation')&&!hd.documentElement.classList.contains('hide-sidebar')&&!layoutOf(['dictation','conversation']).length);
+
+    // OpenCode mode has no conversation column: the toggles are disabled and say why; dictation shows whatever was chosen.
+    w.fixture.api.setBackend('opencode');await sleep(60);
+    check('OpenCode mode: the toggles are disabled with a tooltip naming the Managers (Claude) surface, the dictation is shown',PANES.every(p=>button(p).disabled&&/Managers \(Claude\)/.test(button(p).title))&&
+      shown(el('transcript'))&&el('claude-viewer').hidden);
+    w.fixture.api.setBackend('claude');await sleep(60);
+    check('back in Claude mode the toggles work again, with their own tooltips and the remembered choice',PANES.every(p=>!button(p).disabled&&!/Managers \(Claude\)/.test(button(p).title))&&pressed().join()==='tool,sidebar'&&!layoutOf(['dictation','conversation']).length);
+
+    // The narrow stacked layout: hidden panes simply leave the stack.
+    frame.style.width='420px';await sleep(80);
+    check('narrow stacked layout: hidden panes leave the stack, no horizontal overflow',!visible().dictation&&visible().tool&&visible().sidebar&&!visible().conversation&&
+      d.documentElement.scrollWidth<=frame.clientWidth+1&&inner.getBoundingClientRect().top>=el('tool-column').getBoundingClientRect().bottom-1);
+    await setHidden([]);
+    check('narrow stacked layout with every pane on is today\'s stack',visible().dictation&&visible().tool&&visible().sidebar&&visible().conversation&&d.documentElement.scrollWidth<=frame.clientWidth+1);
+    frame.style.width='1400px';
+    check('isolated actual markup initialized without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
+  }catch(e){checks.push({name:e.message,passed:false,requests:(window.inert?.requests||[]).map(([u])=>u).slice(-40)});}
+  window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};document.body.dataset.testPassed=String(testResults.failed===0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+})();
+</script>

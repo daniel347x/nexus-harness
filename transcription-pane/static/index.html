@@ -14,6 +14,13 @@
   <header>
     <div class="title">🎙️ Manager App</div>
     <button id="glimpse-link" type="button" class="mini" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. Claude mode: in the conversation column (💬 brings the conversation back); OpenCode mode: over this pane, with Close. Dictation stays as it is">📄 View</button>
+    <!-- Pane toggles (app.js paneToggles; Claude mode): pressed = shown. A hidden pane is hidden, never reloaded, and the panes left take its room. -->
+    <span id="pane-toggles" class="pane-toggles" role="group" aria-label="Show or hide panes">
+      <button type="button" class="mini" data-pane-toggle="dictation" aria-pressed="true" title="Show or hide the dictation column (the draft stays as it is)">✎ Dictation</button>
+      <button type="button" class="mini" data-pane-toggle="tool" aria-pressed="true" title="Show or hide the tool column (the selected call stays held)">⚙ Tool</button>
+      <button type="button" class="mini" data-pane-toggle="sidebar" aria-pressed="true" title="Show or hide the sidebar: Programs and Manager sessions">☰ Sidebar</button>
+      <button type="button" class="mini" data-pane-toggle="conversation" aria-pressed="true" title="Show or hide the conversation column (and its View pane); 📄 View shows it again">💬 Conversation</button>
+    </span>
     <div id="status" class="status">starting…</div>
     <button id="status-history" type="button" class="mini" title="Full Send, Refine and other status messages from this page">Status</button>
     <div id="claude-account" class="account-switch" data-oc-accounts role="group" aria-label="Claude account">

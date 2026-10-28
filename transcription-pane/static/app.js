@@ -46,6 +46,7 @@ const K = {
   mainSplit: 'pane_main_split_v1',
   toolSplit: 'pane_tool_split_v1',
   detailsOpen: 'pane_claude_details_open_v1',
+  hiddenPanes: 'pane_hidden_panes_v1', // the header's pane toggles: JSON list of the hidden panes
 };
 const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
@@ -682,7 +683,7 @@ async function resolveTarget() {
 //   id=opc-pane@renderClaudeLayout,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Lazy same-origin sessions embed in Claude mode; retain dictation/inspector and iframe scroll on switches with no OpenCode layout or transport changes.,
+//   comment=Lazy same-origin sessions embed in Claude mode; retain dictation/inspector and iframe scroll on switches with no OpenCode layout or transport changes; redraws the header pane toggles (paneToggles).,
 // ]
 function renderClaudeLayout(native) {
   // Read the inspector's reading positions before any layout change: a reader inside a
@@ -694,6 +695,36 @@ function renderClaudeLayout(native) {
   if (viewer) viewer.hidden = !native;
   if (native && frame && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/sessions?embedded=1');
   if (placeToolInspector(native)) readers.forEach((r, i) => { if (r) { r.scrollTop = kept[i][0] || 0; r.scrollLeft = kept[i][1] || 0; } });
+  paneToggles();
+}
+const PANES = ['dictation', 'tool', 'sidebar', 'conversation'], paneScroll = new Map();
+// @beacon[
+//   id=opc-pane@paneToggles,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The header's four pane toggles (✎ Dictation, ⚙ Tool, ☰ Sidebar, 💬 Conversation), Claude mode only: flips one (or none, to redraw), remembers the hidden set in this browser and marks body and the sessions frame's root with hide-‹pane›; CSS hides the pane and its divider and the rest take its room. Never remounts: a pane's scroll positions are put back when it shows again.,
+// ]
+function paneToggles(flip = null) {
+  let stored = null; try { stored = JSON.parse(ls.get(K.hiddenPanes, '[]')); } catch (_) { /* unreadable: every pane shown */ }
+  let hidden = PANES.filter(pane => Array.isArray(stored) && stored.includes(pane));
+  const native = !!document.body?.classList?.contains?.('claude-mode');
+  let inner = null; try { inner = $('claude-sessions-frame')?.contentDocument || null; } catch (_) { /* not same-origin yet */ }
+  const root = pane => pane === 'dictation' ? $('editor-main') : pane === 'tool' ? $('tool-column') : inner?.querySelector?.(pane === 'sidebar' ? 'main > aside' : 'main > #history');
+  if (native && PANES.includes(flip)) {
+    const hide = !hidden.includes(flip), box = hide && root(flip);
+    // A box that stops rendering loses its scroll positions: note them now, put them back when it shows again.
+    if (box) paneScroll.set(flip, [box, ...box.querySelectorAll('*')].filter(n => n.scrollTop || n.scrollLeft).map(n => [n, n.scrollTop, n.scrollLeft]));
+    hidden = hide ? [...hidden, flip] : hidden.filter(pane => pane !== flip);
+    try { ls.set(K.hiddenPanes, JSON.stringify(hidden)); } catch (_) { /* display preference only */ }
+  }
+  for (const pane of PANES) document.body?.classList?.toggle('hide-' + pane, hidden.includes(pane));
+  for (const pane of ['sidebar', 'conversation']) inner?.documentElement?.classList?.toggle('hide-' + pane, hidden.includes(pane));
+  for (const button of document.querySelectorAll?.('[data-pane-toggle]') || []) {
+    button.dataset.title ??= button.title;
+    button.title = native ? button.dataset.title : 'Pane toggles apply to the Managers (Claude) surface';
+    button.disabled = !native; button.setAttribute('aria-pressed', String(!hidden.includes(button.dataset.paneToggle)));
+  }
+  if (flip && !hidden.includes(flip)) { for (const [n, top, left] of paneScroll.get(flip) || []) if (n.isConnected) { n.scrollTop = top; n.scrollLeft = left; } paneScroll.delete(flip); }
 }
 // @beacon[
 //   id=opc-pane@placeToolInspector,
@@ -2759,11 +2790,12 @@ function saveDraft() {
 //   id=opc-pane@desktopOpenInView,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop editor page's Open in View (handle-links.js through opcOpenInView, and the header's 📄 View with no handle): Claude mode hands the handle (a fresh View root, from the editor, or from the inspector rooted at the held call's conversation turn when known: opcOpenInView, inspectorTurn) to the sessions frame's View pane, waiting for that frame's load when it is not up yet; OpenCode mode opens the View sheet over the pane (glimpse.html in desktop-view-frame, loaded on first use with ?handle=…; a loaded one gets openHandle, or with no handle picks up the stored desktop history, resume). Never a new tab.,
+//   comment=The desktop editor page's Open in View (handle-links.js through opcOpenInView, and the header's 📄 View with no handle): Claude mode hands the handle (a fresh View root, from the editor, or from the inspector rooted at the held call's conversation turn when known: opcOpenInView, inspectorTurn) to the sessions frame's View pane, waiting for that frame's load when it is not up yet, and showing the conversation column first when its 💬 toggle hid it (paneToggles); OpenCode mode opens the View sheet over the pane (glimpse.html in desktop-view-frame, loaded on first use with ?handle=…; a loaded one gets openHandle, or with no handle picks up the stored desktop history, resume). Never a new tab.,
 // ]
 function desktopOpenInView(handle = null, origin = null) {
   if (document.body?.classList?.contains('claude-mode')) {
     const frame = $('claude-sessions-frame');
+    if (document.body.classList.contains('hide-conversation')) paneToggles('conversation'); // View lives in that column
     const go = () => {
       let view = null; try { view = frame?.contentWindow?.opcDesktopView || null; } catch (_) { return false; }
       if (!view) return false;
@@ -2824,6 +2856,8 @@ function wire() {
   if ($('claude-fold')) { $('claude-fold').onclick = () => toggleClaudeDetails(); toggleClaudeDetails(ls.get(K.detailsOpen, 'false') === 'true'); }
   columnDivider($('main-divider'), $('pane-layout'), '--main-split', K.mainSplit, 40, 20, 80);
   columnDivider($('tool-divider'), $('pane-editor'), '--tool-split', K.toolSplit, 45, 20, 70, true);
+  for (const button of document.querySelectorAll?.('[data-pane-toggle]') || []) button.onclick = () => paneToggles(button.dataset.paneToggle);
+  $('claude-sessions-frame')?.addEventListener?.('load', () => paneToggles()); // a (re)loaded sessions page gets its hide-* marks again
   $('recovery-close').onclick = () => $('recovery-dialog').close();
   $('backend-select').onchange = (e) => setBackend(e.target.value);
   $('claude-state-refresh').onclick = pollClaudeManager;

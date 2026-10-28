@@ -110,6 +110,10 @@ main { display:grid; grid-template-columns:clamp(200px,var(--side-width,34%),75%
 .side-divider:hover,.side-divider.dragging { background:var(--side-divider-hover); }
 body.side-dragging { cursor:col-resize; user-select:none; }
 body:not(.embedded) main { height:calc(100vh - 110px); }
+/* The editor page's ☰ Sidebar / 💬 Conversation toggles (app.js paneToggles) mark this embedded page's root: the hidden
+   column and the divider go (CSS only, nothing remounts), and the other column takes the full width. */
+html.hide-sidebar main > aside,html.hide-sidebar main > .side-divider,html.hide-conversation main > .side-divider,html.hide-conversation main > #history { display:none; }
+html.hide-sidebar main,html.hide-conversation main { grid-template-columns:minmax(0,1fr); }
 aside,section { min-width:0; }
 aside { display:flex; flex-direction:column; overflow:hidden; font-size:var(--side-fs); padding-right:2px; }
 button,select { font:inherit; background:var(--surface-3); color:inherit; border:1px solid var(--line-strong); border-radius:4px; padding:4px 8px; }

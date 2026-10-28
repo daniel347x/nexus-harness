@@ -12,7 +12,11 @@ CodeNomad heartbeats never retarget Claude. The embed is lazy and its hidden pol
 pause. `/sessions` remains an optional standalone read-only convenience.
 **Layout (round 5):** `[transcription column | tool column] | conversation`. One draggable
 divider sets the transcription/conversation split, another the tool column's width (pointer or
-Left/Right arrows, Home/End; both remembered in this browser). The tool inspector lives in
+Left/Right arrows, Home/End; both remembered in this browser). Four header toggles right of
+📄 View (**✎ Dictation · ⚙ Tool · ☰ Sidebar · 💬 Conversation**, Claude mode only, disabled in
+OpenCode mode) show or hide those panes in any combination, remembered in this browser: a hidden
+pane is hidden by CSS, never reloaded, its divider goes with it and the visible panes take its
+room (all off leaves only the header); 📄 View shows a hidden conversation column again. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
