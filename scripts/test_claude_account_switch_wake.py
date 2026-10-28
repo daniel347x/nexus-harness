@@ -411,14 +411,35 @@ def test_current_manager_unavailable_and_episode_controls_survive_recovery(tmp_p
 @pytest.mark.parametrize('cause,exit_code,retry_count', [
     ('own_turn', 3, 2), ('settlement', 3, 2), ('transition_lock', 3, 2),
     ('permanent', 3, 1), ('unknown', 3, 1), ('malformed', 3, 1), ('incomplete', 3, 1),
-    ('post_stop', 3, 1), ('lost_post_stop', 1, 1), ('restored_old', 1, 1)])
-def test_wrapper_retries_only_typed_pre_stop_transients(monkeypatch, cause, exit_code, retry_count):
+    ('post_stop', 3, 1), ('lost_post_stop', 1, 1), ('restored_old', 1, 1), ('real_observer', 3, 2)])
+def test_wrapper_retries_only_typed_pre_stop_transients(isolated, tmp_path, monkeypatch, cause, exit_code, retry_count):
+    import contextlib
+    import io
     import subprocess
     import oc_claude_restart as queue
     commands, popups = [], []
     args, operation = queue.bind_operation(['--close-idle', '--operation-id=retained-R'])
+    h = None
+    if cause == 'real_observer':
+        from test_claude_observer_switch import ObserverAwareHarness
+        from claude_headless import host as host_module
+        h = ObserverAwareHarness(tmp_path / 'host')
+        install(monkeypatch, h)
+        monkeypatch.setattr(host_module, 'witness', h.witness)
+        args, operation = queue.bind_operation([*ARGS, '--operation-id=retained-R'])
     def run(command, **kw):
         commands.append(command)
+        if h is not None:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = restart.main(command[2:])
+            receipt = queue.restart_envelope(stdout.getvalue(), operation)
+            assert receipt is not None
+            if len(commands) == 1:
+                assert code == 3 and queue.retryable(receipt)
+                assert 'prepare_observer_switch' in h.implemented
+                h.finish_turn()
+            return subprocess.CompletedProcess(command, code, stdout=stdout.getvalue(), stderr=stderr.getvalue())
         code = exit_code if len(commands) == 1 else 0
         receipt = {'schema': 'claude-restart/1', 'operation_id': operation,
             'admitted': True, 'request': {'kind': 'restart', 'account': None, 'close_idle': True,
@@ -438,7 +459,11 @@ def test_wrapper_retries_only_typed_pre_stop_transients(monkeypatch, cause, exit
     monkeypatch.setattr(queue.time, 'sleep', lambda seconds: None)
     monkeypatch.setattr(queue.time, 'monotonic', lambda counter=iter(range(0, 100000, 100)): next(counter))
     monkeypatch.setattr(queue, 'popup', lambda *a: popups.append(a))
-    assert queue.worker('/inert/restart.sh', args, 3600, 15) == (0 if retry_count == 2 else exit_code)
+    try:
+        assert queue.worker('/inert/restart.sh', args, 3600, 15) == (0 if retry_count == 2 else exit_code)
+    finally:
+        if h is not None:
+            h.close()
     assert len(commands) == retry_count
     assert all(queue.bind_operation(command[2:])[1] == operation for command in commands)
     if cause == 'restored_old':
@@ -462,7 +487,8 @@ def test_queue_parent_allocates_every_id_before_detach(tmp_path, monkeypatch, ca
     assert queue.bind_operation(seen[0])[1] == acknowledgement['operation_id']
 
 
-def test_real_inert_worker_envelope_reaches_existing_pane_projection(tmp_path, monkeypatch):
+@pytest.mark.parametrize('cancel_wait', [False, True])
+def test_real_inert_worker_envelope_reaches_existing_pane_projection(tmp_path, monkeypatch, cancel_wait):
     import contextlib
     import importlib.util
     import io
@@ -483,20 +509,45 @@ def test_real_inert_worker_envelope_reaches_existing_pane_projection(tmp_path, m
     accounts._write(accounts.registry_path(), {'emails': {'personal': 'personal@example.test', 'work': 'work@example.test'}})
     monkeypatch.setattr(accounts, 'resolve_account', lambda label: {
         **accounts._folder_identity(home / '.claude-work', accounts._read(accounts.registry_path())), 'label': label})
-    h = Harness([rec(9001, state='ready', owner='host', pending_message_uuids=['inert-own-turn'])],
-                state_root=str(tmp_path / 'host'))
-    h.witnesses[9001] = h.rows[0]['process_witness']
+    from test_claude_observer_switch import ObserverAwareHarness
+    from claude_headless import host as host_module
+    from claude_headless.restart_state import read_receipt
+    h = ObserverAwareHarness(tmp_path / 'host')
+    monkeypatch.setattr(host_module, 'witness', h.witness)
     install(monkeypatch, h)
     monkeypatch.setattr(__import__('claude_manager_headless'), 'run_prepare', lambda args: {'status': 'prepared'})
-    calls = []
+    calls, spawns, holds = [], [], []
+    worker_alive = [True]
+    monkeypatch.setattr(module, '_proc_start', lambda pid: 'inert-worker-start')
     def engine(command, **kw):
         calls.append(command)
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = restart.main(command[2:])
         if code == 3:
-            h.rows[0].update(owner='gone', state='exited', pending_message_uuids=[])
-            h.witnesses.pop(9001)
+            receipt = queue.restart_envelope(stdout.getvalue(), 'browser-recovery-R')
+            assert queue.retryable(receipt)
+            before, selection = read_operations(h.state_root), accounts.selector_snapshot()
+            waiting = control.operation()['operation']
+            assert waiting['id'] == receipt['operation_id'] and waiting['phase'] == 'waiting'
+            assert waiting['canCancel'] and 'accepted input awaiting a result' in waiting['detail']
+            assert waiting['finishedAt'] is None and waiting['service']['state'] != 'ready'
+            holds.append(waiting)
+            with pytest.raises(module.AccountError) as busy:
+                control.switch('work', 'second-browser-R')
+            assert (busy.value.code, busy.value.status) == (409, 'busy') and len(spawns) == 1
+            assert control.status(force=True)['operation']['phase'] == 'waiting'
+            worker_alive[0] = False
+            assert control.operation()['operation']['phase'] == 'refused'
+            worker_alive[0] = True
+            assert control.operation()['operation']['phase'] == 'waiting'
+            assert read_operations(h.state_root) == before and accounts.selector_snapshot() == selection
+            assert h.starts == 0 and not h.kills
+            if cancel_wait:
+                assert control.cancel('browser-recovery-R')['operation']['phase'] == 'cancelled'
+                assert not control.operation()['operation']['canCancel']
+            else:
+                h.finish_turn()
         return subprocess.CompletedProcess(command, code, stdout=stdout.getvalue(), stderr=stderr.getvalue())
     monkeypatch.setattr(queue.subprocess, 'run', engine)
     monkeypatch.setattr(queue.time, 'sleep', lambda seconds: None)
@@ -504,17 +555,30 @@ def test_real_inert_worker_envelope_reaches_existing_pane_projection(tmp_path, m
     monkeypatch.setattr(queue, 'popup', lambda *a: None)
     account_reader = lambda: {'active': accounts.selected_account(), 'accounts': [
         {'label': 'personal', 'enrolled': True}, {'label': 'work', 'enrolled': True}]}
+    def spawn(record):
+        spawns.append(record)
+        return SimpleNamespace(pid=7654321, poll=lambda: None)
     control = module.AccountSwitch(state_path=tmp_path / 'pane.json', log_path=tmp_path / 'pane.log',
-        run_status=account_reader, spawn=lambda record: SimpleNamespace(pid=None),
-        read_operation=lambda operation: None)  # deliberately consume the REAL emitted worker log
+        run_status=account_reader, spawn=spawn, state_root=h.state_root,
+        alive=lambda pid, start: worker_alive[0] and pid == 7654321 and start == 'inert-worker-start',
+        read_operation=lambda operation: read_receipt(h.state_root, operation, public=True))
     control.switch('work', 'browser-recovery-R')
     log = io.StringIO()
-    with contextlib.redirect_stdout(log):
-        assert queue.worker('/inert/restart.sh', ['--account=work', '--close-idle',
-            '--operation-id=browser-recovery-R'], 3600, 15) == 0
-    control.log_path.write_text(log.getvalue())
-    projected = control.operation()['operation']
-    assert projected['phase'] == 'active' and projected['service']['state'] == 'ready'
-    assert projected['manager']['state'] == 'not_requested' and len(calls) == 2
-    assert projected['receipt']['operation_id'] == 'browser-recovery-R'
-    assert '/tmp/' not in json.dumps(projected) and h.starts == 1 and h.kills == [HOST_PID]
+    try:
+        with contextlib.redirect_stdout(log):
+            assert queue.worker('/inert/restart.sh', ['--account=work', '--close-idle',
+                '--operation-id=browser-recovery-R'], 3600, 15,
+                control=restart.RestartControl(control._read_record()['controlPath'])) == (4 if cancel_wait else 0)
+        control.log_path.write_text(log.getvalue())
+        projected = control.operation()['operation']
+        assert len(holds) == 1 and projected['receipt']['operation_id'] == 'browser-recovery-R'
+        assert len(spawns) == 1 and '/tmp/' not in json.dumps(projected)
+        if cancel_wait:
+            assert projected['phase'] == 'cancelled' and len(calls) == 1
+            assert h.starts == 0 and not h.kills and 'close_input' not in h.client.methods
+        else:
+            assert projected['phase'] == 'active' and projected['service']['state'] == 'ready'
+            assert projected['manager']['state'] == 'pending' and len(calls) == 2
+            assert h.starts == 1 and h.kills == [HOST_PID]
+    finally:
+        h.close()

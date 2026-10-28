@@ -130,12 +130,23 @@ class RestartControl:
 
 
 class RestartRefused(RuntimeError):
-    """No host signal was sent; explicitly authorized idle EOFs may already have occurred."""
+    """No host signal; retain partial effects and classify all settlement paths alike."""
 
     def __init__(self, message, *, classification='permanent', safe_pre_stop_retry=False):
         super().__init__(message)
         self.classification = classification
         self.safe_pre_stop_retry = safe_pre_stop_retry
+
+    @classmethod
+    def settlement_hold(cls, message, holds):
+        """Only the existing temporary settlement set authorizes a same-ID queue retry."""
+        holds = list(holds)
+        temporary = bool(holds) and all(reasons and all(
+            reason.startswith('accepted input awaiting a result (') or reason in (
+                'native turn or required action in progress', 'native session state is not verified idle',
+                'native background task level is unknown') for reason in reasons) for reasons in holds)
+        return cls(message, classification='settlement' if temporary else 'evidence_reconciliation',
+                   safe_pre_stop_retry=temporary)
 
 
 class RestartError(RuntimeError):
@@ -944,7 +955,8 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
     tests; production callers leave them alone. ``starter`` defaults to
     ``start_host_fresh(socket, state_root)`` on the inspected endpoint. ``control`` is the pane's
     optional cross-process gate, claimed after recipe commit and before the first stopping
-    effect. Every outcome retains cumulative partial receipts; replacement/recovery goes
+    effect. Observer inventory/prepare holds use the ordinary temporary settlement classification,
+    never a relaxed observer retirement proof. Every outcome retains cumulative partial receipts; replacement/recovery goes
     through the same phase-aware continuation, never a second stop engine.
     """
     witness_fn = witness_fn or _posix_witness
@@ -992,13 +1004,17 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
             if 'prepare_observer_switch' in (capabilities.get('implemented') or []):
                 inventory = client.call('observer_switch_inventory')
                 if inventory.get('blockers'):
-                    raise RestartRefused(observer_blocker_text(inventory['blockers']))
+                    raise RestartRefused.settlement_hold(observer_blocker_text(inventory['blockers']),
+                        (row.get('reasons') or [] for row in inventory['blockers']))
                 lifecycle.before_effects()
                 report['observer_recovery'] = {'operation_id': operation_id, 'state_root': capabilities['state_root']}
                 prepared = lifecycle.effect('prepare_observers', {'operation_id': operation_id},
                     lambda: client.call('prepare_observer_switch', operation_id=operation_id,
                         requested_account=account['label'], authority='explicit account switch ' + operation_id))
                 if prepared.get('outcome') != 'prepared':
+                    if prepared.get('outcome') == 'held':
+                        raise RestartRefused.settlement_hold(observer_blocker_text(prepared.get('blockers') or []),
+                            (row.get('reasons') or [] for row in prepared.get('blockers') or []))
                     raise RestartRefused(observer_blocker_text(prepared.get('blockers') or []))
                 pending = prepared.get('candidates') or []
                 for candidate in pending:
@@ -1031,12 +1047,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                            "unknown background task level (native readback, then the process-tree proof)")
             if historical:
                 detail += ". " + historical_note(historical)
-            temporary = all(all(reason.startswith('accepted input awaiting a result (') or reason in (
-                'native turn or required action in progress', 'native session state is not verified idle',
-                'native background task level is unknown') for reason in reasons)
-                for _, reasons in unsettled)
-            raise RestartRefused(detail, classification='settlement' if temporary else 'evidence_reconciliation',
-                                 safe_pre_stop_retry=temporary)
+            raise RestartRefused.settlement_hold(detail, (reasons for _, reasons in unsettled))
 
         if initial.get("supervision_error"):
             # Reported, never a hold: a restart rebuilds supervision from the durable records, and the

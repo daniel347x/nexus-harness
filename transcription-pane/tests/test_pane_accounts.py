@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import urllib.error
 import urllib.request
+import pytest
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -534,6 +535,32 @@ class IntegrationContractTests(SwitchFixture):
         self.assertEqual(seen['args'][-2], '--operation-id')
         self.assertEqual((seen['timeout'], seen['interval']), (3600, 15))
         self.assertTrue(seen['script'].endswith('claude_restart.sh'))
+
+
+@pytest.mark.parametrize('gate_phase', ['cancelled', 'stopping'])
+def test_pane_projects_existing_gate_facts_even_with_canonical_row(tmp_path, monkeypatch, gate_phase):
+    machine = Machine()
+    monkeypatch.setattr(claude_accounts, '_proc_start', lambda pid: 'inert-worker-start')
+    switch = claude_accounts.AccountSwitch(state_path=tmp_path / 'switch.json', log_path=tmp_path / 'switch.log',
+        run_status=machine.status, spawn=machine.spawn, alive=machine.is_alive, clock=machine.clock,
+        read_operation=lambda operation: machine.receipts.get(operation))
+    switch.switch('work', 'gate-facts-R')
+    record = switch._read_record()
+    machine.receipts[record['id']] = machine.receipt(record, 3, requested_transition='pending',
+        direction='normal', retry={'classification': 'none', 'safe_pre_stop_retry': False})
+    gate = claude_accounts.RestartControl(record['controlPath'])
+    gate.cancel() if gate_phase == 'cancelled' else gate.begin_stopping()
+    before = json.dumps(machine.receipts, sort_keys=True)
+    expected = 'cancelled' if gate_phase == 'cancelled' else 'switching'
+    for reader in (switch.operation, lambda: switch.status(force=True)):
+        projected = reader()['operation']
+        assert projected['id'] == 'gate-facts-R' and projected['phase'] == expected
+        assert not projected['canCancel'] and projected['service']['state'] == 'unchecked'
+    if gate_phase == 'stopping':
+        with pytest.raises(claude_accounts.AccountError) as error:
+            switch.cancel(record['id'])
+        assert (error.value.code, error.value.status) == (409, 'too-late')
+    assert len(machine.spawns) == 1 and json.dumps(machine.receipts, sort_keys=True) == before
 
 
 class HttpTests(SwitchFixture):

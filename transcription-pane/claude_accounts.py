@@ -221,7 +221,7 @@ def _alive(pid, witness):
 #   id=opc-pane@AccountSwitch,
 #   slice_labels=opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=Read-only projection of the canonical operation under the browser's retained ID: target-active needs exact ready service; old restoration, slow startup, Manager/notice pending and unknown reloads remain distinct. Only Switch/Cancel mutate through the existing worker/gate.,
+#   comment=Query-only canonical operation projection with exact live-worker waiting and durable cancelled/stopping gate facts; target-active needs ready service and restoration/Manager/notice remain distinct. Switch busy and Cancel share this projection and existing worker/gate.,
 # ]
 class AccountSwitch:
     """The one durable Claude account switch and its atomic waiting-only cancellation."""
@@ -533,11 +533,12 @@ class AccountSwitch:
         return None
 
     def _public_operation(self, record):
-        """Query-only reconciliation: receipt facts, never PID/log/exit/selector-only success."""
+        """Query-only receipt + worker/gate projection; no PID/log/exit/selector-only success."""
         with self.lock:
             record = dict(record)
             if record.get('alreadyActive'):
                 return self._project(record, record['phase'], record.get('detail') or '', self.clock())
+            gate_phase = self._control_phase(record)
             receipt = self.read_operation(record['id'])
             if receipt is None:
                 # Initial non-admission can have no journal row. Its MACHINE envelope is
@@ -548,6 +549,15 @@ class AccountSwitch:
                 from claude_headless.restart_state import public_value, commands
                 receipt = {**public_value(receipt), 'commands': commands(record['id'], receipt.get('request') or {}, public=True)}
                 phase, detail = self._receipt_phase(receipt, record)
+                if gate_phase == 'cancelled':
+                    phase, detail = 'cancelled', 'switch cancelled; the account was not changed'
+                elif gate_phase == 'stopping' and phase not in TERMINAL:
+                    phase, detail = 'switching', 'stopping admission won; host exit/service/Manager readiness not yet proved. ' + detail
+                elif gate_phase == 'waiting' and record.get('pid') and self.alive(record['pid'], record.get('procStart')):
+                    from oc_claude_restart import retryable
+                    if retryable(receipt):
+                        phase = 'waiting'
+                        detail = 'waiting to switch to ' + record['account'] + ': ' + (receipt['retry'].get('reason') or detail)
                 record.update(phase=phase, detail=detail, receipt=receipt,
                     service=receipt.get('service'), manager=receipt.get('manager'), notice=receipt.get('notice'),
                     recoverCommand=(receipt.get('commands') or {}).get('recover'), updatedAt=self.clock())
@@ -555,7 +565,6 @@ class AccountSwitch:
                     record['finishedAt'] = record.get('finishedAt') or self.clock()
                 self._save(record, select=False)
                 return self._project(record, phase, detail, self.clock())
-            gate_phase = self._control_phase(record)
             if gate_phase == 'cancelled':
                 record.update(phase='cancelled', detail='switch cancelled; the account was not changed',
                               finishedAt=self.clock(), updatedAt=self.clock())
