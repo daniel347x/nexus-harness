@@ -1610,23 +1610,26 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop New Manager OpenCode runtime persists the launch intent (and its first message, if any) and server-clock ses id before one create; real catalog model/variant and installed persona are explicit, and lost replies only query the same launch. given = {name, opening} from ↳ Sub-session.,
+//   comment=Desktop OpenCode launch closes its New Manager or ↳ Sub-session box before awaiting preparation; refusals reopen the draft while uncertainty stays closed. Persists the launch intent and first message before one create; lost replies only query the same launch. given = {name, opening, form} from ↳ Sub-session.,
 // ]
 async function launchOpenCodeManager(given={}) {
   if (state.ocLaunching) return false;
+  const form = given.form || nm('claude-new-manager-form');
   state.ocLaunching=true; renderNewManager();
   try {
     const name=String(given.name ?? nm('claude-new-name').value ?? '').trim();
     if (!name) throw new Error('Type a name first');
     const model=selectedOpenCodeModel(nm('opencode-new-model'),nm('opencode-new-variant'));
+    if (form) form.hidden=true;
     const opening=given.opening ?? await newManagerOpening(name);
     const record=await openCodeManagerApi().begin('launch',{name,agent:nm('opencode-new-agent').value,model},
       {launchSelection:ls.get(K.managerTarget),launchRevision:state.targetRevision,launchPage:state.pageEpoch,...(opening ? {opening} : {})});
     const result=await openCodeManagerApi().execute(record);
     newManagerStatus('OpenCode '+name+' · '+(result.receipt?.state || 'uncertain')+(opening ? ' · its first message goes out once it is selected' : ' · nothing sent'));
+    if (['failed','conflict'].includes(result.receipt?.state)) { if (form) form.hidden=false; return false; }
     await adoptOpenCodeLaunch(result);
     return true;
-  } catch (e) { newManagerStatus('OpenCode launch: '+e.message+' · saved intents are query-only; current target and draft kept',true); return false; }
+  } catch (e) { if (form) form.hidden=false; newManagerStatus('OpenCode launch: '+e.message+' · saved intents are query-only; current target and draft kept',true); return false; }
   finally { state.ocLaunching=false; renderTarget(); }
 }
 // @beacon[
@@ -1664,17 +1667,19 @@ async function adoptOpenCodeLaunch(given=null) {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing New Manager form dispatches its explicit runtime: native Claude keeps its caller-UUID host launch/adoption (Opus 5.5 / xhigh unless chosen); OpenCode uses a persisted catalog-backed native creation intent. Each launch carries its first message (the saved default, or ↳ Sub-session's text via given = {name, opening}), sent once it is adopted; current Managers remain untouched.,
+//   comment=Closes the accepted launch's New Manager or ↳ Sub-session box synchronously; a refusal reopens its draft and a waiting launch stays closed. Native Claude keeps caller-UUID launch/adoption and OpenCode its persisted intent; the first message still waits for adoption. given = {name, opening, form} from ↳ Sub-session.,
 // ]
 async function launchNewManager(given={}) {
   if (nm('manager-new-runtime')?.value === 'opencode') return launchOpenCodeManager(given);
   if (state.claudeLaunch?.phase === 'launching') return false;
+  const form = given.form || nm('claude-new-manager-form');
   // Free entry: any model the host's own launch rule accepts (a new release needs no pane change).
   const name = String(given.name ?? nm('claude-new-name').value ?? '').trim(), model = String(nm('claude-new-model').value || '').trim() || 'claude-opus-5-5',
     effort = nm('claude-new-effort').value || 'xhigh';
-  if (!name) { newManagerStatus('Type a name first, e.g. Manager-Session-183.', true); return false; }
-  if (!globalThis.crypto?.randomUUID) { newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true); return false; }
+  if (!name) { if (form) form.hidden=false; newManagerStatus('Type a name first, e.g. Manager-Session-183.', true); return false; }
+  if (!globalThis.crypto?.randomUUID) { if (form) form.hidden=false; newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true); return false; }
   const launch = {uuid:crypto.randomUUID(), name, model, effort, phase:'launching', started:Date.now()};
+  if (form) form.hidden=true;
   state.claudeLaunch = launch; renderNewManager();
   const opening = given.opening ?? await newManagerOpening(name);
   if (opening) launch.opening = opening;
@@ -1695,6 +1700,7 @@ async function launchNewManager(given={}) {
       newManagerStatus('No reply yet ('+e.message+'). If the launch went through, '+name+' appears in the list and is selected automatically.');
     } else {
       launch.phase = 'failed';
+      if (form) form.hidden=false;
       newManagerStatus('New Manager not launched: '+e.message+' · nothing changed; your draft and current target are kept.', true);
     }
   }
@@ -1771,11 +1777,17 @@ async function openNewSub() {
   if (nm('manager-new-runtime')?.value === 'opencode' && !await newManagerRuntime()) return;
   newManagerStatus('Add the reason at the end, choose the runtime, model and thinking, then Send: it starts '+next.name+' and sends this as its first message.');
 }
+// @beacon[
+//   id=opc-pane@launchNewSub,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Launches the named sub-session through New Manager's selected runtime with this box as the synchronous close/refusal-reopen owner; keeps the edited first message on refusal and clears it only after the launch is accepted.,
+// ]
 async function launchNewSub() {
   const form = nm('claude-new-sub-form'), name = form?.dataset?.name, text = nm('claude-new-sub-text')?.value || '';
   if (!name) return newManagerStatus('Open ↳ Sub-session again: no sub-session is named yet.', true);
   if (!text.trim()) return newManagerStatus('The first message is empty; nothing was started.', true);
-  if (await launchNewManager({name, opening:text})) { form.hidden = true; nm('claude-new-sub-text').value = ''; form.dataset.name = ''; }
+  if (await launchNewManager({name, opening:text, form})) { form.hidden = true; nm('claude-new-sub-text').value = ''; form.dataset.name = ''; }
 }
 // A first message that could not go out: in an empty draft, for a deliberate Send; a draft of Dan's is never touched.
 function openingNotSent(text, why) {

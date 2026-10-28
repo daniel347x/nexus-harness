@@ -34,8 +34,10 @@
         const r=inert.records.get(body.operationId),saved=[...inert.store.values()].map(v=>{try{return JSON.parse(v)}catch(_){return null}}).find(v=>v?.operationId===body.operationId);
         if(saved?.phase!=='posting'||saved.nativeId!==r.nativeId)throw Error('execute before exact journal readback');
         if(r.kind==='send'){r.state='pending';r.acknowledged=true;if(inert.defer)await new Promise(resolve=>inert.release=resolve)}
-        else if(r.kind==='launch'){
-          const s=state(r.nativeId,'c');s.title=r.intent.name;s.agent=r.intent.agent;s.model=r.intent.model;inert.states.set(r.nativeId,s);
+         else if(r.kind==='launch'){
+          if(inert.launchGate){inert.launchHeld=true;await inert.launchGate;inert.launchHeld=false;}
+          if(inert.launchOutcome){Object.assign(r,{state:inert.launchOutcome,acknowledged:false});return response(r);}
+           const s=state(r.nativeId,'c');s.title=r.intent.name;s.agent=r.intent.agent;s.model=r.intent.model;inert.states.set(r.nativeId,s);
           Object.assign(r,{state:'created',acknowledged:true,target:s.target,sent:false});
         } else {r.state=r.intent.operation==='interrupt'?'accepted':'applied';r.acknowledged=r.state==='applied';if(r.intent.model)inert.states.get(r.intent.target.sessionId).model=r.intent.model;}
         if(inert.lose)throw TypeError('reply lost after native admission');return response(r);
@@ -135,8 +137,29 @@
     check('＋ New Manager takes the same controls back, still on the choice made in the sub-session box',d.getElementById('claude-new-choices-slot').contains(choices)&&
       d.getElementById('claude-new-sub-form').hidden&&!d.getElementById('claude-new-manager-form').hidden&&runtime.value==='opencode'&&
       d.getElementById('opencode-new-agent').value==='manager-gpt'&&ocModel.value==='openai/gpt-6.1-sol-fast');
-    inert.claudeDown=false;
-    check('browser fixture has no hidden script errors',inert.errors.length===0);
+     inert.claudeDown=false;
+     for(const sub of [false,true])for(const outcome of ['accepted','failed','conflict']){
+       const form=d.getElementById(sub?'claude-new-sub-form':'claude-new-manager-form'),other=d.getElementById(sub?'claude-new-manager-form':'claude-new-sub-form');
+       if(sub)await api.openNewSub();else await api.openNewManager();
+       if(!sub)d.getElementById('claude-new-name').value='Waiting catalog Manager';
+       const name=d.getElementById('claude-new-name').value,text=d.getElementById('claude-new-sub-text').value,
+         oldTarget=api.state.ocManagerTarget.sessionId,oldPosts=posts().length;
+       inert.launchOutcome=outcome;let release;inert.launchGate=new Promise(resolve=>release=resolve);
+       d.getElementById(sub?'claude-new-sub-send':'claude-new-launch').click();
+       check((sub?'↳':'＋')+' OpenCode '+outcome+': accepted click closes its box synchronously',form.hidden&&other.hidden);
+       await until(()=>inert.launchHeld);
+       check('unanswered launch keeps its box closed without retargeting or sending',form.hidden&&api.state.ocManagerTarget.sessionId===oldTarget&&posts().length===oldPosts);
+       release();await until(()=>!api.state.ocLaunching);await sleep(10);
+       check('OpenCode '+outcome+' '+(sub?'sub-session':'Manager')+': only a terminal refusal reopens the same draft',
+         form.hidden===(outcome==='accepted')&&other.hidden&&
+         (outcome==='accepted'||(d.getElementById('claude-new-name').value===name&&d.getElementById('claude-new-sub-text').value===text))&&
+         runtime.value==='opencode'&&d.getElementById('opencode-new-agent').value==='manager-gpt'&&ocModel.value==='openai/gpt-6.1-sol-fast'&&
+         d.getElementById('opencode-new-variant').value==='xhigh');
+       check('launch status stays visible outside both launch boxes',d.getElementById('claude-new-status').getBoundingClientRect().height>0&&
+         !form.contains(d.getElementById('claude-new-status'))&&!other.contains(d.getElementById('claude-new-status')));
+       inert.launchGate=null;inert.launchOutcome=null;
+     }
+     check('browser fixture has no hidden script errors',inert.errors.length===0);
     document.body.dataset.testPassed='true';
   } catch(e) {checks.push({name:e.stack||String(e),passed:false});document.body.dataset.testPassed='false'}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks});

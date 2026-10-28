@@ -47,6 +47,8 @@ function setup({launchError = null, ready = true, managerNames = [], order = tru
           submitted:body.submitted,durable:true,acknowledged:true}});
     }
     if (url === '/api/claude/launch-manager') {
+      if (server.holdLaunch) await server.holdLaunch;
+      if (server.noReply) return response({error:'host reply pending'}, 502);
       if (server.launchError) return response({error: server.launchError}, 409);
       server.launched = body.nativeUuid; server.name = body.name;
       return response({schemaVersion:1,backend:'claude',executionId:'cc-'+body.nativeUuid,uuid:body.nativeUuid,name:body.name,
@@ -217,6 +219,66 @@ test('an empty name is refused before any request', async () => {
   assert.match(f.el('claude-new-status').textContent, /Type a name first/);
   assert.equal(server.calls.length, 0);
 });
+
+for (const sub of [false, true]) {
+  const label = sub ? 'Sub-session' : 'New Manager';
+  const formId = sub ? 'claude-new-sub-form' : 'claude-new-manager-form';
+  const open = f => sub ? f.api.openNewSub() : f.api.openNewManager();
+  const launch = f => sub ? f.api.launchNewSub() : f.api.launchNewManager();
+  const create = options => setup({managerNames:[['Manager-Session-219']], ...options});
+  test(label+' closes synchronously before the request settles, stays closed while waiting, and keeps the old target until ready', async () => {
+    const {f, server} = create({ready:false});
+    await open(f);
+    let release;
+    server.holdLaunch = new Promise(resolve => { release = resolve; });
+    f.box.value = 'unsent dictation';
+    const pending = launch(f);
+    assert.equal(f.el(formId).hidden, true); // No await: includes the first-message read on New Manager.
+    await settle();
+    assert.equal(f.el(formId).hidden, true);
+    assert.equal(f.api.state.claudeTarget.uuid, OLD);
+    assert.equal(server.sends.length, 0);
+    release(); await pending; await settle();
+    assert.equal(f.api.state.claudeLaunch.phase, 'waiting');
+    assert.equal(f.el(formId).hidden, true);
+    assert.match(f.el('claude-new-status').textContent, /starting/);
+    assert.equal(f.api.state.claudeTarget.uuid, OLD);
+    assert.equal(f.box.value, 'unsent dictation');
+  });
+  test(label+' reopens the same box with choices and draft intact on refusal, but not on no reply', async () => {
+    for (const noReply of [false, true]) {
+      const {f, server} = create({launchError:'launch refused'});
+      await open(f);
+      f.el('claude-new-model').value = 'claude-sonnet-5-5';
+      f.el('claude-new-effort').value = 'high';
+      const name = f.el('claude-new-name').value, text = f.el('claude-new-sub-text').value;
+      server.noReply = noReply;
+      const pending = launch(f);
+      assert.equal(f.el(formId).hidden, true);
+      await pending; await settle();
+      assert.equal(f.el(formId).hidden, noReply);
+      assert.equal(f.el(sub ? 'claude-new-manager-form' : 'claude-new-sub-form').hidden, true);
+      assert.equal(f.el('claude-new-model').value, 'claude-sonnet-5-5');
+      assert.equal(f.el('claude-new-effort').value, 'high');
+      if (!noReply) {
+        assert.equal(f.el('claude-new-name').value, name);
+        assert.equal(f.el('claude-new-sub-text').value, text);
+      }
+      assert.equal(f.api.state.claudeTarget.uuid, OLD);
+      assert.equal(server.sends.length, 0);
+    }
+  });
+  test(label+' stays open with its draft when UUID allocation is unavailable', async () => {
+    const {f, server} = create();
+    await open(f); f.ctx.crypto = {};
+    const text = f.el('claude-new-sub-text').value;
+    await launch(f);
+    assert.equal(f.el(formId).hidden, false);
+    assert.equal(f.el('claude-new-sub-text').value, text);
+    assert.match(f.el('claude-new-status').textContent, /cannot allocate/);
+    assert.ok(!server.calls.some(c => c.url === '/api/claude/launch-manager'));
+  });
+}
 
 test('guard sweep: an earlier Send whose turn completed never holds later Sends, even without a byte-exact echo', () => {
   const {f} = setup();
