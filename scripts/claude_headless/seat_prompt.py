@@ -103,7 +103,7 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
   `info`, `socket`, `resume`); never give one to any other OpenCode tool, API or resolver.
 - **Helpers, when your instructions let you start them:** quick agents run on OpenCode
   (`quick-ds41-flash`, `quick-sol61-…`) or on Claude Code (`quick-opus55-‹level›`,
-  `quick-fable51-‹level›`); the start command prints the new session's id, `ses_…` or `cc-…`: copy it. You have no Agent tool: never try to
+  `quick-fable51-‹level›`, and the cheap helper `quick-haiku55-‹level›`); the start command prints the new session's id, `ses_…` or `cc-…`: copy it. You have no Agent tool: never try to
   start a native subagent.
 """ + _SEAT_TOOLS_BASH_WAIT
 
@@ -312,7 +312,7 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
   - **Quick workers and quick helpers** on either backend:
     `bash {OC_SEAT} quick --agent ‹quick agent› --socket "[ap:S]" --program "[ap:PROG]" --no-wait`
     (OpenCode: `quick-sol61-…`, `quick-ds41-flash`; Claude Code on Max: `quick-opus55-‹level›`,
-    `quick-fable51-‹level›`).
+    `quick-fable51-‹level›`, and the cheap helper `quick-haiku55-‹level›`).
   - **A follow-up** to an idle script-started worker, in its own session: pass this run's instruction
     socket (a further job, a new flat leg, or the same interrupted piece); track and wait by session id:
     `bash {OC_SEAT} resume ‹id› --socket "[ap:S]"`.

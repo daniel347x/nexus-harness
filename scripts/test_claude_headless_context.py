@@ -41,7 +41,12 @@ def test_shared_profile_role_targets_no_catalog_or_cumulative(role, expected, cr
     assert result['target']['crossed'] is crossed
     assert result['occupancy_tokens'] == 600000  # ONE measured input, output deliberately excluded
     assert result['window_tokens'] == 1000000 and result['output_reserve_tokens'] == 0
-    assert result['profile_fallback']  # Haiku/Sonnet honestly use the shared fallback
+    assert not result['profile_fallback'] and result['profile']['name'] == 'Claude Haiku 5.5'
+
+
+def test_model_without_a_row_uses_the_shared_fallback():
+    result = normalize(measured_row(model='claude-sonnet-5-5'), BODY, {})
+    assert result['profile_fallback'] and result['target']['fraction'] == .65
 
 
 @pytest.mark.parametrize('target', [.4, 1, .01])

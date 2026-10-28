@@ -36,7 +36,8 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                            → a QUICK worker (with --parent-seat: a quick helper): a fresh
                                                              session in the quick-worker folder, whose AGENTS.md is its whole
                                                              doctrine; no base, no manifest; the socket's note is its prompt.
-                                                             A Claude agent (quick-opus55-‹level›, quick-fable51-‹level›)
+                                                             A Claude agent (quick-opus55-‹level›, quick-fable51-‹level›,
+                                                             the cheap helper quick-haiku55-‹level›)
                                                              starts a Claude Code session on Dan's Max subscription
                                                               instead: CLAUDE SEATS below. Its first message names every
                                                               --map (repeatable; several values or comma lists), else the
@@ -3568,7 +3569,8 @@ def main() -> int:
                        "worker (a quick program's socket route [ap:XUWU84]); with "
                        "--fork-self: either runtime's Manager forking itself")
     q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · quick-ds41-flash on OpenCode; "
-                   "quick-opus55-‹level› · quick-fable51-‹level› (medium|high|xhigh|max) on Claude Code, Dan's Max subscription); "
+                   "quick-opus55-‹level› · quick-fable51-‹level› (medium|high|xhigh|max) · the cheap helper quick-haiku55-‹level› "
+                   "(low|medium|high|xhigh|max) on Claude Code, Dan's Max subscription); "
                    "required unless "
                    "--fork-from")
     q.add_argument("--socket", help="the socket whose note holds this worker's prompt (required except with "
