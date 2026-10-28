@@ -2864,7 +2864,7 @@
           active.title='Show only entries with something busy or waiting; once shown, an entry stays until you turn this off';
           pressable(active,()=>{if(on){state.sections.activeOnly.delete(group.key);state.activeOnly.delete(group.key);}else{state.sections.activeOnly.add(group.key);state.activeOnly.set(group.key,{shown:new Set(),open:new Map()});}storeSections();inventory();});heading.append(active);
         }
-        if(favorite && state.cards.available!==false)heading.append(cardButton('📇 Cards','program-cards-open',()=>openProgramCards()));
+        if(favorite && state.cards.available===true)heading.append(cardButton('📇 Cards','program-cards-open',()=>openProgramCards()));
         box.append(heading);
         if(collapsed){fragment.append(box);continue;}
         const includeEntry=entry=>{

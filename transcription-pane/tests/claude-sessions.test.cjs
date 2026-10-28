@@ -90,9 +90,9 @@ test('U7.1 CSS/markup: the sidebar alone wheel-scrolls; program boxes, ribbons a
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   const sidebar=css.slice(css.indexOf('/* ------------------------------------------------------------------ sidebar */'),css.indexOf('/* ------------------------------------------------------------------ conversation column */')).replace(/\/\*[^]*?\*\//g,'');
   const scrollers=[...sidebar.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/\boverflow(?:-[xy])?\s*:\s*(?:auto|scroll)\b/.test(m[2]));
-  assert.deepEqual(scrollers.map(m=>m[1].trim()),['#sessions-scroll'],'no program/child/ribbon style creates a wheel-scrollable box');
+  assert.deepEqual(scrollers.map(m=>m[1].trim()),['#sessions-scroll','.program-cards-body'],'no program/child/ribbon scroll box; only the separate card pop-over has its own reader');
   const allScrollers=[...css.replace(/\/\*[^]*?\*\//g,'').matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/\boverflow(?:-[xy])?\s*:\s*(?:auto|scroll)\b/.test(m[2]));
-  assert.deepEqual(allScrollers.map(m=>m[1].trim()),['#sessions-scroll','#history-more-info[open]','#history-live','#history-viewport','#running-tools','#running-tools .running-tool-preview','.event-prose pre','.event-prose table'],'no broad rule elsewhere makes program descendants scrollable; current-tool strip is scoped outside the sidebar');
+  assert.deepEqual(allScrollers.map(m=>m[1].trim()),['#sessions-scroll','.program-cards-body','#history-more-info[open]','#history-live','#history-viewport','#running-tools','#running-tools .running-tool-preview','.event-prose pre','.event-prose table'],'no broad rule makes program descendants scrollable; card pop-over and current-tool strip are outside the sidebar');
   for(const m of sidebar.matchAll(/([^{}]+)\{([^{}]*)\}/g))if(/^(?:\.program|\.tree-children|\.tree-node|\.conductor-fold)$/.test(m[1].trim()))assert.doesNotMatch(m[2],/(?:^|;)\s*(?:max-)?height\s*:/,'program content containers grow with their contents, not an inner viewport');
   assert.match(css,/\.program > \.program-head \{ position:sticky; top:0; z-index:1; \}/,'the requested sticky header is not sacrificed');
   // The one frame is the conversation column's View pane (its document scrolls inside itself), never in the sidebar.

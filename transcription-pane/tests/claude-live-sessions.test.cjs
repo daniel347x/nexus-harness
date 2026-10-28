@@ -35,6 +35,9 @@ function fixture(transport,{opencode,telemetry,storage,pins,sidebarOnly=false,fa
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
     // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
     if(url==='/api/pins'){pinRequests.push([url,opts]);const d=await pins?.(url,opts) ?? {schemaVersion:1,pins:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
+    // Cards are another local-only lane. These legacy viewer tests emulate an older pane; the actual-markup
+    // program-cards fixtures exercise the supported API, text and action requests independently.
+    if(url==='/api/program-cards')return new Response(JSON.stringify({error:'older fixture server'}),{status:404});
     // The list cadence's unwindowed Manager summary read (loadManagerFamily) is its own lane: never a
     // conversation page nor a windowed inventory read, so count-based tests keep counting what they mean.
     // Its Claude half is answered here (a test's `family` rows, else an empty complete Manager inventory);

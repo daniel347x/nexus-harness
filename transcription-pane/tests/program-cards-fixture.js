@@ -86,7 +86,7 @@
     press(head('CARD01').querySelector('.program-card-open'));
     check('the single card paints cached text synchronously, outside the rebuilding list',!!overlay()&&body().textContent.includes('purpose of program 1')&&!d.getElementById('sessions-list').contains(overlay()));
     check('Keep and Clear stay usable during the fresh read',!action('CARD01','keep').disabled&&!action('CARD01','clear').disabled);
-    await until(()=>fx.releaseFresh,'fresh read starts');fx.releaseFresh();await until(()=>body().textContent.includes('Hand-edited purpose'),'fresh heal');
+    await until(()=>fx.releaseFresh,'fresh read starts');fx.holdFresh=false;fx.releaseFresh();await until(()=>body().textContent.includes('Hand-edited purpose'),'fresh heal');
     check('fresh text updates in place with its Workflowy stamp',body().textContent.includes('from Workflowy,')&&fx.calls.slice(before).filter(([u])=>u.includes('fresh=1')).length===1);
     check('opening does not select, open View or write View history',api.state.session===selected&&JSON.stringify([...fx.store])===stored&&!fx.calls.slice(before).some(([u])=>/glimpse|view\/roots|events/.test(u)));
     if(phone){const r=overlay().getBoundingClientRect();check('phone sheet covers the frame, parent asked for the full screen',r.top===0&&r.left===0&&Math.abs(r.width-390)<1&&Math.abs(r.height-844)<1&&fx.max.at(-1)===true);
@@ -108,7 +108,7 @@
     overlay().dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));await sleep(300);
     check('the deferred update paints after lift',body().textContent.includes('held while a finger'));
     body().scrollTop=150;await sleep(250);
-    const edge=body().getBoundingClientRect().top,anchor=[...body().querySelectorAll('.program-card')].find(n=>n.getBoundingClientRect().top>=edge),anchorCore=anchor.dataset.core,anchorTop=anchor.getBoundingClientRect().top;
+    const edge=body().getBoundingClientRect().top,anchor=[...body().querySelectorAll('.program-card')].find(n=>n.getBoundingClientRect().bottom>edge),anchorCore=anchor.dataset.core,anchorTop=anchor.getBoundingClientRect().top;
     fx.programs[0].purpose.text+='\nA taller paragraph above the reader.\nAnother line.\nAnother line.';await api.loadProgramCards();
     check('refresh preserves the same reading anchor within WebKit whole-pixel slack',Math.abs(card(anchorCore).getBoundingClientRect().top-anchorTop)<=2);
     body().scrollTop=0;await sleep(250);
