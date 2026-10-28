@@ -67,6 +67,8 @@
   --row-open-pad:4px; --row-action-w:30px; --row-action-fs:19px;
   /* a tree row's ▸ children/descendants at the right of its name line: a muted yellow arrow, quiet numbers */
   --kids-arrow:#d1ad55; --kids-text:#a3aab6; --kids-fs:10.5px;
+  /* a folded run of quiet sessions in the tree (▸ Conductors -001 – -025): bright and plainly a button */
+  --run-fold-bg:#222a3a; --run-fold-border:#56688c; --run-fold-text:#c3cfff; --run-fold-hover:#2c3752; --run-fold-fs:12.5px;
   /* top-level sections only: distinct from the white-to-grey age scale and yellow activity */
   --section-heading-color:#a9b8ff; --section-heading-fs:15px; --section-heading-toggle-fs:12px;
   --stub-text:#a39670;
@@ -317,7 +319,11 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .section-toggle { display:inline-block; margin-right:5px; font-size:10px; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .section-active { float:right; margin-left:6px; font-size:9.5px; font-weight:400; letter-spacing:0; text-transform:none; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .section-active[aria-pressed=true] { color:var(--text-2); opacity:1; }
-.conductor-fold { padding:1px 6px; font-size:var(--fs-micro); color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
+/* A folded run of quiet Conductors: one bright, obviously clickable bar (▸ closed, ▾ open), a size above the rows' second line. */
+.conductor-fold { display:block; width:fit-content; max-width:calc(100% - 8px); margin:2px 4px 3px calc(var(--row-gutter) - 4px); padding:2px 10px; border:1px solid var(--run-fold-border);
+  border-radius:10px; background:var(--run-fold-bg); color:var(--run-fold-text); font-size:var(--run-fold-fs); font-weight:600; line-height:1.35; cursor:pointer; user-select:none;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.conductor-fold:hover,.conductor-fold:focus-visible { background:var(--run-fold-hover); border-color:var(--run-fold-text); color:var(--text); }
 .oc-unavailable { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--error-text); opacity:.85; }
 /* A session row's inline glance, either backend: 💬 opens it, never the conversation view. */
 .session-item.glancing { background:var(--side-item-hover); }
