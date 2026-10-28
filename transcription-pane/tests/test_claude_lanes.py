@@ -1,6 +1,8 @@
 """U4.4: operation-local observers and history-independent Manager controls; inert hosts only."""
 import json
+from pathlib import Path
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -11,6 +13,8 @@ from test_claude_slow_host import SlowClock, seeded
 from test_claude_rows_pane import CheckedClient
 import claude_live as live
 from claude_reader import ClaudeReader
+from server import ToolMailbox
+from test_claude_reader import SESSION, record, uid
 
 
 class OperationStateTests(unittest.TestCase):
@@ -197,6 +201,130 @@ class LaneTests(unittest.TestCase):
         reader.target_authority(targetRef=row['targetRef'])
         reader.manager_operation('state', row['targetRef'], EX, 1)
         self.assertTrue(observations)
+
+
+class InspectorLaneTests(unittest.TestCase):
+    """W1: real native witnesses and mailbox work never borrow the control lane."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        path = Path(scratch.name) / (SESSION + '.jsonl')
+        rows = [record(1, kind='assistant', content=[{
+                    'type': 'tool_use', 'id': 'call', 'name': 'mcp__workflowy__node',
+                    'input': {'verb': 'read', 'params': {}}}]),
+                record(2, 1, content=[{'type': 'tool_result', 'tool_use_id': 'call',
+                    'content': 'result'}], sourceToolAssistantUUID=uid(1))]
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        self.history = ClaudeReader([{'id': 'test', 'root': scratch.name}])
+        row = self.history.sessions()['sessions'][0]
+        page = self.history.events(sessionRef=row['sessionRef'], scopeRef=row['scopes'][0]['scopeRef'])
+        host = seeded(SlowClock(), rows=1, per_call=0)
+        host.record['pending_escalations'] = []
+        self.facade = live.ClaudeFacade(self.history, CheckedClient(host), spawn=lambda work: None)
+        self.target = self.facade.sessions(role='Manager')['sessions'][0]['targetRef']
+        self.box = ToolMailbox()
+        self.click = {'schemaVersion': 1, 'backend': 'claude',
+                      'callRef': page['events'][0]['calls'][0]['callRef'],
+                      'fileEpoch': page['fileEpoch'], 'selectorId': 'native-lane-test',
+                      'sequence': 1, 'observedAt': int(time.time() * 1000)}
+
+    def inspector(self, operation):
+        if operation == 'accept_claude':
+            return self.box.accept_claude(self.click, self.facade)
+        return self.box.read_record(self.box.epoch, self.box.revision, claude_reader=self.facade)
+
+    def assert_control_overtakes_inspector(self, operation):
+        if operation == 'read_record':
+            self.box.accept_claude(self.click, self.facade)
+        held, queued = threading.Event(), threading.Event()
+        underlying = self.history.lock
+
+        class QueuedHistoryLock:
+            """Observe an actual contended acquisition of the existing RLock, not a sleep race."""
+            def __enter__(self):
+                if not underlying.acquire(blocking=False):
+                    queued.set()
+                    underlying.acquire()
+                return self
+
+            def __exit__(self, *args):
+                underlying.release()
+
+        self.history.lock = self.facade.history_lock = QueuedHistoryLock()
+        errors, results = [], []
+
+        def history():
+            try:
+                with self.facade.history_lock:
+                    held.set()
+                    if not queued.wait(3):
+                        raise AssertionError('Inspector never queued for the held history lane')
+                    time.sleep(.5)
+            except BaseException as error:
+                errors.append(error)
+
+        def inspect():
+            try:
+                results.append(self.inspector(operation))
+            except BaseException as error:
+                errors.append(error)
+
+        history_thread = threading.Thread(target=history)
+        inspector_thread = threading.Thread(target=inspect)
+        history_thread.start()
+        try:
+            self.assertTrue(held.wait(1))
+            inspector_thread.start()
+            self.assertTrue(queued.wait(1), 'Inspector did not contend on history')
+            started = time.monotonic()
+            authority = self.facade.target_authority(targetRef=self.target)
+            elapsed = time.monotonic() - started
+        finally:
+            history_thread.join(4)
+            if inspector_thread.ident is not None:
+                inspector_thread.join(4)
+        self.assertFalse(history_thread.is_alive() or inspector_thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(authority['status'], 'authority')
+        self.assertEqual(len(results), 1)
+        if operation == 'read_record':
+            self.assertEqual(results[0]['snapshot']['output'], 'result')
+        else:
+            self.assertEqual(results[0]['selection']['source'], 'native')
+        self.assertLessEqual(elapsed, .1, f'{operation} put history on the control lane: {elapsed:.6f}s')
+
+    def test_t1_read_record_waits_only_on_history(self):
+        self.assert_control_overtakes_inspector('read_record')
+
+    def test_t1_accept_claude_waits_only_on_history(self):
+        self.assert_control_overtakes_inspector('accept_claude')
+
+    def assert_native_witness_locked(self, operation):
+        if operation == 'read_record':
+            self.box.accept_claude(self.click, self.facade)
+        observations = []
+        original_get, original_index = self.history._get, self.history._index
+
+        def get(*args, **kwargs):
+            observations.append(('_get', self.history.lock._is_owned()))
+            return original_get(*args, **kwargs)
+
+        def index(*args, **kwargs):
+            observations.append(('_index', self.history.lock._is_owned()))
+            return original_index(*args, **kwargs)
+
+        with patch.object(self.history, '_get', side_effect=get), \
+                patch.object(self.history, '_index', side_effect=index):
+            self.inspector(operation)
+        self.assertEqual({name for name, _ in observations}, {'_get', '_index'})
+        self.assertTrue(all(owned for _, owned in observations), observations)
+
+    def test_t2_accept_claude_holds_native_reader_lock(self):
+        self.assert_native_witness_locked('accept_claude')
+
+    def test_t2_read_record_holds_native_reader_lock(self):
+        self.assert_native_witness_locked('read_record')
 
 
 if __name__ == '__main__':

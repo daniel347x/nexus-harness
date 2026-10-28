@@ -1306,8 +1306,9 @@ class ToolMailbox:
     def _claude_witness(self, reader, call_ref, file_epoch):
         """Reader-owned opens/hash/path validation; metadata only survives this call.
 
-        Caller holds reader.lock. Do not reconstruct native records or retain bodies
-        here: callRef is the reader's originating page/path/record/block witness.
+        Caller holds facade.history_lock, or reader.lock for a plain ClaudeReader.
+        Do not reconstruct native records or retain bodies here: callRef is the
+        reader's originating page/path/record/block witness.
         """
         if isinstance(reader, ClaudeFacade):
             witness = reader.witness(call_ref, file_epoch)
@@ -1346,7 +1347,7 @@ class ToolMailbox:
     #   id=opc-pane@accept_claude,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Deliberate native Inspect validates the originating reader witness before committing into the shared mailbox; Close or replacement during validation wins.,
+    #   comment=Deliberate native Inspect validates the originating reader witness on the history lane only before committing into the shared mailbox; Close or replacement during validation wins.,
     # ]
     def accept_claude(self, d, reader):
         fields = {"schemaVersion", "backend", "callRef", "fileEpoch", "selectorId", "sequence", "observedAt"}
@@ -1362,7 +1363,7 @@ class ToolMailbox:
             epoch, revision = self.epoch, self.revision
         # Never hold the mailbox lock over reader work. Close/new clicks remain
         # responsive; the captured revision prevents an old validation reopening it.
-        with reader.lock:
+        with getattr(reader, "history_lock", reader.lock):
             selected = self._claude_witness(reader, d["callRef"], d["fileEpoch"])
             selected.update(selectorId=selector, sequence=seq, observedAt=observed)
             with self.lock:
@@ -1443,7 +1444,7 @@ class ToolMailbox:
             try:
                 if selected.get("backend") == "claude":
                     reader = claude_reader if claude_reader is not None else _claude_reader
-                    with reader.lock:
+                    with getattr(reader, "history_lock", reader.lock):
                         native = reader.snapshot(selected["callRef"], selected["fileEpoch"])
                         current()
                         witness = self._claude_witness(reader, selected["callRef"], selected["fileEpoch"])
