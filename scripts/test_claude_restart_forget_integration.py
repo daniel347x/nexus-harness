@@ -23,7 +23,7 @@ from test_claude_headless_host import auth, builder
 #   id=opc@test_restart_forget_serve_integration,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=Real Host.serve starts both resumed forget and ordinary-endpoint readiness; paused list/files prove no early ready or deletion wait, both task cancellations and durable pending evidence, with no native launch or external publication.,
+#   comment=Real Host.serve starts both resumed forget and ordinary-endpoint readiness; paused list/files prove no early ready or deletion wait, both task cancellations, durable pending evidence and an empty receipt table, with no native launch or external publication.,
 # ]
 @pytest.mark.parametrize('finish_ready', [False, True], ids=['cancel-both-pending', 'ready-during-forget'])
 def test_serve_preserves_readiness_and_forget_owners_together(tmp_path, monkeypatch, finish_ready):
@@ -31,7 +31,8 @@ def test_serve_preserves_readiness_and_forget_owners_together(tmp_path, monkeypa
 
     Interleaving: reconstruct a tombstone + retained start, bind, real deletion batches,
     paused files and list probe, optionally prove ready, then cancel serve while deletion
-    is unfinished. A reopened Store must retain both the operation and tombstone marker.
+    is unfinished. A reopened Store must retain both the operation and tombstone marker;
+    the receipt table is observed directly to rule out new native input.
     """
     selected = {'label': 'personal', 'config_dir': None, 'identity': 'fixture-personal', 'epoch': 7}
     monkeypatch.setattr(accounts, 'selector_snapshot', lambda: {'present': True, 'account': dict(selected)})
@@ -123,7 +124,8 @@ def test_serve_preserves_readiness_and_forget_owners_together(tmp_path, monkeypa
                 assert host.store.get('quota_checks', '', episode_id) == episode
                 transition = host.observer_recovery.read(operation)['transition']
                 assert transition['service']['state'] == ('ready' if finish_ready else 'unchecked')
-                assert host.sessions == {} and not host.store.records('receipts')  # no native input/launch
+                assert host.sessions == {}  # no native launch
+                assert host.store.db.execute('SELECT COUNT(*) FROM receipts').fetchone()[0] == 0
             finally:
                 # Clean up exact tasks even in a deliberately broken source-sensitivity copy.
                 serving.cancel()
