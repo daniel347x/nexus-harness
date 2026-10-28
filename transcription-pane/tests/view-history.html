@@ -316,6 +316,8 @@
     const clearFilter=()=>{g('roots-filter').value='';g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));};clearFilter();
     const caps=nodes=>nodes.every(c=>['.g-hcard-title','.g-hcard-sub'].every(sel=>!c.querySelector(sel)||Array.from(c.querySelector(sel).textContent).length<=256));
     const oneLine=nodes=>nodes.every(c=>[...c.querySelectorAll('.g-hcard-sub,.g-hcard-source')].every(n=>cs(n,'whiteSpace')==='nowrap'&&n.getBoundingClientRect().height<=parseFloat(cs(n,'lineHeight'))+1));
+    const scrolls=id=>g(id).clientHeight>0&&g(id).scrollHeight>g(id).clientHeight;
+    check('containment stress really exceeds the Recent roots viewport (a few fitting cards cannot reproduce the old bug)',scrolls('roots-list'));
     for(const glare of [false,true]){
       w.opcGlare.apply(glare);await sleep(20);
       const bad=containment(rcards());
@@ -330,6 +332,7 @@
     hist.closeRoots();w.opcGlare.apply(false);
     for(let i=0;i<6;i++){await api.openFromPage('[ap:INNER'+i+']',{node:g('doc')});await settled();}
     hist.openSheet();await sleep(20);
+    check('inner-history containment stress also exceeds its list viewport',scrolls('hist-list'));
     for(const glare of [false,true]){
       w.opcGlare.apply(glare);await sleep(20);const bad=containment(cards());
       check('390×844 '+(glare?'glare':'normal')+': inner-history root and entries have natural containing boxes, 256 caps and one-line descriptions/sources: '+JSON.stringify(bad),
@@ -339,9 +342,9 @@
     // Same production rules at desktop width, with the actual desktop density overrides; desktop-view.html also
     // exercises the real Manager App embed. Both strip rows must stay exactly their short-name height.
     frame.style.width='900px';d.documentElement.dataset.viewEmbed='desktop';await sleep(20);hist.openRoots();await sleep(20);
-    check('desktop: every long Recent roots card contains its descendants, with 256 caps and single-line secondary text',!containment(rcards()).length&&caps(rcards())&&oneLine(rcards())&&noSideways());
+    check('desktop: every long Recent roots card contains its descendants, with 256 caps and single-line secondary text',scrolls('roots-list')&&!containment(rcards()).length&&caps(rcards())&&oneLine(rcards())&&noSideways());
     hist.closeRoots();hist.openSheet();await sleep(20);
-    check('desktop: inner-history cards contain every child too',!containment(cards()).length&&caps(cards())&&oneLine(cards()));
+    check('desktop: inner-history cards contain every child too',scrolls('hist-list')&&!containment(cards()).length&&caps(cards())&&oneLine(cards()));
     g('hist-close').click();frame.style.width='390px';d.documentElement.dataset.viewEmbed='phone';await sleep(20);
     check('both strip rows stay their short-name height after long names, descriptions, sources and many entries',g('hist-row').getBoundingClientRect().height===stripHeight&&g('hist-nav').getBoundingClientRect().height===36);
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
