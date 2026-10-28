@@ -14,7 +14,7 @@
     const quotaHalt=await read('quota-halt.js'); // and the usage-limit halt's wording
     const managerOrder=await read('manager-order.js');
     const mock=`
-      window.fixture={requests:[],messages:[],errors:[],previewCalls:0,mail:{epoch:'mail',revision:1,selection:null},
+      window.fixture={requests:[],messages:[],errors:[],previewCalls:0,pins:{},pinPosts:[],extraSessions:[],mail:{epoch:'mail',revision:1,selection:null},
         ra:{item:null,config:{configured:true,voiceId:'fixturevoice',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000},
           audios:[],fetches:[],releases:new Map(),holds:new Set(),seconds:[],provider:[],posts:[],holdProviderAfter:0,held:false,providerRelease:null}};
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -50,8 +50,10 @@
           if(!ra.held&&ra.provider.length>ra.holdProviderAfter){ra.held=true;await new Promise((resolve,reject)=>{ra.providerRelease={resolve,reject};opts.signal?.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true});});}
           const n=ra.provider.length;return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:ra.spoken[n-1]||('## Section '+n+'\\n\\nSPOKEN '+n+'.')}}]}));
         }
-        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[fixture.session,fixture.sleeping],hasMore:false,status:'complete'});
-        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
+        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[fixture.session,fixture.sleeping,...fixture.extraSessions],hasMore:false,status:'complete'});
+        else if(url==='/api/pins'){const body=opts?.method==='POST'?JSON.parse(opts.body):null;
+          if(body){const pins={...fixture.pins};if(body.pinned)pins[body.key]={pinned_at:Date.now()/1000};else delete pins[body.key];fixture.pins=pins;fixture.pinPosts.push(body);}
+          data={schemaVersion:1,pins:fixture.pins};}
         else if(url.startsWith('/api/claude/events'))data=fixture.data;
         else if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);fixture.mail={epoch:'mail',revision:fixture.mail.revision+1,selection:{...c}};data=fixture.mail;}
         else if(url.startsWith('/api/read-aloud/item')){
@@ -449,6 +451,103 @@
     check('Read Aloud: closing after a cancelled rewrite leaves no sheet and no audio playing',!d.querySelector('.ra-overlay')&&ra.audios.every(a=>a.paused));
     check('Read Aloud: the read-aloud work made no page errors',w.fixture.errors.length===0);
     w.fetch=oldFetch;
+    // ---- Favorite programs (desktop): one always-present section below Running now, program stars only, the
+    // fixture's own pin transport, folding with the shared controls, and no 12-program paging.
+    const favWait=async(fn,ms=3000)=>{const end=Date.now()+ms;while(Date.now()<end){try{if(fn())return true;}catch(_){/* a redraw may be in flight */}await sleep(10);}return false;};
+    const favGroups=()=>[...el('sessions-list').children].filter(n=>n.classList.contains('session-group'));
+    const favGroupOf=key=>favGroups().find(g=>g.dataset.group===key);
+    const favHeading=g=>{const h=g.querySelector('h3');return [h.children[1].textContent,h.children[2].textContent].join('');};
+    const favTitles=g=>[...g.querySelectorAll(':scope > .program')].map(p=>p.querySelector('.program-title > .name-text').textContent);
+    const favStubs=g=>[...g.querySelectorAll(':scope > .session-stub')].map(n=>n.textContent);
+    const favContentOf=g=>[...g.children].filter(n=>n.classList.contains('program')||n.classList.contains('session-stub'));
+    const favName=n=>n.classList.contains('program')?n.querySelector('.program-title > .name-text').textContent:n.textContent.replace(/^↑ /,'').replace(/ · .*$/,'');
+    const favSectionOpen=key=>favGroupOf(key)?.querySelector('h3 .section-toggle').getAttribute('aria-expanded');
+    const favStoredSections=()=>JSON.parse(w.localStorage.getItem('pane_sidebar_sections')||'{}');
+    api.state.stars={};api.inventory();
+    const favOrder=favGroups().map(g=>g.dataset.group),favAt=favOrder.indexOf('programs:favorite');
+    check('Favorite programs: the empty section is always drawn directly below Running now and above Manager Sessions, titled Favorite programs',
+      favAt>=0&&favAt===favOrder.indexOf('programs:running')+1&&favAt<favOrder.indexOf('managers')&&
+      favHeading(favGroupOf('programs:favorite'))==='Favorite programs · 0');
+    api.state.stars={'session:claude:cc-00000001-0000-4000-8000-000000000000':{pinned_at:1}};api.inventory();
+    check('Favorite programs: session stars never fill it; only an existing program:CORE star does',
+      favHeading(favGroupOf('programs:favorite'))==='Favorite programs · 0');
+    api.state.stars={};
+    const favProgram=(n,core,title,quick,created,extra={})=>{
+      const uuid='0000fa'+String(n).padStart(2,'0')+'-0000-4000-8000-000000000000';
+      const row=seatRow(n,{program:core,kind:'conductor',conductorN:1,quickProgram:quick,managerSession:'300',title:'[ap:'+core+']-001 · '+title},
+        {uuid,executionId:'cc-'+uuid,sessionRef:'favorite-'+n,createdAt:created,role:'conductor',displayRole:'conductor',...extra});
+      w.fixture.extraSessions.push(row);api.state.inventory.push(row);return row;
+    };
+    favProgram(51,'FAVF01','Favorite full newer',false,6000,{lifecycle:'ended'});
+    favProgram(52,'FAVF02','Favorite full older live',false,5000,{liveState:{primary_turn_open:false}});
+    favProgram(53,'FAVL01','Favorite live unstarred',false,4000,{liveState:{primary_turn_open:false}});
+    favProgram(54,'FAVQ01','Favorite quick newer',true,7000,{lifecycle:'ended'});
+    favProgram(55,'FAVQ02','Favorite quick older',true,5500,{lifecycle:'ended'});
+    favProgram(56,'FAVR01','Favorite running full',false,8000,{liveState:{primary_turn_open:true}});
+    favProgram(57,'FAVR02','Favorite running quick',true,8100,{liveState:{primary_turn_open:true}});
+    const favPins={'program:FAVF01':{pinned_at:1},'program:FAVF02':{pinned_at:2},'program:FAVQ01':{pinned_at:3},'program:FAVQ02':{pinned_at:4},'program:FAVR01':{pinned_at:5},'program:FAVR02':{pinned_at:6}};
+    w.fixture.pins={...favPins};api.state.stars={...favPins};
+    api.inventory();await sleep(30);
+    const favNow=()=>favGroupOf('programs:favorite'),favItems=()=>favContentOf(favGroupOf('programs:favorite')),favRun=()=>favGroupOf('programs:running');
+    check('Favorite programs: running favorites keep their full row only in Running now and lead the section as plain yellow stubs, full then quick',
+      favHeading(favNow())==='Favorite programs · 6 programs'&&
+      favTitles(favRun()).includes('Favorite running full')&&favTitles(favRun()).includes('Favorite running quick')&&
+      !favTitles(favNow()).includes('Favorite running full')&&!favTitles(favNow()).includes('Favorite running quick')&&
+      favItems()[0]?.classList.contains('session-stub')&&favItems()[0].textContent==='↑ Favorite running full · shown at top'&&
+      favItems()[1]?.classList.contains('session-stub')&&favItems()[1].textContent==='↑ Favorite running quick · shown at top'&&
+      favItems()[0].children.length===0&&favItems()[1].children.length===0&&favItems().slice(2).every(n=>n.classList.contains('program')));
+    check('Favorite programs: one flat list, the full programs before the quick ones, each kind in home order (newest created first)',
+      favItems().slice(2).map(favName).join('|')==='Favorite full newer|Favorite full older live|Favorite quick newer|Favorite quick older');
+    check('Favorite programs: an idle starred program is drawn fully in Favorite programs and leaves one stub at home saying where it is',
+      !favTitles(favGroupOf('programs:full')).includes('Favorite full newer')&&
+      favStubs(favGroupOf('programs:full')).includes('↑ Favorite full newer · in Favorite programs')&&
+      favStubs(favGroupOf('programs:full')).includes('↑ Favorite full older live · in Favorite programs')&&
+      favStubs(favGroupOf('programs:quick')).includes('↑ Favorite quick newer · in Favorite programs'));
+    const favHomeOrder=[...favGroupOf('programs:full').children].filter(n=>n.classList.contains('program')||n.classList.contains('session-stub')).slice(0,4).map(favName).join('|');
+    check('Favorite programs: at home a starred program ignores the live-first boost, while an unstarred live program keeps it ['+favHomeOrder+']',
+      favHomeOrder==='Favorite live unstarred|Favorite running full|Favorite full newer|Favorite full older live');
+    const favPosts=w.fixture.pinPosts,favPostsBefore=favPosts.length;
+    [...favNow().querySelectorAll(':scope > .program')].find(p=>favName(p)==='Favorite full newer').querySelector('.session-star').click();
+    check('Favorite programs: unstarring posts the program key through the real pin transport and sends the program back home',
+      await favWait(()=>favPosts.length===favPostsBefore+1)&&
+      favPosts.at(-1).key==='program:FAVF01'&&favPosts.at(-1).pinned===false&&!Object.hasOwn(w.fixture.pins,'program:FAVF01')&&
+      !favTitles(favNow()).includes('Favorite full newer')&&favTitles(favGroupOf('programs:full')).includes('Favorite full newer')&&
+      favStubs(favGroupOf('programs:full')).every(s=>!s.includes('Favorite full newer')));
+    favNow().querySelector('h3').click();
+    check('Favorite programs: its heading folds the section, remembered in the existing section store',
+      favSectionOpen('programs:favorite')==='false'&&favTitles(favNow()).length===0&&favStubs(favNow()).length===0&&
+      (favStoredSections().collapsed||[]).includes('programs:favorite'));
+    favNow().querySelector('h3').click();
+    check('Favorite programs: unfolding it stores the open state again',
+      favSectionOpen('programs:favorite')==='true'&&!((favStoredSections().collapsed||[]).includes('programs:favorite')));
+    el('sessions-collapse').click();await sleep(20);
+    check('Favorite programs: the desktop collapse-all control folds it with the home sections, leaving Running now open',
+      favSectionOpen('programs:favorite')==='false'&&favSectionOpen('programs:running')==='true'&&
+      favTitles(favRun()).includes('Favorite running full')&&(favStoredSections().collapsed||[]).includes('programs:favorite'));
+    el('sessions-collapse').click();await sleep(20);
+    check('Favorite programs: the second click (fold to active) leaves it folded, with only Running now drawing full active work',
+      favSectionOpen('programs:favorite')==='false'&&favSectionOpen('programs:running')==='true'&&
+      favTitles(favRun()).includes('Favorite running full')&&favTitles(favRun()).includes('Favorite running quick'));
+    const favPaged=[];
+    for(let i=1;i<=14;i++){
+      const core='FAVP'+String(i).padStart(2,'0'),title='Paged favorite '+i;
+      favPaged.push(title);favProgram(60+i,core,title,true,9000+i,{lifecycle:'ended'});
+      w.fixture.pins['program:'+core]={pinned_at:10+i};api.state.stars['program:'+core]={pinned_at:10+i};
+    }
+    api.inventory();await sleep(30);
+    favNow().querySelector('h3').click();
+    check('Favorite programs: every favorite is drawn (17 programs here, well past the usual twelve) with no Show more foot',
+      favPaged.every(t=>favTitles(favNow()).includes(t))&&!favNow().querySelector('.group-foot')&&
+      favNow().querySelectorAll(':scope > .program').length===17&&favNow().querySelectorAll(':scope > .session-stub').length===2);
+    const favRunPosts=w.fixture.pinPosts.length;
+    [...favRun().querySelectorAll(':scope > .program')].find(p=>favName(p)==='Favorite running quick').querySelector('.session-star').click();
+    check('Favorite programs: unstarring a running favorite keeps its full row in Running now and drops only its stub',
+      await favWait(()=>w.fixture.pinPosts.length===favRunPosts+1)&&
+      w.fixture.pinPosts.at(-1).key==='program:FAVR02'&&favTitles(favRun()).includes('Favorite running quick')&&
+      !favStubs(favNow()).some(s=>s.includes('Favorite running quick')));
+    favGroupOf('programs:quick').querySelector('h3').click();await sleep(20);
+    check('Favorite programs: unstarred at Running now it returns to the old stub rule at home',favStubs(favGroupOf('programs:quick')).includes('↑ Favorite running quick · shown at top'));
+    check('Favorite programs: the favorite work made no page errors',w.fixture.errors.length===0);
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);
   window.testResults={passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length};document.body.dataset.testPassed=String(results.every(x=>x.passed));

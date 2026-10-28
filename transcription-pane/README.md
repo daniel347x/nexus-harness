@@ -313,6 +313,19 @@ the OpenCode inventory is read alongside it.
 It is page-local (no URL/storage preference); reloading returns to 7 days. A **☆/★** on every
 row and program header keeps that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
+In the every-session live view, a **program header's ★** also puts it in **Favorite programs**,
+the expandable section directly below **Running now**, above Manager Sessions and the other homes,
+on desktop and phone Programs. It is one flat list: full programs first, then quick programs, each
+in its home order, with every favorite shown (no Show more). The existing `/api/pins` program key
+is the only favorite store; session, worker and helper stars keep their existing meaning and never
+add favorites here. A running favorite's full tree stays in Running now, with its yellow stub at
+the top of Favorite programs; an idle favorite's full tree is in Favorite programs. Both leave a
+yellow stub at home in their newest-created position (starred programs do not get the live-first
+boost there); an idle stub says **in Favorite programs**. Home paging still applies to positional
+stubs. Unstar returns the program to the ordinary home/Running now rule. Favorite programs remembers
+its fold and uses the same active-only and global fold controls as the other home sections; the
+role filter stays flattened and 📦 History stays unchanged. Activate with a desktop and `/m` page
+reload only, no server restart.
 An old pane server's `view` 400 retries the legacy list; its pins 404 simply hides stars.
 **📦 History**, the selector's fourth entry, is the permanent log: every archived conversation (the daily sweep's
 archive, below), whole programs newest first, drawn by the same tree, rows and glances. Nothing reads the archive
@@ -551,7 +564,8 @@ Expanders per program, Conductor and seat are remembered in this browser
 once it has ended, unless Dan chose otherwise; selecting a session opens its ancestors. The **Show**
 filter flattens the programs into one list with a one-line breadcrumb (`[ap:CORE] ▸ -001 ▸ Lead seat
 …`) under each match; a program group's "Show more" counts programs (12 at a time). **Live programs
-first** (round 8): within a group running programs lead, then newest. **Running now** (round 9b) leads the whole list:
+first** (round 8): within a home group unstarred live programs lead, then newest;
+starred programs keep their chronological stub positions. **Running now** (round 9b) leads the whole list, with **Favorite programs** immediately after it:
 every *active* root entry — full or quick program, Manager Session or other session — except the pinned Manager. A session is active while its turn is open (the spinner:
 `primary_turn_open` or an unanswered Send) or while it is **waiting** (turn closed, a background task still
 open in `background_tasks`: it is woken when one completes); a program is active when any session in it is,
@@ -2676,7 +2690,7 @@ cancels that Send. A refused launch keeps the form open with the host's reason. 
 keeps watching the list for that launch.
 
 **Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only:
-Running now, program → Conductors → workers → helpers, freestanding quick-worker trees, role
+Running now, Favorite programs (the same program ★ and stub rules as the desktop), program → Conductors → workers → helpers, freestanding quick-worker trees, role
 filters, fold/expand, busy/waiting states, native-subagent expanders and glances (both backends).
 The sidebar loads only on the first tap and stays mounted when you return to **Chat**; switching
 views never changes your Manager or draft. It reads `/api/claude/{sessions,subagents,glance,turns}`

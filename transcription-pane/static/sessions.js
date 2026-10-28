@@ -8,7 +8,7 @@
   // Conversation: ▲/▼ clicks queue up to NAV_QUEUE moves; a move loads at most JUMP_PAGES pages;
   // scrolling within EDGE_PX of either end loads the next batch that way.
   const NAV_QUEUE = 20, JUMP_PAGES = 300, EDGE_PX = 160;
-  // Program tree: PROGRAM_PAGE programs per group behind its "show more"; expander choices (program,
+  // Program tree: PROGRAM_PAGE programs per home group behind "show more" (favorites unpaged); expander choices (program,
   // Conductor, seat) persist by stable key; OpenCode program rows refresh every OC_POLL_MS on their own.
   const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 1000, OC_POLL_MS = 15000, CALL_TURNS = 32;
   // Busy/tool evidence must not wait for the full inventory's background scan.
@@ -48,7 +48,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared desktop viewer/sidebar and phone Programs owner: selected Manager families stay primary-first at the top, program names use stored Conductor labels without enrichment, and page-local universe views/stars stay independent. Old servers retain legacy lists; Manager validation, paging, Inspect and the two-slot optional-detail lane never change each other's authority or readable anchors.,
+  //   comment=Shared desktop viewer/sidebar and phone Programs owner: selected Manager families stay primary-first, Running now leads Favorite programs from existing program stars, and stored Conductor labels need no enrichment. Page-local universe views, legacy lists, Manager validation, paging, Inspect and optional details retain their independent authority and readable anchors.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -788,7 +788,7 @@
       if(!key || state.starsAvailable!==true)return null;
       const on=Object.hasOwn(state.stars,key),button=element('span',on?'★':'☆','session-star');
       button.classList.toggle('starred',on);button.dataset.star=key;
-      button.title=(on?'Unstar':'Star')+' this '+(program?'program':'session')+' · a star keeps its whole unit in the live list';
+      button.title=(on?'Unstar':'Star')+' this '+(program?'program · shown in Favorite programs when not running':'session')+' · a star keeps its whole unit in the live list';
       button.setAttribute('aria-label',(on?'Unstar':'Star')+' '+(program?'program':'session'));button.setAttribute('aria-pressed',String(on));
       pressable(button,()=>void toggleStar(key));return button;
     }
@@ -891,11 +891,12 @@
       if(current())state.familyRead={key,at:Date.now()};
       if(state.familyLoad===load)state.familyLoad=null;
     }
+    function programStarred(entry) { return !state.archive && entry.key.startsWith('p:') && Object.hasOwn(state.stars,'program:'+entry.core); }
     // @beacon[
     //   id=opc-pane@placeOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole all-view placement decision: every root Manager in the selected numbered family is pinned (both backends, closed siblings too), any other active entry running, previously running entries held under the pointer, everything else home; names only group actual Managers.,
+    //   comment=The sole all-view placement decision: selected Manager family pinned, active or pointer-held work in Running now, otherwise a program with its existing program star in Favorite programs, everything else home. Session stars and History never create favorite placements.,
     // ]
     function placeOf(entry) {
       if(($('sessions-role').value || 'all')==='all' && entry.node?.backend==='opencode' && !entry.node.parent && entry.node.lin.kind==='manager' && sameManagerFamily(entry.node.row))return 'pinned';
@@ -903,6 +904,7 @@
         realRole(entry.row)==='manager' && role(entry.row)!=='subagent' && sameManagerFamily(entry.row))return 'pinned';
       if(activityOf(entry.key).any)return 'running';
       if(state.sidebarHover && state.placed.get(entry.key)==='running')return 'running';
+      if(($('sessions-role').value || 'all')==='all' && programStarred(entry))return 'favorite';
       return 'home';
     }
     // @beacon[
@@ -1186,7 +1188,7 @@
       if(!it && !p)return false;
       const home=it?it.home:p,ancestors=it?tree.ancestors.get(it.key) || []:[];
       r.keys=new Set([r.key,...ancestors]);
-      for(const g of [home.forest?forestSection(it).key:'programs:'+home.kind,'programs:running'])state.sections.collapsed.delete(g);
+      for(const g of [home.forest?forestSection(it).key:'programs:'+home.kind,'programs:running',...(placeOf(home)==='favorite'?['programs:favorite']:[])])state.sections.collapsed.delete(g);
       storeSections();
       // A forest tree's own key is its top session's; a program's is the program row.
       const top=it?(home.forest?[...ancestors,it.key][0]:home.key):p.key;
@@ -1206,7 +1208,7 @@
     //   id=opc-pane@revealInList,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shows one session (s:id) or program (p:CORE) in the list for View's root widget: the Show filter back to every session, its home section and Running now unfolded, only its ancestors opened (stored like a tap; an active-only section shows it), a quiet Conductor fold or a group's show-more limit never hides it, then it is scrolled to the middle of the list and flashed; never its glance, never the conversation. A session the list does not hold yet (a later page, a hidden frame) is shown by the inventory redraw that first draws it, within 20 s.,
+    //   comment=Shows one session or program for View: every-session filter, its home and actual Running now or Favorite programs section unfolded, ancestors opened and active-only/page limits bypassed, then scrolled and flashed without a glance or conversation change. Later inventory arrivals can complete the reveal within 20 s.,
     // ]
     function revealInList(key) {
       if(typeof key!=='string' || !/^[sp]:/.test(key))return false;
@@ -1361,7 +1363,7 @@
     }
     function activeOverlay(entry) {
       if(!entry)return null;
-      const groupKey=entry.groupKey ?? (placeOf(entry)==='running'?'programs:running':'programs:'+entry.kind);
+      const place=entry.groupKey==null?placeOf(entry):null,groupKey=entry.groupKey ?? (place==='running' || place==='favorite'?'programs:'+place:'programs:'+entry.kind);
       if(groupKey==='programs:running' || !state.sections.activeOnly.has(groupKey))return null;
       if(!state.activeOnly.has(groupKey))state.activeOnly.set(groupKey,{shown:new Set(),open:new Map()});
       return state.activeOnly.get(groupKey);
@@ -1417,6 +1419,7 @@
       if(stored.length)setLineageOpen(stored,open);
       if(!open){
         for(const p of tree.programs)state.sections.collapsed.add('programs:'+p.kind);
+        state.sections.collapsed.add('programs:favorite');
         for(const it of tree.forest.top)state.sections.collapsed.add(forestSection(it).key);
         for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
         state.sections.collapsed.delete('programs:running');storeSections();
@@ -1427,7 +1430,7 @@
     //   id=opc-pane@foldTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared phone/desktop two-state fold: collapse every top-level program or freestanding tree and its actual home section (OpenCode Managers included), retaining inner states and Running now; otherwise open only busy/waiting work. Phone mirrors overlays into saved keys; desktop follows each row's own route.,
+    //   comment=Shared phone/desktop two-state fold: close top-level trees and home sections including Favorite programs, retaining inner states and Running now; otherwise open only busy/waiting work in the sections drawing it. Phone mirrors overlays into saved keys; desktop follows each row's placement and active-only route.,
     // ]
     function foldTree(collapse,mirror) {
       const tree=state.tree;if(!tree)return;
@@ -1442,6 +1445,7 @@
         const inner=new Set([...tree.programs.flatMap(p=>p.members),...tree.forest.members.filter(it=>it.parent)].filter(it=>it.backend==='claude').map(it=>it.row.sessionRef));
         for(const key of [...state.expanded])if(!inner.has(key))state.expanded.delete(key);
         for(const p of tree.programs)state.sections.collapsed.add('programs:'+p.kind);
+        state.sections.collapsed.add('programs:favorite');
         for(const it of tree.forest.top)state.sections.collapsed.add(forestSection(it).key);
         for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
       } else {
@@ -1474,11 +1478,11 @@
     //   id=opc-pane@treeExpanded,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop ⊟'s state from actually open program/freestanding trees, including Manager homes, judged at their current placement through the renderer's same viewOpen rule; no remembered toggle flag.,
+    //   comment=The desktop ⊟'s state from actually open program/freestanding trees, including Favorite programs and Manager homes, judged at their current placement through the renderer's same viewOpen rule; no remembered toggle flag.,
     // ]
     function treeExpanded() {
       const tree=state.tree;if(!tree)return false;
-      const shown=(key,home)=>{const groupKey=state.placed.get(key)==='running'?'programs:running':home;return state.sections.collapsed.has(groupKey)?null:groupKey;};
+      const shown=(key,home)=>{const place=state.placed.get(key),groupKey=place==='running' || place==='favorite'?'programs:'+place:home;return state.sections.collapsed.has(groupKey)?null:groupKey;};
       for(const p of tree.programs){const groupKey=shown(p.key,'programs:'+p.kind);if(groupKey && viewOpen(p.key,p.live || p.active,{...p,groupKey}))return true;}
       for(const it of tree.forest.top)if(it.children.length){const groupKey=shown(it.key,forestSection(it).key);if(groupKey && viewOpen(it.key,true,{key:it.key,node:it,groupKey}))return true;}
       return false;
@@ -2183,7 +2187,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild the one desktop/phone tree from server-selected whole units and stored Conductor labels plus the selected Manager's complete summary family, pinned primary then a/b/c across both backends. Stars, native children, readable anchors, touch/scroll holds, viewport detail slots and existing home paging stay independent; no title enrichment or browser universe filter.,
+    //   comment=Rebuild the shared desktop/phone tree: Running now, then unpaged Favorite programs from existing program stars (full before quick), then homes and the pinned Manager family. Running favorites leave top favorite stubs and chronological home stubs; other favorites leave home stubs. Existing rows, overlays, readable anchors, detail lanes and home paging stay with their owners.,
     // ]
     function inventory(now=false) {
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
@@ -2223,6 +2227,8 @@
       const folds=new Map(tree.programs.map(p=>[p.key,conductorRuns(p)]));
       const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
+        kind==='favorite'?{key:'programs:favorite',label:'Favorite programs',programs:true,
+        title:'Programs starred with ★: full programs first, then quick programs, each in home order. Running programs stay in Running now, with yellow stubs here at the top. Every favorite is listed, without Show more; session stars do not add favorites.'}:
         {key:'programs:'+kind,label:kind==='quick'?'Quick programs':'Full programs',programs:true,
         title:(kind==='quick'?'Quick programs (Conductor-based)':'Full programs')+': each program → its Conductor sessions by number → the seats each one started → their helpers, Claude Code and OpenCode together. A session whose parent is not listed sits one level higher, with a note.'};
       // A group holds programs (program groups) and entries, backend-neutral: a flat root row
@@ -2231,8 +2237,10 @@
       const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,entries:[],programs:g.programs ? [] : null};groups.set(g.key,group);}return group;};
       const sessionsIn=entries=>entries.reduce((sum,entry)=>sum+entry.size,0);
       if(filter==='all') {
+        if(!state.archive)groupFor(programGroup('favorite'));
         for(const p of tree.programs){const group=groupFor(programGroup(p.kind)),place=placeOf(p);placements.set(p.key,place);
           group.programs.push(p);matching+=p.count;
+          if(programStarred(p))groupFor(programGroup('favorite')).programs.push(p);
           if(place==='running')groupFor(programGroup('running')).programs.push(p);}
         for(const it of tree.forest.top){const entry={key:it.key,node:it,created:it.created,size:subtree(it).length},place=placeOf(entry);
           placements.set(entry.key,place);groupFor(forestSection(it)).entries.push(entry);matching+=entry.size;
@@ -2273,8 +2281,8 @@
       // another role keeps the last full list.
       if(groups.has(MANAGER_SECTION.key) && ['all','manager'].includes(filter))state.managerNames=groups.get(MANAGER_SECTION.key).entries.map(entry=>managerKey(entry).names);
       // Active work leads in Running now; home sections have the fixed structural order.
-      // Inside each program group, live programs still lead (programBlock order below).
-      const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:forklifts'?3.5:g.key==='folder:manager-sessions'?4:5;
+      // Favorite programs is the one flat section between Running now and all the homes.
+      const rank=g=>g.key==='programs:running'?-1:g.key==='programs:favorite'?-.5:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:forklifts'?3.5:g.key==='folder:manager-sessions'?4:5;
       const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b));
       // foldTree's fold-to-active (phone "Show running", desktop ⊟'s second click) opens exactly the
       // sections that draw active work in full (everything else has a stub at home while Running now shows it).
@@ -2466,8 +2474,8 @@
           fewer.onclick=()=>{state.groupShown.delete(group.key);inventory();};node.append(fewer);}
         return node;
       }
-      // Stubs are plain text only: the entry's sole interactive row is already drawn at the top.
-      const stub=(name,place,key)=>{const node=element('div','↑ '+name+' · '+(place==='pinned'?'pinned':'shown')+' at top','session-stub');node.dataset.anchor='stub:'+key;return node;};
+      // Stubs are plain text only: the entry's sole interactive row is drawn in its destination.
+      const stub=(name,place,key)=>{const node=element('div','↑ '+name+' · '+(place==='favorite'?'in Favorite programs':(place==='pinned'?'pinned':'shown')+' at top'),'session-stub');node.dataset.anchor='stub:'+key;return node;};
       // One entry: a flattened node under its breadcrumb, a freestanding tree, or a flat root row. At home, an
       // entry drawn in Running now (or pinned) leaves its stub instead.
       const drawEntry=(entry,groupKey)=>{
@@ -2478,7 +2486,7 @@
         return it?treeNode(it,{...entry,groupKey}):item(entry.row);
       };
       for(const group of ordered) {
-        const box=element('div',undefined,'session-group'),heading=element('h3'),running=group.key==='programs:running' && filter==='all';
+        const box=element('div',undefined,'session-group'),heading=element('h3'),running=group.key==='programs:running' && filter==='all',favorite=group.key==='programs:favorite';
         box.dataset.group=group.key;heading.dataset.anchor='h:'+group.key;
         const sessions=sessionsIn(group.entries);
         const count=running?[group.programs.length?group.programs.length+' program'+(group.programs.length===1?'':'s'):null,
@@ -2505,15 +2513,23 @@
           return true;
         };
         // Every section that lists OpenCode rows says so when OpenCode does not answer.
-        if((group.programs || group.key===QUICK_SECTION.key || group.key===MANAGER_SECTION.key && group.entries.some(e=>e.node?.backend==='opencode')) && state.oc.status==='unavailable')
+        if((group.programs && (!favorite || group.programs.length) || group.key===QUICK_SECTION.key || group.key===MANAGER_SECTION.key && group.entries.some(e=>e.node?.backend==='opencode')) && state.oc.status==='unavailable')
           box.append(element('div','OpenCode unavailable: '+state.oc.error+(state.oc.stale?' · OpenCode rows show their last known state':' · Claude Code sessions only')+' · retrying','oc-unavailable'));
         const isManager=entry=>entry.node?.lin.kind==='manager' || !!entry.row && realRole(entry.row)==='manager';
         if(running)for(const entry of group.entries)if(isManager(entry))box.append(entry.node?drawEntry(entry,group.key):item(entry.row));
         if(group.programs && filter==='all') {
-          const programs=group.programs.sort((a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest);
-          const limit=Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
-          programs.forEach((p,i)=>{if((i<limit || selectedIn(p)) && includeEntry(p))box.append(!running && placements.get(p.key)!=='home'?stub(p.title,placements.get(p.key),p.key):programBlock(p,group.key));});
-          const more=foot(group,programs.length,limit,PROGRAM_PAGE,'programs');if(more)box.append(more);
+          // A starred program's home stub keeps its chronological position, even while running.
+          // Unstarred live programs retain their old boost. Favorites reuse that same home order
+          // within full/quick; only their Running now stubs are lifted to the very top.
+          const homeOrder=(a,b)=>Number(b.live && !programStarred(b))-Number(a.live && !programStarred(a)) || b.newest-a.newest;
+          const programs=group.programs.sort(running?(a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest:favorite?(a,b)=>
+            Number(placements.get(b.key)==='running')-Number(placements.get(a.key)==='running') || Number(a.kind==='quick')-Number(b.kind==='quick') || homeOrder(a,b):homeOrder);
+          const limit=favorite?programs.length:Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
+          programs.forEach((p,i)=>{if((i<limit || selectedIn(p)) && includeEntry(p)){
+            const place=placements.get(p.key),here=running || (favorite?place==='favorite':place==='home');
+            // Two stubs for a running favorite need distinct reading anchors; its home anchor stays unchanged.
+            box.append(here?programBlock(p,group.key):stub(p.title,place,favorite?group.key+':'+p.key:p.key));}});
+          if(!favorite){const more=foot(group,programs.length,limit,PROGRAM_PAGE,'programs');if(more)box.append(more);}
         } else {
           const list=group.entries,limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
           // The session on screen stays listed even beyond its group's limit.

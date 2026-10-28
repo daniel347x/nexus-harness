@@ -328,7 +328,7 @@ test('Dan: fresh live Manager is first and one row selection targets real app.js
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[old,live],status:'complete',hasMore:false}):new Promise(r=>release=()=>r(targetData)));
   const work=[],child={postMessage:data=>f.api.targetMessage(f.direct(data))};editor.ctx.location={origin:f.origin};editor.el('claude-sessions-frame').contentWindow=child;
   f.parent.postMessage=data=>work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));editor.ctx.fetch=async()=>({ok:true,text:async()=>JSON.stringify(targetData)});editor.box.value='dictation stays';
-  await f.api.list();const buttons=f.el('sessions-list').children[0].children.slice(1);assert.match(buttons[0].textContent,/Manager-Session-new.*live.*Send ready/);assert.doesNotMatch(buttons[0].textContent,/view-only/);
+  await f.api.list();const buttons=f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children.slice(1);assert.match(buttons[0].textContent,/Manager-Session-new.*live.*Send ready/);assert.doesNotMatch(buttons[0].textContent,/view-only/);
   const browsing=f.api.browse(live);await f.flush();assert.equal(f.api.state.loading,true);assert.ok(f.messages.some(m=>m.type==='hello'));
   await Promise.all(work);f.timers.get(f.api.state.targetAction.timer)();await f.flush();await Promise.all(work);
   assert.equal(editor.api.state.claudeTarget.executionId,live.executionId);assert.equal(editor.el('send-btn').disabled,false);assert.match(editor.el('status').textContent,/Ready: sending to Manager-Session-new/);
@@ -385,7 +385,7 @@ test('Dan 216: native workers and stored history never auto-target the editor; o
 test('Dan: inventory follows fresh launches on its modest automatic cadence without retargeting existing editor intent',async()=>{
   let launched=false,lists=0;const fresh={...session,sessionRef:'new',title:'Fresh Manager',source:'host',role:'Manager',state:'ready',capabilities:{nativeInput:true,controls:true}};
   const f=fixture(url=>{if(url.startsWith('/api/claude/sessions')){lists++;return env({sessions:launched?[session,fresh]:[session],status:'complete',hasMore:false});}return page([]);});await f.api.list();launched=true;
-  for(let i=0;i<4;i++)f.advance();await f.api.poll();await f.flush();assert.equal(lists,2);assert.match(f.el('sessions-list').children[0].children[1].textContent,/Fresh Manager.*live/);assert.equal(f.messages.length,0);
+  for(let i=0;i<4;i++)f.advance();await f.api.poll();await f.flush();assert.equal(lists,2);assert.match(f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children[1].textContent,/Fresh Manager.*live/);assert.equal(f.messages.length,0);
 });
 test('ended Manager successor link works even when the live row is outside the mounted inventory page',async()=>{
   const live={...session,sessionRef:'live-session',uuid:'live-uuid',title:'Live outside this page',source:'host',role:'Manager',state:'ready',lifecycle:'live',executionId:'cc-live',targetRef:'N'.repeat(32),scopes:[{label:'main',scopeRef:'live-scope'}],capabilities:{nativeInput:true,controls:true}},old={...session,source:'host',role:'Manager',state:'exited',lifecycle:'ended',successor:live};
@@ -404,10 +404,10 @@ test('one list read gathers the whole inventory (>100 rows over 17 server pages)
   const f=fixture(url=>{if(url.startsWith('/api/claude/events'))return page([event(1)]);const q=new URLSearchParams(url.split('?')[1]),n=Number((q.get('cursor')||'s0').slice(1));return env({sessions:Array.from({length:8},(_,i)=>({...session,sessionRef:'s'+(n*8+i),uuid:'id'+(n*8+i)})),status:n<16?'discovering':'complete',hasMore:n<16,nextCursor:n<16?'s'+(n+1):null});});
   await f.api.browse(session);const generation=f.api.state.generation,target=f.api.state.target;
   await f.api.list();assert.equal(f.api.state.inventory.length,136);assert.equal(f.requests.filter(([u])=>u.startsWith('/api/claude/sessions')).length,17);
-  const group=f.el('sessions-list').children[0];assert.match(group.children[0].textContent,/Other · 136/);
+  const other=()=>f.el('sessions-list').children.find(g=>g.dataset.group==='other'),group=other();assert.match(group.children[0].textContent,/Other · 136/);
   assert.equal(group.children.length,1+30+1); // heading, the newest 30, the group's own foot
   const foot=group.children.at(-1);assert.match(foot.textContent,/Show 30 more of 106 older in this group/);foot.children[0].onclick();
-  assert.equal(f.el('sessions-list').children[0].children.length,1+60+1);assert.match(f.el('sessions-list').children[0].children.at(-1).textContent,/Show only the newest 30/);
+  assert.equal(other().children.length,1+60+1);assert.match(other().children.at(-1).textContent,/Show only the newest 30/);
   assert.equal(f.api.state.generation,generation);assert.equal(f.api.state.target,target);assert.equal(f.messages.length,0);
 });
 test('transient outage is bounded backoff with no overlap; oversized client response is loud and never a prefix',async()=>{

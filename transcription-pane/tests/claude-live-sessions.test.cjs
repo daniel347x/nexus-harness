@@ -89,7 +89,7 @@ test('the whole list is grouped (true Managers first, then Other) with a real-ro
   const rows=[host,{...host,sessionRef:'conductor',uuid:'c-uuid',role:'Conductor'},{...host,sessionRef:'worker',uuid:'w-uuid',role:'worker'},{...host,sessionRef:'history',uuid:'h-uuid',source:'linux-history',role:'manager'},{...host,sessionRef:'other',uuid:'o-uuid',role:'mystery'}];
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
   await f.api.list();assert.match(f.el('sessions-list').textContent,/Manager Sessions · 1.*Manager.*Other · 4.*Conductor.*Worker.*History.*Unknown host role/s);
-  assert.equal(f.el('sessions-list').children[0].children.length,2); // heading + the one Manager
+  assert.equal(f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children.length,2); // heading + the one Manager
   for(const [role,count] of [['manager',1],['conductor',1],['worker',1],['history',1],['unknown',1],['all',5]]){f.el('sessions-role').value=role;f.el('sessions-role').onchange();assert.equal(sidebarItems(f).length,count);}
   const reads=f.requests.length;f.el('sessions-role').value='history';f.el('sessions-role').onchange();assert.equal(f.requests.length,reads);assert.match(f.el('sessions-filter-status').textContent,/1 shown · 1 match the filter · 5 in the whole inventory/);
   await f.api.browse(host);assert.match(f.el('history-capabilities').textContent,/Connecting/);assert.match(f.el('history-capabilities').textContent,/readiness is checked automatically/);assert.match(f.el('history-source').textContent,/cc-native-uuid.*generation 2/);
@@ -530,14 +530,14 @@ test('real roles: a worker or Conductor named after a Manager Session never join
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[probe,twin,quick,older,conductor,manager],status:'complete',hasMore:false}):undefined);
   await f.api.list();
   const groups=f.el('sessions-list').children.map(g=>headingText(g.children[0]));
-  assert.deepEqual(groups,['Manager Sessions · 2','Quick workers and helpers · quick-worker · 1','manager-sessions folder · not Managers · 1','Other · 1']);
-  const managers=f.el('sessions-list').children[0].textContent;assert.match(managers,/Manager-Session-184.*its native transcript.*Manager-Session-170/s);assert.doesNotMatch(managers,/quick worker|Native history boundary/);
+  assert.deepEqual(groups,['Favorite programs · 0','Manager Sessions · 2','Quick workers and helpers · quick-worker · 1','manager-sessions folder · not Managers · 1','Other · 1']);
+  const managers=f.el('sessions-list').children.find(g=>g.dataset.group==='managers').textContent;assert.match(managers,/Manager-Session-184.*its native transcript.*Manager-Session-170/s);assert.doesNotMatch(managers,/quick worker|Native history boundary/);
   // Round 7: the role word leads line 1 (no second-line badge); the role's source stays on hover.
   const words=[];const walk=n=>{if(n.className==='role-word')words.push([n.textContent,n.dataset.role,n.parentNode.parentNode.title]);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));
   assert.deepEqual(words.map(b=>b[0]),['Manager:','Manager:','Quick worker:','History:','Conductor:']);
   assert.match(words[2][2],/host registry/);assert.match(words[1][2],/working folder/);
   assert.match(sidebarItems(f)[2].textContent,/^Quick worker:task/); // the script prefix "[ap:X] ▸ ⚡ quick worker ·" is gone
-  assert.match(f.el('sessions-list').children[1].textContent,/for Manager-Session-183/);
+  assert.match(f.el('sessions-list').children.find(g=>g.dataset.group==='folder:quick-worker').textContent,/for Manager-Session-183/);
   const link=[];const find=n=>{if(n.className==='session-twin')link.push(n);for(const c of n.children||[])find(c);};find(f.el('sessions-list'));
   assert.equal(link.length,1);link[0].onclick({stopPropagation(){}});await f.flush();assert.equal(f.api.state.session.sessionRef,'t');
   f.el('sessions-role').value='manager';f.el('sessions-role').onchange();assert.equal(sidebarItems(f).length,2); // the twin stays under its host row
@@ -652,6 +652,93 @@ test('U2.2 overlapping star toggles preserve the last intent in the one server s
   assert.deepEqual(actions,[true,false]);assert.equal(pins['program:STARS1'],undefined);assert.equal(f.api.state.stars['program:STARS1'],undefined);
 });
 
+for(const sidebarOnly of [false,true])test(`Favorite programs placement, order, stubs and unstarring on ${sidebarOnly?'phone':'desktop'}`,async()=>{
+  const row=(n,core,created,quick=false,live=false,busy=false)=>cond(n,core,1,{createdAt:created,lineage:{quickProgram:quick},
+    ...(live?{state:'ready',lifecycle:'live',liveState:{primary_turn_open:busy,pending_message_uuids:[]}}:{})});
+  const rows=[row(801,'FAVNEW',4000),row(802,'FAVOLD',1000,false,true),row(803,'FAVRUN',500,false,true,true),
+    row(804,'PLAIN1',6000),row(805,'PLAIN2',100,false,true),row(806,'FAVQN1',9000,true),row(807,'FAVQO1',8000,true),row(808,'FAVQRN',10000,true,true,true)];
+  let pins=Object.fromEntries(['FAVNEW','FAVOLD','FAVRUN','FAVQN1','FAVQO1','FAVQRN'].map(core=>['program:'+core,{pinned_at:1}]));
+  pins['session:claude:cc-'+rows[3].uuid]={pinned_at:1};
+  const f=fixture(sessionsOf(...rows),{sidebarOnly,opencode:()=>ocEnv([]),pins:(_url,options)=>{
+    if(options?.method==='POST'){const body=JSON.parse(options.body);if(body.pinned)pins[body.key]={pinned_at:2};else delete pins[body.key];}
+    return {schemaVersion:1,pins:{...pins}};
+  }});
+  await f.api.list();await f.api.ocList();await f.api.loadStars();await f.flush();
+  const group=kind=>f.el('sessions-list').children.find(g=>g.dataset.group==='programs:'+kind);
+  const keys=kind=>group(kind).children.filter(n=>n.className==='program' || n.className==='session-stub').map(n=>n.className==='program'?n.children[0].dataset.anchor:n.dataset.anchor.replace('stub:programs:favorite:','').replace('stub:',''));
+  assert.deepEqual(f.el('sessions-list').children.slice(0,2).map(g=>g.dataset.group),['programs:running','programs:favorite']);
+  assert.equal(headingLabel(group('favorite').children[0]),'Favorite programs');assert.match(group('favorite').children[0].title,/full programs first.*quick programs/i);
+  assert.deepEqual(keys('favorite'),['p:FAVRUN','p:FAVQRN','p:FAVNEW','p:FAVOLD','p:FAVQN1','p:FAVQO1'],'running stubs first, then full before quick in home order');
+  assert.deepEqual(keys('full'),['p:PLAIN2','p:PLAIN1','p:FAVNEW','p:FAVOLD','p:FAVRUN'],'starred live/running home stubs keep chronology, unstarred live keeps its boost');
+  assert.deepEqual(keys('quick'),['p:FAVQRN','p:FAVQN1','p:FAVQO1']);
+  assert.deepEqual(find(group('favorite'),'program').map(p=>p.children[0].dataset.anchor),['p:FAVNEW','p:FAVOLD','p:FAVQN1','p:FAVQO1']);
+  assert.deepEqual(find(group('running'),'program').map(p=>p.children[0].dataset.anchor),['p:FAVQRN','p:FAVRUN']);
+  assert.ok(find(group('favorite'),'session-stub').every(n=>n.textContent.endsWith(' · shown at top')));
+  assert.equal(find(group('full'),'session-stub').filter(n=>n.textContent.endsWith(' · in Favorite programs')).length,2);
+  const homeStub=find(group('full'),'session-stub').find(n=>n.dataset.anchor==='stub:p:FAVRUN');
+  assert.notEqual(homeStub.dataset.anchor,find(group('favorite'),'session-stub')[0].dataset.anchor,'two stubs never share a reading anchor');
+  assert.ok(find(group('favorite'),'program').every(p=>find(p.children[0],'session-star').every(n=>n.dataset.star.startsWith('program:'))),'favorite heads use only existing program stars');
+  assert.equal(f.api.state.placed.get('p:PLAIN1'),'home','a member session star never favorites its program');
+  await f.api.toggleStar('program:FAVRUN');await f.flush();
+  assert.ok(!keys('favorite').includes('p:FAVRUN'));assert.equal(f.api.state.placed.get('p:FAVRUN'),'running');
+  assert.deepEqual(keys('full').slice(0,2),['p:FAVRUN','p:PLAIN2'],'unstar restores old live-first home stub behavior');
+  await f.api.toggleStar('program:FAVNEW');await f.flush();
+  assert.ok(!keys('favorite').includes('p:FAVNEW'));assert.equal(f.api.state.placed.get('p:FAVNEW'),'home');
+  assert.ok(find(group('full'),'program').some(p=>p.children[0].dataset.anchor==='p:FAVNEW'));
+  assert.deepEqual(f.pinRequests.filter(([,o])=>o?.method==='POST').map(([,o])=>JSON.parse(o.body).key),['program:FAVRUN','program:FAVNEW']);
+  f.el('sessions-role').value='conductor';f.el('sessions-role').onchange();assert.equal(group('favorite'),undefined,'role views retain their existing flattened placement');
+});
+
+for(const sidebarOnly of [false,true])test(`Favorite programs unpaged, section persistence and fold controls on ${sidebarOnly?'phone':'desktop'}`,async()=>{
+  const rows=Array.from({length:16},(_,i)=>cond(820+i,'FAV'+String(i).padStart(3,'0'),1));
+  const saved=new Map(),storage={getItem:key=>saved.get(key) ?? null,setItem:(key,value)=>saved.set(key,value)};
+  const f=fixture(sessionsOf(...rows),{sidebarOnly,storage,opencode:()=>ocEnv([]),pins:()=>({schemaVersion:1,pins:Object.fromEntries(rows.map(r=>['program:'+r.lineage.program,{pinned_at:1}]))})});
+  await f.api.list();await f.api.ocList();await f.api.loadStars();
+  const favorite=()=>f.el('sessions-list').children.find(g=>g.dataset.group==='programs:favorite');
+  assert.equal(find(favorite(),'program').length,16);assert.equal(find(favorite(),'group-foot').length,0,'no Show more hides any favorite');
+  const home=f.el('sessions-list').children.find(g=>g.dataset.group==='programs:quick');
+  assert.equal(find(home,'session-stub').length,12,'home positional stubs retain normal paging');
+  favorite().children[0].onclick();assert.equal(favorite().children.length,1);
+  const reloaded=fixture(sessionsOf(...rows),{sidebarOnly,storage});
+  assert.ok(reloaded.api.state.sections.collapsed.has('programs:favorite'),'existing section store survives a cold page');
+  favorite().children[0].onclick();f.api.setAllPrograms(true);
+  if(sidebarOnly)f.api.cyclePhoneTree();else {assert.equal(f.el('sessions-collapse').dataset.next,'collapse');f.el('sessions-collapse').onclick();}
+  assert.equal(favorite().children.length,1,'global collapse folds favorites too');
+  if(sidebarOnly)f.api.cyclePhoneTree();else f.el('sessions-collapse').onclick();
+  assert.equal(favorite().children.length,1,'fold-to-active leaves quiet favorites folded');
+  favorite().children[0].onclick();
+  const active=()=>find(favorite(),'section-active')[0];active().onclick({stopPropagation(){}});
+  assert.equal(find(favorite(),'program').length,0,'active-only initially hides quiet favorites');
+  const activated=f.api.state.inventory.find(r=>r.uuid===rows[0].uuid);activated.state='ready';activated.lifecycle='live';activated.liveState={primary_turn_open:true};f.api.inventory();
+  assert.equal(find(favorite(),'session-stub').length,1,'an active favorite is admitted as its Running now stub');
+  activated.liveState.primary_turn_open=false;f.api.inventory();
+  assert.equal(find(favorite(),'program').length,1,'active-only keeps an admitted favorite after it settles');
+  active().onclick({stopPropagation(){}});assert.equal(find(favorite(),'program').length,16);
+});
+
+test('Favorite programs empty section is available on cold live view; History stays in archive order',()=>{
+  const f=fixture();f.api.inventory();assert.ok(f.el('sessions-list').children.some(g=>g.dataset.group==='programs:favorite'));
+  f.api.state.archive={};f.api.state.inventory=[cond(850,'FAVARC',1)];f.api.state.stars={'program:FAVARC':{pinned_at:1}};f.api.inventory();
+  assert.ok(!f.el('sessions-list').children.some(g=>g.dataset.group==='programs:favorite'));
+  assert.equal(f.api.state.placed.get('p:FAVARC'),'home');
+});
+
+test('Favorite programs preserves OpenCode running hover holds and restores placement after an unsaved unstar',async()=>{
+  const row=ocRow('favoc',{program:'FAVOC1',kind:'conductor',quickProgram:false,conductorN:1,busy:true,title:'[ap:FAVOC1]-001 · OpenCode favorite'});
+  const f=fixture(sessionsOf(),{opencode:()=>ocEnv([row]),pins:(_url,options)=>options?.method==='POST'?
+    new Response(JSON.stringify({error:'fixture write failed'}),{status:500}):{schemaVersion:1,pins:{'program:FAVOC1':{pinned_at:1}}}});
+  await f.api.list();await f.api.ocList();await f.api.loadStars();
+  const favorite=()=>f.el('sessions-list').children.find(g=>g.dataset.group==='programs:favorite');
+  assert.equal(f.api.state.placed.get('p:FAVOC1'),'running');assert.equal(find(favorite(),'session-stub').length,1);
+  f.api.setSidebarHover(true);f.api.state.oc.rows[0].busy=false;f.api.inventory();
+  assert.equal(f.api.state.placed.get('p:FAVOC1'),'running','settled work stays under the pointer like any other program');
+  f.api.setSidebarHover(false);assert.equal(f.api.state.placed.get('p:FAVOC1'),'favorite');
+  assert.equal(find(favorite(),'program').length,1);
+  await f.api.toggleStar('program:FAVOC1');
+  assert.ok(Object.hasOwn(f.api.state.stars,'program:FAVOC1'));assert.equal(f.api.state.placed.get('p:FAVOC1'),'favorite');
+  assert.equal(find(favorite(),'program').length,1);assert.match(f.el('sessions-status').textContent,/Star was not saved/);
+});
+
 test('U2.2 inventory reaches beyond the former 1024 server-page cap',async()=>{
   let pages=0;const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:++pages>1024?[host]:[],hasMore:pages<=1024,nextCursor:pages<=1024?'page-'+pages:null,status:'complete'}):undefined);
   await f.api.list();assert.equal(pages,1025);assert.equal(f.api.state.inventory.length,1);assert.doesNotMatch(f.el('sessions-status').textContent,/unavailable|longer than/);
@@ -763,7 +850,7 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   await f.api.list();await f.api.ocList();
   const groups=f.el('sessions-list').children.map(g=>headingText(g.children[0]));
   // Its OpenCode worker is busy: the whole program is active, so it sits in Running now, outlined (round 9b).
-  assert.deepEqual(groups,['Running now · 1 program','Manager Sessions · 1','Quick programs · 1 program','Quick workers and helpers · quick-worker · 1']);
+  assert.deepEqual(groups,['Running now · 1 program','Favorite programs · 0','Manager Sessions · 1','Quick programs · 1 program','Quick workers and helpers · quick-worker · 1']);
   const program=find(f.el('sessions-list'),'program')[0],head=program.children[0];
   assert.ok(program.classList.contains('active-program'),'an active program carries the outline');
   assert.equal(find(head,'name-text')[0].textContent,'Pane round 7: programs');assert.equal(find(head,'program-fold')[0].textContent,'⊟');
@@ -775,7 +862,7 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   // The lead's tree-node holds the OpenCode helper; the Conductor's holds the lead and the OpenCode worker.
   const conductorNode=program.children[1].children[0],leadNode=conductorNode.children.at(-1).children[0];
   assert.match(leadNode.textContent,/Lead seat:\[ap:VRF26N\].*Helper:\[ap:WB93JF\]/s);
-  assert.match(f.el('sessions-list').children[3].textContent,/Quick worker:Throwaway/);
+  assert.match(f.el('sessions-list').children.find(g=>g.dataset.group==='folder:quick-worker').textContent,/Quick worker:Throwaway/);
   assert.equal(sidebarItems(f).length,4); // Manager, Conductor, lead, the lone quick worker: each Claude row once
 });
 test('expanders: a program closes once it has ended, a click persists the choice, selecting a session opens its ancestors',async()=>{
@@ -943,13 +1030,13 @@ test('home program sections stay Full then Quick; within a group, running progra
   const fullOld=cond(1,'HHHHHH',1,{lineage:{quickProgram:false}}),quickLive=cond(2,'IIIIII',1,live);
   const f=fixture(sessionsOf(fullOld,quickLive));await f.api.list();
   const heads=()=>f.el('sessions-list').children.map(g=>headingLabel(g.children[0]));
-  assert.deepEqual(heads(),['Full programs','Quick programs'],'home kinds keep their structural order even with a live Quick program');
+  assert.deepEqual(heads(),['Favorite programs','Full programs','Quick programs'],'home kinds keep their structural order even with a live Quick program');
   const g=fixture(sessionsOf(fullOld,cond(2,'IIIIII',1)));await g.api.list();
-  assert.deepEqual(g.el('sessions-list').children.map(x=>headingLabel(x.children[0])),['Full programs','Quick programs']);
+  assert.deepEqual(g.el('sessions-list').children.map(x=>headingLabel(x.children[0])),['Favorite programs','Full programs','Quick programs']);
   const fullLive=cond(3,'JJJJJJ',1,{lineage:{quickProgram:false},...live,createdAt:900}),quickNewer=cond(4,'KKKKKK',1,{...live,createdAt:2000});
   const h=fixture(sessionsOf(fullLive,quickNewer,fullOld));await h.api.list();
-  assert.deepEqual(h.el('sessions-list').children.map(x=>headingLabel(x.children[0])),['Full programs','Quick programs'],'both live: home kinds still keep their structural order');
-  const fullPrograms=find(h.el('sessions-list').children[0],'program-head').map(n=>n.textContent);
+  assert.deepEqual(h.el('sessions-list').children.map(x=>headingLabel(x.children[0])),['Favorite programs','Full programs','Quick programs'],'both live: home kinds still keep their structural order');
+  const fullPrograms=find(h.el('sessions-list').children.find(g=>g.dataset.group==='programs:full'),'program-head').map(n=>n.textContent);
   assert.match(fullPrograms[0],/JJJJJJ/,'within a group, the running program leads');
 });
 
@@ -963,11 +1050,11 @@ test('one definition of active: a turn open or waiting (turn closed, a backgroun
     {...live,liveState:{primary_turn_open:true}});                                   // only its worker is busy: the whole program is active
   const f=fixture(sessionsOf(manager,idleC,waitingC,busyC,busySeat));await f.api.list();
   const heads=f.el('sessions-list').children.map(g=>headingText(g.children[0]));
-  assert.deepEqual(heads,['Running now · 2 programs · 1 session','Manager Sessions · 1','Quick programs · 3 programs']);
+  assert.deepEqual(heads,['Running now · 2 programs · 1 session','Favorite programs · 0','Manager Sessions · 1','Quick programs · 3 programs']);
   const running=f.el('sessions-list').children[0],programs=find(running,'program');
   assert.ok(programs.every(p=>p.classList.contains('active-program')),'every active program is outlined');
   assert.match(running.textContent,/BBBBBB/);assert.match(running.textContent,/CCCCCC/);
-  assert.ok(!find(f.el('sessions-list').children[2],'program')[0].classList.contains('active-program'),'an idle program has no outline');
+  assert.ok(!find(f.el('sessions-list').children.find(g=>g.dataset.group==='programs:quick'),'program')[0].classList.contains('active-program'),'an idle program has no outline');
   const flags=find(f.el('sessions-list'),'waiting-flag');
   assert.equal(flags.length,2,'the waiting Manager and the waiting Conductor; the busy worker spins instead');
   assert.match(flags[0].title,/Waiting \(waiting, not blocked\): its turn is closed; it is woken when one of its 1 background task completes\./);
@@ -1601,7 +1688,7 @@ test('T1.3: OpenCode waiting uses the same rollup as its flag; stale OpenCode ro
   f.api.state.lineageOpen.set('s:'+c.executionId,true);f.api.inventory();
   assert.equal(find(f.el('sessions-list'),'waiting-flag').length,0);
   assert.ok(find(f.el('sessions-list'),'oc-item').every(n=>!n.classList.contains('active')));
-  assert.equal(headingLabel(f.el('sessions-list').children[0].children[0]),'Quick programs');
+  assert.equal(headingLabel(f.el('sessions-list').children.find(g=>g.dataset.group==='programs:quick').children[0]),'Quick programs');
 });
 test('T1.4: a non-watched Manager counts and spins its own native subagents from its listed host record',async()=>{
   const manager={...host,sessionRef:'u1-manager',uuid:U(131),executionId:cc(131),sessionLabel:'Manager-Session-131',
@@ -2116,7 +2203,7 @@ test('U7.2: only structural home sections remain in fixed order, with arbitrary 
   const worker=root(724,'C:\\anywhere\\quick-worker'),old=root(725,'C:\\anywhere\\manager-sessions',{title:'early real conversation',displayRole:'history'});
   const others=Array.from({length:32},(_,i)=>root(730+i,i===0?'/home/dan':i===1?'unknown':'/work/new-folder-'+i,{createdAt:100+i}));
   const active=root(770,'/mixed/brand-new',{liveState:{primary_turn_open:true}}),f=fixture(sessionsOf(...others,active,quick,old,worker,manager,full));await f.api.list();
-  assert.deepEqual(f.el('sessions-list').children.map(g=>headingLabel(g.children[0])),['Running now','Manager Sessions','Full programs','Quick programs','Quick workers and helpers · quick-worker','manager-sessions folder · not Managers','Other']);
+  assert.deepEqual(f.el('sessions-list').children.map(g=>headingLabel(g.children[0])),['Running now','Favorite programs','Manager Sessions','Full programs','Quick programs','Quick workers and helpers · quick-worker','manager-sessions folder · not Managers','Other']);
   const other=()=>sidebarGroup(f,'Other');assert.equal(headingText(other().children[0]),'Other · 33');assert.equal(find(other(),'session-group').length,1,'no per-folder subsections');
   assert.equal(find(other(),'session-item').length+find(other(),'session-stub').length,30);
   find(other(),'group-foot')[0].children[0].onclick();assert.equal(find(other(),'session-item').length+find(other(),'session-stub').length,33);
@@ -2131,7 +2218,7 @@ test('U7.3: collapse-all persists every home section closed, leaves Running now 
   const rows=[c,q,manager,worker,old,other],storage=memoryStorage(),f=fixture(sessionsOf(...rows),{storage});await f.api.list();f.api.state.session=manager;f.api.inventory();
   sectionControl(f,'Full programs','section-active').onclick();sectionControl(f,'Running now','section-toggle').onclick();
   assert.equal(sidebarGroup(f,'Running now').children.length,1);f.el('sessions-collapse').onclick();
-  const homes=()=>f.el('sessions-list').children.filter(g=>headingLabel(g.children[0])!=='Running now');assert.equal(homes().length,6);
+  const homes=()=>f.el('sessions-list').children.filter(g=>headingLabel(g.children[0])!=='Running now');assert.equal(homes().length,7);
   assert.ok(homes().every(g=>g.children.length===1),'every home section is now just its heading');
   assert.equal(sidebarGroup(f,'Running now').children.length,2,'collapse-all reopens Running now even if it was manually closed');
   assert.equal(programOf(f,'U7COMP').children.length,1,'the old program collapse is preserved');assert.equal(find(f.el('sessions-pinned'),'session-item').length,1);
@@ -2179,7 +2266,7 @@ test('freestanding quick workers of both backends form one forest in Quick worke
   assert.equal(node(r.ocHelper2).parent,node(r.ocWorker));
   assert.equal(node(r.orphan).parent,null);assert.equal(node(r.orphan).note,'started by ses_gonegonegone…, not listed');
   assert.deepEqual(Array.from(tree.ancestors.get('s:'+r.ocHelper2.id)),['s:'+r.ocWorker.id],'no program row above a freestanding node');
-  assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),[QUICK_LABEL+' · 7']);
+  assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),['Favorite programs · 0',QUICK_LABEL+' · 7']);
   const section=sidebarGroup(f,QUICK_LABEL);
   // Newest first: the OpenCode worker's tree, the flat transcript, the Claude lead's tree, the orphan helper.
   assert.deepEqual(section.children.slice(1).map(n=>[n.className,find(n,'name-text')[0].textContent]),
@@ -2261,7 +2348,7 @@ test('home sections follow the role, the working folder only without one: a quic
   const plain=seat(906,{}, {lineage:undefined,displayRole:'worker',cwd:'/home/dan',title:'plain worker',createdAt:7200});
   let answer=ocEnv([fork]);const f=fixture(sessionsOf(away,plain),{opencode:()=>answer});await f.api.list();await f.api.ocList();
   assert.equal(f.api.shortTitle(fork.title),'🍴 fork job');
-  assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),[QUICK_LABEL+' · 2','Other · 1']);
+  assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),['Favorite programs · 0',QUICK_LABEL+' · 2','Other · 1']);
   assert.deepEqual(find(sidebarGroup(f,QUICK_LABEL),'name-text').map(n=>n.textContent),['elsewhere','🍴 fork job']);
   answer={schemaVersion:1,backend:'opencode',status:'unavailable',error:'OpenCode unreachable: refused',sessions:[]};await f.api.ocList();
   const quick=sidebarGroup(f,QUICK_LABEL);
