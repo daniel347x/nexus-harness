@@ -43,7 +43,7 @@
       const sync=()=>{vv.width=innerWidth;vv.offsetTop=0;vv.offsetLeft=0;vv.height=keyboard?Math.min(keyboard,innerHeight-80):innerHeight;
         vv.dispatchEvent(new Event('resize'));};
       Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
-      window.__keyboard=on=>{keyboard=on?450:0;sync();};
+      window.__keyboard=(on,height=450)=>{keyboard=on?height:0;sync();};
       window.__syncViewport=()=>sync();
       addEventListener('resize',()=>sync());
       const env=x=>({schemaVersion:1,backend:'claude',...x});
@@ -187,6 +187,64 @@
     check('restoring returns the fixed three-line box, the badge gone and the conversation screenful ['+[Math.round(rect(box).height),Math.round(backVisible),toast().dataset.compact,d.body.dataset.maximized].join(' / ')+']',
       d.body.dataset.maximized===''&&toast().dataset.compact==='false'&&Math.abs(rect(box).height-shortH)<=1&&backVisible>=240);
     box.blur();frame.contentWindow.__keyboard(false);await sleep(120);
+    // The draft's own scroll is separate from shell home / conversation following. Model the reported stale inner
+    // offset on keyboard opening, then real deliberate reading gestures: never a scroll-event tug-of-war with iOS.
+    const atDraftEnd=()=>box.scrollHeight-box.clientHeight-box.scrollTop<=1;
+    // Observe page-script scroll writes only: the browser is free to reveal its own focused caret, which does not
+    // call this JS setter. That native focus scroll must not be mistaken for a new correction by the keyboard shell.
+    const scrollProperty=Object.getOwnPropertyDescriptor(w.Element.prototype,'scrollTop');let draftWrites=0;
+    Object.defineProperty(box,'scrollTop',{configurable:true,get(){return scrollProperty.get.call(this);},set(value){draftWrites++;scrollProperty.set.call(this,value);}});
+    for(const maximized of [false,true]){
+      if(maximized)el('draft-max').click();
+      const mode=maximized?'maximized':'normal';
+      await edit(longDraft);box.setSelectionRange(box.value.length,box.value.length);box.scrollTop=box.scrollHeight;
+      box.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true}));
+      // iOS may change the inner offset while focusing, before any viewport event. The pre-focus sample must survive.
+      box.scrollTop-=lh*2;const writesBeforeFocus=draftWrites;box.focus();await sleep(60);
+      check(mode+' · the shell makes no scripted draft-scroll write during the caret-placing focus tap',draftWrites===writesBeforeFocus);
+      box.scrollTop-=lh*2;
+      w.__keyboard(true);await sleep(220);
+      check(mode+' · the keyboard resize restores the previously visible draft end, with the end caret unselected',atDraftEnd()&&
+        box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&d.activeElement===box);
+      // A later resize/fit, while the keyboard settles, keeps that intent too.
+      box.scrollTop-=lh*2;w.__keyboard(true,420);await sleep(180);
+      check(mode+' · a settling keyboard resize keeps the draft end in view',atDraftEnd());
+      if(!maximized){
+        box.setSelectionRange(box.value.length-2,box.value.length-2);box.dispatchEvent(new w.Event('select'));
+        box.scrollTop-=lh*2;w.__keyboard(true,410);await sleep(150);
+        check('normal · the opening tap can land short of the final character without losing the end pin or changing that caret',atDraftEnd()&&
+          box.selectionStart===box.value.length-2&&box.selectionEnd===box.value.length-2);
+      }
+      box.dispatchEvent(new w.Event('touchmove',{bubbles:true}));box.scrollTop=lh*4;
+      const ownScroll=box.scrollTop;w.__keyboard(true,400);await sleep(180);
+      check(mode+' · scrolling up inside the draft releases the pin; a later keyboard resize leaves that reading position alone',
+        !atDraftEnd()&&Math.abs(box.scrollTop-ownScroll)<=1);
+      box.blur();w.__keyboard(false);await sleep(120);
+      box.setSelectionRange(0,0);box.scrollTop=0;
+      box.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true}));box.focus();await sleep(60);
+      const earlier=box.scrollTop;w.__keyboard(true);await sleep(180);
+      check(mode+' · already reading earlier text before focus: opening the keyboard does not drag the draft to its end',!atDraftEnd()&&Math.abs(box.scrollTop-earlier)<=1);
+      box.blur();w.__keyboard(false);await sleep(120);
+      box.setSelectionRange(box.value.length,box.value.length);box.scrollTop=box.scrollHeight;box.focus();w.__keyboard(true);await sleep(150);
+      box.setSelectionRange(0,10);box.dispatchEvent(new w.Event('select'));box.scrollTop=0;w.__keyboard(true,420);await sleep(150);
+      check(mode+' · deliberately selecting earlier text also releases the pin, never changing that range',box.selectionStart===0&&box.selectionEnd===10&&!atDraftEnd());
+      box.blur();w.__keyboard(false);await sleep(120);
+      box.setSelectionRange(box.value.length,box.value.length);box.scrollTop=box.scrollHeight;box.focus();w.__keyboard(true);await sleep(150);
+      box.setSelectionRange(10,10);box.scrollTop=lh*4;const midScroll=box.scrollTop;
+      box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:'x'}));w.__keyboard(true,420);await sleep(150);
+      check(mode+' · a mid-text edit releases before changedDraft can fit and re-pin the box',!atDraftEnd()&&Math.abs(box.scrollTop-midScroll)<=1&&box.selectionStart===10);
+      box.blur();w.__keyboard(false);await sleep(120);
+      if(maximized){
+        // End in view is not permission to hide a deliberately earlier caret in a tall box as the keyboard shrinks it.
+        const caret=box.value.length-400;box.setSelectionRange(caret,caret);box.scrollTop=box.scrollHeight;
+        box.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true}));box.focus();await sleep(60);
+        box.scrollTop=lh*4;const nativeScroll=box.scrollTop;w.__keyboard(true);await sleep(150);
+        check('maximized · the opening tap choosing earlier text keeps its native scroll, never pinning that caret off screen',!atDraftEnd()&&
+          Math.abs(box.scrollTop-nativeScroll)<=1&&box.selectionStart===caret&&box.selectionEnd===caret);
+        box.blur();w.__keyboard(false);await sleep(120);
+      }
+      if(maximized)el('draft-max').click();
+    }
     // ---- rotation: 844×390 is still a phone layout (its smaller LAYOUT dimension is 390)
     await device(844,390);
     await edit(longDraft);

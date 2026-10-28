@@ -2864,6 +2864,15 @@ box's right padding already holds the room the strip takes (the cost: the text w
 width, about 42 px, short of the box's right edge even with the keyboard down), and the box stays
 exactly where it was on the screen. Once the keyboard resizes the frame, the text box and its
 buttons go to the bottom of the screen and stay there as the keyboard settles or the box grows.
+The draft's own inner scroll is kept separately: if its end was visible before focus (within one
+CSS pixel of the bottom), viewport/box resize and the shell's existing layout fits keep that end
+in view, in normal and maximized composers. Focus itself never re-scrolls the text under the tap,
+and nothing changes the caret, raises the keyboard or retries on a timer. A draft already scrolled
+up stays alone; scrolling it yourself, navigating with keys, a second tap, selecting a range, typing
+earlier in the text or blurring releases the end pin. A tall/maximized editor also leaves a tap's
+caret before nonblank trailing text to the browser's own scrolling rather than pinning it off screen.
+Real iOS keyboard behavior still needs an iPhone try; if it jumps,
+send the Strip diagnostics below rather than adding timing-based scroll corrections.
 Through all of it the line at the top of what you see of the conversation stays the top line, as
 the keyboard comes and as it goes, many turns up included, the same line every time whether or not
 you touched the conversation in between: the narrower page rewraps every message taller and no scroll
@@ -2899,7 +2908,8 @@ has no strip (the keyboard is down there).
 **Strip diagnostics**, for a strip that misbehaves on a real phone: ⋯ → **Strip diagnostics** starts
 recording for this page load (or open `/m?thumbdebug=1`); use the strip; then ⋯ → **Copy strip
 diagnostics** copies the last 10 seconds to paste into the Manager chat: every strip event and drag
-frame and each move that keeps the reading line still (`hold:N`), with both scrollers, the window and visual-viewport offsets and the frame's and strip's
+frame, each move that keeps the reading line still (`hold:N`) and each draft-end correction (`draft-pin:N`), with
+the view/conversation/draft scrollers, the caret range, the window and visual-viewport offsets and the frame's and strip's
 screen positions. The log is also shown under *Strip diagnostics* below the setup. It sends and
 stores nothing.
 
@@ -2923,10 +2933,11 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   prompt-part overrides with the PC's placeholder fallback rule; there is no phone prompt editor.
   **Pasting automatically selects exactly the newly pasted text**, including multiline text or a
   replacement, so the next Refine acts only on it. The surrounding unsent draft is read-only
-  `<draft-before>` / `<draft-after>` context, and only the selection is replaced. The refined
-  passage stays selected, as on the desktop. A green ring (your colour, with one short glow
-  pulse) around the text box signals that Refine updated it; tapping Refine again or Send clears
-  the ring.
+  `<draft-before>` / `<draft-after>` context, and only the selection is replaced. If the replacement
+  reaches the end (the whole box or a selected tail), the caret lands at the end and the box scrolls
+  to its bottom, with no selection or green ring and without opening the keyboard. Only a selection
+  in the middle stays selected and gets the green Refine ring; tapping Refine again or Send clears
+  that ring. The maximized phone box follows the same rule; desktop behavior is unchanged.
   **Last original** holds the full untrimmed original as read-only text for recovery; its **Copy** copies all of it.
   A failed context read is shown; tap Refine again to retry, never silently run without it.
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
@@ -2935,8 +2946,10 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
 - **After ---** refines only the text after the last line that is just `---` (one you typed to mark
   where the last Refine ended; a `---` inside a ``` or ~~~ code block does not count), sending
   everything above it as `<draft-before>` context exactly as a selection would; only that block is
-  replaced and then selected. With no `---` it is Refine on the whole box. Refine itself is
-  unchanged: a selection still refines just the selection, the way to clean a block in the middle.
+  replaced, surrounding blank lines kept. Like a selected tail, it leaves an unhighlighted caret
+  at the actual box's end (past any preserved trailing blank space) and scrolls there, keyboard down
+  unless already open. With no `---` it is Refine on the whole box. A selection still wins, the way
+  to clean a block in the middle and keep that replacement selected.
   While the box holds a selection After --- is dimmed (a tap would refine the selection, as Refine
   does); it is never truly disabled, so it can't get stuck. It turns into **Cancel** while its
   Refine runs, and either button cancels.
@@ -3063,7 +3076,9 @@ output and a Markdown body with Rendered/Source, sanitizing, a selection deferri
 scrolling inside the reader, never the page; the recorded Diff first in the opened bar with its line numbers,
 colors, Wrap, layout, shell/pending/none states, Show all and its reader stopped when the bar goes), thinking, ↓ Latest,
 the compact phone text box and growing tablet text box, all four real buttons (⋯ → Paste placement and selection, and After --- refining only the text after the last `---` line, included), selection
-Refine → journaled Send → exact clear, the red thinking reminder at max and xhigh (none at high or below), Send locked
+Refine → journaled Send → exact clear, end-reaching Refine (whole box, selected tail and After --- with trailing blank
+lines) leaving no selection/ring, the caret at the actual end and long text scrolled to the bottom without focus, and
+middle-selection Refine retaining its selection/ring in normal and maximized composers; the red thinking reminder at max and xhigh (none at high or below), Send locked
 from the press through the POST to the exact ACK (a second tap sending nothing; a refusal, the release and a reload's
 receipt unlocking it), failure/cancel/edit safety, uncertain receipt-only
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
@@ -3121,7 +3136,11 @@ as on iOS. `?app=`/`?css=` load another `m.js`/`m.css`: the code before this rul
 390×844, rotated 844×390 and iPad Mini 744×1133. A mocked 450px visual viewport stands in for the keyboard,
 without shrinking the layout viewport. It checks the compact phone versus growing tablet draft, keyboard-shell
 home and visible conversation room, maximize/restore, layout-free toasts, three-second fading, sticky errors and
-the full-note log, retaining numbered JSON checks. Run just that check with `--suite phone-composer`.
+the full-note log, retaining numbered JSON checks. Normal and maximized draft checks also model a stale inner
+scroll offset during focus: keyboard resizes restore the previously visible end without a focus-time scroll,
+while an already scrolled-up draft, a deliberate inner scroll, range selection or mid-text edit releases/avoids
+the pin. A compact box's opening tap may land short of the final character; a tall box's earlier caret is left native.
+Run just that check with `--suite phone-composer`.
 `phone-keyboard-reading` runs the same way at Dan's iPhone page (428×751) with scroll anchoring off on the whole page,
 as on Safari ≤ 26 and as on his iPhone with iOS 27 (Chrome's anchoring hid the keyboard shell's jump from every other
 suite), and with iOS WebKit's coordinates (every box's client position counted from the visual viewport, `window.scrollY`
