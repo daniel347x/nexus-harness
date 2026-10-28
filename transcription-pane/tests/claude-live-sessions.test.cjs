@@ -2313,6 +2313,16 @@ test('demo: at every level a run of quiet children folds into one bar between th
   find(treeOf(f,c).children.find(n=>n.className==='session-item'),'session-open')[0].onclick();
   assert.deepEqual(level(),['▸ 6 inactive quick workers','agent 7','▸ 4 inactive agents']);assert.equal(treeOf(f,helper),undefined,'agent 7 is closed');
 });
+test('demo: quiet Conductor bars come in blocks of 25 by number (-001 – -025, -026 – -050, …); a lone quiet Conductor at a block edge stays a row',async()=>{
+  const core='DEMO04',cs=Array.from({length:61},(_,i)=>cond(900+i,core,i+1,quietLive));cs[60].liveState={primary_turn_open:true};
+  const f=fixture(sessionsOf(...cs));await f.api.list();
+  assert.deepEqual(find(programOf(f,core),'conductor-fold').map(n=>n.textContent),['▸ Conductors -001 – -025','▸ Conductors -026 – -050','▸ Conductors -051 – -060']);
+  find(programOf(f,core),'conductor-fold')[1].onclick();assert.equal(f.api.state.lineageOpen.get('fold:s:'+cs[25].executionId),true);
+  assert.deepEqual(find(programOf(f,core),'conductor-fold').map(n=>n.textContent),['▸ Conductors -001 – -025','▾ Conductors -026 – -050','▸ Conductors -051 – -060']);
+  assert.equal(sidebarItems(f).length,26);
+  ownState(f,cs[24],true);ownState(f,cs[60]);ownState(f,cs[26],true);f.api.inventory();
+  assert.deepEqual(find(programOf(f,core),'conductor-fold').map(n=>n.textContent),['▸ Conductors -001 – -024','▸ Conductors -028 – -050','▸ Conductors -051 – -061'],'-026 alone in its block stays a row beside the busy -025 and -027');
+});
 test('T3.4: a quiet Conductor containing the selected session or its selected native child never folds',async()=>{
   const core='U3SELE',{rows,conductors,leads}=threeBranches(core,470),f=fixture(sessionsOf(...rows));
   f.api.state.lineageOpen.set('p:'+core,true);await f.api.list();assert.equal(find(programOf(f,core),'conductor-fold').length,1);

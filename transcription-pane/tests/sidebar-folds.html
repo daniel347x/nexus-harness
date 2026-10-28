@@ -63,7 +63,7 @@
     check('no expand-everything control anywhere in the sidebar',!d.querySelector('#sessions-expand')&&![...d.querySelectorAll('.program-fold,.program-collapse')].some(n=>n.textContent==='⊞'));
     // Item 4: the quiet Conductors fold into one bright, obviously clickable bar.
     const bar=()=>program().querySelector('.conductor-fold'),bs=style(bar());
-    check('quiet Conductors fold into one bar · '+JSON.stringify(ribbons()),ribbons()[0]==='▸ Conductors -001 – -029');
+    check('quiet Conductors fold into bars of 25 · '+JSON.stringify(ribbons()),JSON.stringify(ribbons())==='["▸ Conductors -001 – -025","▸ Conductors -026 – -029"]');
     check('the Conductor bar is bright, a size up and plainly a button · '+JSON.stringify([bs.color,bs.fontSize,bs.borderTopWidth,bs.backgroundColor,bs.cursor]),
       bs.color==='rgb(195, 207, 255)'&&parseFloat(bs.fontSize)>=12.5&&parseFloat(bs.borderTopWidth)>=1&&bs.backgroundColor!=='rgba(0, 0, 0, 0)'&&bs.cursor==='pointer'&&
       bs.opacity==='1'&&bar().getAttribute('role')==='button'&&bar().tabIndex===0&&bar().getBoundingClientRect().height>=18);
@@ -88,14 +88,14 @@
       [...program().querySelectorAll('.quiet-fold')].some(n=>n.textContent==='▸ 2 inactive helpers'));
     fold().click();await sleep(10);
     check('◉ folds every bar again and closes what holds nothing busy; the busy workers stay in view · '+JSON.stringify([ribbons(),level()]),
-      ribbons()[0]==='▸ Conductors -001 – -029'&&!visible().some(t=>t.includes('sweep'))&&!visible().some(t=>t.includes('recon card 5'))&&
+      JSON.stringify(ribbons())==='["▸ Conductors -001 – -025","▸ Conductors -026 – -029"]'&&!visible().some(t=>t.includes('sweep'))&&!visible().some(t=>t.includes('recon card 5'))&&
       JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers'])&&
       rowOf('recon card 3').querySelector('.session-open').getAttribute('aria-expanded')==='false');
     shut().click();await sleep(10);
     check('⊟ closes the program',head().getAttribute('aria-expanded')==='false'&&!program().querySelector('.session-item'));
     head().click();await sleep(10);
     check('opened again, only its first level shows: the bar and the newest Conductor, closed · '+JSON.stringify(visible()),
-      ribbons()[0]==='▸ Conductors -001 – -029'&&visible().length===1&&rowOf('-030').querySelector('.session-open').getAttribute('aria-expanded')==='false');
+      JSON.stringify(ribbons())==='["▸ Conductors -001 – -025","▸ Conductors -026 – -029"]'&&visible().length===1&&rowOf('-030').querySelector('.session-open').getAttribute('aria-expanded')==='false');
     rowOf('-030').querySelector('.session-open').click();await sleep(10);
     check('one more click opens one more level: its bars and its two busy workers, closed · '+JSON.stringify(level()),
       JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers'])&&

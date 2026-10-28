@@ -1455,7 +1455,7 @@
     //   id=opc-pane@quietRuns,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One tree level's quiet runs (a program's first level or the sessions any session started): two or more consecutive children that are neither busy nor waiting, hold nothing busy or waiting at any depth and are not selected fold into one bar keyed fold:‹first member›. Numbered Conductors run only with Conductors, every other session only with the others. Fresh every render; under the pointer a shown row or an open bar is held.,
+    //   comment=One tree level's quiet runs (a program's first level or the sessions any session started): two or more consecutive children that are neither busy nor waiting, hold nothing busy or waiting at any depth and are not selected fold into one bar keyed fold:‹first member›. Numbered Conductors run only with Conductors and only within one block of 25 by number (-001 – -025, -026 – -050 …), every other session only with the others. Fresh every render; under the pointer a shown row or an open bar is held.,
     // ]
     // Fresh runs, never retained: activity/selection split them. Under the pointer,
     // preserve shown rows AND their open ribbon, rather than dissolving the ribbon
@@ -1464,11 +1464,12 @@
       const selected=it=>(it.backend==='claude' && (isSelected(it.row) || (state.session && role(state.session)==='subagent' && state.childParent && identityOf(state.childParent)===identityOf(it.row)))) ||
         (it.backend==='opencode' && ocSelected(it.row.id)) || revealing(it.key) || it.children.some(selected);
       const numbered=it=>it.lin.kind==='conductor' && Number.isSafeInteger(it.lin.conductorN) && it.lin.conductorN>0;
+      const block=it=>Math.floor((it.lin.conductorN-1)/25); // Conductors -001 – -025, -026 – -050, …
       const runs=[];let run=[],expanded=false;
       const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run,conductors:numbered(run[0])});run=[];expanded=false;};
       for(const it of list) {
         if(activityOf(it.key).any || selected(it)){flush();continue;}
-        if(run.length && numbered(run[0])!==numbered(it))flush();
+        if(run.length && (numbered(run[0])!==numbered(it) || numbered(it) && block(run[0])!==block(it)))flush();
         const opensRibbon=state.sidebarHover && viewOpen('fold:'+it.key,false,entry);
         // A newly quiet predecessor must not swallow an already open ribbon into a
         // different (closed) key while hovered. No prior-run cache is needed.
