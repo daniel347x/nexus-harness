@@ -67,7 +67,8 @@ test('the default system prompt strongly requests short ##/### section headings 
   assert.match(s, /without\s+the `#` marks and never the word "heading"/);
   assert.match(s, /do not open\s+the section by announcing or paraphrasing it in a sentence of your own \("Next, the tests\."\)/);
   assert.match(s, /After the heading\s+line, start the section's first sentence directly\./);
-  assert.match(s, /HEADINGS ARE ORGANIZATION, NOT CONTENT: their labels are the ONLY new content you add, and every other word/);
+  assert.match(s, /HEADINGS ARE ORGANIZATION, NOT CONTENT: each label is drawn from the message's own substance/);
+  assert.match(s, /Headings AND the grounded\s+explanatory additions of 4\) are allowed and encouraged; neither permits invented facts/);
   assert.match(s, /A source heading becomes one of these `##`\/`###` heading lines/);
   assert.match(s, /Within the part, head each further genuine topic change the same way, and only those\./);
 });
@@ -82,15 +83,75 @@ test('spoken prose stays plain: the heading lines are the only Markdown in the o
   assert.doesNotMatch(s, /A heading becomes a short spoken lead-in or transition/); // the old prose-transition rule
 });
 
-test('the message preamble, system rules and final fence share the same heading exception', () => {
+test('headings and grounded explanations are encouraged consistently, without invented facts or answering', () => {
   const f = boot();
   assert.match(f.readAloudMessage, /Return ONLY its spoken version, with the short `##`\/`###` section headings your system/);
-  assert.match(f.readAloudSystem, /The short heading labels of 2\) are\s+the only new content you add/);
-  assert.match(f.readAloudSystem, /The one exception to adding no content: a short `##`\/`###` heading label drawn from what/);
+  assert.match(f.readAloudMessage, /instructions ask for and the grounded explanatory additions they encourage/);
+  assert.match(f.readAloudMessage, /Explanatory asides and full-sentence reminders may draw ONLY\s+from the message, chat history or spoken-so-far text supplied to you/);
+  assert.match(f.readAloudMessage, /If you do not know, add nothing and never\s+guess/);
+  assert.match(f.readAloudMessage, /Do not invent facts or add opinions, greetings, commentary or answers/);
+  assert.match(f.readAloudSystem, /The short heading labels of 2\) and\s+grounded explanatory additions are encouraged; unrelated new content and invented facts are not allowed/);
+  assert.match(f.readAloudSystem, /DO NOT invent facts or names\. Headings and grounded explanatory additions are allowed and encouraged/);
+  assert.match(f.readAloudSystem, /heading labels come from the message's own substance; explanatory asides and full-sentence reminders come\s+ONLY from the MESSAGE, CHAT HISTORY or SPOKEN SO FAR supplied to you/);
   assert.match(f.readAloudSystem, /Your entire output is\s+the spoken version of the message with its short `##`\/`###` heading lines, nothing else\./);
   assert.match(f.readAloudFinalFence, /with the short `##`\/`###` section headings\s+those instructions ask for/);
-  assert.match(f.readAloudFinalFence, /Those heading labels are the only new content you add, drawn from the message's own\s+substance; add no other content\./);
+  assert.match(f.readAloudFinalFence, /Headings and grounded\s+explanatory additions are allowed and encouraged: labels from the message's own substance/);
+  assert.match(f.readAloudFinalFence, /asides and even\s+full-sentence reminders ONLY from the message, chat history or spoken-so-far text supplied to you/);
+  assert.match(f.readAloudFinalFence, /If you do not\s+know, stay closer to the original and add nothing\. Never invent facts or names/);
+  assert.match(f.readAloudFinalFence, /no opinions, greetings, commentary\s+or answers/);
   assert.match(f.readAloudFinalFence, /Output ONLY that spoken text: no preamble, no commentary, nothing else\./);
+  for (const part of [f.readAloudSystem, f.readAloudMessage, f.readAloudFinalFence]) {
+    assert.doesNotMatch(part, /only new content|exception to adding no content|add no other content/i);
+    assert.match(part, /not (?:an|a chat) assistant|not a request to you/i);
+  }
+});
+
+test('technical completeness and confident liberal rewriting replace brevity and word-for-word preservation', () => {
+  const s = boot().readAloudSystem;
+  assert.match(s, /TECHNICAL AND COMPLETE, MADE SPEAKABLE/);
+  assert.match(s, /Keep the technical terminology and be longer wherever that helps understanding/);
+  assert.match(s, /ENCOURAGED to make\s+extensive modifications: restructure sentences, expand explanations and transform visual material into speech/);
+  assert.match(s, /Where you are not confident,\s+stay closer to the original and add nothing rather than guess/);
+  assert.match(s, /Keep ALL the meaning: every fact, decision, number, caveat, question and request, in the original ORDER/);
+  assert.match(s, /first person stays first person, a question stays a question, informal stays\s+informal/);
+  assert.match(s, /You may rewrite even clean prose extensively for listening/);
+  assert.match(s, /EXPLANATORY PARENTHETICALS ARE ENCOURAGED, even when they do not exist in the original/);
+  assert.match(s, /Add short asides\s+or a full-sentence reminder/);
+  assert.match(s, /Draw these ONLY from the\s+MESSAGE, CHAT HISTORY or SPOKEN SO FAR supplied to you, not outside knowledge/);
+  assert.match(s, /a proposal must not become a fact/);
+  assert.match(s, /When you do not know, add nothing\s+and never guess/);
+  assert.match(s, /Use as much text as\s+understanding needs; do not trade technical detail for brevity/);
+  assert.doesNotMatch(s, /stays word for word|in a\s+sentence or two|may be grouped/);
+});
+
+test('technical references keep their kind and speakable name, never an opaque id or a friendly substitute', () => {
+  const s = boot().readAloudSystem;
+  assert.match(s, /say the KIND OF THING and its SPEAKABLE NAME/);
+  assert.match(s, /Keep its name as well as\s+its kind/);
+  for (const phrase of ['the Python script named oc view dot py', 'the Python script named server dot py',
+    'the JavaScript file named refine defaults dot js', 'the function named build request',
+    'the setting named refine history mode', 'the Anchor Point for the Residue page',
+    'the session named Manager Session two hundred twenty-seven']) assert.ok(s.includes(phrase), phrase);
+  assert.match(s, /even\s+when the original gives only a bare name such as server\.py/);
+  assert.match(s, /omit the id but retain the kind and name/);
+  assert.match(s, /Commands likewise\s+keep their executable and subcommand names, and meaningful options and arguments/);
+  assert.match(s, /never guess a name or kind\. NEVER spell out an opaque id's letters and digits/);
+  assert.doesNotMatch(s, /or simply "the server file"|simply drop the handle/);
+});
+
+test('tables and other visual structures are spoken as shape, every detail in order, then a grounded summary', () => {
+  const s = boot().readAloudSystem;
+  assert.match(s, /For a table, FIRST describe its shape: how many data rows and columns it has/);
+  assert.match(s, /THEN go through EVERY row in its original order/);
+  assert.match(s, /tying each value to its column and keeping all facts, units, qualifiers/);
+  assert.match(s, /FINALLY give a short spoken summary of what the table says, grounded in those rows,\s+not a new conclusion/);
+  assert.match(s, /Do not collapse rows or replace the walkthrough with the summary/);
+  assert.match(s, /same shape-then-details-then-summary approach to other visual structures/);
+  assert.match(s, /Explain a nested list's levels and which details belong to which parent item/);
+  assert.match(s, /A diagram becomes a description of its components, connections, direction and grouping/);
+  assert.match(s, /For code blocks, commands, JSON, logs, diffs and stack traces, first name the kind of block and its shape/);
+  assert.match(s, /Then\s+explain its contents and operations in order/);
+  assert.match(s, /a one-sentence gist is not a substitute for the details/);
 });
 
 test('the multi-pass wrappers keep the active section and one hierarchy across a seam', () => {
@@ -103,11 +164,14 @@ test('the multi-pass wrappers keep the active section and one hierarchy across a
   assert.match(before, /no greeting, introduction, recap, "continuing" phrase/);
   assert.match(before, /or part label, nothing it already said again/);
   assert.match(before, /with a heading line only where a genuine new section begins/);
+  assert.match(before, /ground names and explanatory reminders for\s+the current part, without recapping earlier content or inventing facts/);
   assert.match(before, /\{\{spoken_before\}\}/);
   assert.match(after, /raw original text of the message after the part you rewrite/);
   assert.match(after, /Do not add a heading for a section that lives in this later\s+text/);
   assert.match(after, /a heading belongs only to a section inside the part you rewrite/);
   assert.match(after, /If the part ends inside a section, leave\s+that section open for the next part/);
+  assert.match(after, /NEVER rewrite, echo, summarize, or anticipate it/);
+  assert.match(f.readAloudSystem, /REST OF THE MESSAGE is only for orientation, never for\s+anticipating later content/);
   assert.match(after, /\{\{message_after\}\}/);
 });
 
