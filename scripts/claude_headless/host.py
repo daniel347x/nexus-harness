@@ -811,7 +811,8 @@ class NativeSession:
         typ = event.get('type')
         kind = 'native_frame' if typ in KNOWN_TYPES else 'unknown_frame'
         cursor = self.event(kind, {key: event.get(key) for key in
-            ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}, _frame=data, **raw_ref)
+            ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')},
+            _frame=data, _task_frame=event, **raw_ref)
         self.update(last_native_cursor=cursor)
         self.frame_number += 1
         if kind == 'unknown_frame' or unterminated:
@@ -1934,11 +1935,12 @@ class Host:
     #   id=opc@Host.run_forgets,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=The single background forget worker: one measured exact-sid Store.batch, at most 2000 rows with a 3 ms adaptive transaction target, then eight zero-delay loop turns so socket calls can finish before another slice; all per-sid tables then executor files and clear forget_pending, exactly six row tables for empty sid. Failures keep the durable restart marker.,
+    #   comment=The single background forget worker: one measured exact-sid Store.batch, at most 2000 rows with a 3 ms adaptive transaction target, then eight zero-delay loop turns so socket accept/read/dispatch/write can finish before another slice; the per-session table list then executor files and clear forget_pending for a session, exactly six row tables and complete the meta marker for empty sid. Failures keep the durable pending marker for restart.,
     # ]
     async def run_forgets(self):
         """No transaction crosses a yield; both session and junk markers survive cancellation.
 
+        Session deletion follows FORGET_TABLES, including task-input pointers and their coverage.
         Several zero-delay turns let a pending socket request traverse accept/read/
         dispatch/write without waiting behind several deletion slices. This is
         cooperative I/O priority, not a timer, rate limit or cooling-off delay.
@@ -2359,7 +2361,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Registers/spawns under transition/UUID gates with one selected account and stored snapshot parity; resumes/forks refuse tombstones, rechecked after auth yields. A failed admitted launch is launch_failed only after no process and a free UUID lock are proved, preserving same-Manager intent. Manager self-fork, INITIALIZE_HOOKS and root_search_hook witnesses remain unchanged.,
+    #   comment=Registers/spawns under transition/UUID gates with one selected account and stored snapshot parity; resumes/forks refuse tombstones, rechecked after auth yields. Fresh generations start complete task-input coverage before stdout. A failed admitted launch is launch_failed only after no process and a free UUID lock are proved, preserving same-Manager intent. Manager self-fork, INITIALIZE_HOOKS and root_search_hook witnesses remain unchanged.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -2373,7 +2375,8 @@ class Host:
         (``oc_seat quick --fork-self``; fork_base checks it); the fork carries the Manager's stored agent
         definitions and request environment (build_launch). Tombstones are refused before
         path probes and again after asynchronous auth, never resurrected by an in-flight resume.
-        A pre-process failure preserves
+        Each new process generation starts task-input coverage before its first stdout frame; old
+        generations are never swept here. A pre-process failure preserves
         its registered snapshot/UUID; only a free owner lock proves launch_failed. A possible
         child keeps uncertain ownership, never permission to create a second native owner."""
         from .launch import build_launch
@@ -2551,7 +2554,9 @@ class Host:
                     'glob_honours_gitignore': ((spec.get('profile') or {}).get('env') or {}).get(
                         GLOB_IGNORE_ENV) == 'false'}
                 self.store.put('sessions', sid, record)
-                self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
+                with self.store.batch():
+                    self.store.mark_task_inputs_complete(sid, generation)
+                    self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
                 process = await asyncio.create_subprocess_exec(*spec['argv'], cwd=cwd, env=spec['env'],
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, pass_fds=(lock_fd,), start_new_session=True)

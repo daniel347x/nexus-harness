@@ -182,18 +182,31 @@ def recognize(command):
             'obligations': obligations, 'reason': None}
 
 
+# @beacon[
+#   id=opc@full_task_input,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Resolve exact task/run and tool-use frame indexes with lazy old-generation coverage, then apply the original full scoped raw-input dedup and Bash-only proof; an unavailable index uses the original scan and reasons.,
+# ]
 def full_task_input(host, session, task):
-    """Read indexed assistant/lifecycle raw inputs, not token-stream frames or cropped caches."""
+    """Read only the exact indexed frames after one old-generation back-fill, with the original scan fallback.
+
+    The index selects candidates, never proof: raw task/run equality, scoped input deduplication,
+    first-frame cursor and Bash-only rules below stay identical to the generation-wide scan.
+    """
     tool_id = task.get('tool_use_id')
     if not isinstance(tool_id, str) or not tool_id:
         # A native level can precede task_started or carry a null tool_use_id. Join
         # that same task/run's retained lifecycle, never its description or summary.
         candidates = set()
-        lifecycle = host.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
-            "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
-            "(json_extract(detail,'$.type')='system' AND json_extract(detail,'$.subtype') IN "
-            "('task_started','task_updated','task_progress','task_notification'))) ORDER BY seq",
-            (session.sid, session.generation))
+        lifecycle = host.store.task_input_rows(session.sid, session.generation, 'task',
+                                              (task.get('task_id'), task.get('run_id')))
+        if lifecycle is None:
+            lifecycle = host.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
+                "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
+                "(json_extract(detail,'$.type')='system' AND json_extract(detail,'$.subtype') IN "
+                "('task_started','task_updated','task_progress','task_notification'))) ORDER BY seq",
+                (session.sid, session.generation))
         for row in lifecycle:
             with host.store.path(session.sid, session.generation, 'stdout').open('rb') as stream:
                 stream.seek(row['offset'])
@@ -205,9 +218,11 @@ def full_task_input(host, session, task):
         if len(candidates) != 1:
             return None, 'task has no unique exact task/run to tool-use identity'
         tool_id = next(iter(candidates))
-    rows = host.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
-        "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
-        "json_extract(detail,'$.type')='assistant') ORDER BY seq", (session.sid, session.generation))
+    rows = host.store.task_input_rows(session.sid, session.generation, 'tool', tool_id)
+    if rows is None:
+        rows = host.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
+            "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
+            "json_extract(detail,'$.type')='assistant') ORDER BY seq", (session.sid, session.generation))
     found = {}
     for row in rows:
         with host.store.path(session.sid, session.generation, 'stdout').open('rb') as stream:
@@ -346,7 +361,7 @@ def watched_snapshot(host, target):
 #   id=opc@ObservationLedger,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact Claude task incarnation and raw-input/process witnesses qualify cancellation, with terminal/readback receipts retained through lost replies and restart.,
+#   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact indexed raw-input/task and process witnesses retain the unchanged cancellation proof; ownership and switch inventories read cached session records without decoding all records; terminal/readback receipts survive lost replies and restart.,
 # ]
 class ObservationLedger:
     def __init__(self, host):
@@ -367,7 +382,7 @@ class ObservationLedger:
 
     def inventory(self):
         rows = []
-        sessions = {r['execution_id']: r for r in self.store.sessions()}
+        sessions = {record['execution_id']: record for _, record, _ in self.store.cached_sessions()}
         sessions.update({s.record['execution_id']: s.record for s in self.host.sessions.values()})
         for session in self.host.sessions.values():
             for task_id, task in (session.record.get('background_tasks') or {}).items():
@@ -631,7 +646,7 @@ class ObservationLedger:
             else:
                 candidates.append({'execution_id': session.record['execution_id'], 'generation': session.generation})
         # A stored unknown/draining owner is not absent merely because no writer object exists.
-        for record in self.store.sessions():
+        for _, record, _ in self.store.cached_sessions():
             if record['native_uuid'] in self.host.sessions or record.get('owner') == 'gone':
                 continue
             holds = settlement_blockers(record, automatic=False)

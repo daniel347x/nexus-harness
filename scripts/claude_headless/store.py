@@ -11,8 +11,30 @@ import uuid
 
 
 FORGET_TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', 'recoveries', 'results',
-                 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets', 'stream_ends')
+                 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets', 'stream_ends', 'task_inputs')
 JUNK_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+
+
+def _task_run_key(task, run):
+    """An index key, not the proof: preserve Python equality of JSON numbers (True == 1 == 1.0)."""
+    def normalize(value):
+        if isinstance(value, bool) or isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, list):
+            return [normalize(v) for v in value]
+        if isinstance(value, dict):
+            return {k: normalize(v) for k, v in value.items()}
+        return value
+    return json.dumps(normalize([task, run]), sort_keys=True)
+
+
+def _task_tool_key(tool):
+    """Keep ordinary text keys; JSON-escaped lone surrogates need SQLite's binary binding instead."""
+    try:
+        tool.encode('utf-8')
+    except UnicodeEncodeError:
+        return tool.encode('utf-8', 'surrogatepass')
+    return tool
 
 
 def sync_directory(path):
@@ -47,7 +69,7 @@ def private_file(path, data):
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only native bytes with durable event cursors and exact send receipts; stream ends commit with their events, and independent quota_checks, observations and observer_recoveries retain alarms and exact obligations without session holds; batch() commits each native read once after raw fsync; the committed session-record cache changes only at commit.,
+#   comment=Private append-only native bytes with durable event cursors and exact send receipts; stream ends, task-input frame indexes and their coverage commit with their events in each native read after raw fsync; old generations back-fill task inputs only on lookup; independent quota_checks, observations and observer_recoveries retain alarms and exact obligations without session holds; batch() commits each native read once; cached_sessions changes only when a record write commits.,
 # ]
 class Store:
     def __init__(self, root):
@@ -81,6 +103,17 @@ class Store:
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
           sid TEXT, generation INTEGER, time REAL, kind TEXT, detail TEXT,
           stream TEXT, offset INTEGER, length INTEGER);
+        -- Every matching frame survives; coverage is one sentinel row, not a negative cache with an expiry.
+        CREATE TABLE IF NOT EXISTS task_inputs(sid TEXT NOT NULL, generation INTEGER NOT NULL,
+          kind TEXT NOT NULL, lookup_key TEXT NOT NULL, seq INTEGER NOT NULL,
+          PRIMARY KEY(sid,generation,kind,lookup_key,seq));
+        -- An older writer (or any append without parsed input indexing) cannot leave false complete coverage.
+        -- The current writer restores the sentinel only after indexing the frame, in that same batch.
+        CREATE TRIGGER IF NOT EXISTS task_inputs_uncovered AFTER INSERT ON events
+          WHEN NEW.kind='native_frame' AND NEW.stream='stdout'
+          BEGIN
+            DELETE FROM task_inputs WHERE sid=NEW.sid AND generation=NEW.generation AND kind='coverage';
+          END;
         -- One row per native result, written once: its identity (duplicate detection) and, for a background
         -- result (no input, so no receipt holds it), its summary. Never part of the session record.
         CREATE TABLE IF NOT EXISTS results(sid TEXT, identity TEXT, seq INTEGER, background INTEGER, body TEXT,
@@ -417,6 +450,104 @@ class Store:
             raise ValueError('invalid raw stream')
         return self.root / sid / f'g{generation:06d}' / (stream + '.bin')
 
+    def task_inputs_complete(self, sid, generation):
+        return self.db.execute("SELECT 1 FROM task_inputs WHERE sid=? AND generation=? "
+            "AND kind='coverage' AND lookup_key='' AND seq=0", (sid, generation)).fetchone() is not None
+
+    def mark_task_inputs_complete(self, sid, generation):
+        """Inside the caller's batch: a fresh generation, or a successfully indexed whole generation."""
+        self.db.execute("INSERT OR IGNORE INTO task_inputs VALUES (?,?,'coverage','',0)", (sid, generation))
+
+    # @beacon[
+    #   id=opc@Store.index_task_frame,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Index every scoped assistant tool-use and exact task/run lifecycle frame by seq in the frame's batch using SQLite-bindable identity keys; retain repeated ids and leave raw input and uniqueness proof to full_task_input.,
+    # ]
+    def index_task_frame(self, sid, generation, seq, event, detail):
+        """Only candidate pointers: no scope filtering, input cropping, or one-frame-per-id replacement.
+
+        Legacy events may have no type metadata. Match the old scan's metadata predicates as well as the
+        raw event type, including its lifecycle treatment of every system frame with null type metadata.
+        Key encoding never makes an otherwise JSON-valid tool id inadmissible.
+        """
+        detail = detail if isinstance(detail, dict) else {}
+        typ, keys = detail.get('type'), []
+        if event.get('type') == 'assistant' and typ in (None, 'assistant'):
+            message = event.get('message')
+            blocks = message.get('content') if isinstance(message, dict) else None
+            if isinstance(blocks, list):
+                keys.extend(('tool', _task_tool_key(block['id'])) for block in blocks if isinstance(block, dict)
+                    and block.get('type') == 'tool_use' and isinstance(block.get('id'), str) and block['id'])
+        if (event.get('type') == 'system' and (typ is None or typ == 'system' and detail.get('subtype') in
+                ('task_started', 'task_updated', 'task_progress', 'task_notification')) and
+                isinstance(event.get('tool_use_id'), str) and event['tool_use_id']):
+            keys.append(('task', _task_run_key(event.get('task_id'), event.get('run_id'))))
+        self.db.executemany('INSERT OR IGNORE INTO task_inputs VALUES (?,?,?,?,?)',
+                           [(sid, generation, kind, key, seq) for kind, key in keys])
+
+    # @beacon[
+    #   id=opc@Store.backfill_task_inputs,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Lazy one-generation task-input back-fill: SQLite's original assistant/lifecycle metadata predicates select every frame pointer and coverage in one batch with no yield; a nested savepoint isolates failure without committing a caller's otherwise-empty batch.,
+    # ]
+    def backfill_task_inputs(self, sid, generation):
+        """No startup sweep. A partial generation is replaced and marked only after the scan succeeds.
+
+        The savepoint matters when task_event asks from inside a native read's batch: an index failure
+        must leave that read intact so full_task_input can still answer through its original scan.
+        Start the outer SQLite transaction if the caller has only deferred records so far; releasing
+        an outermost SAVEPOINT would otherwise commit before Store.batch's owner decides to commit.
+        """
+        with self.batch():
+            if not self.db.in_transaction:
+                self.db.execute('BEGIN')
+            self.db.execute('SAVEPOINT task_inputs_backfill')
+            try:
+                self.db.execute('DELETE FROM task_inputs WHERE sid=? AND generation=?', (sid, generation))
+                rows = self.db.execute("SELECT *, json_extract(detail,'$.type') AS input_type, "
+                    "json_extract(detail,'$.subtype') AS input_subtype FROM events "
+                    "WHERE sid=? AND generation=? AND kind='native_frame' "
+                    "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
+                    "json_extract(detail,'$.type')='assistant' OR (json_extract(detail,'$.type')='system' AND "
+                    "json_extract(detail,'$.subtype') IN "
+                    "('task_started','task_updated','task_progress','task_notification'))) ORDER BY seq",
+                    (sid, generation))
+                with ExitStack() as opened:
+                    stream = None
+                    for row in rows:
+                        if stream is None:
+                            stream = opened.enter_context(self.path(sid, generation, 'stdout').open('rb'))
+                        stream.seek(row['offset'])
+                        event = json.loads(stream.read(row['length']))
+                        self.index_task_frame(sid, generation, row['seq'], event,
+                                              {'type': row['input_type'], 'subtype': row['input_subtype']})
+                self.mark_task_inputs_complete(sid, generation)
+            except BaseException:
+                self.db.execute('ROLLBACK TO task_inputs_backfill')
+                self.db.execute('RELEASE task_inputs_backfill')
+                raise
+            self.db.execute('RELEASE task_inputs_backfill')
+
+    # @beacon[
+    #   id=opc@Store.task_input_rows,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Exact tool-id or task/run frame lookup after lazy per-generation coverage; return every matching seq in order for the unchanged raw-input proof, or None to use today's scan if the index cannot be read or back-filled.,
+    # ]
+    def task_input_rows(self, sid, generation, kind, lookup):
+        """An empty answer is authoritative only with coverage; None requests the original scan."""
+        try:
+            key = _task_run_key(*lookup) if kind == 'task' else _task_tool_key(lookup)
+            if not self.task_inputs_complete(sid, generation):
+                self.backfill_task_inputs(sid, generation)
+            return self.db.execute('SELECT e.* FROM task_inputs AS i JOIN events AS e ON e.seq=i.seq '
+                'WHERE i.sid=? AND i.generation=? AND i.kind=? AND i.lookup_key=? ORDER BY i.seq',
+                (sid, generation, kind, key)).fetchall()
+        except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError, RecursionError):
+            return None  # index availability never changes a task answer into a new refusal or unknown
+
     def append_bytes(self, sid, generation, stream, data):
         path = self.path(sid, generation, stream)
         fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
@@ -439,9 +570,11 @@ class Store:
     #   comment=The one event insert: its nondecreasing stream end, writer watermark and rows hook share the caller's batch and rollback; a rolled-back cursor is never reused.,
     # ]
     def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None,
-              _frame=None):
+              _frame=None, _task_frame=None):
         # CF-04: outside a read, the append and its rows share one batch too. Nested batches remain no-ops.
         with self.batch():
+            task_frame = kind == 'native_frame' and stream == 'stdout' and _task_frame is not None
+            covered = task_frame and self.task_inputs_complete(sid, generation)
             values = (sid, generation, time.time() if arrival_time is None else arrival_time,
                       kind, json.dumps(detail or {}, ensure_ascii=False), stream, offset, length)
             seq = None
@@ -461,6 +594,10 @@ class Store:
             self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
                             ('stream_ends_through', str(cursor.lastrowid)))
             result = self.cursor(cursor.lastrowid)
+            if task_frame:
+                self.index_task_frame(sid, generation, cursor.lastrowid, _task_frame, detail)
+                if covered:
+                    self.mark_task_inputs_complete(sid, generation)
             if self.rows_writer is not None:
                 self.rows_writer(sid, {result: _frame} if _frame is not None else None)
             return result

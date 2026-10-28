@@ -19,7 +19,7 @@ from test_claude_headless_host import auth, builder, until
 
 
 TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', 'recoveries', 'results',
-          'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets', 'stream_ends')
+          'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets', 'stream_ends', 'task_inputs')
 ROW_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 
 
@@ -532,4 +532,24 @@ def test_exit_bookkeeping_failure_still_releases_owner_so_forget_answers_archive
         finally:
             host.sessions.pop(session.sid, None)  # fixture-only cleanup of the deliberately raising ended task
             await teardown(host, serving)
+
+    asyncio.run(scenario())
+
+
+def test_forget_removes_task_input_pointers_and_coverage_but_keeps_other_sessions(tmp_path):
+    async def scenario():
+        with offline_host(tmp_path) as host:
+            record, other = ended(host), ended(host)
+            sid, other_sid = record['native_uuid'], other['native_uuid']
+            seed(host.store, sid)
+            seed(host.store, other_sid)
+            with host.store.batch():
+                host.store.mark_task_inputs_complete(sid, 1)
+                host.store.mark_task_inputs_complete(other_sid, 1)
+            assert host.store.db.execute('SELECT count(*) FROM task_inputs WHERE sid=?', (sid,)).fetchone()[0] == 2
+            await call(host, 'forget', execution_ids=[record['execution_id']])
+            await host.forget_task
+            assert not host.store.db.execute('SELECT 1 FROM task_inputs WHERE sid=?', (sid,)).fetchone()
+            assert host.store.db.execute('SELECT count(*) FROM task_inputs WHERE sid=?', (other_sid,)).fetchone()[0] == 2
+            assert host.state(record['execution_id'])['archived']['key'] == 'claude:' + record['execution_id']
     asyncio.run(scenario())
