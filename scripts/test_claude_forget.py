@@ -330,7 +330,7 @@ def test_backfill_rechecks_archive_after_its_yield(tmp_path, monkeypatch):
 
             def page(store, sid, backend, **kwargs):
                 pages.append(sid)
-                return backend  # queued; a second page would run after the await
+                return backend or SqliteRows(store, sid)  # queued; a second page would run after the await
             monkeypatch.setattr('claude_headless.host.backfill_rows_page', page)
             backfill = asyncio.create_task(host.backfill_rows())
             await asyncio.sleep(0)
