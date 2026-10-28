@@ -226,7 +226,12 @@ def test_store_forget_batches_are_bounded_indexed_equalities_and_committed(tmp_p
         assert total == 4503 and len(sizes) >= 4
         assert store.db.execute("SELECT count(*) FROM row_diagnostics WHERE sid='other'").fetchone()[0] == 2
         deletes = [sql for sql in trace if sql.startswith('DELETE')]
-        assert deletes and all("WHERE sid='target' AND rowid IN" in sql and "WHERE sid='target' LIMIT" in sql for sql in deletes)
+        assert deletes and all("WHERE sid='target' LIMIT" in sql for sql in deletes)
+        # A redundant outer sid equality picks a full sid-index walk on composite
+        # keys: 0.73 s even for ONE row on the real 13.48 M-row diagnostics range.
+        # The bounded rowid subquery must feed PRIMARY KEY lookups, not that walk.
+        plan = [row[3] for row in store.db.execute('EXPLAIN QUERY PLAN ' + deletes[0])]
+        assert 'USING INTEGER PRIMARY KEY (rowid=?)' in plan[0], plan
         assert trace.count('BEGIN ') == trace.count('COMMIT') >= 3
         assert not any('VACUUM' in sql for sql in trace)
     finally:
@@ -256,6 +261,23 @@ def test_forget_queue_yields_to_controls_and_a_second_call(tmp_path, monkeypatch
             await task
             assert host.forget_done == 2 and len(ticks) > 26
     asyncio.run(scenario())
+
+
+def test_forget_delete_plans_use_rowid_not_a_whole_composite_sid_range(tmp_path):
+    store = Store(tmp_path / 'state')
+    try:
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        for table in TABLES:
+            store.forget_batch(table, '', 64)
+        deletes = [sql for sql in trace if sql.startswith('DELETE')]
+        assert len(deletes) == 13
+        for sql in deletes:
+            assert "WHERE sid='' LIMIT" in sql  # every statement names even the empty sid by equality
+            plan = [row[3] for row in store.db.execute('EXPLAIN QUERY PLAN ' + sql)]
+            assert 'USING INTEGER PRIMARY KEY (rowid=?)' in plan[0], (sql, plan)
+    finally:
+        store.db.close()
 
 
 def test_forget_restart_mid_deletion_resumes_after_bind(tmp_path):

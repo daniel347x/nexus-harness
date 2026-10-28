@@ -1798,6 +1798,7 @@ class Host:
                           else 'not-ended' if not owner_proved_gone(record) else None)
                 if reason:
                     skipped.append({'id': eid, 'reason': reason})
+                    await asyncio.sleep(0)
                     continue
                 record.update(state='exited', owner='gone', archived={
                     'at': int(self.supervisor.clock() * 1000), 'key': 'claude:' + eid, 'by': 'forget'},
@@ -1850,10 +1851,15 @@ class Host:
     #   id=opc@Host.run_forgets,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=The single background forget worker: one measured exact-sid Store.batch then an asyncio yield, at most 2000 rows with an adaptive smaller budget after a slow commit; thirteen tables then executor file removal and clear forget_pending for a session, exactly six row tables and complete the meta marker for empty sid. Failures keep the durable pending marker for restart.,
+    #   comment=The single background forget worker: one measured exact-sid Store.batch, at most 2000 rows with a 3 ms adaptive transaction target, then eight zero-delay loop turns so socket accept/read/dispatch/write can finish before another slice; thirteen tables then executor files and clear forget_pending for a session, exactly six row tables and complete the meta marker for empty sid. Failures keep the durable pending marker for restart.,
     # ]
     async def run_forgets(self):
-        """No transaction crosses a yield; both session and junk markers survive cancellation."""
+        """No transaction crosses a yield; both session and junk markers survive cancellation.
+
+        Several zero-delay turns let a pending socket request traverse accept/read/
+        dispatch/write without waiting behind several deletion slices. This is
+        cooperative I/O priority, not a timer, rate limit or cooling-off delay.
+        """
         try:
             while self.forget_queue or self.forget_admitting:
                 if not self.forget_queue:
@@ -1869,8 +1875,9 @@ class Host:
                             self.forget_rows_deleted += deleted
                             self.forget_batches += 1
                             self.forget_max_transaction_ms = max(self.forget_max_transaction_ms, elapsed)
-                            limit = min(2000, max(1, int(limit * min(2, 5 / max(elapsed, .01)))))
-                            await asyncio.sleep(0)
+                            limit = min(2000, max(1, int(limit * min(2, 3 / max(elapsed, .01)))))
+                            for _ in range(8):
+                                await asyncio.sleep(0)
                             if not deleted:
                                 break
                     if sid:

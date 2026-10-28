@@ -118,7 +118,10 @@ for its normal window, without rewriting its historical activity timestamps.
 
 The host uses one background worker and its existing SQLite connection. Each
 exact-sid deletion batch commits at most 2,000 rows, checks elapsed work in small
-SQL steps and yields before the next batch (20 ms slice target). It deletes from
+SQL steps (2 ms work budget, 3 ms adaptive transaction target, 20 ms slice ceiling)
+and gives pending socket I/O eight zero-delay loop turns before the next batch.
+The sid-equality subquery selects a bounded rowid set; the outer delete uses only
+primary-key lookups, never a scan of that sid's entire range. It deletes from
 `events`, `receipts`, `permissions`, `controls`, `incidents`, `recoveries`,
 `results`, `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`
 and `row_sets`, then removes `<state>/<uuid>/`, the recorded transcript and its
