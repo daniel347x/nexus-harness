@@ -132,7 +132,14 @@ def witness(pid):
         return None
 
 
-def owner_lock(path):
+def owner_lock(path, inherited_fd=None):
+    """The existing singleton/UUID lock, optionally adopting the launcher's same open FD."""
+    if inherited_fd is not None:
+        actual, expected = os.fstat(inherited_fd), Path(path).stat()
+        if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+            raise ValueError('inherited owner FD is not this namespace lock')
+        fcntl.flock(inherited_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return inherited_fd
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1693,12 +1700,13 @@ class NativeSession:
 #   id=opc@ClaudeHost,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent native owner service with durable replay incidents, typed exact-task observation cancellation and single same-UUID recovery; five-hour quota alarms notify only the current Manager through exact receipts, independent of pane and native session lifetime.,
+#   comment=Independent native owner service: adopts existing host.lock before Store/reconstruction and publishes launch/bound receipts; after bind an ordinary-endpoint probe finalizes lifecycle readiness beside resumable background forget, without early readiness, deletion waits, semantic replay or independent process recovery.,
 # ]
 class Host:
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
-                 collection_threshold=10800, collection_cadence=180):
+                 collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
+                 operation_id=None, start_token=None, ready_probe=None):
         import math
         if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
                 not math.isfinite(collection_cadence) or collection_cadence <= 0):
@@ -1711,7 +1719,14 @@ class Host:
         self.next_orphan_check = monotonic() + 60
         self.root, self.socket_path = Path(root), Path(socket_path)
         private_dir(self.root)
-        self.host_lock = owner_lock(self.root / 'host.lock')
+        from .host_start import start_admission
+        with start_admission(self.root, operation_id, inherited=host_lock_fd is not None):
+            self.host_lock = owner_lock(self.root / 'host.lock', inherited_fd=host_lock_fd)
+        self.start_operation, self.start_token = operation_id, start_token
+        self.ready_probe, self.ready_task = ready_probe, None
+        self.start_receipt = None
+        self.start_receipt_error = None
+        self.publish_start_receipt('initializing')  # BEFORE Store open/reconstruction, never an early endpoint
         self.store = Store(self.root)
         self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
@@ -1751,6 +1766,58 @@ class Host:
             except Exception as error:
                 self.reconstruction_failed(record, error)
         self.observations.recover_frozen_retirements()
+
+    def publish_start_receipt(self, phase):
+        """Optional ownership diagnostics; a failed update never kills a usable host."""
+        from .host_start import write_start_receipt
+        try:
+            self.start_receipt = write_start_receipt(self.root, self.socket_path,
+                operation_id=self.start_operation, start_token=self.start_token, phase=phase,
+                account=(self.start_receipt or {}).get('account'))
+            self.start_receipt_error = None
+        except Exception as error:
+            self.start_receipt_error = type(error).__name__
+
+    # @beacon[
+    #   id=opc@Host.finalize_start_ready,
+    #   slice_labels=opc-claude-restart,
+    #   kind=ast,
+    #   comment=After late binding, asynchronously probes ordinary health/list and shares the operation's exact factual ready/notice finalizer; no early endpoint, physical recovery coordinator, native launch or semantic replay.,
+    # ]
+    async def finalize_start_ready(self):
+        """Probe the EXISTING bound endpoint, then share the coordinator's factual finalizer.
+
+        No selection, stop, native launch or physical-driver ownership here. Readiness can
+        finish after a coordinator dies; optional publication/notice errors stay independent.
+        """
+        from .accounts import selector_snapshot
+        from .restart_state import finalize_service
+        from .client import Client
+        if not self.start_operation:
+            return
+        while True:
+            try:
+                probe = self.ready_probe or Client(self.socket_path).acall
+                health = await probe('health')
+                await probe('list', all=True, summary=True)
+                record = self.observer_recovery.read(self.start_operation)
+                if (not record or not record.get('transition') or
+                        record['transition'].get('start_token') != self.start_token):
+                    return
+                if self.start_receipt is None:
+                    self.publish_start_receipt('bound')
+                if self.start_receipt is None:
+                    raise RuntimeError('host start/selection binding is unconfirmed')
+                self.observer_recovery.transition_update(self.start_operation, fields={
+                    'candidate': {k: self.start_receipt.get(k) for k in (
+                        'host_pid', 'process_witness', 'operation_id', 'start_token', 'account')}})
+                finalize_service(self.store, self.start_operation, health, selector_snapshot(), witness,
+                    source='host_local_endpoint_probe')
+                self.publish_start_receipt('ready')
+                return
+            except Exception as error:
+                self.start_receipt_error = type(error).__name__
+                await asyncio.sleep(.25)  # no expiry/usable-startup-aborting timeout
 
     # @beacon[
     #   id=opc@Host.append_rows,
@@ -2120,7 +2187,7 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Startup reconciliation of one stored record: tombstones are skipped without probes or writes (forget_pending resumes after bind); otherwise PID/start witness and UUID lock decide ownership, unindexed bytes become gaps, durable named results settle absorbed inputs and closed-turn delivery evidence reports stale holds; uncertain claims never replay and a missing directory never resumes.,
+    #   comment=Startup reconciliation: tombstones skip probes/writes and resume forget_pending only after bind; otherwise PID/start witness and UUID lock decide ownership, proved-no-process launch_failed survives for same-UUID reconnect, unindexed bytes become gaps and durable results settle stale inputs. Uncertain claims never replay; missing worked history never becomes empty genesis.,
     # ]
     def reconstruct(self, record):
         if record.get('archived'):
@@ -2134,8 +2201,9 @@ class Host:
                 os.close(owner_lock(self.root / sid / 'owner.lock'))
             except RuntimeError:
                 held = True
+        no_process = record.get('state') == 'launch_failed' and not record.get('process_witness')
         record.update(owner='unknown' if alive or held else 'gone',
-                      state='ownership_unknown' if alive or held else 'exited')
+                      state='ownership_unknown' if alive or held else 'launch_failed' if no_process else 'exited')
         if missing:
             # Pruned by hand (or never created): no lock to hold and no snapshot to resume from.
             record['session_directory_missing'] = True
@@ -2299,7 +2367,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Registers and spawns a fresh/resumed/forked native generation under the transition launch gate; resumes/forks refuse tombstones, rechecked after auth yields, and preserve stored prompt/config/cwd. One selected account feeds auth and launch. fork_self_binding admits a Manager base for its own worker fork. Every initialize registers INITIALIZE_HOOKS and starts root_search_hook's witness.,
+    #   comment=Registers/spawns under transition/UUID gates with one selected account and stored snapshot parity; resumes/forks refuse tombstones, rechecked after auth yields. A failed admitted launch is launch_failed only after no process and a free UUID lock are proved, preserving same-Manager intent. Manager self-fork, INITIALIZE_HOOKS and root_search_hook witnesses remain unchanged.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -2312,7 +2380,10 @@ class Host:
         caller's CC_CONTEXT_BINDING) is a Manager forking itself into a worker from inside its own turn
         (``oc_seat quick --fork-self``; fork_base checks it); the fork carries the Manager's stored agent
         definitions and request environment (build_launch). Tombstones are refused before
-        path probes and again after asynchronous auth, never resurrected by an in-flight resume."""
+        path probes and again after asynchronous auth, never resurrected by an in-flight resume.
+        A pre-process failure preserves
+        its registered snapshot/UUID; only a free owner lock proves launch_failed. A possible
+        child keeps uncertain ownership, never permission to create a second native owner."""
         from .launch import build_launch
         from .context import validate_target
         from .accounts import launch_gate, selected_account
@@ -2523,6 +2594,15 @@ class Host:
                         'role': role, 'parent': parent, 'owning_conductor': owning_conductor,
                         'program': program, 'socket': socket_handle, 'labels': labels,
                         'last_activity_at': self.supervisor.clock()}  # so the list window can age it out
+                    if process is None and prior.get('state') == 'launching' and not prior.get('process_witness'):
+                        try:
+                            probe = owner_lock(directory / 'owner.lock')
+                        except RuntimeError:
+                            prior.update(owner='unknown', state='ownership_unknown')
+                        else:
+                            os.close(probe)
+                            prior.update(owner='gone', state='launch_failed', launch_failure=type(error).__name__)
+                        self.store.put('sessions', sid, prior)
                     self.supervisor.incident(prior, 'launch_failure', 'alert_no_retry',
                         detail={'failure': type(error).__name__, 'automatic_respawn': False}, attention=True)
                 raise
@@ -2722,7 +2802,7 @@ class Host:
     def publish_observer_reports(self):
         """Publication is background bookkeeping, never native work or a switch dependency."""
         for record in self.store.records('observer_recoveries'):
-            if record.get('publication', {}).get('status') == 'confirmed':
+            if record.get('publication_enabled') is False or record.get('publication', {}).get('status') == 'confirmed':
                 continue
             operation_id = record['operation_id']
             task = self.observer_publications.get(operation_id)
@@ -3386,7 +3466,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Bind the private socket before starting resumable background forget and row backfill beside supervision; shutdown cancels the worker without waiting for deletion, leaving forget_pending for the next start.,
+    #   comment=After reconstruction bind the private socket, resume background forget, publish bound and start ordinary-endpoint readiness beside supervision/backfill; shutdown cancels and gathers readiness and forget without waiting for deletion, retaining unfinished lifecycle and forget markers.,
     # ]
     async def serve(self):
         private_dir(self.socket_path.parent)
@@ -3406,6 +3486,8 @@ class Host:
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
         self.socket_path.chmod(0o600)
         self.resume_forgets()
+        self.publish_start_receipt('bound')
+        self.ready_task = asyncio.create_task(self.finalize_start_ready())
         self.supervisor_task = asyncio.create_task(self.supervisor.run())
         self.rows_backfill_task = asyncio.create_task(self.backfill_rows())
         try:
@@ -3415,6 +3497,8 @@ class Host:
             if self.forget_task:
                 self.forget_task.cancel()
                 await asyncio.gather(self.forget_task, return_exceptions=True)
+            self.ready_task.cancel()
+            await asyncio.gather(self.ready_task, return_exceptions=True)
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.
