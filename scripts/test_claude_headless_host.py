@@ -107,7 +107,15 @@ def test_append_stale_complete_projects_only_one_page_or_queues_raw(tmp_path, mo
         assert not host.store.db.in_transaction and not host.store.depth
         assert host.store.replay(cursor=host.store.cursor(backlog), sid=sid)['events'][0]['cursor'] == cursor
         assert any('SELECT seq FROM events WHERE sid=' in s and 'LIMIT 251' in s for s in sql)
-        assert not any('COUNT(' in s.upper() for s in sql)
+        # Admission still uses only LIMIT 251. Committed row-health counters may
+        # count the newly appended/consumed bounded ranges AFTER the outer commit,
+        # never the remaining history suffix or a count on the admission path.
+        committed = sql.index('COMMIT')
+        for position, statement in enumerate(sql):
+            if 'COUNT(' in statement.upper():
+                assert position > committed
+                assert 'FROM events WHERE sid=' in statement and 'AND seq>' in statement and 'AND seq<=' in statement
+                assert host.store.db.execute(statement).fetchone()[0] <= 250
         plan = ' '.join(str(tuple(row)) for row in host.store.db.execute(
             'EXPLAIN QUERY PLAN SELECT seq FROM events WHERE sid=? AND seq>? ORDER BY seq LIMIT 251', (sid, 0)))
         assert 'SEARCH' in plan and 'events_by_session' in plan
