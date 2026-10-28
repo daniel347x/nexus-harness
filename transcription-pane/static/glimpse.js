@@ -80,7 +80,8 @@ const glimpseView = (() => {
       return {ok: response.ok, status: response.status, data: data?.schemaVersion === 1 ? data : null, error: data?.error || ''};
     } catch (e) { return {ok: false, status: 0, data: null, error: e.message}; }
   }
-  const rootsStore = {read: () => rootsCall('GET'), write: (body, options) => rootsCall('POST', body, options)};
+  const rootsStore = {read: () => rootsCall('GET'), write: (body, options) => rootsCall('POST', body, options),
+    describe: keys => rootsCall('POST', {schemaVersion: 1, op: 'describe', keys})};
   // A choice from the catalog, the handle presets or the spec box. Its default (compact for broad scopes on a
   // phone, the body for a node or symbols, each parcel's own read for an estate) applies unless Headings only was set
   // by hand; then it renders.
@@ -94,7 +95,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The View page's one render request (a choice, an option, Full, Refresh, a row tap or the archives switch): POSTs B2's {kind, value, options} to /api/glimpse/render, a parcel with include_rows, an estate with headings_only only when ticked, include_archives only when switched on (never the cache refresh); the newest request wins (an older reply is dropped); a handle read as Node whose note is wholly parcel lines (estateParcels) is rendered again as that named estate (estateSelection, Estate · ‹name›) unless Dan asked for the node itself; a success holds the exact Markdown with the daemon's rows, render spec, status lines (notices, shown as status, never in the Markdown) and how many archived subtrees were left out, from that one reply, and paints document and row list (an open lightbox or side by side closes first); a new document that is nothing but images (once its live folders are listed) opens straight into the lightbox (autoOpen; Refresh and option changes of a gallery already shown do not), a failure keeps the last document and list labelled last successful with the error in plain words.,
+  //   comment=View's one render request: newest reply wins, preserves daemon Markdown/rows/spec/notices and archives, reuses its root name and first note line in both histories (never a focused descendant's name), detects named estates and opens galleries in the lightbox. Refresh/options repeat the scope without a cache refresh; failures retain the last document. Picker names/descriptions stay authoritative for groups; missing old-card metadata loads independently through the cache-only roots route.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     const seq = ++state.seq;
@@ -136,7 +137,7 @@ const glimpseView = (() => {
     // The same gallery again (Refresh, the archives switch) stays on its contact sheet; a new one opens by itself.
     const shownAgain = state.held?.selection === selection && (state.images?.length || 0) > 0;
     state.held = held; state.error = null; state.busy = false;
-    if (selection.entry && !selection.estateOf) history?.rendered(selection.entry, held);
+    if (selection.entry && !selection.estateOf && !selection.focus) history?.rendered(selection.entry, held);
     if (data.markdown.length > 512 * 1024) { note('Painting ' + fmt(data.bytes) + ' bytes…'); await pause(); if (seq !== state.seq) return false; }
     note('');
     $('doc').dataset.busy = 'false'; $('rows').dataset.busy = 'false';
@@ -808,13 +809,14 @@ const glimpseView = (() => {
     $('psheet-count').textContent = (q ? fmt(shown) + ' of ' : '') + fmt(total);
     $('psheet-status').textContent = sheet.status || (!state.catalog ? 'Reading the catalog…' : q && !shown ? 'Nothing matches “' + q + '”.' : '');
   }
-  // A pick from the catalog starts a fresh history rooted at it (its root card names the Dock or the group: a group by
-  // its short name, as the extension's compact surfaces name it).
+  // Keep the full real name and description already read by the picker; its short group label is source information.
   function pick(kind, index) {
     const row = (kind === 'dock' ? state.catalog?.docks : state.catalog?.groups)?.[Number(index)];
     if (!row || !history) return Promise.resolve(false);
-    return chosenHere(history.reroot({pick: kind, selection: kind === 'dock' ? {label: 'Dock · ' + row.name, kind: 'parcel', value: {dock: row.handle}, body: false}
-      : {label: 'Group · ' + opcViewPickers.groupLabel(row.name), kind: 'parcel', value: {group: row.handle}, body: false}}));
+    const metadata = {name: opcViewHistory.middle(row.name, opcViewHistory.NAME_MAX), description: opcViewHistory.descriptionLine(row.description),
+      ...(typeof row.description === 'string' ? {metadataVersion: 1} : {})};
+    return chosenHere(history.reroot({pick: kind, selection: kind === 'dock' ? {...metadata, label: 'Dock · ' + row.name, kind: 'parcel', value: {dock: row.handle}, body: false}
+      : {...metadata, label: 'Group · ' + opcViewPickers.groupLabel(row.name), kind: 'parcel', value: {group: row.handle}, body: false}}));
   }
 
   // ---- the shared renderer's files: a plain message naming what failed, never a substitute renderer
@@ -999,7 +1001,7 @@ const glimpseView = (() => {
     if (!text) { note('Type a parcel or an estate first.'); return Promise.resolve(false); }
     let value = text;
     if (text.startsWith('{')) { try { const parsed = JSON.parse(text); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed; } catch (_) { /* sent as typed; the pane says what is wrong */ } }
-    const short = text.length > 60 ? text.slice(0, 57) + '…' : text;
+    const short = opcViewHistory.middle(text);
     return chosenHere(history.reroot({pick: kind === 'estate' ? 'estate' : 'parcel',
       selection: {label: (kind === 'estate' ? 'Estate · ' : 'Parcel · ') + short, kind, value, body: kind === 'parcel' && bodyParcel(value)}}));
   }

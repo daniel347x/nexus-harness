@@ -19,7 +19,7 @@
     const out=JSON.parse(JSON.stringify(p));out.cards.forEach(c=>c.active=c.id===active);out.cards.sort((a,b)=>Number(b.active)-Number(a.active));return out;};
   window.opcRevealSession=key=>{fx.reveals.push(key);return true;};
   // Recent roots: the pane server's store in memory; maximize asks the page around (/m) for the whole screen.
-  fx.roots=viewRootsFake();fx.max=[];window.opcViewMaximized=on=>{fx.max.push(on);return on;};
+  fx.roots=viewRootsFake({metadata:e=>e.handle==='[ap:OLDONE]'?{name:'Previously nameless report',description:'Backfilled description from cache'}:null});fx.max=[];window.opcViewMaximized=on=>{fx.max.push(on);return on;};
   fx.turns=[];window.opcShowTurn=turn=>{fx.turns.push(turn);return Promise.resolve(true);};
   const line=(id,role,handle,name,status='')=>({id,key:'s:'+id,role,handle,name,status});
   const PROG={key:'p:TREE01',core:'TREE01',title:'MCI · single server',kind:'full',managerSession:'207',count:40,conductors:32};
@@ -43,7 +43,7 @@
     window.fetch=async(url,options={})=>{
       const u=new URL(String(url),parent.location.href);
       if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
-      if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'🎙️ TRANSCRIPTION PANE #wfy-ns--fav'}],groups:[{handle:'grp-1a2b3c4d',name:'opc · pane slice group'}],errors:[]});
+       if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'🎙️ TRANSCRIPTION PANE #wfy-ns--fav',description:'Dictation and Manager conversations'}],groups:[{handle:'grp-1a2b3c4d',name:'opc · pane slice group',description:'The View source code'}],errors:[]});
       if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown=parent.historyFixture.md(body);
         return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-22T15:00:00Z',request:body});}
       if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(options.method||'GET',options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
@@ -79,9 +79,9 @@
     check('a socket from Programs: one entry, the root, rendered as Node; its position came with it (no lookup)',hist.state.entries.length===1&&hist.state.cursor===0&&
       JSON.stringify(last())==='{"kind":"parcel","value":{"node":"[ap:SEAT01]"},"options":{"headings_only":false,"include_rows":true}}'&&fx.positions.length===0&&
       hist.root().kind==='socket'&&hist.root().active==='cc-seat-31');
-    check('the root widget: ⌂ handle · role · 2 sessions, the tapped session\'s name below; row 2 at a lone root says 1/1 (maximize lives there); ⤢ 1',!g('hist').hidden&&
-      g('root').querySelector('.g-hcard-title').textContent==='⌂ [ap:SEAT01] · Lead seat · 2 sessions'&&g('root').querySelector('.g-hcard-sub').textContent==='RECON · Pre-pass · Waypoint 2'&&
-      !g('hist-nav').hidden&&g('now').textContent==='1/1 · the root'&&g('back').disabled&&g('fwd').disabled&&g('hist-count').textContent==='1'&&g('root').dataset.kind==='socket');
+    check('the root widget leads with the node name, description before its program source; row 2 names the root; ⤢ 1',!g('hist').hidden&&
+      g('root').querySelector('.g-hcard-title').textContent==='[ap:SEAT01] 📋 The node called [ap:SEAT01] #prog-tag'&&g('root').querySelector('.g-hcard-sub').textContent.includes('Lead seat · 2 sessions · RECON · Pre-pass · Waypoint 2')&&
+      !g('hist-nav').hidden&&g('now').textContent.startsWith('1/1 · [ap:SEAT01] 📋')&&g('back').disabled&&g('fwd').disabled&&g('hist-count').textContent==='1'&&g('root').dataset.kind==='socket');
     check('the history is stored under the phone\'s key with the root\'s kind, active session and cards',stored().entries[0].kind==='socket'&&stored().entries[0].active==='cc-seat-31'&&
       stored().entries[0].position.cards.length===2&&stored().cursor===0);
     // --- handles tapped in the document add entries; the entry is named from the reply's first heading
@@ -90,7 +90,7 @@
     const a=textBox(doc,'[ap:LINKA1]');tapAt(a.x,a.y);await until(()=>hist.state.entries.length===2&&!api.state.busy,'entry 2');
     check('a handle tapped in the document (a real tap through handle-links.js) adds entry 2 and renders it',hist.state.cursor===1&&last().value.node==='[ap:LINKA1]'&&
       hist.state.entries[1].name==='[ap:LINKA1] 📋 The node called [ap:LINKA1] #prog-tag');
-    check('row 2 shows ‹ 2/2 · the full name, tags and all ›, back enabled, forward not',!g('hist-nav').hidden&&g('now').textContent==='2/2 · [ap:LINKA1] 📋 The node called [ap:LINKA1] #prog-tag'&&
+    check('row 2 shows ‹ 2/2 · the full name, tags and all › before description/source, back enabled, forward not',!g('hist-nav').hidden&&g('now').textContent.startsWith('2/2 · [ap:LINKA1] 📋 The node called [ap:LINKA1] #prog-tag · Body of ')&&
       !g('back').disabled&&g('fwd').disabled&&g('hist-count').textContent==='2');
     await api.openFromPage('3f3754e2',{node:doc});await settled();
     check('a short UUID is an entry too, its name from the reply',hist.state.entries.length===3&&hist.state.entries[2].handle==='3f3754e2'&&hist.state.entries[2].name.startsWith('3f3754e2 📋'));
@@ -135,8 +135,8 @@
     fx.position=PROGRAM_ROOT;tapAt(h.x,h.y);await until(()=>hist.state.entries.length===1&&hist.root().handle==='[ap:TREE01]'&&hist.root().kind==='program'&&!api.state.busy,'reroot at program');
     check('a handle tapped in a card reroots there (the pop-ups close), its card\'s session the new root\'s active one; a program root asks the page around',
       pos.hidden&&hist.root().active==='cc-cond-32'&&JSON.stringify(fx.positions.at(-1))==='["[ap:TREE01]","cc-cond-32"]'&&last().value.node==='[ap:TREE01]');
-    check('a program root\'s widget: ⌂ [ap:TREE01] · Program, its title and Conductor count',g('root').querySelector('.g-hcard-title').textContent==='⌂ [ap:TREE01] · Program'&&
-      g('root').querySelector('.g-hcard-sub').textContent==='MCI · single server · 32 Conductors'&&g('root').dataset.kind==='program');
+    check('a program root\'s widget: real node name, program title and Conductor count secondary',g('root').querySelector('.g-hcard-title').textContent==='[ap:TREE01] 📋 The node called [ap:TREE01] #prog-tag'&&
+      g('root').querySelector('.g-hcard-sub').textContent.includes('Program · MCI · single server · 32 Conductors')&&g('root').dataset.kind==='program');
     g('root').click();await sleep(10);
     check('its pop-up: "Program [ap:TREE01] · 32 Conductors", 8 cards, "… 24 more Conductors"',g('pos-title').textContent==='Program [ap:TREE01] · 32 Conductors'&&posCards().length===8&&
       g('pos-body').querySelector('.g-pos-more').textContent==='… 24 more Conductors in Programs');
@@ -146,7 +146,7 @@
     await api.openHandle('[ap:FREE01]','node',{from:'programs',active:'cc-free',position:{...FREE,cards:[{...FREE.cards[0],active:true}]}});await settled();
     g('root').click();
     check('a freestanding quick worker: "Quick workers and helpers", its card, "for Manager-Session-208"',g('pos-body').querySelector('.g-pos-program').textContent==='Quick workers and helpers'&&
-      posCards().length===1&&posCards()[0].textContent.includes('for Manager-Session-208')&&g('root').querySelector('.g-hcard-title').textContent==='⌂ [ap:FREE01] · Quick worker');
+      posCards().length===1&&posCards()[0].textContent.includes('for Manager-Session-208')&&g('root').querySelector('.g-hcard-title').textContent==='[ap:FREE01] 📋 The node called [ap:FREE01] #prog-tag');
     g('pos-close').click();
     // --- roots from elsewhere: a tap in Chat that is a socket, a plain Anchor Point, a pasted UUID, a Dock, a spec
     fx.position=TWO;await api.openHandle('[ap:SEAT01]','node',{from:'outside',where:'Chat'});
@@ -157,15 +157,15 @@
     fx.position=()=>null;
     await api.openHandle('[ap:PLAIN1]','node',{from:'outside',where:'Chat'});await settled();await until(()=>hist.root().lookup==='done','plain lookup');
     check('a plain Anchor Point from Chat: ⌂ its handle, its node\'s full name; the pop-up says tapped in Chat · not a listed session\'s socket',hist.root().kind==='node'&&
-      g('root').querySelector('.g-hcard-title').textContent==='⌂ [ap:PLAIN1]'&&g('root').querySelector('.g-hcard-sub').textContent==='[ap:PLAIN1] 📋 The node called [ap:PLAIN1] #prog-tag'&&
+      g('root').querySelector('.g-hcard-title').textContent==='[ap:PLAIN1] 📋 The node called [ap:PLAIN1] #prog-tag'&&g('root').querySelector('.g-hcard-sub').textContent.startsWith('Body of [ap:PLAIN1]')&&
       (g('root').click(),true)&&g('pos-body').querySelector('.g-pos-status').textContent==='tapped in Chat · not a listed session\'s socket');
     g('pos-close').click();
     g('handle').value='3f3754e2-1111-4222-8333-444455556666';d.querySelector('[data-how="node"]').click();g('handle-render').click();await settled();
-    check('a pasted whole UUID: a fresh root shown as its 8 hex, "pasted"',hist.state.entries.length===1&&g('root').querySelector('.g-hcard-title').textContent==='⌂ 3f3754e2'&&
+    check('a pasted whole UUID: a fresh root named by the node, source handle shown as its 8 hex, "pasted"',hist.state.entries.length===1&&g('root').querySelector('.g-hcard-title').textContent.startsWith('3f3754e2-1111-4222-8333-444455556666 📋')&&
       hist.root().from==='pasted'&&last().value.node==='3f3754e2-1111-4222-8333-444455556666');
     g('dock-box').open=true;g('dock').querySelector('.g-pleaf').click();await settled();
     check('a Dock picked in View: a fresh root saying what was chosen (⌂ Dock · its name), compact on the phone',hist.state.entries.length===1&&hist.root().kind==='pick'&&
-      g('root').querySelector('.g-hcard-title').textContent==='⌂ Dock'&&g('root').querySelector('.g-hcard-sub').textContent==='Dock · 🎙️ TRANSCRIPTION PANE #wfy-ns--fav'&&
+      g('root').querySelector('.g-hcard-title').textContent==='🎙️ TRANSCRIPTION PANE #wfy-ns--fav'&&g('root').querySelector('.g-hcard-sub').textContent.startsWith('Dictation and Manager conversations · picked in View · Dock')&&
       JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":true,"include_rows":true}}');
     g('root').click();
     check('its pop-up: Dock, its name, "chosen in View" with the handle; Show it',g('pos-title').textContent==='Dock'&&g('pos-show').textContent==='Show it'&&
@@ -173,16 +173,16 @@
     g('pos-close').click();
     await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();
     g('spec-box').open=true;g('spec').value='{"tags":["opc-pane"],"root":"25a49a99"}';g('spec-render').click();await settled();
-    check('a spec sent as Parcel: a fresh root (the Dock\'s history wiped), ⌂ Parcel · the spec',hist.state.entries.length===1&&g('root').querySelector('.g-hcard-title').textContent==='⌂ Parcel'&&
-      g('root').querySelector('.g-hcard-sub').textContent==='Parcel · {"tags":["opc-pane"],"root":"25a49a99"}');
+    check('a spec sent as Parcel: a fresh root (the Dock\'s history wiped), the actual spec before its source',hist.state.entries.length===1&&g('root').querySelector('.g-hcard-title').textContent==='{"tags":["opc-pane"],"root":"25a49a99"}'&&
+      g('root').querySelector('.g-hcard-sub').textContent.startsWith('picked in View · Parcel'));
     // --- a conversation turn: the handle tapped in a Manager's message roots the history at that turn
     const TURN={session:{kind:'manager',executionId:'cc-mgr-208',title:'Manager-Session-208',label:'Manager'},seq:41,uuid:'u-41',role:'assistant',kind:'assistant',
       call:null,tool:null,part:null,time:Date.UTC(2026,9,22,15,2)/1000};
     fx.position=()=>null;await api.openHandle('[ap:TURN01]','node',{from:'outside',where:'Chat',turn:TURN});await settled();
     const clock=new Date(TURN.time*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
     check('a handle tapped in a conversation: the root is that turn — 💬 the session · assistant · its time, the handle and node name below',hist.root().kind==='turn'&&
-      g('root').querySelector('.g-hcard-title').textContent==='💬 Manager-Session-208 · assistant · '+clock&&
-      g('root').querySelector('.g-hcard-sub').textContent.startsWith('[ap:TURN01] · [ap:TURN01] 📋')&&g('root').dataset.kind==='turn');
+      g('root').querySelector('.g-hcard-title').textContent==='[ap:TURN01] 📋 The node called [ap:TURN01] #prog-tag'&&
+      g('root').querySelector('.g-hcard-sub').textContent.includes('💬 Manager-Session-208 · assistant · '+clock)&&g('root').dataset.kind==='turn');
     await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();
     g('root').click();
     check('its pop-up: Show in conversation, where it was tapped; later entries unchanged',!g('pos-turn').hidden&&g('pos-title').textContent.startsWith('💬 Manager-Session-208')&&
@@ -191,7 +191,7 @@
     check('Show in conversation hands the turn back to the page around (session, position, kind) and closes the pop-up',fx.turns.length===1&&fx.turns[0].seq===41&&
       fx.turns[0].session.executionId==='cc-mgr-208'&&fx.turns[0].uuid==='u-41'&&g('pos').hidden);
     await load();await settled();
-    check('a reload keeps the turn root',hist.root().kind==='turn'&&hist.root().turn.seq===41&&g('root').querySelector('.g-hcard-title').textContent.startsWith('💬 Manager-Session-208'));
+    check('a reload keeps the turn root, name first and source retained',hist.root().kind==='turn'&&hist.root().turn.seq===41&&g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:TURN01] 📋')&&g('root').title.includes('💬 Manager-Session-208'));
     // --- reload: the same history, the same entry shown again (one render), the root's kind kept
     fx.position=TWO;await api.openHandle('[ap:SEAT01]','node',{from:'programs',active:'cc-seat-31',position:TWO});await settled();
     await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();await api.openFromPage('[ap:LINKB2]',{node:doc});await settled();
@@ -200,7 +200,7 @@
     await load();await until(()=>fx.renders.length===count+1&&!api.state.busy,'restored render');
     check('a reload keeps the history: 3 entries, entry 2 current and rendered once, the root\'s kind, active session and cards',hist.state.entries.length===3&&hist.state.cursor===1&&
       last().value.node==='[ap:LINKA1]'&&fx.renders.length===count+1&&hist.root().kind==='socket'&&hist.root().active==='cc-seat-31'&&
-      g('root').querySelector('.g-hcard-title').textContent==='⌂ [ap:SEAT01] · Lead seat · 2 sessions'&&g('now').textContent.startsWith('2/3 · [ap:LINKA1]')&&fx.positions.length===0);
+      g('root').querySelector('.g-hcard-title').textContent==='[ap:SEAT01] 📋 The node called [ap:SEAT01] #prog-tag'&&g('now').textContent.startsWith('2/3 · [ap:LINKA1]')&&fx.positions.length===0);
     // --- a handle tapped before the View page loaded: ?handle=…&from=…&active=… is a fresh root, its position looked up
     fx.positions.length=0;await load('handle=%5Bap%3ASEAT01%5D&from=programs&active=cc-seat-32');await until(()=>hist.root()?.lookup==='done'&&!api.state.busy,'url root');
     await hist.settled();await sleep(20);
@@ -228,7 +228,8 @@
     check('the sheet is near full screen over View',sheet.height>=w.innerHeight*0.85&&sheet.width>=w.innerWidth*0.9);
     g('hist-close').click();
     const normal=cs('.g-hcard-sub','fontSize');w.opcGlare.apply(true);await sleep(10);
-    check('glare: the strip\'s small print bright and larger ('+normal+' → '+cs('.g-hcard-sub','fontSize')+')',cs('.g-hcard-sub','fontSize')==='14px'&&cs('.g-hcard-sub','color')==='rgb(225, 233, 245)'&&cs('#g-now','fontSize')==='15.5px');
+    check('glare: the strip\'s small print and the cards\' source line bright and larger ('+normal+' → '+cs('.g-hcard-sub','fontSize')+')',cs('.g-hcard-sub','fontSize')==='14px'&&cs('.g-hcard-sub','color')==='rgb(225, 233, 245)'&&
+      cs('.g-hcard-source','fontSize')==='14px'&&cs('.g-hcard-source','color')==='rgb(225, 233, 245)'&&cs('#g-now','fontSize')==='15.5px');
     w.opcGlare.apply(false);
     // --- Recent roots (the outer history): row 3 under ‹ ›, its list dropped down over the document, a card back to its root, a note
     await hist.settled();await sleep(30);
@@ -265,6 +266,27 @@
     g('max').click();await sleep(30);
     check('… and the same button, in the same place, brings everything back',d.documentElement.dataset.viewMax==='false'&&!gone('#g-hist-row')&&!gone('#g-roots')&&
       fx.max.at(-1)===false&&g('max').getAttribute('aria-pressed')==='false');
+    // --- names/descriptions are useful at a glance, not hidden by the old 60-character or one-line cutoff
+    const stripHeight=g('hist-row').getBoundingClientRect().height,longName='START '+ 'long root name '.repeat(60)+' END #tag';
+    fx.md=()=> '# '+longName+'\n\nDescription first '+ 'about this report '.repeat(40)+' LAST DESCRIPTION\n';
+    await api.openHandle('[ap:LONG01]','node',{from:'outside',where:'Chat',turn:TURN});await settled();await hist.settled();
+    g('roots-open').click();await sleep(20);
+    const named=rcards()[0],title=named.querySelector('.g-hcard-title'),desc=named.querySelector('.g-hcard-sub'),source=named.querySelector('.g-hcard-source');
+    check('Recent roots at 390 px: a 512-character name with a middle ellipsis keeps both ends, wraps without clipping; description then conversation source',
+      Array.from(title.textContent).length===512&&title.textContent.startsWith('START ')&&title.textContent.endsWith(' END #tag')&&title.textContent.includes('…')&&
+      title.scrollHeight<=title.clientHeight+1&&desc.textContent.startsWith('Description first')&&desc.textContent.endsWith('LAST DESCRIPTION')&&
+      source.textContent.includes('Manager-Session-208')&&source.textContent.includes('[ap:LONG01]')&&title.getBoundingClientRect().top<desc.getBoundingClientRect().top&&
+      desc.getBoundingClientRect().top<source.getBoundingClientRect().top&&parseFloat(cs(desc,'fontSize'))<parseFloat(cs(title,'fontSize'))&&noSideways());
+    check('the strip has not grown taller for the long name and description',g('hist-row').getBoundingClientRect().height===stripHeight);
+    g('roots-close').click();g('hist-open').click();
+    const inner=cards()[0];check('inner-history root card: the same name, description, source order, wrapping allowed',
+      inner.querySelector('.g-hcard-title').textContent===title.textContent&&inner.querySelector('.g-hcard-sub').textContent===desc.textContent&&inner.querySelector('.g-hcard-source').textContent===source.textContent);
+    g('hist-close').click();
+    fx.roots.handle('POST',{op:'visit',key:'node:ap:OLDONE',root:{id:1,handle:'[ap:OLDONE]',how:'node',root:true},device:'desktop'});
+    await hist.readOuter();await hist.metadataSettled();g('roots-open').click();await sleep(20);
+    g('roots-filter').value='Backfilled description';g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
+    check('an old nameless card is backfilled and persisted without opening it; the filter matches its description',rcards().length===1&&
+      rcards()[0].querySelector('.g-hcard-title').textContent==='Previously nameless report'&&fx.roots.db.roots.find(r=>r.key==='node:ap:OLDONE').entries[0].metadataVersion===1);
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

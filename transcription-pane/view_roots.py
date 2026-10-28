@@ -36,6 +36,65 @@ KEY = re.compile(r'(?:(?:node|subtree|dock):(?:ap:[A-Z0-9]{3,16}|hex:[0-9a-f]{8}
 OPS = {'visit': {'key', 'root'}, 'open': {'key'}, 'save': {'key', 'entries', 'cursor'}, 'note': {'key', 'note'},
        'remove': {'key'}, 'limit': {'limit'}}
 OPTIONAL = {'visit': {'device'}, 'open': {'device'}, 'save': {'device'}}
+NAME_MAX, DESCRIPTION_MAX, DESCRIBE_MAX = 2048, 320, 12
+HANDLE = re.compile(r'(?:\[ap:[A-Za-z0-9]{3,16}\]|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})?)')
+
+
+def _middle(text, maximum):
+    text = ' '.join(text.split())
+    return text if len(text) <= maximum else text[:maximum // 2] + '…' + text[-((maximum - 1) // 2):]
+
+
+def _description(note):
+    """First meaningful note line; leave its words intact, drop only Markdown heading/quote decoration."""
+    comment = False
+    for line in note.splitlines():
+        line = line.strip()
+        if comment:
+            comment = '-->' not in line
+            continue
+        if line.startswith('<!--'):
+            comment = '-->' not in line
+            continue
+        if not line or re.match(r'^(?:↩|```|~~~|[-*_]{3,}\s*$)', line):
+            continue
+        if re.fullmatch(r'#{1,6}\s+(?:Task|Purpose|Result|Overview|Description|Contents|Summary|Context|Background|Introduction)\s*', line, re.I):
+            continue
+        return _middle(re.sub(r'^>\s?', '', re.sub(r'^#{1,6}\s+', '', line)), DESCRIPTION_MAX)
+    return ''
+
+
+def _target(entry):
+    """Only a root that actually names ONE node/group; tag/symbol/lens roots aren't their source-map ancestor."""
+    if isinstance(entry.get('handle'), str) and HANDLE.fullmatch(entry['handle']):
+        return 'node', entry['handle']
+    selection = entry.get('selection') or {}
+    value = selection.get('value')
+    if isinstance(value, str):
+        return ('node', value) if HANDLE.fullmatch(value) else ('group', value) if selection.get('kind') != 'estate' else None
+    if not isinstance(value, dict):
+        return None
+    for key in ('node', 'subtree', 'dock', 'group'):
+        if isinstance(value.get(key), str):
+            return ('group' if key == 'group' else 'node'), value[key]
+    if value.get('kind') in ('node', 'dock', 'slice_group') and isinstance(value.get('ref'), str):
+        return ('group' if value['kind'] == 'slice_group' else 'node'), value['ref']
+    if isinstance(value.get('group_id'), str):
+        return 'group', value['group_id']
+    if value.get('kind') == 'raw_root' and isinstance(value.get('root_uuid'), str):
+        return 'node', value['root_uuid']
+    return None
+
+
+def _keep_metadata(previous, fresh):
+    """A visit/save may arrive from a page opened before enrichment: never erase already-known metadata."""
+    if previous and not fresh.get('name') and previous.get('name'):
+        fresh['name'] = previous['name']
+    if previous and fresh.get('metadataVersion') != 1 and previous.get('metadataVersion') == 1:
+        for key in ('name', 'description', 'metadataVersion'):
+            if key in previous:
+                fresh[key] = previous[key]
+    return fresh
 
 
 class Missing(LookupError):
@@ -98,7 +157,7 @@ def _used(root):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=View's recent roots (the outer history), shared by the phone and the desktop: one 0600 JSON file under the pane's state folder (atomic replace, an in-process lock, mtime/size-cached reads; missing or unreadable is an empty list). Each root keeps its whole inner history, its cursor and Dan's note; visit (a root shown: its latest root entry, its inner history kept and returned), open (picked from the list: its inner history returned), save (its inner history changed: created if missing), note, remove and limit (10/20/30/50/100) answer with the cards, most recently used first; past the limit only roots with a note stay (up to 100). Shapes and sizes are checked here; what an entry means is the browser's.,
+#   comment=One shared Recent-roots store: private atomic JSON with inner histories, cursors, notes and use order intact. Visit/open/save/note/remove/limit retain their existing rules; describe enriches only missing root name/description/version in bounded cache-only batches outside the store lock, then merges against current identities without resurrecting removed roots. Older pages cannot erase enriched metadata; GET never waits for the daemon.,
 # ]
 class ViewRoots:
     """Root keys -> {entries, cursor, note, device, created, visited, saved, noted}; the list plus its limit."""
@@ -185,6 +244,53 @@ class ViewRoots:
         with self.lock:
             return self._reply(self._read())
 
+    # @beacon[
+    #   id=opc-pane@ViewRoots.describe,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Metadata-only backfill for up to 12 listed roots: take identities under the store lock, resolve distinct roots from cache/config outside it, then reread and merge only name/description/version. Keeps concurrent notes/history/use order, never resurrects removals, and persists successful reads once.,
+    # ]
+    def describe(self, args, read_metadata):
+        """Backfill old roots once, fail-soft; resolver reads node cache/group config only, never live Workflowy."""
+        if not isinstance(args, dict) or set(args) != {'schemaVersion', 'op', 'keys'} or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1 or args.get('op') != 'describe':
+            raise ValueError('describe takes exactly schemaVersion 1, op and keys')
+        keys = args['keys']
+        if not isinstance(keys, list) or not 1 <= len(keys) <= DESCRIBE_MAX or any(not isinstance(k, str) or not KEY.fullmatch(k) for k in keys) or len(set(keys)) != len(keys):
+            raise ValueError(f'describe takes 1 to {DESCRIBE_MAX} distinct listed root keys')
+        with self.lock:
+            pending = [(r['key'], copy.deepcopy(r['entries'][0])) for r in self._read()['roots']
+                       if r['key'] in keys and r['entries'][0].get('metadataVersion') != 1]
+        changes, memo = [], {}
+        for key, entry in pending:
+            target = _target(entry)
+            try:
+                if target not in memo:
+                    memo[target] = None
+                    memo[target] = read_metadata(*target) if target else ('', '')
+                name, note = memo[target]
+                if not isinstance(name, str) or not isinstance(note, str):
+                    continue
+                metadata = {'description': _description(note), 'metadataVersion': 1}
+                if name.strip():
+                    metadata['name'] = _middle(name, NAME_MAX)
+                changes.append((key, target, metadata))
+            except Exception:
+                # Cosmetic metadata must never refuse a root, erase old text or prevent later roots from succeeding.
+                continue
+        with self.lock:
+            self._stamp = None
+            data = copy.deepcopy(self._read())
+            changed = False
+            for key, target, metadata in changes:
+                found = next((r for r in data['roots'] if r['key'] == key), None)
+                if found and found['entries'][0].get('metadataVersion') != 1 and _target(found['entries'][0]) == target:
+                    found['entries'][0].update(metadata)
+                    changed = True
+            if changed:
+                self._write(data)
+                self._cache, self._stamp = data, None
+            return self._reply(data)
+
     def apply(self, args):
         """One change from a View page: {schemaVersion 1, op, …} → the list (and, for visit/open, that root's whole
         inner history). ValueError for a malformed change; Missing when open or note names a root no longer listed."""
@@ -221,7 +327,7 @@ class ViewRoots:
             opened = None
             if op == 'visit':
                 if found:
-                    found['entries'][0] = root
+                    found['entries'][0] = _keep_metadata(found['entries'][0], root)
                 else:
                     found = {'key': key, 'entries': [root], 'cursor': 0, 'note': '', 'created': now}
                     data['roots'].append(found)
@@ -238,6 +344,8 @@ class ViewRoots:
                 if not found:
                     found = {'key': key, 'note': '', 'created': now, 'visited': now}
                     data['roots'].append(found)
+                elif found.get('entries'):
+                    entries[0] = _keep_metadata(found['entries'][0], entries[0])
                 found.update(entries=entries, cursor=cursor, saved=now)
                 found['device'] = device or found.get('device')
             elif op == 'note':

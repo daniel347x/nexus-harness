@@ -114,7 +114,7 @@ from read_aloud import ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa
 from history_archive import HistoryArchive, encode_answer  # noqa: E402
 from history_sweep import HistorySweep  # noqa: E402  (the pane's daily history sweep; started in main only)
 from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
-from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots  # noqa: E402
+from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots, _description as view_root_description  # noqa: E402
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -1076,6 +1076,8 @@ def glimpse_catalog_rows(result, key):
         if not isinstance(handle, str) or not isinstance(name, str):
             raise GlimpseError(f"Workflowy {key} inventory row lacks handle/name")
         row = {"handle": handle, "name": name}
+        if isinstance(item.get("description"), str):
+            row["description"] = view_root_description(item["description"])
         # dock.list detail=full marks each Dock favorite and/or local: the pickers show ⭐ / Ⓛ from these.
         for mark, field in (("favorite", "is_favorite"), ("local", "is_local")):
             if key == "docks" and isinstance(item.get(field), bool):
@@ -2298,7 +2300,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._view_roots_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/view/roots: View's recent roots (the outer history) behind the /m origin guard, one list for the phone and the desktop — GET answers every root's card (most recently used first) with the limit; POST applies exactly one same-origin JSON change {schemaVersion 1, op visit|open|save|note|remove|limit, …} through ViewRoots and answers the list (visit and open also with that root's whole inner history); a malformed change is a 400, a root no longer listed a 404 carrying the list, no query.,
+    #   comment=GET/POST Recent roots behind the shared origin guard: GET stays store-only; visit/open/save/note/remove/limit keep the existing history semantics. Describe asynchronously enriches at most 12 listed roots per browser batch using one request-local MCP connection, root-only cache SCRY or slice-group configuration, memoized and bounded to a five-second read-start budget; fail-soft metadata never touches notes/cursors/use clocks, renders or live Workflowy API reads.,
     # ]
     def _view_roots_route(self, query):
         """View's recent roots: one shared list for every View page, read whole, changed one op at a time."""
@@ -2315,6 +2317,30 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(403, 'origin', 'same-origin JSON change only')
             args = self._bounded_json(VIEW_ROOTS_BODY_LIMIT)
             try:
+                if isinstance(args, dict) and args.get('op') == 'describe':
+                    client = None
+                    deadline = time.monotonic() + 5
+
+                    def metadata(kind, handle):
+                        nonlocal client
+                        if time.monotonic() >= deadline:
+                            raise GlimpseError('metadata batch time budget')
+                        if client is None:
+                            client = getattr(self.server, 'glimpse_client_factory', GlimpseClient)()
+                        client.timeout = max(.1, min(2, deadline - time.monotonic()))
+                        if kind == 'node':
+                            reply = client.call('node', 'scry', {'root_handle': handle, 'depth': 0, 'size_limit': 1, 'allow_anchor_dock': True})
+                        else:
+                            reply = client.call('slice_group', 'get', {'group_handle': handle})
+                        data = strict_json(reply) if isinstance(reply, str) else reply
+                        if not isinstance(data, dict) or data.get('error') or data.get('success') is False:
+                            raise GlimpseError('root metadata unavailable')
+                        node = data.get('root' if kind == 'node' else 'slice_group')
+                        if not isinstance(node, dict) or not isinstance(node.get('name'), str) or (kind == 'node' and not node.get('id')):
+                            raise GlimpseError('root metadata missing')
+                        return node['name'], node.get('note' if kind == 'node' else 'description') or ''
+
+                    return self._json(200, store.describe(args, metadata))
                 return self._json(200, store.apply(args))
             except ViewRootMissing as error:
                 return self._json(404, {**store.read(), 'status': 'missing', 'error': str(error)})
