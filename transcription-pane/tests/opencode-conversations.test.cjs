@@ -123,7 +123,7 @@ test('desktop OpenCode row click opens its whole conversation in the same viewer
   assert.match(head.textContent,/^OpenCode/);assert.match(head.textContent,/OpenCode handoff fixture/);assert.match(head.textContent,new RegExp(SID));
   assert.equal(find(head,'oc-header-copy').length,1);assert.equal(find(head,'focus-open')[0].disabled,false);
   assert.match(f.el('ribbon-session').title,/OpenCode session ses_fixture0001 · view only/);
-  assert.match(f.el('history-activity').textContent,/^OpenCode · busy · read 0 s ago · view only/);
+  assert.equal(f.el('history-activity').textContent,'read 0 s ago · view only');assert.equal(f.el('history-activity').dataset.state,'busy');
   // The chip toggles the glance without browsing, targeting or reading the conversation again.
   const before={session:f.api.state.session,generation:f.api.state.generation,reads:ocReads(f).length,messages:f.messages.length};
   const chip=()=>find(find(f.el('sessions-list'),'oc-item')[0],'oc-glance-chip')[0];
@@ -223,7 +223,7 @@ test('busy ≈1 s / idle and unknown 3 s, never the native-subagent 600 ms; a ca
   page.busy=false;f.advance();await f.api.poll();await f.flush();
   assert.equal(f.api.pollDelay(),3000);assert.deepEqual(running(),[],'idle never marks a call running');
   page.busy=null;f.advance();await f.api.poll();await f.flush();
-  assert.equal(f.api.pollDelay(),3000);assert.deepEqual(running(),[],'unknown busy manufactures nothing');assert.match(f.el('history-activity').textContent,/OpenCode · activity unknown/);
+  assert.equal(f.api.pollDelay(),3000);assert.deepEqual(running(),[],'unknown busy manufactures nothing');assert.equal(f.el('history-activity').dataset.state,'unknown');assert.doesNotMatch(f.el('history-activity').textContent,/activity unknown/);
   // A completed call stays completed even while busy.
   page.busy=true;const done=clone(page.rows[25]);done.calls[0].status='stored';done.calls[0].outputBytes=0;page.updates.push(done);
   f.advance();await f.api.poll();await f.flush();assert.deepEqual(running(),[]);assert.match(find(resident(f)[25].node,'tool-title')[0].textContent,/shell · stored/);
@@ -550,7 +550,7 @@ test('concurrent calls after the last receipt tick once a second in place, freez
   assert.deepEqual(timerRunning(rows),[]);assert.equal(timerNode(rows[2],'c').textContent,'');assert.equal(timerNode(rows[2],'c').hidden,true);
   // Unknown busy is unknown, never busy.
   page.busy=null;f.advance();await f.api.poll();await f.flush();
-  assert.deepEqual(timerRunning(rows),[]);assert.match(f.el('history-activity').textContent,/activity unknown/);
+  assert.deepEqual(timerRunning(rows),[]);assert.equal(f.el('history-activity').dataset.state,'unknown');assert.doesNotMatch(f.el('history-activity').textContent,/activity unknown/);
   // A busy fact older than its read window is stale evidence.
   page.busy=true;f.advance();await f.api.poll();await f.flush();assert.deepEqual(timerRunning(rows),['c']);
   f.advance(16000);f.api.classify();assert.deepEqual(timerRunning(rows),[],'a stale busy fact stops the clock');
@@ -594,7 +594,7 @@ test('current activity remains visible while the conversation history read is un
   f.api.state.session=f.api.openCodeSession(SID);f.api.state.observationError='history index is still loading';
   await f.api.pollOpenCodeActivity();f.api.tickCallTimers();f.api.activity();
   assert.equal(f.el('running-tools').hidden,false);assert.match(f.el('running-tools').textContent,/5s so far/);
-  assert.match(f.el('history-activity').textContent,/OpenCode · busy/);assert.equal(ocReads(f).length,0);
+  assert.equal(f.el('history-activity').dataset.state,'busy');assert.match(f.el('history-activity').textContent,/^read 0 s ago/);assert.equal(ocReads(f).length,0);
 });
 test('fast activity beats stale inventory, names every blocking helper and links without targeting; completed waits disappear',async()=>{
   const lead='ses_waitlead001',a='ses_waithelperA',b='ses_waithelperB';
@@ -653,7 +653,7 @@ test('phone sidebar-only page: a row tap is still the glance, a tree row toggles
   const f=fixture({phone:true,ocRows:[lead,seat],oc:ocServer({ses_phoneseat01:fixturePage()})});
   await f.api.ocList();f.api.state.lineageOpen.set('p:PPPPPP',true);f.api.inventory();
   const items=()=>find(f.el('sessions-list'),'oc-item'),byId=id=>items().find(n=>n.children[0].title.includes(id));
-  const leaf=byId('ses_phoneseat01');assert.equal(find(leaf,'oc-glance-chip').length,0,'a row without a tree has no chip on the phone');
+  const leaf=byId('ses_phoneseat01');assert.equal(find(leaf,'oc-glance-chip').length,1,'a leaf keeps the same larger glance action as a tree row');
   leaf.children[0].onclick();await f.flush();
   assert.ok(f.requests.some(([u])=>u==='/api/opencode/glance?id=ses_phoneseat01'));assert.equal(byId('ses_phoneseat01').children[0].getAttribute('aria-expanded'),'true');
   const tree=byId('ses_phonelead01');assert.equal(find(tree,'oc-glance-chip').length,1);
