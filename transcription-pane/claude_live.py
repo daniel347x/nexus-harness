@@ -446,7 +446,7 @@ def shared_history_read(fn):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=History and Manager controls have independent lanes and operation-local observers; inventory and target metadata hold neither lane across host reads, and short maps sections never cover IPC. Exact-generation Send/receipts and archived Refine authority stay unchanged.,
+#   comment=History (including the Inspector) and Manager controls have independent lanes and operation-local observers; inventory and target metadata hold neither lane across host reads, and short maps sections never cover IPC. Exact-generation Send/receipts and archived Refine authority stay unchanged.,
 # ]
 class ClaudeFacade:
     _deadline = _operation_field('deadline')

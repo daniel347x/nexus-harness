@@ -15,6 +15,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
@@ -118,6 +119,36 @@ class NamesAndDefaults(unittest.TestCase):
                 store.set(bad)
         store.path.write_text('{not json')
         self.assertEqual(store.get()['manager'], DEFAULT_FIRST_MESSAGES['manager'])  # a damaged file reads as the defaults
+
+
+class LaunchObserverBudgetTests(unittest.TestCase):
+    def assert_observer_budget(self, budget=None):
+        calls = []
+
+        class RecordingTransport:
+            def call(self, method, *, reader_deadline=None, **params):
+                # Like PaneHostClient, a missing per-call deadline defaults to 12 s;
+                # a transport.reader_deadline attribute deliberately has no effect.
+                deadline = reader_deadline if reader_deadline is not None else claude_launch.time.monotonic() + 12
+                calls.append((method, deadline, params))
+                return {'inert': True}
+
+        transport = RecordingTransport()
+        with patch('claude_live.PaneHostClient', return_value=transport), \
+                patch.object(claude_launch.time, 'monotonic', return_value=1000):
+            client = claude_launch.PaneLaunchClient() if budget is None else claude_launch.PaneLaunchClient(budget)
+            for method in ('health', 'launch', 'state', 'launch'):
+                self.assertEqual(client.call(method, native_uuid=NEW), {'inert': True})
+        launch_budget = 120.0 if budget is None else budget
+        self.assertEqual(calls, [(method, 1000 + (launch_budget if method == 'launch' else 12),
+                                 {'native_uuid': NEW}) for method in ('health', 'launch', 'state', 'launch')])
+        self.assertNotIn('reader_deadline', transport.__dict__)
+
+    def test_lb1_launch_uses_120_seconds_and_other_methods_use_12(self):
+        self.assert_observer_budget()
+
+    def test_lb1_launch_uses_its_custom_budget_per_call(self):
+        self.assert_observer_budget(45.5)
 
 
 class LaunchFlow(unittest.TestCase):

@@ -369,8 +369,8 @@ class PaneLaunchClient:
     def call(self, method, **params):
         if method not in self.METHODS:
             raise ValueError('pane launch client: health/launch/state only')
-        self.transport.reader_deadline = time.monotonic() + (self.budget if method == 'launch' else 12)
-        return self.transport.call(method, **params)
+        deadline = time.monotonic() + (self.budget if method == 'launch' else 12)
+        return self.transport.call(method, reader_deadline=deadline, **params)
 
 
 def start_host_process():
