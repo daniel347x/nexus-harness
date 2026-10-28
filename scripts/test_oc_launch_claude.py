@@ -18,6 +18,7 @@ import oc_backend
 import oc_binding
 import oc_claude
 import oc_common
+import oc_doorbell
 import oc_launch
 import oc_quick
 import oc_seal
@@ -227,6 +228,7 @@ def test_claude_conductor_title_keeps_the_complete_program_label(env, explicit):
 
 def test_launched_by_names_whoever_runs_the_launch(env, monkeypatch):
     """A forklift (its oc.sh quick runs oc_launch with the inherited env) is found by this label (UnitSpec P8)."""
+    monkeypatch.setattr(oc_doorbell, "nearest_runtime", lambda env: "claude")
     L, cc = oc_launch.launched_by, eid_of(5)
     assert L({"CC_CONTEXT_EXECUTION_ID": cc, "OPENCODE_SESSION_ID": "ses_x"}) == cc
     assert L({"CC_CONTEXT_EXECUTION_ID": "cc-1234", "OPENCODE_SESSION_ID": "ses_x"}) == "ses_x"
@@ -241,7 +243,21 @@ def test_launched_by_names_whoever_runs_the_launch(env, monkeypatch):
     monkeypatch.delenv("OPENCODE_SESSION_ID")
     assert oc_launch.claude_conductor_labels(title="t", program=PROG, n=3, entry_action="resume", quick=False,
                                              choice={"model_ref": "m", "effort": "high"},
-                                             composed={"kind": "k", "prompt_sha256": "0" * 64})["launched_by"] is None
+                                              composed={"kind": "k", "prompt_sha256": "0" * 64})["launched_by"] is None
+
+
+@pytest.mark.parametrize("runtime", ["opencode", "claude"])
+def test_forklift_launch_provenance_uses_its_own_runtime_when_both_ids_were_inherited(env, monkeypatch, runtime):
+    cc, sid = eid_of(5), "ses_native_forklift"
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", cc)
+    monkeypatch.setenv("OPENCODE_SESSION_ID", sid)
+    monkeypatch.setattr(oc_doorbell, "nearest_runtime", lambda env: runtime)
+    expected = sid if runtime == "opencode" else cc
+    assert oc_launch.launched_by() == expected
+    assert oc_launch.opencode_conductor_metadata(program=PROG, n=2, quick=True, target=None)["launched_by"] == expected
+    assert oc_launch.claude_conductor_labels(title="t", program=PROG, n=3, entry_action="seeded", quick=True,
+                choice={"model_ref": "m", "effort": "high"},
+                composed={"kind": "k", "prompt_sha256": "0" * 64})["launched_by"] == expected
 
 
 def test_quick_program_reservation_is_adopted_and_bound_by_a_claude_conductor(env):

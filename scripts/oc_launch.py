@@ -261,16 +261,22 @@ _CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 #   id=oc-launch@launched_by,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Who runs this launch, for a Conductor's `launched_by` label (Claude) or metadata (OpenCode): CC_CONTEXT_EXECUTION_ID when it is a whole cc- id (a forklift: oc_quick runs oc_launch with the inherited env), else OPENCODE_SESSION_ID when ses_…, else None. Provenance only; a forklift's doorbell finds its Conductor by it (oc_seat launched_conductors).,
+#   comment=The launching session for either Conductor backend: native cc- or ses_ environment; when both were inherited, the nearest runtime process chooses the real caller. Preserve the existing Claude fallback when ancestry is unavailable. A forklift's shared doorbell finds its own Conductor by this provenance.,
 # ]
 def launched_by(environ: dict | None = None) -> str | None:
-    """The session running this launch: a Claude one (`cc-…`, the host's CC_CONTEXT_EXECUTION_ID), else an OpenCode
-    one (`ses_…`), else None (Dan's terminal). Resumes and self-resumes stamp whoever runs them; nothing follows it."""
+    """The real launching session, not an inherited identity from the other runtime.
+    Both variables can be present in an OpenCode shell started by a Claude process (or vice versa);
+    nearest-runtime ancestry then chooses. With no witness keep the existing Claude-first fallback.
+    Resumes and self-resumes stamp whoever runs them; nothing follows it."""
     env = os.environ if environ is None else environ
     eid = str(env.get("CC_CONTEXT_EXECUTION_ID") or "")
-    if _CC_ID.fullmatch(eid):
-        return eid
     sid = str(env.get("OPENCODE_SESSION_ID") or "")
+    if _CC_ID.fullmatch(eid):
+        if sid.startswith("ses_"):
+            from oc_doorbell import nearest_runtime
+            if nearest_runtime(env) == "opencode":
+                return sid
+        return eid
     return sid if sid.startswith("ses_") else None
 
 
