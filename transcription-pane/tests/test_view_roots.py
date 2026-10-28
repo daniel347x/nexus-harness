@@ -15,7 +15,7 @@ from browser_scratch import scratch_dir
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import server  # noqa: E402
-from view_roots import ENTRIES_MAX, LIMITS, NOTED_MAX, Missing, ViewRoots  # noqa: E402
+from view_roots import ENTRIES_MAX, LIMITS, NOTED_MAX, Missing, ViewRoots, _target  # noqa: E402
 
 
 def node(handle, name=None, **extra):
@@ -177,6 +177,99 @@ class StoreTests(unittest.TestCase):
         self.visit('node:ap:ROOT03', '[ap:ROOT03]')
         self.assertEqual(sorted(r['key'] for r in self.store.read()['roots']), ['node:ap:ROOT01', 'node:ap:ROOT02', 'node:ap:ROOT03'])
 
+    def test_describe_backfills_only_metadata_and_persists_without_reordering_or_changing_history(self):
+        dug = [node('[ap:ROOT01]'), entry('[ap:INNER1]', 'Inner node')]
+        self.store.apply(change('save', key='node:ap:ROOT01', entries=dug, cursor=1, device='phone'))
+        self.store.apply(change('note', key='node:ap:ROOT01', note='Dan wrote this'))
+        before = json.loads(self.path.read_text())
+        calls = []
+
+        def metadata(kind, handle):
+            calls.append((kind, handle))
+            return 'Real root ' + 'x' * 2200 + ' trailing #tag', '\n↩ moved from here\n---\n## Description first\nLater'
+
+        reply = self.store.describe(change('describe', keys=['node:ap:ROOT01']), metadata)
+        root = reply['roots'][0]['root']
+        self.assertTrue(root['name'].startswith('Real root '))
+        self.assertTrue(root['name'].endswith(' trailing #tag'))
+        self.assertEqual((len(root['name']), root['description'], root['metadataVersion']), (2048, 'Description first', 1))
+        after = json.loads(self.path.read_text())
+        for field in ('name', 'description', 'metadataVersion'):
+            after['roots'][0]['entries'][0].pop(field, None)
+            before['roots'][0]['entries'][0].pop(field, None)
+        self.assertEqual(after, before, 'the note, cursor, inner entries, device and all clocks are byte-for-byte values')
+        again = ViewRoots(self.path)
+        again.describe(change('describe', keys=['node:ap:ROOT01']), metadata)
+        self.assertEqual(calls, [('node', '[ap:ROOT01]')], 'success is stored; no second read')
+
+    def test_metadata_targets_node_uuid_dock_group_estate_and_other_parcels(self):
+        uuid = '3f3754e2-1111-4222-8333-444455556666'
+        pick = lambda value, kind='parcel': {'selection': {'value': value, 'kind': kind}}
+        for value, wanted in [
+                (node('[ap:ROOT01]'), ('node', '[ap:ROOT01]')),
+                (node(uuid), ('node', uuid)), (node('3f3754e2'), ('node', '3f3754e2')),
+                (pick({'dock': '[ap:DOCK01]'}), ('node', '[ap:DOCK01]')),
+                (pick({'group': 'grp-1234'}), ('group', 'grp-1234')),
+                (pick('[ap:ESTAT1]', 'estate'), ('node', '[ap:ESTAT1]')),
+                (pick('Work | Group'), ('group', 'Work | Group')),
+                (pick({'ref': '[ap:ROOT01]', 'kind': 'node'}), ('node', '[ap:ROOT01]')),
+                (pick({'kind': 'raw_root', 'root_uuid': uuid}), ('node', uuid)),
+                (pick({'tags': ['views'], 'root': uuid}), None),
+                (pick({'symbols': ['paint'], 'root': uuid}), None),
+                (pick({'lens': {'kind': 'merge', 'operation': 'union'}}), None)]:
+            with self.subTest(value=value):
+                self.assertEqual(_target(value), wanted)
+
+    def test_describe_skips_missing_failures_and_generic_specs_without_erasing_old_names(self):
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]', name='Known name')
+        self.visit('node:ap:ROOT02', '[ap:ROOT02]')
+
+        def metadata(kind, handle):
+            if handle == '[ap:ROOT01]':
+                raise RuntimeError('daemon unavailable')
+            return 'Second root', ''
+
+        reply = self.store.describe(change('describe', keys=['node:ap:ROOT01', 'node:ap:ROOT02', 'node:ap:GONE01']), metadata)
+        by_key = {r['key']: r['root'] for r in reply['roots']}
+        self.assertEqual(by_key['node:ap:ROOT01']['name'], 'Known name')
+        self.assertNotIn('metadataVersion', by_key['node:ap:ROOT01'])
+        self.assertEqual(by_key['node:ap:ROOT02']['description'], '')
+        self.assertEqual(by_key['node:ap:ROOT02']['metadataVersion'], 1)
+
+    def test_describe_merges_against_current_store_does_not_hold_lock_or_resurrect_removed_roots(self):
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]')
+        self.visit('node:ap:ROOT02', '[ap:ROOT02]')
+
+        def metadata(kind, handle):
+            self.store.apply(change('note', key='node:ap:ROOT02', note='written while read was in flight'))
+            self.store.apply(change('remove', key='node:ap:ROOT01'))
+            return 'Cached root', 'Cached description'
+
+        reply = self.store.describe(change('describe', keys=['node:ap:ROOT01', 'node:ap:ROOT02']), metadata)
+        self.assertEqual(len(reply['roots']), 1)
+        self.assertEqual(reply['roots'][0]['key'], 'node:ap:ROOT02')
+        self.assertEqual(reply['roots'][0]['note'], 'written while read was in flight')
+        self.assertEqual(reply['roots'][0]['root']['name'], 'Cached root')
+
+    def test_old_page_visit_and_save_cannot_erase_enriched_metadata(self):
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]')
+        self.store.describe(change('describe', keys=['node:ap:ROOT01']), lambda *_: ('Real name', 'Description'))
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]', where='new conversation')
+        self.store.apply(change('save', key='node:ap:ROOT01', entries=[node('[ap:ROOT01]'), entry('[ap:INNER1]')], cursor=1))
+        root = self.store.read()['roots'][0]['root']
+        self.assertEqual((root['name'], root['description'], root['metadataVersion']), ('Real name', 'Description', 1))
+
+    def test_describe_validates_batch_and_memoizes_identical_node_reads(self):
+        for args in [change('describe', keys=[]), change('describe', keys=['node:ap:ROOT01'] * 2), change('describe', keys=['bad']),
+                     change('describe', keys=['node:ap:ROOT' + str(i) for i in range(13)]), change('describe', keys=['node:ap:ROOT01'], extra=1)]:
+            with self.assertRaises(ValueError):
+                self.store.describe(args, lambda *_: self.fail('invalid batch called daemon'))
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]')
+        self.visit('subtree:ap:ROOT01', '[ap:ROOT01]')
+        calls = []
+        self.store.describe(change('describe', keys=['node:ap:ROOT01', 'subtree:ap:ROOT01']), lambda *args: (calls.append(args) or ('Name', 'Description')))
+        self.assertEqual(calls, [('node', '[ap:ROOT01]')])
+
 
 class RouteTests(unittest.TestCase):
     def setUp(self):
@@ -232,6 +325,37 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.request(headers=[('Host', 'pane.example.ts.net')])[0], 403, 'no remote origin configured')
         self.assertEqual(self.request(headers=[('Sec-Fetch-Site', 'cross-site')])[0], 403)
         self.assertEqual(self.request('OPTIONS')[0], 403, 'no cross-origin preflight')
+
+    def test_describe_uses_only_root_cache_scry_or_group_config_and_get_never_calls_daemon(self):
+        calls = []
+
+        class Client:
+            def call(self, family, verb, params):
+                calls.append((family, verb, params))
+                if family == 'node':
+                    return json.dumps({'success': True, 'root': {'id': 'root', 'name': 'Actual Dock name', 'note': 'Dock description\nNext'}})
+                return {'success': True, 'slice_group': {'name': 'Work | Real group', 'description': 'Group description'}}
+
+        self.httpd.glimpse_client_factory = Client
+        self.request('POST', change('visit', key='dock:ap:DOCK01', root={'id': 1, 'pick': 'dock', 'selection': {'kind': 'parcel', 'value': {'dock': '[ap:DOCK01]'}, 'label': 'Dock'}}))
+        self.request('POST', change('visit', key='pick:group:abc', root={'id': 1, 'pick': 'group', 'selection': {'kind': 'parcel', 'value': {'group': 'grp-1'}, 'label': 'Group'}}))
+        self.assertEqual(self.request()[0], 200)
+        self.assertEqual(calls, [], 'GET is store-only')
+        code, reply = self.request('POST', change('describe', keys=['dock:ap:DOCK01', 'pick:group:abc']))
+        self.assertEqual(code, 200)
+        by_key = {r['key']: r['root'] for r in reply['roots']}
+        self.assertEqual(by_key['dock:ap:DOCK01']['name'], 'Actual Dock name')
+        self.assertEqual(by_key['pick:group:abc']['description'], 'Group description')
+        self.assertCountEqual(calls, [('node', 'scry', {'root_handle': '[ap:DOCK01]', 'depth': 0, 'size_limit': 1, 'allow_anchor_dock': True}),
+                                     ('slice_group', 'get', {'group_handle': 'grp-1'})])
+        self.request('POST', change('describe', keys=['dock:ap:DOCK01', 'pick:group:abc']))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.request('POST', change('describe', keys=['bad']))[0], 400)
+
+    def test_catalog_keeps_description_already_returned_by_each_inventory(self):
+        dock = server.glimpse_catalog_rows({'docks': [{'dock_handle': '[ap:DOCK01]', 'name': 'Dock', 'description': 'Dock about'}]}, 'docks')[0]
+        group = server.glimpse_catalog_rows({'slice_groups': [{'id': 'grp-1', 'name': 'Group', 'description': 'Group about'}]}, 'groups')[0]
+        self.assertEqual((dock['description'], group['description']), ('Dock about', 'Group about'))
 
 
 if __name__ == '__main__':

@@ -189,6 +189,7 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-hroot[aria-current="true"] { box-shadow: inset 3px 0 0 #9ac3ff; }
 .g-hcard-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .g-hcard-sub { color: var(--dim); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-hcard-source { color: var(--faint); font-size: 12px; }
 .g-hcard-wrap { white-space: normal; overflow-wrap: anywhere; color: inherit; font-size: 14px; }
 .g-hcard-n { color: var(--faint); font-size: 12px; }
 #g-hist-open { flex: 0 0 52px; padding: 0 6px; border-radius: 12px; font-size: 18px; display: grid; place-items: center; line-height: 1; }
@@ -227,6 +228,9 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-rcard[data-busy="true"] { opacity: .6; }
 .g-rcard-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .g-rcard-head .g-hcard-title { flex: 1 1 auto; min-width: 0; }
+/* Sheets have room for name, description, then origin. Only the strip keeps its two fixed single-line cells. */
+:is(.g-rcard, #g-hist-list .g-hcard) :is(.g-hcard-title, .g-hcard-sub, .g-hcard-source) { white-space: normal; overflow-wrap: anywhere; }
+.g-rcard-head { align-items: flex-start; }
 .g-rdepth { flex: 0 0 auto; min-width: 26px; padding: 0 7px; border: 1px solid rgba(154,195,255,.3); border-radius: 999px; background: rgba(154,195,255,.1);
   color: #c9d6ea; font-size: 12px; font-weight: 700; line-height: 18px; text-align: center; }
 .g-rdepth[data-depth="0"] { opacity: .55; font-weight: 600; }

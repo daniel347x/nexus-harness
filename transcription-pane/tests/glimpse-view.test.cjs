@@ -91,6 +91,15 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     rows:id=>el('g-'+id).children[0]?.children||[]};
 }
 const flush=()=>new Promise(r=>setTimeout(r,5));
+const descendant=(el,cls)=>{
+  if(String(el.className||'').split(' ').includes(cls))return el;
+  for(const child of el.children||[]){const found=descendant(child,cls);if(found)return found;}
+  return null;
+};
+const cardText=(p,key)=>{
+  const card=p.el('g-roots-list').children.find(c=>c.dataset.key===key);
+  return ['g-hcard-title','g-hcard-sub','g-hcard-source'].map(cls=>descendant(card,cls)?.textContent||'');
+};
 
 test('cold start: one Recent roots read and one catalog read, nothing rendered, no cache refresh; full names listed',async()=>{
   const p=page();await flush();
@@ -1169,10 +1178,10 @@ test('the three modes: maximize keeps only ‹ › and the document, per device 
   assert.deepEqual(s.sets.at(-1),['pane_view_max_v1:page','1']);
   await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await flush();
   assert.equal(root.viewMax,'true');
-  assert.match(p.el('g-now').textContent,/^1\/1 · ⌂ \[ap:ROOTA1\] · Doc for /,'row 2 names the root while its widget is away');
+  assert.match(p.el('g-now').textContent,/^1\/1 · Doc for /,'row 2 leads with the root name while its widget is away');
   assert.match(p.el('g-max').getAttribute('aria-label'),/^Restore/);
   p.el('g-max').click();
-  assert.deepEqual([root.viewMax,p.el('g-now').textContent],['false','1/1 · the root']);
+  assert.equal(root.viewMax,'false');assert.match(p.el('g-now').textContent,/^1\/1 · Doc for /);
   // another page on this device starts maximized once something is shown
   const q=page({storage:s,narrow:false});q.el('g-max').click();await flush();
   await q.api.openHandle('[ap:ROOTB2]','node',{from:'outside'});await flush();
@@ -1194,4 +1203,100 @@ test('maximize in /m: the page around takes the whole screen, asks again when th
   const desk=page({narrow:false,embedded:true,viewEmbed:'desktop',around,storage:memory()});await flush();
   await desk.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await flush();calls.length=0;
   desk.el('g-max').click();assert.deepEqual(calls,[],'the desktop pane maximizes inside its own frame');
+});
+
+test('Recent roots: AP-ID, UUID, chat and socket all lead with the node name, then description, then retained source; inner entries too',async()=>{
+  const p=page();await flush();
+  p.setReply(body=>({status:200,body:{markdown:'# Real node '+body.value.node+'\n\nA useful first line\n\nLater text',request:body,rows:[{name:'Real node '+body.value.node}]}}));
+  const turn={seq:42,kind:'assistant',time:1000,session:{kind:'manager',title:'Manager-Session-227'}};
+  for(const [handle,origin] of [['[ap:APNAME]',{from:'pasted'}],['3f3754e2-1111-4222-8333-444455556666',{from:'outside'}],['[ap:CHAT01]',{from:'outside',where:'Chat',turn}]]){
+    await p.api.openHandle(handle,'node',origin);await p.api.history().settled();p.api.history().openRoots();await flush();
+    const words=cardText(p,p.win.opcViewHistory.rootKey({handle}));
+    assert.equal(words[0],'Real node '+handle);assert.equal(words[1],'A useful first line');
+    assert.ok(words[2].includes(p.win.opcViewHistory.shortHandle(handle)));
+    if(origin.turn)assert.match(words[2],/Manager-Session-227 · assistant/);
+    assert.equal(p.el('g-root').children[0].textContent,'Real node '+handle);
+    assert.match(p.el('g-now').textContent,/^1\/1 · Real node /);
+  }
+  await p.api.history().push('[ap:INNER1]');p.api.history().openSheet();
+  const entry=p.el('g-hist-list').children[1];
+  assert.equal(descendant(entry,'g-hcard-title').textContent,'Real node [ap:INNER1]');
+  assert.equal(descendant(entry,'g-hcard-sub').textContent,'A useful first line');
+  assert.equal(descendant(entry,'g-hcard-source').textContent,'Node · [ap:INNER1] · opened in View');
+  assert.match(p.el('g-now').textContent,/^2\/2 · Real node \[ap:INNER1\] · A useful first line · Node/);
+  const position={kind:'socket',total:2,cards:[{id:'seat',active:true,chain:[{role:'Lead seat',name:'old session label'}]}]};
+  await p.api.openHandle('[ap:SOCKET]','node',{from:'programs',position});await p.api.history().settled();p.api.history().openRoots();await flush();
+  const words=cardText(p,'node:ap:SOCKET');assert.equal(words[0],'Real node [ap:SOCKET]');assert.match(words[2],/Lead seat · 2 sessions · old session label/);
+});
+
+test('Recent roots: Dock and slice-group picks reuse their real full name and description from the catalog, never a render ancestor',async()=>{
+  const roots=viewRootsFake();
+  const p=page({roots,catalog:[200,{docks:[{handle:'[ap:DOCK01]',name:'The actual Dock #tag',description:'Dock description\nSecond line'}],
+    groups:[{handle:'grp-1',name:'Work | The actual group',description:'Group description'}]}]});await flush();
+  for(const [kind,name,description] of [['dock','The actual Dock #tag','Dock description'],['group','Work | The actual group','Group description']]){
+    if(kind==='group'){const section=p.rows('group').find(b=>b.className.includes('g-psection'));section?.click();}
+    // The real picker passes this same selection; reroot directly for a nested group in the VM's tiny fake DOM.
+    const row=p.api.state.catalog[kind==='dock'?'docks':'groups'][0];
+    if(kind==='dock')p.pick(kind,0);else await p.api.history().reroot({pick:kind,selection:{label:'Group · The actual group',name:row.name,description:row.description,metadataVersion:1,kind:'parcel',value:{group:row.handle},body:false}});
+    await flush();await p.api.history().settled();p.api.history().openRoots();await flush();
+    const key=p.win.opcViewHistory.rootKey(p.api.history().root()),words=cardText(p,key);
+    assert.equal(words[0],name);assert.equal(words[1],description);assert.match(words[2],/picked in View/);
+    assert.ok(words[2].includes(kind==='dock'?'Dock':'Slice group'));assert.ok(words[2].includes(row.handle));
+  }
+  assert.equal(roots.log.filter(x=>x.op==='describe').length,0,'no metadata fetch for catalog facts');
+});
+
+test('Recent roots: estate handles backfill their node name; other parcels show the telling spec; descriptions and new names filter',async()=>{
+  const roots=viewRootsFake({metadata:e=>e.selection?.kind==='estate'?{name:'Grouped screenshots estate',description:'Three comparison groups'}:null});
+  const p=page({roots});await flush();
+  const seg=p.el('g-spec-box').querySelector('.g-seg');seg.fire('click',{target:{closest:()=>({dataset:{kind:'estate'}})}});
+  p.el('g-spec').value='[ap:ESTATE1]';p.el('g-spec-render').click();await flush();await p.api.history().settled();await p.api.history().metadataSettled();
+  p.api.history().openRoots();await flush();
+  const key=p.win.opcViewHistory.rootKey(p.api.history().root());assert.deepEqual(cardText(p,key).slice(0,2),['Grouped screenshots estate','Three comparison groups']);
+  assert.match(cardText(p,key)[2],/picked in View · Estate/);
+  seg.fire('click',{target:{closest:()=>({dataset:{kind:'parcel'}})}});
+  for(const text of ['{"tags":["screenshots"],"root":"25a49a99"}','{"symbols":["render","paint"],"root":"25a49a99"}','{"lens":{"kind":"merge","operation":"union","inputs":[{"group":"Views"}]}}']){
+    p.el('g-spec').value=text;p.el('g-spec-render').click();await flush();await p.api.history().settled();p.api.history().openRoots();await flush();
+    const words=cardText(p,p.win.opcViewHistory.rootKey(p.api.history().root()));assert.equal(words[0],text);assert.match(words[2],/picked in View · Parcel/);
+  }
+  for(const q of ['Grouped screenshots','Three comparison']){
+    p.el('g-roots-filter').value=q;p.el('g-roots-filter').fire('input');
+    assert.equal(p.el('g-roots-list').children.length,1);assert.equal(p.el('g-roots-list').children[0].dataset.key,key);
+  }
+});
+
+test('Recent roots: backfill old nameless entries once, in batches, persist it, and never wait for it to render a new root',async()=>{
+  const roots=viewRootsFake({metadata:(e,key)=>({name:'Backfilled '+key,description:'Cached note line'})});
+  for(let i=0;i<14;i++)roots.handle('POST',{op:'visit',key:'node:ap:OLD'+String(i).padStart(3,'0'),root:{id:1,handle:'[ap:OLD'+String(i).padStart(3,'0')+']',how:'node',root:true},device:'desktop'});
+  const original=JSON.stringify(roots.db.roots.map(r=>({key:r.key,note:r.note,cursor:r.cursor,count:r.entries.length,visited:r.visited})));
+  let release;const transport=async(method,body)=>{if(body?.op==='describe'&&!release)await new Promise(r=>release=r);return roots.handle(method,body);};
+  const p=page({roots:transport});await flush();
+  await p.api.openHandle('[ap:NEWONE]');assert.ok(p.api.state.held,'a new root renders while metadata is waiting');
+  release();await flush();await p.api.history().settled();await p.api.history().metadataSettled();
+  const batches=roots.log.filter(x=>x.op==='describe');assert.equal(batches.length,2);assert.ok(batches.every(b=>b.keys.length<=12));
+  assert.ok(roots.db.roots.filter(r=>r.key!=='node:ap:NEWONE').every(r=>r.entries[0].metadataVersion===1&&r.entries[0].name.startsWith('Backfilled')));
+  assert.equal(JSON.stringify(roots.db.roots.filter(r=>r.key!=='node:ap:NEWONE').map(r=>({key:r.key,note:r.note,cursor:r.cursor,count:r.entries.length,visited:r.visited}))),original);
+  await p.api.history().readOuter();await p.api.history().metadataSettled();assert.equal(roots.log.filter(x=>x.op==='describe').length,2,'no repeat for resolved entries');
+  await p.api.history().flushOuter();
+  const q=page({roots});await flush();await q.api.history().metadataSettled();assert.equal(roots.log.filter(x=>x.op==='describe').length,2,'saved metadata survives another page');
+});
+
+test('root metadata: a broad render omitting its root note never erases a picker description; a focused child never renames the root',async()=>{
+  const roots=viewRootsFake(),p=page({narrow:false,roots,catalog:[200,{docks:[{handle:'[ap:DOCK01]',name:'Project Dock',description:'The Dock description'}],groups:[]}]});await flush();
+  p.setReply(body=>({status:200,body:{markdown:'# Project Dock\n\n## Dock Alpha\n\nChild body',request:body,
+    rows:[{uuid:'root',name:'Project Dock'},{uuid:'child',name:'Dock Alpha'}],render_spec:{kind:'raw_root',root_uuid:'root',headings_only:false}}}));
+  p.pick('dock',0);await flush();
+  assert.equal(p.api.history().root().description,'The Dock description');
+  p.setReply(body=>({status:200,body:{markdown:'# Dock Alpha\n\nChild body',request:body,rows:[{uuid:'child',name:'Dock Alpha'}],render_spec:{kind:'raw_root',root_uuid:'root',focus:{uuid:'child'}}}}));
+  p.el('g-row-list').children[1].click();await flush();
+  assert.equal(p.api.history().root().name,'Project Dock');assert.equal(p.api.history().root().description,'The Dock description');
+  assert.equal(roots.log.filter(x=>x.op==='describe').length,0);
+});
+
+test('root metadata: an unavailable backfill is fail-soft and attempted only once per page',async()=>{
+  const roots=viewRootsFake();roots.handle('POST',{op:'visit',key:'node:ap:MISSING',root:{id:1,root:true,handle:'[ap:MISSING]',how:'node'}});
+  const p=page({roots:async(method,body)=>body?.op==='describe'?{status:400,body:{schemaVersion:1,error:'old server'}}:roots.handle(method,body)});await flush();await p.api.history().metadataSettled();
+  p.api.history().openRoots();await flush();assert.equal(p.el('g-roots-status').textContent,'');
+  assert.equal(p.log.fetches.filter(([url,method])=>url==='/api/view/roots'&&method==='POST').length,1);
+  assert.equal(p.el('g-roots-list').children[0].children[0].children[0].textContent,'[ap:MISSING]');
 });

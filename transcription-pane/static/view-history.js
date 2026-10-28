@@ -5,14 +5,14 @@
 // root comes from outside View (a session row's socket in Programs or the sidebar, a handle tapped in Chat or the
 // conversation) or from View's own pickers (a Dock, a slice group, a pasted handle, a spec), and starts a fresh inner
 // history; a handle tapped inside the document adds an entry. Earlier entries re-render without dropping the later
-// ones; only a new handle opened from there cuts them. The root widget says what the root is: for a session's socket,
-// where that session sits in its program, from the sidebar's own tree (the page around this frame answers; nothing here
-// reads the inventory), one card per session.
+// ones; only a new handle opened from there cuts them. The root widget names the root first; the retained source and
+// its pop-up say where a session's socket sits in its program, from the sidebar's own tree (the page around this frame
+// answers; nothing here reads the inventory), one card per session.
 // The outer history, "Recent roots": the roots shown lately, each kept with its own inner history and Dan's note, on
 // the pane server (view_roots.py, through the store glimpse.js hands in), so the phone and the desktop share one list.
 // Opening a root that is already listed brings its digging back; picking one from the list goes back to where it stood.
 const opcViewHistory = (() => {
-  const VERSION = 1, MAX_ENTRIES = 50, NAME_MAX = 2048, LINE_MAX = 300, CARDS_MAX = 12, STORE_MAX = 96 * 1024;
+  const VERSION = 1, MAX_ENTRIES = 50, NAME_MAX = 2048, TITLE_MAX = 512, DESC_MAX = 320, LINE_MAX = 300, CARDS_MAX = 12, STORE_MAX = 96 * 1024;
   const OUTER_BYTES = 120 * 1024, NOTE_MAX = 4000, SAVE_MS = 700;
   const AP = /^\[ap:([A-Za-z0-9]{3,16})\]$/, HEX = /^([0-9a-f]{8})(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
   const PICK = Object.freeze({dock: 'Dock', group: 'Slice group', parcel: 'Parcel', estate: 'Estate'});
@@ -48,7 +48,45 @@ const opcViewHistory = (() => {
     const row = Array.isArray(held?.rows) && held.rows.length ? held.rows[0] : null;
     let name = typeof row?.name === 'string' && row.name.trim() ? row.name : null;
     if (!name) { const m = /^#[ \t]+(.+)$/m.exec(String(held?.markdown || '')); name = m ? m[1] : null; }
-    return name ? name.trim().slice(0, NAME_MAX) : null;
+    return name ? middle(name.trim(), NAME_MAX) : null;
+  }
+  // Character bounds keep both ends (including a title's trailing tags); never split an emoji's surrogate pair.
+  function middle(value, max = TITLE_MAX) {
+    const chars = Array.from(String(value || '').replace(/\s+/g, ' ').trim());
+    if (chars.length <= max) return chars.join('');
+    const left = Math.ceil((max - 1) / 2), right = Math.floor((max - 1) / 2);
+    return chars.slice(0, left).join('') + '…' + chars.slice(-right).join('');
+  }
+  // A note's first useful line, not a blank, provenance trail, divider, fence or hidden comment. A heading is useful.
+  function descriptionLine(note) {
+    let comment = false;
+    for (let line of String(note || '').split(/\r?\n/)) {
+      line = line.trim();
+      if (comment) { if (line.includes('-->')) comment = false; continue; }
+      if (line.startsWith('<!--')) { comment = !line.includes('-->'); continue; }
+      if (!line || /^(?:↩|```|~~~|[-*_]{3,}\s*$)/.test(line)) continue;
+      return middle(line.replace(/^#{1,6}\s+/, '').replace(/^>\s?/, ''), DESC_MAX);
+    }
+    return '';
+  }
+  function descriptionFrom(held) {
+    const markdown = String(held?.markdown || ''), heading = /^#[ \t]+[^\n]*(?:\n|$)/m.exec(markdown);
+    let body = heading ? markdown.slice(heading.index + heading[0].length) : '';
+    // Another rendered node's heading is not this root's note. Headings inside a node's own note remain useful.
+    if (held?.rows?.length > 1) {
+      const next = held.rows[1], lines = body.split('\n'), end = lines.findIndex(l => /^#{1,6}\s+/.test(l) && l.includes(next.name));
+      if (end >= 0) body = lines.slice(0, end).join('\n');
+    }
+    return descriptionLine(body);
+  }
+  // For a lens/parcel without one node or group name, its actual selection tells more than the word "Parcel".
+  function parcelName(value) {
+    if (typeof value === 'string') return value;
+    if (!value || typeof value !== 'object') return '';
+    if (value.tags) return 'Tags · ' + [].concat(value.tags).join(' · ') + (value.root ? ' · ' + value.root : '');
+    if (value.symbols) return 'Symbols · ' + [].concat(value.symbols).join(' · ') + (value.root ? ' · ' + value.root : '');
+    if (value.group_name) return value.group_name;
+    return JSON.stringify(value);
   }
   const str = (v, max = LINE_MAX) => typeof v === 'string' ? v.slice(0, max) : null;
   // A position from the page around (the sidebar's programPosition), reduced to what the cards show and bounded.
@@ -99,17 +137,15 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's history for one page context, in two layers. The inner history (its own localStorage key, at most 50 entries, the root kept): reroot (from outside View or its pickers: one entry, the root, whose widget looks by kind — a session's socket or a program root shows its program position from the page around, a plain handle its id and node name, a pick what was chosen), push (a handle tapped in the document: cuts the entries after the current one, never a duplicate of it), go/back/forward (re-render without dropping anything), rendered (names an entry from its reply) and sync (shown again, it takes up a history another View of the same key changed: the desktop's pane and its OpenCode-mode sheet). The outer history, Recent roots, through the store glimpse.js hands in (the pane server's /api/view/roots, shared by phone and desktop): every reroot is a visit (a root already listed gets its later entries back, ahead of the root shown), every change to the inner history is saved there (debounced, in order, flushed before a new root and on leaving the page), a card picked from the list adopts that root's whole inner history at its cursor; notes, removal and the limit. Paints the strip (row 1 the root widget, row 2 ‹ the current entry › with maximize at its right, row 3 the Recent roots drop-down, shown even with nothing on screen when the list has a root), the inner-history sheet, the Recent roots drop-down (cards with the root widget's words, a badge for how deep the digging went, where it stands, the note and its editor; the root on screen first; a filter) and the root's pop-up (cards per session, the tapped one first; a handle there reroots, a line elsewhere is shown in Programs or the sidebar; Show in conversation for a turn, with a note when that turn cannot be shown here).,
+  //   comment=Owns View's inner history and shared Recent roots: name first (512-character middle ellipsis), then the note's description and the retained conversation/pick/program source, in outer and inner cards and the fixed-height strip. Names/descriptions reuse render replies and picker metadata; old cards are enriched in bounded asynchronous cache-only batches through the pane store without touching notes or digging. Inner navigation, root pop-up (Show, program positions, Show in conversation), depth badges, notes, filtering, ordered saves and restored digging remain shared by desktop and phone.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null}) {
     const $ = id => doc.getElementById('g-' + id);
     const state = {entries: [], cursor: 0, n: 0, lookups: 0};
+    const pendingNames = new Set(), described = new Set();
     const storage = () => { try { return doc.defaultView?.localStorage || null; } catch (_) { return null; } };
     const el = (tag, cls, text) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = text; return n; };
     const root = () => state.entries[0] || null, current = () => state.entries[state.cursor] || null;
-    // Maximized (glimpse.js): the root widget is away, so row 2 names the root itself.
-    const maximized = () => doc.documentElement?.dataset?.viewMax === 'true';
-
     // ---- storage: bounded, validated on the way in; a failure only costs the history, never the page
     const wire = e => ({...e, lookup: e.lookup === 'pending' ? 'pending' : e.lookup || null});
     function save() {
@@ -123,10 +159,11 @@ const opcViewHistory = (() => {
     }
     function cleanEntry(e, first) {
       if (!e || typeof e !== 'object' || !Number.isSafeInteger(e.id)) return null;
+      const metadata = {name: middle(e.name || e.selection?.name, NAME_MAX) || null, description: str(e.description ?? e.selection?.description, DESC_MAX), metadataVersion: e.metadataVersion === 1 ? 1 : null};
       if (first && e.selection && typeof e.selection === 'object' && PICK[e.pick] && typeof e.selection.label === 'string')
-        return {id: e.id, root: true, kind: 'pick', pick: e.pick, selection: e.selection, label: str(e.selection.label, NAME_MAX), from: 'view'};
+        return {id: e.id, root: true, kind: 'pick', pick: e.pick, selection: e.selection, label: str(e.selection.label, NAME_MAX), from: 'view', ...metadata};
       if (typeof e.handle !== 'string' || !e.handle.trim() || e.handle.length > 200) return null;
-      const out = {id: e.id, handle: e.handle.slice(0, 200), how: HOW[e.how] ? e.how : 'node', name: str(e.name, NAME_MAX)};
+      const out = {id: e.id, handle: e.handle.slice(0, 200), how: HOW[e.how] ? e.how : 'node', ...metadata};
       if (!first) return out;
       const position = cleanPosition(e.position);
       const turn = cleanTurn(e.turn);
@@ -166,10 +203,12 @@ const opcViewHistory = (() => {
     function reroot(spec) {
       const origin = spec.origin || {};
       const entry = spec.selection
-        ? {id: ++state.n, root: true, kind: 'pick', pick: PICK[spec.pick] ? spec.pick : 'parcel', selection: clone(spec.selection), label: spec.selection.label, from: 'view'}
+        ? {id: ++state.n, root: true, kind: 'pick', pick: PICK[spec.pick] ? spec.pick : 'parcel', selection: clone(spec.selection), label: spec.selection.label, from: 'view',
+          name: middle(spec.selection.name, NAME_MAX) || null, description: descriptionLine(spec.selection.description), metadataVersion: spec.selection.metadataVersion === 1 ? 1 : null}
         : {id: ++state.n, root: true, kind: 'node', handle: String(spec.handle || '').trim(), how: HOW[spec.how] ? spec.how : 'node', name: null,
           from: str(origin.from, 20) || 'outside', where: str(origin.where, 40), active: str(origin.active, 120), position: null, lookup: null, turn: cleanTurn(origin.turn)};
       if (entry.turn) entry.kind = 'turn';
+      pendingNames.add(entry.id);
       void flushSave();  // the root leaving: its last change goes to Recent roots first
       state.entries = [entry]; state.cursor = 0; closeAll(); save(); paint();
       if (!entry.selection) lookup(entry, origin.position || null);
@@ -193,9 +232,21 @@ const opcViewHistory = (() => {
     }
     function rendered(id, held) {
       const entry = state.entries.find(e => e.id === id);
-      if (!entry || entry.selection) return;
-      const name = nameFrom(held);
-      if (name && name !== entry.name) { entry.name = name; save(); queueSave(); paint(); }
+      if (!entry) return;
+      pendingNames.delete(id);
+      const v = entry.selection?.value;
+      const concrete = !entry.selection || (v && typeof v === 'object' && ['node', 'subtree', 'dock'].some(k => v[k]));
+      // Group and estate render headings can be wrappers or a source-map ancestor, never their own real name.
+      const name = concrete ? nameFrom(held) : null;
+      if (name && (!entry.selection?.name || !entry.name)) entry.name = name;
+      const full = held?.request?.options?.headings_only === false && !held?.selection?.focus;
+      if (concrete && full) {
+        const description = descriptionFrom(held), bodyOnly = !entry.selection ? entry.how === 'node' : !!v?.node;
+        // Broad/chronological views can omit the root note. Never erase a picker's description with that omission.
+        if (description || bodyOnly) entry.description = description;
+        if (description || bodyOnly) entry.metadataVersion = 1;
+      }
+      save(); queueSave(); paint(); scheduleDescriptions();
     }
     function restore() {
       if (!load()) return null;
@@ -236,10 +287,13 @@ const opcViewHistory = (() => {
     // its restart), or a failure kept beside what is listed.
     function accept(reply, gen = null) {
       const data = reply?.data;
+      let enriched = false;
       if (data && data.schemaVersion === 1 && Array.isArray(data.roots)) {
         if (gen !== null && gen !== outer.gen) return false;  // a write answered since this read went out: its list is newer
         outer.gen++;
         outer.list = data.roots.map(cleanCard).filter(Boolean);
+        const fresh = outer.list.find(c => c.key === rootKey(root()))?.root;
+        if (fresh) enriched = mergeMetadata(root(), fresh);
         if (Array.isArray(data.limits) && data.limits.length && data.limits.every(Number.isSafeInteger)) outer.limits = data.limits;
         if (Number.isSafeInteger(data.limit)) outer.limit = data.limit;
         if (Number.isSafeInteger(data.notedMax)) outer.notedMax = data.notedMax;
@@ -251,8 +305,43 @@ const opcViewHistory = (() => {
         if (outer.status !== 'ready') outer.status = 'error';
         outer.error = String(data?.error || reply?.error || (reply?.status ? 'HTTP ' + reply.status : 'the pane server did not answer'));
       }
-      paintOuter();
+      if (enriched) { save(); paint(); } else paintOuter();
+      scheduleDescriptions();
       return true;
+    }
+    function mergeMetadata(target, fresh) {
+      if (!target || target.metadataVersion === 1 || fresh?.metadataVersion !== 1) return false;
+      if (fresh.name) target.name = middle(fresh.name, NAME_MAX);
+      target.description = str(fresh.description, DESC_MAX) || ''; target.metadataVersion = 1;
+      return true;
+    }
+    // Metadata is independent of the ordered visit/save chain: a slow daemon never holds up a View render or a note.
+    // A reply contributes metadata only, never its older order/cursor/notes. Failed/missing roots keep their old words.
+    // @beacon[
+    //   id=opc-pane@viewHistoryDescribe,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Backfills missing root metadata in independent batches of at most 12; waits for an already-started render to supply its own facts, merges only name/description/version, and attempts a missing root only once per page. Never queues behind or ahead of visits/saves, restores an old list, or renders a card.,
+    // ]
+    function scheduleDescriptions() {
+      if (!roots?.describe || outer.status !== 'ready' || outer.describing) return;
+      const candidates = () => cards().filter(c => outer.list.some(listed => listed.key === c.key) && c.root.metadataVersion !== 1 && !described.has(c.key) && !pendingNames.has(c.root.id)).slice(0, 12);
+      if (!candidates().length) return;
+      outer.describing = Promise.resolve().then(async () => {
+        for (;;) {
+          const batch = candidates();
+          if (!batch.length) break;
+          const keys = batch.map(c => c.key); keys.forEach(k => described.add(k));
+          let reply; try { reply = await roots.describe(keys); } catch (_) { continue; }
+          if (!reply?.ok || !Array.isArray(reply.data?.roots)) continue;
+          let changed = false;
+          for (const fresh of reply.data.roots) {
+            if (mergeMetadata(outer.list.find(c => c.key === fresh.key)?.root, fresh.root)) changed = true;
+            if (rootKey(root()) === fresh.key && mergeMetadata(root(), fresh.root)) changed = true;
+          }
+          if (changed) { save(); paint(); }
+        }
+      }).finally(() => { outer.describing = null; scheduleDescriptions(); });
     }
     async function readOuter() {
       if (!roots) return null;
@@ -358,30 +447,35 @@ const opcViewHistory = (() => {
     // ---- what the cards say
     // live: the root on screen, perhaps still looking itself up; a card in Recent roots says only what it knows.
     function rootText(entry, live = true) {
-      if (entry.selection) return {title: '⌂ ' + (PICK[entry.pick] || 'Spec'), sub: entry.label || ''};
+      const description = middle(entry.description || '', DESC_MAX);
+      if (entry.selection) return {title: middle(entry.name || entry.selection.name || entry.label?.replace(/^(Dock|Group|Estate|Parcel) · /, '') || parcelName(entry.selection.value)),
+        sub: description, source: middle('picked in View · ' + (PICK[entry.pick] || 'Spec') + ' · ' + (entry.label || '') + ' · ' + parcelName(entry.selection.value), 1024)};
       const h = shortHandle(entry.handle), pos = entry.position;
-      if (entry.turn) return {title: turnText(entry.turn), sub: h + (entry.name ? ' · ' + entry.name : live ? ' · rendering…' : '')};
+      let source = [HOW[entry.how] || 'Node', h, whereText(entry)].filter(Boolean).join(' · '), fallback = h;
+      if (entry.turn) source = turnText(entry.turn) + ' · ' + source;
       if (pos?.kind === 'program') {
         const p = pos.program || pos.cards[0]?.program || {};
-        return {title: '⌂ ' + h + ' · Program', sub: [p.title, (p.conductors || pos.total) + ' Conductor' + ((p.conductors || pos.total) === 1 ? '' : 's')].filter(Boolean).join(' · ')};
-      }
-      if (pos) {
+        fallback = p.title || h;
+        source += ' · Program · ' + [p.title, (p.conductors || pos.total) + ' Conductor' + ((p.conductors || pos.total) === 1 ? '' : 's')].filter(Boolean).join(' · ');
+      } else if (pos) {
         const card = pos.cards.find(c => c.active) || pos.cards[0], leaf = card.chain.at(-1);
-        return {title: '⌂ ' + h + ' · ' + leaf.role + (pos.total > 1 ? ' · ' + pos.total + ' sessions' : ''), sub: leaf.name || card.program?.title || ''};
+        fallback = leaf.name || card.program?.title || h;
+        source += ' · ' + leaf.role + (pos.total > 1 ? ' · ' + pos.total + ' sessions' : '') + (leaf.name ? ' · ' + leaf.name : '');
       }
-      return {title: '⌂ ' + h + (entry.how !== 'node' ? ' · ' + HOW[entry.how] : ''),
-        sub: entry.name || (!live ? '' : entry.lookup === 'pending' ? 'looking up its place in ' + revealPlace + '…' : 'rendering…')};
+      if (!entry.name && live && pendingNames.has(entry.id)) source += ' · rendering…';
+      return {title: middle(entry.name || fallback), sub: description, source: middle(source, 1024)};
     }
+    function innerText(entry) { return {title: middle(entry.name || shortHandle(entry.handle)), sub: middle(entry.description || '', DESC_MAX), source: (HOW[entry.how] || 'Node') + ' · ' + shortHandle(entry.handle) + ' · opened in View'}; }
     function entryText(entry, index) {
-      if (index === 0) { const t = rootText(entry); return t.title + ' · ' + t.sub; }
-      return (entry.how !== 'node' ? HOW[entry.how] + ' · ' : '') + (entry.name && entry.name.includes(entry.handle) ? entry.name : shortHandle(entry.handle) + (entry.name ? ' · ' + entry.name : ' · rendering…'));
+      const t = index === 0 ? rootText(entry) : innerText(entry);
+      return [t.title, t.sub, t.source].filter(Boolean).join(' · ');
     }
     function whereText(entry) {
       return {programs: 'tapped in ' + revealPlace, outside: 'tapped' + (entry.where ? ' in ' + entry.where : ''), pasted: 'pasted', position: 'opened from a position card', view: 'opened in View'}[entry.from] || 'opened';
     }
     // Where a root's digging stands: the entry it was left at, or (back at the root) the last one it reached.
     function digText(card) {
-      const name = e => (e.how !== 'node' ? HOW[e.how] + ' · ' : '') + (e.name && e.name.includes(e.handle) ? e.name : shortHandle(e.handle) + (e.name ? ' · ' + e.name : ''));
+      const name = e => middle(e.name || shortHandle(e.handle));
       if (card.cursor > 0 && card.at) return '↳ at ' + (card.cursor + 1) + '/' + card.count + ' · ' + name(card.at);
       if (card.count > 1 && card.last) return '↳ at the root · it went on to ' + name(card.last);
       return '';
@@ -397,13 +491,13 @@ const opcViewHistory = (() => {
       $('hist-row').hidden = !first; $('hist-nav').hidden = !first;
       if (!first) { closeInner(); return; }
       const t = rootText(first), card = $('root');
-      card.replaceChildren(el('span', 'g-hcard-title', t.title), el('span', 'g-hcard-sub', t.sub));
+      card.replaceChildren(el('span', 'g-hcard-title', t.title), el('span', 'g-hcard-sub', [t.sub, t.source].filter(Boolean).join(' · ')));
       card.dataset.kind = first.kind; card.setAttribute('aria-current', String(state.cursor === 0));
-      card.title = t.title + '\n' + t.sub + '\nTap: where this root sits, and Show';
+      card.title = [t.title, t.sub, t.source, 'Tap: where this root sits, and Show'].filter(Boolean).join('\n');
       $('hist-count').textContent = String(state.entries.length);
       const now = current();
       $('back').disabled = state.cursor === 0; $('fwd').disabled = state.cursor >= state.entries.length - 1;
-      const label = (state.cursor + 1) + '/' + state.entries.length + ' · ' + (state.cursor === 0 ? (maximized() ? t.title + ' · ' + t.sub : 'the root') : entryText(now, state.cursor));
+      const label = (state.cursor + 1) + '/' + state.entries.length + ' · ' + entryText(now, state.cursor);
       $('now').textContent = label; $('now').title = label + '\nTap: this root\'s whole inner history';
       if (!$('hist-sheet').hidden) paintSheet();
       if (!$('pos').hidden) paintPosition();
@@ -434,8 +528,10 @@ const opcViewHistory = (() => {
         const tag = index === 0 ? '⌂ root' : String(index + 1);
         const state2 = index === state.cursor ? ' · showing' : index > state.cursor ? ' · ahead' : '';
         b.append(el('span', 'g-hcard-n', tag + state2));
-        if (index === 0) { const t = rootText(entry); b.append(el('span', 'g-hcard-title', t.title), el('span', 'g-hcard-sub g-hcard-wrap', t.sub)); }
-        else b.append(el('span', 'g-hcard-sub g-hcard-wrap', entryText(entry, index)));
+        const t = index === 0 ? rootText(entry) : innerText(entry);
+        b.append(el('span', 'g-hcard-title', t.title));
+        if (t.sub) b.append(el('span', 'g-hcard-sub', t.sub));
+        b.append(el('span', 'g-hcard-source', t.source));
         if (index === state.cursor) b.setAttribute('aria-current', 'true');
         if (index > state.cursor) b.dataset.ahead = 'true';
         list.append(b);
@@ -469,6 +565,7 @@ const opcViewHistory = (() => {
       head.append(el('span', 'g-hcard-title', t.title), depthBadge(card.count));
       box.append(head);
       if (t.sub) box.append(el('span', 'g-hcard-sub', t.sub));
+      if (t.source) box.append(el('span', 'g-hcard-source', t.source));
       const dig = digText(card); if (dig) box.append(el('span', 'g-rcard-at', dig));
       const editing = outer.editing?.key === card.key;
       if (editing) box.append(noteEditor());
@@ -487,7 +584,7 @@ const opcViewHistory = (() => {
       box.append(foot);
       return box;
     }
-    const cardWords = c => { const t = rootText(c.root, false); return [t.title, t.sub, digText(c), c.note].join('\n').toLowerCase(); };
+    const cardWords = c => { const t = rootText(c.root, false); return [c.root.name, c.root.description, t.title, t.sub, t.source, digText(c), c.note].join('\n').toLowerCase(); };
     // force: rebuild the cards even while a note is being typed (only Save, Cancel or the filter do that); otherwise a
     // note in progress keeps its box, and only the head, status and limit change under the finger.
     function paintPanel(force = false) {
@@ -680,8 +777,9 @@ const opcViewHistory = (() => {
     }
     return {state, outer, reroot, push, go, back: () => go(state.cursor - 1), forward: () => go(state.cursor + 1), rendered, restore, sync, current, root, openRoot, openSheet, closeAll,
       inPosition: node => !!node?.closest?.('#g-pos'), positionSession: node => node?.closest?.('[data-pos-id]')?.dataset.posId || null, paint,
-      startOuter, readOuter, flushOuter: keepalive => flushSave(keepalive), openRoots, closeRoots, selectRoot: select, saveNote, startNote, cards, settled: () => outer.chain};
+      startOuter, readOuter, flushOuter: keepalive => flushSave(keepalive), openRoots, closeRoots, selectRoot: select, saveNote, startNote, cards, settled: () => outer.chain,
+      metadataSettled: () => outer.describing || Promise.resolve()};
   }
-  return Object.freeze({create, handleKey, shortHandle, rootKey, nameFrom, cleanPosition, whenText, depthOf, MAX_ENTRIES, NAME_MAX, STORE_MAX});
+  return Object.freeze({create, handleKey, shortHandle, rootKey, nameFrom, descriptionFrom, descriptionLine, middle, parcelName, cleanPosition, whenText, depthOf, MAX_ENTRIES, NAME_MAX, TITLE_MAX, DESC_MAX, STORE_MAX});
 })();
 globalThis.opcViewHistory = opcViewHistory;

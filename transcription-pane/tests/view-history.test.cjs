@@ -67,3 +67,25 @@ test('a card says how deep the digging went and when the root was last used',()=
   assert.match(H.whenText(at(20,9),now),/Oct|10/);
   assert.equal(H.whenText(null,now),'');
 });
+
+test('names have a long 512-character middle ellipsis, preserving both ends and whole emoji',()=>{
+  const text='FIRST '+ '😀'.repeat(600)+' LAST #tag',shown=H.middle(text);
+  assert.equal(Array.from(shown).length,512);
+  assert.ok(shown.startsWith('FIRST '));assert.ok(shown.endsWith(' LAST #tag'));
+  assert.equal(shown.split('…').length,2);assert.doesNotMatch(shown,/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  assert.equal(H.middle('  short  name  '),'short name');
+});
+
+test('description is the first meaningful note line, not provenance/fences/dividers or another rendered node',()=>{
+  assert.equal(H.descriptionLine('\n↩ moved from somewhere\n<!-- hidden -->\n---\n## A useful description\nLater'),'A useful description');
+  assert.equal(H.descriptionLine('<!--\nhidden\n-->\n> About this root'),'About this root');
+  const held={markdown:'# Root name\n\nRoot description\n\n## Child name\n\nChild description',rows:[{name:'Root name'},{name:'Child name'}]};
+  assert.equal(H.descriptionFrom(held),'Root description');
+  held.markdown='# Root name\n\n## Child name\n\nChild description';assert.equal(H.descriptionFrom(held),'');
+  const long=H.descriptionLine('START '+'x'.repeat(1000)+' END');assert.equal(long.length,320);assert.ok(long.endsWith(' END'));assert.ok(long.includes('…'));
+});
+
+test('other parcels offer their actual tags or symbols rather than the word Parcel',()=>{
+  assert.equal(H.parcelName({tags:['opc-pane','views'],root:'25a49a99'}),'Tags · opc-pane · views · 25a49a99');
+  assert.equal(H.parcelName({symbols:['render','paint'],root:'25a49a99'}),'Symbols · render · paint · 25a49a99');
+});

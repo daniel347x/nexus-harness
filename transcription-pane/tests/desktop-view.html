@@ -1,6 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>The desktop View pane — actual Manager App page (Claude and OpenCode mode), actual sidebar page, actual View page, inert transport</title>
 <style>body{margin:0}#pane{width:1400px;height:1000px;border:0;display:block}pre{white-space:pre-wrap}</style>
 <iframe id="pane" title="Actual pane markup, inert transport"></iframe><pre id="results">running…</pre>
+<script src="view-roots-fake.js"></script>
 <script>
 // The actual index.html (app.js) at 1400 px in Claude mode, its sessions frame holding the actual sessions.html
 // (sessions.js, handle-links.js) and, in that page's conversation column, the actual glimpse.html (view-history.js,
@@ -12,6 +13,7 @@
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait',n=900)=>{for(let i=0;i<n;i++){try{if(fn())return true;}catch(_){}await sleep(10);}throw new Error(what+' did not settle');};
   const fx=window.fx={requests:[],unknown:[],viewSrcs:[],viewStore:new Map(),renders:[],errors:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[]};
+  fx.roots=viewRootsFake();
   // ?shot=turn|view-open|popup|socket|reveal|sheet stops the run there, leaving that state on screen for a Chrome screenshot
   // (chrome --headless=new --window-size=1400,1000 --screenshot=… …/desktop-view.html?shot=turn).
   const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
@@ -101,7 +103,8 @@
       window.fetch=async(url,options={})=>{
         const u=new URL(String(url),top.location.href);
         if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
-        if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[]});
+         if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[]});
+         if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(options.method||'GET',options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
         if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const v=body.value||{},h=v.node||v.subtree||v.dock||'spec';
           const markdown='# '+h+' 📋 The node called '+h+'\\n\\nBody of '+h+' links [ap:LINKA1].\\n';
           return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-23T09:00:00Z',request:body});}
@@ -205,6 +208,7 @@
     press(hw,at(hd,rowOf(131).node,'[ap:TURN31]'));
     await until(()=>he('desktop-view-frame').contentWindow?.opcGlimpseView?.history()?.root()?.kind==='turn','the View page rooted at the turn');
     let gw=he('desktop-view-frame').contentWindow,gd=gw.document,g=id=>gd.getElementById('g-'+id),view=gw.opcGlimpseView,hist=view.history();
+    await until(()=>!view.state.busy,'the root name rendered');
     await until(()=>!view.state.busy&&hist.root().name,'the first render');
     const src=fx.viewSrcs[0]?.[1]||'',turnQ=JSON.parse(new URLSearchParams(src.slice(src.indexOf('?'))).get('turn')||'null');
     check('the first handle loads View in the conversation column with the handle, where it came from and its turn (seq, uuid, kind, the session) in the URL',
@@ -221,7 +225,14 @@
     const clock=new Date((TIME+131*60)*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
     check('the View page knows it is the desktop\'s (data-view-embed="desktop", history key …:desktop) and its root is the turn: 💬 Manager-Session-185 · assistant · time',
       gd.documentElement.dataset.viewEmbed==='desktop'&&fx.viewStore.has('pane_view_history_v1:desktop')&&hist.state.entries.length===1&&
-      g('root').querySelector('.g-hcard-title').textContent==='💬 Manager-Session-185 · assistant · '+clock&&g('root').querySelector('.g-hcard-sub').textContent.startsWith('[ap:TURN31] · [ap:TURN31] 📋'));
+      g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:TURN31] 📋')&&g('root').querySelector('.g-hcard-sub').textContent.includes('💬 Manager-Session-185 · assistant · '+clock));
+    await hist.settled();hist.openRoots();await sleep(20);
+    const recent=g('roots-list').querySelector('.g-rcard'),rt=recent.querySelector('.g-hcard-title'),rd=recent.querySelector('.g-hcard-sub'),rs=recent.querySelector('.g-hcard-source');
+    check('desktop Recent roots: real node name first, its description smaller on the second line, Manager source and handle third',
+      rt.textContent.startsWith('[ap:TURN31] 📋')&&rd.textContent.startsWith('Body of [ap:TURN31]')&&rs.textContent.includes('💬 Manager-Session-185')&&rs.textContent.includes('[ap:TURN31]')&&
+      rt.getBoundingClientRect().top<rd.getBoundingClientRect().top&&rd.getBoundingClientRect().top<rs.getBoundingClientRect().top&&
+      parseFloat(gw.getComputedStyle(rd).fontSize)<parseFloat(gw.getComputedStyle(rt).fontSize));
+    hist.closeRoots();
     const bar=box(g('ctl-toggle')),strip=box(g('hist')),shown=()=>!g('ctl-body').hidden;
     check('the desktop layout: the history rows at the top, one thin Controls bar ('+Math.round(bar.height)+' px) under them, folded (a root from outside never opens it), then the document',
       !gd.querySelector('header,#g-cache,#g-catalog-status')&&!shown()&&strip.top<=12&&bar.height<=20&&bar.top>=strip.bottom&&bar.top-strip.bottom<=8&&
@@ -261,7 +272,7 @@
     press(hw,at(hd,think,'[ap:THINK1]'));
     await until(()=>hist.root()?.handle==='[ap:THINK1]'&&!view.state.busy,'the thinking root');
     check('a handle in thinking: a fresh root, the turn\'s kind thinking; the frame already loaded is told, not reloaded',hist.root().kind==='turn'&&hist.root().turn.kind==='thinking'&&
-      fx.viewSrcs.length===1&&he('history').dataset.pane==='view'&&g('root').querySelector('.g-hcard-title').textContent.includes(' · thinking · '));
+      fx.viewSrcs.length===1&&he('history').dataset.pane==='view'&&g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:THINK1] 📋')&&g('root').querySelector('.g-hcard-sub').textContent.includes(' · thinking · '));
     he('pane-conversation').click();think.open=false;he('pane-view').click();g('root').click();g('pos-turn').click();
     await until(()=>think.classList.contains('reveal-flash')||rowOf(135).node.classList.contains('reveal-flash'),'the thinking turn shown');
     check('Show in conversation for a thinking turn opens its thinking again and flashes the turn',think.open&&inside(box(rowOf(135).node),box(viewport))&&he('history').dataset.pane==='conversation');
@@ -273,7 +284,7 @@
     await until(()=>hist.root()?.handle==='[ap:SOCKQW]'&&hist.root().kind==='socket'&&!view.state.busy,'the socket root');
     check('a session row\'s socket in the sidebar: View comes forward, a Programs root with that session active (⌂ [ap:SOCKQW] · Quick worker); the conversation untouched',
       he('history').dataset.pane==='view'&&hist.root().from==='programs'&&hist.root().active===qw.executionId&&
-      g('root').querySelector('.g-hcard-title').textContent==='⌂ [ap:SOCKQW] · Quick worker'&&api.state.session?.executionId===t.executionId);
+      g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:SOCKQW] 📋')&&g('root').querySelector('.g-hcard-sub').textContent.includes('Quick worker')&&api.state.session?.executionId===t.executionId);
     g('root').click();await sleep(10);
     const leaf=g('pos-body').querySelector('.g-pos-leaf');
     check('its pop-up: the sidebar\'s tree pruned to the socket (Quick workers and helpers, one card, you came from here), "show it in the sidebar"',
@@ -314,7 +325,7 @@
     const clock137=new Date((TIME+137*60)*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
     check('a handle in the inspector holding a call roots View at that call\'s turn (remembered at Inspect, its row paged away): 💬 Manager-Session-185 · Bash call · time',
       he('history').dataset.pane==='view'&&hist.root().kind==='turn'&&hist.root().turn.seq===137&&hist.root().turn.kind==='tool'&&hist.root().turn.call==='toolu_137'&&
-      g('root').querySelector('.g-hcard-title').textContent==='💬 Manager-Session-185 · Bash call · '+clock137&&fx.viewSrcs.length===1);
+      g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:INSP02] 📋')&&g('root').querySelector('.g-hcard-sub').textContent.includes('💬 Manager-Session-185 · Bash call · '+clock137)&&fx.viewSrcs.length===1);
     const inspects=fx.requests.filter(u=>u.includes('/api/claude/inspect')).length;
     g('root').click();g('pos-turn').click();
     await until(()=>rowOf(137)?.calls[0]?.node.classList.contains('reveal-flash'),'the tool turn shown');

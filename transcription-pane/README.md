@@ -2284,15 +2284,29 @@ The **inner history**, browser-style:
 - **One list for the phone and the desktop**, on the pane server (`view_roots.py`, `GET|POST /api/view/roots`, the file
   `~/.local/state/opencode-companion/transcription-pane/view-roots.json`), most recently used first (shown, or dug into):
   the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); a root with a note stays past that (up to
-  100 more). Each change is one op (visit, open, save, note, remove, limit) answered with the list.
+  100 more). Each change is one op (visit, open, save, note, remove, limit, or metadata-only describe) answered with the list.
 - **Every fresh root is listed.** Opening a listed root again (a chat link, a pick) shows the root with its earlier digging
   back **ahead** of it (› walks it); a **card picked from the list** goes back to where that root stood (its whole inner
   history at its cursor). Each change to the inner history is saved there (after a pause, in order; before a new root and
   on leaving the page).
-- **A card** is the root widget's own words and colours, a badge for how many entries its inner history holds (brighter
-  from 5, brighter still from 10), *↳ at 3/7 · ‹the entry›* (or, back at the root, what the digging went on to), the note,
+- **A card** leads with the root's real node/Dock name, full slice-group name, or named estate's node name (other parcels
+  show the telling spec). Names keep up to **512 characters**, with an ellipsis in the middle. A smaller gray second line
+  gives the first meaningful line of its note, or the group's description (up to 320 characters, the same middle ellipsis).
+  The third line keeps the source: conversation/session/turn, pick kind, program position, handle. The badge still shows
+  how many entries its inner history holds (brighter from 5, brighter still from 10), then *↳ at 3/7 · ‹the entry›*
+  (or, back at the root, what the digging went on to), the note,
   when and on which device it was last used; the root on screen first. **📝 Note** edits the note in the card (Save,
-  Cancel; Ctrl/Cmd+Enter, Escape), **✕** takes a root off the list (never the node), **Filter** matches names and notes.
+  Cancel; Ctrl/Cmd+Enter, Escape), **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
+  sources and notes. Cards in the inner-history sheet use the same order and can wrap; strip rows stay their old height,
+  name first, with description/source secondary and the full displayed details on hover.
+- **Metadata costs:** reuse the render reply and picker catalog; no extra read when those already supply the facts.
+  Old entries are backfilled without opening them, in asynchronous batches of at most 12 (`op: describe`); the route reads
+  only the root from the daemon's in-memory cache (`node.scry`, depth 0, size_limit 1, allow_anchor_dock), or the slice-group
+  configuration (`slice_group.get`). No live Workflowy API read, whole-account sizing, subtree metrics or cache refresh.
+  GET stays store-only; metadata reads start within a five-second batch budget and do not block rendering or saves.
+  Successful metadata is persisted once; missing roots keep their existing text. Only name/description/version change:
+  notes, inner entries, cursors, counts, devices and use times stay intact. A guarded pane-server restart and page reload
+  activate this metadata route and the name-first cards on desktop and phone.
 - A pane server from before the list says *Recent roots need the pane server restarted once*; the inner history works as
   before. A conversation-turn root opened on the other device keeps its card; its *Show in conversation* says so when that
   page cannot show the turn.
@@ -2312,14 +2326,14 @@ applied while a document is shown.
 
 Strip and sheet cards are whole targets: handles inside them are not decorated (`[data-opc-no-handles]`).
 
-**The root widget** says what the root is, by kind:
-- **A session's socket** (from Programs, or found to be one): where it sits, `⌂ [ap:…] · Lead seat · 2 sessions`.
-- **A program's root:** `[ap:CORE]`, which every Conductor works on; the Conductor rows show it as `[ap:CORE]-NNN`.
-- **A plain handle:** its id (a UUID as its 8 hex) and the node's name.
-- **A pick:** what was chosen (Dock, Slice group, Parcel or Estate).
+**The root widget** names the root first, whatever route opened it. Its secondary line keeps the description then source:
+- **A session's socket** (from Programs, or found to be one): its handle, role, session count and session's name.
+- **A program's root:** `[ap:CORE]`, program title and Conductor count; the Conductor rows show `[ap:CORE]-NNN`.
+- **A plain handle:** its id (a UUID as its 8 hex) and whether it was tapped or pasted.
+- **A pick:** what was chosen (Dock, Slice group, Parcel or Estate), the pick label and handle/spec.
 - **A conversation turn** (a handle tapped in Chat, the Manager's or a read-only viewed session's, or in the desktop
   conversation): `💬 ‹the session's name› · assistant · 11:02` (or your message, thinking, a tool's input or output), the
-  handle and node name below. `turnAt` records it at tap time (`m.js` on the phone, `sessions.js` on the desktop): the
+  secondary, never in place of the node's name. `turnAt` records it at tap time (`m.js` on the phone, `sessions.js` on the desktop): the
   session, the row's position (`seq`) and UUID, the kind and, in a tool, input or output (the phone) or the call (a
   desktop tool bar). Its pop-up's **Show in conversation** (`opcShowTurn`) brings the conversation back on that session:
   - **phone** (`phoneShowTurn`): Chat on its Manager chip, or the viewed session reopened; a tool turn opens at the input

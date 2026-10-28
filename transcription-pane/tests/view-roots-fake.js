@@ -2,7 +2,7 @@
 // (visit, open, save, note, remove, limit), cards, order and replies, kept in memory (test_view_roots.py checks the real
 // store). handle(method, body) answers {status, body} as /api/view/roots would; log keeps every read and change.
 (function (global) {
-  function viewRootsFake({clock = null} = {}) {
+  function viewRootsFake({clock = null, metadata = null} = {}) {
     let tick = 1000;
     const now = clock || (() => ++tick);
     const db = {limit: 30, roots: []}, log = [];
@@ -19,18 +19,32 @@
     function handle(method, body) {
       log.push(method === 'GET' ? {op: 'read'} : copy(body));
       if (method === 'GET') return {status: 200, body: list()};
+      if (body.op === 'describe') {
+        for (const r of db.roots.filter(r => body.keys.includes(r.key))) {
+          if (r.entries[0].metadataVersion === 1) continue;
+          const fields = metadata?.(copy(r.entries[0]), r.key);
+          if (fields) Object.assign(r.entries[0], fields, {metadataVersion: 1});
+        }
+        return {status: 200, body: list()};
+      }
+      const keepMetadata = (before, after) => {
+        if (before?.metadataVersion === 1 && after.metadataVersion !== 1)
+          for (const k of ['name', 'description', 'metadataVersion']) if (k in before) after[k] = before[k];
+        return after;
+      };
       const t = now(), found = db.roots.find(r => r.key === body.key);
       let opened = null;
       if (body.op === 'visit') {
         opened = found || {key: body.key, entries: [], cursor: 0, note: '', created: t};
-        if (found) opened.entries[0] = copy(body.root); else { opened.entries = [copy(body.root)]; db.roots.push(opened); }
+        if (found) opened.entries[0] = keepMetadata(found.entries[0], copy(body.root)); else { opened.entries = [copy(body.root)]; db.roots.push(opened); }
         opened.visited = t; opened.device = body.device || opened.device;
       } else if (body.op === 'open') {
         if (!found) return {status: 404, body: {...list(), status: 'missing', error: 'that root is no longer in the list'}};
         found.visited = t; found.device = body.device || found.device; opened = found;
       } else if (body.op === 'save') {
         const r = found || (db.roots.push({key: body.key, note: '', created: t, visited: t}), db.roots.at(-1));
-        Object.assign(r, {entries: copy(body.entries), cursor: body.cursor, saved: t, device: body.device || r.device});
+        const entries = copy(body.entries); entries[0] = keepMetadata(r.entries?.[0], entries[0]);
+        Object.assign(r, {entries, cursor: body.cursor, saved: t, device: body.device || r.device});
       } else if (body.op === 'note') {
         if (!found) return {status: 404, body: {...list(), status: 'missing', error: 'that root is no longer in the list'}};
         found.note = String(body.note).trim();
