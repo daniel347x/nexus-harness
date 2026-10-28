@@ -203,6 +203,41 @@ def test_every_source_group_names_its_locus_on_failure(tmp_path):
     assert "core/src/session/projector.ts" in output
 
 
+def bypass_consumed_link(tmp_path, uid):
+    """The exact two retained F3 candidate alterations; producer/field names remain present."""
+    if uid == "UP-10":
+        return mutated_source(tmp_path, "core/src/session/model-request.ts",
+            "headers: Object.keys(modelHook.headers).length === 0 ? undefined : modelHook.headers",
+            "headers: Object.keys(modelHook.headers).length === 0 ? undefined : base.http?.headers")
+    return mutated_source(tmp_path, "ai/src/protocols/open-responses.ts",
+        "input: yield* lowerMessages(request, adapter),",
+        'input: yield* lowerMessages(LLMRequest.update(request, { messages: request.messages.filter('
+        '(message) => !(message.role === "system" && message.content.some((part) => part.type === "effort"))) }), adapter),')
+
+
+@pytest.mark.parametrize("uid,locus", [("UP-10", "core/src/session/model-request.ts"),
+                                       ("UP-12", "ai/src/protocols/open-responses.ts")])
+def test_consumed_link_bypasses_fail_the_named_source_group(tmp_path, uid, locus):
+    output = run_checker(bypass_consumed_link(tmp_path, uid)).stdout
+    assert row_marks(output)[uid] == "❌", output
+    assert failure_count(output) >= 1
+    assert locus in output and "dependency " in output and "failure meaning:" in output
+    assert "SOURCE" in output and "not candidate" in output
+
+
+@pytest.mark.parametrize("uid", ["UP-10", "UP-12"])
+def test_consumed_link_failure_reaches_existing_bash_exit4_and_override_policy(tmp_path, uid):
+    packages = install_preexisting_witnesses(bypass_consumed_link(tmp_path, uid))
+    home = fake_home(tmp_path, packages=packages)
+    for flags in [("--check",), ("--check", "--force")]:
+        result = run_upgrade(home, *flags, "2.0.24")
+        assert result.returncode == 4, result.stdout + result.stderr
+        assert row_marks(result.stdout)[uid] == "❌", result.stdout
+        assert "contract check(s) failed" in result.stdout
+        assert "failure meaning:" in result.stdout and "dependency " in result.stdout
+    assert not (home / "git.log").exists(), "complete candidate/source checks must not acquire or install anything"
+
+
 # ───────────────────────────── schema witnesses (UP-03/04/05/13) ─────────────────────────────
 
 def _drop_variant(doc):

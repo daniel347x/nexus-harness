@@ -16,7 +16,7 @@ export const HostedToolReplay = Schema.StructWithRest(
   Schema.Struct({
     type: Schema.String,
 
-// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 596–770 · upstream v2.0.24 e7a34f0 ──
+// ── excerpt · packages/ai/src/protocols/open-responses.ts lines 596–777 · upstream v2.0.24 e7a34f0 ──
   if (part.result.type !== "content") return ProviderShared.toolResultText(part)
   // Preserve the narrowed array element type when compiled through a consumer package.
   const content: ReadonlyArray<Content> = part.result.value
@@ -192,6 +192,13 @@ export const lowerConversation = Effect.fnUntraced(function* (
   request: LLMRequest,
   adapter: ProviderAdapter,
 ) {
+  const instructions = ProviderShared.joinText(request.system)
+  return {
+    model: request.model.id,
+    input: yield* lowerMessages(request, adapter),
+    ...(instructions ? { instructions } : {}),
+  }
+})
 
 // ── excerpt · packages/ai/src/protocols/open-responses.ts lines 779–810 · upstream v2.0.24 e7a34f0 ──
 export const lowerGeneration = (request: LLMRequest, options = OpenResponsesOptions.resolve(request)) => {

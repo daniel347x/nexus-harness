@@ -801,7 +801,14 @@ def check_up09(rep: Report, src: SourceTree) -> None:
 
 # ───────────────────────────── UP-10: plugin hook fields and request construction ─────────────────────────────
 
+# @beacon[
+#   id=opc@upgrade-hook-header-consumer,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=UP-10 SOURCE/schema guard follows model.request hook fields through the actual outgoing HttpOptions headers mapping, plus HTTP response hooks; disconnected header-name occurrences cannot satisfy the consumer link.,
+# ]
 def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
+    """Check consumed hook shapes and the actual hook-result → outgoing request headers mapping (SOURCE only)."""
     c = rep.check(
         "UP-10", "SCHEMA+SOURCE", "mutable model.request headers/baseURL, session.get, http request/response fields",
         "U plugin/src/promise/session.ts:63–87,137–175, public Session.Info, model-request.ts 286–305; companion "
@@ -849,11 +856,20 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
     ))
     src.need_window(c, "core/src/session/model-request.ts",
                     "const baseURL = base.model.route.endpoint.baseURL",
-                    "SessionProviderContext.provenance(model)", (
+                     "SessionProviderContext.provenance(model)", (
+        'const modelHook = yield* hooks.trigger("session", "model.request",',
         "modelHook.baseURL !== undefined",
         "modelHook.headers",
         "LLMRequest.update(base, {",
     ))
+    outgoing = src.need_block(c, "core/src/session/model-request.ts", "const request = LLMRequest.update(base, {", (
+        "http: new HttpOptions({",
+    ))
+    need_match(c, outgoing, "core/src/session/model-request.ts: SessionModelRequest.prepare outgoing request.http",
+               r"http:\s*new\s+HttpOptions\(\s*\{\s*\.\.\.base\.http\s*,\s*"
+               r"headers:\s*Object\.keys\(modelHook\.headers\)\.length\s*===\s*0\s*\?\s*undefined\s*:\s*"
+               r"modelHook\.headers\s*,?\s*\}",
+               "model.request hook-result headers must reach outgoing HTTP headers, not just the emptiness test")
     try:
         info = props(spec, spec.response_schema("/api/session/{sessionID}", "get")).get("data", {})
         need_props(c, spec, info, ("model", "metadata", "location"), "Session.Info")
@@ -908,9 +924,10 @@ def check_up11(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-effort-chain,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-12 SOURCE guard for the consumed core → AI support/filter/resolve → nested configuration_update → local proxy effort chain, including request-path use; a changed shape asks for review, never a runtime version ban or cache claim.,
+#   comment=UP-12 SOURCE guard follows core → support/filter/resolve → lowerConversation passing the request to lowerMessages → nested configuration_update → local proxy effort; producer tokens without this consumer do not pass; changes ask for review, not a runtime ban.,
 # ]
 def check_up12(rep: Report, src: SourceTree) -> None:
+    """Guard the consumed effort chain, including lowerConversation → lowerMessages before serialization."""
     c = rep.check(
         "UP-12", "SOURCE", "first-turn variant → Message.effort → resolve/apply → configuration_update → proxy fold",
         "U public switchModel; core runner to-llm-message; ai route/client, effort-updates, openai-responses, "
@@ -990,6 +1007,11 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         'last.type === "configuration_update"',
         "input.pop()",
     ))
+    lowering = src.need_block(c, "ai/src/protocols/open-responses.ts",
+                              "export const lowerConversation = Effect.fnUntraced", ())
+    need_match(c, lowering, "ai/src/protocols/open-responses.ts: lowerConversation input consumer",
+               r"input:\s*yield\*\s*lowerMessages\(\s*request\s*,\s*adapter\s*\)",
+               "lowerConversation must pass the request to lowerMessages so effort markers reach the checked serializer")
     src.need_block(c, "ai/src/protocols/open-responses.ts", "export const lowerGeneration = (", (
         "reasoning: { effort: options.reasoningEffort, summary: options.reasoningSummary }",
     ))
