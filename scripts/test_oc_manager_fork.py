@@ -105,7 +105,7 @@ class Script:
         self.pages, self.calls = [list(p) for p in pages], 0
 
     def __call__(self, sid, n=20):
-        assert (sid, n) == (ME, 200)
+        assert (sid, n) == (ME, 20)
         page = self.pages[min(self.calls, len(self.pages) - 1)]
         self.calls += 1
         return [dict(m) for m in page]
