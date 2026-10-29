@@ -327,7 +327,7 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 ### History page and API
 
 `sessions.html`/`sessions.js` are same-origin, no-store, shared by the
-embedded and standalone views. Browsing is read-only; stars only change the local pin store.
+embedded and standalone views. Browsing is read-only; stars, Keep, Clear and Undo change only the local pin store.
 **Sidebar:** opening reads the bounded **host summary** inventory, not native transcripts.
 The server's one universe keeps whole programs (both backends) and freestanding sessions with
 their children: live/waiting, starred, active within the view window, or an unsealed program
@@ -365,8 +365,28 @@ yellow stub at home in their newest-created position (starred programs do not ge
 boost there); an idle stub says **in Favorite programs**. Home paging still applies to positional
 stubs. Unstar returns the program to the ordinary home/Running now rule. Favorite programs remembers
 its fold and uses the same active-only and global fold controls as the other home sections; the
-role filter stays flattened and 📦 History stays unchanged. Activate with a desktop and `/m` page
-reload only, no server restart.
+role filter stays flattened and 📦 History stays unchanged.
+**Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
+forgettable**, grey for **Not yet judged**, and ordinary gold for **Running**. A program heading
+with a local card has **📇** beside ◉ ⊟ auto ★: one click opens its short **Purpose · Result · Owed**
+without switching the conversation or opening View or its history. Desktop uses a pop-over (Esc or
+click outside to close); phone Programs uses a full-screen sheet, restoring the normal layout on
+close only if the sheet maximized it. **📇 Cards** beside *active only* opens every favorite, tucked
+away ones included: Needs you as whole cards, Running with purpose only, the other two groups as
+one-line cards that expand on a tap. Desktop uses two or three columns; phone uses one.
+Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, never seal).
+**Clear all N forgettable** clears exactly the cores shown in that rendered group, even if a
+recommendation changes before the press arrives. **Undo** restores their original `pinned_at` and
+Keep marks without overwriting a deliberately re-starred entry; it remains available if the pop-up
+is closed. No confirmation, favorite cap or expiry.
+The pane reads `program-cards/CORE.json` beside `session-pins.json`, written by `oc.sh card`;
+`scripts/program_cards.py` supplies the one shared grouping rule over existing live/seal evidence.
+The sidebar's existing ten-second list cycle refreshes local cards only, including an open pop-up,
+without Workflowy reads or a redraw under a finger; the reading position stays put. Opening one
+card paints local text first, then re-checks only that card in Workflowy within about two seconds,
+failing soft to the visible local copy and its **from Workflowy** stamp. This heal uses the shared
+per-program lock and never replaces a newer local file with older Workflowy data. The pane never
+writes card text. Activate the API with the guarded pane-server restart, then reload desktop and `/m`.
 An old pane server's `view` 400 retries the legacy list; its pins 404 simply hides stars.
 **📦 History**, the selector's fourth entry, is the permanent log: every archived conversation (the daily sweep's
 archive, below), whole programs newest first, drawn by the same tree, rows and glances. Nothing reads the archive
@@ -824,9 +844,24 @@ handling; no cross-origin OPTIONS grant; no-store):
   display-only name store, never identity, Send or a process.
 - `GET /api/pins` — `{schemaVersion:1,pins:{key:{pinned_at:<epoch seconds>}}}` from the one
   `SessionPins` store (settings `pins_path`); a missing file means empty. `POST /api/pins` takes
-  exactly `{schemaVersion:1,key,pinned:<Boolean>}`, same-origin JSON under rename's origin rules,
+  exactly `{schemaVersion:1,key,pinned:<Boolean>}` or `{schemaVersion:1,key,mark:"keep"|null}`, same-origin JSON under rename's origin rules,
   and returns the same envelope. Keys are `program:CORE` or `session:claude:cc-UUID`, its
-  `/agent-ID` subagent, or `session:opencode:ses_…`. A malformed key is 400. No cap or expiry.
+  `/agent-ID` subagent, or `session:opencode:ses_…`. A malformed key is 400. Mark changes only an
+  existing star; a missing star is not created. No cap or expiry.
+- `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
+  `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
+  Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
+  `card_cores` names every available local card (starred or not), so only those headings show 📇.
+  `GET /api/program-cards?core=CORE` returns one `program`, including `starred`, even when not a
+  favorite. `&fresh=1` requests the bounded single-card heal and adds `fresh_status` (`checked`
+  or `unavailable`); failure keeps the last local card. Same `/m` origin policy, including
+  loopback callers without Origin; no CORS preflight.
+- `POST /api/program-cards/clear` — `{schemaVersion:1,group:"forgettable"}` or
+  `{schemaVersion:1,cores:[…]}` unstars through `SessionPins.remove_many`, never seals. Returns
+  `cleared:[{core,pinned_at,…original pin fields}]` and `pins`. The browser sends the exact
+  rendered `cores`, not the group selector. `POST /api/program-cards/restore` takes
+  `{schemaVersion:1,cleared:[…]}` and returns `restored` plus `pins`, restoring original fields
+  only where a star has not since been deliberately re-added. Both use the same-origin JSON policy.
 - `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
   control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
   same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a
@@ -2786,7 +2821,7 @@ cancels that Send. **Start** or sub-session **Send** closes its box immediately,
 a refused launch reopens the draft with the reason. A lost reply
 keeps watching the list for that launch.
 
-**Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only:
+**Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only for conversations:
 Running now, Favorite programs (the same program ★ and stub rules as the desktop), program → Conductors → workers → helpers, freestanding quick-worker trees, role
 filters, fold/expand, busy/waiting states, native-subagent expanders and glances (both backends).
 The sidebar loads only on the first tap and stays mounted when you return to **Chat**; switching
@@ -2794,8 +2829,11 @@ views never changes your Manager or draft. It reads `/api/claude/{sessions,subag
 and `/api/opencode/{programs,glance,turns}` routes, already covered by
 the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js` in sidebar-only
 mode, not a copied program renderer: no targeting, rename, launch or CodeNomad focus actions are
-wired there, and a conversation opens only in the phone's own Chat (**Read ›**, below). Only local
-display fold/filter choices change. On the phone a tap
+wired there, and a conversation opens only in the phone's own Chat (**Read ›**, below). Fold/filter
+choices stay local display preferences; ★, Keep, Clear and Undo write only the shared pin store
+through `/api/pins` and `/api/program-cards/{clear,restore}`. The coloured stars, 📇 single card and
+📇 Cards list work as on desktop (above), with thumb-sized Keep/Clear buttons and a sheet that
+covers the whole screen, not just the Programs frame. On the phone a tap
 anywhere on a row with sessions under it (a program-name row or any session row) opens or closes
 them; reopening restores each inner row's own saved open state. Rows are tap targets, not
 selectable text, and the desktop's hold-rows-under-the-pointer applies there to a mouse only (a
@@ -3102,6 +3140,19 @@ API transport, isolated Chrome profiles, never production 9911):
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
+
+`program-cards` and `phone-program-cards` load the actual shared sidebar and styles with inert
+card/pin APIs: the four star colours, card-only 📇, instant single paint then fresh heal, no
+View/conversation/history side effect, all 25 favorites, compact expansion, Keep/unkeep,
+exact-rendered-list Clear all, original-timestamp Undo (also after closing), failed writes,
+touch-lift targets, finger-held refreshes, reading anchors and glare. Run those two suites through
+the same runner; also check `phone-program-cards.html` in Playwright WebKit at 390×844 with touch,
+since Chrome for iOS uses WebKit. `?shot=sidebar|single|cards` stops either fixture at that view for
+headless screenshots. `phone-programs-max` also checks that the card hook lends the whole visual
+viewport and restores only its own maximize. `test_program_cards_routes.py` covers local groups,
+unknown liveness, bounded newer/older/failed/slow/lock-wait heals, atomic clear/restore and schema/
+origin cases; `test_universe_routes.py` adds marks, and `test_phone_remote.py` adds the card routes'
+Serve-policy cases. Run Python with the isolated HOME described below, never the real pin store.
 
 **New Manager / ↳ acceptance also needs the real pane.** The fixture suites substitute small catalogs;
 the desktop OpenCode fixture even places the frame's form in the editor document. Their green receipts
