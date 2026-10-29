@@ -78,7 +78,7 @@
       resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
-      cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
+      cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
@@ -835,7 +835,7 @@
     //   id=opc-pane@toggleStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Toggle one durable session/program/subagent star without a confirmation or cap; revisions keep overlapping writes/reads honest, the server's one SessionPins store owns persistence, and an older pane's 404 hides stars without hiding the list.,
+    //   comment=Toggle one durable session/program/subagent star without confirmation or cap; per-key queues/revisions keep overlapping reads and writes honest, and a post-action local card read cannot be lost behind a periodic read. The one SessionPins store owns persistence; an older pane's 404 hides stars without hiding the list.,
     // ]
     async function toggleStar(key) {
       const previous=state.stars[key],on=!Object.hasOwn(state.stars,key),revision=++state.starRevision;
@@ -854,12 +854,13 @@
           message('sessions-status','Star was not saved: '+e.message,true);}
       }
       if(state.starQueues.get(key)===write)state.starQueues.delete(key);
-      inventory();void loadProgramCards();
+      inventory();void loadProgramCards(true);
     }
     const CARD_GROUP_NAMES={needs_you:'Needs you',running:'Running',forgettable:'Finished and forgettable',unjudged:'Not yet judged'};
     // Every periodic card read is local-only; a fresh Workflowy read exists only in openProgramCards(core).
-    async function loadProgramCards() {
-      const cards=state.cards;if(cards.busy || cards.available===false)return;
+    async function loadProgramCards(afterWrite=false) {
+      const cards=state.cards;if(cards.available===false)return;
+      if(cards.busy){if(afterWrite)cards.again=true;return;}
       cards.busy=true;const revision=state.starRevision;
       try {
         const data=await json('/api/program-cards',{},Infinity);
@@ -875,7 +876,7 @@
         }
         paintProgramCards();inventory();
       } catch(e) {if(e.code===404)cards.available=false;/* retain every last usable card on failure */}
-      finally {cards.busy=false;}
+      finally {cards.busy=false;if(cards.again){cards.again=false;void loadProgramCards();}}
     }
     function cardButton(label,cls,action) {
       const button=element('button',label,cls);button.type='button';pressable(button,action);return button;
@@ -892,7 +893,7 @@
     //   id=opc-pane@openProgramCards,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Instant local Purpose/Result/Owed cards outside the rebuilding sidebar: one card or every favorite in the server's four groups, never View or a conversation switch. Desktop pop-over closes outside/Esc; phone asks /m for the whole-screen sheet. Only a single open starts a fail-soft fresh heal; the existing list cycle refreshes local text while touch/scroll anchors preserve reading.,
+    //   comment=Instant local Purpose/Result/Owed cards outside the rebuilding sidebar: one card or every favorite in the server's groups, never View or a conversation switch. Desktop closes outside/Esc; phone borrows the whole screen. Only a single open starts a fail-soft fresh heal; local list/post-action reads retain touch/scroll anchors, and Undo outlives the pop-up.,
     // ]
     function openProgramCards(core=null) {
       closeProgramCards();
@@ -919,7 +920,7 @@
             const fresh=await json('/api/program-cards?core='+encodeURIComponent(core)+'&fresh=1',{},Infinity);
             if(state.cards.popup!==popup)return;
             if(fresh.program)state.cards.byCore.set(core,fresh.program);paintProgramCards();
-          } catch(_) {/* local card and its Workflowy timestamp stay visible */}
+          } catch(error) {if(state.cards.popup===popup){popup.error=error.message;paintProgramCards();}/* local text and stamp stay visible */}
         })();
       } else if(!state.cards.data)void loadProgramCards();
     }
@@ -930,7 +931,7 @@
         clearTimeout(popup.timer);popup.timer=setTimeout(()=>paintProgramCards(),250);return;
       }
       const groups=popup.core?[{key:'single',programs:[cards.byCore.get(popup.core)].filter(Boolean)}]:cards.data?.groups || [];
-      const shown=JSON.stringify([groups,[...popup.expanded],[...cards.pending]]);
+      const shown=JSON.stringify([groups,[...popup.expanded],[...cards.pending],popup.error]);
       const body=overlay.querySelector('.program-cards-body'),top=overlay.querySelector('.program-cards-top');
       if(shown===popup.shown){const stamp=top.querySelector('.program-cards-asof');if(stamp)stamp.textContent='as of '+(clock(cards.data?.as_of) || 'now');return;}popup.shown=shown;
       const oldTop=body.scrollTop,edge=body.getBoundingClientRect().top;
@@ -961,7 +962,7 @@
           const head=element('div',undefined,'program-card-head');
           const name=cardButton((collapsed?'▸ ':'')+program.title,'program-card-name',()=>{if(popup.expanded.has(program.core))popup.expanded.delete(program.core);else popup.expanded.add(program.core);paintProgramCards(true);});
           name.setAttribute('aria-expanded',String(!collapsed));name.title=program.root;head.append(name);card.append(head);
-          card.append(element('div',CARD_GROUP_NAMES[program.group]+' · '+program.reason,'program-card-status'));
+          card.append(element('div',CARD_GROUP_NAMES[program.group]+' · '+program.reason+(program.starred===false?' · Not starred':''),'program-card-status'));
           const content=element('div',undefined,'program-card-content');
           const part=(label,value,caption)=>{const block=element('section',undefined,'program-card-part');block.append(element('h3',label));
             if(caption)block.append(element('div',caption,'program-card-stamp'));block.append(element('div',value,'program-card-text'));content.append(block);};
@@ -982,7 +983,7 @@
         }
         section.append(grid);fragment.append(section);
       }
-      if(!groups.some(g=>g.programs.length))fragment.append(element('p',cards.data?'No favorite programs':'Reading local cards…','program-cards-empty'));
+      if(!groups.some(g=>g.programs.length))fragment.append(element('p',popup.core?(popup.error?'Local card unavailable: '+popup.error:'Reading local card…'):cards.data?'No favorite programs':'Reading local cards…','program-cards-empty'));
       body.replaceChildren(fragment);body.scrollTop=oldTop;
       if(reading){const next=[...body.querySelectorAll('.program-card')].find(n=>n.dataset.core===reading.core);
         if(next)body.scrollTop+=next.getBoundingClientRect().top-body.getBoundingClientRect().top-reading.offset;}
@@ -1003,6 +1004,7 @@
       try {
         const data=await write;if(data?.schemaVersion!==1 || !data.pins)throw Error('invalid pins schema');
         for(const key of keys)if(state.starVersions.get(key)===revision){if(data.pins[key])state.stars[key]=data.pins[key];else delete state.stars[key];}
+        if(action==='keep' && !data.pins[keys[0]])notice('Not starred: Keep marks an existing favorite. Use ★ to star it.');
         if(action==='clear' && data.cleared?.length)cards.undo.push(data.cleared);
         if(action==='restore' && cards.undo.at(-1)===cleared)cards.undo.pop();
       } catch(e) {for(const key of keys)if(state.starVersions.get(key)===revision){if(previous.get(key))state.stars[key]=previous.get(key);else delete state.stars[key];}
@@ -1010,8 +1012,8 @@
       } finally {
         for(const key of keys)if(state.starQueues.get(key)===write)state.starQueues.delete(key);
         for(const core of cores)if(state.starVersions.get('program:'+core)===revision)cards.pending.delete(core);
-        cards.undoBusy=false;paintCardUndo();paintProgramCards(true);inventory();
-        await loadProgramCards();void list();void ocList();
+        if(action==='restore')cards.undoBusy=false;paintCardUndo();paintProgramCards(true);inventory();
+        await loadProgramCards(true);void list();void ocList();
       }
     }
     function paintCardUndo() {

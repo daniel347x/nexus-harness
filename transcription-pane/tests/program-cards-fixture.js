@@ -7,7 +7,7 @@
   const stop=name=>{if(shot!==name)return false;document.body.dataset.testPassed='true';output();return true;};
   try {
     const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
-    const fx=window.cardsFixture={calls:[],errors:[],pins:{},programs:[],rows:[],max:[],holdFresh:false,releaseFresh:null,failWrite:false,store:new Map()};
+    const fx=window.cardsFixture={calls:[],errors:[],pins:{},programs:[],rows:[],max:[],holdFresh:false,releaseFresh:null,holdList:false,releaseList:null,holdRestore:false,releaseRestore:null,failWrite:false,store:new Map()};
     window.opcProgramCards=on=>{fx.max.push(on);return on;};
     for(let i=1;i<=25;i++) {
       const core='CARD'+String(i).padStart(2,'0'),group=i<=3?'needs_you':i===4?'running':i<25?'forgettable':'unjudged';
@@ -43,10 +43,12 @@
             const p=fixture.programs.find(p=>p.core===u.searchParams.get('core'));p.purpose.text='Hand-edited purpose, healed locally';p.from_workflowy_at=Date.now()/1000;
           }
           data=fixture.snapshot(u.searchParams.get('core'));
+          if(!u.searchParams.has('core')&&fixture.holdList){fixture.holdList=false;await new Promise(resolve=>fixture.releaseList=resolve);}
         }else if(u.pathname==='/api/program-cards/clear'){
           const cleared=[];for(const core of args.cores){const key='program:'+core;if(fixture.pins[key]){cleared.push({core,...fixture.pins[key]});delete fixture.pins[key];}}
           data={schemaVersion:1,cleared,pins:fixture.pins};
         }else if(u.pathname==='/api/program-cards/restore'){
+          if(fixture.holdRestore)await new Promise(resolve=>fixture.releaseRestore=resolve);
           for(const entry of args.cleared){const {core,...pin}=entry;fixture.pins['program:'+core]??=pin;}data={schemaVersion:1,restored:args.cleared,pins:fixture.pins};
         }else if(u.pathname==='/api/pins'){
           if(args&&Object.hasOwn(args,'mark')){const p=fixture.programs.find(p=>'program:'+p.core===args.key);if(fixture.pins[args.key]){
@@ -112,9 +114,12 @@
     fx.programs[0].purpose.text+='\nA taller paragraph above the reader.\nAnother line.\nAnother line.';await api.loadProgramCards();
     check('refresh preserves the same reading anchor within WebKit whole-pixel slack',Math.abs(card(anchorCore).getBoundingClientRect().top-anchorTop)<=2);
     body().scrollTop=0;await sleep(250);
+    fx.holdList=true;const olderRead=api.loadProgramCards();await until(()=>fx.releaseList,'overlapping list read');
     press(action('CARD05','keep'));await until(()=>fx.pins['program:CARD05'].mark==='keep'&&!api.state.cards.pending.size,'Keep ACK');
+    fx.releaseList();await olderRead;
     await until(()=>card('CARD05').dataset.group==='needs_you','Keep group');
     check('Keep uses pins mark and displays the server regroup',action('CARD05','keep').getAttribute('aria-pressed')==='true'&&fx.calls.some(([u,m,b])=>u==='/api/pins'&&m==='POST'&&b.mark==='keep'));
+    check('a stale in-flight list cannot swallow the post-action local refresh',card('CARD05').dataset.group==='needs_you');
     press(action('CARD05','keep'));await until(()=>!fx.pins['program:CARD05'].mark&&!api.state.cards.pending.size,'unkeep ACK');await until(()=>card('CARD05').dataset.group==='forgettable','unkeep group');
     check('Keep again removes only the mark',fx.pins['program:CARD05'].pinned_at===now-995);
     const originals=JSON.parse(JSON.stringify(fx.pins)),saw=fx.snapshot().groups.find(g=>g.key==='forgettable').programs.map(p=>p.core),clearAll=d.querySelector('.program-cards-clear-all');
@@ -123,10 +128,16 @@
     press(clearAll);await until(()=>api.state.cards.undo.length&&!api.state.cards.pending.size,'Clear all ACK');
     const posted=fx.calls.filter(([u,m])=>u==='/api/program-cards/clear'&&m==='POST').at(-1)[2];
     check('Clear all N sends exactly the rendered cores, never a re-evaluated group',JSON.stringify(posted.cores)===JSON.stringify(saw)&&!Object.hasOwn(posted,'group')&&saw.every(c=>!fx.pins['program:'+c])&&!!fx.pins['program:EXTRA1']);
-    press(d.querySelector('.program-card-undo-button'));await until(()=>!api.state.cards.undo.length&&!api.state.cards.pending.size,'Undo ACK');
+    fx.holdRestore=true;press(d.querySelector('.program-card-undo-button'));await until(()=>fx.releaseRestore,'restore in flight');
+    press(action('CARD01','keep'));await until(()=>fx.pins['program:CARD01'].mark==='keep'&&!api.state.cards.pending.has('CARD01'),'another Keep while Undo waits');
+    check('another completed action never re-enables an in-flight Undo',api.state.cards.undoBusy&&d.querySelector('.program-card-undo-button').disabled);
+    fx.holdRestore=false;fx.releaseRestore();await until(()=>!api.state.cards.undo.length&&!api.state.cards.pending.size,'Undo ACK');
     check('Undo restores every original pinned_at',saw.every(c=>JSON.stringify(fx.pins['program:'+c])===JSON.stringify(originals['program:'+c])));
     await until(()=>card('CARD01'),'card after undo');press(action('CARD01','clear'));await until(()=>api.state.cards.undo.length&&!api.state.cards.pending.size,'single Clear ACK');
     check('each card has Clear, which only unstars',!fx.pins['program:CARD01']&&fx.programs.some(p=>p.core==='CARD01'));
+    api.openProgramCards('CARD01');await until(()=>api.state.cards.byCore.get('CARD01')?.starred===false,'unstarred single card');
+    press(action('CARD01','keep'));await until(()=>!api.state.cards.pending.size,'unstarred Keep');
+    check('an unstarred card stays readable and Keep never invents a star',!fx.pins['program:CARD01']&&card('CARD01').textContent.includes('Not starred'));
     api.closeProgramCards();check('Undo survives closing the popup',!!d.querySelector('.program-card-undo-button'));
     press(d.querySelector('.program-card-undo-button'));await until(()=>!!fx.pins['program:CARD01']&&!api.state.cards.pending.size,'closed-popup Undo');
     api.openProgramCards('CARD01');await sleep(20);fx.failWrite=true;press(action('CARD01','keep'));await until(()=>!api.state.cards.pending.size,'failed Keep');
