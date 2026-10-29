@@ -2921,7 +2921,10 @@ test('expand-all: a program opens every mixed-backend descendant and quiet bar, 
 test('expand-all: more than a thousand foldable sessions still all open; the existing saved-preference bound does not truncate the click',async()=>{
   const count=1025,core='EXPBIG',storage=memoryStorage(),cs=Array.from({length:count},(_,i)=>cond(10000+i,core,i+1,quietLive));
   const children=cs.map((c,i)=>ocRow('big'+i,{program:core,kind:'helper',parentSeat:c.executionId,title:'deep child '+i}));
-  const f=fixture(sessionsOf(...cs),{storage,opencode:()=>ocEnv(children)});await f.api.list();await f.api.ocList();
+  const f=fixture(url=>{if(!url.startsWith('/api/claude/sessions'))return;
+    const offset=Number(new URLSearchParams(url.split('?')[1]).get('cursor') || 0),more=offset+64<cs.length;
+    return env({sessions:cs.slice(offset,offset+64),status:'complete',hasMore:more,...(more?{nextCursor:String(offset+64)}:{})});
+  },{storage,opencode:()=>ocEnv(children)});await f.api.list();await f.api.ocList();
   find(programOf(f,core),'program-head')[0].onclick();assert.equal(find(programOf(f,core),'session-item').length,0);
   find(programOf(f,core),'program-expand')[0].onclick();
   assert.equal(find(programOf(f,core),'session-item').length,count*2,'every row, including those after old remembered-key and DOM page sizes: '+JSON.stringify({oc:f.api.state.oc.rows.length,status:f.api.state.oc.status,error:f.api.state.oc.error,members:f.api.state.tree.programs.find(p=>p.core===core).members.length,folds:f.api.state.foldOpen.size,first:find(programOf(f,core),'name-text').slice(0,5).map(n=>n.textContent)}));
