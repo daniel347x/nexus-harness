@@ -332,7 +332,8 @@ class PhoneRemoteTests(unittest.TestCase):
                                 'reset_credits': [{'expires_at': 1792700640.0, 'granted_at': 1790108640.0, 'title': 'Rate limit reset'}]}}
 
         # Synchronous start: the readings are in place before the response is written. Never the real tool.
-        self.httpd.usage_readings = server.UsageReadings(run=claude, run_chatgpt=chatgpt, start=lambda work: work())
+        self.httpd.usage_readings = server.UsageReadings(run=claude, run_chatgpt=chatgpt, start=lambda work: work(),
+            account_reader=lambda: {'identity': 'fixture-login', 'epoch': 1})
         route = '/api/usage'
         self.assertEqual(self.request(route, self.headers())[0], 403)
         self.assertEqual(runs, [])
@@ -435,7 +436,8 @@ class PhoneRemoteTests(unittest.TestCase):
         now, started, claude_results, gpt_results = [1000.0], [], [], []
         readings = server.UsageReadings(run=lambda: claude_results.pop(0)() if callable(claude_results[0]) else claude_results.pop(0),
                                         run_chatgpt=lambda: gpt_results.pop(0),
-                                        clock=lambda: now[0], start=started.append)
+                                        clock=lambda: now[0], start=started.append,
+                                        account_reader=lambda: {'identity': 'fixture-login', 'epoch': 1})
         claude_good = {'ok': True, 'windows': []}
         gpt_stale = {'ok': False, 'stale': True, 'age_seconds': 600}
         first = readings.snapshot()
