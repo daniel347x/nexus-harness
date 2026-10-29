@@ -93,7 +93,7 @@
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false, foldRoots:new Map(), auto:new Set(storedList(PROGRAM_AUTO)), autoSeen:new Map(),
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:sidebarOnly && storedOpen(PINNED_OPEN), pinnedFold:null,
-      listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
+      listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listPress:false, listPressAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     // @beacon[
     //   id=opc-pane@paintHostLoad,
@@ -2580,13 +2580,15 @@
       if(!node || !scroller?.getBoundingClientRect)return null;
       return {key:node.dataset.anchor,group:node.closest('.session-group')?.dataset.group,y:node.getBoundingClientRect().top-scroller.getBoundingClientRect().top};
     }
-    // A finger on the list, or a scroll still moving (a flick's momentum), holds background redraws back, but never
-    // for long: a lost touch end must not freeze the list. A touch with no movement for LIST_HOLD_MS counts as lifted,
-    // and a redraw held for LIST_HOLD_MS goes ahead whatever the flags say.
+    // A finger or a held mouse button on the list, or a scroll still moving (a flick's momentum), holds background
+    // redraws back, but never for long: a lost touch end or mouse release must not freeze the list. A touch or press
+    // with no movement for LIST_HOLD_MS counts as lifted, and a redraw held for LIST_HOLD_MS goes ahead whatever the
+    // flags say. A mouse press is held too: a redraw between button-down and button-up replaces the row under the
+    // pointer, and the browser delivers no click to it (the press would do nothing).
     function listBusy() {
       const now=Date.now();
       if(state.listHeldAt && now-state.listHeldAt>=LIST_HOLD_MS)return false;
-      return (state.listTouch && now-state.listTouchAt<LIST_HOLD_MS) || now-state.listScrolledAt<LIST_SETTLE_MS;
+      return ((state.listTouch && now-state.listTouchAt<LIST_HOLD_MS) || (state.listPress && now-state.listPressAt<LIST_HOLD_MS)) || now-state.listScrolledAt<LIST_SETTLE_MS;
     }
     function settleList() {
       if(state.listSettle)return;
@@ -5118,6 +5120,13 @@
         },{passive:true});
         const touched=()=>{state.listTouch=true;state.listTouchAt=Date.now();};
         scroller.addEventListener('touchstart',touched,{passive:true});scroller.addEventListener('touchmove',touched,{passive:true});
+        // A mouse press is held exactly like a finger: a redraw between button-down and button-up replaces the row
+        // under the pointer, and the browser then delivers no click to it. The release is heard on the whole document
+        // (capture) so a release outside the list still lifts the hold, and it only schedules the held redraw
+        // (settleList), never runs it: the click must land first. A lost release falls to the LIST_HOLD_MS cap.
+        const pressed=event=>{if(event?.button!==0)return;state.listPress=true;state.listPressAt=Date.now();};
+        scroller.addEventListener('mousedown',pressed,{passive:true});
+        scroller.addEventListener('pointerdown',event=>{if(event?.pointerType==='mouse')pressed(event);},{passive:true});
         // The touch's end is heard on the whole document (capture), not only on the list: it may end outside the list,
         // or on a node a redraw replaced (its events never reach the list again). A hidden or left page lifts it too.
         const lift=event=>{
@@ -5126,8 +5135,13 @@
           if(!state.listTouch){state.listScrolledAt=Date.now();if(state.inventoryDirty)settleList();}
         };
         for(const type of ['touchend','touchcancel'])doc.addEventListener?.(type,lift,{capture:true,passive:true});
-        doc.addEventListener?.('visibilitychange',()=>{if(doc.hidden)lift();});
-        for(const type of ['pagehide','blur'])view?.addEventListener?.(type,()=>lift());
+        const released=()=>{
+          if(!state.listPress)return;
+          state.listPress=false;state.listScrolledAt=Date.now();if(state.inventoryDirty)settleList();
+        };
+        for(const type of ['mouseup','pointerup','pointercancel'])doc.addEventListener?.(type,released,{capture:true,passive:true});
+        doc.addEventListener?.('visibilitychange',()=>{if(doc.hidden){lift();released();}});
+        for(const type of ['pagehide','blur'])view?.addEventListener?.(type,()=>{lift();released();});
         if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{restoreList(state.listAnchor);rememberList();});
           for(const child of scroller.children || [])observer.observe(child);
           // A new list width (a resize, the sidebar dragged, a hidden page shown) fits the rows' telemetry again (teleFit);

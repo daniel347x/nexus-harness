@@ -1,0 +1,154 @@
+<!doctype html><meta charset="utf-8"><title>Desktop sidebar: a real mouse press survives a background redraw · actual markup, inert reads</title>
+<style>html,body{margin:0;background:#0b0d12}iframe{display:block;width:1200px;height:900px;border:0}
+pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="desktop" title="Actual desktop sidebar"></iframe><pre id="results">running…</pre>
+<script>
+// Dan: a sidebar click sometimes does nothing. A background inventory() between mouse button-down and button-up
+// replaces the row under the pointer; the browser then dispatches no click at all (proven with real CDP input), so
+// the pressed row/head/action never acts. This loads the actual shared sidebar and drives REAL mouse presses through
+// run_sidebar_click_browser.cjs: a press is held, a background inventory() runs, then the release. The click must
+// reach the pressed node before the deferred redraw, a release outside the list must still lift the hold and settle
+// it, and keyboard activation must be unaffected. All reads are inert; no real pane or transport.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);},record=(name,ok)=>{checks.push({name,passed:!!ok});};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  try {
+    const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
+    const [desktop,css,js,order]=await Promise.all(['sessions.html','sessions.css','sessions.js','manager-order.js'].map(read));
+    const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
+    const errors=[],calls=[];window.clickFixture={errors,calls};
+    const mock=`
+      const fixture=parent.clickFixture;addEventListener('error',e=>fixture.errors.push(e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
+      window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
+      Object.defineProperty(window,'localStorage',{value:{getItem:()=>null,setItem(){}}});
+      try{Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:()=>Promise.resolve()}});}catch(_){}
+      const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000',now=Date.now()/1000,pad=n=>String(n).padStart(3,'0');
+      const conductor=n=>({uuid:U(n),executionId:'cc-'+U(n),sessionRef:'ref'+n,generation:1,source:'host',role:'conductor',displayRole:'conductor',roleSource:'host',
+        title:'[ap:CLICK9]-'+pad(n)+' · 🖱 Click check',cwd:'/home/dan',createdAt:now-400+n*60,lifecycle:n===2?'live':'ended',state:n===2?'ready':'exited',
+        capabilities:{nativeInput:false},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:false,background_tasks:{}},
+        lineage:{program:'CLICK9',kind:'conductor',conductorN:n,quickProgram:true,managerSession:'231',title:'[ap:CLICK9]-'+pad(n)+' · 🖱 Click check'}});
+      const worker={id:'ses_clkw01abcdef',program:'CLICK9',kind:'seat',quick:true,conductorN:2,conductorId:'cc-'+U(2),managerSession:'231',
+        title:'[ap:CLICK9]-002 ▸ ⚡ quick worker · [ap:CLKW01] · click worker',agent:'quick-sol61-fast-xhigh',model:'openai/gpt-6.1-sol-fast#xhigh',
+        cost:0.01,outcome:'succeeded',createdAt:now-100,busy:true};
+      const conductors=[conductor(1),conductor(2)];
+      window.rows={conductors,oc:[worker],claude:conductors};
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      window.fetch=async(url,opts={})=>{fixture.calls.push([String(url),opts.method||'GET']);if(opts.method&&opts.method!=='GET')throw Error('read-only fixture');
+        const u=new URL(url,'http://fixture');let d;
+        if(u.pathname==='/api/claude/sessions')d=env({sessions:rows.claude,hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/opencode/programs')d={schemaVersion:1,backend:'opencode',status:'complete',sessions:rows.oc,observedAt:now};
+        else if(u.pathname==='/api/claude/turns')d=env({turnFacts:null});
+        else d={schemaVersion:1,status:'unavailable',backend:'opencode',error:'not needed',sessions:[]};
+        return new Response(JSON.stringify(d));};`;
+    const frame=document.getElementById('desktop'),ready=new Promise(r=>frame.onload=r);
+    frame.srcdoc=desktop.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
+      .replace('</head>',()=>'<style>'+css+'</style></head>')
+      .replace('</body>',()=>[mock,core,order,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+        'window.api=opcClaudeHistory.create(document);api.state.inventory=rows.claude;api.state.inventoryAt=Date.now();api.state.oc={rows:rows.oc,status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    await ready;await sleep(60);
+    const w=frame.contentWindow,d=frame.contentDocument,api=w.api,fr=()=>frame.getBoundingClientRect();
+    const center=n=>{const r=n.getBoundingClientRect(),f=fr();return {x:Math.round(f.left+r.left+r.width/2),y:Math.round(f.top+r.top+r.height/2)};};
+    let nonce=0;
+    const mouse=async(action,pt)=>{const token='m'+(++nonce);window.mouseRequest={action,x:Math.round(pt.x),y:Math.round(pt.y),token};
+      for(let i=0;i<400&&window.mouseApplied!==token;i++)await sleep(20);if(window.mouseApplied!==token)throw Error('the mouse driver did not '+action);};
+    const settle=async()=>{api.inventory(true);await sleep(80);};
+    const ensureOpen=async()=>{for(let i=0;i<4&&headNow()?.getAttribute('aria-expanded')!=='true';i++){headNow()?.click();await sleep(80);}await settle();};
+    const program=()=>d.querySelector('#sessions-list .program'),headNow=()=>program()?.querySelector('.program-head');
+    const rowOf=text=>[...d.querySelectorAll('#sessions-list .session-item')].find(n=>n.querySelector('.name-text')?.textContent.includes(text));
+    const clickLog=[];d.addEventListener('click',event=>{const marked=event.target.closest?.('.program-head,.session-open,.session-glance-chip');
+      clickLog.push({mark:marked?.__pressMark || null,anchor:marked?.dataset?.anchor || null,target:String(event.target.className || event.target.tagName)});},true);
+    if(!program() || !headNow() || !rowOf('-002'))
+      throw Error('setup: the program, its header or its Conductor row did not draw: '+d.getElementById('sessions-list').textContent.slice(0,300)+
+        ' · tree='+JSON.stringify([api.state.tree?.programs?.map(p=>p.key),api.state.tree?.byId?.size])+
+        ' · inventory='+JSON.stringify(api.state.inventory.map(r=>[r.source,r.executionId,r.lineage?.program])));
+    check('the actual sidebar drew the program header and its newest Conductor open, with its worker under it',
+      headNow().getAttribute('aria-expanded')==='true' && rowOf('-002').querySelector('.session-open').getAttribute('aria-expanded')==='true' && !!rowOf('-002').querySelector('.session-copy'));
+
+    // 1 · A header click while a background inventory() runs between button-down and button-up.
+    let head=headNow(),before=head.getAttribute('aria-expanded');head.__pressMark='header';
+    const hp=center(head.querySelector('.name-text'));
+    await mouse('move',hp);await mouse('press',hp);clickLog.length=0;
+    record('a real mouse press on the header sets the list hold',api.state.listPress===true);
+    api.inventory();   // exactly what a background refresh/activity poll calls during a press
+    record('a background inventory during the press did not rebuild the header under the button',head.isConnected && headNow()===head);
+    await mouse('release',hp);await sleep(80);
+    record('the header click was delivered to the pressed node, before the deferred redraw',clickLog.some(e=>e.mark==='header'));
+    record('the header click acted: the program toggled ['+before+' → '+headNow()?.getAttribute('aria-expanded')+']',headNow()?.getAttribute('aria-expanded')!==before);
+
+    // 2 · A session row click (the same gesture, on a row with children under it).
+    await ensureOpen();
+    let row=rowOf('-002'),open=row.querySelector('.session-open'),rowBefore=open.getAttribute('aria-expanded');open.__pressMark='row';
+    const rp=center(open);
+    await mouse('move',rp);await mouse('press',rp);clickLog.length=0;
+    record('a real mouse press on a session row sets the list hold',api.state.listPress===true);
+    api.inventory();
+    record('a background inventory during the press did not rebuild the row under the button',open.isConnected && rowOf('-002')===row);
+    await mouse('release',rp);await sleep(80);
+    record('the row click was delivered to the pressed node, before the deferred redraw',clickLog.some(e=>e.mark==='row'));
+    record('the row click acted: its children toggled ['+rowBefore+' → '+rowOf('-002')?.querySelector('.session-open')?.getAttribute('aria-expanded')+']',
+      rowOf('-002')?.querySelector('.session-open')?.getAttribute('aria-expanded')!==rowBefore);
+
+    // 3 · An action chip (💬) on the row: its state survives the redraw the click itself causes.
+    await ensureOpen();
+    const chip0=rowOf('-002').querySelector('.session-glance-chip');check('the row has its 💬 action',!!chip0);
+    chip0.__pressMark='action';const cp=center(chip0);
+    await mouse('move',cp);await mouse('press',cp);clickLog.length=0;
+    record('a real mouse press on an action chip sets the list hold',api.state.listPress===true);
+    api.inventory();
+    record('a background inventory during the press did not rebuild the action under the button',chip0.isConnected);
+    await mouse('release',cp);await sleep(120);
+    record('the action click was delivered to the pressed node, before the deferred redraw',clickLog.some(e=>e.mark==='action'));
+    record('the action click acted: the glance opened and stayed open through the redraw',
+      rowOf('-002')?.querySelector('.session-glance-chip')?.getAttribute('aria-expanded')==='true' && !!rowOf('-002')?.querySelector('.claude-glance'));
+
+    // 4 · A release outside the list still lifts the hold, and its deferred redraw lands after it.
+    await settle();
+    head=headNow();head.__pressMark='outside';
+    const op=center(head.querySelector('.name-text')),drawn=d.querySelector('#sessions-list .program');
+    await mouse('move',op);await mouse('press',op);api.inventory();
+    const heldOutside=head.isConnected;
+    await mouse('release',{x:Math.round(fr().left+1000),y:Math.round(fr().top+300)});
+    record('a release outside the list lifted the hold',api.state.listPress===false);
+    await sleep(420);
+    record('the redraw held by the press landed after the release outside the list',heldOutside && !drawn.isConnected);
+
+    // 5 · A cancelled pointer lifts it too.
+    await settle();
+    head=headNow();const kp=center(head.querySelector('.name-text'));
+    await mouse('move',kp);await mouse('press',kp);api.inventory();
+    d.dispatchEvent(new w.PointerEvent('pointercancel',{bubbles:true,pointerType:'mouse'}));
+    record('a pointercancel lifted the hold',api.state.listPress===false);
+    await mouse('release',kp);await sleep(80);
+
+    // 6 · A lost release is recovered by the page leaving (the existing LIST_HOLD_MS cap covers the rest).
+    await settle();
+    head=headNow();const bp=center(head.querySelector('.name-text'));
+    await mouse('move',bp);await mouse('press',bp);
+    record('a press with no release holds the list',api.state.listPress===true);
+    w.dispatchEvent(new w.Event('blur'));
+    record('a missing release is lifted by the page blur',api.state.listPress===false);
+    await mouse('release',bp);await sleep(80);
+
+    // 7 · Keyboard activation is unaffected, even while a mouse press is held.
+    await settle();
+    const holdPoint=center(headNow().querySelector('.name-text')),heldBefore=headNow().getAttribute('aria-expanded');
+    await mouse('move',holdPoint);await mouse('press',holdPoint);
+    let typed=headNow();typed.focus();typed.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+    await sleep(80);
+    record('Enter on a header still toggles it while a mouse press is held ['+heldBefore+' → '+headNow()?.getAttribute('aria-expanded')+']',
+      headNow()?.getAttribute('aria-expanded')!==heldBefore);
+    await mouse('release',holdPoint);await sleep(80);
+    await settle();
+    typed=headNow();const kbBefore=typed.getAttribute('aria-expanded');
+    typed.focus();typed.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await sleep(80);
+    record('Enter on a header still toggles it ['+kbBefore+' → '+headNow()?.getAttribute('aria-expanded')+']',headNow()?.getAttribute('aria-expanded')!==kbBefore);
+
+    record('every fixture read was a GET (no transport mutation)',calls.every(([,method])=>method==='GET'));
+    record('the actual scripts had no uncaught errors ['+errors.join('; ')+']',errors.length===0);
+  } catch(e) { checks.push({name:'exception: '+String(e.stack||e),passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

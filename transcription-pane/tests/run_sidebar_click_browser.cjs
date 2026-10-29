@@ -1,0 +1,55 @@
+// Windows Node + isolated Chrome CDP for a suite that needs REAL browser mouse input: a redraw between button-down
+// and button-up must be shown not to swallow the click (a scripted .click() would never model the browser's target
+// loss). The fixture asks with window.mouseRequest {action:'move'|'press'|'release', x, y, token} in page pixels;
+// this dispatches that real MouseEvent and sets window.mouseApplied=token. Called by run_browser_checks.py; all page
+// IO is the inert fixture server, never the production pane.
+const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
+const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=8400+Math.floor(Math.random()*500);
+const chrome=spawn(chromePath,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check',
+  '--user-data-dir='+profile,'--remote-debugging-port='+debug,'--window-size=1400,1000','about:blank'],{stdio:'ignore'});
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));let ws,seq=0;const pending=new Map();
+async function until(test){const end=Date.now()+30000;while(Date.now()<end){const value=await test();if(value)return value;await sleep(50);}throw Error('fixture observer timeout');}
+function call(method,params={}){return new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});}
+async function evaluate(expression){const r=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result?.value;}
+async function mouse({action,x,y}){
+  if(action==='move')return call('Input.dispatchMouseEvent',{type:'mouseMoved',x,y,button:'none',buttons:0});
+  if(action==='press')return call('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',buttons:1,clickCount:1});
+  if(action==='release')return call('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',buttons:0,clickCount:1});
+  throw Error('unknown mouse action '+action);
+}
+(async()=>{
+  let finished=false;
+  try{
+    const target=await until(async()=>{try{return (await (await fetch('http://127.0.0.1:'+debug+'/json')).json()).find(t=>t.type==='page');}catch{return null;}});
+    ws=new WebSocket(target.webSocketDebuggerUrl);await new Promise(r=>ws.addEventListener('open',r,{once:true}));
+    ws.addEventListener('message',e=>{const x=JSON.parse(e.data),p=pending.get(x.id);if(p){pending.delete(x.id);x.error?p.reject(Error(JSON.stringify(x.error))):p.resolve(x.result);}});
+    await call('Page.enable');await call('Runtime.enable');await call('Page.navigate',{url});
+    const deadline=Date.now()+90000;
+    while(Date.now()<deadline){
+      if(await evaluate('document.body?.dataset.testPassed')==='true')break;
+      if(await evaluate('document.body?.dataset.testPassed')==='false'&&await evaluate('(document.getElementById("results")?.textContent||"").length>2'))break;
+      const request=await evaluate('window.mouseRequest?JSON.stringify(window.mouseRequest):""');
+      if(request){
+        const {action,x,y,token}=JSON.parse(request);
+        await mouse({action,x,y});
+        await evaluate('window.mouseRequest=null;window.mouseApplied='+JSON.stringify(token));
+      }
+      await sleep(30);
+    }
+    const dom=await evaluate('document.documentElement.outerHTML'),checks=JSON.parse(await evaluate('document.getElementById("results")?.textContent||"{}"'));
+    fs.writeFileSync(path.join(receipt,suite+'.dom'),dom);
+    fs.writeFileSync(path.join(receipt,suite+'.json'),JSON.stringify(checks,null,2)+'\n');
+    console.log(JSON.stringify(checks));finished=true;
+    if(checks.failed!==0)process.exitCode=1;
+  }catch(e){
+    console.error(e.stack);
+    try{
+      fs.writeFileSync(path.join(receipt,suite+'.json'),(await evaluate('document.getElementById("results")?.textContent||"{}"'))+'\n');
+      fs.writeFileSync(path.join(receipt,suite+'.dom'),await evaluate('document.documentElement.outerHTML'));
+    }catch(_){}
+    process.exitCode=1;
+  }finally{
+    if(!finished)console.error('sidebar mouse driver did not see a finished fixture');
+    try{if(ws)await call('Browser.close');else chrome.kill();}catch{chrome.kill();}ws?.close();
+  }
+})();

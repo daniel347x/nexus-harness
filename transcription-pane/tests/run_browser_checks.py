@@ -25,9 +25,11 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
           'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'history', 'ribbon-sidebar', 'phone-programs-max',
-          'pane-toggles', 'sidebar-folds', 'sidebar-pinned', 'program-cards', 'phone-program-cards')
+          'pane-toggles', 'sidebar-folds', 'sidebar-pinned', 'sidebar-click-press', 'program-cards', 'phone-program-cards')
 # Suites that need a real-time / trusted-event browser run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 CDP_SUITES = ('phone-caret', 'desktop-toast')
+# Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw).
+CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs'}
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-thinking', 'phone-programs-max')
 
@@ -133,9 +135,9 @@ def main():
                     print(json.dumps(results[-1]), flush=True)
                     (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
                     continue
-                if suite == 'message-markdown' and args.real_time_markdown or suite in CDP_SUITES:
+                if suite in CDP_DRIVERS or suite == 'message-markdown' and args.real_time_markdown or suite in CDP_SUITES:
                     windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
-                    driver = 'run_tap_browser.cjs' if suite in CDP_SUITES else 'run_markdown_browser.cjs'
+                    driver = CDP_DRIVERS.get(suite) or ('run_tap_browser.cjs' if suite in CDP_SUITES else 'run_markdown_browser.cjs')
                     process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
                         windows(repo / 'transcription-pane/tests' / driver),
                         f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
