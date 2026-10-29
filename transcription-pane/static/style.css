@@ -163,8 +163,10 @@ dialog pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monos
 body.claude-mode { --claude-small: 11.5px; }
 body.claude-mode #pane-layout { display: grid; grid-template-columns: var(--main-split, 40%) 8px minmax(0, 1fr); gap: 0 4px; flex: 1; min-height: 0; }
 body.claude-mode #pane-editor { display: flex; flex-direction: row; min-width: 0; min-height: 0; }
-body.claude-mode #editor-main { display: flex; flex-direction: column; gap: 6px; flex: 1 1 0; min-width: 0; min-height: 0; }
-body.claude-mode #tool-column { display: flex; flex-direction: column; flex: 0 0 var(--tool-split, 45%); min-width: 0; min-height: 0; }
+body.claude-mode #editor-main { display: flex; flex-direction: column; gap: 6px; flex: 1 1 0; min-width: 72px; min-height: 0; overflow-wrap: anywhere; }
+/* The adjacent divider may give Tool up to 85%. Reserve 72px for Dictation plus the
+   divider's 8px and two 3px margins, even when the outer split is made smaller. */
+body.claude-mode #tool-column { display: flex; flex-direction: column; flex: 0 0 min(var(--tool-split, 45%), calc(100% - 86px)); min-width: 0; min-height: 0; }
 body.claude-mode #tool-column > #tool-inspector { flex: 1 1 auto; min-height: 0; }
 body.claude-mode #tool-divider { display: block; flex: 0 0 8px; margin: 0 3px; }
 body.claude-mode #work-area > #inspector-outer-divider { display: none; }
@@ -206,11 +208,16 @@ body.claude-mode #target-row .label, body.claude-mode #ctx-row .label { font-siz
 body.claude-mode #target-row .pill { padding: 1px 8px; border-width: 1px; }
 /* Round 9a: the session badge sits on the backend row, two points smaller, one line
    (full text on hover); the OpenCode session dropdown has no role in Claude mode. */
-body.claude-mode #target-row { flex-wrap: nowrap; }
-body.claude-mode #target-row #target-pill { font-size: calc(var(--claude-small) - 2px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
+body.claude-mode #target-row { flex-wrap: wrap; }
+body.claude-mode #target-row #target-pill { font-size: calc(var(--claude-small) - 2px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 0; }
 body.claude-mode #target-select { display: none; }
 body.claude-mode #backend-select { flex-shrink: 0; }
 body.claude-mode .claude-choices button.mini, body.claude-mode #ctx-row button.mini { font-size: 11px; padding: 0 6px; }
+/* A narrow Dictation column wraps its controls instead of letting intrinsic form
+   widths or help text spill over the divider. The session badge still ellipsizes. */
+body.claude-mode #editor-main :is(select, input, button, label, #refine-slot) { min-width: 0; max-width: 100%; }
+body.claude-mode #editor-main .row.buttons .btn, body.claude-mode #cost-info { white-space: normal; }
+body.claude-mode #transcript { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 800px) {
   body.claude-mode #pane-layout { grid-template-columns: minmax(0, 1fr); flex: 0 0 auto; } /* stacked: the page scrolls */
   body.claude-mode #main-divider { display: none; }

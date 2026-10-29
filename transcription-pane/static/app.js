@@ -764,7 +764,7 @@ function placeToolInspector(native) {
 //   id=opc-pane@columnDivider,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Draggable vertical divider (pointer capture, arrow keys, Home/End) writing one percent width to a CSS variable, remembered in this browser; used for the main split and the tool column.,
+//   comment=Draggable vertical divider (pointer capture, arrow keys, Home/End) writing one percent width within its own bounds to a CSS variable, remembered in this browser; the tool split allows narrow dictation with a CSS pixel floor.,
 // ]
 function columnDivider(divider, container, property, key, initial, minimum, maximum, fromRight = false) {
   if (!divider?.addEventListener || typeof container?.style?.setProperty !== 'function') return;
@@ -2870,7 +2870,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing editor's dictation, backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
+//   comment=The existing editor's dictation, backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts; the tool divider allows 85 percent without changing the main split; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -2888,7 +2888,7 @@ function wire() {
   $('recovery-btn').onclick = showRecovery;
   if ($('claude-fold')) { $('claude-fold').onclick = () => toggleClaudeDetails(); toggleClaudeDetails(ls.get(K.detailsOpen, 'false') === 'true'); }
   columnDivider($('main-divider'), $('pane-layout'), '--main-split', K.mainSplit, 40, 20, 80);
-  columnDivider($('tool-divider'), $('pane-editor'), '--tool-split', K.toolSplit, 45, 20, 70, true);
+  columnDivider($('tool-divider'), $('pane-editor'), '--tool-split', K.toolSplit, 45, 20, 85, true);
   for (const button of document.querySelectorAll?.('[data-pane-toggle]') || []) button.onclick = () =>
     button.dataset.paneToggle === 'view' && !document.body?.classList?.contains('claude-mode') ? desktopOpenInView() : paneToggles(button.dataset.paneToggle);
   $('claude-sessions-frame')?.addEventListener?.('load', () => paneToggles()); // a (re)loaded sessions page gets its hide-*/view-on marks again

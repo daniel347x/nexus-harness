@@ -12,7 +12,9 @@ CodeNomad heartbeats never retarget Claude. The embed is lazy and its hidden pol
 pause. `/sessions` remains an optional standalone read-only convenience.
 **Layout (round 5):** `[transcription column | tool column] | conversation`. One draggable
 divider sets the transcription/conversation split, another the tool column's width (pointer or
-Left/Right arrows, Home/End; both remembered in this browser). Five header toggles
+Left/Right arrows, Home/End; both remembered in this browser). The divider beside Dictation can give the tool
+column up to 85% of their combined width (previously 70%), leaving Dictation at least 72 CSS px; its controls
+and help text wrap rather than holding the width. The outer and sessions dividers are unchanged. Five header toggles
 (**✎ Dictation · ⚙ Tool · ☰ Programs · 💬 Conversation · 📄 View**, Claude mode; in OpenCode mode the first four are
 disabled and 📄 View opens View's sheet over the pane) show or hide those panes in any combination, remembered in this
 browser: a hidden pane is hidden by CSS, never reloaded, its divider goes with it and the visible panes take its

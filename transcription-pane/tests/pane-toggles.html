@@ -5,7 +5,7 @@
 // The header's five pane toggles (app.js paneToggles): every combination of hidden panes, the room the rest take, dividers,
 // nothing remounted, View loaded once on first use and shown by a handle, the conversation by View's Show in conversation,
 // persistence across a reload (a layout saved before 📄 View keeps it hidden), OpenCode mode (📄 View opens its sheet there),
-// the header's Usage (account widgets collapsed by default), narrow stacking.
+// the header's Usage (account widgets collapsed by default), narrow Dictation dragging/wrapping and narrow stacking.
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   // ?shot=view|usage stops the run there, leaving that state on screen for a Chrome screenshot
@@ -219,6 +219,61 @@
     usage().click();await load();
     check('collapsed again, a reload keeps it collapsed',accounts().hidden&&usage().getAttribute('aria-pressed')==='false'&&inert.stores.editor.get('pane_usage_open_v1')==='false');
 
+    // Dictation's adjacent divider owns the tool percentage, not the outer main split.
+    inert.stores.editor.set('pane_main_split_v1','40');inert.stores.editor.set('pane_tool_split_v1','45');inert.stores.editor.set('pane_draft','narrow pane draft retained');
+    await load();await setHidden([]);
+    const td=el('tool-divider'),md=el('main-divider'),rect=n=>n.getBoundingClientRect();
+    const key=(node,key)=>node.dispatchEvent(new w.KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+    const drag=(node,dx)=>{const r=rect(node),x=r.left+4,y=r.top+40;
+      for(const [type,clientX]of[['pointerdown',x],['pointermove',x+dx],['pointerup',x+dx]])
+        node.dispatchEvent(new w.PointerEvent(type,{pointerId:7,button:0,clientX,clientY:y,bubbles:true,cancelable:true}));};
+    check('with ordinary room the session badge still sits on the backend row',rect(el('target-pill')).top<rect(el('backend-select')).bottom&&rect(el('target-pill')).bottom>rect(el('backend-select')).top);
+    drag(td,-W(el('pane-editor'))*.25);await sleep(20);
+    const oldDictationWidth=W(el('editor-main')),pairWidth=W(el('pane-editor')),pairRight=rect(el('pane-editor')).right;
+    check('the former 70% Tool limit leaves about 151px of Dictation at 1400px',near(oldDictationWidth,pairWidth*.30-14)&&oldDictationWidth>145&&oldDictationWidth<155);
+    drag(td,-1000);await sleep(20);
+    const narrowWidth=W(el('editor-main'));
+    window.narrowDictation={at1400:{pairWidth,oldWidth:oldDictationWidth,newWidth:narrowWidth,fraction:narrowWidth/oldDictationWidth},floor:72};
+    check('dragging the adjacent divider now reaches 85% Tool, a 72px Dictation floor, less than half its former limit',
+      td.getAttribute('aria-valuenow')==='85'&&td.getAttribute('aria-valuemax')==='85'&&near(narrowWidth,72)&&narrowWidth<=oldDictationWidth/2&&
+      inert.stores.editor.get('pane_tool_split_v1')==='85'&&el('pane-layout').style.getPropertyValue('--main-split')==='40%'&&near(rect(el('tool-column')).right,pairRight));
+    key(td,'ArrowRight');check('the narrowed divider still moves by keyboard',W(el('editor-main'))>narrowWidth+4);
+    key(td,'End');
+    check('Dictation help puts Refine, the Send shortcuts and Teams break on separate lines and allows soft wrapping',
+      el('transcript').placeholder.split('\n').slice(2).join('\n')==='Alt+R = ✨ Refine (selection, or everything)\nCtrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send\nCtrl+M = Teams message break'&&
+      w.getComputedStyle(el('transcript')).whiteSpace==='pre-wrap'&&w.getComputedStyle(el('transcript')).overflowWrap==='anywhere'&&near(W(el('transcript')),narrowWidth));
+    el('transcript').value='a'.repeat(300);el('transcript').scrollLeft=1000;
+    check('even an unbroken draft wraps inside the narrow textarea, never setting its width',el('transcript').scrollWidth<=el('transcript').clientWidth+1&&el('transcript').scrollLeft===0);
+    el('claude-manager-panel').hidden=false;el('claude-interrupt-now').hidden=false;
+    el('claude-fold').click();el('settings').open=true;el('cost-info').textContent='Cost totals for the current dictation and previous calls';
+    const controls=[...d.querySelectorAll('#editor-main button, #editor-main select')].filter(shown);
+    const missed=[];
+    for(const control of controls){
+      control.scrollIntoView({block:'center'});const r=rect(control),ed=rect(el('editor-main')),hit=d.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+      if(r.left<ed.left-1||r.right>ed.right+1||!(hit===control||control.contains(hit)))missed.push(control.id||control.textContent);
+      if(control.tagName==='BUTTON'){
+        let clicked=false;const wasDisabled=control.disabled,catchClick=e=>{clicked=true;e.preventDefault();e.stopImmediatePropagation();};
+        control.disabled=false;control.addEventListener('click',catchClick,{capture:true,once:true});control.click();control.disabled=wasDisabled;
+        if(!clicked)missed.push(control.id+' not clickable');
+      }
+    }
+    check('at 72px every shown editor button and select stays inside Dictation, hit-testable and clickable: '+missed.join(', '),controls.length>20&&!missed.length);
+    check('the backend and action buttons roll onto separate rows, without widening the page',rect(el('backend-select')).top>=rect(d.querySelector('#target-row label')).bottom&&
+      rect(el('send-btn')).top>=rect(el('refine-btn')).bottom&&d.documentElement.scrollWidth<=frame.clientWidth+1);
+    key(md,'Home');await sleep(20);
+    check('the outer divider keeps its 20–80% range; its minimum still respects the 72px Dictation floor with no overlap',
+      md.getAttribute('aria-valuemin')==='20'&&md.getAttribute('aria-valuemax')==='80'&&near(W(el('editor-main')),72)&&
+      rect(el('tool-column')).left>=rect(el('editor-main')).right+8&&near(rect(el('tool-column')).right,rect(el('pane-editor')).right));
+    inert.stores.editor.set('pane_main_split_v1','40');await load();await setHidden(['view']);
+    check('a reload restores the narrower split without clearing the draft or resetting the main split',near(W(el('editor-main')),72)&&el('tool-divider').getAttribute('aria-valuenow')==='85'&&
+      el('pane-layout').style.getPropertyValue('--main-split')==='40%'&&el('transcript').value===inert.stores.editor.get('pane_draft'));
+    frame.style.width='1920px';await sleep(30);
+    window.narrowDictation.at1920={pairWidth:W(el('pane-editor')),oldWidth:W(el('pane-editor'))*.30-14,newWidth:W(el('editor-main'))};
+    check('at 1920px the new minimum is about 100px, less than half the old 214px',W(el('editor-main'))<101&&W(el('editor-main'))>98&&W(el('editor-main'))<(W(el('pane-editor'))*.30-14)/2);
+    frame.style.width='1400px';key(el('tool-divider'),'Home');await sleep(20);
+    check('the Tool minimum and default outer split are unchanged',el('tool-divider').getAttribute('aria-valuemin')==='20'&&near(W(el('tool-column')),W(el('pane-editor'))*.20)&&
+      el('pane-layout').style.getPropertyValue('--main-split')==='40%');
+
     // The narrow stacked layout: hidden panes simply leave the stack; View stacks under the conversation.
     await setHidden(['dictation','conversation']);
     frame.style.width='420px';await sleep(80);
@@ -231,6 +286,6 @@
     frame.style.width='1400px';
     check('isolated actual markup initialized without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
   }catch(e){checks.push(e.shot?{name:e.message,passed:true}:{name:e.message,passed:false,requests:(window.inert?.requests||[]).map(([u])=>u).slice(-40)});}
-  window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};document.body.dataset.testPassed=String(testResults.failed===0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+  window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,narrowDictation:window.narrowDictation};document.body.dataset.testPassed=String(testResults.failed===0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
 })();
 </script>
