@@ -32,8 +32,9 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
       const worker={id:'ses_clkw01abcdef',program:'CLICK9',kind:'seat',quick:true,conductorN:2,conductorId:'cc-'+U(2),managerSession:'231',
         title:'[ap:CLICK9]-002 ▸ ⚡ quick worker · [ap:CLKW01] · click worker',agent:'quick-sol61-fast-xhigh',model:'openai/gpt-6.1-sol-fast#xhigh',
         cost:0.01,outcome:'succeeded',createdAt:now-100,busy:true};
-      const conductors=[conductor(1),conductor(2)];
-      window.rows={conductors,oc:[worker],claude:conductors};
+      const conductors=[conductor(1),conductor(2)],manager={...conductor(3),role:'manager',displayRole:'manager',lineage:null,
+        title:'Manager-Session-231',sessionLabel:'Manager-Session-231',lifecycle:'live',state:'ready'};
+      window.rows={conductors,oc:[worker],claude:[manager,...conductors]};
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,opts={})=>{fixture.calls.push([String(url),opts.method||'GET']);if(opts.method&&opts.method!=='GET')throw Error('read-only fixture');
         const u=new URL(url,'http://fixture');let d;
@@ -65,6 +66,15 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
         ' · inventory='+JSON.stringify(api.state.inventory.map(r=>[r.source,r.executionId,r.lineage?.program])));
     check('the actual sidebar drew the program header and its newest Conductor open, with its worker under it',
       headNow().getAttribute('aria-expanded')==='true' && rowOf('-002').querySelector('.session-open').getAttribute('aria-expanded')==='true' && !!rowOf('-002').querySelector('.session-copy'));
+
+    // The selected Manager family is also replaced by inventory(), but lives ABOVE #sessions-scroll.
+    const managerChip=d.querySelector('#sessions-pinned .session-glance-chip');check('the sticky Manager family has an action above the scroller',!!managerChip);
+    managerChip.__pressMark='manager';const mp=center(managerChip);
+    await mouse('move',mp);await mouse('press',mp);clickLog.length=0;api.inventory();
+    record('a real press above the scroller holds the sticky Manager action through a background redraw',api.state.listPress===true&&managerChip.isConnected);
+    await mouse('release',mp);await sleep(120);
+    record('the sticky Manager click reached its original action before redraw',clickLog.some(e=>e.mark==='manager'));
+    record('the sticky Manager action opened its glance',d.querySelector('#sessions-pinned .session-glance-chip')?.getAttribute('aria-expanded')==='true');
 
     // 1 · A header click while a background inventory() runs between button-down and button-up.
     let head=headNow(),before=head.getAttribute('aria-expanded');head.__pressMark='header';

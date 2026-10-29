@@ -60,7 +60,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: program ⊞ and desktop session ◉/⊞ use the same scoped fold router, including quiet bars and native lists; explicit whole-subtree choices are uncapped in-page while saved preferences stay bounded. Conversation icons, Manager validation, phone taps/two-tap folds, visual pins, placement and independent detail lanes stay intact.,
+  //   comment=Shared viewer/sidebar owner: program ⊞ and desktop session ◉/⊞ use the same scoped fold router, including quiet bars and native lists; explicit whole-subtree choices are uncapped in-page while saved preferences stay bounded. Mouse-press holds protect scrolling-list and sticky-family clicks. Conversation icons, Manager validation, phone taps/two-tap folds, visual pins, placement and independent detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -2708,7 +2708,7 @@
         g.entries.some(e=>activityOf(e.key).any) || (g.programs || []).some(p=>activityOf(p.key).any)).map(g=>g.key));
       // freestanding: a node outside any program (no program row above it names its Manager Session).
       // tap: {open,toggle} of the launch tree under this row, shared by desktop clicks and phone taps.
-      function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest,tap=null,under=null}={}) {
+      function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest,tap=null,under=null,foldEntry=null}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key),wantAll=state.nativeAll.has(key),allNative=wantAll && cached?.all;
         const nativeKids=allNative?[...cached.rows,...kids,...(isWatched?state.children:[])]:isWatched && state.childLoaded?state.children:[...(cached?.rows || []),...kids];
@@ -2798,25 +2798,25 @@
           item.classList.add('has-glance-chip');actions.append(chip);
         }
         if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
-        else if(canExpand) {
-          const foldNative=all=>{
-            const show=all || !expanded && entry.agents>0;
-            if(show){state.expanded.add(key);state.collapsed.delete(key);}else{state.expanded.delete(key);state.collapsed.add(key);}
-            if(all){state.nativeAll.add(key);if(cached?.error)state.childCache.set(key,{...cached,error:null});}else state.nativeAll.delete(key);
-            inventory(true);
-          };
-          sessionFoldControls(actions,expanded,()=>foldNative(false),()=>foldNative(true));
-        }
+        else if(canExpand)sessionFoldControls(actions,expanded,()=>toggleNative('running'),()=>toggleNative('all'));
         if(actions.children.length)item.append(actions);
         if(glancing) {
           const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:readable(row)?claudeOpen(row,displayName(row)):null,halt:halted?.line || null});
           glance.dataset.anchor=activityKey+':glance';item.append(glance);
         }
-        const toggleNative=()=>{
+        function toggleNative(mode=null) {
+          // The same native-list owner handles its new scoped buttons, not a second fold path.
+          if(mode){const all=mode==='all',show=all || !expanded && entry.agents>0;
+            if(show){state.expanded.add(key);state.collapsed.delete(key);}else{state.expanded.delete(key);state.collapsed.add(key);}
+            if(all){state.nativeAll.add(key);if(cached?.error)state.childCache.set(key,{...cached,error:null});
+              if(node && foldEntry)state.foldRoots.set(node.key,activeOverlay(foldEntry));}
+            else{state.nativeAll.delete(key);if(node)state.foldRoots.delete(node.key);}
+            inventory(true);return;
+          }
           if(isWatched){if(state.collapsed.has(key))state.collapsed.delete(key);else state.collapsed.add(key);}
           else if(state.expanded.has(key))state.expanded.delete(key);else{state.expanded.add(key);void peekChildren(row);}
           inventory();
-        };
+        }
         if(!sidebarOnly) {
           open.onclick=()=>{if(tap)tap.toggle();else if(canExpand)toggleNative();};
           if(tap || canExpand)open.setAttribute('aria-expanded',String(tap?tap.open:expanded));
@@ -2860,7 +2860,7 @@
           }
         }
         const mark=kidsMark(it);
-        box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open,tap,under:mark}):(shown++,ocItem(it,null,!!kids.length && !open,tap,mark)));
+        box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open,tap,under:mark,foldEntry:entry}):(shown++,ocItem(it,null,!!kids.length && !open,tap,mark)));
         if(open){const sub=element('div',undefined,'tree-children');drawLevel(sub,kids,entry);box.append(sub);}
         return box;
       }
@@ -5125,8 +5125,10 @@
         // (capture) so a release outside the list still lifts the hold, and it only schedules the held redraw
         // (settleList), never runs it: the click must land first. A lost release falls to the LIST_HOLD_MS cap.
         const pressed=event=>{if(event?.button!==0)return;state.listPress=true;state.listPressAt=Date.now();};
-        scroller.addEventListener('mousedown',pressed,{passive:true});
-        scroller.addEventListener('pointerdown',event=>{if(event?.pointerType==='mouse')pressed(event);},{passive:true});
+        // inventory replaces the sticky Manager family too, although it sits above the scrolling list.
+        for(const list of [scroller,$('sessions-pinned')])if(list?.addEventListener){
+          list.addEventListener('mousedown',pressed,{passive:true});
+          list.addEventListener('pointerdown',event=>{if(event?.pointerType==='mouse')pressed(event);},{passive:true});}
         // The touch's end is heard on the whole document (capture), not only on the list: it may end outside the list,
         // or on a node a redraw replaced (its events never reach the list again). A hidden or left page lifts it too.
         const lift=event=>{

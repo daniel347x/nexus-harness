@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 
-from run_browser_checks import SUITES, CDP_SUITES, DEVICE_SUITES, FixtureFiles, check_nexus_md
+from run_browser_checks import SUITES, CDP_SUITES, CDP_DRIVERS, DEVICE_SUITES, FixtureFiles, check_nexus_md
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
 
@@ -23,7 +23,7 @@ from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 #   id=opc-pane-tests@run_browser_suite.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs named actual-markup suites with external receipts and a finally-cleaned profile per suite; sweeps day-old crash leftovers.,
+#   comment=Runs named actual-markup suites with external receipts and a finally-cleaned profile per suite; trusted-input suites share the main runner's CDP driver selection, including held sidebar mouse presses. Sweeps day-old crash leftovers.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -59,10 +59,11 @@ def main():
                     print(json.dumps(results[-1]), flush=True)
                     (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
                     continue
-                if suite in CDP_SUITES:
+                if suite in CDP_SUITES or suite in CDP_DRIVERS:
                     windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
+                    driver = CDP_DRIVERS.get(suite) or 'run_tap_browser.cjs'
                     process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
-                        windows(repo / 'transcription-pane/tests' / 'run_tap_browser.cjs'),
+                        windows(repo / 'transcription-pane/tests' / driver),
                         f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
                         windows(receipt), windows(profile), windows(args.chrome), suite], capture_output=True, timeout=45)
                     (receipt / (suite + '.stderr')).write_bytes(process.stderr)

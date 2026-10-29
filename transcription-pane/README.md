@@ -576,7 +576,10 @@ with no children, that click does nothing. There are no per-session chevrons. **
 beside 💬, opens the conversation and selects that session (a Manager follows the existing Send-target
 validation). **💬** still opens/closes only the inline glance. Phone taps and controls are unchanged.
 A thin outline marks the entry (session or
-subagent) whose conversation is on screen. The host list refreshes ten seconds after its preceding
+subagent) whose conversation is on screen. Background list redraws wait through a desktop mouse
+press, in the scrolling list and sticky Manager family, so replacing the pressed node cannot swallow
+its click. Document-capture release/cancel settles the deferred redraw after the click; the existing
+touch/scroll guard and lost-release timeout remain unchanged. The host list refreshes ten seconds after its preceding
 scan finishes while visible, and after an observed launch/readiness transition. Claude running/waiting
 marks refresh independently every three seconds through transcript-free `live=1` host-only summaries:
 only nonterminal host records travel, not hundreds of ended sessions. Newly discovered live work is
@@ -3174,6 +3177,9 @@ home/favorite stubs, Pinned only and back, empty guidance, keyboard toggles and 
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in
 `claude-live-sessions.test.cjs` cover both backends and freestanding trees, exact expansion beyond
 1,000 foldable sessions, active-only overlays, pending auto transitions, held rows and native paging.
+`sidebar-click-press` uses real headless CDP mouse-down/up across a forced background redraw on a
+header, session, action and sticky Manager action; it also checks release outside the list,
+cancellation, blur and keyboard activation. Both named browser runners use its trusted-input driver.
 `claude-live-sessions.test.cjs` adds unpaged mixed roots and toggle races; `test_showcase_routes.py`
 checks independent-file persistence and `/m` guards; the focused visual-pin tests in
 `test_universe.py` / `test_universe_inventory.py` keep old done units visible without starring.
