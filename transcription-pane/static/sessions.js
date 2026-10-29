@@ -25,6 +25,8 @@
   const SIDEBAR_SECTIONS = 'pane_sidebar_sections';
   // Phone Programs only: the pinned Manager family shown in full ('true') instead of folded to one line (the default).
   const PINNED_OPEN = 'pane_sidebar_pinned_open';
+  // Desktop Programs: reclaim header space without changing the list or the editor-owned forms.
+  const COMPACT_HEADER = 'pane_sidebar_compact_header';
   // "Open in CodeNomad": the request's state is read every FOCUS_POLL_MS until it is done, failed or expired.
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
@@ -63,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: program ⊞ and desktop session ◉/⊞ use the same scoped fold router, including quiet bars and native lists; explicit whole-subtree choices are uncapped in-page while saved preferences stay bounded. Mouse-press holds protect scrolling-list and sticky-family clicks. Conversation icons, Manager validation, phone taps/two-tap folds, visual pins, placement and independent detail lanes stay intact.,
+  //   comment=Shared viewer/sidebar owner: desktop compact-header preference hides only header extras through CSS without remounting forms or changing filters or folds; phone markup can omit it. Program ⊞ and desktop session ◉/⊞ share the scoped fold router including quiet bars and native lists; whole-subtree choices stay uncapped in-page. Mouse-press holds protect list/family clicks; conversation/Manager validation, phone taps, pins and detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -5116,6 +5118,20 @@
         else if(event.key==='Home' || event.key==='End'){event.preventDefault();setSideWidth(event.key==='Home'?c.min:c.max,true,c);}
       });
     }
+    // @beacon[
+    //   id=opc-pane@compactHeader,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Desktop Programs header toggle: one CSS class hides header extras while Show and its controls and all list sections stay; forms and folds never change. Paints pressed state and the next-action tooltip and optionally remembers the choice in this browser; absent phone control is a no-op.,
+    // ]
+    function compactHeader(compact,save=false) {
+      const button=$('sessions-compact-header');if(sidebarOnly || !button)return;
+      doc.body?.classList?.toggle('sessions-compact-header',compact);
+      button.setAttribute('aria-pressed',String(compact));button.textContent=compact?'⤡':'⤢';
+      button.title=compact?'Restore the full Programs header; list sections, filters and folds stay unchanged':
+        'Expand the list area: hide header extras and keep the Show row; list sections, filters and folds stay unchanged';
+      if(save)try{doc.defaultView?.localStorage?.setItem(COMPACT_HEADER,String(compact));}catch(_){/* display preference only */}
+    }
     function wire() {
       // The phone holds placements only for a real mouse: a touch pointer "leaves" on every lift,
       // and rebuilding the list there replaced the row iOS was about to click (taps did nothing).
@@ -5176,6 +5192,8 @@
       $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
+      compactHeader(storedOpen(COMPACT_HEADER));
+      if(!sidebarOnly && $('sessions-compact-header'))$('sessions-compact-header').onclick=()=>compactHeader($('sessions-compact-header').getAttribute('aria-pressed')!=='true',true);
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;

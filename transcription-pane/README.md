@@ -44,7 +44,7 @@ not plain "Ready", UUID/source on hover), model/thinking pill, Manager model/thi
 the context line stay visible, in smaller type; the OpenCode session dropdown is hidden; receipts,
 status lines, Refresh/Wait/Re-check settings and Refine-without-context sit behind one
 **▸ details** toggle (collapsed by default, remembered). **＋ New Manager** sits at the top of the
-conversation view's session list, always visible (round 6). The only Interrupt is the
+conversation view's session list in its normal header (round 6). The only Interrupt is the
 one beside Send. The context **view** dialog opens scrolled to the newest context; Escape
 closes it (native dialog). The buttons under the editor (Refine, Send, Interrupt, last sent,
 originals) are compact single-line buttons; the cost totals wrap to their own line when narrow.
@@ -344,6 +344,8 @@ not truly idle for `idle_unsealed_days` (90 by default). Managers never enter by
 Busy/waiting sessions and their launch ancestors lead the host pages;
 the OpenCode inventory is read alongside it.
 **Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
+On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before.
+Press **⤡** to restore the header with open forms and drafts untouched; the choice is remembered in this browser across reloads (the phone header is unchanged).
 The same sidebar top bar has one quiet host caption while work is behind: **host catching up · N conversations**
 for queued/running row sets, otherwise **host busy · lag X s** when the host's last-60-second maximum
 one-second wake-up lag exceeds one second. It disappears on the next clear inventory read (the existing
@@ -1293,8 +1295,8 @@ current behavior only.
 
 ### New Manager, way-out controls and honest refusals (guard sweep)
 
-* **＋ New Manager** (Manager surface, at the top of the conversation view's session list, always
-  visible; the editor drives its form in the same-origin frame): name (default one above the highest
+* **＋ New Manager** (Manager surface, at the top of the conversation view's session list in the normal
+  header; the editor drives its form in the same-origin frame): name (default one above the highest
   `Manager-Session-NNN` the pane knows: `scripts/.oc_config.json`, earlier pane names, transcript
   labels), **runtime** (Native Claude, the default, or catalog-backed OpenCode as above), model (for
   Native Claude, free entry with suggestions: any model the host's own launch rule accepts, so a new
@@ -3193,6 +3195,7 @@ than a `file://` opaque origin for their direct parent handshake.
 
 `sidebar-pinned` exercises actual desktop and phone markup: 📌 round trips, the section order,
 home/favorite stubs, Pinned only and back, empty guidance, keyboard toggles and untouched stars.
+`sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.
 `sidebar-folds` checks program ⊞, both states of the desktop row ◉, row ⊞ and compact action-rail
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in
 `claude-live-sessions.test.cjs` cover both backends and freestanding trees, exact expansion beyond

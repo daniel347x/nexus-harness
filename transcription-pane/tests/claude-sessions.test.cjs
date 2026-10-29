@@ -113,6 +113,12 @@ test('U7.3 markup: collapse/refresh remain and desktop expand-everything is gone
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   assert.match(css,/body:not\(\.phone-programs\) #sessions-list > \.session-group > h3 \{ cursor:pointer; \}/);
 });
+test('compact Programs header: one accessible icon between Show and collapse; phone markup stays unchanged',()=>{
+  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),phone=fs.readFileSync(path.join(__dirname,'../static/m-programs.html'),'utf8');
+  assert.match(html,/<select id="sessions-role"[^]*?<\/select>\s*<button id="sessions-compact-header" type="button" class="icon" aria-pressed="false" aria-label="Compact Programs header" title="[^"]+">⤢<\/button>\s*<button id="sessions-collapse"/);
+  assert.equal((html.match(/id="sessions-compact-header"/g)||[]).length,1);
+  assert.doesNotMatch(phone,/id="sessions-compact-header"/);
+});
 test('desktop sidebar: Claude Manager row clicks do nothing without children; its icon follows the existing target-validation handshake',async()=>{
   const manager={...session,sessionRef:'manager-row',uuid:'11111111-1111-4111-8111-111111111111',source:'host',role:'manager',executionId:'cc-manager',generation:1,
     title:'Manager-Session-240',sessionLabel:'Manager-Session-240',state:'ready',lifecycle:'live',targetRef:'manager-target',capabilities:{nativeInput:true}};

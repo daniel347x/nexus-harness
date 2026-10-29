@@ -1,0 +1,111 @@
+<!doctype html><meta charset="utf-8"><title>Compact Programs header · actual desktop and phone markup</title>
+<style>body{margin:0}iframe{width:900px;height:650px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script'),base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
+  const fixture=window.compactFixture={errors:[],requests:[]},key='pane_sidebar_compact_header';
+  try {
+    const [desktop,phone,css,phoneCss,js,order,core]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
+    const mock=`
+      const fixture=parent.compactFixture;addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
+      window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
+      const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+      const row=(n,role,title,lineage=null)=>({uuid:U(n),executionId:'cc-'+U(n),sessionRef:'s'+n,source:'host',generation:1,role,displayRole:role,title,sessionLabel:title,
+        createdAt:now-n,cwd:'/home/dan',lifecycle:'ended',state:'exited',capabilities:{},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:false},...(lineage?{lineage}:{})});
+      const manager=row(1,'manager','Manager-Session-233'),program=(n,core,quick=false)=>row(n,'conductor',core+' program',{program:core,kind:'conductor',conductorN:1,quickProgram:quick,title:core+' program'}),
+        pinned=program(2,'PINNED'),running=program(3,'RUNNING'),favorite=program(4,'FAVOUR'),full=program(5,'FULL01'),quick=program(6,'QUICK1',true),other=row(7,'worker','Other worker');
+      manager.lifecycle=running.lifecycle='live';manager.state=running.state='ready';running.liveState.primary_turn_open=true;
+      const rows=[manager,pinned,running,favorite,full,quick,other],oc=[{id:'ses_freeworker12',kind:'seat',quick:true,title:'Quick worker',createdAt:now,busy:false}];
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      window.fetch=async(url,opts={})=>{const u=new URL(url,'http://fixture');fixture.requests.push([u.pathname,u.search,opts.method||'GET']);let data,status=200;
+        if(opts.method && opts.method!=='GET')throw Error('unexpected mutation '+url);
+        if(u.pathname==='/api/showcase')data={schemaVersion:1,showcase:{'program:PINNED':{pinned_at:1}}};
+        else if(u.pathname==='/api/pins')data={schemaVersion:1,pins:{'program:FAVOUR':{pinned_at:1}}};
+        else if(u.pathname==='/api/program-cards'){status=404;data={error:'no cards in this fixture'};}
+        else if(u.pathname==='/api/claude/sessions')data=env({sessions:u.searchParams.get('role')==='Manager'?[manager]:rows,hasMore:false,status:'complete',hostLoad:{rows_behind_sets:2}});
+        else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:oc,observedAt:now};
+        else if(u.pathname==='/api/opencode/activity')data={schemaVersion:1,backend:'opencode',status:'complete',active:[],observedAt:now};
+        else if(u.pathname==='/api/claude/turns')data=env({turnFacts:null});
+        else data={schemaVersion:1,status:'unavailable',backend:'telemetry',sessions:{},error:'not needed'};
+        return new Response(JSON.stringify(data),{status});};`;
+    const frame=document.getElementById('pane');
+    const mount=async({mobile=false,embedded=false,absent=false,denied=false}={})=>{
+      frame.id=embedded?'claude-sessions-frame':'pane';frame.style.width=mobile?'390px':'900px';
+      const ready=new Promise(r=>frame.onload=r);
+      frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
+        .replace(absent?/<button id="sessions-compact-header"[^]*?<\/button>/:/NEVER_MATCH/, '')
+        .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
+        .replace('</body>',()=>[mock,denied?`Object.defineProperty(window,'localStorage',{get(){throw Error('storage denied');}});`:'',core,order,
+          js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await ready;await sleep(80);
+      const w=frame.contentWindow,d=frame.contentDocument,api=w.api;await api.ocList();await api.loadShowcase();await api.loadStars();await sleep(30);
+      return {w,d,api,el:id=>d.getElementById(id),visible:node=>!!node?.checkVisibility()};
+    };
+    localStorage.removeItem(key);
+    for(const embedded of [false,true]) {
+      const label=embedded?'embedded':'standalone';let f=await mount({embedded});const {w,d,api,el,visible}=f;
+      const toggle=el('sessions-compact-header'),show=el('sessions-role'),top=show.closest('.side-top'),scroller=el('sessions-scroll');
+      check(label+': one native icon toggle immediately after Show, then the unchanged collapse and refresh',
+        show.nextElementSibling===toggle&&toggle.nextElementSibling===el('sessions-collapse')&&el('sessions-collapse').nextElementSibling===el('sessions-refresh')&&
+        toggle.classList.contains('icon')&&toggle.getAttribute('aria-pressed')==='false'&&toggle.type==='button'&&!!toggle.getAttribute('aria-label'));
+      // Simulate the editor opening its own form, retaining both drafts and its own hidden attributes.
+      for(const id of ['claude-new-manager-row','claude-new-manager-form'])el(id).hidden=false;
+      el('claude-new-name').value='Manager-Session-234 draft';el('claude-new-sub-text').value='Sub-session draft stays';el('claude-new-model').value='claude-fable-5-1';
+      el('claude-first-messages').open=el('sessions-info').open=el('sessions-native-history').open=true;
+      await api.setView('month');await sleep(40);el('sessions-view').value='month';
+      const hiddenIds=['claude-new-manager-row','quota-bar','sessions-view-row','sessions-host-load','sessions-freshness','sessions-info','sessions-native-history'];
+      check(label+': every named header extra starts visible',hiddenIds.every(id=>visible(el(id))));
+      const family=el('sessions-pinned'),list=el('sessions-list'),sections=[...list.children],familyNodes=[...family.children],draft=el('claude-new-name'),
+        hiddenAttrs=hiddenIds.map(id=>el(id).hidden),folds=JSON.stringify([...api.state.lineageOpen]),oldHeight=scroller.clientHeight,oldTitle=toggle.title;
+      check(label+': baseline includes the Manager family and all normal list sections',visible(family)&&
+        ['programs:showcase','programs:running','programs:favorite','managers','programs:full','programs:quick','folder:quick-worker','other'].every(group=>sections.some(s=>s.dataset.group===group)));
+      toggle.click();await sleep(20);
+      check(label+': ON hides exactly the header extras, without changing hidden attributes',hiddenIds.every(id=>!visible(el(id)))&&hiddenIds.every((id,i)=>el(id).hidden===hiddenAttrs[i]));
+      check(label+': ON leaves only Show above the family, and the list gets the freed vertical space',
+        [...top.children].filter(visible).length===2&&visible(show)&&visible(toggle)&&visible(el('sessions-collapse'))&&visible(el('sessions-refresh'))&&
+        [...top.children].filter(visible)[0]===show.parentElement&&visible(family)&&visible(list)&&scroller.clientHeight>oldHeight+50);
+      check(label+': toggling does not redraw a section, a family row or a fold',sections.every((s,i)=>list.children[i]===s)&&familyNodes.every((s,i)=>family.children[i]===s)&&JSON.stringify([...api.state.lineageOpen])===folds);
+      check(label+': ON is pressed and labelled with its restore action',toggle.getAttribute('aria-pressed')==='true'&&toggle.title!==oldTitle&&/Restore the full Programs header/.test(toggle.title)&&localStorage.getItem(key)==='true');
+      // An editor write cannot accidentally show a compacted form; restoration still follows its current state.
+      el('claude-new-sub-form').hidden=false;
+      check(label+': a form opened by the editor while compacted stays hidden',!visible(el('claude-new-sub-form')));
+      el('sessions-notice').textContent='A real problem';el('sessions-notice').hidden=false;
+      check(label+': nonempty notices still show',visible(el('sessions-notice')));el('sessions-notice').textContent='';
+      check(label+': an empty notice takes no row',!visible(el('sessions-notice')));el('sessions-notice').hidden=true;
+      show.value='showcase';show.dispatchEvent(new w.Event('change'));await sleep(20);
+      check(label+': Pinned only still hides every other section and the Manager family',!visible(family)&&list.children.length===1&&list.firstElementChild.dataset.group==='programs:showcase');
+      show.value='all';show.dispatchEvent(new w.Event('change'));await sleep(20);
+      check(label+': All brings back the family and all section homes while compacted',visible(family)&&sections.every(s=>[...list.children].some(n=>n.dataset.group===s.dataset.group)));
+      const head=list.querySelector('.program-head[data-anchor="p:PINNED"]');head.click();await sleep(10);
+      el('sessions-collapse').click();await sleep(10);
+      check(label+': existing collapse closes program trees while the header stays compact',list.querySelector('.program-head[data-anchor="p:PINNED"]').getAttribute('aria-expanded')==='false'&&toggle.getAttribute('aria-pressed')==='true');
+      el('sessions-collapse').click();await sleep(10);
+      check(label+': the second collapse click still shows the minimal running tree',list.querySelector('.program-head[data-anchor="p:RUNNING"]').getAttribute('aria-expanded')==='true');
+      const reads=fixture.requests.filter(([p])=>p==='/api/claude/sessions').length;el('sessions-refresh').click();await sleep(50);
+      check(label+': refresh still reads the list without changing compact mode',fixture.requests.filter(([p])=>p==='/api/claude/sessions').length>reads&&toggle.getAttribute('aria-pressed')==='true');
+      const foldsBeforeOff=JSON.stringify([...api.state.lineageOpen]);toggle.click();await sleep(20);
+      check(label+': OFF restores open forms, draft nodes, choices and disclosure states untouched',hiddenIds.every(id=>visible(el(id)))&&
+        el('claude-new-name')===draft&&draft.value==='Manager-Session-234 draft'&&el('claude-new-sub-text').value==='Sub-session draft stays'&&
+        el('claude-new-model').value==='claude-fable-5-1'&&visible(el('claude-new-sub-form'))&&el('claude-first-messages').open&&el('sessions-info').open&&el('sessions-native-history').open&&
+        el('sessions-view').value==='month'&&api.state.view==='month'&&JSON.stringify([...api.state.lineageOpen])===foldsBeforeOff&&toggle.title===oldTitle&&localStorage.getItem(key)==='false');
+      toggle.click();f=await mount({embedded});
+      check(label+': a page reload restores compact mode from actual browser localStorage',f.el('sessions-compact-header').getAttribute('aria-pressed')==='true'&&
+        !f.visible(f.el('quota-bar'))&&!f.visible(f.el('sessions-info'))&&f.visible(f.el('sessions-role'))&&f.visible(f.el('sessions-pinned')));
+      f.el('sessions-compact-header').click();f=await mount({embedded});
+      check(label+': OFF is also remembered after reload',f.el('sessions-compact-header').getAttribute('aria-pressed')==='false'&&f.visible(f.el('quota-bar'))&&f.visible(f.el('sessions-info')));
+    }
+    localStorage.setItem(key,'true');let f=await mount({mobile:true});
+    check('phone: absent button loads normally even with desktop compact preference ON',!f.el('sessions-compact-header')&&!f.d.body.classList.contains('sessions-compact-header')&&
+      f.visible(f.el('sessions-view'))&&f.visible(f.el('sessions-freshness'))&&f.visible(f.el('sessions-cycle'))&&f.el('sessions-list').children.length>0);
+    f=await mount({absent:true});check('old desktop markup without the button also loads',!f.el('sessions-compact-header')&&f.visible(f.el('quota-bar'))&&f.el('sessions-list').children.length>0);
+    f=await mount({denied:true});f.el('sessions-compact-header').click();
+    check('unavailable storage does not stop the toggle or the list',f.el('sessions-compact-header').getAttribute('aria-pressed')==='true'&&!f.visible(f.el('quota-bar'))&&f.el('sessions-list').children.length>0);
+    check('no unexpected writes or browser errors · '+JSON.stringify(fixture.errors),fixture.requests.every(([, ,method])=>method==='GET')&&fixture.errors.length===0);
+    localStorage.removeItem(key);document.body.dataset.testPassed='true';
+  }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}
+  document.getElementById('results').textContent=JSON.stringify(checks,null,2);
+})();
+</script>

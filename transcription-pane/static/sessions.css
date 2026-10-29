@@ -149,6 +149,11 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
 .program > .program-head:not(:hover) { background:var(--bg); }
 /* New Manager and the list controls stay in view while the list scrolls under them */
 .side-top { position:sticky; top:0; z-index:3; background:var(--bg); padding-bottom:2px; }
+/* Compact header is CSS-only: editor-owned forms, drafts, disclosures and filters stay mounted and untouched.
+   The sticky Manager family and every scrolling list section remain; a nonempty problem notice still shows. */
+body.sessions-compact-header :is(#claude-new-manager-row,#quota-bar,#sessions-view-row,#sessions-host-load,#sessions-freshness,#sessions-info,#sessions-native-history) { display:none !important; }
+body.sessions-compact-header #sessions-notice:empty { display:none; }
+#sessions-compact-header[aria-pressed=true] { color:var(--focus); border-color:var(--focus); }
 .new-manager { margin-bottom:6px; }
 #claude-new-manager { width:100%; font-weight:650; background:var(--new-manager-bg); border-color:var(--new-manager-border); color:var(--new-manager-text); }
 #claude-new-manager:hover:not(:disabled) { filter:brightness(1.2); }
