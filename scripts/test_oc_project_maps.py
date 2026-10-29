@@ -273,7 +273,7 @@ def test_quick_program_infers_before_writes_records_maps_and_passes_fresh_route(
         return True
 
     monkeypatch.setattr(oc_quick, "create_home", home)
-    monkeypatch.setattr(oc_quick, "write_root_and_board", write)
+    monkeypatch.setattr(oc_quick, "write_root", write)
     monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: starts.append(kw) or "ses_worker")
     monkeypatch.setattr(oc_seat, "start_quick_fork", lambda **kw: starts.append(kw) or "ses_worker")
     monkeypatch.setattr(oc_seat, "refuse_claude_fork", lambda *args: None)
@@ -285,7 +285,7 @@ def test_quick_program_infers_before_writes_records_maps_and_passes_fresh_route(
     if omit:
         flags += ["--no-map"]
     monkeypatch.setattr(sys, "argv", ["oc_quick.py", "--parent", "[ap:PARENT]", "--title", "fixture", "--job",
-                                     str(job), "--route", route, "--authority", "Dan: go", "--board", "", *flags])
+                                     str(job), "--route", route, "--authority", "Dan: go", "--purpose", "For Dan.", "--board", "", *flags])
     assert oc_quick.main() == 0
     expected = [] if omit else [A]
     policy, _ = oc_common.quick_policy(notes[0])
@@ -303,7 +303,7 @@ def test_quick_program_dry_run_shows_inferred_maps_without_writes(repos, tmp_pat
     monkeypatch.setattr(oc_quick, "load_config", lambda: {})
     monkeypatch.setattr(oc_quick, "check_runtimes", lambda *args, **kwargs: None)
     monkeypatch.setattr(sys, "argv", ["oc_quick.py", "--parent", "[ap:PARENT]", "--title", "fixture", "--job",
-                                     str(job), "--route", "scouted", "--authority", "Dan: go", "--board", "", "--dry-run"])
+                                     str(job), "--route", "scouted", "--authority", "Dan: go", "--purpose", "For Dan.", "--board", "", "--dry-run"])
     assert oc_quick.main() == 0
     out = capsys.readouterr().out
     assert oc_common.quick_policy(out)[0]["maps"] == [A]
