@@ -69,6 +69,7 @@ selected = cards.all(['ABC123', 'DEF456'])  # core -> card; local only
 card = await cards.sync(wf, '[ap:ABC123]', source='fresh')  # a single open
 card = await cards.sync(wf, '[ap:ABC123]')  # starred --sync
 cards.resume('ABC123')  # accepted resume/relaunch; local only, absent card: no-op
+cards.resume('ABC123', halted_only=True)  # confirmed Conductor steer; current halt checked under the same lock
 key, reason = group(card, live=True, quiet_since=None, sealed=False, mark=None)
 ```
 

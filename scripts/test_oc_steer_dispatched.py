@@ -137,3 +137,18 @@ def test_worker_and_dry_run_never_stamp_program_resume(env):
     assert steer(env, sid=s['id'])[0] == 0 and not env.resumed
     env.sessions = [{'id': 'ses_cond1', 'metadata': {'kind': 'conductor'}}]
     assert steer(env, sid='ses_cond1', dry_run=True)[0] == 0 and not env.resumed
+
+
+def test_explicit_legacy_registry_conductor_stamps_without_extra_root_read(env, monkeypatch):
+    from test_oc_launch_claude import root_note
+    reads = []
+    class WF:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def read_note(self, root):
+            reads.append(root)
+            return PROG, root_note()
+    monkeypatch.setattr(oc_steer, 'Workflowy', WF)
+    env.sessions = [{'id': 'ses_old1', 'title': PROG + '-001 · old unlabelled Conductor'}]
+    assert steer(env, sid='ses_old1')[0] == 0
+    assert reads == [PROG] and env.resumed == [(PROG, {'halted_only': True})]

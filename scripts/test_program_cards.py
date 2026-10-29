@@ -114,6 +114,26 @@ def test_card_title_strips_decorated_prefix_without_cropping(prefix):
     assert pc.program_title('[ap:ABC123] ' + prefix + 'Full title — including this tail #prog-root') == 'Full title — including this tail'
 
 
+def test_existing_card_write_repairs_its_title_in_the_same_edit(tmp_path):
+    wf = Workflowy(existing=[record()])
+    wf.root['name'] = ROOT + ' 🔱 PROGRAM · Entire title — keep this tail #prog-root'
+    card = run(store(tmp_path).write(wf, ROOT, by='Manager', owed='none'))
+    edit = next(params for family, verb, params in wf.calls if (family, verb) == ('node', 'edit'))
+    assert edit['name'] == '📇 Card · Entire title — keep this tail'
+    assert card['title'] == 'Entire title — keep this tail'
+
+
+def test_halted_only_resume_uses_the_locked_current_result(tmp_path):
+    cards = store(tmp_path)
+    wf = Workflowy()
+    run(cards.write(wf, ROOT, by='C', purpose='Why'))
+    assert cards.resume(ROOT, at=AT + 300, halted_only=True) is None
+    wf.root['note'] = quick_note('halted', 'Choose?')
+    run(cards.write(wf, ROOT, by='C', result='Waiting'))
+    assert cards.resume(ROOT, at=AT + 300, halted_only=True)['resumed_at'] == AT + 300
+    assert cards.resume(ROOT, at=AT + 400, halted_only=True) is None
+
+
 def test_purpose_revision_preserves_other_parts_and_reason():
     original = parts(result='Landed', owed='Dan: inspect')
     revised = pc.replace_parts(original, purpose='New direction.', by='Conductor -002', at=AT + 120, why='discovery')

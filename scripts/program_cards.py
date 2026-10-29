@@ -557,15 +557,19 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.resume,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Stamp only the existing local card at an accepted resume/relaunch, under the same program flock; retain text/state/cache provenance, never create a Workflowy write or re-star the program.,
+    #   comment=Stamp the existing local card at accepted resume/relaunch under the same flock; halted_only checks the current halted Result inside that lock for confirmed Conductor steers, retaining text/provenance and never writing Workflowy or stars.,
     # ]
-    def resume(self, root, *, at=None):
-        """Local lifecycle exception to Workflowy-first; absent card is a no-op."""
+    def resume(self, root, *, at=None, halted_only=False):
+        """Local-only; absent card is a no-op, and halted_only tests under the lock."""
         core = core_of(root)
         with self._locked(core):
             card = self.load(core)
             if card is None:
                 return None
+            if halted_only:
+                result = card.get('result') or {}
+                if result.get('state') != 'halted' or (card.get('resumed_at') or 0) > result['at']:
+                    return None
             at = self.clock() if at is None else at
             card['resumed_at'] = max(card.get('resumed_at') or at, at)
             card['written_at'] = self.clock()

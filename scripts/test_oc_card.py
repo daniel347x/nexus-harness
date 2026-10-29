@@ -117,6 +117,15 @@ def test_birth_validation_reuses_part_limits(env):
         cli.validate_birth('Purpose', ['Dan: ' + 'x' * 1400])
 
 
+def test_default_writer_uses_the_existing_caller_owner(monkeypatch):
+    import oc_launch
+    monkeypatch.delenv('OC_CARD_BY', raising=False)
+    monkeypatch.setattr(oc_launch, 'launched_by', lambda: 'cc-real-caller')
+    assert cli.parser().parse_args([ROOT]).by == 'cc-real-caller'
+    monkeypatch.setenv('OC_CARD_BY', 'Conductor -001')
+    assert cli.parser().parse_args([ROOT]).by == 'Conductor -001'
+
+
 def test_only_current_halt_is_resumed_on_steer(env):
     wf, cards = env
     cli.main([ROOT, '--purpose', 'Purpose'])

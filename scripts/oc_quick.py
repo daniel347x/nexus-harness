@@ -407,7 +407,10 @@ def main() -> int:
             raise SystemExit(str(e))
         oc_seat._SESSION_OVERRIDE = a.session
     session = a.session or str(load_config().get("manager_session") or "?")
-    a.card_by = f'forklift/Manager-Session-{session}'
+    a.card_by = f'Manager-Session-{session}'
+    for part in card_plan.values():
+        if part:
+            part['by'] = a.card_by
 
     # ---- the fork boundary
     fork_from, before = None, None

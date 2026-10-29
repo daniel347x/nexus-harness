@@ -244,13 +244,15 @@ async def find_worker_socket(program: str, session: dict) -> tuple[str | None, s
 #   role=resolve_conductor,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Resolve the explicit target or newest live registry Conductor on either backend; the already-needed explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp, without another read pass.,
 # ]
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
                             oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
     """→ (session, root_name_line, program short name, registry row or None). The session is an OpenCode session
     dict, or for a Claude Code target the dict claude_target returns (`backend: claude`, with its host record).
     sessions None = OpenCode did not answer (oc_error says why): only a Claude target can still be steered, and only
-    when it is the program's NEWEST bound row (an OpenCode row above it may be live: never steer past it)."""
+    when it is the program's NEWEST bound row (an OpenCode row above it may be live: never steer past it).
+    An explicit root read also records registry evidence for a legacy Conductor's resume stamp."""
     by_id = sessions_by_id(sessions) if sessions is not None else {}
     root_name = ""
     row = None
@@ -264,7 +266,8 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
         # still read the root (for --record naming); tolerate Workflowy being down
         try:
             async with Workflowy() as wf:
-                root_name, _ = await wf.read_note(program)
+                root_name, root_note = await wf.read_note(program)
+                s = {**s, '_program_conductor': any(row_session_id(r) == s['id'] for r in registry_rows(root_note))}
         except Exception as e:  # noqa: BLE001
             print(f"(note: Workflowy root read failed, naming falls back to the handle: {str(e)[:120]})")
         return s, root_name, program_short_name(root_name, program), None
@@ -487,6 +490,7 @@ def claude_quota(host) -> str:
 #   comment=Steer a Claude target now or after its turn with the same composition/record; only confirmed Conductor delivery supersedes a current local halted card via resumed_at, never a queued-only message or direct worker steer.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str) -> int:
+    """Deliver/record a Claude steer; only confirmed Conductor delivery stamps a current local halt as resumed."""
     host, eid, record = target["host"], target["id"], target["record"]
     role = str(record.get("role") or "?")
     is_worker = role in oc_backend.SEAT_ROLES or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS
@@ -707,6 +711,7 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
 #   comment=Resolve and relay a Dan steer on either backend; preserve direct-worker and receipt rules, and stamp a current halted card only after confirmed delivery to its Conductor, never dry-run or pending inbox acceptance.,
 # ]
 async def run(args: argparse.Namespace) -> int:
+    """Relay/confirm on either backend; direct workers and pending-only messages never stamp a program resume."""
     switching = bool(getattr(args, "model", None) or getattr(args, "variant", None))
     if switching and args.sid and not is_claude_handle(args.sid):
         print("❌ --model/--variant are not implemented yet for OpenCode sessions; nothing sent.")
@@ -798,7 +803,7 @@ async def run(args: argparse.Namespace) -> int:
     print((f"✅ {state}: " if ok else "❌ NOT confirmed: ") + detail)
     if not ok:
         return 1
-    if not is_worker and state == 'delivered' and (row is not None or session.get('agent') == 'conductor'
+    if not is_worker and state == 'delivered' and (row is not None or session.get('_program_conductor') or session.get('agent') == 'conductor'
                                                 or md.get('kind') == 'conductor'):
         resume_card(args.program, halted_only=True)
 

@@ -14,6 +14,12 @@ from oc_common import WorkflowyHTTP
 from program_cards import ProgramCards, render_note, replace_parts
 
 
+def default_writer():
+    # Reuse the launcher's nearest-runtime caller rule when both ids were inherited.
+    from oc_launch import launched_by
+    return os.environ.get('OC_CARD_BY') or launched_by() or 'oc.sh card'
+
+
 def validate_birth(purpose, owed=None, *, by='launcher'):
     """Use the grammar owner's checks before a launch's first side effect."""
     if purpose is None:
@@ -36,13 +42,7 @@ async def write_birth(wf, root, *, purpose, owed=None, by='launcher', kind=None)
 def resume_card(root, *, halted_only=False):
     """Lifecycle stamp through the store; a delivery is never undone by a cache failure."""
     try:
-        cards = ProgramCards()
-        if halted_only:
-            card = cards.load(root)
-            result = (card or {}).get('result') or {}
-            if result.get('state') != 'halted' or (card.get('resumed_at') or 0) > result['at']:
-                return None
-        return cards.resume(root)
+        return ProgramCards().resume(root, halted_only=halted_only)
     except Exception as error:
         print(f'⚠️ program {root} resume stamp failed: {error}', flush=True)
         return None
@@ -58,8 +58,7 @@ def parser():
     state = p.add_mutually_exclusive_group()
     state.add_argument('--done', dest='state', action='store_const', const='done')
     state.add_argument('--halted', dest='state', action='store_const', const='halted')
-    p.add_argument('--by', default=os.environ.get('OC_CARD_BY') or os.environ.get('OPENCODE_SESSION_ID')
-                   or os.environ.get('CC_CONTEXT_EXECUTION_ID') or 'oc.sh card', help='writer stamp (default: caller or oc.sh card)')
+    p.add_argument('--by', default=default_writer(), help='writer stamp (default: caller or oc.sh card)')
     p.add_argument('--why', default='revised', help='Purpose revision reason, e.g. steered or discovery')
     p.add_argument('--show', action='store_true', help='print the card after writing, or open/heal it')
     p.add_argument('--json', action='store_true', help='print the shared local projection as JSON')

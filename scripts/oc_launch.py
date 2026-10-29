@@ -2,6 +2,7 @@
 """oc_launch.py — seat a Conductor session end to end: registry reserve → fixed ignition → bind.
 
     oc.sh launch "[ap:PROG]" (--seeded | --resume) --model providerID/modelID [--variant high]
+                                [--purpose "‹for Dan; required at birth›"] [--owed "Dan: …"]
                                 [--brief "[ap:X]" ...] --authority "[ap:Y]" [--human-present] [--name 'short name']
                                 [--force] [--dry-run]
 
@@ -18,7 +19,9 @@ The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
   2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back — skipped when adopting
      A full program's first --seeded row 001 is its scripted birth: star it in SessionPins (Favorite programs),
      with an inert reservation comment claiming the attempt so a failed unbound launch cannot re-star on retry.
-     Quick programs were starred when oc_quick created their root. Resumes, promotions and later launches never star;
+      Require/validate inline --purpose (and optional --owed) before any birth write; write its first-child card
+      after the star. A failed card warns with its exact repair command and never abandons the launch.
+      Quick programs were starred and carded when oc_quick created their root. Resumes, promotions and later launches never star;
      a failed star only warns, never blocks the launch. No Manager App/server is needed.
   3. compose the FIXED ignition sentence (never varied; the orientation lives in the global system prompt since Manager-Session-069):
        You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
@@ -337,7 +340,8 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   comment=Seat either Conductor backend; before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; dry-run only prints; registry/title/one-active/ignition rules stay unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
-    """Reserve/adopt, verify, ignite and bind; only a full program's unclaimed first seeded row is a birth."""
+    """Reserve/adopt, verify, ignite and bind; validate/card only the unclaimed first full seeded birth,
+    and stamp the local resume only after a successful resume/self-resume bind."""
     program = args.program
     core = ap_core(program)
     if not core:
@@ -387,7 +391,8 @@ async def run(args: argparse.Namespace) -> int:
         card_plan = None
         if birth:
             try:
-                card_plan = validate_birth(getattr(args, 'purpose', None), getattr(args, 'owed', None))
+                card_plan = validate_birth(getattr(args, 'purpose', None), getattr(args, 'owed', None),
+                                           by=launched_by() or 'Manager launch')
             except ValueError as error:
                 raise SystemExit(str(error)) from None
         # ---- SELF-RESUME ([ap:O3EZZY], Manager-Session-031): the caller IS the running conductor of this program,
