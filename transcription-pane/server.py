@@ -31,6 +31,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/pins                  {schemaVersion 1, key, pinned} or {schemaVersion 1, key, mark keep|null}:
                                   set/clear one ★ pin or its Keep mark and answer the
                                    store's pins; same origin policy as /m
+  GET  /api/showcase              every visual-only 📌 showcase pin from its own sidebar-showcase.json beside
+                                   the ★ pin store (never favorites, cards or Workflowy); same origin policy as /m
+  POST /api/showcase             {schemaVersion 1, key, pinned}: set/clear one showcase pin and answer the
+                                   store's showcase; same origin policy as /m, no cap or confirmation
   GET  /api/program-cards          every favorite grouped from local cards, pins and existing live/seal evidence
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
                                   failing soft to the local copy; same origin policy as /m on every card route
@@ -123,11 +127,15 @@ from universe import UniverseEvidence  # noqa: E402  (the one live-universe evid
 from program_cards import ProgramCards, core_of as program_card_core  # noqa: E402
 import pane_program_cards  # noqa: E402
 from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots, _description as view_root_description  # noqa: E402
+from showcase import Showcase  # noqa: E402  (the visual-only 📌 store beside the one ★ store)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
 _session_universe = UniverseEvidence()
 _program_cards = ProgramCards(_session_universe.pins.path)
+# The visual-only 📌 showcase keeps its own file beside the ★ store; it is never fed
+# into favorites, cards or program records, and a ★ pin never reaches it.
+_showcase = Showcase()  # its own sidebar-showcase.json beside the settings ★ store
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -1711,7 +1719,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files, local View images, the one ★ pin/Keep store and local program-card groups with bounded single-card healing and Clear/Undo, and shared View recent roots; observation remains separate from inspector and Send/control.,
+#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files, local View images, the one ★ pin/Keep store and its independent visual-only 📌 showcase store, local program-card groups with bounded single-card healing and Clear/Undo, and shared View recent roots; observation remains separate from inspector and Send/control.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -2309,6 +2317,44 @@ class Handler(BaseHTTPRequestHandler):
                                            'error': str(error)})
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'pin store write failed'})
+
+    # @beacon[
+    #   id=opc-pane@Handler._showcase_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET/POST /api/showcase behind the unchanged /m origin guard: the visual-only 📌 store (its own sidebar-showcase.json beside session-pins.json, never favorites, cards or Workflowy). GET answers every showcase pin; POST sets/clears exactly {schemaVersion 1, key, pinned true|false}; no query, cap, expiry or confirmation.,
+    # ]
+    def _showcase_route(self, query):
+        """The visual-only 📌 store: set/unset a showcase pin beside the one ★ store."""
+        store = getattr(self.server, 'showcase', None) or _showcase
+        try:
+            self._claude_origin()
+            if self.command == 'GET':
+                if query:
+                    raise ReaderError(400, 'schema', 'showcase takes no query')
+                return self._json(200, {'schemaVersion': 1, 'showcase': store.all()})
+            if self.command != 'POST':
+                raise ReaderError(405, 'method', 'showcase is GET or POST only')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON showcase request only')
+            args = self._bounded_json(64 * 1024)
+            if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1
+                    or not isinstance(args.get('key'), str)
+                    or set(args) != {'schemaVersion', 'key', 'pinned'} or type(args['pinned']) is not bool):
+                raise ReaderError(400, 'schema', 'a showcase pin needs exactly schemaVersion 1, key and pinned true|false')
+            try:
+                store.set(args['key'], args['pinned'])
+            except ValueError as error:
+                raise ReaderError(400, 'schema', str(error)) from error
+            return self._json(200, {'schemaVersion': 1, 'showcase': store.all()})
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1,
+                                           'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
+                                           'error': str(error)})
+        except (OSError, UnicodeError):
+            return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'showcase store write failed'})
 
     # @beacon[
     #   id=opc-pane@Handler._program_cards_route,
@@ -3329,6 +3375,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._read_aloud_route(parsed.path, parsed.query)
         if parsed.path == "/api/pins":
             return self._pins_route(parsed.query)
+        if parsed.path == "/api/showcase":
+            return self._showcase_route(parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == "/api/view/roots":
@@ -3440,6 +3488,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pins":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "pins grant no cross-origin preflight"})
+        if path == "/api/showcase":
+            return self._json(403, {"schemaVersion": 1, "status": "origin",
+                                    "error": "showcase grants no cross-origin preflight"})
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})

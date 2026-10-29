@@ -137,6 +137,31 @@ class Inventory(unittest.TestCase):
             self.evidence.pins.set(key, False)
         self.assertTrue(any(p.get('execution_ids') for m, p in host.calls if m == 'list'))
 
+    def test_visual_pins_discover_old_done_programs_and_sessions_without_starring(self):
+        host = FakeHost([record(1, core='OLD001'), record(2, core='OLD001'), record(3)])
+        facade = self.facade(host)
+        self.assertEqual(self.all_rows(facade), [])
+        for key, count in (('program:OLD001', 2), ('session:claude:' + host.records[2]['execution_id'], 1)):
+            with self.subTest(key=key):
+                self.evidence.showcase.set(key)
+                self.assertEqual(len(self.all_rows(facade)), count)
+                self.evidence.showcase.set(key, False)
+                self.assertEqual(self.all_rows(facade), [])
+        self.assertEqual(self.evidence.pins.all(), {})
+        self.assertFalse(self.evidence.pins.path.exists())
+        self.assertTrue(any('OLD001' in p.get('programs', []) for m, p in host.calls if m == 'list'))
+        self.assertTrue(any(p.get('execution_ids') == [host.records[2]['execution_id']] for m, p in host.calls if m == 'list'))
+
+    def test_visual_pin_keeps_an_old_opencode_root_in_week_without_starring(self):
+        old = session(1, days=200)
+        reader = OpenCodePrograms(request=FakeOpenCode([old]), clock=lambda: self.now[0], spawn=lambda work: work(), universe_state=self.evidence)
+        self.assertEqual(reader.programs(view='week')['sessions'], [])
+        self.evidence.showcase.set('session:opencode:' + old['id'])
+        self.assertEqual([r['id'] for r in reader.programs(view='week')['sessions']], [old['id']])
+        self.assertEqual(self.evidence.pins.all(), {})
+        self.evidence.showcase.set('session:opencode:' + old['id'], False)
+        self.assertEqual(reader.programs(view='week')['sessions'], [])
+
     def test_ended_busy_uses_seat_busy_and_a_live_flip_appears_next_poll_and_inventory(self):
         host = FakeHost([record(1, core='ABC123'), record(2, core='ABC123'),
                          record(3, pending_recovery={'pending': True})])

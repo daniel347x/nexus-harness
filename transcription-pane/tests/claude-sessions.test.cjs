@@ -36,6 +36,7 @@ function fixture(transport,{embedded=true,opencode,family,storage}={}) {
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,Date:class extends Date{static now(){return time;}},
     setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
     BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{
+      if(url==='/api/showcase')return new Response(JSON.stringify({schemaVersion:1,showcase:{}}));
       if(url==='/api/program-cards')return new Response(JSON.stringify({error:'older fixture server'}),{status:404});
       // The list cadence's unwindowed Manager summary read is its own lane, never a conversation page nor a
       // windowed inventory read; its paired OpenCode programs read keeps the test's own rows.

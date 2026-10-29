@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from universe import UniverseEvidence, unit_keys, universe
 from oc_history_settings import load
 from oc_pins import SessionPins
+from showcase import Showcase
 
 DAY = 86_400_000
 NOW = 1_800_000_000_000
@@ -108,6 +109,25 @@ class UniverseTests(unittest.TestCase):
             state.publish_idle('claude', {'IDLE01': NOW - 90 * DAY}, NOW)
             # No TTL: the frozen slow-scan answer lasts until its owner publishes another.
             self.assertIn('program:IDLE01', state.project('week', NOW + DAY)[0])
+
+    def test_visual_pins_keep_old_done_units_without_creating_or_changing_stars(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch)
+            stars, pins = SessionPins(path / 'stars.json'), Showcase(path / 'showcase.json')
+            state = UniverseEvidence(settings=self.settings, pins=stars, showcase=pins, ledger=lambda: {'OLD001': {}})
+            state.publish('claude', [row('claude:cc-old', program='OLD001'), row('claude:cc-peer', program='OLD001')])
+            free = 'ses_12345678'
+            state.publish('opencode', [row('opencode:' + free)])
+            self.assertEqual(state.project('week', NOW)[0], set())
+            pins.set('program:OLD001')
+            pins.set('session:opencode:' + free)
+            selected, assignment = state.project('week', NOW)
+            self.assertEqual(selected, {'program:OLD001', 'session:opencode:' + free})
+            self.assertIn(assignment['claude:cc-peer'], selected)
+            self.assertEqual(stars.all(), {})
+            self.assertFalse(stars.path.exists())
+            pins.set('program:OLD001', False)
+            self.assertEqual(state.project('week', NOW)[0], {'session:opencode:' + free})
 
 
 if __name__ == '__main__':

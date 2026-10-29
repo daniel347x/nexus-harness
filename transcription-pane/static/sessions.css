@@ -382,6 +382,11 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-star.starred[data-card-group=unjudged] { color:var(--side-meta); }
 .session-star:hover,.session-star:focus-visible { background:var(--surface-3); outline:1px solid var(--side-selected-outline); }
 .phone-programs .session-star { min-width:28px; min-height:28px; line-height:28px; text-align:center; touch-action:manipulation; }
+.session-showcase { flex:none; display:inline-block; align-self:center; font-size:13px; line-height:18px; padding:0 3px; opacity:.45; cursor:pointer; user-select:none; border-radius:3px; }
+.session-showcase.showcased { opacity:1; background:var(--surface-3); }
+.session-showcase:hover,.session-showcase:focus-visible { opacity:1; outline:1px solid var(--side-selected-outline); }
+.phone-programs .session-showcase { min-width:28px; min-height:28px; line-height:28px; text-align:center; touch-action:manipulation; }
+.showcase-empty { color:var(--side-meta); padding:4px 8px; font-size:var(--side-fs); }
 
 /* Quick-glance cards are not View: outside #sessions-list, over the page, no history or navigation. */
 .program-title > .program-card-open { flex:none; align-self:center; padding:0 3px; margin:0 0 0 2px; min-height:18px; border:0; border-radius:3px; background:transparent; color:var(--text); font-size:12px; line-height:18px; cursor:pointer; }

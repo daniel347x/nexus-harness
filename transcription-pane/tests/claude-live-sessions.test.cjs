@@ -10,8 +10,8 @@ const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
-function fixture(transport,{opencode,telemetry,storage,pins,sidebarOnly=false,family}={}) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],familyRequests=[];let selection=null,clock=null,familyPending=false;
+function fixture(transport,{opencode,telemetry,storage,pins,showcase,sidebarOnly=false,family}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],familyRequests=[];let selection=null,clock=null,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
   // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
   const familyClaude=url=>url.startsWith('/api/claude/sessions') && /[?&]role=Manager(?:&|$)/.test(url);
@@ -35,6 +35,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,sidebarOnly=false,fa
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
     // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
     if(url==='/api/pins'){pinRequests.push([url,opts]);const d=await pins?.(url,opts) ?? {schemaVersion:1,pins:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
+    if(url==='/api/showcase'){showcaseRequests.push([url,opts]);const d=await showcase?.(url,opts) ?? {schemaVersion:1,showcase:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
     // Cards are another local-only lane. These legacy viewer tests emulate an older pane; the actual-markup
     // program-cards fixtures exercise the supported API, text and action requests independently.
     if(url==='/api/program-cards')return new Response(JSON.stringify({error:'older fixture server'}),{status:404});
@@ -53,7 +54,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,sidebarOnly=false,fa
   }};
   vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
-  return {api,doc,el,requests,ocRequests,teleRequests,pinRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('Programs opens host summaries only; native history is one deliberate read and stays through later host refreshes',async()=>{
   const native={...host,source:'linux-history',sessionRef:'native-old',executionId:null,uuid:'native-old',title:'An unmanaged transcript'};
@@ -880,6 +881,82 @@ test('Favorite programs preserves OpenCode running hover holds and restores plac
   await f.api.toggleStar('program:FAVOC1');
   assert.ok(Object.hasOwn(f.api.state.stars,'program:FAVOC1'));assert.equal(f.api.state.placed.get('p:FAVOC1'),'favorite');
   assert.equal(find(favorite(),'program').length,1);assert.match(f.el('sessions-status').textContent,/Star was not saved/);
+});
+
+for(const sidebarOnly of [false,true])test(`Pinned showcase section and only filter keep full top-level entries, independent of stars on ${sidebarOnly?'phone':'desktop'}`,async()=>{
+  const manager={...host,uuid:U(600),executionId:cc(600),sessionRef:'pin-manager',role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-233'},
+    full=cond(601,'PINFL1',1,{lineage:{quickProgram:false},lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}}),
+    quick=cond(602,'PINQK1',1),lead=seat(603,{kind:'seat',quick:true,title:'freestanding lead'}),
+    child=seat(604,{kind:'helper',quick:true,parentSeat:cc(603),title:'nested helper'}),
+    flat={...host,uuid:U(605),executionId:cc(605),sessionRef:'pin-flat',role:'worker',displayRole:'worker',title:'Manager direct job'},
+    oc=ocRow('pinfree',{program:null,kind:'seat',quick:true,title:'freestanding OpenCode quick fork'});
+  const stars={'program:PINFL1':{pinned_at:44,mark:'keep'}};let saved={};
+  const f=fixture(sessionsOf(manager,full,quick,lead,child,flat),{sidebarOnly,opencode:()=>ocEnv([oc]),pins:()=>({schemaVersion:1,pins:stars}),showcase:(_url,opts)=>{
+    if(opts.method==='POST'){const body=JSON.parse(opts.body);if(body.pinned)saved[body.key]={pinned_at:55};else delete saved[body.key];}
+    return {schemaVersion:1,showcase:{...saved}};
+  }});
+  await f.api.list();await f.api.ocList();await f.api.loadShowcase();await f.api.loadStars();
+  const keys=['program:PINFL1','program:PINQK1',f.api.starKey(lead),f.api.starKey(flat),'session:opencode:'+oc.id];
+  const pins=find(f.el('sessions-list'),'session-showcase').map(n=>n.dataset.showcase);
+  for(const key of keys)assert.ok(pins.includes(key),'top-level pin '+key);
+  for(const button of find(f.el('sessions-list'),'session-showcase')){const siblings=button.parentNode.children;
+    assert.equal(siblings[siblings.indexOf(button)-1]?.className,'session-star','📌 is beside ★ even when the top-level tree has a child-count marker');}
+  assert.ok(!pins.includes(f.api.starKey(child)) && !pins.includes(f.api.starKey(full)),'program members and nested helpers do not get top-level visual pins');
+  for(const key of keys)await f.api.toggleShowcase(key);
+  const group=()=>f.el('sessions-list').children.find(g=>g.dataset.group==='programs:showcase');
+  assert.equal(f.el('sessions-pinned').children.length,1,'sticky Manager family stays above Pinned');
+  assert.deepEqual(f.el('sessions-list').children.slice(0,2).map(g=>g.dataset.group),['programs:showcase','programs:favorite']);
+  assert.equal(find(group(),'program').length,2,'running and done programs both drawn here, not as stubs');
+  assert.equal(find(group(),'session-stub').length,0);assert.equal(find(group(),'section-active').length,0,'Pinned never hides quiet entries with active only');
+  assert.ok(find(f.el('sessions-list'),'session-stub').every(n=>n.textContent.endsWith('shown in Pinned') || n.textContent.endsWith('pinned at top')));
+  assert.equal(find(group(),'session-showcase').length,5,'every full entry has one pin');
+  const before=JSON.stringify([...f.api.state.lineageOpen]),target=f.api.state.target;
+  f.api.state.sections.collapsed.add('programs:showcase');f.api.inventory();
+  f.el('sessions-role').value='showcase';f.el('sessions-role').onchange();
+  assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['programs:showcase']);
+  assert.equal(f.el('sessions-pinned').hidden,true);if(sidebarOnly)assert.equal(f.el('sessions-pinned-fold').hidden,true);
+  assert.equal(f.el('sessions-native-history').hidden,true);assert.equal(find(group(),'program').length,2,'Pinned only opens the section even when folded in All');
+  assert.equal(JSON.stringify([...f.api.state.lineageOpen]),before,'switching filters changes no saved tree choices');
+  assert.equal(f.api.state.target,target);assert.deepEqual(JSON.parse(JSON.stringify(f.api.state.stars)),stars);
+  assert.equal(f.pinRequests.filter(([,o])=>o?.method==='POST').length,0);
+  f.el('sessions-role').value='conductor';f.el('sessions-role').onchange();assert.equal(group(),undefined,'ordinary role filters keep flattened matches');
+  f.el('sessions-role').value='all';f.el('sessions-role').onchange();assert.equal(group().children.length,1,'return restores the previous section fold');
+  f.api.state.sections.collapsed.delete('programs:showcase');f.api.inventory();
+  await f.api.toggleShowcase('program:PINFL1');
+  assert.equal(f.api.state.placed.get('p:PINFL1'),'running','unpin restores the prior Running now/favorite placement');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.api.state.stars)),stars);
+  for(const file of ['sessions.html','m-programs.html'])assert.match(fs.readFileSync(path.join(__dirname,'../static',file),'utf8'),/<option value="showcase">📌 Pinned only<\/option>/);
+});
+
+for(const sidebarOnly of [false,true])test(`Pinned showcase is unpaged for programs and free roots, and only mode has a quiet empty line on ${sidebarOnly?'phone':'desktop'}`,()=>{
+  const f=fixture(undefined,{sidebarOnly}),programs=Array.from({length:17},(_,i)=>cond(700+i,'PIN'+String(i).padStart(3,'0'),1)),
+    roots=Array.from({length:35},(_,i)=>seat(750+i,{kind:'seat',quick:true,title:'pinned root '+i}));
+  f.api.state.inventory=[...programs,...roots];f.api.state.showcase=Object.fromEntries([...programs.map(r=>['program:'+r.lineage.program,{}]),...roots.map(r=>[f.api.starKey(r),{}])]);
+  f.api.inventory();f.el('sessions-role').value='showcase';f.el('sessions-role').onchange();
+  const group=f.el('sessions-list').children[0];assert.equal(find(group,'program').length,17);assert.equal(find(group,'session-showcase').length,52);
+  assert.equal(find(group,'group-foot').length,0);assert.equal(find(group,'session-stub').length,0);
+  f.api.cyclePhoneTree();assert.equal(find(f.el('sessions-list'),'session-showcase').length,52,'global collapse retains every Pinned entry');
+  f.api.state.showcase={};f.api.inventory();assert.equal(f.el('sessions-list').children.length,1);
+  assert.equal(find(f.el('sessions-list'),'showcase-empty').length,1);assert.match(f.el('sessions-list').textContent,/Nothing pinned yet.*📌.*every session/s);
+});
+
+test('Pinned showcase round trips, failed writes, rapid toggles and stale reads never touch stars',async()=>{
+  let saved={},fail=false,release;const writes=[];
+  const f=fixture(undefined,{showcase:(_url,opts)=>{
+    if(opts.method==='POST'){const b=JSON.parse(opts.body);writes.push(b);if(fail)return new Response(JSON.stringify({error:'disk unavailable'}),{status:500});
+      if(b.pinned)saved[b.key]={pinned_at:123};else delete saved[b.key];}
+    if(release===null)return new Promise(resolve=>release=()=>resolve({schemaVersion:1,showcase:{}}));
+    return {schemaVersion:1,showcase:{...saved}};
+  }});
+  await f.api.loadShowcase();await f.api.toggleShowcase('program:PIN001');assert.equal(saved['program:PIN001'].pinned_at,123);
+  const reload=fixture(undefined,{showcase:()=>({schemaVersion:1,showcase:{...saved}})});await reload.api.loadShowcase();assert.ok(reload.api.state.showcase['program:PIN001']);
+  fail=true;await f.api.toggleShowcase('program:PIN001');assert.ok(f.api.state.showcase['program:PIN001']);assert.match(f.el('sessions-notice').textContent,/Pin was not saved.*disk unavailable/);
+  fail=false;await Promise.all([f.api.toggleShowcase('program:PIN001'),f.api.toggleShowcase('program:PIN001')]);
+  assert.deepEqual(writes.slice(-2).map(b=>b.pinned),[false,true]);assert.ok(saved['program:PIN001']);
+  release=null;const old=f.api.loadShowcase();await f.flush();const finish=release;
+  await f.api.toggleShowcase('program:PIN002');finish();await old;assert.ok(f.api.state.showcase['program:PIN002'],'old GET cannot erase new intent');
+  assert.ok(writes.every(b=>JSON.stringify(Object.keys(b).sort())==='["key","pinned","schemaVersion"]'));
+  assert.equal(f.pinRequests.length,0);assert.equal(f.messages.length,0);
 });
 
 test('U2.2 inventory reaches beyond the former 1024 server-page cap',async()=>{

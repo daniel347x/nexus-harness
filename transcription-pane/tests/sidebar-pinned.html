@@ -1,0 +1,74 @@
+<!doctype html><meta charset="utf-8"><title>Pinned sidebar · desktop and phone actual markup</title>
+<style>body{margin:0}iframe{height:900px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script'),base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
+  const fixture=window.pinnedFixture={errors:[],posts:[],showcase:{},stars:{'program:DEMO01':{pinned_at:42,mark:'keep'}}};
+  try {
+    const [desktop,phone,css,phoneCss,js,order,core]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
+    for(const mobile of [false,true]) {
+      const label=mobile?'phone':'desktop',frame=document.getElementById('pane');frame.style.width=mobile?'390px':'1400px';
+      const mock=`
+        const fixture=parent.pinnedFixture;addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
+        window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
+        Object.defineProperty(window,'localStorage',{value:{getItem:()=>null,setItem(){}}});
+        const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+        const row=(n,role,title,lineage=null)=>({uuid:U(n),executionId:'cc-'+U(n),sessionRef:'s'+n,source:'host',generation:1,role,displayRole:role,title,sessionLabel:title,
+          createdAt:now-n,cwd:'/home/dan',lifecycle:role==='manager'?'live':'ended',state:role==='manager'?'ready':'exited',capabilities:{},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:false},...(lineage?{lineage}:{})});
+        const manager=row(1,'manager','Manager-Session-233'),demo=row(2,'conductor','Demo program',{program:'DEMO01',kind:'conductor',conductorN:1,quickProgram:true,title:'Demo program'}),
+          other=row(3,'conductor','Other program',{program:'OTHER1',kind:'conductor',conductorN:1,quickProgram:false,title:'Other program'});
+        other.lifecycle='live';other.state='ready';other.liveState.primary_turn_open=true;
+        const free={id:'ses_freepinned12',kind:'seat',quick:true,title:'Quick fork worker',createdAt:now,busy:false};
+        window.rows={claude:[manager,demo,other],oc:[free]};const env=x=>({schemaVersion:1,backend:'claude',...x});
+        window.fetch=async(url,opts={})=>{const u=new URL(url,'http://fixture');let data,status=200;
+          if(opts.method==='POST'){fixture.posts.push([u.pathname,JSON.parse(opts.body)]);if(u.pathname!=='/api/showcase')throw Error('unexpected mutation '+u.pathname);
+            const b=JSON.parse(opts.body);if(b.pinned)fixture.showcase[b.key]={pinned_at:100};else delete fixture.showcase[b.key];}
+          if(u.pathname==='/api/showcase')data={schemaVersion:1,showcase:{...fixture.showcase}};
+          else if(u.pathname==='/api/pins')data={schemaVersion:1,pins:fixture.stars};
+          else if(u.pathname==='/api/program-cards'){status=404;data={error:'no cards in this fixture'};}
+          else if(u.pathname==='/api/claude/sessions')data=env({sessions:rows.claude,hasMore:false,status:'complete'});
+          else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:rows.oc,observedAt:now};
+          else if(u.pathname==='/api/claude/turns')data=env({turnFacts:null});
+          else data={schemaVersion:1,status:'unavailable',backend:'telemetry',sessions:{},error:'not needed'};
+          return new Response(JSON.stringify(data),{status});};`;
+      const ready=new Promise(r=>frame.onload=r);
+      frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
+        .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
+        .replace('</body>',()=>[mock,core,order,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+          'window.api=opcClaudeHistory.create(document);api.state.inventory=rows.claude;api.state.inventoryAt=Date.now();api.state.oc={rows:rows.oc,status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await ready;await sleep(30);
+      const w=frame.contentWindow,d=frame.contentDocument,api=w.api,select=d.getElementById('sessions-role'),group=()=>d.querySelector('[data-group="programs:showcase"]'),
+        pin=key=>d.querySelector('.session-showcase[data-showcase="'+key+'"]'),choose=value=>{select.value=value;select.dispatchEvent(new w.Event('change'));};
+      await api.loadShowcase();await api.loadStars();await sleep(20);
+      check(label+': real drop-down has Pinned only',select.querySelector('option[value="showcase"]')?.textContent==='📌 Pinned only');
+      check(label+': program and freestanding quick-fork rows have 📌',!!pin('program:DEMO01')&&!!pin('session:opencode:ses_freepinned12'));
+      if(!mobile){pin('program:DEMO01').click();await sleep(30);}
+      check(label+': pin round trip paints the complete ended program in Pinned',!!group()?.querySelector('.program-head[data-anchor="p:DEMO01"]')&&pin('program:DEMO01').getAttribute('aria-pressed')==='true');
+      check(label+': Pinned follows the sticky Manager family and precedes Running now',!d.getElementById('sessions-pinned').hidden&&
+        [...d.querySelectorAll('#sessions-list > .session-group')].slice(0,2).map(n=>n.dataset.group).join(',')==='programs:showcase,programs:running');
+      check(label+': home/favorites have stubs, never a second complete drawing',d.querySelectorAll('.program-head[data-anchor="p:DEMO01"]').length===1&&
+        [...d.querySelectorAll('.session-stub')].filter(n=>n.textContent.includes('Demo program')).every(n=>n.textContent.endsWith('shown in Pinned')));
+      check(label+': 📌 is adjacent to ★',pin('program:DEMO01').previousElementSibling?.classList.contains('session-star'));
+      const before=JSON.stringify([...api.state.lineageOpen]);choose('showcase');
+      check(label+': Pinned only has exactly one section, no Manager family or native-history panel',d.querySelectorAll('#sessions-list > .session-group').length===1&&
+        !!group()&&d.getElementById('sessions-pinned').hidden&&d.getElementById('sessions-native-history').hidden&&(!mobile||d.getElementById('sessions-pinned-fold').hidden));
+      check(label+': changing filter preserves folds',JSON.stringify([...api.state.lineageOpen])===before);
+      group().querySelector('.program-head').click();await sleep(10);
+      check(label+': demo can be clicked through live in only mode',!!group().querySelector('.session-item .session-conversation, .session-item .session-read'));
+      choose('conductor');check(label+': other role views return their flattened list',!group()&&d.querySelectorAll('.session-crumb').length===2);
+      choose('all');check(label+': All restores Manager family, running and home sections',!d.getElementById('sessions-pinned').hidden&&!!d.querySelector('[data-group="programs:running"]')&&!!d.querySelector('[data-group="programs:full"]'));
+      pin('program:DEMO01').click();await sleep(30);choose('showcase');
+      check(label+': empty only mode is one quiet how-to line',!group().querySelector('.program,.session-item')&&group().querySelectorAll('.showcase-empty').length===1&&/Nothing pinned yet.*📌/.test(group().textContent));
+      check(label+': stars and Keep remain byte-for-byte unchanged',JSON.stringify(fixture.stars)==='{"program:DEMO01":{"pinned_at":42,"mark":"keep"}}');
+      choose('all');pin('program:DEMO01').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await sleep(30);
+      check(label+': keyboard pins again without toggling the program',Object.hasOwn(fixture.showcase,'program:DEMO01'));
+    }
+    check('only the separate showcase route was mutated; no browser errors · '+JSON.stringify(fixture.errors),fixture.posts.every(([route])=>route==='/api/showcase')&&fixture.errors.length===0);
+    document.body.dataset.testPassed='true';
+  }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}
+  document.getElementById('results').textContent=JSON.stringify(checks,null,2);
+})();
+</script>

@@ -19,6 +19,7 @@ if _SCRIPTS not in sys.path:
 import oc_history_settings
 import oc_seal_ledger
 from oc_pins import SessionPins
+from showcase import Showcase
 
 
 def session_key(identity):
@@ -71,14 +72,15 @@ def unit_keys(rows):
 #   id=opc-pane@universe,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=The ONE live-universe rule over independent millisecond evidence: whole source units enter by live/waiting, a session/program/subagent star, slow-scan unsealed activity within idle_unsealed_days (never Managers), or the selected activity window; all applies no rule and no cap.,
+#   comment=The ONE live-universe rule over independent millisecond evidence: whole source units enter by live/waiting, a session/program/subagent star or separate visual pin, slow-scan unsealed activity within idle_unsealed_days (never Managers), or the selected activity window; all applies no rule and no cap.,
 # ]
 def universe(view, now_ms, claude_rows, opencode_rows, ledger, pins, *, settings=None):
     """Return unit keys, not browser rows; no member of an admitted unit is split.
 
     ``live`` is supplied by each backend's existing liveness authority. Rule (c)
     uses only slow-scan evidence; ordinary inventory reads cannot extend it.
-    Pins are the mapping returned by SessionPins.all(), not another store.
+    Pins are membership keys read from the independent star and visual-pin stores.
+    Their union affects only display inclusion, never either store's contents.
     """
     settings = settings if settings is not None else oc_history_settings.load()
     rows = (*claude_rows, *opencode_rows)
@@ -116,9 +118,10 @@ class UniverseEvidence:
     evidence is refreshed at the settings cadence by the backend owners; it has
     no expiry, nor does a failed refresh erase the last good evidence.
     """
-    def __init__(self, *, settings=None, pins=None, ledger=None):
+    def __init__(self, *, settings=None, pins=None, ledger=None, showcase=None):
         self.settings = settings if settings is not None else oc_history_settings.load()
         self.pins = pins if pins is not None else SessionPins(self.settings.pins_path)
+        self.showcase = showcase if showcase is not None else Showcase(Path(self.settings.pins_path).with_name('sidebar-showcase.json'))
         self.ledger = ledger if ledger is not None else oc_seal_ledger.read
         self.lock = threading.Lock()
         self._rows = {'claude': (), 'opencode': ()}
@@ -143,8 +146,18 @@ class UniverseEvidence:
             idle_cc, idle_oc = self._idle['claude'], self._idle['opencode']
         return (*cc, *idle_cc), (*oc, *idle_oc)
 
+    def membership(self):
+        """Keys that keep a whole display unit available; neither store is modified."""
+        return dict.fromkeys((*self.pins.all(), *self.showcase.all()))
+
+    # @beacon[
+    #   id=opc-pane@UniverseEvidence.project,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Project the existing whole-unit display rule with membership from independent ★ and visual 📌 stores, so an old done pin remains available in Pinned outside the view's age window. Reads only; never changes favorites, cards, lifecycle or program records.,
+    # ]
     def project(self, view, now_ms, *, claude=None, opencode=None):
-        """The rule's answer plus the same attribution for server-side row selection."""
+        """Display inclusion and attribution; separate visual pins do not become stars."""
         cc, oc = self.snapshot(claude=claude, opencode=opencode)
-        return (universe(view, now_ms, cc, oc, self.ledger(), self.pins.all(), settings=self.settings),
+        return (universe(view, now_ms, cc, oc, self.ledger(), self.membership(), settings=self.settings),
                 unit_keys((*cc, *oc)))

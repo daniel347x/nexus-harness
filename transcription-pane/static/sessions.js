@@ -60,7 +60,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: desktop rows fold children while separate conversation icons browse and validate Manager targets; phone taps stay unchanged, and phone Programs remembers whether its pinned Manager family is folded to one line. Inventory health, Manager-family/Running now/Favorites placement, glances, last-good rows and damaged-row notices stay independent.,
+  //   comment=Shared viewer/sidebar owner: desktop rows fold children while separate conversation icons browse and validate Manager targets; phone taps stay unchanged. Separate visual showcase pins add Pinned and Pinned only without changing stars or cards; Manager-family/Running now/Favorites/home placement, glances, last-good rows and damaged-row notices stay independent.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -78,6 +78,7 @@
       resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
+      showcase:{}, showcaseBusy:false, showcaseRevision:0, showcaseVersions:new Map(), showcaseQueues:new Map(),
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -805,6 +806,56 @@
       if(role(row)==='subagent')return /^[A-Za-z0-9_-]+$/.test(row.agentId || '')?'session:claude:cc-'+uuid+'/agent-'+row.agentId:null;
       return 'session:claude:cc-'+uuid;
     }
+    // Visual pins deliberately share only the canonical identity grammar with ★, never its store or writes.
+    function showcaseKey(entry) { return entry.key.startsWith('p:')?'program:'+entry.core:entry.node?.backend==='opencode'?'session:opencode:'+entry.node.row.id:starKey(entry.row || entry.node?.row); }
+    function showcaseButton(key) {
+      if(!key)return null;
+      const on=Object.hasOwn(state.showcase,key),button=element('span','📌','session-showcase');
+      button.classList.toggle('showcased',on);button.dataset.showcase=key;
+      button.title=(on?'Unpin from Pinned':'Pin to Pinned')+' · visual only; stars and cards stay unchanged';
+      button.setAttribute('aria-label',on?'Unpin from Pinned':'Pin to Pinned');button.setAttribute('aria-pressed',String(on));
+      pressable(button,()=>void toggleShowcase(key));return button;
+    }
+    // @beacon[
+    //   id=opc-pane@loadShowcase,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Read the separate server-side visual-pin store on the existing inventory cadence, shared by desktop and phone. Reads cannot overwrite a newer local toggle; unavailable reads retain the last display. Never reads or writes favorites, cards or Workflowy.,
+    // ]
+    async function loadShowcase() {
+      if(state.showcaseBusy)return;
+      state.showcaseBusy=true;const revision=state.showcaseRevision;
+      try {
+        const data=await json('/api/showcase',{},Infinity);
+        if(data?.schemaVersion!==1 || !data.showcase || typeof data.showcase!=='object' || Array.isArray(data.showcase))throw Error('invalid showcase schema');
+        if(revision===state.showcaseRevision && !state.showcaseQueues.size)state.showcase=data.showcase;
+      } catch(_) {/* Keep the last visual pins while the server is unavailable. */}
+      finally {state.showcaseBusy=false;inventory();}
+    }
+    // @beacon[
+    //   id=opc-pane@toggleShowcase,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One-click visual pin/unpin through /api/showcase only, optimistic with per-key write ordering and stale-read protection. Failed writes restore the prior display and say so; no confirmation, cap, favorites/card mutation or program-record change.,
+    // ]
+    async function toggleShowcase(key) {
+      const previous=state.showcase[key],on=!Object.hasOwn(state.showcase,key),revision=++state.showcaseRevision;
+      state.showcaseVersions.set(key,revision);
+      if(on)state.showcase[key]={pinned_at:Date.now()/1000};else delete state.showcase[key];inventory(true);
+      const write=(state.showcaseQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>json('/api/showcase',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})},Infinity));
+      state.showcaseQueues.set(key,write);
+      try {
+        const data=await write;if(data?.schemaVersion!==1 || !data.showcase)throw Error('invalid showcase schema');
+        if(state.showcaseVersions.get(key)===revision){if(data.showcase[key])state.showcase[key]=data.showcase[key];else delete state.showcase[key];}
+      } catch(e) {
+        if(state.showcaseVersions.get(key)===revision){if(previous)state.showcase[key]=previous;else delete state.showcase[key];}
+        notice('Pin was not saved: '+e.message,true);
+      } finally {
+        if(state.showcaseQueues.get(key)===write)state.showcaseQueues.delete(key);
+        inventory(true);
+      }
+    }
     // @beacon[
     //   id=opc-pane@starButton,
     //   slice_labels=opc-pane,
@@ -1130,9 +1181,10 @@
     //   id=opc-pane@placeOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole all-view placement decision: remembered Manager family (newest index until one is chosen) pinned independently of the viewed worker, active or pointer-held work in Running now, starred programs in Favorite programs, everything else home. Session stars and History never create favorites.,
+    //   comment=The sole whole-entry placement decision: explicit visual pins in Pinned (showcase) first, then the remembered sticky Manager family, active or pointer-held work in Running now, starred programs in Favorite programs, everything else home. Pinned only uses the same placement; ordinary role filters stay flattened. Session stars and History never create favorites.,
     // ]
     function placeOf(entry) {
+      if(['all','showcase'].includes($('sessions-role').value || 'all') && Object.hasOwn(state.showcase,showcaseKey(entry)))return 'showcase';
       if(($('sessions-role').value || 'all')==='all' && entry.node?.backend==='opencode' && !entry.node.parent && entry.node.lin.kind==='manager' && sameManagerFamily(entry.node.row))return 'pinned';
       if(($('sessions-role').value || 'all')==='all' && entry.key.startsWith('r:') &&
         realRole(entry.row)==='manager' && role(entry.row)!=='subagent' && sameManagerFamily(entry.row))return 'pinned';
@@ -1209,7 +1261,7 @@
     }
     // Copy the text already drawn, including late-arriving times and each telemetry line, not another read.
     function sessionSummary(id,line,meta,tele) {
-      const parts=(node,omit)=>[...(node?.children || [])].filter(n=>n.className!==omit && n.className!=='session-kids').map(n=>n.textContent).join(' ').replace(/\s+/g,' ').trim();
+      const parts=(node,omit)=>[...(node?.children || [])].filter(n=>n.className!==omit && n.className!=='session-kids' && !String(n.className).split(' ').includes('session-showcase')).map(n=>n.textContent).join(' ').replace(/\s+/g,' ').trim();
       return [id+' '+parts(line,'session-star'),parts(meta,'session-child-controls'),...[...(tele?.children || [])].map(n=>n.textContent)].filter(Boolean).join('\n');
     }
     function copyText(node,value) {
@@ -1438,7 +1490,7 @@
       if(!it && !p)return false;
       const home=it?it.home:p,ancestors=it?tree.ancestors.get(it.key) || []:[];
       r.keys=new Set([r.key,...ancestors]);
-      for(const g of [home.forest?forestSection(it).key:'programs:'+home.kind,'programs:running',...(placeOf(home)==='favorite'?['programs:favorite']:[])])state.sections.collapsed.delete(g);
+      for(const g of [home.forest?forestSection(it).key:'programs:'+home.kind,'programs:running','programs:showcase',...(placeOf(home)==='favorite'?['programs:favorite']:[])])state.sections.collapsed.delete(g);
       storeSections();
       // A forest tree's own key is its top session's; a program's is the program row.
       const top=it?(home.forest?[...ancestors,it.key][0]:home.key):p.key;
@@ -1613,8 +1665,8 @@
     }
     function activeOverlay(entry) {
       if(!entry)return null;
-      const place=entry.groupKey==null?placeOf(entry):null,groupKey=entry.groupKey ?? (place==='running' || place==='favorite'?'programs:'+place:'programs:'+entry.kind);
-      if(groupKey==='programs:running' || !state.sections.activeOnly.has(groupKey))return null;
+      const place=entry.groupKey==null?placeOf(entry):null,groupKey=entry.groupKey ?? (['running','favorite','showcase'].includes(place)?'programs:'+place:'programs:'+entry.kind);
+      if(groupKey==='programs:running' || groupKey==='programs:showcase' || !state.sections.activeOnly.has(groupKey))return null;
       if(!state.activeOnly.has(groupKey))state.activeOnly.set(groupKey,{shown:new Set(),open:new Map()});
       return state.activeOnly.get(groupKey);
     }
@@ -1695,12 +1747,12 @@
     //   id=opc-pane@foldTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared phone/desktop two-state fold: close top-level trees and home sections including Favorite programs, retaining inner states and Running now; otherwise open only busy/waiting work in the sections drawing it, every open run bar folded again. Phone mirrors overlays into saved keys; desktop follows each row's placement and active-only route.,
+    //   comment=Shared phone/desktop two-state fold: close top-level trees and home sections including Favorite programs, retaining inner states and the Pinned/Running now sections; otherwise open only busy/waiting work in the sections drawing it, every open run bar folded again. Phone mirrors overlays into saved keys; desktop follows each row's placement and active-only route.,
     // ]
     function foldTree(collapse,mirror) {
       const tree=state.tree;if(!tree)return;
       // A freestanding node's entry follows its top's placement (Running now or its section), as reveal() does.
-      const forestEntry=it=>mirror?{...tree.forest,groupKey:forestSection(it).key}:{groupKey:state.placed.get(tree.ancestors.get(it.key)?.[0] || it.key)==='running'?'programs:running':forestSection(it).key};
+      const forestEntry=it=>{const place=state.placed.get(tree.ancestors.get(it.key)?.[0] || it.key);return mirror?{...tree.forest,groupKey:forestSection(it).key}:{groupKey:['running','showcase'].includes(place)?'programs:'+place:forestSection(it).key};};
       const stored=[],overlaid=[],open=collapse?false:minimalOpen;
       const route=(keys,entry)=>{if(!keys.length)return;const overlay=activeOverlay(entry);if(mirror || !overlay)stored.push(...keys);if(overlay)overlaid.push([keys,entry]);};
       const routeForest=members=>{const by=new Map();for(const it of members){const entry=forestEntry(it);if(!by.has(entry.groupKey))by.set(entry.groupKey,[[],entry]);by.get(entry.groupKey)[0].push(it.key);}for(const [keys,entry] of by.values())route(keys,entry);};
@@ -1724,7 +1776,7 @@
       }
       if(stored.length)setLineageOpen(stored,open);
       for(const [keys,entry] of overlaid)setViewOpen(keys,open,entry);
-      state.sections.collapsed.delete('programs:running');storeSections();
+      state.sections.collapsed.delete('programs:running');state.sections.collapsed.delete('programs:showcase');storeSections();
       inventory();
     }
     // @beacon[
@@ -1774,11 +1826,12 @@
     //   id=opc-pane@treeExpanded,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop ⊟'s state from actually open program/freestanding trees, including Favorite programs and Manager homes, judged at their current placement through the renderer's same viewOpen rule; no remembered toggle flag.,
+    //   comment=The desktop ⊟'s state from actually open program/freestanding trees, including Pinned, Favorite programs and Manager homes, judged at their current placement through the renderer's same viewOpen rule; Pinned only counts only its visible trees. No remembered toggle flag.,
     // ]
     function treeExpanded() {
       const tree=state.tree;if(!tree)return false;
-      const shown=(key,home)=>{const place=state.placed.get(key),groupKey=place==='running' || place==='favorite'?'programs:'+place:home;return state.sections.collapsed.has(groupKey)?null:groupKey;};
+      const shown=(key,home)=>{const place=state.placed.get(key),only=$('sessions-role').value==='showcase',groupKey=['running','favorite','showcase'].includes(place)?'programs:'+place:home;
+        return only && place!=='showcase' || state.sections.collapsed.has(groupKey) && !(only && place==='showcase')?null:groupKey;};
       for(const p of tree.programs){const groupKey=shown(p.key,'programs:'+p.kind);if(groupKey && viewOpen(p.key,p.live || p.active,{...p,groupKey}))return true;}
       for(const it of tree.forest.top)if(it.children.length){const groupKey=shown(it.key,forestSection(it).key);if(groupKey && viewOpen(it.key,true,{key:it.key,node:it,groupKey}))return true;}
       return false;
@@ -1802,7 +1855,7 @@
     function reveal(row) {
       const key=isOpenCode(row) || row?.archivedBackend==='opencode'?row.id:row?.executionId;
       const it=state.tree?.byId.get(key),keys=state.tree?.ancestors.get('s:'+(key || ''));
-      const home=it?.home.forest?{groupKey:state.placed.get(keys?.[0] || it.key)==='running'?'programs:running':it.home.groupKey}:it?.home;
+      const place=state.placed.get(keys?.[0] || it?.key),home=it?.home.forest?{groupKey:['running','showcase'].includes(place)?'programs:'+place:it.home.groupKey}:it?.home;
       for(const key of keys || [])if(!viewOpen(key,state.treeDefaults.get(key) ?? true,home))setViewOpen(key,true,home);
     }
     // @beacon[
@@ -2342,7 +2395,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode desktop row toggles its immediate children; the always-visible conversation icon alone opens the viewer and validates Manager Send selection. A tree row shows its yellow ▸ children/descendants. Copy includes the displayed name/status/times/telemetry; glance and phone tree/glance/Read behavior stay separate.,
+    //   comment=OpenCode desktop row toggles its immediate children; its conversation icon alone opens the viewer and validates Manager Send selection. Freestanding roots add the independent visual 📌 beside ★; tree rows show yellow ▸ children/descendants. Copy, glance and phone tree/glance/Read behavior stay separate.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -2409,7 +2462,9 @@
       }
       actions.append(glanceChip());item.append(actions);
       const links=waitLinks(waits);if(links)item.append(links);
-      const star=starButton('session:opencode:'+r.id);if(star)line.append(star);if(under)line.append(under);
+      const star=starButton('session:opencode:'+r.id);if(star)line.append(star);
+      if(!crumb && it.home.forest && !it.parent)line.append(showcaseButton('session:opencode:'+r.id));
+      if(under)line.append(under);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
       if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
       return item;
@@ -2496,20 +2551,21 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with sticky Manager family and Running now/Favorites/homes, preserving folds, auto transitions, quiet-run bars, row anchors and separate conversation/glance/detail lanes. Program headings retain ◉ ⊟ auto ★ and add 📇 only for a local card; Favorite programs adds Cards beside active only. Pop-ups mount outside this rebuilding list.,
+    //   comment=Rebuild shared sidebar trees with sticky Manager family then Pinned/Running now/Favorites/homes. Visual pins draw once in unpaged Pinned with stubs elsewhere; Pinned only hides every other section and family without changing saved folds. Top-level headings/rows add 📌 beside ★; cards, tree folds, anchors and separate conversation/glance/detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
+      const whole=filter==='all' || filter==='showcase';
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
       const created=row=>typeof row.createdAt==='number' && Number.isFinite(row.createdAt) ? row.createdAt : 0;
       const extra=state.archive?[]:familyRows(state.managerFamilyRows?.claude),known=new Set(state.inventory.map(identityOf));
       const rows=[...state.inventory,...extra.filter(row=>!known.has(identityOf(row)))].sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a)),primaries=rows.filter(r=>role(r)!=='subagent');
       const parentOf=child=>primaries.find(p=>p.uuid===child.parentUuid),nested=new Map();
-      if(filter==='all')for(const row of rows)if(role(row)==='subagent'){const p=parentOf(row);if(p){if(!nested.has(p.sessionRef))nested.set(p.sessionRef,[]);nested.get(p.sessionRef).push(row);}}
+      if(whole)for(const row of rows)if(role(row)==='subagent'){const p=parentOf(row);if(p){if(!nested.has(p.sessionRef))nested.set(p.sessionRef,[]);nested.get(p.sessionRef).push(row);}}
       // A host session's own native transcript ("Native history boundary") is the same
       // conversation: it is offered under its host row, never listed as a second session.
       const hostUuids=new Set(primaries.filter(r=>r.source==='host' && r.uuid).map(r=>r.uuid)),twins=new Map();
@@ -2525,7 +2581,7 @@
       const tree=lineageTree(primaries,[...state.oc.rows,...ocFamily.filter(row=>!ocKnown.has(row.id))],state.listWindowDays),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
       if(state.reveal && !state.reveal.opened && Date.now()-state.reveal.at<REVEAL_MS)revealOpen(); // a session drawn for the first time
       for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
-      const roots=rows.filter(row=>!inTree.has(row) && !(filter==='all' && role(row)==='subagent' && parentOf(row)) && twins.get(row.uuid)!==row);
+      const roots=rows.filter(row=>!inTree.has(row) && !(whole && role(row)==='subagent' && parentOf(row)) && twins.get(row.uuid)!==row);
       state.activity=sidebarActivity(tree,roots);
       for(const p of tree.programs){p.live=p.members.some(memberLive);p.active=activityOf(p.key).any;}
       renderChildren();
@@ -2536,7 +2592,8 @@
       state.inventoryDirty=false;state.listHeldAt=0;state.teleWanted=new Map();state.detailWanted=new Map();
       autoFold(tree); // before the runs and the open states are read for this draw
       const folds=new Map(tree.programs.map(p=>[p.key,quietRuns(p.top,p)]));
-      const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
+      const programGroup=kind=>kind==='showcase'?{key:'programs:showcase',label:'📌 Pinned',programs:true,
+        title:'Visually pinned entries, running or quiet, all listed here without Show more. 📌 unpins; ★ favorites and 📇 cards are independent.'}:kind==='running'?{key:'programs:running',label:'Running now',programs:true,
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
         kind==='favorite'?{key:'programs:favorite',label:'Favorite programs',programs:true,
         title:'Programs starred with ★: full programs first, then quick programs, each in home order. Running programs stay in Running now, with yellow stubs here at the top. Every favorite is listed, without Show more; session stars do not add favorites.'}:
@@ -2547,15 +2604,16 @@
       // node {key:'s:…',node,crumb}. size = the sessions an entry stands for (its group's count).
       const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,entries:[],programs:g.programs ? [] : null};groups.set(g.key,group);}return group;};
       const sessionsIn=entries=>entries.reduce((sum,entry)=>sum+entry.size,0);
-      if(filter==='all') {
+      if(whole) {
+        if(filter==='showcase')groupFor(programGroup('showcase'));
         if(!state.archive)groupFor(programGroup('favorite'));
         for(const p of tree.programs){const group=groupFor(programGroup(p.kind)),place=placeOf(p);placements.set(p.key,place);
           group.programs.push(p);matching+=p.count;
           if(programStarred(p))groupFor(programGroup('favorite')).programs.push(p);
-          if(place==='running')groupFor(programGroup('running')).programs.push(p);}
+          if(place==='running' || place==='showcase')groupFor(programGroup(place)).programs.push(p);}
         for(const it of tree.forest.top){const entry={key:it.key,node:it,created:it.created,size:subtree(it).length},place=placeOf(entry);
           placements.set(entry.key,place);groupFor(forestSection(it)).entries.push(entry);matching+=entry.size;
-          if(place==='running')groupFor(programGroup('running')).entries.push(entry);}
+          if(place==='running' || place==='showcase')groupFor(programGroup(place)).entries.push(entry);}
       } else {
         // Flattened with a breadcrumb: a program's node in its program group (Running now while the program is
         // active), a freestanding node in its home section (filtered views ignore Running now, like flat roots).
@@ -2565,14 +2623,14 @@
       }
       for(const row of rows) {
         if(inTree.has(row))continue; // listed in its tree
-        if(filter!=='all' && realRole(row)!==filter)continue;
-        if(filter==='all' && role(row)==='subagent' && parentOf(row))continue; // shown under its parent
+        if(!whole && realRole(row)!==filter)continue;
+        if(whole && role(row)==='subagent' && parentOf(row))continue; // shown under its parent
         if(twins.get(row.uuid)===row)continue; // shown under its host row
         const entry={key:'r:'+identityOf(row),row,created:created(row),size:1};
         groupFor(groupOf(row)).entries.push(entry);matching++;
-        if(filter==='all') {
+        if(whole) {
           const place=placeOf(entry);placements.set(entry.key,place);
-          if(place==='running')groupFor(programGroup('running')).entries.push(entry);
+          if(place==='running' || place==='showcase')groupFor(programGroup(place)).entries.push(entry);
         }
       }
       // Program groups newest first; home sections keep open (writable: the green dot) sessions first, then newest
@@ -2593,12 +2651,13 @@
       if(groups.has(MANAGER_SECTION.key) && ['all','manager'].includes(filter))state.managerNames=groups.get(MANAGER_SECTION.key).entries.map(entry=>managerKey(entry).names);
       // Active work leads in Running now; home sections have the fixed structural order.
       // Favorite programs is the one flat section between Running now and all the homes.
-      const rank=g=>g.key==='programs:running'?-1:g.key==='programs:favorite'?-.5:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:forklifts'?3.5:g.key==='folder:manager-sessions'?4:5;
-      const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b));
+      const rank=g=>g.key==='programs:showcase'?-2:g.key==='programs:running'?-1:g.key==='programs:favorite'?-.5:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:forklifts'?3.5:g.key==='folder:manager-sessions'?4:5;
+      const ordered=[...groups.values()].filter(g=>filter!=='showcase' || g.key==='programs:showcase').sort((a,b)=>rank(a)-rank(b));
+      if(filter==='showcase'){const group=groups.get('programs:showcase');matching=group.programs.reduce((n,p)=>n+p.count,0)+sessionsIn(group.entries);}
       // foldTree's fold-to-active (phone "Show running", desktop ⊟'s second click) opens exactly the
       // sections that draw active work in full (everything else has a stub at home while Running now shows it).
       state.groupKeys=ordered.map(g=>g.key);
-      state.activeGroups=new Set(ordered.filter(g=>filter==='all'?g.key==='programs:running':
+      state.activeGroups=new Set(ordered.filter(g=>filter==='all'?g.key==='programs:running' || g.key==='programs:showcase':
         g.entries.some(e=>activityOf(e.key).any) || (g.programs || []).some(p=>activityOf(p.key).any)).map(g=>g.key));
       // freestanding: a node outside any program (no program row above it names its Manager Session).
       // tap: {open,toggle} of the launch tree under this row, shared by desktop clicks and phone taps.
@@ -2665,7 +2724,9 @@
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;
         if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
-        const star=starButton(starKey(row));if(star)line.append(star);if(under)line.append(under);
+        const star=starButton(starKey(row));if(star)line.append(star);
+        if(!crumb && (!node || node.home.forest && !node.parent)){const pin=showcaseButton(starKey(row));if(pin)line.append(pin);}
+        if(under)line.append(under);
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         const actions=element('span',undefined,'session-actions');
@@ -2795,6 +2856,7 @@
         });
         title.append(fold,shut,auto);
         const star=starButton('program:'+p.core,true);if(star)title.append(star);
+        title.append(showcaseButton('program:'+p.core));
         if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
           card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';title.append(card);}
         const meters=element('span',undefined,'program-meters');
@@ -2839,29 +2901,29 @@
         return node;
       }
       // Stubs are plain text only: the entry's sole interactive row is drawn in its destination.
-      const stub=(name,place,key)=>{const node=element('div','↑ '+name+' · '+(place==='favorite'?'in Favorite programs':(place==='pinned'?'pinned':'shown')+' at top'),'session-stub');node.dataset.anchor='stub:'+key;return node;};
+      const stub=(name,place,key)=>{const node=element('div','↑ '+name+' · '+(place==='showcase'?'shown in Pinned':place==='favorite'?'in Favorite programs':(place==='pinned'?'pinned':'shown')+' at top'),'session-stub');node.dataset.anchor='stub:'+key;return node;};
       // One entry: a flattened node under its breadcrumb, a freestanding tree, or a flat root row. At home, an
       // entry drawn in Running now (or pinned) leaves its stub instead.
       const drawEntry=(entry,groupKey)=>{
         const it=entry.node;
         if(entry.crumb){if(it.lin.kind==='conductor')unfolded.add(it.key);
           return it.backend==='claude'?item(it.row,{crumb:entry.crumb,inActive:it.home.active===true,activityKey:it.key,freestanding:!!it.home.forest}):(shown++,ocItem(it,entry.crumb));}
-        if(filter==='all' && groupKey!=='programs:running' && placements.get(entry.key)!=='home')return stub(it?nodeName(it):displayName(entry.row),placements.get(entry.key),entry.key);
+        if(whole && groupKey!=='programs:running' && groupKey!=='programs:showcase' && placements.get(entry.key)!=='home')return stub(it?nodeName(it):displayName(entry.row),placements.get(entry.key),entry.key);
         return it?treeNode(it,{...entry,groupKey}):item(entry.row);
       };
       for(const group of ordered) {
-        const box=element('div',undefined,'session-group'),heading=element('h3'),running=group.key==='programs:running' && filter==='all',favorite=group.key==='programs:favorite';
+        const box=element('div',undefined,'session-group'),heading=element('h3'),running=group.key==='programs:running' && whole,favorite=group.key==='programs:favorite',showcase=group.key==='programs:showcase';
         box.dataset.group=group.key;heading.dataset.anchor='h:'+group.key;
         const sessions=sessionsIn(group.entries);
-        const count=running?[group.programs.length?group.programs.length+' program'+(group.programs.length===1?'':'s'):null,
+        const count=running || showcase?[group.programs.length?group.programs.length+' program'+(group.programs.length===1?'':'s'):null,
           sessions?sessions+' session'+(sessions===1?'':'s'):null].filter(Boolean).join(' · '):
           group.programs?.length ? group.programs.length+' program'+(group.programs.length===1?'':'s') : group.programs ? String(group.entries.length) : String(sessions);
-        const collapsed=state.sections.collapsed.has(group.key),sectionToggle=element('span',collapsed?'▸':'▾','section-toggle');
+        const collapsed=!(showcase && filter==='showcase') && state.sections.collapsed.has(group.key),sectionToggle=element('span',collapsed?'▸':'▾','section-toggle');
         sectionToggle.title=collapsed?'Show this section':'Collapse this section';sectionToggle.setAttribute('aria-expanded',String(!collapsed));
         const toggleSection=()=>{if(collapsed)state.sections.collapsed.delete(group.key);else state.sections.collapsed.add(group.key);storeSections();inventory();};
-        pressable(sectionToggle,toggleSection);heading.onclick=toggleSection;
-        heading.append(sectionToggle,element('span',group.label),element('span',' · '+count,'group-count'));heading.title=group.title;
-        if(group.key!=='programs:running'){
+        if(!(showcase && filter==='showcase')){pressable(sectionToggle,toggleSection);heading.onclick=toggleSection;heading.append(sectionToggle);}
+        heading.append(element('span',group.label));if(count)heading.append(element('span',' · '+count,'group-count'));heading.title=group.title;
+        if(group.key!=='programs:running' && !showcase){
           const on=state.sections.activeOnly.has(group.key),active=element('span','active only','section-active');active.setAttribute('aria-pressed',String(on));
           active.title='Show only entries with something busy or waiting; once shown, an entry stays until you turn this off';
           pressable(active,()=>{if(on){state.sections.activeOnly.delete(group.key);state.activeOnly.delete(group.key);}else{state.sections.activeOnly.add(group.key);state.activeOnly.set(group.key,{shown:new Set(),open:new Map()});}storeSections();inventory();});heading.append(active);
@@ -2878,23 +2940,23 @@
           return true;
         };
         // Every section that lists OpenCode rows says so when OpenCode does not answer.
-        if((group.programs && (!favorite || group.programs.length) || group.key===QUICK_SECTION.key || group.key===MANAGER_SECTION.key && group.entries.some(e=>e.node?.backend==='opencode')) && state.oc.status==='unavailable')
+        if((group.programs && (!favorite && !showcase || group.programs.length) || group.key===QUICK_SECTION.key || group.key===MANAGER_SECTION.key && group.entries.some(e=>e.node?.backend==='opencode')) && state.oc.status==='unavailable')
           box.append(element('div','OpenCode unavailable: '+state.oc.error+(state.oc.stale?' · OpenCode rows show their last known state':' · Claude Code sessions only')+' · retrying','oc-unavailable'));
         const isManager=entry=>entry.node?.lin.kind==='manager' || !!entry.row && realRole(entry.row)==='manager';
         if(running)for(const entry of group.entries)if(isManager(entry))box.append(entry.node?drawEntry(entry,group.key):item(entry.row));
-        if(group.programs && filter==='all') {
+        if(group.programs && whole) {
           // A starred program's home stub keeps its chronological position, even while running.
           // Unstarred live programs retain their old boost. Favorites reuse that same home order
           // within full/quick; only their Running now stubs are lifted to the very top.
           const homeOrder=(a,b)=>Number(b.live && !programStarred(b))-Number(a.live && !programStarred(a)) || b.newest-a.newest;
           const programs=group.programs.sort(running?(a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest:favorite?(a,b)=>
             Number(placements.get(b.key)==='running')-Number(placements.get(a.key)==='running') || Number(a.kind==='quick')-Number(b.kind==='quick') || homeOrder(a,b):homeOrder);
-          const limit=favorite?programs.length:Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
+          const limit=favorite || showcase?programs.length:Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
           programs.forEach((p,i)=>{if((i<limit || selectedIn(p)) && includeEntry(p)){
-            const place=placements.get(p.key),here=running || (favorite?place==='favorite':place==='home');
+            const place=placements.get(p.key),here=showcase || running || (favorite?place==='favorite':place==='home');
             // Two stubs for a running favorite need distinct reading anchors; its home anchor stays unchanged.
             box.append(here?programBlock(p,group.key):stub(p.title,place,favorite?group.key+':'+p.key:p.key));}});
-          if(!favorite){const more=foot(group,programs.length,limit,PROGRAM_PAGE,'programs');if(more)box.append(more);}
+          if(!favorite && !showcase){const more=foot(group,programs.length,limit,PROGRAM_PAGE,'programs');if(more)box.append(more);}
         } else {
           const list=group.entries,limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
           // The session on screen stays listed even beyond its group's limit.
@@ -2902,15 +2964,18 @@
           const more=foot(group,list.length,limit,GROUP_PAGE,'');if(more)box.append(more);
         }
         if(running)for(const entry of group.entries)if(!isManager(entry))box.append(drawEntry(entry,group.key));
+        if(showcase){for(const entry of group.entries)box.append(drawEntry(entry,group.key));
+          if(!group.programs.length && !group.entries.length)box.append(element('div','Nothing pinned yet. Use 📌 beside an entry in Show: every session to pin it.','showcase-empty'));}
         fragment.append(box);
       }
       // The rows being read keep their place on screen across the swap (listAnchor), whatever moved above them.
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
       paintPinnedFold(pinnedEntries); // before the telemetry fit and the detail reads measure the rows it may hide
+      const nativeHistory=$('sessions-native-history');if(nativeHistory)nativeHistory.hidden=filter==='showcase';
       $('sessions-list').replaceChildren(fragment);
       teleFit();restoreList(reading);rememberList();
       if(state.reveal?.opened && !state.reveal.done && Date.now()-state.reveal.at<REVEAL_MS)revealScroll();
-      if(block && !placed){block.hidden=!watched || !!watchedRow || !(state.children.length || state.childError);block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
+      if(block && !placed){block.hidden=filter==='showcase' || !watched || !!watchedRow || !(state.children.length || state.childError);block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
       collapseLabel();
       $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
@@ -3100,12 +3165,12 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle reads local stars and program cards, never Workflowy, beside independent Manager-family placement. First-page host load, old-server fallback and deliberate native history retain their existing paths; failures retain rows.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads visual showcase pins, stars and program cards, never Workflowy, beside Manager-family placement. First-page host load, old-server fallback and deliberate native history retain their existing paths; failures retain rows.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
       state.inventoryBusy=true;
-      void loadStars();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
+      void loadShowcase();void loadStars();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
       try {
@@ -5112,7 +5177,7 @@
       },2000);
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
-      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn,
       loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards};

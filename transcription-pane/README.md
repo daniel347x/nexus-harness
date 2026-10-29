@@ -366,6 +366,20 @@ boost there); an idle stub says **in Favorite programs**. Home paging still appl
 stubs. Unstar returns the program to the ordinary home/Running now rule. Favorite programs remembers
 its fold and uses the same active-only and global fold controls as the other home sections; the
 role filter stays flattened and 📦 History stays unchanged.
+
+**📌 Pinned is separate from ★.** Every top-level program and freestanding entry has a 📌 beside
+its star (or in that place when no star is shown). Click once to pin, again to unpin: visual only,
+never a favorite, card, Workflowy or program-record change. Pinned entries draw once in **📌 Pinned**,
+below the sticky Manager family and above Running now, running, idle or done, all without Show more;
+their homes and Favorite programs keep stubs saying **shown in Pinned**. Normal tree expanders,
+◉, ⊟ and auto still work. There is no active-only filter on Pinned. The **Show → 📌 Pinned only**
+choice shows just that section (even if folded in the ordinary view), without the Manager family,
+Running now, favorites or homes. An empty selection quietly explains how to pin; with no pins the
+ordinary view needs no empty section. Choose **Show: every session**, or any role, to return to its
+usual layout and saved folds. Desktop and phone Programs use this same code. The independent
+`showcase.py` store is `sidebar-showcase.json` beside `session-pins.json`, shared by both devices
+and retained across pane restarts. It keeps pinned whole units available outside the live age window,
+without starring them or changing lifecycle. Other devices pick up changes on the list's usual cycle.
 **Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
 forgettable**, grey for **Not yet judged**, and ordinary gold for **Running**. A program heading
 with a local card has **📇** beside ◉ ⊟ auto ★: one click opens its short **Purpose · Result · Owed**
@@ -848,6 +862,11 @@ handling; no cross-origin OPTIONS grant; no-store):
   and returns the same envelope. Keys are `program:CORE` or `session:claude:cc-UUID`, its
   `/agent-ID` subagent, or `session:opencode:ses_…`. A malformed key is 400. Mark changes only an
   existing star; a missing star is not created. No cap or expiry.
+- `GET /api/showcase` — `{schemaVersion:1,showcase:{key:{pinned_at:<epoch seconds>}}}` from the
+  independent `sidebar-showcase.json`. `POST /api/showcase` takes exactly
+  `{schemaVersion:1,key,pinned:<Boolean>}` and returns the same envelope. Same canonical
+  program/session keys and `/m` origin policy as stars, but never the ★ file or card API.
+  No cap, expiry or confirmation. Missing file means empty; repeated pin keeps its timestamp.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -3140,6 +3159,12 @@ API transport, isolated Chrome profiles, never production 9911):
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
+
+`sidebar-pinned` exercises actual desktop and phone markup: 📌 round trips, the section order,
+home/favorite stubs, Pinned only and back, empty guidance, keyboard toggles and untouched stars.
+`claude-live-sessions.test.cjs` adds unpaged mixed roots and toggle races; `test_showcase_routes.py`
+checks independent-file persistence and `/m` guards; the focused visual-pin tests in
+`test_universe.py` / `test_universe_inventory.py` keep old done units visible without starring.
 
 `program-cards` and `phone-program-cards` load the actual shared sidebar and styles with inert
 card/pin APIs: the four star colours, card-only 📇, instant single paint then fresh heal, no

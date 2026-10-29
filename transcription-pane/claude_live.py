@@ -1032,7 +1032,7 @@ class ClaudeFacade:
 
         Feature detection is program_activity in health. Pre-wave-1 hosts get no
         programs/live assumptions: the slow 90-day answer supplies whole-unit
-        members, while pinned ids still work. No week/month inventory asks all.
+        members, while starred or visually pinned ids still work. No week/month inventory asks all.
         The optional health receipt belongs to this inventory only, never shared
         across operations. All-view also reads it for the quiet caption; live
         activity keeps its existing list-only lane and the normal list cadence refreshes load.
@@ -1055,7 +1055,7 @@ class ClaudeFacade:
         self._start_idle_scan(supported)
         supported = supported and not self.activity_unsupported
         by_id = {r['execution_id']: r for r in records}
-        pins = self.universe.pins.all()
+        pins = self.universe.membership()
         ids = {key[len('session:claude:'):].split('/agent-', 1)[0] for key in pins
                if key.startswith('session:claude:')}
         selected, _ = self.universe.project(view, self.clock() * 1000, claude=self._universe_rows(records))
