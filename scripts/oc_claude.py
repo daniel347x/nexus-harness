@@ -38,13 +38,14 @@ import json
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
                         EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatError, backend_for,
-                        claude_launch_choice,
+                        claude_launch_choice, account_text, selected_account,
                         connect, cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
                         quota_snapshot, report, resolve_claude_id, same_socket, seat_busy, start_lock)
 
@@ -772,11 +773,26 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
         raise SeatError(f"{reason}\n   ({eid}: nothing was delivered; its live-fork slot was released)", EXIT_ERROR) from None
 
 
+@contextmanager
+def account_admission(host, eid):
+    """One host-captured account/revision for quota and the exact launch; old hosts keep their old API."""
+    admission = (host.call('admit_account', execution_id=eid)
+                 if (getattr(host, 'health', {}) or {}).get('account_admission') else None)
+    try:
+        yield admission or {}
+    finally:
+        if admission:
+            try:
+                host.call('release_account_admission', admission_id=admission['admission_id'])
+            except SeatError:
+                pass  # release is bookkeeping, never a retry or replacement of an uncertain launch
+
+
 # @beacon[
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start one Claude session: validate; under the start lock run precheck then quota/cap and launch; announce at once, wait ready, Send and acknowledge. Only fork_self_binding waits through the Manager fork's native startup, completes one confirmed-undelivered own-turn refusal once and releases a definite unsent failure's live-count slot by exact id. Other starts keep their original path. A real five-hour quota refusal durably records its Manager recovery check.,
+#   comment=Start under the global seat lock with one host-captured account/revision shared by quota guard and exact launch, even while the default changes; then announce, wait ready and acknowledge Send. Preserve Manager-fork startup completion, exact unsent-failure release and account-labelled five-hour refusal alarms.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -800,7 +816,9 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     where a burst cannot overrun it (oc_seat's live Manager forks and one fork per call); a precheck that raises
     leaves nothing launched. Only `fork_self_binding` also waits for native startup completion and may finish one
     confirmed-undelivered own-turn refusal once within the same ready budget; definite unsent failures release
-    this exact fork's live-count slot. An accepted or uncertain Send never takes that path."""
+    this exact fork's live-count slot. An accepted or uncertain Send never takes that path.
+    A capable host captures one account before quota admission and consumes it at launch,
+    so a concurrent default choice never checks A then launches B."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
@@ -819,17 +837,19 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
         fork_from = resolve_claude_id(fork_from, host)
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
-    with start_lock(host):
+    with start_lock(host), account_admission(host, eid) as admission:
         if precheck is not None:
             precheck(host)
         if enforce_quota:
             quota_guard(host, role=role, settings=settings, out=out,
-                        actual_launch={"program": program, "socket_handle": socket})
+                        actual_launch={"program": program, "socket_handle": socket},
+                        **({'account': admission['account']} if admission else {}))
         try:
             record = host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
                                system_prompt=system_prompt, role=role, agent=agent, program=program,
                                socket_handle=socket, parent=parent, owning_conductor=owning_conductor,
                                context_target=context_target, labels=labels,
+                               **({'admission_id': admission['admission_id']} if admission else {}),
                                **({"fork_from": fork_from} if fork_from is not None else {}),
                                **({"fork_self_binding": fork_self_binding} if fork_self_binding is not None else {}))
         except SeatError as e:
@@ -905,9 +925,14 @@ def exact_id(handle: str, host: HostConnection | None = None) -> str:
     return "cc-" + body if _CANONICAL.fullmatch(body) else _resolve(handle, host)[1]
 
 
-def _quota(host: HostConnection) -> str:
+def process_account(record: dict) -> dict:
+    """The generation's actual login; missing legacy attribution is unknown, never the new default."""
+    return record.get('account') or {'label': 'unknown', 'identity': 'unattributed-process', 'epoch': None}
+
+
+def _quota(host: HostConnection, record: dict) -> str:
     try:
-        return quota_line(quota_snapshot(host.call("list")))
+        return quota_line(quota_snapshot(host.call("list"), account=process_account(record)))
     except SeatError:
         return "🔋 Max quota: unavailable"
 
@@ -916,14 +941,15 @@ def _quota(host: HostConnection) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`wait cc-…`: 0 done (result text, escalations, quota, a fork's first-turn cache line) · 2 still running · 4 needs attention · 5 UNKNOWN (ownership/host lost; never done) · 9 a Manager's doorbell handed over (the superseded check, first on every lap); prints recovery/quota lines as the phase changes.,
+#   comment=`wait cc-…`: done/running/attention/unknown/handed-over with the generation's actual account quota, result, escalations and fork cache; never substitutes the new-work default for an old process's login or treats unknown ownership as done.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
          poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
          superseded: Callable[[], str | None] | None = None) -> int:
     """Observe until done / attention, or until max_s; exit codes as above. A host that cannot be reached is UNKNOWN,
     observed again until max_s (a restarting host reconciles its records), never "done". `superseded` (a Manager's
-    doorbell, oc_doorbell) returns the handed-over line once a newer Manager has taken it: printed, exit 9."""
+    doorbell, oc_doorbell) returns the handed-over line once a newer Manager has taken it: printed, exit 9.
+    Quota lines describe this generation's account, including after a default-only switch."""
     h = (execution_id or "").strip().strip("`'\"")
     body = (h[3:] if h.startswith("cc-") else h).lower()
     if _CANONICAL.fullmatch(body):
@@ -953,7 +979,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             result = last_result(receipt)
             out(f"✅ {eid} done · {describe(record)} · socket {record.get('socket') or '—'} · generation "
                 f"{record.get('generation')} · Max subscription (no per-call charge)")
-            out("   " + _quota(host))
+            out("   " + _quota(host, record))
             if fork := fork_cache(record):
                 out("   " + fork["line"])
             for line in _escalation_lines(host, eid, record) + _result_lines(result, tail, record):
@@ -974,7 +1000,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             icon = {"starting": "🛫", "running": "⚙️ ", "recovering": "⏸️ ", "unknown": "❓"}.get(phase, "·")
             out(f"{icon} {eid} {phase}: {'; '.join(reasons)}")
             if phase == "recovering" and host is not None:
-                out("   " + _quota(host))
+                out("   " + _quota(host, record))
         if clock() - t0 >= max_s:
             if phase == "unknown":
                 out(f"❓ {eid} UNKNOWN after {max_s:.0f}s: {'; '.join(reasons)}. Never treat it as done; read its socket "
@@ -1017,9 +1043,10 @@ def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`info cc-…`: phase, labels/provenance (a fork's base and its first-turn cache HIT/MISS), model and effort, previous-call context, quota, escalations/recovery and the last result — the replacement for reading host records by hand.,
+#   comment=`info cc-…`: phase/provenance/model/context and actual generation login/quota, with the new-work default separately labelled; retain fork cache, escalation/recovery and last-result evidence.,
 # ]
 def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = None, out: Callable = print) -> dict:
+    """Describe the conversation's actual process account separately from the future-start default."""
     host, eid = _resolve(execution_id, host)
     s = status(eid, host=host)
     record = s["record"]
@@ -1044,7 +1071,12 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
         out(f"   ⚠️  DOCTRINE DRIFT at launch: these prompt overrides were skipped (their passages kept the OpenCode "
             f"wording): {labels['prompt_drift']}")
     out("   " + _context_line(context_report(host, eid, record)))
-    out("   " + _quota(host))
+    out("   process login: " + account_text(process_account(record)))
+    try:
+        out("   default for new work: " + account_text(selected_account()))
+    except SeatError:
+        out("   default for new work: unavailable")
+    out("   " + _quota(host, record))
     for line in _escalation_lines(host, eid, record) + _result_lines(s["last_result"], tail, record):
         out(line)
     return s
@@ -1068,7 +1100,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=A follow-up to an IDLE Claude seat: refuses busy/unknown and a recovery already sending; inputs its ended process can never answer are released (release_input, never replayed), a still-scheduled or blocked recovery is superseded, open escalations go on the receipt; context check (exit 3 at/past target), quota lines only warn; a process blocked at launch or halted for a usage limit is closed, a gone one resumed (same UUID, current login), then send + acknowledged.,
+#   comment=Follow up to an idle seat on its actual live account; after a proved process end bind quota and same-UUID resume to one new-work admission. Preserve context/cap policy, exact input release/recovery supersession and halted-process close fallback; report the login actually used.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
@@ -1079,7 +1111,9 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     accepted is sending right now, so the follow-up waits for it (exit 2). Open escalations never refuse it: the
     Conductor writing is their addressee, and the host records them on the receipt. `switch` (switch_choice:
     {"model", "effort"}) switches the same conversation's model and/or thinking level first: planned before anything
-    is resumed (plan_switch), applied once the seat is ready and verified by readback (apply_switch), then sent."""
+    is resumed (plan_switch), applied once the seat is ready and verified by readback (apply_switch), then sent.
+    A live follow-up checks/reports the process account. An ended resume captures the new-work
+    default once for both guard and launch, even if the selector changes in between."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise SeatError("❌ the follow-up message is empty")
     host = host or connect()
@@ -1130,9 +1164,6 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     resumed = False
     superseded = None
     with start_lock(host):
-        if enforce_quota:
-            quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
-                        follow_up=True)
         if rid:
             # The follow-up replaces the scheduled `continue`: cancel it first (the host refuses if it has just
             # been claimed), so it can neither race the resume below nor wake the seat a second time.
@@ -1164,20 +1195,30 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
             record = _await_gone(host, eid, budget=60.0, sleep=sleep, clock=clock)
         if record.get("owner") == "gone":
             out(f"↻ {eid}: its process ended (state {record.get('state')}); resuming the same conversation")
-            host.call("resume", execution_id=eid)
+            with account_admission(host, eid) as admission:
+                if enforce_quota:
+                    quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
+                                follow_up=True, **({'account': admission['account']} if admission else {}))
+                host.call("resume", execution_id=eid,
+                          **({'admission_id': admission['admission_id']} if admission else {}))
             resumed = True
         elif record.get("state") != "ready":
             raise SeatError(f"❌ {eid}: state {record.get('state')} (owner {record.get('owner')}); nothing sent")
+        elif enforce_quota:
+            quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
+                        follow_up=True, account=process_account(record))
     ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
     if changes:
         ready = apply_switch(host, eid, ready, changes, why=switch_why, out=out)
     receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
                       clock=clock)
     out(f"📨 FOLLOW-UP sent to {eid} (generation {ready['generation']}{', resumed' if resumed else ''}"
-        f"{', on ' + str(ready.get('requested_model')) + ' · ' + str(ready.get('requested_effort')) if changes else ''})")
+        f"{', on ' + str(ready.get('requested_model')) + ' · ' + str(ready.get('requested_effort')) if changes else ''})"
+        f" · process login: {account_text(process_account(ready))}")
     return {"execution_id": eid, "generation": ready["generation"], "message_uuid": receipt["message_uuid"],
             "acknowledged": bool(receipt.get("acknowledged") or receipt.get("completed")), "resumed": resumed,
-            "context": ctx, "superseded_recovery": superseded, "switched": changes}
+            "context": ctx, "superseded_recovery": superseded, "switched": changes,
+            "account": process_account(ready)}
 
 
 # ------------------------------------------------------------------------------------ sockets

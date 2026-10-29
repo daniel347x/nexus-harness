@@ -133,7 +133,7 @@
       await until(()=>quota()?.textContent==='41% used');draft('Account viewing leaves Manager dictation alone.');work.click();
       await until(()=>quota()?.textContent==='72% used');
       check('Manager pane integrates the actual shared account module and CSS: Work is read-only, its sheet opens, Personal stays active and dictation is untouched',
-        root.querySelector('[data-account-details]').open&&root.querySelector('[data-account-viewing]').textContent==='Viewing Work · NOT active; Personal stays active'&&
+        root.querySelector('[data-account-details]').open&&root.querySelector('[data-account-viewing]').textContent==='Viewing Work · Personal is default for new work'&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&work.getAttribute('aria-pressed')==='true'&&
         w.getComputedStyle(personal).outlineStyle==='solid'&&w.getComputedStyle(personal).outlineColor==='rgb(76, 217, 100)'&&
         root.querySelector('[data-account-quotas]').querySelectorAll('.account-quota').length===3&&

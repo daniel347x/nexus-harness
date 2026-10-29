@@ -29,7 +29,7 @@
     const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
       scope:'main',source:'host',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,title:'Manager-Session-185',sessionLabel:'Manager-Session-185',role:'Manager',generation:1,
       executionId:'cc-11111111-1111-4111-8111-111111111111',contextIdentity:ref('C'),capabilities:{history:true,nativeInput:false,controls:false}};
-    const manager={...t,displayRole:'manager',cwd:'fixture only',status:'ready',lifecycle:'live',createdAt:1000,scopes:[{scopeRef:t.scopeRef,label:'main'}]};
+    const manager={...t,account:{label:'personal',epoch:0},displayRole:'manager',cwd:'fixture only',status:'ready',lifecycle:'live',createdAt:1000,scopes:[{scopeRef:t.scopeRef,label:'main'}]};
     const qw={source:'host',role:'worker',displayRole:'quick-worker',uuid:'22222222-2222-4222-8222-222222222222',executionId:'cc-22222222-2222-4222-8222-222222222222',generation:1,
       targetRef:ref('U'),sessionRef:ref('K'),scopes:[{scopeRef:ref('N'),label:'main'}],title:'⚡ quick worker · the desktop View pane',createdAt:1100,lifecycle:'live',
       capabilities:{},liveState:{},socket:'[ap:SOCKQW]',managerSession:'210',lineage:{program:null,kind:'seat',quick:true,managerSession:'210',title:'⚡ quick worker · the desktop View pane'}};
@@ -42,11 +42,15 @@
     const page=(from,count=40,q=t)=>{const events=[];if(q===t)for(let n=from;n<Math.min(N,from+count);n++)events.push(ev(n));const more=q===t && from+count<N;
       return env({...t,sessionRef:q.sessionRef,scopeRef:q.scopeRef,events,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:more,
         ...(more?{nextCursor:'c'+(from+count)}:{}),deltaCursor:ref('D'),targetInfo:t,liveState:{status:'ready'}});};
-    fx.accountPosts=[];fx.accountCancels=[];fx.accountOperation=null;fx.accountPhase='waiting';
+    fx.accountPosts=[];fx.defaultPosts=[];fx.accountCancels=[];fx.accountOperation=null;fx.accountPhase='waiting';
     fx.transport=async(url,opts={})=>{
       fx.requests.push(String(url));const u=new URL(String(url),'http://inert'),q=Object.fromEntries(u.searchParams),body=opts.body?JSON.parse(opts.body):null;let d;
       if(u.pathname==='/api/claude/accounts')d=env({available:true,selected:{label:fx.accountSelected||'personal',identity:{email:'personal@fixture.invalid',plan:'Max'}},
-        accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:fx.accountOperation});
+        accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:fx.accountOperation,
+        running_accounts_available:true,running_accounts:[{label:'personal',epoch:0,count:2}]});
+      else if(u.pathname==='/api/claude/account-default'&&opts.method==='POST'){
+        fx.defaultPosts.push(body);fx.accountSelected=body.account;d={action:'default_only',changed:true,restarted:false};
+      }
       else if(u.pathname==='/api/usage'){
         const work=q.account==='work',now=Date.now()/1000;
         if(!['personal','work'].includes(q.account))throw new Error('account quota must be explicitly labelled');
@@ -137,13 +141,14 @@
         personal.dataset.active==='true'&&work.dataset.active==='false'&&personal.getAttribute('aria-pressed')==='true'&&
         w.getComputedStyle(personal).outlineStyle==='solid'&&ring==='rgb(76, 217, 100)'&&fx.accountPosts.length===0);
       work.click();await until(()=>quotas()[0]?.querySelector('.m-meter-percent').textContent==='72% used','Work quota');
-      check('desktop: one Work tap opens its actual quota sheet with all three own percentages/reset times, says NOT active, makes no POST, and leaves Personal ringed green',
-        details.open&&a('[data-account-viewing]').textContent==='Viewing Work · NOT active; Personal stays active'&&
+      check('desktop: one Work tap views own quota only, keeps Personal as new-work default, and exposes separate default/restart actions',
+        details.open&&a('[data-account-viewing]').textContent==='Viewing Work · Personal is default for new work'&&
         quotas().map(n=>n.querySelector('.m-meter-percent').textContent).join('|')==='72% used|81% used|63% used'&&
         quotas().map(n=>n.querySelector('.m-meter-sub').textContent.split(' · ')[0]).join('|')==='Resets in 1h 0m|Resets in 2d 0h|Resets in 3d 0h'&&
         work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&personal.dataset.active==='true'&&work.dataset.active==='false'&&
         w.getComputedStyle(personal).outlineColor===ring&&w.getComputedStyle(work).outlineStyle!=='solid'&&fx.accountPosts.length===0&&
-        switcher.textContent==='Switch to Work'&&!switcher.disabled&&fx.requests.some(u=>u==='/api/usage?account=work'));
+        switcher.textContent==='Move everything now (restart) · Work'&&!switcher.disabled&&
+        a('[data-account-default]').textContent==='Use Work for new work'&&fx.requests.some(u=>u==='/api/usage?account=work'));
       switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting,'waiting switch');const posted=fx.accountPosts[0];
       check('desktop: explicit Switch sends exactly one labelled request with persisted ID; waiting explains the quiet host restart and offers Cancel',
         fx.accountPosts.length===1&&Object.keys(posted).sort().join('|')==='account|backend|operationId|schemaVersion'&&
@@ -178,6 +183,13 @@
       check('desktop: ready Work host does not claim a resumed Manager or delivered notice',/Work host ready. Manager pending; notice scheduled/.test(a('[data-account-status]').textContent)&&root.dataset.phase==='active');
       await observe(oldRestore);
       check('desktop: historical old-restore receipt never repaints today\'s selected Work ring',work.dataset.active==='true'&&personal.dataset.active==='false'&&fx.accountPosts.length===2);
+      await observe({...oldRestore,phase:'waiting',canCancel:true});personal.click();
+      const use=a('[data-account-default]');
+      check('desktop: a waiting maintenance restart never disables default-only selection',!use.disabled&&use.textContent==='Use Personal for new work');
+      use.click();await until(()=>fx.defaultPosts.length===1&&!accountApi.state.using&&personal.dataset.active==='true','default-only choice');
+      check('desktop: one Use changes only default and keeps actual running accounts and restart receipt distinct',
+        fx.accountPosts.length===2&&fx.defaultPosts[0].account==='personal'&&
+        a('[data-account-running]').textContent==='Still running on Personal: 2'&&fx.accountOperation.phase==='waiting');
       fx.accountSelected='personal';
       // Synthetic-operation teardown only; no native host exists in this fixture.
       w.clearTimeout(accountApi.state.timer);accountApi.state.pendingId=null;accountApi.state.operation=null;fx.accountOperation=null;
@@ -192,6 +204,7 @@
     const rowOpen=text=>[...hd.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')].find(b=>b.textContent.includes(text));
     const openRow=text=>rowOpen(text).closest('.session-item').querySelector('.session-conversation').click();
     await until(()=>rowOpen('Manager-Session-185'),'the Manager row');
+    check('desktop session row shows its actual generation login',rowOpen('Manager-Session-185').closest('.session-item').textContent.includes('login personal'));
     openRow('Manager-Session-185');
     await until(()=>he('history-events').querySelectorAll('article.history-event').length===40,'the conversation tail');
     const box=n=>n.getBoundingClientRect(),inside=(a,b)=>a.top>=b.top-1&&a.bottom<=b.bottom+1&&a.left>=b.left-1&&a.right<=b.right+1;

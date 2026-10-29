@@ -1,6 +1,6 @@
 """Native Claude login folders; secret-free selection, shared stores, no token swapping.
 
-Only an explicit guarded restart commits selection. The default is deliberately
+An explicit default-only action or guarded restart commits selection. The default is deliberately
 CLAUDE_CONFIG_DIR *unset*, not ~/.claude (native .claude.json moves when set).
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ import time
 # All other existing children are shared, including future user-authored stores.
 PRIVATE = {'.credentials.json', '.claude.json', 'backups', 'cache', 'telemetry',
            'statsig', 'remote-settings.json', 'policy-limits.json',
-           'policy-limits.json.stamp.json', '.oauth_refresh.lock'}
+           'policy-limits.json.stamp.json', '.oauth_refresh.lock', '.oauth_refresh.lock.owner'}
 RELINKABLE = {'.last-cleanup', '.last-update-result.json'}  # disposable installation housekeeping
 PROJECT_KEYS = {'allowedTools', 'hasTrustDialogAccepted', 'mcpServers', 'mcpContextUris',
                 'enabledMcpjsonServers', 'disabledMcpjsonServers',
@@ -223,12 +223,13 @@ def resolve_account(label):
 #   id=opc@commit_claude_selection,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=Sole durable selector commit after proved old-host exit: compare exact previous/native truth, fsync file/replace/parent/readback, and reconcile a persisted same-operation target without replacement or another epoch.,
+#   comment=Sole durable selector writer for default-only choice or stopped-host maintenance: compare previous/native truth, fsync replace/parent/readback, retain a monotonic revision and reconcile same-operation restart commits without another epoch.,
 # ]
-def commit_selection(account, *, expected_previous=None, operation_id=None, target_epoch=None):
+def commit_selection(account, *, expected_previous=None, operation_id=None, target_epoch=None, selection_kind=None):
     """Sole selector writer: compare old truth; same-operation target is sync/readback, not replace.
 
-    Called under the existing transition lock after proved old-host exit. A failed write
+    Restart callers hold the exclusive transition lock after old-host exit; default-only
+    callers hold its shared side plus the brief selector lock. A failed write
     (including after replacement) must still be resolved through ``selection_truth``.
     """
     actual = selector_snapshot()
@@ -255,6 +256,8 @@ def commit_selection(account, *, expected_previous=None, operation_id=None, targ
     if target_epoch is not None and target_epoch != epoch:
         raise ValueError('target selector epoch differs from the recorded next epoch')
     value.update(epoch=epoch, selected_at=time.time())
+    if selection_kind:
+        value['selection_kind'] = selection_kind
     if operation_id:
         value['operation_id'] = operation_id
     _write(selector_path(), value)
@@ -271,9 +274,10 @@ def private_store_name(name):
 #   id=opc@claude_account_shared_directory,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Link active non-account stores to canonical ~/.claude; preserve local backup artifacts and account state. check_only validates the same store/preference plan without writes before a restart can close any owner.,
+#   comment=Link active non-account stores to canonical ~/.claude; keep backups and native account state private. Default-only upkeep disables preference mirroring entirely so live .claude.json writers are untouched; stopped maintenance/enrollment may mirror the explicit whitelist.,
 # ]
-def prepare_shared_directory(directory, *, home=None, check_only=False):
+def prepare_shared_directory(directory, *, home=None, check_only=False, mirror_preferences=True):
+    """Prepare shared links; mirror_preferences=False never reads or rewrites private config."""
     home = Path.home() if home is None else Path(home)
     source, directory = home / '.claude', Path(directory)
     if directory.resolve() == source.resolve():
@@ -302,21 +306,23 @@ def prepare_shared_directory(directory, *, home=None, check_only=False):
         target = cache / 'changelog.md'
         if target.is_dir():
             raise ValueError(f'{target}: changelog must be a file')
-    original = _read(home / '.claude.json')
-    destination = _read(directory / '.claude.json')
-    for key in PREFERENCE_KEYS:
-        if key in original:
-            destination[key] = original[key]
-    projects = destination.setdefault('projects', {})
-    for cwd, values in original.get('projects', {}).items():
-        own = projects.setdefault(cwd, {})
-        for key in PROJECT_KEYS:
-            if key in values:
-                own[key] = values[key]
-            else:
-                own.pop(key, None)
+    if mirror_preferences:
+        original = _read(home / '.claude.json')
+        destination = _read(directory / '.claude.json')
+        for key in PREFERENCE_KEYS:
+            if key in original:
+                destination[key] = original[key]
+        projects = destination.setdefault('projects', {})
+        for cwd, values in original.get('projects', {}).items():
+            own = projects.setdefault(cwd, {})
+            for key in PROJECT_KEYS:
+                if key in values:
+                    own[key] = values[key]
+                else:
+                    own.pop(key, None)
     result = {'shared': sorted([*shared, *(['cache/changelog.md'] if changelog.exists() else [])]),
-              'private': sorted(private), 'project_preferences': 'mirrored from default'}
+              'private': sorted(private), 'project_preferences':
+                  'mirrored from default' if mirror_preferences else 'unchanged (live account state)'}
     if check_only:
         return result
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -333,8 +339,52 @@ def prepare_shared_directory(directory, *, home=None, check_only=False):
         if not target.is_symlink() or target.resolve() != changelog.resolve():
             target.unlink(missing_ok=True)  # disposable release-note cache, never user history/config
             target.symlink_to(changelog)
-    _write(directory / '.claude.json', destination)
+    if mirror_preferences:
+        _write(directory / '.claude.json', destination)
     return result
+
+
+@contextlib.contextmanager
+def selector_lock(*, root=None):
+    """Brief serialization of selection capture/commit only, never auth, spawn or live turns."""
+    import fcntl
+    root = Path(root) if root is not None else Path.home() / '.local/state/opencode-companion/claude-headless'
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(root / 'account-selector.lock', os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def capture_selection(*, root=None):
+    """One immutable admission snapshot; compatible with the separate full-restart gate."""
+    with transition_lock(root=root, shared=True), selector_lock(root=root):
+        return selected_account()
+
+
+# @beacon[
+#   id=opc@use_claude_account_for_new_work,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Atomically choose an enrolled login for future native generations under a brief selector lock; shared links only, no private config rewrite, live-process settlement, restart receipt, credential copying or inference.,
+# ]
+def use_for_new_work(account, *, root=None):
+    """Commit a default, not a migration: admitted launches and live owners retain their login.
+
+    The caller resolves the enrolled native login before entry. Auth/preflight/spawn never
+    holds selector_lock; the shared maintenance gate coexists with ordinary launches.
+    """
+    with transition_lock(root=root, shared=True):
+        with selector_lock(root=root):
+            if account.get('config_dir'):
+                prepare_shared_directory(account['config_dir'], mirror_preferences=False)
+            previous = selector_snapshot()
+            if all(previous['account'].get(key) == account.get(key) for key in ('config_dir', 'identity')):
+                return {'changed': False, 'account': selected_account()}
+            selected = commit_selection(account, expected_previous=previous, selection_kind='default_only')
+            return {'changed': True, 'account': selected}
 
 
 @contextlib.contextmanager

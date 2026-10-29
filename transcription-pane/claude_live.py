@@ -87,10 +87,10 @@ def canonical_uuid(value):
 #   id=opc-pane@host_row_fields,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pure host-summary display fields shared by live inventory and History: the existing label/title fallback and cwd guard, registry/display roles, lineage, Manager Session, socket and exact execution identity; no refs, live state, capabilities, transcript reads or new validation.,
+#   comment=Pure host-summary display fields shared by live inventory and History including the generation's actual public account label/email/epoch; never selector guesses login paths hashes or credentials.,
 # ]
 def host_row_fields(record) -> dict:
-    """Project the existing record-derived sidebar fields from a host list summary.
+    """Project record-derived sidebar fields and the generation's actual public login from a host summary.
 
     Live augmentation belongs to ClaudeFacade. sessionLabel is retained where the
     inventory summary already sets it; sessions does not add it to its public rows.
@@ -101,6 +101,12 @@ def host_row_fields(record) -> dict:
               'role': record.get('role', 'unknown'), 'executionId': execution,
               'generation': record.get('generation')}
     labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+    account = record.get('account')
+    if isinstance(account, dict):
+        from claude_accounts import _label_of, _public_identity, _epoch_of
+        if _label_of(account):
+            fields['account'] = {'label': _label_of(account), 'epoch': _epoch_of(account.get('epoch')),
+                                 'identity': _public_identity(account.get('identity')) or _public_identity(account)}
     fields['displayRole'], fields['roleSource'] = ClaudeFacade._display_role(record), 'host'
     lineage = ClaudeFacade._lineage(record)
     if lineage:
@@ -1095,7 +1101,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Page-local inventory over the ONE whole-unit universe, with source/health reads outside both control and history lanes; the first non-live page carries only this read's optional host-load facts, reusing health rather than adding a poll. Cursors, selectors, Manager/live semantics, host_row_fields and deliberate native history remain unchanged.,
+    #   comment=Page the ONE whole-unit inventory with each generation's public actual login and optional existing-read host-load facts; source/health reads stay outside control/history lanes, with unchanged cursors, universe, Manager/live rules and explicit native history.,
     # ]
     def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False, view='week'):
         """Read inventory sources independently, then issue the existing snapshot handles."""
@@ -1231,7 +1237,7 @@ class ClaudeFacade:
                     'lifecycle': record.get('lifecycle', self._lifecycle(record)),
                     'historySeam': {'policy': 'independent-provenance',
                         'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
-                for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket'):
+                for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account'):
                     if key in record:
                         row[key] = record[key]
                 if 'successor' in record:

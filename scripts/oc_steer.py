@@ -476,9 +476,12 @@ def _host_refused_busy(e: oc_backend.SeatError) -> bool:
     return not e.lost and "busy" in str(e)
 
 
-def claude_quota(host) -> str:
+def claude_quota(host, record) -> str:
+    """This generation's quota, not the selector; an ended generation is explicitly historical."""
     try:
-        return oc_backend.quota_line(oc_backend.quota_snapshot(host.call("list")))
+        line = oc_backend.quota_line(oc_backend.quota_snapshot(host.call("list"),
+                                                             account=oc_claude.process_account(record)))
+        return line + (' · last generation (resume uses the new-work default)' if record.get('owner') == 'gone' else '')
     except oc_backend.SeatError:
         return "🔋 Max quota: unavailable"
 
@@ -487,10 +490,10 @@ def claude_quota(host) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer a Claude target now or after its turn with the same composition/record; only confirmed Conductor delivery supersedes a current local halted card via resumed_at, never a queued-only message or direct worker steer.,
+#   comment=Steer with the target generation's own account quota rather than the new-work default; retain composition/receipts and only confirmed Conductor delivery supersedes a current halted card, never queued-only input or direct worker steer.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str) -> int:
-    """Deliver/record a Claude steer; only confirmed Conductor delivery stamps a current local halt as resumed."""
+    """Deliver/record a steer with process-account quota; only confirmed Conductor delivery stamps a halt resumed."""
     host, eid, record = target["host"], target["id"], target["record"]
     role = str(record.get("role") or "?")
     is_worker = role in oc_backend.SEAT_ROLES or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS
@@ -523,7 +526,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             print(f"  record: beside socket {worker_socket} ({socket_note})" if worker_socket
                   else "  record: ⚠️ at the program root — socket unknown; pass --socket \"[ap:X]\" to place it")
     print(f"  sid: {eid}  status: {reason}")
-    print(f"  {claude_quota(host)}")
+    print(f"  {claude_quota(host, record)}")
     print(f"  kind: {'Dan rules' if args.rules else 'Dan asks'} · relayed by Manager-Session-{nnn}"
           + (" · --record" if args.record else ""))
     print("-" * 96)

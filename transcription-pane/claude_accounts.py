@@ -3,7 +3,7 @@
 The selector is **not** the pane's. ``scripts/oc_claude_accounts.py`` (through
 ``bash scripts/oc.sh claude_accounts status --json``) is the single authority for which label is
 active, which native login folder each label uses, and the selector's monotonic ``epoch``. This
-module only reads that answer and starts the guarded restart that applies another label:
+module reads that answer, selects a new-work default, or starts the separate full restart:
 
 * ``status`` reads the CLI status, forwards labels, the public identity (email/plan) and the epoch,
   and never a login folder path or a secret;
@@ -21,7 +21,8 @@ module only reads that answer and starts the guarded restart that applies anothe
 Phases project the engine's canonical claude-restart/1 receipt, never log/exit/label-only
 success. Selection, ready service, Manager and notice are distinct. Starting/recovering/unknown
 remain reconcilable after reload; restored means failed switch with verified old service.
-GET never advances recovery. The already-selected zero-spawn shortcut checks no service.
+GET never advances recovery. Full restart remains available even for the current default,
+because running generations may still use older logins. ``use`` never waits on restart receipts.
 
 **CLI contract.** ``oc.sh claude_accounts status --json`` must print one JSON object on stdout:
 
@@ -138,10 +139,10 @@ def _epoch_of(value):
 #   id=opc-pane@public_status,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Normalize the CLI's status for a browser: whatever enrolled labels its account rows report (personal, work, third or any later label), the active flag, the epoch and the identity's email/plan only; every login-folder path, folder hash and token is dropped.,
+#   comment=Project the new-work default and actual running-account counts with public email/plan only; drop login paths hashes and credentials from every row.,
 # ]
 def public_status(payload):
-    """Normalize the CLI's status into the pane's browser-safe reading, or None if unusable."""
+    """Normalize the actual default and running accounts into a browser-safe reading, or None if unusable."""
     if not isinstance(payload, dict):
         return None
     selected = payload.get('selected') or payload.get('active') or payload.get('current') or {}
@@ -192,7 +193,14 @@ def public_status(payload):
         row['active'] = row['label'] == label
         if row['active'] and not row['identity']:
             row['identity'] = dict(identity)
-    return {'selected': {'label': label, 'epoch': epoch, 'identity': identity}, 'accounts': accounts}
+    running = []
+    for row in payload.get('running_accounts') or []:
+        if isinstance(row, dict) and _label_of(row) and type(row.get('count')) is int and row['count'] >= 0:
+            running.append({'label': _label_of(row), 'epoch': _epoch_of(row.get('epoch')),
+                            'identity': _public_identity(row.get('identity')), 'count': row['count']})
+    selected_public = {'label': label, 'epoch': epoch, 'identity': identity}
+    return {'selected': selected_public, 'default_for_new_work': selected_public, 'accounts': accounts,
+            'running_accounts': running, 'running_accounts_available': payload.get('running_accounts_available') is True}
 
 
 def _proc_start(pid):
@@ -215,17 +223,18 @@ def _alive(pid, witness):
 #   id=opc-pane@AccountSwitch,
 #   slice_labels=opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=Enrolled-label status and query-only canonical operation projection with exact live-worker waiting and durable cancelled/stopping gate facts; target-active needs ready service and restoration/Manager/notice remain distinct. Switch busy and Cancel share this projection and existing worker/gate.,
+#   comment=Independent synchronous new-work default selection plus retained durable full-restart switch/cancel receipts; public status separates default from actual running accounts and historical restart outcomes.,
 # ]
 class AccountSwitch:
-    """The one durable Claude account switch and its atomic waiting-only cancellation."""
+    """New-work selection independent of the durable full restart and waiting-only cancellation."""
 
     def __init__(self, *, state_path=STATE_PATH, log_path=LOG_PATH, run_status=None, spawn=None,
                  clock=time.time, alive=_alive, reader=None, timeout=RESTART_TIMEOUT,
-                 interval=RESTART_INTERVAL, read_operation=None, state_root=None):
+                 interval=RESTART_INTERVAL, read_operation=None, state_root=None, run_use=None):
         self.state_path = Path(state_path)
         self.log_path = Path(log_path)
         self.run_status = run_status or self._run_status
+        self.run_use = run_use or self._run_use
         self.spawn = spawn or self._spawn
         self.clock = clock
         self.alive = alive
@@ -262,6 +271,42 @@ class AccountSwitch:
                 except ValueError:
                     pass
             raise AccountError(503, 'unavailable', 'the account status did not print JSON') from None
+
+    def _run_use(self, label):
+        """One command only; retain its real sanitized error rather than invent an activation failure."""
+        try:
+            result = subprocess.run(['bash', str(SCRIPTS / 'oc.sh'), 'claude_accounts', 'use', label, '--json'],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=STATUS_TIMEOUT, cwd=str(REPO))
+            payload = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise AccountError(503, 'unavailable', 'Default selection did not answer; read status before trying again. Host activation may be needed.') from None
+        if result.returncode:
+            from claude_headless.restart_state import public_value
+            raise AccountError(503, 'unavailable', public_value(str(payload.get('error') or 'Default selection failed; read current status.')))
+        if payload.get('action') != 'default_only':
+            raise AccountError(503, 'activation-needed', 'Default-only selection is unavailable; activate the updated Claude host. No restart was requested.')
+        return payload
+
+    # @beacon[
+    #   id=opc-pane@AccountSwitch.use,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=One default-only CLI action independent of historical restart receipts and status locks; immediately project its safe account/count answer without a second native-status wait or automatic retry.,
+    # ]
+    def use(self, label):
+        """One selector command, with no restart-receipt/status-lock wait after selection."""
+        if not valid_label(label):
+            raise AccountError(400, 'schema', 'the account label must be a short lowercase name')
+        answer = self.run_use(label)
+        if not isinstance(answer, dict) or answer.get('action') != 'default_only':
+            raise AccountError(503, 'activation-needed', 'Activate the updated Claude host for default-only selection; no restart requested.')
+        body = public_status({'active': answer.get('account'), 'running_accounts': answer.get('running_accounts'),
+                              'running_accounts_available': True})
+        if body is None:
+            raise AccountError(503, 'unavailable', 'Default reply did not name an account; read current status, do not automatically retry.')
+        return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'status': 'ready', 'available': True,
+                **body, 'action': 'default_only', 'changed': answer.get('changed') is True, 'restarted': False}
 
     def _snapshot(self, force=False, pending=False):
         now = self.clock()
@@ -302,6 +347,9 @@ class AccountSwitch:
             'now': self.clock(),
             'labels': labels,
             'selected': snapshot['selected'] if snapshot else None,
+            'default_for_new_work': snapshot['default_for_new_work'] if snapshot else None,
+            'running_accounts': snapshot['running_accounts'] if snapshot else [],
+            'running_accounts_available': snapshot['running_accounts_available'] if snapshot else False,
             'accounts': snapshot['accounts'] if snapshot else [{'label': label, 'enrolled': None, 'identity': {},
                                                                 'active': False} for label in labels],
             'operation': operation,
@@ -350,16 +398,6 @@ class AccountSwitch:
             if known[account].get('enrolled') is False:
                 raise AccountError(409, 'unenrolled', f"'{account}' is enrolled but not signed in")
             now = self.clock()
-            if selected == account:
-                done = {'id': operation_id, 'account': account, 'fromAccount': selected, 'phase': 'active',
-                        'schemaVersion': SCHEMA_VERSION,
-                        'alreadyActive': True, 'detail': f'{account} is already selected; service not checked',
-                        'service': {'state': 'unchecked'}, 'manager': {'state': 'not_requested'},
-                        'notice': {'status': 'not_scheduled'}, 'startedAt': now,
-                        'updatedAt': now, 'finishedAt': now, 'durationSeconds': 0.0}
-                self._save(done)
-                return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
-                        'operation': {**done, 'canCancel': False}}, 200
             record = {
                 'schemaVersion': SCHEMA_VERSION, 'id': operation_id, 'account': account,
                 'fromAccount': selected, 'epochBefore': snapshot['selected']['epoch'],

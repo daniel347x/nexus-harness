@@ -1955,13 +1955,13 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel keeps Send/control and target authority independent of viewer reads; a disconnected queued viewer is skipped at its history start, never by cancelling native work. Inventory view/live/detail rules and each caller's own page metadata stay unchanged.,
+    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent.,
     # ]
     def _claude_route(self, path, query):
-        """Route independent Manager controls and viewer reads; skip departed observation before its start."""
+        """Route independent default choice, Manager controls and viewer reads; skip only departed observation."""
         try:
             self._claude_origin()
-            if path in ('/api/claude/accounts', '/api/claude/account-switch', '/api/claude/account-switch/cancel'):
+            if path in ('/api/claude/accounts', '/api/claude/account-default', '/api/claude/account-switch', '/api/claude/account-switch/cancel'):
                 return self._claude_accounts_route(path, query)
             if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect', '/api/claude/resolve-incident',
                         '/api/claude/state', '/api/claude/receipt', '/api/claude/control-receipt'):
@@ -2496,7 +2496,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_accounts_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Enrolled-label account reads (whatever the CLI status reports) plus deliberate guarded switch/cancel using backend claude; POST /account-switch/cancel arbitrates an exact waiting operation through its durable pre-stop gate. Strict same-origin JSON carries IDs/labels only, never paths or credentials.,
+    #   comment=Public default/running-account reads and synchronous default-only selection independent of the retained guarded restart/cancel routes; strict same-origin JSON carries labels and IDs only.,
     # ]
     def _claude_accounts_route(self, path, query):
         accounts = getattr(self.server, 'claude_accounts', _accounts_switch)
@@ -2510,6 +2510,12 @@ class Handler(BaseHTTPRequestHandler):
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
                 raise ReaderError(403, 'origin', 'pane same-origin JSON account switch only')
             args = self._bounded_json(4096)
+            if path == '/api/claude/account-default':
+                if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int
+                        or args.get('schemaVersion') != 1 or args.get('backend') != 'claude'
+                        or set(args) != {'schemaVersion', 'backend', 'account'}):
+                    raise ReaderError(400, 'schema', 'default selection needs exactly schemaVersion, backend, account')
+                return self._json(200, accounts.use(args['account']))
             if path == '/api/claude/account-switch/cancel':
                 if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int
                         or args.get('schemaVersion') != 1 or args.get('backend') != 'claude'

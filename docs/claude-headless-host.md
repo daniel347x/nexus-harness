@@ -412,10 +412,10 @@ No Conductor or worker is independently resumed by the timer. Weekly (`seven_day
 any other window type, an ordinary capacity 429/529, a crash, an interrupt and a host restart keep the
 existing rule: no Manager continuation.
 
-`quota_wake.QuotaWake` owns one durable episode per reported five-hour reset, normalized to its epoch second
+`quota_wake.QuotaWake` owns one durable episode per account identity and reported five-hour reset, normalized to its epoch second
 so seconds/milliseconds fields coalesce (`quota_checks`, independent
 of any native session). `Supervisor.quota_halt` arms it for an observed `five_hour…` halt and coalesces every
-session reporting that same reset, recording each one's program/execution/socket/role and source
+session on that account reporting that same reset, recording each one's program/execution/socket/role and source
 (`quota_halt`). A **real** five-hour refusal from `oc_backend.quota_guard` during a genuine launch arms the
 same episode (`quota_pause`; source `launch_guard`), so a program paused at the 95% guard also gets the
 check. Reading usage, `prepare`, `info`, a dry run, a preflight or any read-only admission arms nothing. A
@@ -468,9 +468,30 @@ and the null deadline remain, while `delivery_status` separately retains `sendin
 `delivery_problem` and `display.send_admitted`/`receipt_status` show the actual receipt. A cancellation
 request is not a claim that admitted input was unsent; late acknowledgements remain visible without replay.
 
-### Manager-requested account-switch outcome
+### Default for new work: immediate account selection
 
-#### Observation-only account switches
+`bash scripts/oc.sh claude_accounts use LABEL --json` calls host `use_account`: no host restart,
+fleet wait, Manager end-turn, TaskStop, observer retirement or wake notice. Status keeps `active`
+as an alias and exposes `default_for_new_work`, `running_accounts` and
+`running_accounts_available`. Desktop and phone Context say **Use LABEL for new work**,
+**default for new work** and **still running on …**; each session retains its actual login.
+
+Fresh workers/seats/forks/new Managers and same-UUID resumes of ENDED processes capture one
+account/revision for quota guard and launch. An admitted launch retains that capture across a
+concurrent selector change. LIVE follow-ups, idle Send and native internal subagents keep their
+process's account. Global cap unchanged; quota guards/reports are account-specific. Five-hour
+episodes key account identity plus reset: equal resets on different accounts are independent.
+Notices stay at most 4,096 UTF-8 bytes, without per-session lists. Selecting adds no confirmation
+or quota-check gate; a default change is not a restart receipt or session migration.
+
+Ordinary `prepare_shared_directory` skips all `.claude.json` preference rewrites; enrollment/full
+stopped maintenance may mirror. Install with ONE ordinary guarded host restart, then guarded
+pane-server restart and reload, arranged by the Manager at a quiet moment, never by a worker.
+Recurring selection needs no restart; existing processes continue honestly labelled.
+
+### Move everything now (restart): Manager-requested maintenance outcome
+
+#### Observation-only full restart maintenance
 
 An explicit `--account LABEL --close-idle` switch on the current host automatically inventories what holds the
 old login. Pure `sleep N` / `sleep N; date -u`, `oc.sh timer`, the current `oc_seat.sh`/Python and

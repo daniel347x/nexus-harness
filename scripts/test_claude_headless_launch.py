@@ -55,8 +55,9 @@ EXPECTED_PROFILE_ENV = {
 
 @pytest.fixture(autouse=True)
 def isolated_broker_token(tmp_path, monkeypatch):
-    """Point token resolution at a scratch path so the real broker token is never opened."""
+    """Use scratch broker/account paths; neither the real broker nor machine selector is read."""
     monkeypatch.setattr(launch, "BROKER_TOKEN_PATH", tmp_path / "broker_token")
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
 
 
 def build(tmp_path, **overrides):
@@ -353,6 +354,7 @@ HOSTILE_ENVIRONMENT = {
     "CLAUDE_CODE_MAX_TURNS": "3",
     "CLAUDE_CODE_MAX_BUDGET_USD": "1",
     "CLAUDE_CONFIG_DIR": "/alternate/auth",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/alternate/credential-store",
     "ANTHROPIC_MODEL": "api-model-remap",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "api-haiku-remap",
     "CLAUDE_CODE_API_KEY_HELPER": "helper-command",

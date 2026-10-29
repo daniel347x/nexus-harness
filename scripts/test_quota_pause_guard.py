@@ -49,6 +49,7 @@ def test_a_real_five_hour_refusal_arms_the_hosts_recovery_check_with_its_context
               actual_launch={"program": "[ap:PROG01]", "socket_handle": "[ap:TASK01]"})
     assert e.value.exit_code == B.EXIT_QUOTA and "five-hour" in str(e.value)
     assert host.calls == [("quota_pause", {"rate_limit_type": "five_hour", "resets_at": RESET, "role": "worker",
+                                           "account": B.account_summary(B.DEFAULT_ACCOUNT),
                                            "program": "[ap:PROG01]", "socket_handle": "[ap:TASK01]"})]
     assert any("recovery check is scheduled" in line for line in lines)
 
@@ -58,7 +59,8 @@ def test_the_launch_context_is_optional_and_only_nonempty_values_sent():
     with pytest.raises(B.SeatError):
         guard(host, records=[frame(util5=.95)], actual_launch={})
     [call] = host.calls
-    assert call == ("quota_pause", {"rate_limit_type": "five_hour", "resets_at": RESET, "role": "worker"})
+    assert call == ("quota_pause", {"rate_limit_type": "five_hour", "resets_at": RESET, "role": "worker",
+                                    "account": B.account_summary(B.DEFAULT_ACCOUNT)})
 
 
 def test_a_read_only_admission_never_arms_anything():
@@ -89,7 +91,8 @@ def test_an_exhausted_five_hour_frame_arms_with_the_windows_structured_reset():
     with pytest.raises(B.SeatError) as e:
         guard(host, records=[frame(util5=.40, status="rejected", type_="five_hour")], actual_launch={})
     assert "exhausted" in str(e.value)
-    assert host.calls == [("quota_pause", {"rate_limit_type": "five_hour", "resets_at": RESET, "role": "worker"})]
+    assert host.calls == [("quota_pause", {"rate_limit_type": "five_hour", "resets_at": RESET, "role": "worker",
+                                          "account": B.account_summary(B.DEFAULT_ACCOUNT)})]
 
 
 def test_an_exhausted_five_hour_frame_with_only_a_top_level_reset_arms():
@@ -99,7 +102,8 @@ def test_an_exhausted_five_hour_frame_with_only_a_top_level_reset_arms():
     with pytest.raises(B.SeatError) as e:
         guard(host, records=[{"execution_id": "cc-x", "last_rate_limit_info": info}], actual_launch={})
     assert "exhausted" in str(e.value)
-    assert host.calls == [("quota_pause", {"rate_limit_type": "five_hour", "resets_at": RESET, "role": "worker"})]
+    assert host.calls == [("quota_pause", {"rate_limit_type": "five_hour", "resets_at": RESET, "role": "worker",
+                                          "account": B.account_summary(B.DEFAULT_ACCOUNT)})]
 
 
 def test_a_weekly_exhaustion_does_not_arm_even_when_the_five_hour_window_is_high():

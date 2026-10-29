@@ -16,7 +16,7 @@
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
-      targetRef:'target-'+uuid,sessionRef:'session-'+uuid,scopes:[{label:'main',scopeRef:'main-'+uuid}],title,createdAt,lifecycle,
+      targetRef:'target-'+uuid,sessionRef:'session-'+uuid,scopes:[{label:'main',scopeRef:'main-'+uuid}],title,createdAt,lifecycle,account:{label:'personal'},
       capabilities:{nativeInput:lifecycle==='live',controls:lifecycle==='live',reconnect:true}});
     const A=row(uuidA,'Newest Manager','2026-10-18T10:00:00Z'),B=row(uuidB,'Sleeping Manager','2026-10-17T10:00:00Z','sleeping');
     const event=(seq,kind,text,extra={})=>({seq,kind,text,uuid:'event-'+seq,recordRef:'record-'+seq,scope:'main',calls:[],partial:false,...extra});
@@ -955,7 +955,7 @@
     check('Context opens its own view: one line per live or selected Manager with the desktop gauge, percent and current / allowed; no Send, control or reconnect',
       api.state.view==='context'&&!el('context').hidden&&el('chat-view').hidden&&el('programs').hidden&&el('extras').hidden&&
       el('view-context').getAttribute('aria-pressed')==='true'&&meters('context-managers').length===1&&
-      managerLine.querySelector('.m-meter-label').textContent==='Newest Manager'&&managerLine.dataset.selected==='true'&&
+      managerLine.querySelector('.m-meter-label').textContent==='Newest Manager · login personal'&&managerLine.dataset.selected==='true'&&
       managerLine.querySelector('.m-meter-amount').textContent==='412K / 1M'&&managerLine.querySelector('.m-gauge').dataset.known==='true'&&
       managerLine.querySelector('.m-gauge').style.getPropertyValue('--gauge-fill')==='41.2'&&
       [phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===ctxBefore);
@@ -985,10 +985,10 @@
         meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 1h 0m · ')&&
         meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 2d 0h · ')&&
         meters('claude')[2].querySelector('.m-meter-sub').textContent.startsWith('Resets in 3d 0h · ')&&
-        a('[data-account-viewing]').textContent==='Viewing Work · NOT active; Personal stays active'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
+        a('[data-account-viewing]').textContent==='Viewing Work · Personal is default for new work'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&w.getComputedStyle(personal).outlineColor===personalRing&&
         w.getComputedStyle(work).outlineStyle!=='solid'&&phoneFixture.accountPosts.length===0&&phoneFixture.accountCancels.length===0&&
-        switcher.textContent==='Switch to Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='work'&&q.refresh===undefined));
+        switcher.textContent==='Move everything now (restart) · Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='work'&&q.refresh===undefined));
       switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting);
       const posted=phoneFixture.accountPosts[0];
       check('phone: only explicit Switch posts once with label and durable operation ID; waiting explains the quiet restart and offers Cancel',
@@ -1710,9 +1710,10 @@
     // ---- Quota shading: from the existing usage reading only; top half weekly, bottom half five-hour, per model family.
     const usageBefore=phoneFixture.usage,shadeChip=()=>strip('05'),cs=node=>w.getComputedStyle(node);
     api.state.stripUsageNext=Infinity; // only this block's explicit reads, never Chat's own cadence
-    api.state.usage=null;await api.loadManagers();
+    const shadeAccounts=w.OCAccounts.get(el('account')).state.quotas,shadeCacheBefore=new Map(shadeAccounts);
+    shadeAccounts.clear();api.state.usage=null;await api.loadManagers();
     check('quota shading: no reading yet, no shading',!shadeChip().dataset.quota&&cs(shadeChip()).backgroundImage==='none');
-    const shadeUsage=(claude,gpt)=>({...usageBefore,claude:{...usageBefore.claude,ok:true,stale:false,windows:claude},chatgpt:{...usageBefore.chatgpt,ok:true,stale:false,windows:gpt}});
+    const shadeUsage=(claude,gpt)=>({...usageBefore,claude:{...usageBefore.claude,account:{label:'personal'},ok:true,stale:false,windows:claude},chatgpt:{...usageBefore.chatgpt,ok:true,stale:false,windows:gpt}});
     const shadeAt=s=>new Date(phoneFixture.now+s*1000).toISOString();
     phoneFixture.usage=shadeUsage([{label:'five-hour',kind:'session',percent:80,resets_at:shadeAt(3600)},{label:'weekly',kind:'weekly_all',percent:50,resets_at:shadeAt(86400)}],
       [{label:'weekly',percent:90,resets_at:phoneFixture.now/1000+86400}]);
@@ -1737,6 +1738,16 @@
     phoneFixture.usage=shadeUsage([{label:'five-hour',kind:'session',percent:99,resets_at:shadeAt(-60)},{label:'weekly',kind:'weekly_all',percent:70,resets_at:shadeAt(86400)}],[]);await api.readUsage(true);
     check('quota shading: a window that reset since the reading shades nothing; 70% weekly is a faint top',
       shadeChip().style.getPropertyValue('--quota-five')===''&&shadeChip().style.getPropertyValue('--quota-week')==='0.167');
+    const actualReading={ok:true,account:{label:'personal'},windows:[{kind:'session',percent:80,resets_at:shadeAt(3600)}]};
+    shadeAccounts.set('personal',{claude:actualReading});
+    api.state.usage.claude={ok:true,account:{label:'work'},windows:[{kind:'session',percent:99,resets_at:shadeAt(3600)}]};
+    const mixedReads=phoneFixture.requests.length;
+    check('mixed accounts: actual Personal generation uses cached Personal 80%, not new-default Work 99%; display makes no request',
+      api.quotaShade(A)?.fiveHour===0.5&&phoneFixture.requests.length===mixedReads);
+    shadeAccounts.delete('personal');
+    check('mixed accounts: no actual-account reading or no actual login never borrows the default',
+      api.quotaShade(A)===null&&api.quotaShade({...A,account:null})===null);
+    shadeAccounts.clear();for(const [label,data] of shadeCacheBefore)shadeAccounts.set(label,data);
     phoneFixture.usage=usageBefore;await api.readUsage(true);api.state.stripUsageNext=0;
     phoneFixture.rows.length=0;phoneFixture.rows.push(...rowsBefore);await api.loadManagers();
     check('strip cutoff: the fixture strip is back to its own Managers',!el('managers').querySelector('[data-execution-id^="cc-33333333"]'));

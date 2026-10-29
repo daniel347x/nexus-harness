@@ -28,6 +28,39 @@ import claude_accounts
 import server
 
 
+def test_default_only_independent_of_restart_and_private_projection(tmp_path):
+    facts = {'active': {'label': 'work', 'epoch': 5}, 'accounts': [{'label': 'work'}],
+             'running_accounts_available': True,
+             'running_accounts': [{'label': 'personal', 'identity': 'privatehash', 'config_dir': '/private', 'epoch': 4, 'count': 2}]}
+    calls = []
+    selector = claude_accounts.AccountSwitch(state_path=tmp_path / 'state.json',
+        run_status=lambda: pytest.fail('default action never waits for a separate status read'),
+        run_use=lambda label: calls.append(label) or {'action': 'default_only', 'changed': True,
+                'account': facts['active'], 'running_accounts': facts['running_accounts']})
+    selector.operation = lambda: pytest.fail('pending restart must never gate a default choice')
+    answer = selector.use('work')
+    assert calls == ['work']
+    assert answer['default_for_new_work']['label'] == 'work'
+    assert answer['running_accounts'][0] == {'label': 'personal', 'identity': {}, 'epoch': 4, 'count': 2}
+    assert answer['restarted'] is False
+    assert 'private' not in json.dumps(answer)
+
+
+def test_default_only_old_host_never_restarts(tmp_path):
+    selector = claude_accounts.AccountSwitch(state_path=tmp_path / 'state.json', run_use=lambda label: {})
+    with pytest.raises(claude_accounts.AccountError, match='Activate'):
+        selector.use('work')
+
+
+def test_generation_account_display_is_public_not_selector():
+    from claude_live import host_row_fields
+    row = host_row_fields({'execution_id': 'cc-example', 'role': 'Manager', 'cwd': '/fixture',
+        'account': {'label': 'personal', 'epoch': 4, 'identity': 'private-hash',
+                    'email': 'personal@example.test', 'config_dir': '/private/login'}})
+    assert row['account'] == {'label': 'personal', 'epoch': 4, 'identity': {'email': 'personal@example.test'}}
+    assert 'private' not in json.dumps(row)
+
+
 class Clock:
     def __init__(self, now=1000.0):
         self.now = now
@@ -357,15 +390,12 @@ class OperationTests(SwitchFixture):
         self.assertEqual(caught.exception.code, 409)
         self.assertEqual(len(self.machine.spawns), 1)
 
-    def test_switching_to_the_active_label_does_nothing(self):
+    def test_full_restart_to_same_default_still_moves_older_processes(self):
         switch = self.switch()
         body, code = switch.switch('personal', 'op-00000001')
-        self.assertEqual(code, 200)
-        self.assertTrue(body['operation']['alreadyActive'])
-        self.assertEqual(body['operation']['phase'], 'active')
-        self.assertEqual(body['operation']['service']['state'], 'unchecked')
-        self.assertIn('already selected', body['operation']['detail'])
-        self.assertEqual(self.machine.spawns, [])
+        self.assertEqual(code, 202)
+        self.assertFalse(body['operation']['alreadyActive'])
+        self.assertEqual(len(self.machine.spawns), 1)
 
     def test_an_unenrolled_label_is_refused_before_any_process(self):
         self.machine.labels = ['personal']
@@ -697,6 +727,26 @@ class HttpTests(SwitchFixture):
         self.assertNotIn('a1b2c3d4e5f6', json.dumps(body))
         self.assertNotIn('never-a-real-token', json.dumps(body))
         self.assertIsNone(body['operation'])
+
+    def test_default_route_is_separate_strict_and_never_spawns_restart(self):
+        calls = []
+        def use(label):
+            calls.append(label)
+            self.machine.selected = label
+            return {'action': 'default_only', 'changed': True, 'account': {'label': label, 'epoch': 5},
+                    'running_accounts': []}
+        self.httpd.claude_accounts.run_use = use
+        code, answer = self.call('/api/claude/account-default', method='POST',
+            body={'schemaVersion': 1, 'backend': 'claude', 'account': 'work'})
+        self.assertEqual(code, 200)
+        self.assertEqual(answer['selected']['label'], 'work')
+        self.assertFalse(answer['restarted'])
+        self.assertEqual(calls, ['work'])
+        self.assertEqual(self.machine.spawns, [])
+        code, _ = self.call('/api/claude/account-default', method='POST',
+            body={'schemaVersion': 1, 'backend': 'claude', 'account': 'work', 'operationId': 'unneeded'})
+        self.assertEqual(code, 400)
+        self.assertEqual(calls, ['work'])
 
     def test_switch_post_and_its_operation_read(self):
         code, body = self.call('/api/claude/account-switch', method='POST',

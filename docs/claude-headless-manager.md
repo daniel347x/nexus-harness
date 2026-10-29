@@ -161,8 +161,8 @@ keeping only receipts a record cites; browser runners delete their own Chrome pr
 
 Account selection is explicitly commanded by **Dan or the Manager under his standing ruling
 [ap:4Y02WI]**, never mechanical quota-triggered failover in the host. The on-demand weekly watch
-procedure is [ap:XLM018]; the Manager starts its timer, judges when to halt or let work finish,
-switches only once Claude is quiet, and resumes the programs. Each login stays in its
+procedure is [ap:XLM018]; the Manager judges headroom and burn and selects the default for
+new work in the same turn while existing processes continue. Each login stays in its
 native folder; no token copies or custom OAuth client. Identify today's default with
 `~/.local/bin/claude auth status --text`, then enroll each additional account in a WSL terminal.
 Labels use lowercase letters, digits and hyphens; `third` below is only an example:
@@ -181,18 +181,46 @@ the intended account; `--email` merely pre-fills. Enrollment never logs out the 
 the selector or restarts anything. Native authorization may eventually require renewal.
 
 ```sh
+# Ordinary selection, including during the Manager's current turn:
+bash scripts/oc.sh claude_accounts use work --json
+```
+
+This calls host `use_account`: no restart, fleet wait, end-turn, TaskStop, doorbell retirement
+or wake notice. Desktop and phone Context offer **Use LABEL for new work**, mark **default for
+new work**, and show **still running on …** separately; each session shows its actual login.
+Status retains `active` as an alias and adds `default_for_new_work`, `running_accounts` and
+`running_accounts_available`; unavailable inventory is not an empty fleet. Selection requires
+no quota check or confirmation; quota informs judgment, not permission to select.
+
+Fresh workers/seats/forks/new Managers and same-UUID resumes of ENDED processes capture one
+account/revision for both guard and launch. An already-admitted launch keeps its capture across
+a concurrent selector change. LIVE follow-ups, idle Send and native internal subagents stay on
+their process's account. The global cap is unchanged. A default change is not a restart receipt
+or session migration. Continue observing every account still in use.
+
+Installation requires ONE ordinary guarded host restart, then guarded pane-server restart and
+desktop/phone reload, arranged by the Manager at a quiet moment, never by a worker. Recurring
+selection needs no restart.
+
+#### Move everything now (restart) — separate maintenance
+
+The full restart below moves existing processes too. Ordinary default selection does not invoke
+it; its settlement, cancellation, observer retirement and receipts remain unchanged.
+
+```sh
 # Operator terminal, at a settled boundary:
 bash scripts/claude_restart.sh --account work --close-idle --resume EXACT-MANAGER-UUID
 # From inside a Manager's turn: LAST action, then end the turn:
 bash scripts/oc.sh claude_restart --account personal --close-idle --resume EXACT-MANAGER-UUID
 ```
 
-Desktop and phone account controls queue the same guarded operation, without a confirmation
-dialog. They show exact blocking owners/tasks/reasons, switching, starting/recovering, then active
+The separate restart maintenance operation runs without a confirmation
+dialog. It shows exact blocking owners/tasks/reasons, switching, starting/recovering, then active
 only for the requested destination with verified ready service. Restored means the switch failed
 but old service is ready; recovery-required carries the same-ID command. Selection's ring is
-independent. Unknown stays query-only/reconcilable; already selected is a zero-spawn receipt with
-service unchecked. Manager readiness and notice delivery have their own states.
+independent. Unknown stays query-only/reconcilable. Full restart is available even for the
+current default, because other logins may still have running processes; historical zero-spawn
+receipts from the older UI remain history only. Manager readiness and notice delivery have their own states.
 Observation-only timers and session/socket doorbells are durably listed and ended automatically; their
 deadlines do not pin the old login. Genuine commands/tests/exports/edits/Agent work and uncertain
 input/task/ownership evidence remain named holds, not disposable “timed work”.
@@ -239,7 +267,7 @@ Check any enrolled account's room without selecting it: `oc.sh usage --account �
 (for example, `third`). This resolves the actual enrolled login, reads its own five-hour/weekly/model-specific
 quota and labels it; no ChatGPT/Codex read or renewal is made. Unknown room stays unknown.
 
-For the Manager's own watch, keep the affected program/current-Conductor and in-flight/wait list in its
+For a deliberate full restart, keep the affected program/current-Conductor and in-flight/wait list in its
 ordinary session record, then queue this as the **last action of the turn**. The current host's full
 account-switch path lists and retires its proven observation-only timers/doorbells itself:
 
@@ -279,7 +307,7 @@ No leaf, original turn or uncertain mutation is automatically replayed. Five-hou
 episodes remain separate with their exact defer/cancel controls.
 
 The next queued restart/switch loads the updated code in its fresh restart job and replacement host;
-no preliminary host restart is needed. An already-running host keeps its loaded notice code until its
+default-only selection needs the installation restart above. An already-running host keeps its loaded notice code until its
 next normal restart, including five-hour and legacy switch notices. Previously retained/admitted notice
 bytes are not rewritten or replayed by this cap.
 
@@ -315,7 +343,8 @@ telemetry/statsig, remote-settings and policy-limits caches. `cache/model-catalo
 `cache/changelog.md` is shared by link. Default deliberately keeps `CLAUDE_CONFIG_DIR` **unset**:
 setting it to `~/.claude` would move account state from `~/.claude.json` to
 `~/.claude/.claude.json`. Each extra folder's `.claude.json` retains its own OAuth identity and
-feature/model caches. At enrollment/switch it mirrors canonical per-project trust,
+feature/model caches. Ordinary selection's `prepare_shared_directory` skips all `.claude.json`
+preference rewrites. Enrollment or full stopped maintenance may mirror canonical per-project trust,
 allowedTools, external-include approvals and MCP preferences, plus a small whitelist of global
 UI/install preferences. This is default-to-extra preference synchronization, not a shared
 account-state file. The host's explicit policy remains authoritative; account/organization
@@ -330,30 +359,30 @@ Repeat these checks for each non-default enrolled label, using it as B and the s
    Run `python3 scripts/claude_account_acceptance.py --live --label EXTRA_LABEL` (the label held
    in the extra folder, not the default). This read-only check verifies real links/preferences
    and all three folders' launch parity; it does not replace the real native-turn checks below.
-2. Record the current Manager UUID and a distinctive existing history sentence. At idle,
-   use `claude_restart.sh --account B --close-idle --resume UUID`; verify selector/launch
-   label+epoch, same UUID/cwd, same sentence visible, and Send a short new sentence. Verify its
-   append is in the original `~/.claude/projects/<encoded cwd>/<UUID>.jsonl`.
+2. Record the current Manager UUID and its actual account. During harmless running work,
+   use `bash scripts/oc.sh claude_accounts use B --json`; verify immediate default B,
+   unchanged host/Manager generation, old process still on A, and no retired waits or notice.
+   Launch a fresh test process and verify B. Close an idle test process normally, then resume
+   its same UUID and verify B with preserved history/cwd and canonical transcript append.
 3. For **each** cwd (`/home/daniel347x`, quick-worker and manager-sessions absolute paths),
    launch a Manager test conversation using `claude_manager_headless.sh launch --cwd DIR
    --model claude-sonnet-5-5 --effort low`. Record `launch.json`'s cwd and
-   prompt/settings/MCP/agents SHA256 values under A; after B selection, resume those exact
+   prompt/settings/MCP/agents SHA256 values under A; after B selection and normal idle close, resume those exact
    UUIDs and compare (unchanged Workflowy endpoint). Send a short marker under each account;
    confirm both appends in the **same inode/canonical file**, including access through
    `<extra>/projects/<encoded cwd>/<UUID>.jsonl`. Close these idle test conversations normally.
 4. `oc.sh usage --json` and the launch guard must label B, not reuse A's high/old frames. The
    first real B response must succeed under native Max auth. Switch B→A with the same main
-   Manager UUID; verify original and new history remain, and quota labels return to A.
-5. While a harmless real turn is busy, run the **direct** guarded B switch: expect refusal,
-   unchanged selector bytes/epoch and no host signal. Do not interrupt work to force it.
-6. Exercise desktop and phone buttons (A→B→A), including reloading a page while waiting;
-   it must recover the same operation, show active only after completion, and preserve the
-   Manager UUID. No browser OAuth ceremony, confirmation, replayed message or automatic
-   host-decided quota-triggered switch. Resume real programs only on their normal explicit paths.
-7. For the Manager-owned watch, use the queued command with `--notify-manager` after stopping its
-   timers/waiters. With no human Send, verify exactly one labelled completion turn in the same UUID,
-   the new account/quota/closed list, then reconciled Conductor resumes under [ap:4Y02WI]. Failure
-   delivery is covered by isolated tests; never break a live host deliberately to test it.
+   test conversation after normal idle close; verify original/new history and account labels.
+5. Exercise desktop and phone **Use LABEL for new work** (A→B→A), including reload after
+   selection. Verify the default separately from **still running on …**, no fleet wait or
+   host signal, and each session's actual login. No browser OAuth ceremony, confirmation,
+   replayed message or host-decided rotation.
+6. For the Manager-owned watch, select during its same turn with timers/doorbells still armed;
+   verify continued observation of all accounts still in use and no switch-only program pause.
+7. If separately exercising **Move everything now (restart)** maintenance, retain the full
+   guarded settlement/cancel/same-ID recovery and optional notice checks above. Do not confuse
+   its restart receipt with ordinary default selection or break a live host to test failure.
 
 The scratch parity/native loopback acceptance is not a real-Max enrollment or UI activation
 receipt. Real checks above remain operator work; build/test workers never run them.
@@ -362,10 +391,14 @@ receipt. Real checks above remain operator work; build/test workers never run th
 
 The on-demand Manager procedure [ap:XLM018] covers both providers under [ap:4Y02WI] (Claude)
 and [ap:PMY39V] (ChatGPT). One background timer, judged cadence and remaining-room/burn check;
-recommendations are not hard thresholds. A Claude switch uses the guarded restart/wake above.
+recommendations are not hard thresholds. A Claude default switch uses
+`bash scripts/oc.sh claude_accounts use LABEL --json` in the same turn; keep timers, doorbells
+and healthy programs running and watch every account still in use.
 A GPT switch is `opencode auth switch openai LABEL_OR_CREDENTIAL_ID`: no OpenCode restart,
-normally no program halt. New turns resolve the selected account; an in-flight request keeps
-its captured login. A genuine usage-limit request stuck in proxy backoff (30 minutes, up to
+normally no program halt. Each new model/context resolution reads the active credential,
+including within a running GPT turn; prepared/in-flight requests can keep their captured login.
+Account/routing overlays reload asynchronously, so this is not an atomic overlap guarantee
+(v2.0.24 source check [ap:J9DFW6], not live-wire proof). A genuine usage-limit request stuck in proxy backoff (30 minutes, up to
 2.5 hours with Retry-After) needs a targeted stop/interrupt and same-piece reconciliation, not
 a fleet restart. `oc.sh seat info ses_ID` shows backoff and the last API error; the procedure
 names the exact interrupt/resume path. Healthy work on either provider is not stopped for the

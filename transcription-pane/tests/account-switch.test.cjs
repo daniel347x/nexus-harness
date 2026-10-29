@@ -9,6 +9,23 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../static/account-switch.js'), 'utf8');
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+test('default-only Use is independent of a pending restart and lost replies never repost', async () => {
+  const page=boot({body:accounts({operation:operation('waiting')}), routes:[
+    {status:200,body:accounts({operation:operation('waiting')})},
+    {status:200,body:{operation:operation('waiting')}},
+    new Error('lost response'), {status:200,body:accounts({selected:'work',operation:operation('waiting')})}
+  ]});
+  await tick();
+  const control=page.api.get(page.ui.root);
+  await control.use('work');
+  const posts=page.requests.filter(r=>r.method==='POST');
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].url,'/api/claude/account-default');
+  assert.deepEqual(posts[0].body,{schemaVersion:1,backend:'claude',account:'work'});
+  assert.equal(page.ui.current.textContent,'Work');
+  assert.equal(control.state.pendingId,'op-1');
+});
+
 test('a historical successful switch never overrides the current selected label', async () => {
   const app = boot({ body: accounts({ selected: 'personal', operation: operation('active', 'work') }) });
   await tick();
@@ -18,6 +35,23 @@ test('a historical successful switch never overrides the current selected label'
   assert.equal(app.ui.work.getAttribute('data-active'), 'false');
 });
 
+test('a late pre-choice status cannot undo the new default ring', async () => {
+  let oldReply;
+  const page=boot({routes:[{status:200,body:accounts()},
+    () => new Promise(resolve => { oldReply=resolve; }),
+    {status:200,body:{action:'default_only',changed:true}},
+    {status:200,body:accounts({selected:'work',epoch:5})}]});
+  await tick();
+  const control=page.api.get(page.ui.root), older=control.refresh(false);
+  await tick();
+  await control.use('work');
+  assert.equal(page.ui.current.textContent,'Work');
+  oldReply({status:200,body:accounts({selected:'personal',epoch:4})});
+  await older;
+  assert.equal(page.ui.current.textContent,'Work');
+  assert.equal(page.requests.filter(r=>r.method==='POST').length,1);
+});
+
 function element(attrs = {}) {
   return {
     attrs: { ...attrs }, textContent: '', title: '', disabled: false, hidden: false, listeners: {}, children: [], className: '',
@@ -25,6 +59,7 @@ function element(attrs = {}) {
     setAttribute(name, value) { this.attrs[name] = String(value); },
     addEventListener(name, handler) { this.listeners[name] = handler; },
     append(...nodes) { this.children.push(...nodes); },
+    insertBefore(node, before) { const at=this.children.indexOf(before); this.children.splice(at < 0 ? this.children.length : at,0,node); node.parentNode=this; },
     replaceChildren(...nodes) { this.children = nodes; },
     get outerHTML() { return this.className + this.textContent + this.children.map(n=>n.outerHTML).join(''); },
     classList: { values: new Set(), toggle(name, on) { if(on)this.values.add(name);else this.values.delete(name); }, contains(name) { return this.values.has(name); } },
@@ -43,6 +78,7 @@ function panel() {
   work.parentNode = buttonRow;
   buttonRow.appendChild = function (node) { this.children.push(node); buttons.push(node); };
   const viewing = element(), switchButton = element(), cancel = element(), quotas = element(), quotaStatus = element(), refresh = element();
+  switchButton.parentNode = buttonRow;
   const parts = {
     '[data-account-current]': current,
     '[data-account-identity]': identity,
@@ -173,7 +209,7 @@ test('the mount rings the active login, selects its view and keeps both view but
   assert.equal(page.ui.personal.disabled, false, 'the active account can be viewed');
   assert.equal(page.ui.work.disabled, false);
   assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
-  assert.equal(page.ui.switchButton.disabled, true);
+  assert.equal(page.ui.switchButton.disabled, false);
   assert.equal(page.ui.status.textContent, '');
 });
 
@@ -189,7 +225,7 @@ test('only explicit Switch posts the label and ID; active ring stays through wai
   page.ui.work.listeners.click();
   await tick();
   assert.equal(page.requests.filter(r=>r.method==='POST').length,0);
-  assert.match(page.ui.viewing.textContent,/Viewing Work · NOT active; Personal stays active/);
+  assert.match(page.ui.viewing.textContent,/Viewing Work · Personal is default for new work/);
   page.ui.switchButton.listeners.click();
   await tick();
   const post = page.requests.find((request) => request.method === 'POST');
@@ -207,7 +243,7 @@ test('only explicit Switch posts the label and ID; active ring stays through wai
   assert.match(page.ui.status.textContent,/Too late to cancel/);
   assert.equal(page.ui.cancel.hidden,true);
   await page.fire();
-  assert.equal(page.ui.status.textContent, 'Work active');
+  assert.match(page.ui.status.textContent, /Historical restart: Work active/);
   assert.equal(page.events.at(-1).type, 'oc-account-switch');
   assert.equal(page.events.at(-1).detail.phase, 'active');
   assert.equal(page.events.at(-1).detail.account, 'work');
@@ -231,7 +267,7 @@ test('a lost POST reply polls the same operation instead of posting twice', asyn
   const poll = page.requests.find((request) => request.url.includes('operationId='));
   assert.match(poll.url, /operationId=op-1$/);
   await tick();
-  assert.equal(page.ui.status.textContent, 'Work active');
+  assert.match(page.ui.status.textContent, /Historical restart: Work active/);
 });
 
 test('a reload reads the operation its tab remembered instead of posting again', async () => {
@@ -269,7 +305,7 @@ test('before the one-time enrollment it says how to enrol, and starts nothing', 
   assert.equal(page.ui.current.textContent, 'Default');
   assert.equal(page.ui.personal.disabled, false);
   assert.equal(page.ui.work.disabled, false);
-  assert.equal(page.ui.switchButton.disabled,true);
+  assert.equal(page.ui.switchButton.disabled,false);
   assert.match(page.ui.status.textContent, /no other Claude account is enrolled yet/);
   assert.match(page.ui.status.textContent, /enroll ‹label› --email ‹email›/);
   assert.equal(page.ui.root.getAttribute('data-phase'), 'unconfigured');
@@ -442,10 +478,10 @@ test('a third enrolled label gets its own view button, quota and explicit Switch
   assert.equal(third.getAttribute('aria-pressed'), 'false');
   third.listeners.click();
   await tick();
-  assert.match(page.ui.viewing.textContent, /Viewing Third · NOT active; Personal stays active/);
+  assert.match(page.ui.viewing.textContent, /Viewing Third · Personal is default for new work/);
   assert.match(page.ui.quotas.outerHTML, /21% used/, 'the third account reads its own quota');
   assert.equal(page.ui.switchButton.disabled, false, 'Switch is offered for the viewed non-active account');
-  assert.equal(page.ui.switchButton.textContent, 'Switch to Third');
+  assert.equal(page.ui.switchButton.textContent, 'Move everything now (restart) · Third');
   page.ui.switchButton.listeners.click();
   await tick();
   const post = page.requests.find(request => request.method === 'POST');
@@ -461,7 +497,7 @@ test('the selected third label drives the default view, never a fixed personal d
   assert.equal(third.getAttribute('aria-pressed'), 'true');
   assert.equal(third.getAttribute('data-active'), 'true');
   assert.equal(page.ui.personal.getAttribute('data-active'), 'false');
-  assert.equal(page.ui.switchButton.disabled, true, 'the active third account is not a switch target');
+  assert.equal(page.ui.switchButton.disabled, false, 'restart may move older processes to the same default');
 });
 
 test('every non-active enrolled account is a Switch destination, without a three-account cap', async () => {
@@ -496,7 +532,7 @@ test('new enrollments appear on refresh and static labels absent from status sta
   assert.equal(page.ui.work.hidden, false);
   assert.equal(page.ui.buttons.filter(button => button.getAttribute('data-account') === 'third').length, 1);
   page.ui.work.listeners.click();
-  assert.equal(page.ui.switchButton.textContent, 'Switch to Work');
+  assert.equal(page.ui.switchButton.textContent, 'Move everything now (restart) · Work');
   assert.equal(page.ui.switchButton.disabled, false);
 });
 
@@ -504,7 +540,7 @@ test('already selected says service unchecked and recovery-required exposes the 
   const selected = boot({ body: accounts({ operation: { ...operation('active', 'personal'), alreadyActive: true,
     service: { state: 'unchecked' } } }) });
   await tick();
-  assert.match(selected.ui.status.textContent, /already selected; service not checked/);
+  assert.match(selected.ui.status.textContent, /already selected then; service not checked/);
   const required = boot({ body: accounts({ operation: { ...operation('recovery_required', 'work', 'Work selected; startup failed.'),
     recoverCommand: 'bash scripts/claude_restart.sh --recover op-1' } }) });
   await tick();

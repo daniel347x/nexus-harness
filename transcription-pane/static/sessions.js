@@ -2614,7 +2614,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with sticky Manager family then Pinned/Running now/Favorites/homes and one drawing per entry. Program heads add uncapped ⊞; desktop Claude/OpenCode parents add subtree ◉/⊞ in their action rail, using foldSubtree and the existing viewOpen/active-only routes. Explicit native expansion displays every discovery page; phone row taps/two-tap folds, pins/cards, anchors and separate conversation/glance/detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees with sticky Manager family then Pinned/Running now/Favorites/homes and one drawing per entry; Claude rows display their recorded generation login independently of the new-work default. Existing subtree controls paging phone taps pins cards anchors and separate conversation/glance/detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2762,6 +2762,7 @@
         // The models and thinking levels its own turns recorded, on the same line: "(Opus 5.5 · high)",
         // then its own first and latest turn: "(first … ET · last … ET)", each its own wrap unit.
         const facts=factsParts(row.turnFacts);
+        if(row.account?.label)meta.append(element('span',' · login '+row.account.label+(row.account.identity?.email?' ('+row.account.identity.email+')':''),'session-account'));
         if(facts){const used=element('span',' ('+facts.models+(facts.levels.length?' · '+facts.levels.join(', '):'')+')','session-models');used.title=facts.title;meta.append(used);}
         const times=rowTimes(row.turnFacts?.firstAt,row.turnFacts?.lastAt,claudeTurnTimes(row));
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}

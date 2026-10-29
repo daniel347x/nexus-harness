@@ -1,8 +1,8 @@
-/* Shared Claude account reader and deliberate switch control. Account names ONLY change the view;
- * the green ring follows the server's selected login, not the view or the requested switch target.
+/* Shared Claude account reader: account names ONLY change the quota view;
+ * the green ring follows the new-work default, never a historical restart receipt.
  * Quota caches are account-labelled; the server gives the active label and its named view one reading.
- * Only Switch and Cancel send a POST. Durable operation IDs survive reload/lost replies; a lost
- * Cancel reply reads the same receipt, never switches.
+ * Use posts once then reads status; full restart and Cancel retain durable operation IDs.
+ * Lost replies are read-only recovery, never automatic reposts.
  */
 'use strict';
 
@@ -48,7 +48,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=Server-reported labels supply every quota-view button and non-active Switch destination; absent template labels stay hidden and known views survive read outages. Selection ring stays independent of same-ID query-only lifecycle recovery, restoration and Manager/notice facts. Only Switch or waiting Cancel posts; late-reply guards and per-login quota caches stay intact.,
+  //   comment=Independent Use-for-new-work action never waits on restart receipts or quota; full restart/cancel keeps same-ID recovery. Latest-status ordering protects default and actual-running labels from pre-choice replies; lost replies read status without reposting.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -58,6 +58,13 @@
     const identityEl = root.querySelector('[data-account-identity]');
     const viewingEl = root.querySelector('[data-account-viewing]');
     const switchButton = root.querySelector('[data-account-switch]');
+    const useButton = document.createElement('button');
+    useButton.setAttribute('type', 'button');
+    useButton.setAttribute('data-account-default', '');
+    if (switchButton?.parentNode) switchButton.parentNode.insertBefore(useButton, switchButton);
+    const runningEl = document.createElement('div');
+    runningEl.setAttribute('data-account-running', '');
+    if (statusEl?.parentNode) statusEl.parentNode.insertBefore(runningEl, statusEl);
     const cancelButton = root.querySelector('[data-account-cancel]');
     const quotaEl = root.querySelector('[data-account-quotas]');
     const quotaStatus = root.querySelector('[data-account-quota-status]');
@@ -67,7 +74,7 @@
     const buttonHost = buttons.length && buttons[0].parentNode ? buttons[0].parentNode : null;
     const accountButtons = buttons.slice();
     const view = { status: null, labels: [], operation: null, pendingId: null, error: null, timer: null, idle: null,
-      looping: false, shown: null, submitting: false, cancelling: false, opRevision: 0, polling: false,
+      looping: false, shown: null, submitting: false, using: false, defaultError: null, cancelling: false, opRevision: 0, statusRead: 0, polling: false,
       quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map(), quotaTimers: new Map() };
 
     function remember(id) {
@@ -115,7 +122,7 @@
       if (current) {
         current.textContent = selected ? say(selected) : '—';
         current.title = selected
-          ? [say(selected), identity.email, identity.plan].filter(Boolean).join(' · ')
+          ? [say(selected), 'default for new work', identity.email, identity.plan].filter(Boolean).join(' · ')
           : (view.error || 'Claude account unknown');
       }
       if (identityEl) identityEl.textContent = selected ? [identity.email, identity.plan].filter(Boolean).join(' · ') : '';
@@ -125,19 +132,26 @@
         const row = byLabel[label];
         const active = selected === label;
         button.disabled = false; // Viewing is always read-only, even while a switch waits or status is unknown.
-        button.textContent = say(label) + (active ? ' · active' : '');
+        button.textContent = say(label) + (active ? ' · default for new work' : '');
         button.setAttribute('aria-pressed', view.shown === label ? 'true' : 'false');
         button.setAttribute('data-active', active ? 'true' : 'false');
         if (button.classList) button.classList.toggle('is-active', active);
-        button.title = 'View ' + say(label) + ' quota only' + (active ? ' · currently active login' : '') +
+        button.title = 'View ' + say(label) + ' quota only' + (active ? ' · default for new work' : '') +
           (!row || row.enrolled === false ? ' · not signed in/enrolled' : '');
       });
       if (viewingEl) viewingEl.textContent = view.shown ? 'Viewing ' + say(view.shown) +
-        (selected === view.shown ? ' · active account' : selected ? ' · NOT active; ' + say(selected) + ' stays active' : ' · active account unknown') : 'Reading accounts…';
+        (selected === view.shown ? ' · default for new work' : selected ? ' · ' + say(selected) + ' is default for new work' : ' · default unknown') : 'Reading accounts…';
+      useButton.textContent = view.using ? 'Selecting…' : 'Use ' + say(view.shown) + ' for new work';
+      useButton.disabled = view.using || !available || !view.shown || selected === view.shown || byLabel[view.shown]?.enrolled === false;
+      useButton.title = 'Only new native generations use this default. Running processes keep their actual login; no restart or wait.';
+      runningEl.textContent = (status.running_accounts || []).filter(row => row.count > 0)
+        .map(row => 'Still running on ' + say(row.label) + ': ' + row.count).join(' · ') ||
+        (status.running_accounts_available ? 'No running Claude processes' : 'Running accounts unavailable');
+      if (view.defaultError) runningEl.textContent += ' · ' + view.defaultError;
       if (switchButton) {
         const row = byLabel[view.shown];
-        switchButton.textContent = selected === view.shown ? say(view.shown) + ' is active' : 'Switch to ' + say(view.shown);
-        switchButton.disabled = busy || !available || !view.shown || selected === view.shown || !row || row.enrolled === false;
+        switchButton.textContent = 'Move everything now (restart) · ' + say(view.shown);
+        switchButton.disabled = busy || !available || !view.shown || !row || row.enrolled === false;
         switchButton.title = 'Restart the Claude host when running Claude work is quiet, then resume the Manager on ' + say(view.shown);
       }
       if (cancelButton) {
@@ -164,8 +178,8 @@
           '. Running sessions keep their original login; Manager readiness will be reported separately.';
       } else if (op) {
         phase = op.phase;
-        text = op.alreadyActive ? say(op.account) + ' already selected; service not checked' :
-          (op.detail || say(op.account) + ' ' + op.phase);
+        text = 'Historical restart: ' + (op.alreadyActive ? say(op.account) + ' already selected then; service not checked' :
+          (op.detail || say(op.account) + ' ' + op.phase)) + ' · not current default or migration evidence';
         if (op.phase === 'recovery_required' && op.recoverCommand) text += ' · ' + op.recoverCommand;
       } else if (!available) {
         phase = 'unavailable';
@@ -336,8 +350,10 @@
     }
 
     async function refreshStatus(force) {
+      const read = ++view.statusRead;
       try {
         const result = await readJson(STATUS_URL + (force ? '?refresh=1' : ''));
+        if (read !== view.statusRead) return;
         if (result.ok && result.body) {
           view.status = result.body;
           view.labels = labelsOf(result.body);
@@ -354,6 +370,7 @@
           view.error = (result.body && result.body.error) || 'account status failed (' + result.status + ')';
         }
       } catch (error) {
+        if (read !== view.statusRead) return;
         view.status = { available: false, accounts: [], selected: null };
         view.error = 'account status unreachable: ' + error.message;
       }
@@ -367,7 +384,6 @@
     async function start(label) {
       if (!view.labels.includes(label)) return;
       if (view.pendingId || view.submitting || view.operation && !done(view.operation.phase)) return;
-      if (view.status && view.status.selected && view.status.selected.label === label) return;
       const id = newId();
       view.opRevision++;
       view.pendingId = id;
@@ -431,6 +447,20 @@
       paint(); return poll();
     }
 
+    async function use(label) {
+      if (view.using || !view.labels.includes(label)) return;
+      view.using = true; view.defaultError = null; paint();
+      try {
+        const result = await readJson('/api/claude/account-default', { method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ schemaVersion: 1, backend: 'claude', account: label }) });
+        if (!result.ok) view.defaultError = result.body?.error || 'Default-only selection needs updated host activation; no restart requested.';
+      } catch (error) {
+        view.defaultError = 'Default reply lost; reading current status only (not resending): ' + error.message;
+      } finally { view.using = false; }
+      await refreshStatus(true);
+    }
+
     function idleRefresh() {
       clearTimeout(view.idle);
       view.idle = setTimeout(() => { refreshStatus(false).then(idleRefresh); }, IDLE_MS);
@@ -443,6 +473,7 @@
       button.addEventListener('click', () => show(button.getAttribute('data-account')));
     });
     if (switchButton) switchButton.addEventListener('click', () => start(view.shown));
+    useButton.addEventListener('click', () => use(view.shown));
     if (cancelButton) cancelButton.addEventListener('click', cancel);
     if (refreshButton) refreshButton.addEventListener('click', () => readQuota(view.shown, true));
     paint();
@@ -451,7 +482,7 @@
       if (view.pendingId) poll();
       idleRefresh();
     });
-    const api = { root, refresh: (force = true) => { void readQuota(view.shown, force); return refreshStatus(force); }, paintQuota, select: show, switch: start, cancel, state: view };
+    const api = { root, refresh: (force = true) => { void readQuota(view.shown, force); return refreshStatus(force); }, paintQuota, select: show, use, switch: start, cancel, state: view };
     instances.set(root, api);
     return api;
   }

@@ -311,20 +311,22 @@ const phoneManager = (() => {
     if (!Number.isSafeInteger(tokens) || tokens < 0) return null;
     return {tokens,percent:Number.isSafeInteger(window) && window > 0 ? Math.min(100,100*tokens/window) : null};
   }
-  // Quota shading on the chips: how near the active subscription is to its limits, the same for every chip of a model
-  // family (every Claude Code chip from the Claude reading, every OpenCode openai/* chip from the ChatGPT plan's; any
-  // other model none). Each window is 0 below QUOTA_SHADE_FROM % used, rising smoothly to 1 at QUOTA_SHADE_FULL %.
+  // Claude chips use their actual generation's login, never the new-work default's quota. GPT retains its plan reading.
+  // Each window is 0 below QUOTA_SHADE_FROM % used, rising smoothly to 1 at QUOTA_SHADE_FULL %.
   const QUOTA_SHADE_FROM=65, QUOTA_SHADE_FULL=95;
   // @beacon[
   //   id=opc-pane@phoneQuotaShade,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A chip's quota shading {weekly, fiveHour} (0–1 each, null = no such window) from state.usage only, phoneReadUsage's cached GET /api/usage read (Context, or Chat's slower cadence); never a request per chip. Claude Code chips take the Claude reading, OpenCode openai/* chips the ChatGPT plan's (weekly only when it has no five-hour window), anything else null; no reading, an unavailable one, or a window whose reset has passed shades nothing.,
+  //   comment=Display-only quota shading from cached readings: Claude uses its actual generation account's named OCAccounts cache or a matching-labelled default usage reading; unknown login never borrows the default. OpenCode openai/* retains the ChatGPT plan reading. No per-chip request; missing unavailable or reset windows shade nothing.,
   // ]
   function quotaShade(row) {
     const model=typeof row?.model === 'string' ? row.model : row?.model ? [row.model.providerID,row.model.id].join('/') : '';
     const family=backendOf(row) === 'opencode' ? (/^openai\//.test(model) ? 'chatgpt' : null) : 'claude';
-    const reading=family ? state.usage?.[family] : null;
+    const label=row?.account?.label;
+    const cached=family === 'claude' && label ? window.OCAccounts?.get($('account'))?.state.quotas.get(label)?.claude : null;
+    const reading=family === 'claude' ? (label ? (cached?.account?.label === label ? cached :
+      state.usage?.claude?.account?.label === label ? state.usage.claude : null) : null) : family ? state.usage?.[family] : null;
     if (!reading || (!reading.ok && !reading.stale)) return null;
     const now=Date.now()/1000, windows=Array.isArray(reading.windows) ? reading.windows : [];
     const level=w => {
@@ -341,7 +343,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMarkManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One chip's context gauge (where the live dot was), its Manager-Session index right after it (CSS-drawn, never elided; the name after it may elide), quota shading, name, ⛔ halt and hover. Open Claude Manager: the Context view's pie in a green ring ("live · 42% context"; a plain green dot while no share is known). Closed (sleeping, ended, any OpenCode Manager): a gray ring, filled gray with the last known share only when chipContext already has it ("closed · last 42%" / "closed"); nothing is fetched for it. Shading: quotaShade's weekly level tints the top half, five-hour the bottom.,
+  //   comment=Manager chip context gauge index quota shading name and halt with its actual generation login on hover; never infer login from the new-work default. Existing live/closed context and quota shading remain display only.,
   // ]
   function markManager(button,row) {
     const opencode=backendOf(row) === 'opencode';
@@ -365,6 +367,7 @@ const phoneManager = (() => {
     button.querySelector('.m-index').dataset.index=index || '';
     text(button.lastChild,name); text(flag,halt ? '⛔' : ''); flag.hidden=!halt; button.dataset.halted=String(!!halt);
     button.title=(halt ? halt+'\n' : '')+name+' · '+words+' · '+(opencode ? 'OpenCode Manager' : life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
+    if(!opencode && row.account?.label)button.title+=' · actual login '+row.account.label+(row.account.identity?.email?' ('+row.account.identity.email+')':'');
   }
   // The viewed session's own chip, first in the strip: its role, its name and ✕ (back to the Manager).
   function renderViewerChip(container) {
@@ -3541,7 +3544,7 @@ const phoneManager = (() => {
   }
   function managerMeter(t) {
     const known=state.contexts.get(t.executionId), r=known?.last, newest=known?.newest, selected=t.executionId === state.selected;
-    const label=t.title || t.executionId, sleeping=t.lifecycle === 'sleeping' ? 'sleeping · ' : '';
+    const label=(t.title || t.executionId)+(t.account?.label ? ' · login '+t.account.label : ''), sleeping=t.lifecycle === 'sleeping' ? 'sleeping · ' : '';
     if (!r) return meterNode({known:'false',label,selected,percent:'—',
       sub:sleeping+(newest ? 'no figure yet'+(newest.reason ? ': '+String(newest.reason).slice(0,120) : '') : 'reading…')});
     const tokens=r.occupancy_tokens, window=Number.isSafeInteger(r.window_tokens) && r.window_tokens > 0 ? r.window_tokens : null;

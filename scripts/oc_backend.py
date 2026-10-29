@@ -693,7 +693,8 @@ def _arm_quota_pause(host: HostConnection, snap: dict, *, role: str, actual_laun
     five_hour-family frame with no `unifiedWindows` still carries that reset at the top level). Only an actual launch
     calls this (quota_guard's `actual_launch` context). Arming is best effort: any failure — an old host that predates
     `quota_pause`, a lost reply, a frame with no structured reset at all — only warns. The caller still raises its
-    unchanged quota refusal, and no new refusal is invented here."""
+    unchanged quota refusal, and no new refusal is invented here. The episode receives
+    the same account identity the guard actually checked, never a later selector read."""
     context = actual_launch if isinstance(actual_launch, dict) else {}
     five_hour_type = str(snap.get("type") or "").startswith("five_hour")
     reset = ((snap.get("windows") or {}).get("five_hour") or {}).get("resets_at")
@@ -705,7 +706,8 @@ def _arm_quota_pause(host: HostConnection, snap: dict, *, role: str, actual_laun
         out("⚠️  Max quota guard: the newest frame has no structured five-hour reset, so the Manager's recovery check "
             "could not be armed; the quota refusal stands")
         return None
-    params: dict[str, Any] = {"rate_limit_type": "five_hour", "resets_at": reset, "role": role}
+    params: dict[str, Any] = {"rate_limit_type": "five_hour", "resets_at": reset, "role": role,
+                              "account": snap.get('account')}
     for key in ("program", "socket_handle"):
         if context.get(key):
             params[key] = context[key]
@@ -732,7 +734,7 @@ def _arm_quota_pause(host: HostConnection, snap: dict, *, role: str, actual_laun
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.95 or seven-day ≥ 0.97 (exit 6) or when 5 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable. Only the selected account's frames count, and the printed line names that account (an old account's exhausted frame can never refuse its replacement). A follow-up to a running seat only warns on the quota lines (Dan's ruling); overage and the seat cap still refuse. Only a genuine launch (actual_launch context) records a five-hour refusal with the host's durable Manager recovery check; preflight, dry runs and read-only admissions default to no reporting, and an old host without quota_pause only warns.,
+#   comment=D5 quota/cap admission on the explicitly captured new-work account or a live follow-up's actual login: existing thresholds and global five-seat cap unchanged. Follow-up quota lines only warn; overage/cap refuse. Real five-hour launch refusals carry the same account into their independent recovery episode; read-only checks arm nothing.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,

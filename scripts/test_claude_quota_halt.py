@@ -437,7 +437,8 @@ def test_one_0338_halt_notifies_current_manager_at_0415_and_later_episode_rearms
             host.supervisor.quota_wake.arm(rate_limit_type="five_hour", resets_at=reset,
                                            record={**conductor.record, "generation": 2})
             await host.dispatch({"method": "quota_pause", "params": {"rate_limit_type": "five_hour",
-                                 "resets_at": reset, "program": "[ap:GUARD]", "role": "worker"}})
+                                 "resets_at": reset, "program": "[ap:GUARD]", "role": "worker",
+                                 "account": conductor.record.get("account")}})
             clock[0] = reset + 299
             await quota_tick(host)
             assert input_lines(host, manager.sid) == []
@@ -697,7 +698,8 @@ def test_millisecond_and_whole_second_five_hour_family_frames_coalesce(tmp_path)
             wake = host.supervisor.quota_wake
             epoch = 1792829400
             first = wake.arm(rate_limit_type="five_hour", resets_at=epoch, record=worker.record)
-            second = wake.arm(rate_limit_type="five_hour_future", resets_at=epoch * 1000 + 123, program="[ap:GUARD]")
+            second = wake.arm(rate_limit_type="five_hour_future", resets_at=epoch * 1000 + 123,
+                              program="[ap:GUARD]", account=worker.record.get("account"))
             assert first["episode_id"] == second["episode_id"] and first["message_uuid"] == second["message_uuid"]
             assert len(host.store.records("quota_checks")) == 1 and second["due_at"] == epoch + 300
             own_reset = epoch + .123

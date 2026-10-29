@@ -1718,7 +1718,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Time the one Store's open/migrate and per-record reconstruction, expose this start's committed stream-end seeds, then reconcile frozen retirements; initialize cheap loop/debt health without binding early or changing reconstruction failures.,
+    #   comment=Open/reconstruct the one Store and its committed row seeds, retain account-bound admission snapshots independently of launch serialization, then recover frozen retirements and initialize cheap health without binding early.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -1758,6 +1758,7 @@ class Host:
         self.changed = asyncio.Event()
         self.launch_builder, self.auth_check = launch_builder, auth_check
         self.launch_lock = asyncio.Lock()
+        self.account_admissions = {}  # short-lived caller admissions, consumed once by their exact UUID launch
         self.server = None
         self.supervisor = Supervisor(self, clock, silence_threshold)
         from .observations import ObservationLedger
@@ -2462,16 +2463,65 @@ class Host:
             raise ValueError("the base's stored run directory is gone (pruned?), so it cannot be forked")
         return base
 
+    def account_status(self):
+        """Default for future starts and actual logins still held by native process owners."""
+        from .accounts import selected_account
+        accounts = {}
+        stored = {r['native_uuid']: r for _, r, _ in self.store.cached_sessions()}
+        stored.update({sid: session.record for sid, session in self.sessions.items()})
+        for sid, record in stored.items():
+            session = self.sessions.get(sid)
+            alive = (session.process.returncode is None if session else
+                     bool(record.get('process_witness') and witness(record.get('pid')) == record['process_witness']))
+            if not alive:
+                continue
+            account = record.get('account') or {}
+            key = account.get('identity') or ('label:' + str(account.get('label') or 'unknown'))
+            row = accounts.setdefault(key, {**{k: account.get(k) for k in ('identity', 'epoch')},
+                                           'label': account.get('label') or 'unknown', 'count': 0})
+            row['count'] += 1
+        return {'default_for_new_work': selected_account(),
+                'running_accounts': list(accounts.values()), 'running_accounts_available': True}
+
+    # @beacon[
+    #   id=opc@Host.use_account,
+    #   slice_labels=opc-basic,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Choose the default for new native generations without launch-lock or live-turn waits: resolve enrolled login off-loop, commit only the atomic selector/shared links, and report actual accounts still running; no process or restart-history mutation.,
+    # ]
+    async def use_account(self, *, label):
+        """The ordinary account choice; existing native owners and admitted launches are untouched."""
+        from .accounts import resolve_account, use_for_new_work
+        account = await asyncio.to_thread(resolve_account, label)
+        result = await asyncio.to_thread(use_for_new_work, account, root=self.root)
+        return {'action': 'default_only', **result, 'restarted': False,
+                'running_accounts': self.account_status()['running_accounts']}
+
+    # @beacon[
+    #   id=opc@Host.admit_account,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Capture an immutable account/revision before client quota admission and bind its one-use handle to the exact launch UUID; later default choices neither invalidate nor redirect that admitted launch.,
+    # ]
+    def admit_account(self, *, execution_id):
+        """Capture once BEFORE the client quota check; consume for this exact new generation."""
+        from .accounts import capture_selection
+        sid = native_id(execution_id)
+        account = capture_selection(root=self.root)
+        admission_id = secrets.token_urlsafe(24)
+        self.account_admissions[admission_id] = (sid, account)
+        return {'admission_id': admission_id, 'account': dict(account)}
+
     # @beacon[
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Registers/spawns under transition/UUID gates with one selected account and stored snapshot parity; resumes/forks refuse tombstones, rechecked after auth yields. Fresh generations start complete task-input coverage before stdout. A failed admitted launch is launch_failed only after no process and a free UUID lock are proved, preserving same-Manager intent. Manager self-fork, INITIALIZE_HOOKS and root_search_hook witnesses remain unchanged.,
+    #   comment=Capture one account before asynchronous launch serialization or consume the client's exact quota admission; keep it through auth/spawn, forks and same-UUID resumes while default choices proceed independently. Retain transition/UUID/tombstone/snapshot proofs, task coverage, Manager self-fork and root-search witnesses.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
                      workflowy_url=None, owning_conductor=None, context_target=None, labels=None,
-                     fork_from=None, fork_self_binding=None):
+                     fork_from=None, fork_self_binding=None, admission_id=None):
         """``fork_from`` (a ``cc-`` id) launches a fork of that base: a new session with the base's whole
         conversation (``--resume BASE --fork-session --session-id NEW``), built from the base's stored
         snapshot so its prompt, settings and MCP bytes are identical (the prompt cache hit). ``system_prompt``
@@ -2483,10 +2533,12 @@ class Host:
         Each new process generation starts task-input coverage before its first stdout frame; old
         generations are never swept here. A pre-process failure preserves
         its registered snapshot/UUID; only a free owner lock proves launch_failed. A possible
-        child keeps uncertain ownership, never permission to create a second native owner."""
+        child keeps uncertain ownership, never permission to create a second native owner.
+        admission_id binds the client's quota check to this UUID/account/revision; otherwise
+        this entry captures the default before its first await, never after a queued launch."""
         from .launch import build_launch
         from .context import validate_target
-        from .accounts import launch_gate, selected_account
+        from .accounts import launch_gate, capture_selection
         validate_target(context_target)
         labels = validate_labels(labels)
         sid = native_id(native_uuid)
@@ -2500,6 +2552,13 @@ class Host:
             raise ValueError('fork_self_binding belongs to a self-fork (with fork_from)')
         if system_prompt is None and fork_from is None:
             raise ValueError('system_prompt required')
+        if admission_id is None:
+            account = capture_selection(root=self.root)
+        else:
+            admitted = self.account_admissions.pop(admission_id, None)
+            if admitted is None or admitted[0] != sid:
+                raise ValueError('account admission must name this exact launch UUID')
+            account = admitted[1]
         async with self.launch_lock, launch_gate(self.root):
             old = self.store.get('sessions', sid)
             if resume:
@@ -2559,7 +2618,6 @@ class Host:
                     if labels is not None and labels != old.get('labels'):
                         raise ValueError('resume cannot change execution labels')
                     labels = old.get('labels')
-                account = selected_account()
                 auth = await self.auth_check() if self.auth_check else await subscription_preflight(account)
                 if old:
                     refuse_archived(self.store.get('sessions', sid))
@@ -2709,7 +2767,8 @@ class Host:
                         detail={'failure': type(error).__name__, 'automatic_respawn': False}, attention=True)
                 raise
 
-    async def resume_snapshot(self, execution_id):
+    async def resume_snapshot(self, execution_id, admission_id=None):
+        """Resume the stored conversation on its admitted account or the current new-work default."""
         old = self.state(execution_id)
         refuse_archived(old)
         if not old.get('run_dir') or not (Path(old['run_dir']) / 'prompt.md').is_file():
@@ -2720,7 +2779,7 @@ class Host:
             system_prompt=(Path(old['run_dir']) / 'prompt.md').read_bytes().decode('utf-8'),
             resume=True, role=old['role'], agent=old.get('agent'), program=old.get('program'),
             socket_handle=old.get('socket'), parent=old.get('parent'), owning_conductor=old.get('owning_conductor'),
-            labels=old.get('labels'))
+            labels=old.get('labels'), admission_id=admission_id)
 
     # @beacon[
     #   id=opc@Host.empty_conversation_proved,
@@ -3287,7 +3346,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One local verb branch per capability; health preserves its existing fields and row watermarks while adding cheap committed debt, loop lag, startup and disk facts; state/list and every control remain independent of those observations.,
+    #   comment=One local verb per capability: expose default-only choice and exact account admission beside existing launch/control/recovery APIs; health and row observations remain independent of native work.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
@@ -3306,7 +3365,9 @@ class Host:
                          'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                           'quota_pause', 'quota_checks', 'quota_check_control', 'forget'],
+                            'quota_pause', 'quota_checks', 'quota_check_control', 'forget',
+                            'use_account', 'account_status', 'admit_account', 'release_account_admission'],
+                    'account_admission': 1, 'default_account_switch': 1,
                     'forget': self.forget_health(),
                     'five_hour_recovery_check': 1,
                     'row_schema': 1, 'rows_backfill': self.rows_health(),
@@ -3359,6 +3420,15 @@ class Host:
                     'pending_unit': {'seats': 'scripts/oc_claude.py core adapter (U1a); oc_seat wiring U1b+'}}
         if method == 'launch':
             return await self.launch(**params)
+        if method == 'use_account':
+            return await self.use_account(**params)
+        if method == 'account_status':
+            return self.account_status()
+        if method == 'admit_account':
+            return self.admit_account(**params)
+        if method == 'release_account_admission':
+            self.account_admissions.pop(params['admission_id'], None)
+            return {'released': True}
         if method == 'forget':
             return await self.forget(params)
         if method == 'quota_pause':

@@ -194,6 +194,7 @@ _REMOVED_ENV_NAMES = (
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",  # must not redirect credentials away from the admitted login folder
     "CLAUDE_CODE_API_KEY_HELPER",
     "CLAUDE_CODE_BARE",
     "CLAUDE_CODE_FAST_MODE",
@@ -242,7 +243,7 @@ def _is_removed_env(name: str) -> bool:
 #   id=claude-headless@sanitize_environment,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Copies a Max-only independent child's environment without inherited parent Claude identity or messaging capabilities; records removed names only, preserves explicit profile policy and leaves unknown feature gates for collector refusal.,
+#   comment=Copies a Max-only child's environment without parent session/auth or secure-storage directory overrides, so the admitted account folder owns its credentials; removed names only are recorded, explicit policy and unknown feature gates stay unchanged.,
 # ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy an independent subscription-only child's environment, not the caller's session context.
@@ -250,7 +251,7 @@ def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], l
     Returns ``(sanitized, removed_names)``: the copy to build the child environment from, and the
     sorted names that were dropped — names only, never values, so the pair is safe to record and
     report. Unknown variables are kept; only the named parent-session context,
-    auth/provider/baseURL/minimal-mode/helper and inherited capacity/turn/budget variables are
+    auth/credential-directory/provider/baseURL/minimal-mode/helper and inherited capacity/turn/budget variables are
     removed. Parent-context removal is inheritance-only: explicit profile values remain configured
     and collector-ineligible, not newly forbidden by profile/resume validation. ``environ`` defaults
     to ``os.environ``; the input mapping is never mutated.

@@ -1404,7 +1404,16 @@ view → open `http://127.0.0.1:9911` on the other side). He works only in this 
 3. **📤 Send** (Ctrl+Enter · Ctrl+Alt+Shift+Enter · Shift+F11 · F4) posts it to the OpenCode session, and
    CodeNomad shows it. Nothing is typed into CodeNomad.
 
-### Claude accounts: view quota, switch deliberately, cancel a waiting switch
+### Claude accounts: new-work default and separate full restart
+
+**Use ‹label› for new work** changes only the default for new native generations, immediately,
+without waiting or restarting. Running processes keep their actual login. The account ring is labelled
+**default for new work**, and **Still running on …** reports the host's actual process-account counts.
+Session rows and phone Manager-chip hover show their recorded generation login, never the selector.
+Quota viewing is independent. A pending or historical full-restart receipt does not disable Use.
+`POST /api/claude/account-default` takes exactly `{schemaVersion:1,backend:"claude",account:"‹label›"}`;
+it runs `oc.sh claude_accounts use LABEL --json` once. Lost replies read status only, never resend.
+An older host requires activation; this action never falls back to restart.
 
 Dan's Claude Max accounts live in native login folders — the default `~/.claude` plus one
 `~/.claude-‹label›` per enrolled extra label; `scripts/oc.sh claude_accounts` owns the
@@ -1413,13 +1422,14 @@ public identity). The app offers every label that status reports and one durable
 
 - **Phone → Context → Claude Max:** tap any enrolled label (**Personal**, **Work**, a third label …) to
   view that account's own 5-hour, weekly and Fable-weekly percentages used and the countdown/time to each
-  reset. The **green ring** stays on the active login; the **blue selection** and **Viewing ‹label› ·
-  NOT active; ‹active› stays active** line identify what is shown. Viewing never switches, even while
+  reset. The **green ring** stays on the default for new work; the **blue selection** and **Viewing ‹label›**
+  line identify what is shown. Viewing never switches, even while
   another switch waits.
 - **Desktop header:** the same active label/email and read-only account buttons, behind the header's **Usage**
   (collapsed by default). Tapping an account opens **Quota & switching**, with that account's readings and the
   separate action buttons.
-- Only **Switch to ‹label›** for the viewed non-active enrolled account requests a switch. No
+- **Move everything now (restart) · ‹label›** is the separate full-restart action, including when that
+  label is already the default but older processes still use another login. No
   confirmation dialog. It restarts the host once genuine Claude work is quiet. Proven observation-only
   timers, quota sleeps and session/socket doorbells are listed durably and ended rather than waiting
   out their deadlines.
@@ -1428,7 +1438,8 @@ public identity). The app offers every label that status reports and one durable
 - **Cancel switch** is available throughout the wait, including after a page reload. It ends that
   queued operation as **cancelled**, leaves the login unchanged and immediately re-enables Switch.
   Once old-process stopping/closing begins, cancellation is unavailable and the UI says it is too late.
-   Running Claude sessions retain their original login; genuine work therefore still needs a quiet restart.
+   Running Claude sessions retain their original login until the explicit full restart. Historical restart
+   receipts describe that operation only, never the current default or proof of fleet migration.
 
 The explicit Switch posts `{schemaVersion: 1, backend: "claude", account: "‹label›", operationId}` to
 `POST /api/claude/account-switch` — a label and this tab's operation id, never a path, credential or
