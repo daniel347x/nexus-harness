@@ -161,12 +161,17 @@ dialog pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monos
 /* Claude mode: [transcription column | tool column] | conversation, with two draggable
    dividers (positions remembered in this browser). The tool column is always present. */
 body.claude-mode { --claude-small: 11.5px; }
-body.claude-mode #pane-layout { display: grid; grid-template-columns: var(--main-split, 40%) 8px minmax(0, 1fr); gap: 0 4px; flex: 1; min-height: 0; }
+/* The outer drag has no percentage minimum: a wide desktop must still reach the
+   pixel floor. With both panes shown, reserve 72px Dictation + 14px divider +
+   144px Tool (its wrapping controls); with Tool hidden, just 86px for Dictation. */
+body.claude-mode #pane-layout { display: grid; grid-template-columns: max(var(--editor-floor, 230px), var(--main-split, 40%)) 8px minmax(0, 1fr); gap: 0 4px; flex: 1; min-height: 0; }
+body.claude-mode.hide-tool #pane-layout { --editor-floor: 86px; }
+body.claude-mode.hide-dictation #pane-layout { --editor-floor: 144px; }
 body.claude-mode #pane-editor { display: flex; flex-direction: row; min-width: 0; min-height: 0; }
 body.claude-mode #editor-main { display: flex; flex-direction: column; gap: 6px; flex: 1 1 0; min-width: 72px; min-height: 0; overflow-wrap: anywhere; container: dictation / inline-size; }
 /* The adjacent divider may give Tool up to 85%. Reserve 72px for Dictation plus the
    divider's 8px and two 3px margins, even when the outer split is made smaller. */
-body.claude-mode #tool-column { display: flex; flex-direction: column; flex: 0 0 min(var(--tool-split, 45%), calc(100% - 86px)); min-width: 0; min-height: 0; }
+body.claude-mode #tool-column { display: flex; flex-direction: column; flex: 0 0 min(var(--tool-split, 45%), calc(100% - 86px)); min-width: 144px; min-height: 0; }
 body.claude-mode #tool-column > #tool-inspector { flex: 1 1 auto; min-height: 0; }
 body.claude-mode #tool-divider { display: block; flex: 0 0 8px; margin: 0 3px; }
 body.claude-mode #work-area > #inspector-outer-divider { display: none; }

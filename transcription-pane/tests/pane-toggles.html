@@ -5,7 +5,8 @@
 // The header's five pane toggles (app.js paneToggles): every combination of hidden panes, the room the rest take, dividers,
 // nothing remounted, View loaded once on first use and shown by a handle, the conversation by View's Show in conversation,
 // persistence across a reload (a layout saved before 📄 View keeps it hidden), OpenCode mode (📄 View opens its sheet there),
-// the header's Usage (account widgets collapsed by default), narrow Dictation dragging/wrapping and narrow stacking.
+// the header's Usage (account widgets collapsed by default), inner AND outer Dictation dragging/wrapping,
+// old/new saved outer splits with Dictation alone, Dictation + Tool and Tool alone, and narrow stacking.
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   // ?shot=view|usage stops the run there, leaving that state on screen for a Chrome screenshot
@@ -219,7 +220,8 @@
     usage().click();await load();
     check('collapsed again, a reload keeps it collapsed',accounts().hidden&&usage().getAttribute('aria-pressed')==='false'&&inert.stores.editor.get('pane_usage_open_v1')==='false');
 
-    // Dictation's adjacent divider owns the tool percentage, not the outer main split.
+    // With Tool shown, Dictation's inner divider owns the tool percentage. With Tool
+    // hidden, its right-hand divider is the OUTER main split: both must shrink.
     inert.stores.editor.set('pane_main_split_v1','40');inert.stores.editor.set('pane_tool_split_v1','45');inert.stores.editor.set('pane_draft','narrow pane draft retained');
     await load();await setHidden([]);
     const td=el('tool-divider'),md=el('main-divider'),rect=n=>n.getBoundingClientRect();
@@ -247,23 +249,27 @@
     el('claude-manager-panel').hidden=false;el('claude-interrupt-now').hidden=false;
     el('claude-fold').click();el('settings').open=true;el('cost-info').textContent='Cost totals for the current dictation and previous calls';
     const controls=[...d.querySelectorAll('#editor-main button, #editor-main select')].filter(shown);
-    const missed=[];
-    for(const control of controls){
-      control.scrollIntoView({block:'center'});const r=rect(control),ed=rect(el('editor-main')),hit=d.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
-      if(r.left<ed.left-1||r.right>ed.right+1||!(hit===control||control.contains(hit)))missed.push(control.id||control.textContent);
-      if(control.tagName==='BUTTON'){
-        let clicked=false;const wasDisabled=control.disabled,catchClick=e=>{clicked=true;e.preventDefault();e.stopImmediatePropagation();};
-        control.disabled=false;control.addEventListener('click',catchClick,{capture:true,once:true});control.click();control.disabled=wasDisabled;
-        if(!clicked)missed.push(control.id+' not clickable');
+    const controlIssues=(root,selector='button, select, input, summary')=>{
+      const missed=[];
+      for(const control of [...root.querySelectorAll(selector)].filter(shown)){
+        control.scrollIntoView({block:'center'});const r=rect(control),bounds=rect(root),hit=d.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+        if(r.left<bounds.left-1||r.right>bounds.right+1||!(hit===control||control.contains(hit)))missed.push(control.id||control.textContent);
+        if(control.tagName==='BUTTON'){
+          let clicked=false;const wasDisabled=control.disabled,catchClick=e=>{clicked=true;e.preventDefault();e.stopImmediatePropagation();};
+          control.disabled=false;control.addEventListener('click',catchClick,{capture:true,once:true});control.click();control.disabled=wasDisabled;
+          if(!clicked)missed.push(control.id+' not clickable');
+        }
       }
-    }
+      return missed;
+    };
+    const missed=controlIssues(el('editor-main'),'button, select');
     check('at 72px every shown editor button and select stays inside Dictation, hit-testable and clickable: '+missed.join(', '),controls.length>20&&!missed.length);
     check('the backend and action buttons roll onto separate rows, without widening the page',rect(el('backend-select')).top>=rect(d.querySelector('#target-row label')).bottom&&
       rect(el('send-btn')).top>=rect(el('refine-btn')).bottom&&d.documentElement.scrollWidth<=frame.clientWidth+1);
     key(md,'Home');await sleep(20);
-    check('the outer divider keeps its 20–80% range; its minimum still respects the 72px Dictation floor with no overlap',
-      md.getAttribute('aria-valuemin')==='20'&&md.getAttribute('aria-valuemax')==='80'&&near(W(el('editor-main')),72)&&
-      rect(el('tool-column')).left>=rect(el('editor-main')).right+8&&near(rect(el('tool-column')).right,rect(el('pane-editor')).right));
+    check('the outer divider drops its percentage floor but keeps its 80% maximum; both visible panes and their divider fit at the pixel floor',
+      md.getAttribute('aria-valuemin')==='0'&&md.getAttribute('aria-valuemax')==='80'&&near(W(el('pane-editor')),230)&&near(W(el('editor-main')),72)&&near(W(el('tool-column')),144)&&
+      rect(el('tool-column')).left>=rect(el('editor-main')).right+14&&near(rect(el('tool-column')).right,rect(el('pane-editor')).right));
     inert.stores.editor.set('pane_main_split_v1','40');await load();await setHidden(['view']);
     check('a reload restores the narrower split without clearing the draft or resetting the main split',near(W(el('editor-main')),72)&&el('tool-divider').getAttribute('aria-valuenow')==='85'&&
       el('pane-layout').style.getPropertyValue('--main-split')==='40%'&&el('transcript').value===inert.stores.editor.get('pane_draft'));
@@ -271,8 +277,58 @@
     window.narrowDictation.at1920={pairWidth:W(el('pane-editor')),oldWidth:W(el('pane-editor'))*.30-14,newWidth:W(el('editor-main'))};
     check('at 1920px the new minimum is about 100px, less than half the old 214px',W(el('editor-main'))<101&&W(el('editor-main'))>98&&W(el('editor-main'))<(W(el('pane-editor'))*.30-14)/2);
     frame.style.width='1400px';key(el('tool-divider'),'Home');await sleep(20);
-    check('the Tool minimum and default outer split are unchanged',el('tool-divider').getAttribute('aria-valuemin')==='20'&&near(W(el('tool-column')),W(el('pane-editor'))*.20)&&
+    check('the Tool percentage minimum and default outer split are unchanged, subject to Tool controls\' pixel floor',el('tool-divider').getAttribute('aria-valuemin')==='20'&&near(W(el('tool-column')),Math.max(144,W(el('pane-editor'))*.20))&&
       el('pane-layout').style.getPropertyValue('--main-split')==='40%');
+
+    // Dan's failing configuration first: Tool hidden, the real OUTER divider dragged
+    // left from an old saved 20%. A percentage floor must not grow on a wide desktop.
+    window.outerDictation=[];
+    for(const width of [1400,1920,3840]){
+      frame.style.width=width+'px';
+      for(const {name,hidden,floor,dictation,tool} of [
+        {name:'Dictation only (Tool hidden)',hidden:['tool'],floor:86,dictation:86,tool:0},
+        {name:'Dictation + Tool',hidden:[],floor:230,dictation:72,tool:144},
+        {name:'Tool only',hidden:['dictation'],floor:144,dictation:0,tool:144}
+      ]){
+        inert.stores.editor.set('pane_main_split_v1','20');inert.stores.editor.set('pane_tool_split_v1','85');
+        await load();await setHidden(hidden);
+        const label=width+'px · '+name,outer=el('main-divider'),layout=el('pane-layout');
+        const before=W(el('pane-editor'));
+        check(label+': restores the old saved 20% without replacing it',layout.style.getPropertyValue('--main-split')==='20%'&&
+          inert.stores.editor.get('pane_main_split_v1')==='20'&&near(before,Math.max(floor,W(layout)*.20)));
+        drag(outer,-W(layout));await sleep(20);
+        const measured={desktopWidth:width,combination:name,old20:before,layout:W(layout),editor:W(el('pane-editor')),dictation:W(el('editor-main')),tool:W(el('tool-column')),
+          outerDivider:W(outer),innerDivider:W(el('tool-divider')),saved:inert.stores.editor.get('pane_main_split_v1')};
+        window.outerDictation.push(measured);
+        check(label+': actual outer pointer drag reaches the pixel floor, below the former 20% limit',shown(outer)&&outer.getAttribute('aria-valuenow')==='0'&&
+          measured.saved==='0'&&near(measured.editor,floor)&&near(measured.dictation,dictation)&&near(measured.tool,tool)&&measured.editor<before-20);
+        check(label+': visible columns and dividers neither vanish nor overlap',rect(el('pane-editor')).right<=rect(outer).left-3&&rect(outer).right<=rect(el('claude-viewer')).left-3&&
+          (!dictation||shown(el('transcript'))&&near(W(el('transcript')),dictation))&&(!tool||shown(el('tool-inspector'))&&near(W(el('tool-inspector')),tool))&&
+          (!(dictation&&tool)||shown(el('tool-divider'))&&rect(el('editor-main')).right<=rect(el('tool-divider')).left-2&&rect(el('tool-divider')).right<=rect(el('tool-column')).left-2)&&
+          d.documentElement.scrollWidth<=frame.clientWidth+1&&!layoutOf(hidden).length);
+        if(dictation){
+          el('claude-manager-panel').hidden=false;el('claude-interrupt-now').hidden=false;
+          if(el('claude-fold').getAttribute('aria-expanded')!=='true')el('claude-fold').click();
+          el('settings').open=true;
+        }
+        if(tool)el('inspector-details').open=true;
+        const issues=[...(dictation?controlIssues(el('editor-main')):[]),...(tool?controlIssues(el('tool-inspector')):[])];
+        measured.controlIssues=issues;
+        check(label+': all shown controls remain inside their pane, hit-testable and buttons clickable: '+issues.join(', '),!issues.length);
+        // Saving a nonzero below-20% setting must restore the exact same requested
+        // percentage and rendered width, not be clamped back to 20 on the next page.
+        drag(outer,W(layout)*.10);await sleep(20);
+        const saved=inert.stores.editor.get('pane_main_split_v1'),savedWidth=W(el('pane-editor'));
+        check(label+': saves a new 10% outer width',saved==='10'&&near(savedWidth,Math.max(floor,W(layout)*.10)));
+        await load();await setHidden(hidden);
+        measured.reloaded={saved:inert.stores.editor.get('pane_main_split_v1'),editor:W(el('pane-editor')),dictation:W(el('editor-main')),tool:W(el('tool-column'))};
+        check(label+': the new below-20% split survives reload, draft retained',el('pane-layout').style.getPropertyValue('--main-split')==='10%'&&
+          measured.reloaded.saved===saved&&near(measured.reloaded.editor,savedWidth)&&el('transcript').value===inert.stores.editor.get('pane_draft'));
+        drag(el('main-divider'),-W(el('pane-layout')));await sleep(20);
+        check(label+': can still drag left after restoring the new saved split',near(W(el('pane-editor')),floor)&&inert.stores.editor.get('pane_main_split_v1')==='0');
+      }
+    }
+    frame.style.width='1400px';
 
     // The narrow stacked layout: hidden panes simply leave the stack; View stacks under the conversation.
     await setHidden(['dictation','conversation']);
@@ -286,6 +342,6 @@
     frame.style.width='1400px';
     check('isolated actual markup initialized without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
   }catch(e){checks.push(e.shot?{name:e.message,passed:true}:{name:e.message,passed:false,requests:(window.inert?.requests||[]).map(([u])=>u).slice(-40)});}
-  window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,narrowDictation:window.narrowDictation};document.body.dataset.testPassed=String(testResults.failed===0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+  window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,narrowDictation:window.narrowDictation,outerDictation:window.outerDictation};document.body.dataset.testPassed=String(testResults.failed===0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
 })();
 </script>
