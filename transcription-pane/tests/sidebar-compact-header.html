@@ -16,7 +16,7 @@
       const row=(n,role,title,lineage=null)=>({uuid:U(n),executionId:'cc-'+U(n),sessionRef:'s'+n,source:'host',generation:1,role,displayRole:role,title,sessionLabel:title,
         createdAt:now-n,cwd:'/home/dan',lifecycle:'ended',state:'exited',capabilities:{},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:false},...(lineage?{lineage}:{})});
       const manager=row(1,'manager','Manager-Session-233'),program=(n,core,quick=false)=>row(n,'conductor',core+' program',{program:core,kind:'conductor',conductorN:1,quickProgram:quick,title:core+' program'}),
-        pinned=program(2,'PINNED'),running=program(3,'RUNNING'),favorite=program(4,'FAVOUR'),full=program(5,'FULL01'),quick=program(6,'QUICK1',true),other=row(7,'worker','Other worker');
+        pinned=program(2,'PINNED'),running=program(3,'RUNN01'),favorite=program(4,'FAVOUR'),full=program(5,'FULL01'),quick=program(6,'QUICK1',true),other=row(7,'worker','Other worker');
       manager.lifecycle=running.lifecycle='live';manager.state=running.state='ready';running.liveState.primary_turn_open=true;
       const rows=[manager,pinned,running,favorite,full,quick,other],oc=[{id:'ses_freeworker12',kind:'seat',quick:true,title:'Quick worker',createdAt:now,busy:false}];
       const env=x=>({schemaVersion:1,backend:'claude',...x});
@@ -83,7 +83,7 @@
       el('sessions-collapse').click();await sleep(10);
       check(label+': existing collapse closes program trees while the header stays compact',list.querySelector('.program-head[data-anchor="p:PINNED"]').getAttribute('aria-expanded')==='false'&&toggle.getAttribute('aria-pressed')==='true');
       el('sessions-collapse').click();await sleep(10);
-      check(label+': the second collapse click still shows the minimal running tree',list.querySelector('.program-head[data-anchor="p:RUNNING"]').getAttribute('aria-expanded')==='true');
+      check(label+': the second collapse click still shows the minimal running tree',list.querySelector('.program-head[data-anchor="p:RUNN01"]').getAttribute('aria-expanded')==='true');
       const reads=fixture.requests.filter(([p])=>p==='/api/claude/sessions').length;el('sessions-refresh').click();await sleep(50);
       check(label+': refresh still reads the list without changing compact mode',fixture.requests.filter(([p])=>p==='/api/claude/sessions').length>reads&&toggle.getAttribute('aria-pressed')==='true');
       const foldsBeforeOff=JSON.stringify([...api.state.lineageOpen]);toggle.click();await sleep(20);

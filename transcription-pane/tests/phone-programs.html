@@ -538,12 +538,12 @@
 
     const fold=()=>groupOf('Running now').querySelector('.program-fold'),shut=()=>groupOf('Running now').querySelector('.program-collapse');
     await click(fold(),()=>!itemOf('quiet leaf under the quiet branch'));
-    check('◉ keeps every busy/waiting row and hides only the quiet branch; it stays ◉, with ⊟ beside it and no open-everything control',
+    check('◉ keeps every busy/waiting row and hides only the quiet branch; it stays ◉, with ⊟ and the program-only ⊞ beside it',
       !itemOf('quiet leaf under the quiet branch')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet branch that folds away')&&fold().textContent==='◉'&&
-      shut()?.textContent==='⊟'&&fold().nextElementSibling===shut()&&![...d.querySelectorAll('.program-fold')].some(n=>n.textContent==='⊞'));
+      shut()?.textContent==='⊟'&&fold().nextElementSibling===shut()&&shut().nextElementSibling?.classList.contains('program-expand')&&shut().nextElementSibling.textContent==='⊞');
     {
-      const auto=shut().nextElementSibling,ar=auto?.getBoundingClientRect(),hr=head().getBoundingClientRect();
-      check('the phone heading shares the auto toggle right of ⊟: a button, off by default, inside the heading · '+JSON.stringify(ar&&[ar.left,ar.right,hr.right]),
+      const auto=shut().nextElementSibling.nextElementSibling,ar=auto?.getBoundingClientRect(),hr=head().getBoundingClientRect();
+      check('the phone heading shares the auto toggle right of ⊞: a button, off by default, inside the heading · '+JSON.stringify(ar&&[ar.left,ar.right,hr.right]),
         auto?.classList.contains('program-auto')&&auto.textContent==='auto'&&auto.getAttribute('role')==='button'&&auto.getAttribute('aria-pressed')==='false'&&ar.right<=hr.right+0.5&&ar.width>0);
     }
     await click(shut(),()=>head().getAttribute('aria-expanded')==='false');

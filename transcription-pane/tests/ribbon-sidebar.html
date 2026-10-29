@@ -101,7 +101,7 @@
      f.api.state.tele.clear();f.api.inventory();
      const currentManagers=[...el('sessions-pinned').querySelectorAll('.session-item')];
      const rail=currentManagers[0].querySelector('.session-actions'),icons=[...rail.children].sort((a,b)=>a.getBoundingClientRect().left-b.getBoundingClientRect().left),rects=icons.map(n=>n.getBoundingClientRect()),open=currentManagers[0].querySelector('.session-open');
-     check('pencil, copy, glance and conversation share one horizontal easy-hit rail',icons.map(n=>n.textContent).join('')==='✎⧉💬▤'&&rects.every(r=>r.width>=28&&r.height>=30)&&Math.max(...rects.map(r=>r.top))-Math.min(...rects.map(r=>r.top))<1);
+      check('pencil, copy, glance and conversation share the compact horizontal rail (22px targets)',icons.map(n=>n.textContent).join('')==='✎⧉💬▤'&&rects.every(r=>r.width>=22&&r.height>=30)&&Math.max(...rects.map(r=>r.top))-Math.min(...rects.map(r=>r.top))<1);
      const height=currentManagers[0].getBoundingClientRect().height;rail.style.display='none';const without=currentManagers[0].getBoundingClientRect().height;rail.style.display='';
     check('larger action targets do not increase the two-line entry height',Math.abs(height-without)<1);
      check('second line is one point larger than its old 10.5px baseline',Math.abs(parseFloat(f.w.getComputedStyle(currentManagers[0].querySelector('.session-meta')).fontSize)-(10.5+4/3))<.1);
