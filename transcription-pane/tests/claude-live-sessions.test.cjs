@@ -2915,7 +2915,8 @@ test('expand-all: a program opens every mixed-backend descendant and quiet bar, 
   assert.equal(f.requests.length+f.ocRequests.length,reads,'launch-tree expansion reads no conversations');assert.equal(f.api.state.session,null);
   find(programOf(f,'EXPALL'),'program-collapse')[0].onclick();
   assert.equal(find(programOf(f,'EXPALL'),'session-item').length,0);find(programOf(f,'EXPALL'),'program-head')[0].onclick();
-  assert.equal(find(programOf(f,'EXPALL'),'session-item').length,1,'⊟ still resets inner choices and quiet bars');
+  assert.equal(find(programOf(f,'EXPALL'),'session-item').length,3,'⊟ still resets inner choices and quiet bars; the active middle Conductor splits the quiet singles');
+  assert.ok(a.conductors.every(c=>branchControl(f,c.executionId,'session-open').getAttribute('aria-expanded')==='false'));
 });
 test('expand-all: more than a thousand foldable sessions still all open; the existing saved-preference bound does not truncate the click',async()=>{
   const count=1025,core='EXPBIG',storage=memoryStorage(),cs=Array.from({length:count},(_,i)=>cond(10000+i,core,i+1,quietLive));
@@ -2923,7 +2924,7 @@ test('expand-all: more than a thousand foldable sessions still all open; the exi
   const f=fixture(sessionsOf(...cs),{storage,opencode:()=>ocEnv(children)});await f.api.list();await f.api.ocList();
   find(programOf(f,core),'program-head')[0].onclick();assert.equal(find(programOf(f,core),'session-item').length,0);
   find(programOf(f,core),'program-expand')[0].onclick();
-  assert.equal(find(programOf(f,core),'session-item').length,count*2,'every row, including those after old remembered-key and DOM page sizes');
+  assert.equal(find(programOf(f,core),'session-item').length,count*2,'every row, including those after old remembered-key and DOM page sizes: '+JSON.stringify({oc:f.api.state.oc.rows.length,status:f.api.state.oc.status,error:f.api.state.oc.error,members:f.api.state.tree.programs.find(p=>p.core===core).members.length,folds:f.api.state.foldOpen.size,first:find(programOf(f,core),'name-text').slice(0,5).map(n=>n.textContent)}));
   assert.equal(find(programOf(f,core),'program-head')[0].getAttribute('aria-expanded'),'true','even the root evicted from the bounded saved map stays open');
   const opens=new Map(find(programOf(f,core),'session-item').map(row=>{const open=find(row,'session-open')[0];return [open.dataset.anchor,open.getAttribute('aria-expanded')];}));
   assert.ok(cs.every(c=>opens.get('s:'+c.executionId)==='true'));
@@ -2933,7 +2934,7 @@ test('expand-all: more than a thousand foldable sessions still all open; the exi
   assert.ok(cs.slice(0,25).every(c=>branchControl(f,c.executionId,'session-open').getAttribute('aria-expanded')==='false'),'collapse is exact beyond the remembered-key bound too');
 });
 test('expand-all: session ◉ collapses an open subtree, then shows only busy/waiting descendants; ⊞ opens only that Conductor',async()=>{
-  const core='EXPSES',a=threeBranches(core,3300);a.helpers[1].liveState={primary_turn_open:false,background_tasks:{wait:{task_type:'local_bash'}}};
+  const core='EXPSES',a=threeBranches(core,3300);a.conductors[1].liveState={primary_turn_open:true};a.helpers[1].liveState={primary_turn_open:false,background_tasks:{wait:{task_type:'local_bash'}}};
   const f=fixture(sessionsOf(...a.rows));await f.api.list();const id=a.conductors[1].executionId,other=a.conductors[0].executionId;
   const control=cls=>branchControl(f,id,cls),outside=()=>branchControl(f,other,'session-open').getAttribute('aria-expanded');
   const before=outside();assert.match(control('session-fold').title,/^Collapse everything beneath this session/);
@@ -2951,7 +2952,7 @@ test('expand-all: session ◉ collapses an open subtree, then shows only busy/wa
 });
 test('expand-all: both backends have subtree controls in the freestanding forest, existing icons remain separate and phone rows are unchanged',async()=>{
   const lead=seat(3500,{kind:'seat',quick:true,title:'Claude forest lead'},quietLive),oc=ocRow('forestexp',{program:null,kind:'seat',quick:true,title:'OC forest lead'});
-  const child=seat(3501,{kind:'helper',parentSeat:oc.id,title:'Claude forest child'},{...quietLive,liveState:{primary_turn_open:true}});
+  const child=seat(3501,{kind:'helper',quick:true,parentSeat:oc.id,title:'Claude forest child'},{...quietLive,liveState:{primary_turn_open:true}});
   const ocChild=ocRow('forestchild',{program:null,kind:'helper',parentSeat:lead.executionId,title:'OC forest child',busy:true});
   for(const sidebarOnly of [false,true]){
     const f=fixture(sessionsOf(lead,child),{sidebarOnly,opencode:()=>ocEnv([oc,ocChild])});await f.api.list();await f.api.ocList();
@@ -3013,7 +3014,7 @@ test('expand-all: program ⊞ exhausts native subagent pages, including a watche
   await f.api.list();f.api.state.childParent=c;f.api.state.childLoaded=true;f.api.state.childPaged=true;f.api.state.children=[kids[1]];f.api.state.childNext='2';f.api.inventory();
   find(programOf(f,core),'program-expand')[0].onclick();f.api.detailFlush();await f.flush();await f.flush();
   const cached=f.api.state.childCache.get(c.sessionRef);assert.equal(cached.all,true);assert.equal(cached.more,false);assert.equal(cached.rows.length,3);
-  assert.deepEqual(find(programOf(f,core),'child-title').map(n=>n.textContent),kids.map(k=>k.title),'the full list wins over the watched later page, with no duplicates');
+  assert.deepEqual(find(programOf(f,core),'child-title').map(n=>n.content),kids.map(k=>k.title),'the full list wins over the watched later page, with no duplicates (stars are separate controls)');
   assert.ok(f.requests.some(([u])=>u.endsWith('cursor=2')),'the last page was actually read');
   assert.ok(f.requests.every(([,o])=>!o.method || o.method==='GET'));assert.equal(f.api.state.session,null);
 });
