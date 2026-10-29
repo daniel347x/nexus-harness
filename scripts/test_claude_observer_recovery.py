@@ -426,14 +426,14 @@ def test_program_alias_normalization_and_conflicting_ownership_is_explicit(store
     assert '## Unresolved ownership' in text and 'conflict' in text and '[ap:OTHER]' in text
 
 
-def test_notice_is_one_manager_index_with_all_routes_and_no_success_inference(store):
+def test_notice_is_one_manager_index_with_route_counts_and_no_success_inference(store):
     recovery = service(store)
     recovery.stage('switch-1', [observation(), observation('manager', program=None, role='Manager', parent=None),
                                observation('standalone', program=None, role='worker', parent=None),
                                observation('unknown', program=None, parent=None, problem='unknown ownership')],
                    outcome='cancelled', partial_stops=True)
     text = recovery.notice_text('switch-1')
-    for expected in ('Master index:', 'Program [ap:PROG1]:', 'CURRENT Conductor on either backend',
+    for expected in ('Master index:', 'Programs: 1;', 'CURRENT Conductors on either backend',
                      'Manager waits: 1', 'Standalone waits: 1', 'Unresolved ownership: 1',
                      'waiter exit 0', 'partial failures', 'not confirmed delivery', 'cancelled'):
         assert expected in text

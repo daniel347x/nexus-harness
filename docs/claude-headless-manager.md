@@ -268,13 +268,20 @@ generation, submitted bytes and UUID are retained and reconciled, never rewritte
 Previously admitted legacy episodes keep their original exact receipts; no second legacy notice
 is staged for a new lifecycle request. Labels distinguish `ACCOUNT SWITCH FAILED — SERVICE RESTORED`
 from completion and `AUTOMATED RESTART RECOVERY`, each followed by “not a new message from Dan.”
-The notice states requested/actual account and epoch, failed phase/error, exit/readiness proofs,
-Manager state, partial stop receipts, recovery/status command and publication state; quota is
-optional and explicitly unavailable when unreadable. Scheduled/pending is not delivered; ACK is
+New notices have a hard **4,096-byte UTF-8 ceiling**. They state requested/actual account and epoch,
+failed phase/error (short first/latest errors), exit/readiness proofs, Manager state, receipt/observer/program
+counts, master index, exact recovery/status commands and publication state; they never inline session maps
+or operation dumps. Full evidence stays in the local operation record, available through `--status`; quota is
+optional, not a recovery dependency. Scheduled/pending is not delivered; ACK is
 transport delivery, never program success. The Manager reconciles actual work through current
 Conductors on either backend, re-arms only wanted obligations and respects unrelated human HALTs.
 No leaf, original turn or uncertain mutation is automatically replayed. Five-hour reset+300s
 episodes remain separate with their exact defer/cancel controls.
+
+The next queued restart/switch loads the updated code in its fresh restart job and replacement host;
+no preliminary host restart is needed. An already-running host keeps its loaded notice code until its
+next normal restart, including five-hour and legacy switch notices. Previously retained/admitted notice
+bytes are not rewritten or replayed by this cap.
 
 #### Login folder is not cwd
 

@@ -275,7 +275,8 @@ def test_scheduled_admission_rechecks_manager_and_latest_affected_evidence(tmp_p
             receipt = host.store.get('receipts', host.manager['native_uuid'], episode['message_uuid'])
             assert host.sends == [episode['message_uuid']] and row['submitted'] == receipt['submitted']
             if late_change == 'halt':
-                assert '[ap:ONE]' in receipt['submitted'] and '[ap:LATE]' in receipt['submitted']
+                assert 'Affected: 2 entries' in receipt['submitted']
+                assert {r['program'] for r in row['affected']} == {'[ap:ONE]', '[ap:LATE]'}
         finally:
             host.store.db.close()
     asyncio.run(scenario())

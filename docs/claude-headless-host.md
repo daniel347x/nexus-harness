@@ -430,7 +430,9 @@ receives it at its next tool step; an idle one starts a turn). Statuses are `sch
 `sending` → `sent`, or `delivery_problem` with the reason; preparation is re-checked each tick and a failed
 pre-admission delivery attempt is retried on a later tick after 30 s. An admitted but uncertain Send is never replayed. The message starts
 `AUTOMATED FIVE-HOUR RECOVERY CHECK — not a new message from Dan.`,
-names the affected sessions and carries **[ap:T1TNT3]**, to be read only on this notification: reconcile
+gives affected-entry/source counts (not session lists), the exact episode ID and
+`bash scripts/oc.sh claude_notices list --json` for the full local episode, and carries **[ap:T1TNT3]**,
+to be read only on this notification: reconcile
 current registries, ConductorState, successors and newer rulings; leave completed work and unrelated human
 HALTs alone; steer each current quota-paused Conductor once to reconcile every in-flight assignment; recover
 Manager-direct unfinished work; never duplicate a worker or repeat an uncertain mutation without inspecting
@@ -527,8 +529,11 @@ generation, text and message UUID become immutable before possible Send admissio
 receipt, uncertain included, reconciles first and prevents semantic replay/retarget. Labels are
 `AUTOMATED ACCOUNT SWITCH COMPLETE`, `AUTOMATED ACCOUNT SWITCH FAILED — SERVICE RESTORED`, or
 `AUTOMATED RESTART RECOVERY`, all followed by “not a new message from Dan.” They retain actual
-account/epoch, original failures, exit/service proofs, Manager state, partial obligations and local
-status/recover/publication facts; fresh quota is optional, not a recovery dependency. Scheduled is
+account/epoch, short first/latest failures, exit/service proofs, Manager state, counts of partial
+obligations/receipts and local status/recover/publication facts. New lifecycle, observer-index, five-hour
+and legacy switch notices have a hard **4,096-byte UTF-8 ceiling**; no per-session maps or operation dumps
+are inlined. Full receipts stay in the existing local records; the lifecycle notice gives the master
+index and exact `--status` / same-ID `--recover` commands. Fresh quota is optional, not a recovery dependency. Scheduled is
 not delivered, and ACK/started/completed is transport delivery, never accepted task completion.
 Exact defer/cancel survives finalization and late admitted receipts. Five-hour reset+300s behavior
 is separate and unchanged; the host never decides to switch accounts or resume all watched work.

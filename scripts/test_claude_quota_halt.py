@@ -447,9 +447,10 @@ def test_one_0338_halt_notifies_current_manager_at_0415_and_later_episode_rearms
             assert notice["uuid"] == episode["message_uuid"]
             text = notice["message"]["content"]
             assert "AUTOMATED FIVE-HOUR RECOVERY CHECK" in text and "not a new message from Dan" in text
-            assert "[ap:T1TNT3]" in text and "[ap:TEUN9Y]" in text and conductor.record["execution_id"] in text
+            assert "[ap:T1TNT3]" in text and "[ap:TEUN9Y]" in text and "Affected: 3 entries" in text
             assert "EVERY in-flight" in text and "postcondition" in text and "newer input" in text
-            assert "[ap:GUARD]" in text and sent["recipient"] == manager.record["execution_id"]
+            assert "claude_notices list --json" in text and sent["recipient"] == manager.record["execution_id"]
+            assert any(row.get("program") == "[ap:GUARD]" for row in sent["affected"])
             assert conductor.sid not in host.sessions and host.state(conductor.sid)["generation"] == 1
             # A duplicate observation AFTER delivery never produces another notice.
             host.supervisor.quota_wake.arm(rate_limit_type="five_hour", resets_at=reset, record=conductor.record)
@@ -633,7 +634,7 @@ def test_new_manager_during_reconnect_and_late_halt_evidence_win_before_send(tmp
             assert sent["recipient"] == newer[0].record["execution_id"]
             assert input_lines(host, old.sid) == []
             [notice] = input_lines(host, newer[0].sid)
-            assert "[ap:EARLY]" in notice["message"]["content"] and "[ap:LATE]" in notice["message"]["content"]
+            assert "Affected: 2 entries" in notice["message"]["content"]
             assert {r["program"] for r in sent["affected"]} == {"[ap:EARLY]", "[ap:LATE]"}
         finally:
             await cleanup(host)

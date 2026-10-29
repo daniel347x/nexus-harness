@@ -5,6 +5,8 @@ import math
 import time
 import uuid
 
+from .manager_notice import bounded_notice, notice_value
+
 
 OPERATOR_STATUSES = ('deferred_by_operator', 'cancelled_by_operator')
 
@@ -71,7 +73,7 @@ def record_account_switch_notice(store, *, notice_id, recipient=None, requested_
 #   id=opc@QuotaWake,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=One durable reset+300s or lifecycle-outcome delivery owner: current-Manager reconnect/readiness and exact controls precede immutable recipient/generation/text/UUID admission; any admitted receipt reconciles without replay or retarget, independently of physical recovery/publication.,
+#   comment=One durable reset+300s or lifecycle-outcome delivery owner: capped count-only notices precede immutable recipient/generation/text/UUID admission after current-Manager readiness and exact controls; admitted bytes reconcile without rewrite, replay or retarget, independently of physical recovery/publication.,
 # ]
 class QuotaWake:
     def __init__(self, host, clock):
@@ -243,6 +245,7 @@ class QuotaWake:
                 self.tasks[key] = asyncio.create_task(self.advance(key))
 
     def message(self, episode):
+        """Compose a small new notice; never rewrite an already retained submission."""
         if episode.get('submission'):
             return episode['submission']['submitted']
         if episode.get('kind') == 'observer_recovery':
@@ -250,12 +253,13 @@ class QuotaWake:
             return ObserverRecovery(self.store).notice_text(episode['operation_id'])
         if episode.get('kind') == 'account_switch':
             return self.account_switch_message(episode)
-        affected = '\n'.join(' - ' + ' · '.join(str(r[k]) for k in ('program', 'execution_id', 'socket', 'role') if r.get(k))
-                             + ' (' + r['source'] + ')' for r in episode['affected'])
-        return ("AUTOMATED FIVE-HOUR RECOVERY CHECK — not a new message from Dan.\n\n"
+        affected = episode.get('affected') or []
+        return bounded_notice("AUTOMATED FIVE-HOUR RECOVERY CHECK — not a new message from Dan.\n\n"
             f"Claude Max's five-hour allowance halted work or paused a launch at {when(episode['detected_at'])}. "
             f"Its structured reset was {when(episode['resets_at'])}; the check was due at {when(episode['due_at'])} "
-            f"(reset + five minutes). It is now {when(self.clock())}.\nAffected:\n{affected}\n\n"
+            f"(reset + five minutes). It is now {when(self.clock())}.\n"
+            f"Affected: {len(affected)} entries; quota halts: {sum(r.get('source') == 'quota_halt' for r in affected)}; "
+            f"launch pauses: {sum(r.get('source') == 'launch_guard' for r in affected)}. Details stay in the local episode.\n\n"
             "Read [ap:T1TNT3] now. Dan's ruling [ap:TEUN9Y] supplies standing authority to recover work paused "
             "solely for this five-hour limit at existing program authority. This is a NEW request to inspect current "
             "work, not a replay of the interrupted turn. The host has not resumed Conductors or repeated tools.\n\n"
@@ -266,26 +270,31 @@ class QuotaWake:
             "already woken a Conductor; an affected session may already have received a newer input. Check, do not "
             "duplicate workers or launch predecessors. Local tool results remain in conversation/host records: use "
             "successful receipts; inspect the specific live postcondition of any uncertain mutation before repeating "
-            "it, including outstanding parallel calls. Keep the existing cast/authority and give a short status.")
+            "it, including outstanding parallel calls. Keep the existing cast/authority and give a short status.",
+            footer=f"Episode: {notice_value(episode.get('episode_id'))}\n"
+                   'Full retained episodes (read-only): bash scripts/oc.sh claude_notices list --json')
 
     def account_switch_message(self, episode):
+        """Legacy, not-yet-admitted switch outcome: counts, short errors, no session lists."""
         complete = episode['outcome'] == 'complete'
         account = episode.get('account') or {}
         quota = episode.get('quota') or {}
-        windows = '; '.join(f"{w.get('label', '?')} {w.get('percent', '?')}% used, resets {when(w.get('resets_at'))}"
-                            for w in quota.get('windows') or []) if quota.get('ok') else ''
-        quota_text = windows or ('unavailable: ' + (quota.get('error') or 'no readable windows'))
-        closed = '\n'.join(' - ' + row for row in episode.get('closed') or []) or ' - none'
-        stopped = '\n'.join(' - ' + row for row in episode.get('stopped') or []) or ' - none'
+        windows = quota.get('windows') or []
+        quota_text = '; '.join(f"{notice_value(w.get('label'), 40)} {notice_value(w.get('percent'), 16)}% used, "
+                              f"resets {when(w.get('resets_at'))}" for w in windows[:3]) if quota.get('ok') else ''
+        if quota_text and len(windows) > 3:
+            quota_text += f'; {len(windows) - 3} more windows in local record'
+        quota_text = quota_text or ('unavailable: ' + notice_value(quota.get('error') or 'no readable windows'))
         label = 'COMPLETE' if complete else 'FAILED'
-        return (f"AUTOMATED ACCOUNT SWITCH {label} — not a new message from Dan.\n\n"
+        return bounded_notice(f"AUTOMATED ACCOUNT SWITCH {label} — not a new message from Dan.\n\n"
             f"Requested at {when(episode['detected_at'])}; outcome recorded at {when(episode.get('finalized_at'))}.\n"
-            f"Requested account: {episode['requested_account']}. Active account: {account.get('label') or 'unknown'} "
-            f"(epoch {account.get('epoch', '?')}).\nQuota: {quota_text}.\n"
-            f"Closed idle Claude sessions:\n{closed}\nStopped on the host's process-tree proof:\n{stopped}\n"
-            f"Old host exit proved: {episode.get('host_exit_observed', False)}. "
+            f"Requested account: {notice_value(episode['requested_account'])}. Active account: {notice_value(account.get('label'))} "
+            f"(epoch {notice_value(account.get('epoch'))}).\nQuota: {quota_text}.\n"
+            f"Closed idle Claude sessions: {len(episode.get('closed') or [])}; "
+            f"stopped on the host's process-tree proof: {len(episode.get('stopped') or [])}.\n"
+            f"Old host exit proved: {bool(episode.get('host_exit_observed'))}. "
             f"Replacement host health-confirmed: {bool(episode.get('host_started'))}.\n"
-            + ("" if complete else f"Failure: {episode.get('switch_failure') or 'inspect the restart log'}.\n")
+            + ("" if complete else f"Failure: {notice_value(episode.get('switch_failure') or 'inspect the restart log', 280)}.\n")
             + "\nRead [ap:XLM018] now. This is the outcome of the Manager's explicit switch under Dan's standing "
             "ruling [ap:4Y02WI], not mechanical quota failover or a replay of the interrupted turn. "
             + ("Reconcile current programs, successors, newer rulings and EVERY in-flight assignment; resume each "
@@ -298,7 +307,9 @@ class QuotaWake:
                if complete else
                "Do not claim the switch succeeded or resume programs blindly. Inspect actual account/host state "
                "and the restart receipt, then report the obstacle and use [ap:D8NOYW] if manual recovery is needed. "
-               "The host has not independently resumed Conductors or replayed tools."))
+                "The host has not independently resumed Conductors or replayed tools."),
+            footer=f"Episode: {notice_value(episode.get('episode_id'))}\n"
+                   'Full retained episodes (read-only): bash scripts/oc.sh claude_notices list --json')
 
     def reconcile_receipt(self, episode):
         """Read the retained submission's exact receipt FIRST; any admission forbids replay."""

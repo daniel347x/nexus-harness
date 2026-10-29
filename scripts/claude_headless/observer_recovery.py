@@ -28,6 +28,8 @@ import re
 import time
 import uuid
 
+from .manager_notice import bounded_notice, notice_value
+
 
 TABLE = 'observer_recoveries'
 SCHEMA = 'observer-recovery/1'
@@ -208,7 +210,7 @@ def _observation_text(row):
 #   id=opc@ObserverRecovery,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=Owns observer obligations and versioned restart recipes in one writer-serialized row; merges exact action/error evidence with stable publication identities so offline recovery and host readiness/publication cannot overwrite each other or resume leaves.,
+#   comment=Owns observer obligations and versioned restart recipes in one writer-serialized row; retains exact evidence and stable report identities while Manager notices use capped scalar outcomes/counts and local status/recover pointers, never bulk receipts or leaf resumes.,
 # ]
 class ObserverRecovery:
     """One durable lifecycle/observer index per operation, one report per affected program.
@@ -536,7 +538,7 @@ class ObserverRecovery:
                     return self._save(record)
 
     def notice_text(self, operation_id):
-        """Latest as-of lifecycle/obligation snapshot BEFORE admission; never a direct Send.
+        """Bounded outcome/counts BEFORE admission; exact evidence stays in the local row.
 
         QuotaWake retains submitted bytes after possible admission, so later facts/page states
         cannot silently become a rewritten or second semantic outcome message.
@@ -549,7 +551,7 @@ class ObserverRecovery:
         label = 'AUTOMATED OBSERVER RECOVERY INDEX'
         lifecycle = []
         if transition:
-            from .restart_state import public_value, commands, transition_facts
+            from .restart_state import commands
             request, service = transition['request'], transition.get('service') or {}
             if request['kind'] == 'account_switch':
                 label = ('AUTOMATED ACCOUNT SWITCH FAILED — SERVICE RESTORED' if
@@ -559,46 +561,65 @@ class ObserverRecovery:
             else:
                 label = 'AUTOMATED RESTART RECOVERY'
             account = service.get('account') or (transition.get('selector_observed') or {}).get('account') or {}
+            manager = transition.get('manager') or {}
+            errors = transition.get('errors') or []
+            obstacle = (service.get('error') or service.get('reason') if service.get('state') != 'ready' else None)
+            obstacle = obstacle or (manager.get('error') if manager.get('state') != 'ready' else None)
+            obstacle = obstacle or ((transition.get('retry') or {}).get('reason') if service.get('state') != 'ready' else None)
+            if transition['phase'] == 'recovery_required':
+                obstacle = (errors[-1].get('message') if errors else None) or obstacle or 'inspect local status'
             lifecycle = [
-                f"Requested: {request['kind']} / {request.get('account') or 'same selection'}. "
-                f"Requested outcome: {transition['requested_transition']}.",
-                f"Actual observed account: {account.get('label', 'unknown')} (epoch {account.get('epoch', 'unknown')}). "
-                f"Service: {service.get('state', 'unknown')}; old host exit proved: "
-                f"{bool(transition.get('old_host_exit_observed'))}; replacement/old-service readiness: "
-                f"{service.get('state') == 'ready'}.",
-                'Original/later failed phases and errors: ' + _json(public_value(transition['errors'])),
-                'Manager transport: ' + _json(public_value(transition['manager'])),
-                f"Recovery direction/result: {transition['direction']} / {transition['phase']}. "
-                'Remaining obstacle: ' + (public_value(transition['errors'][-1]['message']) if
-                    transition['phase'] == 'recovery_required' and transition['errors'] else
-                    'inspect current Manager/notice/publication fields; service readiness is not program completion'),
-                'Real partial close/settle/observer receipts: ' + _json(public_value(list(transition['effects'].values()))),
-                'Retained exact observer terminals: ' + _json(public_value([
-                    {key: row.get(key) for key in ('observation_id', 'status', 'terminal_evidence', 'retirement')}
-                    for row in record['observations']])),
-                'Fresh quota: unavailable (not required for lifecycle recovery).',
-                'Read-only status / supported same-ID recovery: ' + _json(commands(operation_id, request, public=True))]
+                f"Requested: {notice_value(request['kind'])} / {notice_value(request.get('account') or 'same selection')}; "
+                f"outcome: {notice_value(transition['requested_transition'])}.",
+                f"Actual observed account: {notice_value(account.get('label'))} (epoch {notice_value(account.get('epoch'))}). "
+                f"Service: {notice_value(service.get('state'))}; old host exit proved: {bool(transition.get('old_host_exit_observed'))}.",
+                f"Manager transport: {notice_value(manager.get('state'))} (policy {notice_value(manager.get('policy'))}).",
+                f"Recovery direction/result: {notice_value(transition['direction'])} / {notice_value(transition['phase'])}. "
+                'Remaining obstacle: ' + notice_value(obstacle or 'none recorded', 280),
+                f"Errors: {len(errors)}" + (' (first and latest below).' if errors else '.'),
+            ]
+            # A phase/message is actionable; its nested evidence and per-session maps are not a notice.
+            for index in sorted({0, len(errors) - 1} if errors else set()):
+                error = errors[index]
+                lifecycle.append(f"Failure {index + 1}: {notice_value(error.get('phase'), 80)} / "
+                    f"{notice_value(error.get('type'), 80)}: {notice_value(error.get('message'), 280)}")
+            effects = transition.get('effects') or {}
+            lifecycle.append(f"Action receipts: {len(effects)}; close_native: "
+                f"{sum(row.get('kind') == 'close_native' for row in effects.values())}. Full receipts retained locally.")
+            links = commands(operation_id, request, public=True)
+        else:
+            facts = record.get('facts') or {}
+            lifecycle = [f"Recorded outcome: {notice_value(facts.get('outcome'))}; "
+                         f"failure: {notice_value(facts.get('failure') or facts.get('error') or 'none recorded', 280)}."]
+            links = {'status': 'bash scripts/claude_restart.sh --status ' + operation_id}
         lines = [label + ' — not a new message from Dan.',
-                 'Operation: ' + operation_id,
+                 'Operation: ' + notice_value(operation_id),
                  *lifecycle,
-                 f"Master index: {master['ap_id']} (publication {master['publication']}; pending handles may not resolve yet).",
-                 'Local durable queue fallback: ' + ('observer_recoveries · operation_id=' + operation_id if transition else
-                                                      self._local_queue(operation_id)),
-                 'Operation facts: ' + json.dumps(record['facts'], ensure_ascii=False, sort_keys=True),
-                 'Manager: coordinate each program through its CURRENT Conductor on either backend. '
-                 'Resolve again at recovery time; historical SIDs are not routing authority. '
-                 'Do not autonomously resume every leaf.']
-        for key, page in record['pages'].items():
-            if key != 'master':
-                lines.append(f"Program {key}: {page['ap_id']} (publication {page['publication']}); "
-                             + json.dumps(record['routes'][key], ensure_ascii=False, sort_keys=True))
+                 f"Master index: {notice_value(master['ap_id'])} (publication {notice_value(master['publication'])}; "
+                 'pending handles may not resolve yet).',
+                 f"Programs: {len(record['pages']) - 1}; unresolved routes: "
+                 f"{sum(route.get('status') != 'resolved' for route in record['routes'].values())}."]
+        route_problem = next((route.get('problem') for route in record['routes'].values() if route.get('problem')), None)
+        if route_problem:
+            lines.append('Routing obstacle: ' + notice_value(route_problem))
+        rows = record['observations']
+        lines.append(f"Observers: {len(rows)}; stopped/detached: {sum(row.get('status') in ('stopped', 'detached') for row in rows)}; "
+                     f"failed/uncertain: {sum(row.get('status') in ('stop_failed', 'stop_uncertain', 'stop_intended') for row in rows)}; "
+                     f"raced completion: {sum(row.get('status') == 'raced_completion' for row in rows)}.")
+        groups = []
         for group, label in (('manager', 'Manager waits'), ('standalone', 'Standalone waits'),
                              ('unresolved', 'Unresolved ownership')):
             count = sum(_group(row)[0] == group or (group == 'unresolved' and bool(row.get('ownership_problem')))
                         for row in record['observations'])
-            lines.append(f'{label}: {count}; see the master index/local record.')
-        lines.append('Watched work was left untouched. Reconcile actual target results/errors/sockets and all exact '
-                     'stop receipts, partial failures and completion/failure races before re-arming outstanding waits. '
-                     'Session idle, waiter exit 0 and a stable PARTIAL do not establish worker success. '
-                     'Publication pending is not confirmed delivery.')
-        return '\n\n'.join(lines)
+            groups.append(f'{label}: {count}')
+        if rows:
+            lines.append('; '.join(groups) + '.')
+        lines.append('Work untouched; reconcile CURRENT Conductors on either backend, actual results and partial failures '
+                     'before re-arming waits, not every leaf. Idle/waiter exit 0 is not worker success; '
+                     'publication pending is not confirmed delivery.')
+        footer = 'Full record (read-only): ' + links['status']
+        if not transition:
+            footer += '\nLocal durable queue fallback: ' + self._local_queue(operation_id)
+        if 'recover' in links:
+            footer += '\nSame-ID recovery: ' + links['recover']
+        return bounded_notice('\n'.join(lines), footer=footer)

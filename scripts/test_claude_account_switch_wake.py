@@ -174,7 +174,9 @@ def test_switch_notice_reconnects_same_uuid_after_host_restart_once(tmp_path, ou
             text = notice['message']['content']
             assert text.startswith('AUTOMATED ACCOUNT SWITCH ' + outcome.upper())
             assert 'Active account: work' in text and 'weekly 12%' in text and 'five-hour 3%' in text
-            assert 'cc-worker' in text and 'cc-helper' in text
+            assert 'Closed idle Claude sessions: 1' in text and 'process-tree proof: 1' in text
+            assert 'cc-worker' not in text and 'cc-helper' not in text
+            assert sent['closed'] == ['cc-worker (generation 1, role worker)'] and sent['stopped'] == ['cc-helper']
             assert '[ap:XLM018]' in text and '[ap:4Y02WI]' in text
             assert ('synthetic start failure' in text) == (outcome == 'failed')
             assert input_lines(host, newer.sid) == []
