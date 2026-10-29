@@ -16,11 +16,13 @@ import tempfile
 import time
 
 # These contain authentication/account policy, identifiers, or account-bound caches.
+# `.oauth_refresh.lock` is the CLI's lock directory guarding one folder's own token refresh
+# (its .credentials.json): per-login state, often left behind empty, never a shared store.
 # Backup artifacts stay local too: they are snapshots, not active shared stores.
 # All other existing children are shared, including future user-authored stores.
 PRIVATE = {'.credentials.json', '.claude.json', 'backups', 'cache', 'telemetry',
            'statsig', 'remote-settings.json', 'policy-limits.json',
-           'policy-limits.json.stamp.json'}
+           'policy-limits.json.stamp.json', '.oauth_refresh.lock'}
 RELINKABLE = {'.last-cleanup', '.last-update-result.json'}  # disposable installation housekeeping
 PROJECT_KEYS = {'allowedTools', 'hasTrustDialogAccepted', 'mcpServers', 'mcpContextUris',
                 'enabledMcpjsonServers', 'disabledMcpjsonServers',

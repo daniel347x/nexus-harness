@@ -78,6 +78,31 @@ def test_backup_artifacts_stay_private_and_do_not_block_switch(isolated_home, na
     assert shared_folder_failures(home, second) == []
 
 
+@pytest.mark.parametrize('own_lock', [True, False])
+def test_oauth_refresh_lock_is_per_login_and_never_blocks_or_links(isolated_home, own_lock):
+    """The CLI leaves an empty `.oauth_refresh.lock` directory in a login folder after refreshing
+    that folder's token. The default folder's lock is not a store to share, and the account's
+    own lock must neither block the switch preflight nor be replaced by a link to the default's."""
+    home = isolated_home
+    native(home)
+    (home / '.claude/.oauth_refresh.lock').mkdir()
+    (home / '.claude/projects').mkdir()
+    second = home / '.claude-third'
+    native(home, second, 'third@example.test')
+    if own_lock:
+        (second / '.oauth_refresh.lock').mkdir()
+    plan = accounts.prepare_shared_directory(second, check_only=True)
+    assert '.oauth_refresh.lock' in plan['private'] and '.oauth_refresh.lock' not in plan['shared']
+    result = accounts.prepare_shared_directory(second)
+    assert result == plan
+    lock = second / '.oauth_refresh.lock'
+    assert not lock.is_symlink()
+    assert lock.is_dir() is own_lock
+    assert (second / 'projects').is_symlink()
+    from claude_account_acceptance import shared_folder_failures
+    assert shared_folder_failures(home, second) == []
+
+
 def test_shared_directory_check_is_read_only_even_with_missing_destination(isolated_home):
     home = isolated_home
     native(home)

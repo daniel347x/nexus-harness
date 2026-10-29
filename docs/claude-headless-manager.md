@@ -302,8 +302,9 @@ the shared-store and preference plan read-only **before closing sessions or stop
 then applies it after the old host exits. A pre-existing store conflict therefore leaves the
 working host available rather than stranding the Manager after shutdown.
 
-Separate: `.credentials.json`, native `.claude.json`, account-state `backups/`, telemetry/statsig,
-remote-settings and policy-limits caches. `cache/model-catalog` remains account-local;
+Separate: `.credentials.json` and its `.oauth_refresh.lock` (the CLI's token-refresh lock
+directory, often left behind empty), native `.claude.json`, account-state `backups/`,
+telemetry/statsig, remote-settings and policy-limits caches. `cache/model-catalog` remains account-local;
 `cache/changelog.md` is shared by link. Default deliberately keeps `CLAUDE_CONFIG_DIR` **unset**:
 setting it to `~/.claude` would move account state from `~/.claude.json` to
 `~/.claude/.claude.json`. Each extra folder's `.claude.json` retains its own OAuth identity and
