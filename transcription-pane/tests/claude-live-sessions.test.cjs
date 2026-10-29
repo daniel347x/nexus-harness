@@ -3029,3 +3029,21 @@ test('expand-all: a native-only parent gets desktop ◉/⊞, and a quiet list st
   control('session-expand').onclick();assert.equal(find(row(),'child-list').length,1);assert.match(control('session-fold').title,/^Collapse everything/);
   control('session-fold').onclick();assert.equal(find(row(),'child-list').length,0);assert.equal(f.api.state.session,null);
 });
+test('expand-all: program ⊞ with auto on supersedes a pending close and stays fully open until the next activity change',async()=>{
+  const core='EXPPAT',a=threeBranches(core,4000);a.helpers[0].liveState={primary_turn_open:true};
+  const f=fixture(sessionsOf(...a.rows));await f.api.list();find(programOf(f,core),'program-auto')[0].onclick();
+  f.api.setSidebarHover(true);ownState(f,a.helpers[0]);f.api.inventory();
+  find(programOf(f,core),'program-expand')[0].onclick();f.api.setSidebarHover(false);f.api.inventory();
+  assert.equal(find(programOf(f,core),'session-item').length,a.rows.length,'the old deferred close cannot undo a program-wide explicit open');
+  assert.equal(find(programOf(f,core),'program-auto')[0].getAttribute('aria-pressed'),'true','⊞ does not turn auto off');
+  ownState(f,a.helpers[0],true);f.api.inventory();ownState(f,a.helpers[0]);f.api.inventory();
+  assert.equal(find(programOf(f,core),'program-head')[0].getAttribute('aria-expanded'),'false','the next own transition still uses auto');
+});
+test('expand-all: a launch-tree leaf with known native children keeps its own expanded list out of a parent quiet bar',async()=>{
+  const core='EXPNLF',cs=[1,2,3].map(n=>cond(4100+n,core,n,quietLive));cs[0].liveState={primary_turn_open:true};
+  const kid={...host,source:'native',role:'subagent',sessionRef:'native-leaf-child',parentUuid:cs[0].uuid,agentId:'a1',title:'native leaf child'};
+  const f=fixture(sessionsOf(...cs));await f.api.list();f.api.state.childCache.set(cs[0].sessionRef,{rows:[kid],all:true,more:false});f.api.inventory();
+  f.api.setSidebarHover(true);ownState(f,cs[0]);f.api.inventory();clickNode(branchControl(f,cs[0].executionId,'session-expand'));f.api.setSidebarHover(false);
+  assert.ok(branchRow(f,cs[0].executionId),'expanding the native list preserves its row, without opening a containing sibling bar');
+  assert.equal(find(branchRow(f,cs[0].executionId),'child-list').length,1);assert.equal(treeOf(f,cs[1]),undefined);assert.equal(treeOf(f,cs[2]),undefined);
+});
