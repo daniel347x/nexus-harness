@@ -64,7 +64,7 @@
      (the program head's own inset, so a program's title and its sessions line up); the row's second line is a
      point above the shared micro size, a little brighter, and its action band one fixed target per control. */
   --row-gutter:var(--tree-gutter); --side-meta-fs:calc(var(--fs-micro) + 1pt); --side-meta-color:#aeb6c3;
-  --row-open-pad:4px; --row-action-w:30px; --row-action-fs:19px;
+  --row-open-pad:4px; --row-action-w:22px; --row-action-fs:14px;
   /* every line of an entry below its name line (status, telemetry, note, waits, twin, glance) starts this much right
      of the name, so an entry's details read as its own: a little past where a child session's name starts (one tree level). */
   --row-cont-indent:16px;
@@ -215,7 +215,7 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 #sessions-list > .session-group > h3 { font-size:var(--section-heading-fs); font-weight:650; color:var(--section-heading-color); }
 body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer; }
 #sessions-list > .session-group > h3 > .section-toggle { font-size:var(--section-heading-toggle-fs); color:var(--section-heading-color); opacity:1; }
-/* One row: the row button spans the row, reserving its controls (✎ ⧉ 💬 ▤) beside the name and metadata
+/* One row: the row button spans the row, reserving its controls (✎ ⧉ 💬 ▤ ◉ ⊞) beside the name and metadata
    only; the controls occupy the final column over those two lines. Everything else (waits, children, glances) spans the row's
    full width in the rows below. */
 .session-item { position:relative; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; border-left:2px solid transparent; border-radius:4px; margin:1px 0; --row-action-count:0; --row-read-space:0px; }
@@ -223,6 +223,8 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-item:has(> .session-actions > :nth-child(2)) { --row-action-count:2; }
 .session-item:has(> .session-actions > :nth-child(3)) { --row-action-count:3; }
 .session-item:has(> .session-actions > :nth-child(4)) { --row-action-count:4; }
+.session-item:has(> .session-actions > :nth-child(5)) { --row-action-count:5; }
+.session-item:has(> .session-actions > :nth-child(6)) { --row-action-count:6; }
 .session-item:hover { background:var(--side-item-hover); }
 .session-item.selected { background:var(--side-item-selected); border-left-color:var(--side-selected-border); }
 /* The name line starts at --row-gutter: the row's 2px selection border sits inside that figure, and the gutter is
@@ -241,16 +243,18 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
    children or glances below), each control a full-height fixed-width target; its width never changes. */
 .session-item > .session-actions { grid-column:2; grid-row:1; display:flex; align-items:stretch; align-self:start; padding-right:3px;
   height:calc(1.45 * var(--side-fs) + 1.35 * var(--side-meta-fs) + 2 * var(--row-open-pad)); }
-.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation) { position:static; display:flex; flex:none; align-items:center; justify-content:center;
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation,.session-fold,.session-expand) { position:static; display:flex; flex:none; align-items:center; justify-content:center;
   width:var(--row-action-w); height:100%; padding:0; text-align:center; font-size:var(--row-action-fs); line-height:1; border-radius:4px; cursor:pointer; user-select:none; }
 .session-actions > :is(.session-rename,.session-copy) { color:var(--side-meta); }
-/* ✎ ⧉ 💬 ▤ left to right, whatever order the row appended them in. */
+/* ✎ ⧉ 💬 ▤ ◉ ⊞ left to right, whatever order the row appended them in. */
 .session-actions > .session-rename { order:0; }
 .session-actions > .session-copy { order:1; }
 .session-actions > :is(.session-glance-chip,.oc-glance-chip) { order:2; }
 .session-actions > .session-conversation { order:3; color:var(--link); }
-.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation):hover { color:var(--text); background:var(--surface-3); }
-.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation):focus-visible,
+.session-actions > .session-fold { order:4; color:var(--active-outline); }
+.session-actions > .session-expand { order:5; color:var(--link); }
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation,.session-fold,.session-expand):hover { color:var(--text); background:var(--surface-3); }
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation,.session-fold,.session-expand):focus-visible,
 .session-actions > :is(.session-glance-chip,.oc-glance-chip)[aria-expanded=true] { background:var(--surface-3); }
 /* 💬 and ▤ stay visible; ✎ and ⧉ retain their hover/focus behavior. */
 .session-actions > :is(.session-glance-chip,.oc-glance-chip) { opacity:.55; }
@@ -318,14 +322,14 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .tree-toggle { position:absolute; left:0; top:5px; cursor:pointer; user-select:none; width:12px; text-align:center; font-size:10px; line-height:16px; border-radius:3px; color:var(--side-group); }
 .tree-toggle:hover { color:var(--text); background:var(--surface-3); }
 .program-fold { flex:none; align-self:center; margin-left:auto; padding-left:6px; font-size:11px; font-weight:400; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
-/* A program's two fold controls, left of its ★: ◉ show what is running (activity yellow), ⊟ collapse everything. */
-.program-collapse { flex:none; align-self:center; padding:0 2px 0 6px; font-size:11px; font-weight:400; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
-/* Its auto toggle, right of ⊟: a dim word while off; lit while on (activity yellow in an outlined pill). */
+/* A program's scoped fold controls, left of auto/★: ◉ show running, ⊟ collapse everything, ⊞ expand everything. */
+.program-collapse,.program-expand { flex:none; align-self:center; padding:0 2px 0 6px; font-size:11px; font-weight:400; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
+/* Its auto toggle, right of ⊞: a dim word while off; lit while on (activity yellow in an outlined pill). */
 .program-auto { flex:none; align-self:center; margin-left:3px; padding:0 4px; border:1px solid transparent; border-radius:7px; font-size:9.5px; font-weight:600; line-height:13px;
   letter-spacing:.02em; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .program-auto[aria-pressed=true] { color:var(--active-outline); border-color:var(--waiting-border); background:rgba(233,196,121,.12); opacity:1; }
 .program-title > .program-fold { color:var(--active-outline); }
-.program-title > :is(.program-fold,.program-collapse,.program-auto):is(:hover,:focus-visible) { opacity:1; }
+.program-title > :is(.program-fold,.program-collapse,.program-expand,.program-auto):is(:hover,:focus-visible) { opacity:1; }
 .section-toggle { display:inline-block; margin-right:5px; font-size:10px; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .section-active { float:right; margin-left:6px; font-size:9.5px; font-weight:400; letter-spacing:0; text-transform:none; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .section-active[aria-pressed=true] { color:var(--text-2); opacity:1; }

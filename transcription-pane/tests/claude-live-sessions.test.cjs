@@ -2413,7 +2413,7 @@ test('demo: auto keeps a program folded to what is running: on = one ◉; a sess
   const auto=()=>find(programOf(f,core),'program-auto')[0],bar=i=>find(treeOf(f,c),'quiet-fold')[i],open=row=>f.api.state.lineageOpen.get('s:'+row.executionId);
   assert.equal(auto().textContent,'auto');assert.equal(auto().getAttribute('role'),'button');assert.equal(auto().getAttribute('aria-pressed'),'false','off by default');
   const controls=find(programOf(f,core),'program-title')[0].children;
-  assert.equal(controls.indexOf(auto()),controls.indexOf(find(programOf(f,core),'program-collapse')[0])+1,'right of ⊟');
+  assert.equal(controls.indexOf(auto()),controls.indexOf(find(programOf(f,core),'program-expand')[0])+1,'right of ⊞');
   assert.deepEqual(level(),['▸ 2 inactive quick workers','agent 3','▸ 2 inactive quick workers','agent 6','agent 7']);
   bar(1).onclick();assert.equal(level()[2],'▾ 2 inactive quick workers');
   // On: one ◉ (the hand-opened bar folds), then remembered.
@@ -2892,4 +2892,136 @@ test('Claude resume generations draw separate phase lines and preserve the tests
   assert.match(tele.title,/generation-1/);assert.match(tele.title,/generation-2/);
   assert.match(tele.title,/Mixed test\/work shells stay other tools and are flagged/);
   assert.doesNotMatch(tele.title,/outer summary is not drawn twice/);
+});
+
+// ---------------------------------------------------------------- explicit whole subtrees, never global expand-all
+const branchRow=(f,id)=>[...find(f.el('sessions-pinned'),'session-item'),...find(f.el('sessions-list'),'session-item')]
+  .find(n=>find(n,'session-open')[0]?.dataset.anchor==='s:'+id);
+const branchControl=(f,id,cls)=>find(branchRow(f,id),cls)[0];
+test('expand-all: a program opens every mixed-backend descendant and quiet bar, with no global action or paging cutoff',async()=>{
+  const a=threeBranches('EXPALL',3000),b=threeBranches('EXPOUT',3100),storage=memoryStorage();a.helpers[1].liveState={primary_turn_open:true};
+  const oc=ocRow('expallleaf',{program:'EXPALL',kind:'helper',parentSeat:a.helpers[0].executionId,title:'OC deepest leaf'});
+  const f=fixture(sessionsOf(...a.rows,...b.rows),{storage,opencode:()=>ocEnv([oc])});await f.api.list();await f.api.ocList();
+  programFold(f,'EXPALL').onclick();const outside=JSON.stringify(b.rows.map(r=>f.api.state.lineageOpen.get('s:'+r.executionId)));
+  const control=()=>find(programOf(f,'EXPALL'),'program-expand')[0];
+  assert.equal(control().textContent,'⊞');assert.equal(control().getAttribute('role'),'button');assert.match(control().title,/every session.*every quiet-session bar/);
+  const reads=f.requests.length+f.ocRequests.length,writes=storage.writes.length;clickNode(control());
+  assert.equal(storage.writes.length,writes+1,'one bounded saved-preference write, not one per row');
+  assert.equal(find(programOf(f,'EXPALL'),'session-item').length,a.rows.length+1);
+  assert.ok(find(programOf(f,'EXPALL'),'conductor-fold').every(n=>n.getAttribute('aria-expanded')==='true'));
+  assert.ok(find(programOf(f,'EXPALL'),'quiet-fold').every(n=>n.getAttribute('aria-expanded')==='true'));
+  assert.equal(find(programOf(f,'EXPALL'),'program-head')[0].getAttribute('aria-expanded'),'true');
+  assert.equal(JSON.stringify(b.rows.map(r=>f.api.state.lineageOpen.get('s:'+r.executionId))),outside,'another program is untouched');
+  assert.equal(f.requests.length+f.ocRequests.length,reads,'launch-tree expansion reads no conversations');assert.equal(f.api.state.session,null);
+  find(programOf(f,'EXPALL'),'program-collapse')[0].onclick();
+  assert.equal(find(programOf(f,'EXPALL'),'session-item').length,0);find(programOf(f,'EXPALL'),'program-head')[0].onclick();
+  assert.equal(find(programOf(f,'EXPALL'),'session-item').length,1,'⊟ still resets inner choices and quiet bars');
+});
+test('expand-all: more than a thousand foldable sessions still all open; the existing saved-preference bound does not truncate the click',async()=>{
+  const count=1025,core='EXPBIG',storage=memoryStorage(),cs=Array.from({length:count},(_,i)=>cond(10000+i,core,i+1,quietLive));
+  const children=cs.map((c,i)=>ocRow('big'+i,{program:core,kind:'helper',parentSeat:c.executionId,title:'deep child '+i}));
+  const f=fixture(sessionsOf(...cs),{storage,opencode:()=>ocEnv(children)});await f.api.list();await f.api.ocList();
+  find(programOf(f,core),'program-head')[0].onclick();assert.equal(find(programOf(f,core),'session-item').length,0);
+  find(programOf(f,core),'program-expand')[0].onclick();
+  assert.equal(find(programOf(f,core),'session-item').length,count*2,'every row, including those after old remembered-key and DOM page sizes');
+  assert.equal(find(programOf(f,core),'program-head')[0].getAttribute('aria-expanded'),'true','even the root evicted from the bounded saved map stays open');
+  const opens=new Map(find(programOf(f,core),'session-item').map(row=>{const open=find(row,'session-open')[0];return [open.dataset.anchor,open.getAttribute('aria-expanded')];}));
+  assert.ok(cs.every(c=>opens.get('s:'+c.executionId)==='true'));
+  assert.equal(f.api.state.lineageOpen.size,1000);assert.equal(JSON.parse(storage.data.get('pane_lineage_open')).length,1000,'existing persistence protection is unchanged');
+  find(programOf(f,core),'program-collapse')[0].onclick();find(programOf(f,core),'program-head')[0].onclick();
+  find(programOf(f,core),'conductor-fold')[0].onclick();
+  assert.ok(cs.slice(0,25).every(c=>branchControl(f,c.executionId,'session-open').getAttribute('aria-expanded')==='false'),'collapse is exact beyond the remembered-key bound too');
+});
+test('expand-all: session ◉ collapses an open subtree, then shows only busy/waiting descendants; ⊞ opens only that Conductor',async()=>{
+  const core='EXPSES',a=threeBranches(core,3300);a.helpers[1].liveState={primary_turn_open:false,background_tasks:{wait:{task_type:'local_bash'}}};
+  const f=fixture(sessionsOf(...a.rows));await f.api.list();const id=a.conductors[1].executionId,other=a.conductors[0].executionId;
+  const control=cls=>branchControl(f,id,cls),outside=()=>branchControl(f,other,'session-open').getAttribute('aria-expanded');
+  const before=outside();assert.match(control('session-fold').title,/^Collapse everything beneath this session/);
+  clickNode(control('session-fold'));assert.equal(control('session-open').getAttribute('aria-expanded'),'false');assert.equal(treeOf(f,a.leads[1]),undefined);
+  assert.match(control('session-fold').title,/^Show what is running beneath this session/);
+  control('session-fold').onkeydown({key:'Enter',preventDefault(){},stopPropagation(){}});
+  assert.equal(control('session-open').getAttribute('aria-expanded'),'true');assert.ok(treeOf(f,a.helpers[1]),'waiting is shown, not just busy');assert.equal(outside(),before);
+  clickNode(control('session-expand'));assert.ok(treeOf(f,a.helpers[1]));assert.equal(outside(),before);
+  assert.equal(find(branchRow(f,id),'program-auto').length,0,'auto is program-only');
+  assert.equal(find(branchRow(f,a.helpers[1].executionId),'session-fold').length,0,'a leaf has neither new control');
+  assert.equal(find(branchRow(f,a.helpers[1].executionId),'session-expand').length,0);
+  clickNode(control('session-fold'));ownState(f,a.helpers[1]);f.api.inventory();
+  clickNode(control('session-fold'));assert.equal(control('session-open').getAttribute('aria-expanded'),'false','nothing active beneath: leave collapsed');
+  assert.equal(f.api.state.session,null);assert.equal(f.messages.length,0);
+});
+test('expand-all: both backends have subtree controls in the freestanding forest, existing icons remain separate and phone rows are unchanged',async()=>{
+  const lead=seat(3500,{kind:'seat',quick:true,title:'Claude forest lead'},quietLive),oc=ocRow('forestexp',{program:null,kind:'seat',quick:true,title:'OC forest lead'});
+  const child=seat(3501,{kind:'helper',parentSeat:oc.id,title:'Claude forest child'},{...quietLive,liveState:{primary_turn_open:true}});
+  const ocChild=ocRow('forestchild',{program:null,kind:'helper',parentSeat:lead.executionId,title:'OC forest child',busy:true});
+  for(const sidebarOnly of [false,true]){
+    const f=fixture(sessionsOf(lead,child),{sidebarOnly,opencode:()=>ocEnv([oc,ocChild])});await f.api.list();await f.api.ocList();
+    for(const id of [lead.executionId,oc.id]){
+      const row=()=>branchRow(f,id),actions=()=>row().children.find(n=>n.className==='session-actions');
+      assert.equal(find(actions(),'session-fold').length,sidebarOnly?0:1);assert.equal(find(actions(),'session-expand').length,sidebarOnly?0:1);
+      assert.equal(find(actions(),'session-copy').length,1);assert.equal(find(actions(),'session-conversation').length,sidebarOnly?0:1);
+      assert.equal(find(actions(),'session-glance-chip').length+find(actions(),'oc-glance-chip').length,1);
+      if(sidebarOnly)continue;
+      const before=branchControl(f,id===oc.id?lead.executionId:oc.id,'session-open').getAttribute('aria-expanded');
+      clickNode(find(actions(),'session-fold')[0]);assert.equal(branchControl(f,id,'session-open').getAttribute('aria-expanded'),'false');
+      clickNode(find(actions(),'session-fold')[0]);assert.equal(branchControl(f,id,'session-open').getAttribute('aria-expanded'),'true');
+      clickNode(find(actions(),'session-expand')[0]);assert.equal(branchControl(f,id,'session-open').getAttribute('aria-expanded'),'true');
+      assert.equal(branchControl(f,id===oc.id?lead.executionId:oc.id,'session-open').getAttribute('aria-expanded'),before,'the other forest root is untouched');
+      assert.equal(f.api.state.session,null);
+    }
+    if(sidebarOnly){assert.equal(f.el('sessions-cycle').textContent,'Collapse');f.el('sessions-cycle').onclick();assert.equal(f.el('sessions-cycle').textContent,'Show running');}
+  }
+});
+test('expand-all: a hovered newly quiet session stays a row after its own ⊞, without opening or folding siblings in its parent bar',async()=>{
+  const core='EXPHLD',a=threeBranches(core,3600);a.helpers[0].liveState={primary_turn_open:true};
+  const f=fixture(sessionsOf(...a.rows));await f.api.list();f.api.setSidebarHover(true);ownState(f,a.helpers[0]);f.api.inventory();
+  const parentKey='fold:s:'+a.conductors[0].executionId,before=f.api.state.lineageOpen.get(parentKey);
+  clickNode(branchControl(f,a.conductors[0].executionId,'session-expand'));f.api.setSidebarHover(false);
+  assert.ok(treeOf(f,a.conductors[0]));assert.ok(treeOf(f,a.helpers[0]),'a parent quiet bar cannot silently hide the explicitly expanded subtree');
+  assert.equal(treeOf(f,a.conductors[1]),undefined);assert.equal(treeOf(f,a.conductors[2]),undefined,'siblings remain in their closed bar');
+  assert.equal(f.api.state.lineageOpen.get(parentKey),before,'a row control never changes its containing bar');
+});
+test('expand-all: active-only routes the whole click into its existing overlay, including quiet bars, without rewriting saved folds',async()=>{
+  const core='EXPOVL',a=threeBranches(core,3700),storage=memoryStorage();a.helpers[1].liveState={primary_turn_open:true};
+  const f=fixture(sessionsOf(...a.rows),{storage});await f.api.list();sectionControl(f,'Quick programs','section-active').onclick();
+  ownState(f,a.helpers[1]);f.api.inventory();const saved=JSON.stringify([...f.api.state.lineageOpen]),writes=storage.writes.length;
+  find(programOf(f,core),'program-expand')[0].onclick();assert.equal(find(programOf(f,core),'session-item').length,a.rows.length);
+  const overlay=f.api.state.activeOnly.get('programs:quick');assert.equal(overlay.open.get('p:'+core),true);assert.equal(overlay.open.get('fold:s:'+a.conductors[0].executionId),true);
+  clickNode(branchControl(f,a.conductors[1].executionId,'session-fold'));assert.equal(overlay.open.get('s:'+a.conductors[1].executionId),false);
+  clickNode(branchControl(f,a.conductors[1].executionId,'session-expand'));assert.ok(treeOf(f,a.helpers[1]));
+  assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);assert.equal(storage.writes.length,writes);
+  sectionControl(f,'Quick programs','section-active').onclick();assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);
+  assert.equal(treeOf(f,a.conductors[1]),undefined,'an overlay-only expanded root does not leak into ordinary quiet grouping');
+});
+test('expand-all: ⊞ acknowledges pending auto closes in its scope, survives pointer leave, and the next own activity change resumes auto',async()=>{
+  const core='EXPAUT',a=threeBranches(core,3800);a.helpers[1].liveState={primary_turn_open:true};a.helpers[2].liveState={primary_turn_open:true};
+  const f=fixture(sessionsOf(...a.rows));await f.api.list();find(programOf(f,core),'program-auto')[0].onclick();
+  f.api.setSidebarHover(true);ownState(f,a.helpers[1]);ownState(f,a.helpers[2]);f.api.inventory();
+  clickNode(branchControl(f,a.conductors[1].executionId,'session-expand'));f.api.setSidebarHover(false);
+  assert.ok(treeOf(f,a.helpers[1]),'the deliberate open supersedes an old deferred auto close');assert.equal(treeOf(f,a.helpers[2]),undefined,'the unrelated deferred close still applies');
+  f.api.inventory();assert.ok(treeOf(f,a.helpers[1]),'unchanged quiet activity leaves the explicit open intact');
+  ownState(f,a.helpers[1],true);f.api.inventory();ownState(f,a.helpers[1]);f.api.inventory();
+  assert.equal(f.api.state.foldOpen.get('s:'+a.conductors[1].executionId),false,'later own activity changes use the same fold keys');
+  assert.equal(find(programOf(f,core),'program-head')[0].getAttribute('aria-expanded'),'false');
+});
+test('expand-all: program ⊞ exhausts native subagent pages, including a watched list previously left on a later page',async()=>{
+  const core='EXPNAT',c=cond(3900,core,1,{...quietLive,capabilities:{subagents:true},liveState:{primary_turn_open:true}});
+  const kids=[1,2,3].map(n=>({...host,source:'native',role:'subagent',sessionRef:'all-native-'+n,parentUuid:c.uuid,agentId:'a'+n,title:'native child '+n,scopes:[{label:'agent:a'+n,scopeRef:'scope'+n}]}));
+  const f=fixture(url=>{
+    if(url.startsWith('/api/claude/subagents')){const n=Number(new URLSearchParams(url.split('?')[1]).get('cursor') || 0);return env({sessions:[kids[n]],hasMore:n<2,...(n<2?{nextCursor:String(n+1)}:{})});}
+    return sessionsOf(c)(url);
+  });
+  await f.api.list();f.api.state.childParent=c;f.api.state.childLoaded=true;f.api.state.childPaged=true;f.api.state.children=[kids[1]];f.api.state.childNext='2';f.api.inventory();
+  find(programOf(f,core),'program-expand')[0].onclick();f.api.detailFlush();await f.flush();await f.flush();
+  const cached=f.api.state.childCache.get(c.sessionRef);assert.equal(cached.all,true);assert.equal(cached.more,false);assert.equal(cached.rows.length,3);
+  assert.deepEqual(find(programOf(f,core),'child-title').map(n=>n.textContent),kids.map(k=>k.title),'the full list wins over the watched later page, with no duplicates');
+  assert.ok(f.requests.some(([u])=>u.endsWith('cursor=2')),'the last page was actually read');
+  assert.ok(f.requests.every(([,o])=>!o.method || o.method==='GET'));assert.equal(f.api.state.session,null);
+});
+test('expand-all: a native-only parent gets desktop ◉/⊞, and a quiet list stays collapsed on ◉',async()=>{
+  const parent=seat(3990,{}, {...quietLive,lineage:undefined,title:'native-only parent',capabilities:{subagents:true}}),kid={...host,source:'native',role:'subagent',sessionRef:'only-native',parentUuid:parent.uuid,agentId:'a1',title:'only child'};
+  const f=fixture(sessionsOf(parent));await f.api.list();f.api.state.childCache.set(parent.sessionRef,{rows:[kid]});f.api.inventory();
+  const row=()=>sidebarItems(f).find(n=>find(n,'name-text')[0]?.textContent==='native-only parent'),control=cls=>find(row(),cls)[0];
+  assert.match(control('session-fold').title,/^Show what is running/);control('session-fold').onclick();assert.equal(find(row(),'child-list').length,0);
+  control('session-expand').onclick();assert.equal(find(row(),'child-list').length,1);assert.match(control('session-fold').title,/^Collapse everything/);
+  control('session-fold').onclick();assert.equal(find(row(),'child-list').length,0);assert.equal(f.api.state.session,null);
 });

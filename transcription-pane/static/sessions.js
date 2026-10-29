@@ -60,7 +60,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: desktop rows fold children while separate conversation icons browse and validate Manager targets; phone taps stay unchanged. Separate visual showcase pins add Pinned and Pinned only without changing stars or cards; Manager-family/Running now/Favorites/home placement, glances, last-good rows and damaged-row notices stay independent.,
+  //   comment=Shared viewer/sidebar owner: program ⊞ and desktop session ◉/⊞ use the same scoped fold router, including quiet bars and native lists; explicit whole-subtree choices are uncapped in-page while saved preferences stay bounded. Conversation icons, Manager validation, phone taps/two-tap folds, visual pins, placement and independent detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -85,13 +85,13 @@
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
-      oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocGeneration:0, ocAbort:null, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
+      oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocGeneration:0, ocAbort:null, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN), foldOpen:new Map(), nativeAll:new Set(),
       ocActivity:null, ocActivityBusy:false, ocActivityNextPoll:0, ocActivityAgain:false,
       ocManagerBusy:false, ocManagerNextPoll:0,
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
       detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0,
       focus:null, focusBusy:false, focusNextPoll:0,
-      tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false, auto:new Set(storedList(PROGRAM_AUTO)), autoSeen:new Map(),
+      tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false, foldRoots:new Map(), auto:new Set(storedList(PROGRAM_AUTO)), autoSeen:new Map(),
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:sidebarOnly && storedOpen(PINNED_OPEN), pinnedFold:null,
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
@@ -1273,16 +1273,21 @@
     //   id=opc-pane@peekChildren,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Discover a visible capable row's native children once through the optional-detail queue (or refresh on deliberate expansion), so a capability alone never draws an empty expander. Parent-scoped summaries only, never a poll or target; errors keep the known children.,
+    //   comment=Discover a visible capable row's native children through the optional-detail queue (or refresh on deliberate expansion), so a capability alone never draws an empty expander. Explicit ⊞ follows every discovery page into one full list; ordinary discovery still reads one page. Parent-scoped summaries only, never a poll or target; errors keep known children.,
     // ]
-    async function peekChildren(row) {
+    async function peekChildren(row,all=state.nativeAll.has(row.sessionRef)) {
       if(archived(row))return; // its archived children are already on its page, nested under it by parentUuid
-      const key=row.sessionRef,prior=state.childCache.get(key);state.childCache.set(key,{rows:prior?.rows || [],loading:true});inventory();
+      const key=row.sessionRef,prior=state.childCache.get(key);state.childCache.set(key,{...prior,rows:prior?.rows || [],loading:true});inventory();
       try {
-        const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:key}));envelope(data);
-        if(!Array.isArray(data.sessions) || data.sessions.some(r=>!ref(r.sessionRef)||!r.parentUuid||r.role!=='subagent'||!Array.isArray(r.scopes)))throw new Error('invalid subagent inventory schema');
-        state.childCache.set(key,{rows:data.sessions,more:!!data.hasMore});
-      } catch(e) {state.childCache.set(key,{rows:prior?.rows || [],error:e.message});}
+        const rows=[],seen=new Set();let cursor=null,data;
+        do {
+          data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:key,...(cursor?{cursor}:{})}));envelope(data);
+          if(!Array.isArray(data.sessions) || data.sessions.some(r=>!ref(r.sessionRef)||!r.parentUuid||r.role!=='subagent'||!Array.isArray(r.scopes)) ||
+            all && data.hasMore && (!ref(data.nextCursor) || seen.has(data.nextCursor)))throw new Error('invalid subagent inventory schema');
+          rows.push(...data.sessions);cursor=all && data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
+        } while(cursor);
+        state.childCache.set(key,{rows,more:!!data.hasMore,all});
+      } catch(e) {state.childCache.set(key,{...prior,rows:prior?.rows || [],error:e.message});}
       inventory();
     }
     // ------------------------------------------------------------- program tree (lineage)
@@ -1647,9 +1652,14 @@
       setTimeout(()=>target.classList.remove('reveal-flash'),2600);
       return true;
     }
-    function lineageOpen(key,fallback) { return state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
-    function setLineageOpen(key,open) {
-      for(const k of typeof key==='string'?[key]:key){state.lineageOpen.delete(k);state.lineageOpen.set(k,!!(typeof open==='function'?open(k):open));}
+    function lineageOpen(key,fallback) { return state.foldOpen.has(key)?state.foldOpen.get(key):state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
+    function setLineageOpen(key,open,whole=false) {
+      for(const k of typeof key==='string'?[key]:key){const value=!!(typeof open==='function'?open(k):open);
+        state.lineageOpen.delete(k);state.lineageOpen.set(k,value);
+        if(!value)state.foldRoots.delete(k);
+        // The existing remembered-preference bound must not truncate an explicit whole-subtree click.
+        // Later row/global/auto writes still replace that key through this same owner.
+        if(whole || state.foldOpen.has(k))state.foldOpen.set(k,value);}
       while(state.lineageOpen.size>LINEAGE_OPEN_MAX)state.lineageOpen.delete(state.lineageOpen.keys().next().value);
       try{doc.defaultView?.localStorage?.setItem(LINEAGE_OPEN,JSON.stringify([...state.lineageOpen]));}catch(_){/* display preference only */}
     }
@@ -1674,21 +1684,21 @@
     //   id=opc-pane@viewOpen,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole program-tree open-state router: active-only sections use their page-only overlay, otherwise the existing bounded expander store; paired setViewOpen batches a toggle into one stored write.,
+    //   comment=The sole program-tree open-state router: active-only sections use their page-only overlay, otherwise the bounded remembered store plus exact in-page whole-subtree choices (no expansion cap). Paired setViewOpen batches a toggle into one stored write; later row/global/auto writes replace the same keys.,
     // ]
     function viewOpen(key,fallback,entry) {
       const overlay=activeOverlay(entry);return overlay?(overlay.open.has(key)?overlay.open.get(key):minimalOpen(key)):lineageOpen(key,fallback);
     }
-    function setViewOpen(key,open,entry) {
+    function setViewOpen(key,open,entry,whole=false) {
       const overlay=activeOverlay(entry);
-      if(!overlay){setLineageOpen(key,open);return;}
-      for(const k of typeof key==='string'?[key]:key)overlay.open.set(k,!!(typeof open==='function'?open(k):open));
+      if(!overlay){setLineageOpen(key,open,whole);return;}
+      for(const k of typeof key==='string'?[key]:key){const value=!!(typeof open==='function'?open(k):open);overlay.open.set(k,value);if(!value)state.foldRoots.delete(k);}
     }
     // @beacon[
     //   id=opc-pane@quietRuns,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One tree level's quiet runs (a program's first level or the sessions any session started): two or more consecutive children that are neither busy nor waiting, hold nothing busy or waiting at any depth and are not selected fold into one bar keyed fold:‹first member›. Numbered Conductors run only with Conductors and only within one block of 25 by number (-001 – -025, -026 – -050 …), every other session only with the others. Fresh every render; under the pointer a shown row or an open bar is held.,
+    //   comment=One tree level's quiet runs: consecutive quiet unselected children fold into bars keyed by their first member, Conductors in numbered blocks of 25 and other sessions together. Fresh every render; hovered shown rows/open bars are held. A session explicitly expanded with ⊞ stays a row rather than being swallowed into a parent's quiet bar; a scoped fold or its next auto activity transition releases it.,
     // ]
     // A tree node holding the conversation on screen (or its selected native child, or a reveal) at any depth: never folded
     // into a quiet run, and never closed by auto (autoFold).
@@ -1705,7 +1715,7 @@
       const runs=[];let run=[],expanded=false;
       const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run,conductors:numbered(run[0])});run=[];expanded=false;};
       for(const it of list) {
-        if(activityOf(it.key).any || holdsSelection(it)){flush();continue;}
+        if(activityOf(it.key).any || holdsSelection(it) || state.foldRoots.has(it.key) && state.foldRoots.get(it.key)===activeOverlay(entry) && viewOpen(it.key,true,entry)){flush();continue;}
         if(run.length && (numbered(run[0])!==numbered(it) || numbered(it) && block(run[0])!==block(it)))flush();
         const opensRibbon=state.sidebarHover && viewOpen('fold:'+it.key,false,entry);
         // A newly quiet predecessor must not swallow an already open ribbon into a
@@ -1718,8 +1728,42 @@
       flush();return runs;
     }
     function programKeys(p,runs) { return [p.key,...p.members.filter(it=>it.children.length).map(it=>it.key),...runs.map(run=>run.key)]; }
-    // A program's fold controls reach every expander in it: programKeys, plus each run bar open at any depth (keyed by its first member).
-    function foldKeys(p,runs,entry) { const keys=programKeys(p,runs),seen=new Set(keys);return [...keys,...p.members.map(it=>'fold:'+it.key).filter(key=>!seen.has(key) && viewOpen(key,false,entry))]; }
+    // A scope's fold controls reach every expander and open run bar; whole includes every possible run key,
+    // even beneath a closed row or held under the pointer, so ⊞ cannot miss a bar on the next draw.
+    function foldKeys(p,runs,entry,whole=false) { const keys=programKeys(p,runs);return [...new Set([...keys,...p.members.filter(it=>it.key!==p.key).map(it=>'fold:'+it.key).filter(key=>whole || viewOpen(key,false,entry))])]; }
+    // @beacon[
+    //   id=opc-pane@foldSubtree,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One explicit fold action for a program or one session's subtree: close/minimal/expand-all through setViewOpen, releasing held quiet rows and reaching run bars at every depth. ⊞ opens native lists and exhausts their discovery pages via the existing detail queue; exact in-page choices have no size cap. An explicit open acknowledges pending auto changes only in this scope and its visible ancestors, then later activity transitions resume the existing auto rule.,
+    // ]
+    function foldSubtree(root,entry,open) {
+      const members=root.members || subtree(root),all=open===true,scope={key:root.key,members},top=root.top || root.children;
+      for(const it of members){if(root.members || it!==root)state.unfolded.delete(it.key);state.foldRoots.delete(it.key);if(it.backend==='claude'){
+        const key=it.row.sessionRef;
+        if(all){state.expanded.add(key);state.collapsed.delete(key);state.nativeAll.add(key);
+          const cached=state.childCache.get(key);if(cached?.error)state.childCache.set(key,{...cached,error:null});}
+        else{state.expanded.delete(key);state.collapsed.add(key);state.nativeAll.delete(key);}
+      }}
+      setViewOpen(foldKeys(scope,quietRuns(top,entry),entry,true),open,entry,true);
+      if(all && !root.members)state.foldRoots.set(root.key,activeOverlay(entry));
+      // Auto may have deferred a close while hovered/selected. This deliberate open supersedes that
+      // old transition, not just its saved fold bit; unrelated branches keep their pending changes.
+      if(all){const home=root.members?root:root.home,seen=state.autoSeen.get(home.key);
+        if(seen){seen.set(home.key,minimalOpen(home.key));
+          for(const it of members){seen.set(it.key,activityOf(it.key).any);if(it.children.length)seen.set('under:'+it.key,minimalOpen(it.key));}
+          for(let at=root.parent;at;at=at.parent)seen.set('under:'+at.key,minimalOpen(at.key));}}
+      inventory(true);
+    }
+    // Desktop row actions only: the phone keeps its existing touch-sized rail and two-tap control.
+    function sessionFoldControls(actions,open,fold,expand) {
+      if(sidebarOnly)return;
+      const toggle=element('span','◉','session-fold');toggle.title=open?'Collapse everything beneath this session':
+        'Show what is running beneath this session: open only what shows every busy or waiting session (leave it collapsed if none)';
+      toggle.setAttribute('aria-label',toggle.title);toggle.setAttribute('aria-expanded',String(open));pressable(toggle,fold);
+      const all=element('span','⊞','session-expand');all.title='Expand everything beneath this session, including every quiet-session bar';
+      all.setAttribute('aria-label',all.title);pressable(all,expand);actions.append(toggle,all);
+    }
     // The list's ⊞ (open) opens programs/tree nodes/current folds only, never sections. Closed, it
     // shuts every program and known home section but keeps Running now open (⊟ is now foldTree's two-state toggle).
     // Active-only entries keep expander writes in their overlay; its filter is untouched.
@@ -1783,7 +1827,7 @@
     //   id=opc-pane@autoFold,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A program's auto toggle (state.auto, remembered in this browser), run on every drawn render: it acts only on activity transitions since its last look, never on what was opened or closed by hand. Busy or waiting work appearing beneath an expander (the program, a session) opens it; the last of it going quiet closes it; a session gone quiet closes the run bar it now folds into. Closes wait while the pointer is over the sidebar or the expander holds the conversation on screen (retried on later renders); half-known evidence (a loading list, stale OpenCode or failed host activity in that program) is no transition.,
+    //   comment=A program's remembered auto toggle acts only on activity transitions: new busy/waiting work opens its path, the last going quiet closes it and refolds its run. Explicit ⊞ choices (including a session kept out of its parent's bar) stand until their own next transition. Closes still wait under the pointer or over the selected conversation; loading/stale/failed activity is no transition.,
     // ]
     function autoFold(tree) {
       for(const key of [...state.autoSeen.keys()])if(!state.auto.has(key))state.autoSeen.delete(key);
@@ -1796,6 +1840,7 @@
         const was=state.autoSeen.get(p.key);state.autoSeen.set(p.key,seen);
         if(!was)continue; // the first look (auto just turned on, or a page load): a baseline, no action
         const opens=[],shuts=[],retry=key=>seen.set(key,was.get(key)),turned=key=>was.has(key) && was.get(key)!==seen.get(key);
+        for(const it of p.members)if(turned(it.key) || turned('under:'+it.key))state.foldRoots.delete(it.key);
         const follow=(key,watched,holds)=>{
           if(!turned(watched))return;
           if(seen.get(watched))opens.push(key);else if(state.sidebarHover || holds())retry(watched);else shuts.push(key);
@@ -2395,7 +2440,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode desktop row toggles its immediate children; its conversation icon alone opens the viewer and validates Manager Send selection. Freestanding roots add the independent visual 📌 beside ★; tree rows show yellow ▸ children/descendants. Copy, glance and phone tree/glance/Read behavior stay separate.,
+    //   comment=OpenCode desktop row toggles immediate children; rows with a subtree add scoped ◉ (collapse/minimal running) and ⊞ (expand everything) after their existing action icons, beside the yellow children/descendants count. Conversation/validated Manager selection, copy, glance, top-level 📌 and phone tree/glance/Read behavior stay separate.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -2460,7 +2505,7 @@
         actions.append(conversationChip(()=>{showPane('conversation');void openOpenCode(r);},selected,roleName==='manager'));
         item.append(button);
       }
-      actions.append(glanceChip());item.append(actions);
+      actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);item.append(actions);
       const links=waitLinks(waits);if(links)item.append(links);
       const star=starButton('session:opencode:'+r.id);if(star)line.append(star);
       if(!crumb && it.home.forest && !it.parent)line.append(showcaseButton('session:opencode:'+r.id));
@@ -2551,7 +2596,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with sticky Manager family then Pinned/Running now/Favorites/homes. Visual pins draw once in unpaged Pinned with stubs elsewhere; Pinned only hides every other section and family without changing saved folds. Top-level headings/rows add 📌 beside ★; cards, tree folds, anchors and separate conversation/glance/detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees with sticky Manager family then Pinned/Running now/Favorites/homes and one drawing per entry. Program heads add uncapped ⊞; desktop Claude/OpenCode parents add subtree ◉/⊞ in their action rail, using foldSubtree and the existing viewOpen/active-only routes. Explicit native expansion displays every discovery page; phone row taps/two-tap folds, pins/cards, anchors and separate conversation/glance/detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2663,8 +2708,8 @@
       // tap: {open,toggle} of the launch tree under this row, shared by desktop clicks and phone taps.
       function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest,tap=null,under=null}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
-        const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key);
-        const nativeKids=isWatched && state.childLoaded?state.children:[...(cached?.rows || []),...kids];
+        const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key),wantAll=state.nativeAll.has(key),allNative=wantAll && cached?.all;
+        const nativeKids=allNative?[...cached.rows,...kids,...(isWatched?state.children:[])]:isWatched && state.childLoaded?state.children:[...(cached?.rows || []),...kids];
         const canExpand=role(row)!=='subagent' && nativeKids.length>0;
         const expanded=!!canExpand && (!sidebarOnly && tap?tap.open:isWatched?!state.collapsed.has(key):state.expanded.has(key));
         item.classList.toggle('selected',isSelected(row));item.classList.toggle('live',writable(row));item.classList.toggle('active',entry.own==='busy');
@@ -2714,7 +2759,8 @@
         const treeRow=!!(node || crumb) && typeof row.executionId==='string',tele=treeRow?teleSpan(row.executionId,entry.own!=='quiet'):null;
         if(treeRow)teleWant(row.executionId,open);
         if(row.source==='host' && CLAUDE_UUID.test(row.uuid || ''))detailWant('turn:'+row.uuid,open,entry.any,row.turnFacts?.lastAt || row.createdAt,()=>claudeTurns(row));
-        if(!isWatched && row.capabilities?.subagents===true && role(row)!=='subagent' && !cached && !kids.length)
+        if(role(row)!=='subagent' && (wantAll && !allNative && !cached?.loading && !cached?.error && (canExpand || row.capabilities?.subagents===true) ||
+          !wantAll && !isWatched && row.capabilities?.subagents===true && !cached && !kids.length))
           detailWant('children:'+identityOf(row),open,entry.any,row.createdAt,()=>peekChildren(row));
         open.append(meta);
         if(tele)open.append(tele);
@@ -2749,6 +2795,16 @@
           chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(glancing));pressable(chip,()=>void toggleGlance(glanceId,row.cwd || null));
           item.classList.add('has-glance-chip');actions.append(chip);
         }
+        if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
+        else if(canExpand) {
+          const foldNative=all=>{
+            const show=all || !expanded && entry.agents>0;
+            if(show){state.expanded.add(key);state.collapsed.delete(key);}else{state.expanded.delete(key);state.collapsed.add(key);}
+            if(all){state.nativeAll.add(key);if(cached?.error)state.childCache.set(key,{...cached,error:null});}else state.nativeAll.delete(key);
+            inventory(true);
+          };
+          sessionFoldControls(actions,expanded,()=>foldNative(false),()=>foldNative(true));
+        }
         if(actions.children.length)item.append(actions);
         if(glancing) {
           const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:readable(row)?claudeOpen(row,displayName(row)):null,halt:halted?.line || null});
@@ -2774,7 +2830,7 @@
             toggle.setAttribute('aria-expanded',String(expanded));if(known)toggle.title+=' ('+known+')';
             pressable(toggle,toggleNative);item.append(toggle);
           }
-          if(expanded && isWatched && state.childLoaded && block){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
+          if(expanded && isWatched && state.childLoaded && block && !allNative){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
           else if(expanded) {
             const box=element('div',undefined,'session-children'),list=element('div',undefined,'child-list'),seen=new Set();
             for(const child of nativeKids)if(!seen.has(child.sessionRef)){seen.add(child.sessionRef);list.append(childButton(child,row));}
@@ -2792,7 +2848,8 @@
       function treeNode(it,entry) {
         const box=element('div',undefined,'tree-node'),kids=it.children,open=kids.length?viewOpen(it.key,true,entry):false;
         unfolded.add(it.key); // drawn: held under the pointer (quietRuns)
-        const tap=kids.length?{open,toggle:()=>{setViewOpen(it.key,!open,entry);inventory();}}:null;
+        const tap=kids.length?{open,toggle:()=>{setViewOpen(it.key,!open,entry);inventory();},
+          fold:()=>foldSubtree(it,entry,open?false:minimalOpen),expand:()=>foldSubtree(it,entry,true)}:null;
         if(kids.length) {
           state.treeDefaults.set(it.key,true);
           if(sidebarOnly) {
@@ -2833,17 +2890,16 @@
         if(facts.nameFade!==null){name.classList.add('program-name-age');name.setAttribute('style','--program-name-fade:'+facts.nameFade*100+'%');}
         title.append(name);
         const badge=rollupBadge(activityOf(p.key),{treeHidden:!open,agentsHidden:false});if(badge)title.append(badge);
-        // Two controls, each fresh on every click and neither an "open everything": ◉ closes everything in the program, then
-        // opens the least that shows every busy or waiting session; ⊟ closes the program and everything beneath it.
-        const foldTo=open=>{
-          for(const it of p.members){state.unfolded.delete(it.key);if(it.backend==='claude')state.expanded.delete(it.row.sessionRef);}
-          setViewOpen(foldKeys(p,runs,entry),open,entry);inventory();
-        };
+        // The same scoped owner as the session controls: ◉ is always minimal, ⊟ closes everything,
+        // and ⊞ explicitly opens every descendant and quiet bar. Auto remains program-only.
+        const foldTo=open=>foldSubtree(p,entry,open);
         const fold=element('span','◉','program-fold');fold.title='Show what is running: close everything in this program, then open only what shows each busy or waiting session';
         pressable(fold,()=>foldTo(minimalOpen));
         const shut=element('span','⊟','program-collapse');shut.title='Collapse everything: close this program and everything beneath it (opening it again shows only its first level)';
         pressable(shut,()=>foldTo(false));
-        // A third control, a toggle remembered in this browser: auto keeps the program folded to what is running (autoFold).
+        const expand=element('span','⊞','program-expand');expand.title='Expand everything: open this program, every session beneath it and every quiet-session bar';
+        expand.setAttribute('aria-label',expand.title);pressable(expand,()=>foldTo(true));
+        // A toggle remembered in this browser: auto keeps the program folded to what is running (autoFold).
         // Turning it on is one ◉; from then on only activity changes move anything.
         const autoOn=state.auto.has(p.key),auto=element('span','auto','program-auto');auto.setAttribute('aria-pressed',String(autoOn));
         auto.title=(autoOn?'Auto is on':'Auto (off)')+': keep this program folded to what is running by itself. As work comes and goes, the path to new busy or waiting work opens, '+
@@ -2854,7 +2910,7 @@
           const kept=[...state.auto].slice(-PROGRAM_AUTO_MAX);state.auto=new Set(kept);storeList(PROGRAM_AUTO,kept);
           if(autoOn)inventory();else foldTo(minimalOpen);
         });
-        title.append(fold,shut,auto);
+        title.append(fold,shut,expand,auto);
         const star=starButton('program:'+p.core,true);if(star)title.append(star);
         title.append(showcaseButton('program:'+p.core));
         if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));

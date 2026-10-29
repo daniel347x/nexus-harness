@@ -58,6 +58,10 @@
       check(label+': changing filter preserves folds',JSON.stringify([...api.state.lineageOpen])===before);
       group().querySelector('.program-head').click();await sleep(10);
       check(label+': demo can be clicked through live in only mode',!!group().querySelector('.session-item .session-conversation, .session-item .session-read'));
+      group().querySelector('.program-expand').click();await sleep(10);
+      check(label+': pinned program ⊞ is present and opens it without changing Pinned-only placement',
+        group().querySelector('.program-head').getAttribute('aria-expanded')==='true'&&d.querySelectorAll('#sessions-list > .session-group').length===1&&select.value==='showcase');
+      if(mobile)check('phone: session action rails keep their existing controls, no new tiny ◉/⊞',!d.querySelector('.session-fold,.session-expand')&&d.getElementById('sessions-cycle').textContent==='Collapse');
       choose('conductor');check(label+': other role views return their flattened list',!group()&&d.querySelectorAll('.session-crumb').length===2);
       choose('all');check(label+': All restores Manager family, running and home sections',!d.getElementById('sessions-pinned').hidden&&!!d.querySelector('[data-group="programs:running"]')&&!!d.querySelector('[data-group="programs:full"]'));
       pin('program:DEMO01').click();await sleep(30);choose('showcase');
