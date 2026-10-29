@@ -116,7 +116,7 @@ def test_sync_is_uncapped_but_bounded_in_one_throwaway_process(env, monkeypatch)
         return SimpleNamespace(stdout='[]')
     monkeypatch.setattr(cli.subprocess, 'run', child)
     assert asyncio.run(cli.sync_bounded(cores)) == []
-    assert len(calls) == 1 and calls[0][1]['timeout'] == cli.SYNC_SECONDS
+    assert len(calls) == 1 and calls[0][1]['timeout'] == cli.SYNC_SECONDS + len(cores)
     def timeout(*a, **k): raise cli.subprocess.TimeoutExpired('sync', 15)
     monkeypatch.setattr(cli.subprocess, 'run', timeout)
     assert 'last usable local copies retained' in asyncio.run(cli.sync_bounded(cores))[0]

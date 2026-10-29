@@ -20,7 +20,7 @@ import oc_seal_ledger
 
 
 PANE = 'http://127.0.0.1:9911'
-SYNC_SECONDS = 15.0
+SYNC_SECONDS = 15.0  # setup/cleanup allowance; add one second per requested card, no count cap
 
 
 def pane_cards():
@@ -52,11 +52,14 @@ async def sync_bounded(cores):
     # not a live agent; MCP cleanup can outlive asyncio cancellation.
     code = ('import asyncio,json,sys; from oc_starred import sync_cards; '
             'print(json.dumps(asyncio.run(sync_cards(json.loads(sys.argv[1])))))')
+    budget = SYNC_SECONDS + len(cores)
     try:
         child = await asyncio.to_thread(subprocess.run, [sys.executable, '-c', code, json.dumps(cores)],
                                         cwd=str(Path(__file__).resolve().parent), capture_output=True,
-                                        text=True, encoding='utf-8', timeout=SYNC_SECONDS, check=True)
+                                        text=True, encoding='utf-8', timeout=budget, check=True)
         return json.loads(child.stdout)
+    except subprocess.TimeoutExpired:
+        return [f'card sync exceeded {budget:g}s; last usable local copies retained']
     except Exception as error:
         return [f'card sync unavailable/deadline exceeded; last usable local copies retained: {error}']
 
