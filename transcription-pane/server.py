@@ -144,7 +144,6 @@ _send_lock = threading.Lock()  # serialize pane sends, never block incoming watc
 _observation = (0, None, 0)
 FRESH_SECONDS = 45
 CODENOMAD_ORIGINS = ("http://127.0.0.1:9899", "http://localhost:9899")
-PANE_ORIGINS = ("http://127.0.0.1:9911", "http://localhost:9911")
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
@@ -1719,7 +1718,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel serves conversation viewers and snapshots plus guarded NEXUS glimpse reads, exact shared renderer files, local View images, the one ★ pin/Keep store and its independent visual-only 📌 showcase store, local program-card groups with bounded single-card healing and Clear/Undo, and shared View recent roots; observation remains separate from inspector and Send/control.,
+#   comment=Pane HTTP funnel shares the loopback/configured Serve origin decision across the desktop OpenCode proxy, Send and inspector plus conversation viewers, NEXUS View and local stores; CodeNomad watcher origins stay local and service authentication stays server-side.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -1788,6 +1787,12 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError, RecursionError) as e:
             raise ToolError(400, "invalid JSON body") from e
 
+    # @beacon[
+    #   id=opc-pane@Handler._tool_route,
+    #   slice_labels=opc-pane,opc-codenomad-tools,
+    #   kind=ast,
+    #   comment=Inspector mailbox/read/clear use the shared loopback or configured Serve origin gate for every backend; the CodeNomad text/plain selection POST keeps its exact local-origin CORS ACK.,
+    # ]
     def _tool_route(self, path, query):
         origin = self.headers.get("Origin")
         cors = False
@@ -1803,10 +1808,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ToolError(400, "selection origin does not match request origin")
                 _tools.accept(d)
                 return self._json(200, {"ok": True}, cors=cors)
-            if (_tools.snapshot().get("selection") or {}).get("backend") == "claude":
-                self._claude_origin()
-            elif origin not in (None, *PANE_ORIGINS) or self.headers.get("Sec-Fetch-Site") == "cross-site":
-                raise ToolError(403, "pane-only inspector route")
+            self._claude_origin()
             if path == "/api/tool-selection" and self.command == "GET":
                 if query:
                     raise ToolError(400, "unexpected selection query")
@@ -2860,16 +2862,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             self._json(502, {"error": f"OpenCode unreachable: {e}"})
 
-    def _loopback_same_origin(self):
-        """One loopback Host (127.0.0.1/localhost on our port), Origin absent or that same origin, no cross-site fetch."""
-        host = self.headers.get("Host")
-        port = self.server.server_address[1]
-        return (host in (f"127.0.0.1:{port}", f"localhost:{port}") and
-                len(self.headers.get_all("Host", [])) == 1 and
-                self.headers.get("Origin") in (None, "http://" + host) and
-                len(self.headers.get_all("Origin", [])) <= 1 and
-                self.headers.get("Sec-Fetch-Site") in (None, "same-origin", "none"))
-
     # ---- routes
     def _route(self):
         path = urlsplit(self.path).path
@@ -3353,6 +3345,12 @@ class Handler(BaseHTTPRequestHandler):
             lists.append(row)
         return self._glimpse_json(200, {"schemaVersion": 1, "lists": lists})
 
+    # @beacon[
+    #   id=opc-pane@Handler._dispatch,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Desktop HTTP dispatch sends /oc/* and JSON /api/send through the existing _claude_origin policy before upstream access; specialized routes keep their own funnels and the CodeNomad watcher remains local.,
+    # ]
     def _dispatch(self):
         parsed = urlsplit(self.path)
         if parsed.path.startswith("/api/glimpse/"):
@@ -3402,7 +3400,11 @@ class Handler(BaseHTTPRequestHandler):
             # grant and no arbitrary browser-control/model mutation endpoint.
             if self.command != "POST":
                 return self._json(405, {"error": "method not allowed"})
-            if self.headers.get("Origin") not in (None, "http://127.0.0.1:9911", "http://localhost:9911") or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
+            try:
+                self._claude_origin()
+            except ReaderError as e:
+                return self._json(e.code, {"error": str(e)})
+            if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
                 return self._json(403, {"error": "pane JSON Send only"})
             try:
                 return self._json(200, send_prompt(json.loads(self._body())))
@@ -3411,10 +3413,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json(502, {"error": f"Send failed: {e}"})
         if self.path.startswith("/oc/"):
-            # The desktop pane's own OpenCode proxy: loopback same-origin only, so
-            # Tailscale Serve (or any non-loopback Host) never reaches OpenCode here.
-            if not self._loopback_same_origin():
-                return self._json(403, {"error": "OpenCode proxy is loopback same-origin only"})
+            # The desktop proxy shares /m's existing loopback/opt-in Serve policy.
+            try:
+                self._claude_origin()
+            except ReaderError as e:
+                return self._json(e.code, {"error": str(e)})
             return self._proxy()
         if self.path.startswith("/api/active-session"):
             if self.command == "POST":

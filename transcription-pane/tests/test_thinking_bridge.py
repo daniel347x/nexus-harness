@@ -1,8 +1,10 @@
 """Offline model/prompt mocks only: never connects to the live OpenCode service."""
 import copy
+from email.message import Message
 import importlib.util
 import json
 import pathlib
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -242,7 +244,11 @@ class ThinkingBridgeTests(unittest.TestCase):
         handler = object.__new__(server.Handler)
         handler.command = "POST"
         handler.path = path
-        handler.headers = headers
+        handler.server = SimpleNamespace(server_address=("127.0.0.1", 9911))
+        handler.headers = Message()
+        handler.headers["Host"] = "127.0.0.1:9911"
+        for name, value in headers.items():
+            handler.headers[name] = value
         handler._body = lambda: json.dumps(body).encode("utf-8")
         handler._json = lambda code, obj, cors=False: (code, obj, cors)
         return handler

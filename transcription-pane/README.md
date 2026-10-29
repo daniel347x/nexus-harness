@@ -794,7 +794,7 @@ Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
 boundaries are visible and require Reload/reselect, never spliced offsets.
 
-Endpoints (fixed listener-port loopback/same-origin only; strict query/method
+Endpoints (fixed listener-port loopback or configured Tailscale Serve same-origin policy; strict query/method
 handling; no cross-origin OPTIONS grant; no-store):
 
 - `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`, optional `native=0` (host only),
@@ -1156,8 +1156,8 @@ A missing measured call/window stays unknown, not zero and not an assumed millio
 
 The new finite `/api/opencode/{manager,manager-models,launch-defaults,intent,launch-manager,send,
 control,receipt,context}` routes reuse `/m`'s exact origin/Tailscale-login guard. OpenCode's service
-password stays on the server. `/oc/*` stays loopback-only, and the original desktop follow/manual/
-queue/thinking bridge remains `/api/send`, unchanged. New intents and browser leases participate in
+password stays on the server. `/oc/*` and the original desktop follow/manual/queue/thinking bridge
+`/api/send` use that same origin policy; their transport and Send behavior are unchanged. New intents and browser leases participate in
 the existing pane restart quiet check.
 
 **Activation checklist (operator work, not performed by this build):**
@@ -2587,7 +2587,7 @@ shown as a selected native account's quota. Native controls work before any of t
 #### Reusable GPT route/controller contract
 
 All GPT routes use the unchanged `_claude_origin` loopback / configured HTTPS Tailscale Serve policy,
-with OpenCode service authentication kept server-side. `/oc/*` stays remote-blocked. Inputs are
+with OpenCode service authentication kept server-side. `/oc/*` uses that same policy. Inputs are
 fixed IDs, never provider/URL/argv/path overrides:
 
 - `GET /api/chatgpt/accounts` (no query): `{schemaVersion:1, backend:"chatgpt-accounts", available,
@@ -2627,10 +2627,10 @@ acceptance still needs the real second login/mapping if desired, desktop and phy
 viewing, A → B → A actual active-ID checks and a short new call per login. Offline fixtures do not prove
 real credentials, quota binding, billing or physical-phone behavior.
 
-### Remote Claude access through Tailscale Serve (optional; OFF by default)
+### Remote Manager App access through Tailscale Serve (optional; OFF by default)
 
-The pane still binds only to `127.0.0.1:9911`. To reach its guarded Claude APIs, `/sessions`
-viewer and [phone Manager page `/m`](#phone-manager-page-m) from your own phone, use
+The pane still binds only to `127.0.0.1:9911`. To reach the full desktop Manager App at `/`, its
+OpenCode and Claude APIs, `/sessions` viewer and [phone Manager page `/m`](#phone-manager-page-m) from another computer or your phone, use
 **HTTPS Tailscale Serve, not Funnel**. This is a server access setting, not a login page. Loopback clients work exactly as
 before, without a Tailscale identity. Nothing installs Tailscale or restarts services automatically.
 
@@ -2674,8 +2674,8 @@ before, without a Tailscale identity. Nothing installs Tailscale or restarts ser
    It waits for the quiet conditions described above; from a Manager's own turn, run it in
    the background so it can proceed after that turn ends. No Claude host or OpenCode restart.
    The policy is read once at server startup: editing the file alone does not change the
-    running server. Reload pages for changed browser code. This supplies access for `/m`;
-    it does not make the PC's OpenCode or tool-preview paths remote-capable.
+     running server. Reload pages for changed browser code. Open the configured HTTPS origin's
+     `/` for the desktop app, or `/m` for the phone page.
 
 On the configured remote authority only, every guarded request needs exactly one
 `Tailscale-User-Login` equal to the configured login. Serve strips client-supplied identity
@@ -2701,12 +2701,14 @@ tailscale serve --bg http://127.0.0.1:9911 off
 tailscale serve status
 ```
 
-**The `/oc/*` OpenCode proxy is loopback same-origin only:** it forwards to OpenCode with the
-server-side Basic auth only for a single `127.0.0.1`/`localhost` Host on the pane's port, an
-absent or matching Origin, and no cross-site fetch (and grants no preflight). A Serve request
-carries the tailnet Host, so it is refused with 403 and never reaches OpenCode, whether or not
-`pane-remote.json` is ON. Generic static files keep their existing policy; the remote switch is
-not an all-path firewall, and stopping the Serve mapping removes the remote mapping entirely.
+**The desktop app shares `/m`'s existing origin policy:** `/oc/*`, `/api/send` and the held-tool
+inspector accept loopback same-origin requests, or the configured HTTPS Serve authority/origin
+with exactly one matching login header, as described above. Session lists, programs, live conversations
+and Send work at the plain HTTPS origin; OpenCode Basic auth stays server-side and no preflight is
+granted. With remote access OFF, these routes refuse the tailnet Host. CodeNomad remains local:
+**Open in CodeNomad**, following its visible selection and tool-selection POSTs from its watcher need
+the PC's CodeNomad page; they are not meeting-computer features. Generic static files keep their
+existing policy; the remote switch is not an all-path firewall, and stopping the Serve mapping removes it entirely.
 Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
 
 ### Phone Manager page `/m`
@@ -2818,8 +2820,8 @@ as `/m`**, including the configured Serve origin (no inline fork), the shared si
 `/tool-record-text.js` and the shared reading view `/tool-reading.js` (an ordinary static file). Read-only
 **`GET /api/claude/tool-record?callRef=…&fileEpoch=…`** delegates directly to the desktop's existing
 reader snapshot method, with its same witness checks and response bounds. It does not select or
-replace the PC's held inspector, and no collapsed tool fetches a body. The existing `/oc/*` guard
-and all phone/Claude origin refusals are unchanged.
+replace the PC's held inspector, and no collapsed tool fetches a body. The `/oc/*` proxy now shares
+that origin policy; phone/Claude origin refusals are unchanged.
 
 Reading never wakes a Manager and needs no key or setup. There is no login, wizard or session expiry.
 It is not the desktop pane: no full held-tool inspector, push notifications or offline/service-worker mode.
@@ -2921,7 +2923,7 @@ its host execution, else by the transcript handle it was opened with) and its to
 and its tools through **`GET /api/opencode/tool-record?id=…&callRef=…&fileEpoch=…`**, which re-checks
 the call's session, message and unique tool slot and returns the same text and byte counts the desktop
 inspector shows, without touching the PC's held inspector. Both routes sit behind the same origin policy
-as `/m`; the `/oc/*` proxy stays loopback-only. After a pane restart the same session is found again
+as `/m` and the desktop `/oc/*` proxy. After a pane restart the same session is found again
 (a Claude session by one scan of the session list, an OpenCode session by its id). Only the Programs
 frame of the same page and origin can open a session. Not included: a session's other scopes,
 following a subagent call to its child, a Context gauge for viewed sessions, and keeping the viewed
@@ -3165,7 +3167,7 @@ its original backup fails, with the original retained on the page and a visible 
    clearing other settings. Reading and Send already work before any of this.
 
 To switch off, use **Turn guarded remote access OFF** and the exact Serve-off command above.
-The `/oc/*` proxy caveat there still applies: the Claude switch is not an all-path firewall.
+The remote switch covers the guarded APIs, not generic static files; it is not an all-path firewall.
 Live iPhone, Tailscale and paid-provider acceptance remain Dan's post-activation try.
 
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).

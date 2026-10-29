@@ -791,11 +791,11 @@ class InspectorHTTPTests(unittest.TestCase):
     def test_http_close_heartbeat_replay_and_later_click(self):
         self.select()
         self.assertEqual(self.call("/api/tool-selection/clear", "POST", {"epoch": pane._tools.epoch, "revision": 0},
-                                   PANE_ORIGIN, "application/json")[0], 409)
+                                   self.base, "application/json")[0], 409)
         self.assertEqual(self.call("/api/tool-selection/clear", "POST", {"epoch": pane._tools.epoch, "revision": 1},
-                                   PANE_ORIGIN, "text/plain")[0], 403)
+                                   self.base, "text/plain")[0], 403)
         code, obj, _ = self.call("/api/tool-selection/clear", "POST", {"epoch": pane._tools.epoch, "revision": 1},
-                                PANE_ORIGIN, "application/json")
+                                self.base, "application/json")
         self.assertEqual((code, obj["revision"], obj["selection"]), (200, 2, None))
         self.call("/api/active-session", "POST", {"sessionId": "ses_elsewhere", "title": "heartbeat"}, ORIGIN, "text/plain")
         self.assertIsNone(self.call("/api/tool-selection")[1]["selection"])
@@ -892,7 +892,7 @@ class InspectorHTTPTests(unittest.TestCase):
         worker.start()
         self.assertTrue(type(self).entered.wait(timeout=3))
         code, _, _ = self.call("/api/tool-selection/clear", "POST", {"epoch": pane._tools.epoch, "revision": 1},
-                               PANE_ORIGIN, "application/json")
+                               self.base, "application/json")
         self.assertEqual(code, 200)
         type(self).release.set()
         worker.join(timeout=3)
