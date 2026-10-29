@@ -169,6 +169,33 @@ class StatusReadingTests(SwitchFixture):
         self.assertIsNone(reading['selected']['epoch'])
         self.assertEqual([row['label'] for row in reading['accounts']], ['personal', 'work'])
 
+    def test_a_third_enrolled_label_is_a_secret_free_browser_row(self):
+        self.machine.labels = ['personal', 'work', 'third']
+        reading = claude_accounts.public_status(self.machine.status())
+        self.assertEqual([row['label'] for row in reading['accounts']], ['personal', 'work', 'third'])
+        self.assertEqual([row['active'] for row in reading['accounts']], [True, False, False])
+        text = json.dumps(reading)
+        self.assertNotIn('never-a-real-token', text)
+        self.assertNotIn('/home/', text)
+        self.assertEqual(reading['accounts'][2]['identity']['email'], 'third@example.test')
+
+    def test_status_labels_come_from_the_cli_rows_not_a_fixed_pair(self):
+        self.machine.labels = ['personal', 'work', 'third']
+        self.machine.selected, self.machine.epoch = 'third', 6
+        reading = self.switch().status(force=True)
+        self.assertEqual(reading['labels'], ['personal', 'work', 'third'])
+        self.assertEqual([row['label'] for row in reading['accounts']], ['personal', 'work', 'third'])
+        self.assertEqual(reading['selected']['label'], 'third')
+
+    def test_unavailable_status_and_unreadable_registry_stay_unknown(self):
+        switch = self.switch()
+        switch.run_status = lambda: None
+        with patch.object(claude_accounts, 'account_labels', side_effect=AttributeError('invalid registry shape')):
+            reading = switch.status(force=True)
+        self.assertFalse(reading['available'])
+        self.assertEqual(reading['labels'], [])
+        self.assertEqual(reading['accounts'], [])
+
     def test_a_status_that_cannot_name_the_selected_label_is_unusable(self):
         self.assertIsNone(claude_accounts.public_status({'accounts': [{'label': 'personal'}]}))
         self.assertIsNone(claude_accounts.public_status(['work']))
@@ -343,16 +370,27 @@ class OperationTests(SwitchFixture):
     def test_an_unenrolled_label_is_refused_before_any_process(self):
         self.machine.labels = ['personal']
         switch = self.switch()
-        with self.assertRaises(claude_accounts.AccountError) as caught:
-            switch.switch('work', 'op-00000001')
-        self.assertEqual(caught.exception.code, 409)
-        self.assertIn('enroll', str(caught.exception))
+        for label in ('work', 'third'):
+            with self.assertRaises(claude_accounts.AccountError) as caught:
+                switch.switch(label, 'op-00000001')
+            self.assertEqual(caught.exception.code, 409)
+            self.assertIn('enroll', str(caught.exception))
         self.assertEqual(self.machine.spawns, [])
+
+    def test_a_third_enrolled_label_switches_through_the_same_guarded_operation(self):
+        self.machine.labels = ['personal', 'work', 'third']
+        switch = self.switch()
+        answer, code = switch.switch('third', 'op-00000001')
+        self.assertEqual(code, 202)
+        self.assertEqual(answer['operation']['account'], 'third')
+        self.assertEqual(answer['operation']['fromAccount'], 'personal')
+        self.assertEqual(self.machine.spawns[0]['account'], 'third')
+        self.assertEqual(switch.status(force=True)['labels'], ['personal', 'work', 'third'])
 
     def test_unknown_labels_and_bad_operation_ids_are_schema_errors(self):
         switch = self.switch()
-        for account, identifier, code in (('work', 'short', 400), ('root', 'op-00000001', 400),
-                                          ('work', 'op 1', 400)):
+        for account, identifier, code in (('work', 'short', 400), ('Root', 'op-00000001', 400),
+                                          ('../root', 'op-00000001', 400), ('work', 'op 1', 400)):
             with self.subTest(account=account, identifier=identifier):
                 with self.assertRaises(claude_accounts.AccountError) as caught:
                     switch.switch(account, identifier)
@@ -600,6 +638,7 @@ class HttpTests(SwitchFixture):
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_accounts = self.accts
         self.httpd.usage_readings = server.UsageReadings(
+            account_reader=lambda: {'label': 'personal', 'identity': 'personal-secret', 'epoch': 4},
             run_account=lambda label: {'claude': {'ok': True, 'windows': [{'label': 'five-hour', 'percent': 23}],
                                                      'account': {'label': label, 'identity': label + '-secret'}},
                                       'chatgpt': None},
@@ -673,6 +712,21 @@ class HttpTests(SwitchFixture):
         code, body = self.call('/api/claude/account-switch?operationId=op-00000009')
         self.assertEqual(code, 404)
 
+    def test_a_third_enrolled_label_is_a_valid_switch_target(self):
+        # A syntactically valid but unenrolled label is the existing enroll refusal, never schema.
+        code, body = self.call('/api/claude/account-switch', method='POST',
+                               body={'schemaVersion': 1, 'backend': 'claude', 'account': 'root',
+                                     'operationId': 'op-00000004'})
+        self.assertEqual(code, 409)
+        self.assertIn('enroll', body['error'])
+        self.machine.labels = ['personal', 'work', 'third']
+        code, body = self.call('/api/claude/account-switch', method='POST',
+                               body={'schemaVersion': 1, 'backend': 'claude', 'account': 'third',
+                                     'operationId': 'op-00000003'})
+        self.assertEqual(code, 202)
+        self.assertEqual(body['operation']['account'], 'third')
+        self.assertEqual(self.machine.spawns[0]['account'], 'third')
+
     def test_a_repeated_post_is_the_same_operation(self):
         payload = {'schemaVersion': 1, 'backend': 'claude', 'account': 'work', 'operationId': 'op-00000001'}
         self.assertEqual(self.call('/api/claude/account-switch', method='POST', body=payload)[0], 202)
@@ -688,9 +742,21 @@ class HttpTests(SwitchFixture):
         self.assertNotIn('chatgpt', body)
         self.assertEqual(self.machine.selected, 'personal')
         self.assertEqual(self.machine.spawns, [])
-        for query in ('account=root', 'account=work&account=personal', 'account=', 'refresh=0',
+        for query in ('account=Root', 'account=%2E%2E%2Froot', 'account=work&account=personal', 'account=', 'refresh=0',
                       'account=work&path=x', 'refresh=1&refresh=1'):
             self.assertEqual(self.call('/api/usage?' + query)[0], 400)
+
+    def test_a_third_label_is_read_and_cached_by_the_usage_route(self):
+        self.machine.labels = ['personal', 'work', 'third']
+        code, body = self.call('/api/usage?account=third&refresh=1')
+        self.assertEqual(code, 200)
+        self.assertEqual(body['account'], 'third')
+        self.assertEqual(body['claude']['account']['label'], 'third')
+        self.assertEqual(self.machine.selected, 'personal', 'a named read never selects')
+        self.assertEqual(self.machine.spawns, [])
+        code, body = self.call('/api/claude/accounts')
+        self.assertEqual(code, 200)
+        self.assertEqual([row['label'] for row in body['accounts']], ['personal', 'work', 'third'])
 
     def test_cancel_route_schema_origin_reload_and_too_late(self):
         self.accts.switch('work', 'op-00000001')
@@ -710,7 +776,7 @@ class HttpTests(SwitchFixture):
 
     def test_schema_and_body_guards(self):
         cases = [
-            {'schemaVersion': 1, 'backend': 'claude', 'account': 'root', 'operationId': 'op-00000001'},
+            {'schemaVersion': 1, 'backend': 'claude', 'account': 'Root', 'operationId': 'op-00000001'},
             {'schemaVersion': 1, 'backend': 'claude', 'account': 'work'},
             {'schemaVersion': 1, 'backend': 'claude', 'account': 'work', 'operationId': 'op-00000001', 'path': '/x'},
             {'schemaVersion': 2, 'backend': 'claude', 'account': 'work', 'operationId': 'op-00000001'},
@@ -805,6 +871,40 @@ class NamedUsageTests(unittest.TestCase):
                 returncode=0, stdout=json.dumps(self.reading('work', 85)))) as run:
             self.assertEqual(cache.snapshot(account='work')['status'], 'ready')
         self.assertEqual(run.call_args.args[0], [sys.executable, str(cache.SCRIPT), '--account', 'work', '--json'])
+
+    def test_the_named_command_accepts_a_third_label(self):
+        cache = self.cache(start=lambda work: work())
+        with patch.object(server.subprocess, 'run', return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(self.reading('third', 33)))) as run:
+            body = cache.snapshot(account='third')
+        self.assertEqual(body['account'], 'third')
+        self.assertEqual(body['claude']['windows'][0]['percent'], 33)
+        self.assertEqual(run.call_args.args[0],
+                          [sys.executable, str(cache.SCRIPT), '--account', 'third', '--json'])
+
+    def test_default_and_named_view_of_an_active_third_label_share_one_reading(self):
+        now, jobs, seen = [1000.0], [], []
+
+        def named(label):
+            seen.append(label)
+            return self.reading(label, 42)
+
+        cache = server.UsageReadings(
+            account_reader=lambda: {'label': 'third', 'identity': 'third-private', 'epoch': 4},
+            run_account=named, run_chatgpt=lambda: {'chatgpt': {'ok': True, 'windows': []}},
+            clock=lambda: now[0], start=jobs.append)
+        cache.snapshot(force=True)
+        self.assertEqual(len(jobs), 2, 'one active-account read plus one independent GPT read')
+        jobs.pop(0)()
+        jobs.pop(0)()
+        default = cache.snapshot()
+        self.assertEqual(default['claude']['windows'][0]['percent'], 42)
+        before = len(jobs)
+        named_view = cache.snapshot(account='third')
+        self.assertEqual(named_view['account'], 'third')
+        self.assertEqual(named_view['claude']['windows'][0]['percent'], 42)
+        self.assertEqual(len(jobs), before, 'the named view of the active third login is the same cache')
+        self.assertEqual(seen, ['third'])
 
     def test_unknown_and_failed_named_readings_never_borrow_other_account(self):
         cache = self.cache(run_account=lambda label: {'claude': {'ok': False, 'error': 'not signed in'}, 'chatgpt': None},
@@ -931,6 +1031,8 @@ class NamedUsageTests(unittest.TestCase):
         cache = server.UsageReadings(
             account_reader=lambda: {'label': 'default', 'identity': 'x', 'epoch': 1},
             label_reader=lambda label: {'label': label, 'identity': label + '-private', 'epoch': 1},
+            chatgpt_registry_reader=lambda: None,
+            chatgpt_native_reader=lambda: {'available': True, 'active': {'known': False}, 'accounts': []},
             clock=lambda: now[0], start=jobs.append)
         cache.snapshot(force=True)
         with patch.object(server.subprocess, 'run', side_effect=scripted) as run:

@@ -1395,19 +1395,22 @@ view → open `http://127.0.0.1:9911` on the other side). He works only in this 
 
 ### Claude accounts: view quota, switch deliberately, cancel a waiting switch
 
-Dan's two Claude Max accounts live in two native login folders; `scripts/oc.sh claude_accounts` owns the
+Dan's Claude Max accounts live in native login folders — the default `~/.claude` plus one
+`~/.claude-‹label›` per enrolled extra label; `scripts/oc.sh claude_accounts` owns the
 label → folder mapping and the selector (its `status --json` supplies the active label, the epoch and the
-public identity). The app only offers the two fixed labels and one durable operation:
+public identity). The app offers every label that status reports and one durable operation:
 
-- **Phone → Context → Claude Max:** tap **Personal** or **Work** to view that account's own 5-hour,
-  weekly and Fable-weekly percentages used and the countdown/time to each reset. The **green ring**
-  stays on the active login; the **blue selection** and **Viewing Work · NOT active; Personal stays
-  active** line identify what is shown. Viewing never switches, even while another switch waits.
+- **Phone → Context → Claude Max:** tap any enrolled label (**Personal**, **Work**, a third label …) to
+  view that account's own 5-hour, weekly and Fable-weekly percentages used and the countdown/time to each
+  reset. The **green ring** stays on the active login; the **blue selection** and **Viewing ‹label› ·
+  NOT active; ‹active› stays active** line identify what is shown. Viewing never switches, even while
+  another switch waits.
 - **Desktop header:** the same active label/email and read-only account buttons. Tapping an account
   opens **Quota & switching**, with that account's readings and the separate action buttons.
-- Only **Switch to Work** (or Personal) requests a switch. No confirmation dialog. It restarts the
-  host once genuine Claude work is quiet. Proven observation-only timers, quota sleeps and
-  session/socket doorbells are listed durably and ended rather than waiting out their deadlines.
+- Only **Switch to ‹label›** for the viewed non-active enrolled account requests a switch. No
+  confirmation dialog. It restarts the host once genuine Claude work is quiet. Proven observation-only
+  timers, quota sleeps and session/socket doorbells are listed durably and ended rather than waiting
+  out their deadlines.
   Unknown/mixed tasks, real commands/tests/exports/edits/Agent work and input/ownership ambiguity
   remain holds; the waiting detail names the actual owner/task/reason.
 - **Cancel switch** is available throughout the wait, including after a page reload. It ends that
@@ -1415,12 +1418,12 @@ public identity). The app only offers the two fixed labels and one durable opera
   Once old-process stopping/closing begins, cancellation is unavailable and the UI says it is too late.
    Running Claude sessions retain their original login; genuine work therefore still needs a quiet restart.
 
-The explicit Switch posts `{schemaVersion: 1, backend: "claude", account: "personal"|"work", operationId}` to
+The explicit Switch posts `{schemaVersion: 1, backend: "claude", account: "‹label›", operationId}` to
 `POST /api/claude/account-switch` — a label and this tab's operation id, never a path, credential or
 command. The pane starts the existing queued guarded restart
 (`oc_claude_restart.py --_worker --account ‹label› --close-idle --resume ‹current Manager UUID›`) and
 reports the canonical `claude-restart/1` receipt: **waiting** for work to settle (only typed pre-stop
-transients retry every 15 s) → **switching** → **starting**/**recovering** → **‹Work› active** only
+transients retry every 15 s) → **switching** → **starting**/**recovering** → **‹label› active** only
 with the requested destination and exact ready service. **Restored** means failed switch/verified
 old service; **recovery_required** gives `claude_restart.sh --recover ID`; refused/failed/cancelled
 retain their real partial effects. A label, exit code or log alone never proves success. The selected
@@ -1453,7 +1456,7 @@ rest of the pane (`_claude_origin`), so the phone through the Tailscale Serve or
 loopback behave the same, and no login-folder path or secret ever reaches a browser. The phases are also
 dispatched as a `oc-account-switch` document event for a page that wants to refresh its Claude rows.
 
-`GET /api/usage?account=personal|work[&refresh=1]` reads that label's own native login without selecting
+`GET /api/usage?account=‹label›[&refresh=1]` reads any enrolled label's own native login without selecting
 it or reading/renewing GPT credentials. There is **one bounded background cache per Claude login**: the
 default `/api/usage` of the active label and that label's named view share it, so the active account's
 endpoint is read once, while GPT has its own independent cache (a Claude backoff never holds GPT back,
@@ -1461,7 +1464,7 @@ and a GPT read never reads Claude). A primary quota 429 keeps the last good wind
 provider age, a quiet note and `retry_at`; no poll — `refresh=1` included — starts a read before that time.
 A banked-only 429 has its own shared retry time: the last banked list stays labelled historical while
 healthy quota can still refresh. The
-browser preloads both enrolled labels without forcing, labels the age and rejects another account's
+browser preloads every enrolled label without forcing, labels the age and rejects another account's
 response. Missing windows/reset times stay unknown; a passed reset does not show an old percentage as
 current. Phone banked Claude resets are explicitly labelled **active account**, independent of the
 quota view toggle.
@@ -2592,7 +2595,7 @@ fixed IDs, never provider/URL/argv/path overrides:
   binding, check remaps before/after asynchronous reads and recheck active selection before default
   publication. Provider age is retained; private paths, account/cache hashes and token metadata are not
   browser fields. Named GPT reads never touch Claude or another GPT account. Existing Claude
-  `/api/usage?account=personal|work` meanings and independent caches/backoff are unchanged.
+  `/api/usage?account=‹label›` meanings and independent caches/backoff are unchanged.
 
 `static/chatgpt-accounts.js` auto-mounts `[data-chatgpt-accounts]`; `window.OCChatGPTAccounts.mount/get(root)`
 returns `refresh(forceQuota=false)`, `viewAccount(id)`, `readQuota(id,force=false)`, `switchAccount()`,

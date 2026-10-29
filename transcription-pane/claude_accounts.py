@@ -1,4 +1,4 @@
-"""Pane-side Claude account switching: one fixed-label control over one durable switch operation.
+"""Pane-side Claude account switching: one enrolled-label control over one durable switch operation.
 
 The selector is **not** the pane's. ``scripts/oc_claude_accounts.py`` (through
 ``bash scripts/oc.sh claude_accounts status --json``) is the single authority for which label is
@@ -36,8 +36,8 @@ Missing/alias fields are tolerated (``active``/``current`` for ``selected``, ``n
 guessed. Only ``label``, ``epoch``, ``enrolled`` and the identity's ``email``/``plan``/``loggedIn``
 reach a browser.
 
-**Restart contract.** ``scripts/claude_headless/restart.py`` accepts ``--account <label>`` (the
-lead's piece); ``scripts/oc_claude_restart.py`` passes unknown arguments through to
+**Restart contract.** ``scripts/claude_headless/restart.py`` accepts ``--account <label>`` for any
+enrolled label; ``scripts/oc_claude_restart.py`` passes unknown arguments through to
 ``claude_restart.sh`` unchanged. The user-facing command remains
 ``bash scripts/oc.sh claude_restart --account work --close-idle --resume <uuid>``. This module runs
 the wrapper's own worker entry point so it owns the log and the exit code; if the wrapper's flags
@@ -61,15 +61,13 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 SCRIPTS = REPO / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
+from claude_headless.accounts import account_labels, valid_label  # noqa: E402
 from claude_headless.restart import RestartControl  # noqa: E402
 STATUS_SCRIPT = SCRIPTS / 'oc_claude_accounts.py'
 RESTART_WRAPPER = SCRIPTS / 'oc_claude_restart.py'
 STATE_PATH = Path.home() / '.local/state/opencode-companion/transcription-pane/claude-account-switch.json'
 LOG_PATH = Path.home() / '.local/state/opencode-companion/transcription-pane/claude-account-switch.log'
 
-# The two labels the Manager App offers. The registry may know more; an unknown label is refused
-# before any process is started, and an unenrolled one is refused with the enroll hint.
-LABELS = ('personal', 'work')
 SCHEMA_VERSION = 1
 BACKEND = 'claude-accounts'
 REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{8,64}')
@@ -113,9 +111,7 @@ def _public_identity(value):
 
 
 def _label(value):
-    if isinstance(value, str) and re.fullmatch(r'[a-z][a-z0-9_-]{1,63}', value):
-        return value
-    return None
+    return value if valid_label(value) else None
 
 
 def _label_of(item):
@@ -142,7 +138,7 @@ def _epoch_of(value):
 #   id=opc-pane@public_status,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Normalize the CLI's account status for a browser: labels, the active flag, the epoch and the identity's email/plan only; every login-folder path, folder hash and token is dropped.,
+#   comment=Normalize the CLI's status for a browser: whatever enrolled labels its account rows report (personal, work, third or any later label), the active flag, the epoch and the identity's email/plan only; every login-folder path, folder hash and token is dropped.,
 # ]
 def public_status(payload):
     """Normalize the CLI's status into the pane's browser-safe reading, or None if unusable."""
@@ -196,8 +192,6 @@ def public_status(payload):
         row['active'] = row['label'] == label
         if row['active'] and not row['identity']:
             row['identity'] = dict(identity)
-    accounts.sort(key=lambda row: (LABELS.index(row['label']) if row['label'] in LABELS else len(LABELS),
-                                   row['label']))
     return {'selected': {'label': label, 'epoch': epoch, 'identity': identity}, 'accounts': accounts}
 
 
@@ -221,7 +215,7 @@ def _alive(pid, witness):
 #   id=opc-pane@AccountSwitch,
 #   slice_labels=opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=Query-only canonical operation projection with exact live-worker waiting and durable cancelled/stopping gate facts; target-active needs ready service and restoration/Manager/notice remain distinct. Switch busy and Cancel share this projection and existing worker/gate.,
+#   comment=Enrolled-label status and query-only canonical operation projection with exact live-worker waiting and durable cancelled/stopping gate facts; target-active needs ready service and restoration/Manager/notice remain distinct. Switch busy and Cancel share this projection and existing worker/gate.,
 # ]
 class AccountSwitch:
     """The one durable Claude account switch and its atomic waiting-only cancellation."""
@@ -291,16 +285,25 @@ class AccountSwitch:
         pending = bool(operation and operation.get('phase') not in TERMINAL)
         reading = self._snapshot(force=force, pending=pending)
         snapshot = reading['snapshot']
+        # Membership is whatever the CLI status reports; the registry/default fallback is only
+        # for the unavailable reading, so no fixed label pair lives in the pane.
+        if snapshot:
+            labels = [row['label'] for row in snapshot['accounts']]
+        else:
+            try:
+                labels = list(account_labels())
+            except Exception:  # an unreadable registry of any shape cannot turn unknown status into a crash
+                labels = []  # a corrupt registry is still an unavailable status, not a crash
         return {
             'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND,
             'status': 'ready' if snapshot else 'unavailable',
             'installed': STATUS_SCRIPT.is_file(),
             'available': snapshot is not None,
             'now': self.clock(),
-            'labels': list(LABELS),
+            'labels': labels,
             'selected': snapshot['selected'] if snapshot else None,
             'accounts': snapshot['accounts'] if snapshot else [{'label': label, 'enrolled': None, 'identity': {},
-                                                                'active': False} for label in LABELS],
+                                                                'active': False} for label in labels],
             'operation': operation,
             'error': reading['error'],
         }
@@ -317,8 +320,8 @@ class AccountSwitch:
                     'operation': self._public_operation(record)}
 
     def switch(self, account, operation_id, reader=None):
-        if account not in LABELS:
-            raise AccountError(400, 'schema', 'the account label must be personal or work')
+        if not valid_label(account):
+            raise AccountError(400, 'schema', 'the account label must be a short lowercase name')
         if not isinstance(operation_id, str) or not REQUEST_ID.fullmatch(operation_id):
             raise AccountError(400, 'schema', 'operationId must be 8-64 letters, digits, _ or -')
         with self.lock:

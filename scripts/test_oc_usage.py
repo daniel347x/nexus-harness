@@ -541,9 +541,10 @@ def _work_login(tmp_path, token="w-tok"):
     return folder
 
 
-def test_account_usage_reads_the_named_folders_token_and_labels_it_without_selecting_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize('label', ['work', 'third'])
+def test_account_usage_reads_the_named_folders_token_and_labels_it_without_selecting_it(tmp_path, monkeypatch, label):
     folder = _work_login(tmp_path)
-    work = {"label": "work", "config_dir": str(folder), "epoch": 3, "identity": "w" * 64}
+    work = {"label": label, "config_dir": str(folder), "epoch": 3, "identity": "w" * 64}
     monkeypatch.setattr(oc_usage.oc_backend, "account_for_label", lambda label: work)
     monkeypatch.setattr(oc_usage.oc_backend, "selected_account",
                         lambda: pytest.fail("--account must not read the selection"))
@@ -555,12 +556,49 @@ def test_account_usage_reads_the_named_folders_token_and_labels_it_without_selec
         seen.append(headers["Authorization"])
         return _cedar() if "cedar_ember" in url else CLAUDE_PAYLOAD
 
-    reading, frame = oc_usage.account_usage("work", fetch, now=NOW, cli_version="2.1.300")
+    reading, frame = oc_usage.account_usage(label, fetch, now=NOW, cli_version="2.1.300")
     assert reading["ok"] and frame is None and reading["plan"] == "default_claude_max_20x"
-    assert reading["account"] == {"label": "work", "epoch": 3, "identity": "w" * 64}
+    assert reading["account"] == {"label": label, "epoch": 3, "identity": "w" * 64}
     assert seen and all(auth == "Bearer w-tok" for auth in seen)  # the named folder's token, not ~/.claude's
     text = "\n".join(oc_usage.render(reading, None))
-    assert "account work (login wwwwwwww, epoch 3)" in text and "w-tok" not in text
+    assert f"account {label} (login wwwwwwww, epoch 3)" in text and "w-tok" not in text
+
+
+def test_third_enrolled_usage_resolves_its_own_login_and_cache(tmp_path, monkeypatch):
+    from claude_headless import accounts
+    from test_claude_accounts import native, fake_native_status
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
+    directories = {}
+    for label in ('personal', 'work', 'third'):
+        directory = None if label == 'personal' else tmp_path / ('.claude-' + label)
+        native(tmp_path, directory, label + '@example.test')
+        root = directory or tmp_path / '.claude'
+        (root / '.credentials.json').write_text(json.dumps({'claudeAiOauth': {
+            'accessToken': label + '-synthetic', 'expiresAt': (NOW + 3600) * 1000}}))
+        directories[label] = directory
+    accounts._write(accounts.registry_path(), {
+        'emails': {label: label + '@example.test' for label in directories},
+        'directories': [str(value) for value in directories.values() if value]})
+    monkeypatch.setattr(accounts, 'auth_status', fake_native_status)
+    seen = []
+
+    def fetch(url, headers):
+        seen.append(headers['Authorization'])
+        return _cedar() if 'cedar_ember' in url else CLAUDE_PAYLOAD
+
+    monkeypatch.setattr(oc_usage, 'http_json', fetch)  # use the real shared-cache path with fake transport
+    monkeypatch.setattr(oc_usage, 'CLAUDE_CACHE_DIR', tmp_path / 'state/claude-usage')
+    third, _ = oc_usage.account_usage('third', fetch, now=NOW, cli_version='2.1.300')
+    assert third['ok'] and third['account']['label'] == 'third'
+    assert seen and set(seen) == {'Bearer third-synthetic'}
+    before = list(seen)
+    repeated, _ = oc_usage.account_usage('third', fetch, now=NOW + 1, cli_version='2.1.300')
+    assert repeated['ok'] and seen == before
+    work, _ = oc_usage.account_usage('work', fetch, now=NOW + 1, cli_version='2.1.300')
+    assert work['ok'] and work['account']['label'] == 'work'
+    assert seen[-1] == 'Bearer work-synthetic'
+    assert not accounts.selector_path().exists()
 
 
 def test_account_usage_reports_an_unavailable_label_clearly(monkeypatch):

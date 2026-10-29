@@ -15,7 +15,6 @@ import subprocess
 import tempfile
 import time
 
-LABELS = ('personal', 'work')
 # These contain authentication/account policy, identifiers, or account-bound caches.
 # Backup artifacts stay local too: they are snapshots, not active shared stores.
 # All other existing children are shared, including future user-authored stores.
@@ -37,6 +36,11 @@ def registry_path():
 
 def selector_path():
     return Path.home() / '.local/state/opencode-companion/claude-account.json'
+
+
+def valid_label(value):
+    """Account names are nonempty lowercase letters, digits and hyphens, never paths."""
+    return isinstance(value, str) and re.fullmatch(r'[a-z0-9-]+', value) is not None
 
 
 def _read(path, default=None):
@@ -150,6 +154,19 @@ def _folder_identity(config_dir, registry):
 
 
 # @beacon[
+#   id=opc@claude_account_labels,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=The enrolled label vocabulary comes from the existing email registry plus the default login's actual email mapping; an unlabelled default stays default rather than being guessed from another label.,
+# ]
+def account_labels(registry=None):
+    """Registry labels plus the native default login, without changing either record."""
+    registry = _read(registry_path()) if registry is None else registry
+    default = _folder_identity(None, registry)['label']
+    return list(dict.fromkeys([default, *registry.get('emails', {})]))
+
+
+# @beacon[
 #   id=opc@selected_claude_account,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
@@ -179,13 +196,16 @@ def auth_status(config_dir=None):
 #   id=opc@resolve_claude_account,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Resolve a fixed personal/work label by native auth status in every enrolled folder; the current default folder wins duplicates and no assumed personal/default mapping survives a manual login change.,
+#   comment=Resolve any enrolled label by native auth status in every enrolled folder, including an unlabelled default; the current default folder wins duplicates and no assumed personal/default mapping survives a manual login change.,
 # ]
 def resolve_account(label):
-    if label not in LABELS:
-        raise ValueError('account must be personal or work')
+    if not valid_label(label):
+        raise ValueError('account label must contain only lowercase letters, digits or hyphens')
     registry = _read(registry_path())
     expected = registry.get('emails', {}).get(label)
+    default = _folder_identity(None, registry)
+    if not expected and label == default['label']:
+        expected = default['email']
     if not expected:
         raise ValueError(f'{label} is not enrolled; run oc.sh claude_accounts enroll {label} --email EMAIL')
     for directory in [None, *registry.get('directories', [])]:
@@ -342,11 +362,11 @@ async def launch_gate(root):
 #   id=opc@claude_account_enroll,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=One operator native browser enrollment into an extra folder with linked stores; identifies the real default account first, verifies the approved email and records labels without changing the active selector or touching default login.,
+#   comment=Enroll any lowercase account label through one native browser login into its linked extra folder, or label the matching default; verify the approved Max email and preserve every existing email mapping and the active selector without inferring an other account.,
 # ]
 def enroll(label, email):
-    if label not in LABELS:
-        raise ValueError('account must be personal or work')
+    if not valid_label(label):
+        raise ValueError('account label must contain only lowercase letters, digits or hyphens')
     email = email.casefold()
     registry = _read(registry_path())
     default = auth_status()
@@ -370,8 +390,6 @@ def enroll(label, email):
         raise ValueError('the approved login is not the requested Max email; registry/selector unchanged')
     links = prepare_shared_directory(directory)  # native login keeps its own identity; restore canonical preferences
     registry.setdefault('emails', {})[label] = email
-    other = next(item for item in LABELS if item != label)
-    registry['emails'][other] = default_email
     registry['directories'] = list(dict.fromkeys([*registry.get('directories', []), str(directory)]))
     _write(registry_path(), registry)
     return {'label': label, 'config_dir': str(directory), 'auth': actual, **links}
@@ -379,11 +397,17 @@ def enroll(label, email):
 
 def status():
     registry = _read(registry_path())
+    labels = account_labels(registry)
     rows = []
     for directory in [None, *registry.get('directories', [])]:
         auth = auth_status(directory)
         row = _folder_identity(directory, registry)
         email = str(auth.get('email') or '').casefold()
         row['label'] = next((k for k, v in registry.get('emails', {}).items() if v.casefold() == email), row['label'])
+        if directory is not None and row['label'] not in labels:
+            continue  # an unregistered email in an old extra folder is not a selectable account label
         rows.append({**row, 'auth': auth})
+    for label, email in registry.get('emails', {}).items():
+        if not any(row['label'] == label for row in rows):
+            rows.append({'label': label, 'email': email, 'auth': {'loggedIn': False}})
     return {'active': selected_account(), 'accounts': rows}

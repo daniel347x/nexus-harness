@@ -245,6 +245,7 @@ def test_enroll_other_account_identifies_default_without_touching_it(isolated_ho
     home = isolated_home
     native(home, email='work@example.test')
     (home / '.claude/projects').mkdir()
+    accounts._write(accounts.registry_path(), {'emails': {'work': 'work@example.test'}})
     before = {path: path.read_bytes() for path in (home / '.claude/.credentials.json', home / '.claude.json')}
     def auth(directory=None):
         return {'email': 'personal@example.test' if directory else 'work@example.test',
@@ -265,3 +266,155 @@ def test_enroll_other_account_identifies_default_without_touching_it(isolated_ho
     assert accounts.selected_account()['label'] == 'work'
     assert not accounts.selector_path().exists()
     assert all(path.read_bytes() == data for path, data in before.items())
+
+
+def fake_native_status(directory=None):
+    state = Path(directory) / '.claude.json' if directory else Path.home() / '.claude.json'
+    email = json.loads(state.read_text()).get('oauthAccount', {}).get('emailAddress')
+    return {'email': email, 'loggedIn': bool(email), 'authMethod': 'claude.ai', 'subscriptionType': 'max'}
+
+
+def test_third_and_further_enrollment_preserve_existing_mapping_and_selector(isolated_home, monkeypatch):
+    home = isolated_home
+    native(home)
+    work = home / '.claude-work'
+    native(home, work, 'work@example.test')
+    (home / '.claude/projects').mkdir()
+    initial = {'emails': {'personal': 'personal@example.test', 'work': 'work@example.test'},
+               'directories': [str(work)]}
+    accounts._write(accounts.registry_path(), initial)
+    accounts._write(accounts.selector_path(), {**accounts._folder_identity(work, initial), 'epoch': 3})
+    selector = accounts.selector_path().read_bytes()
+    private = {path: path.read_bytes() for path in (
+        home / '.claude/.credentials.json', home / '.claude.json', work / '.credentials.json', work / '.claude.json')}
+    monkeypatch.setattr(accounts, 'auth_status', fake_native_status)
+    calls = []
+
+    def login(argv, *, env):
+        calls.append(argv)
+        native(home, env['CLAUDE_CONFIG_DIR'], argv[-1])
+        return 0
+
+    monkeypatch.setattr(accounts.subprocess, 'call', login)
+    for label in ('third', 'fourth-4', '5'):
+        result = accounts.enroll(label, label + '@example.test')
+        assert result['config_dir'] == str(home / ('.claude-' + label))
+        assert (Path(result['config_dir']) / 'projects').resolve() == home / '.claude/projects'
+        assert accounts.resolve_account(label)['label'] == label
+        assert accounts.resolve_account(label)['config_dir'] == result['config_dir']
+    registry = accounts._read(accounts.registry_path())
+    assert all(registry['emails'][label] == email for label, email in initial['emails'].items())
+    assert registry['directories'] == [str(home / ('.claude-' + label)) for label in ('work', 'third', 'fourth-4', '5')]
+    assert accounts.account_labels() == ['personal', 'work', 'third', 'fourth-4', '5']
+    status = accounts.status()
+    assert [row['label'] for row in status['accounts']] == accounts.account_labels()
+    assert status['active']['label'] == 'work' and status['active']['epoch'] == 3
+    assert len(calls) == 3 and accounts.selector_path().read_bytes() == selector
+    assert all(path.read_bytes() == data for path, data in private.items())
+
+
+def test_enrollment_never_infers_an_unmapped_default_label(isolated_home, monkeypatch):
+    native(isolated_home, email='unknown@example.test')
+    monkeypatch.setattr(accounts, 'auth_status', fake_native_status)
+
+    def login(argv, *, env):
+        native(isolated_home, env['CLAUDE_CONFIG_DIR'], argv[-1])
+        return 0
+
+    monkeypatch.setattr(accounts.subprocess, 'call', login)
+    accounts.enroll('third', 'third@example.test')
+    assert accounts._read(accounts.registry_path())['emails'] == {'third': 'third@example.test'}
+    assert accounts.account_labels() == ['default', 'third']
+    assert accounts.resolve_account('default')['config_dir'] is None
+    assert accounts.selected_account()['label'] == 'default'
+
+
+@pytest.mark.parametrize('label', ['third', 'max-4', '7', 'a'])
+def test_enrollment_cli_accepts_new_labels_without_fixed_choices(monkeypatch, capsys, label):
+    import oc_claude_accounts
+    monkeypatch.setattr(accounts, 'enroll', lambda name, email: {'label': name, 'email': email})
+    assert oc_claude_accounts.main(['enroll', label, '--email', 'new@example.test']) == 0
+    assert json.loads(capsys.readouterr().out)['label'] == label
+    assert restart.build_parser().parse_args(['--account', label]).account == label
+
+
+@pytest.mark.parametrize('label', ['', '../third', 'Third', 'a_b', '/tmp/login', 'a b'])
+def test_account_label_grammar_is_shared_and_never_opens_a_login(monkeypatch, label):
+    monkeypatch.setattr(accounts, 'auth_status', lambda *a: pytest.fail('no native call for malformed label'))
+    assert not accounts.valid_label(label)
+    with pytest.raises(ValueError, match='lowercase letters'):
+        accounts.enroll(label, 'third@example.test')
+    with pytest.raises(ValueError, match='lowercase letters'):
+        accounts.resolve_account(label)
+
+
+def test_third_switch_uses_existing_exit_commit_start_order(isolated_home, monkeypatch):
+    native(isolated_home)
+    work, third = isolated_home / '.claude-work', isolated_home / '.claude-third'
+    native(isolated_home, work, 'work@example.test')
+    native(isolated_home, third, 'third@example.test')
+    registry = {'emails': {name: name + '@example.test' for name in ('personal', 'work', 'third')},
+                'directories': [str(work), str(third)]}
+    accounts._write(accounts.registry_path(), registry)
+    accounts._write(accounts.selector_path(), {**accounts._folder_identity(work, registry), 'epoch': 3})
+    monkeypatch.setattr(accounts, 'auth_status', fake_native_status)
+    h = Harness([])
+    report = do_restart(h, isolated_home / 'state', account='third')
+    assert h.kills and h.starts == 1
+    assert report['account']['label'] == 'third' and report['account']['epoch'] == 4
+    assert report['phases']['host_exit_observed']
+    assert accounts.selected_account()['label'] == 'third'
+    assert accounts._read(accounts.registry_path()) == registry
+
+
+def test_unknown_switch_target_never_signals_host(isolated_home, monkeypatch):
+    native(isolated_home)
+    monkeypatch.setattr(accounts, 'auth_status', fake_native_status)
+    h = Harness([])
+    with pytest.raises(restart.RestartRefused, match='not enrolled'):
+        do_restart(h, isolated_home / 'state', account='not-enrolled')
+    assert not h.kills and not h.starts and not accounts.selector_path().exists()
+
+
+def test_third_enrollment_keeps_work_default_and_personal_mapping(isolated_home, monkeypatch):
+    native(isolated_home, email='work@example.test')
+    personal = isolated_home / '.claude-personal'
+    native(isolated_home, personal, 'personal@example.test')
+    emails = {'personal': 'personal@example.test', 'work': 'work@example.test'}
+    accounts._write(accounts.registry_path(), {'emails': emails, 'directories': [str(personal)]})
+    monkeypatch.setattr(accounts, 'auth_status', fake_native_status)
+
+    def login(argv, *, env):
+        native(isolated_home, env['CLAUDE_CONFIG_DIR'], argv[-1])
+        return 0
+
+    monkeypatch.setattr(accounts.subprocess, 'call', login)
+    accounts.enroll('third', 'third@example.test')
+    assert accounts._read(accounts.registry_path())['emails'] == {**emails, 'third': 'third@example.test'}
+    assert accounts.selected_account()['label'] == 'work'
+    assert accounts.resolve_account('personal')['config_dir'] == str(personal)
+    assert accounts.resolve_account('work')['config_dir'] is None
+
+
+def test_acceptance_cli_accepts_third_label(monkeypatch, capsys):
+    import claude_account_acceptance as acceptance
+    seen = []
+    monkeypatch.setattr(acceptance, 'run_live', lambda label: (
+        seen.append(label) or {'mode': 'live', 'label': label, 'config_dir': '/synthetic/third',
+                               'identity': 'third', 'folder_failures': [], 'rows': []}, None))
+    assert acceptance.main(['--live', '--label', 'third', '--json']) == 0
+    assert seen == ['third'] and json.loads(capsys.readouterr().out)['label'] == 'third'
+
+
+def test_status_lists_registry_labels_and_default_not_an_unmapped_extra(isolated_home, monkeypatch):
+    native(isolated_home)
+    old = isolated_home / '.claude-old'
+    native(isolated_home, old, 'unregistered@example.test')
+    accounts._write(accounts.registry_path(), {
+        'emails': {'personal': 'personal@example.test', 'third': 'third@example.test'},
+        'directories': [str(old)]})
+    monkeypatch.setattr(accounts, 'auth_status', fake_native_status)
+    result = accounts.status()
+    assert [row['label'] for row in result['accounts']] == ['personal', 'third']
+    assert result['accounts'][1]['auth']['loggedIn'] is False
+    assert accounts.account_labels() == ['personal', 'third']

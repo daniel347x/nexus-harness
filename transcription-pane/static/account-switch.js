@@ -7,7 +7,6 @@
 'use strict';
 
 (function () {
-  const LABELS = ['personal', 'work'];
   const TERMINAL = ['active', 'restored', 'recovery_required', 'refused', 'failed', 'cancelled'];
   const STATUS_URL = '/api/claude/accounts';
   const SWITCH_URL = '/api/claude/account-switch';
@@ -20,6 +19,16 @@
 
   const say = (label) => NAMES[label] || (label ? label.charAt(0).toUpperCase() + label.slice(1) : '');
   const done = (phase) => TERMINAL.indexOf(phase) !== -1;
+
+  // The enrolled labels are whatever the server reports (its CLI status rows), never a fixed
+  // pair: the account list wins, with its declared labels as the shape fallback.
+  function labelsOf(status) {
+    const rows = Array.isArray(status && status.accounts) ? status.accounts : [];
+    const reported = rows.map((row) => row && row.label).filter((label) => typeof label === 'string' && label);
+    const declared = Array.isArray(status && status.labels) ? status.labels : [];
+    const source = reported.length ? reported : declared.filter((label) => typeof label === 'string' && label);
+    return source.filter((label, index) => source.indexOf(label) === index);
+  }
 
   function newId() {
     try {
@@ -39,7 +48,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=Selection ring stays independent of lifecycle outcome: starting/recovering/unknown reconcile the same ID through GET only; restored is failed-switch/old-ready and Manager/notice pending stays explicit. Only Switch or waiting Cancel posts; late-reply guards and per-account quota viewing remain intact.,
+  //   comment=Server-reported labels supply every quota-view button and non-active Switch destination; absent template labels stay hidden and known views survive read outages. Selection ring stays independent of same-ID query-only lifecycle recovery, restoration and Manager/notice facts. Only Switch or waiting Cancel posts; late-reply guards and per-login quota caches stay intact.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -55,8 +64,10 @@
     const refreshButton = root.querySelector('[data-account-refresh]');
     const details = root.querySelector('[data-account-details]');
     const buttons = Array.prototype.slice.call(root.querySelectorAll('button[data-account]'));
-    const view = { status: null, operation: null, pendingId: null, error: null, timer: null, idle: null, looping: false,
-      shown: null, submitting: false, cancelling: false, opRevision: 0, polling: false,
+    const buttonHost = buttons.length && buttons[0].parentNode ? buttons[0].parentNode : null;
+    const accountButtons = buttons.slice();
+    const view = { status: null, labels: [], operation: null, pendingId: null, error: null, timer: null, idle: null,
+      looping: false, shown: null, submitting: false, cancelling: false, opRevision: 0, polling: false,
       quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map(), quotaTimers: new Map() };
 
     function remember(id) {
@@ -68,11 +79,32 @@
       try { sessionStorage.removeItem(STORE_KEY); } catch (error) { /* private mode */ }
     }
 
+    function ensureAccountButtons(labels) {
+      const template = accountButtons[0] || null;
+      const host = buttonHost || (typeof root.appendChild === 'function' ? root : null);
+      labels.forEach((label) => {
+        if (accountButtons.some((button) => button.getAttribute('data-account') === label)) return;
+        if (!host || typeof document.createElement !== 'function') return;
+        const button = document.createElement('button');
+        button.setAttribute('type', 'button');
+        button.setAttribute('data-account', label);
+        if (template && template.className) button.className = template.className;
+        button.textContent = say(label);
+        if (typeof button.addEventListener === 'function') button.addEventListener('click', () => show(label));
+        // Desktop: keep the account row together, before Quota & switching. Mobile: append in its row.
+        if (details && details.parentNode === host && typeof host.insertBefore === 'function') host.insertBefore(button, details);
+        else if (typeof host.appendChild === 'function') host.appendChild(button);
+        else return;
+        accountButtons.push(button);
+      });
+    }
+
     function paint() {
       const status = view.status || {};
       const accounts = Array.isArray(status.accounts) ? status.accounts : [];
       const byLabel = {};
       accounts.forEach((row) => { if (row && row.label) byLabel[row.label] = row; });
+      ensureAccountButtons(view.labels);
       const selected = (status.selected && status.selected.label) || null;
       const identity = (status.selected && status.selected.identity) || {};
       const op = view.operation;
@@ -87,8 +119,9 @@
           : (view.error || 'Claude account unknown');
       }
       if (identityEl) identityEl.textContent = selected ? [identity.email, identity.plan].filter(Boolean).join(' · ') : '';
-      buttons.forEach((button) => {
+      accountButtons.forEach((button) => {
         const label = button.getAttribute('data-account');
+        button.hidden = !view.labels.includes(label);
         const row = byLabel[label];
         const active = selected === label;
         button.disabled = false; // Viewing is always read-only, even while a switch waits or status is unknown.
@@ -137,9 +170,9 @@
       } else if (!available) {
         phase = 'unavailable';
         text = view.error || status.error || 'account switching is not available in this checkout';
-      } else if (LABELS.every((label) => !byLabel[label] || byLabel[label].enrolled === false)) {
+      } else if (!view.labels.some((label) => label !== selected && byLabel[label] && byLabel[label].enrolled !== false)) {
         phase = 'unconfigured';
-        text = 'no Claude account is enrolled yet — run oc.sh claude_accounts enroll work';
+        text = 'no other Claude account is enrolled yet — run oc.sh claude_accounts enroll ‹label› --email ‹email›';
       }
       if (view.error) text += (text ? ' · ' : '') + view.error;
       if (statusEl) statusEl.textContent = text;
@@ -218,7 +251,7 @@
     }
 
     async function readQuota(label, force = false) {
-      if (!quotaEl || !LABELS.includes(label) || view.quotaBusy.has(label)) return;
+      if (!quotaEl || !view.labels.includes(label) || view.quotaBusy.has(label)) return;
       view.quotaBusy.add(label); paintQuota();
       try {
         const result = await readJson('/api/usage?account=' + encodeURIComponent(label) + (force ? '&refresh=1' : ''));
@@ -236,7 +269,7 @@
     }
 
     function show(label) {
-      if (!LABELS.includes(label)) return;
+      if (!view.labels.includes(label)) return;
       view.shown = label;
       if (details) details.open = true;
       paint();
@@ -307,14 +340,17 @@
         const result = await readJson(STATUS_URL + (force ? '?refresh=1' : ''));
         if (result.ok && result.body) {
           view.status = result.body;
+          view.labels = labelsOf(result.body);
           view.error = null;
-          if (!view.shown) view.shown = LABELS.includes(result.body.selected?.label) ? result.body.selected.label : 'personal';
+          if (!view.labels.includes(view.shown)) view.shown = result.body.selected?.label || view.labels[0] || null;
           if (!view.pendingId) {
             view.operation = result.body.operation || view.operation;
             if (view.operation && !done(view.operation.phase)) view.pendingId = view.operation.id;
           }
         } else {
           view.status = { available: false, accounts: [], selected: null };
+          const reported = labelsOf(result.body);
+          if (reported.length) view.labels = reported;
           view.error = (result.body && result.body.error) || 'account status failed (' + result.status + ')';
         }
       } catch (error) {
@@ -324,12 +360,12 @@
       paint();
       if (view.pendingId) beginLoop();
       if (quotaEl) for (const row of view.status?.accounts || []) {
-        if (row.enrolled !== false && LABELS.includes(row.label)) void readQuota(row.label);
+        if (row.enrolled !== false && view.labels.includes(row.label)) void readQuota(row.label);
       }
     }
 
     async function start(label) {
-      if (LABELS.indexOf(label) === -1) return;
+      if (!view.labels.includes(label)) return;
       if (view.pendingId || view.submitting || view.operation && !done(view.operation.phase)) return;
       if (view.status && view.status.selected && view.status.selected.label === label) return;
       const id = newId();
@@ -410,8 +446,7 @@
     if (cancelButton) cancelButton.addEventListener('click', cancel);
     if (refreshButton) refreshButton.addEventListener('click', () => readQuota(view.shown, true));
     paint();
-    // Warm both read-only caches alongside account discovery, not after native auth status finishes.
-    if (quotaEl) LABELS.forEach(label => { void readQuota(label); });
+    // Account discovery supplies the labels; refreshStatus then warms every enrolled read-only cache.
     refreshStatus(false).then(() => {
       if (view.pendingId) poll();
       idleRefresh();
@@ -445,7 +480,7 @@
     rows.push(node);
   }
 
-  window.OCAccounts = { mount, get: root => instances.get(root), LABELS };
+  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf };
 
   function autoMount() {
     Array.prototype.forEach.call(document.querySelectorAll('[data-oc-accounts]'), mount);

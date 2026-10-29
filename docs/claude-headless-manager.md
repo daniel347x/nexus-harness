@@ -157,24 +157,26 @@ keeping only receipts a record cites; browser runners delete their own Chrome pr
 
 ## Commands
 
-### Personal/work Max accounts: enroll once, switch deliberately
+### Claude Max accounts: enroll once, switch deliberately
 
 Account selection is explicitly commanded by **Dan or the Manager under his standing ruling
 [ap:4Y02WI]**, never mechanical quota-triggered failover in the host. The on-demand weekly watch
 procedure is [ap:XLM018]; the Manager starts its timer, judges when to halt or let work finish,
 switches only once Claude is quiet, and resumes the programs. Each login stays in its
 native folder; no token copies or custom OAuth client. Identify today's default with
-`~/.local/bin/claude auth status --text`, then enroll the *other* account in a WSL terminal:
+`~/.local/bin/claude auth status --text`, then enroll each additional account in a WSL terminal.
+Labels use lowercase letters, digits and hyphens; `third` below is only an example:
 
 ```sh
-bash scripts/oc.sh claude_accounts enroll work --email '<work email>'
-# If work already occupies the default, enroll personal instead.
+bash scripts/oc.sh claude_accounts enroll third --email '<third account email>'
+# Any additional label gets ~/.claude-<label>; personal/work remain supported.
 bash scripts/oc.sh claude_accounts list --json
 bash scripts/oc.sh claude_accounts status --json
 ```
 
 This runs native `auth login --claudeai` once with the extra `CLAUDE_CONFIG_DIR`, verifies the
-approved email, and maps the other label to the observed default email. The browser must approve
+approved email, and resolves the default login's label from its actual email in the registry.
+An unlabelled default stays `default`, never a label inferred by elimination. The browser must approve
 the intended account; `--email` merely pre-fills. Enrollment never logs out the default, changes
 the selector or restarts anything. Native authorization may eventually require renewal.
 
@@ -194,7 +196,7 @@ service unchecked. Manager readiness and notice delivery have their own states.
 Observation-only timers and session/socket doorbells are durably listed and ended automatically; their
 deadlines do not pin the old login. Genuine commands/tests/exports/edits/Agent work and uncertain
 input/task/ownership evidence remain named holds, not disposable “timed work”.
-Only fixed labels reach the server, never paths, commands or credentials. The durable operation
+Only enrolled labels reach the server, never paths, commands or credentials. The durable operation
 is queryable after a lost reply/page reload; do not create another operation to recover a reply.
 
 The registry is `~/.config/opencode-companion/claude-accounts.json` (email-to-label mapping and
@@ -233,8 +235,8 @@ service restored after a failed switch or ready service with failed direct follo
 means no host signal, not no partial idle/observer effects; cancellation is exit 4, observer
 interruption 130, usage 2. Query exit 0 only means the query worked.
 
-Check the other account's room without selecting it: `oc.sh usage --account work --json` (or
-`personal`). This resolves the actual enrolled login, reads its own five-hour/weekly/model-specific
+Check any enrolled account's room without selecting it: `oc.sh usage --account ‹label› --json`
+(for example, `third`). This resolves the actual enrolled login, reads its own five-hour/weekly/model-specific
 quota and labels it; no ChatGPT/Codex read or renewal is made. Unknown room stays unknown.
 
 For the Manager's own watch, keep the affected program/current-Conductor and in-flight/wait list in its
@@ -283,12 +285,12 @@ of account selection; sanitization still strips any *inherited* `CLAUDE_CONFIG_D
 the trusted selection into both auth preflight and child launch. Launch records stamp account
 label/identity/epoch. Usage and launch admission exclude other-account readings.
 
-`~/.claude` is the canonical shared store. The extra directory links **every existing
+`~/.claude` is the canonical shared store. Each extra directory links **every existing
 non-account child**: projects (including subagents, tool results and memory), file-history,
 skills, plugins, settings.json, history.jsonl, paste-cache, session-env, sessions,
 shell-snapshots, downloads and installation housekeeping; plans, todos, user agents/rules and
 other non-account stores are linked when present. Missing canonical stores are not created by
-enrollment. Links are checked again on switching to the extra account; an existing conflicting
+enrollment. Links are checked again on switching to an extra account; an existing conflicting
 history/config store is never hidden or overwritten. Native atomic replacement can replace a file
 symlink; the next check reports a conflict rather than discarding user data (disposable cleanup/
 updater stamps and the changelog cache are simply relinked). Directory links
@@ -304,17 +306,19 @@ Separate: `.credentials.json`, native `.claude.json`, account-state `backups/`, 
 remote-settings and policy-limits caches. `cache/model-catalog` remains account-local;
 `cache/changelog.md` is shared by link. Default deliberately keeps `CLAUDE_CONFIG_DIR` **unset**:
 setting it to `~/.claude` would move account state from `~/.claude.json` to
-`~/.claude/.claude.json`. The extra folder's `.claude.json` retains its own OAuth identity and
+`~/.claude/.claude.json`. Each extra folder's `.claude.json` retains its own OAuth identity and
 feature/model caches. At enrollment/switch it mirrors canonical per-project trust,
 allowedTools, external-include approvals and MCP preferences, plus a small whitelist of global
 UI/install preferences. This is default-to-extra preference synchronization, not a shared
 account-state file. The host's explicit policy remains authoritative; account/organization
 managed policy can legitimately differ, and sharing history does not merge provider accounts.
 
-#### Real two-account acceptance (Manager + Dan, after merge/activation)
+#### Real enrolled-account acceptance (Manager + Dan, after merge/activation)
 
-1. Enroll the other account and inspect `claude_accounts status --json`; check the two actual
-   emails and active label. Restart the app at a quiet moment and reload desktop and phone.
+Repeat these checks for each non-default enrolled label, using it as B and the starting account as A.
+
+1. Enroll the additional accounts and inspect `claude_accounts status --json`; check all actual
+   emails and the active label. Restart the app at a quiet moment and reload desktop and phone.
    Run `python3 scripts/claude_account_acceptance.py --live --label EXTRA_LABEL` (the label held
    in the extra folder, not the default). This read-only check verifies real links/preferences
    and all three folders' launch parity; it does not replace the real native-turn checks below.

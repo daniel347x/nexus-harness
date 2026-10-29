@@ -38,6 +38,10 @@ function panel() {
   const personal = element({ 'data-account': 'personal' });
   const work = element({ 'data-account': 'work' });
   const buttons = [personal, work];
+  const buttonRow = element();
+  personal.parentNode = buttonRow;
+  work.parentNode = buttonRow;
+  buttonRow.appendChild = function (node) { this.children.push(node); buttons.push(node); };
   const viewing = element(), switchButton = element(), cancel = element(), quotas = element(), quotaStatus = element(), refresh = element();
   const parts = {
     '[data-account-current]': current,
@@ -57,18 +61,21 @@ function panel() {
     setAttribute(name, value) { this.attrs[name] = String(value); },
     getAttribute(name) { return this.attrs[name] ?? null; },
   };
-  return { root, current, identity, status, personal, work, buttons, viewing, switchButton, cancel, quotas, quotaStatus, refresh };
+  return { root, current, identity, status, personal, work, buttons, buttonRow, viewing, switchButton, cancel, quotas, quotaStatus, refresh };
 }
 
-function accounts({ selected = 'personal', epoch = 4, available = true, installed = true, operation = null, error = null } = {}) {
+function accounts({ selected = 'personal', epoch = 4, available = true, installed = true, operation = null, error = null,
+  third = false } = {}) {
+  const rows = [
+    { label: 'personal', enrolled: true, identity: { email: 'personal@example.test', plan: 'max' }, active: selected === 'personal' },
+    { label: 'work', enrolled: true, identity: { email: 'work@example.test', plan: 'max' }, active: selected === 'work' },
+  ];
+  if (third) rows.push({ label: 'third', enrolled: true, identity: { email: 'third@example.test', plan: 'max' }, active: selected === 'third' });
   return {
     schemaVersion: 1, backend: 'claude-accounts', status: available ? 'ready' : 'unavailable',
-    installed, available, labels: ['personal', 'work'],
+    installed, available, labels: third ? ['personal', 'work', 'third'] : ['personal', 'work'],
     selected: available ? { label: selected, epoch, identity: { email: selected + '@example.test', plan: 'max' } } : null,
-    accounts: [
-      { label: 'personal', enrolled: true, identity: { email: 'personal@example.test', plan: 'max' }, active: selected === 'personal' },
-      { label: 'work', enrolled: true, identity: { email: 'work@example.test', plan: 'max' }, active: selected === 'work' },
-    ],
+    accounts: rows,
     operation, error,
   };
 }
@@ -263,7 +270,8 @@ test('before the one-time enrollment it says how to enrol, and starts nothing', 
   assert.equal(page.ui.personal.disabled, false);
   assert.equal(page.ui.work.disabled, false);
   assert.equal(page.ui.switchButton.disabled,true);
-  assert.match(page.ui.status.textContent, /enroll work/);
+  assert.match(page.ui.status.textContent, /no other Claude account is enrolled yet/);
+  assert.match(page.ui.status.textContent, /enroll ‹label› --email ‹email›/);
   assert.equal(page.ui.root.getAttribute('data-phase'), 'unconfigured');
   assert.equal(page.requests.filter((request) => request.method === 'POST').length, 0);
 });
@@ -420,6 +428,76 @@ test('recovery receipts keep unknown/starting query-only and show failed switch/
   assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
   assert.equal(page.ui.work.getAttribute('data-active'), 'false');
   assert.equal(page.requests.filter(r => r.method === 'POST').length, 0);
+});
+
+test('a third enrolled label gets its own view button, quota and explicit Switch', async () => {
+  const page = boot({ routes: [
+    { status: 200, body: accounts({ third: true }) },
+    { status: 202, body: { schemaVersion: 1, backend: 'claude-accounts', operation: operation('waiting', 'third') } },
+  ], quotaRoute: label => ({ status: 200, body: quota(label, 21) }) });
+  await tick();
+  const third = page.ui.buttons.find(button => button.getAttribute('data-account') === 'third');
+  assert.ok(third, 'the server-reported third label is offered');
+  assert.equal(third.textContent, 'Third', 'an unknown label is capitalized for display');
+  assert.equal(third.getAttribute('aria-pressed'), 'false');
+  third.listeners.click();
+  await tick();
+  assert.match(page.ui.viewing.textContent, /Viewing Third · NOT active; Personal stays active/);
+  assert.match(page.ui.quotas.outerHTML, /21% used/, 'the third account reads its own quota');
+  assert.equal(page.ui.switchButton.disabled, false, 'Switch is offered for the viewed non-active account');
+  assert.equal(page.ui.switchButton.textContent, 'Switch to Third');
+  page.ui.switchButton.listeners.click();
+  await tick();
+  const post = page.requests.find(request => request.method === 'POST');
+  assert.deepEqual(post.body, { schemaVersion: 1, backend: 'claude', account: 'third', operationId: 'op-1' });
+});
+
+test('the selected third label drives the default view, never a fixed personal default', async () => {
+  const page = boot({ body: accounts({ selected: 'third', third: true }) });
+  await tick();
+  assert.equal(page.ui.current.textContent, 'Third');
+  assert.equal(page.ui.identity.textContent, 'third@example.test · max');
+  const third = page.ui.buttons.find(button => button.getAttribute('data-account') === 'third');
+  assert.equal(third.getAttribute('aria-pressed'), 'true');
+  assert.equal(third.getAttribute('data-active'), 'true');
+  assert.equal(page.ui.personal.getAttribute('data-active'), 'false');
+  assert.equal(page.ui.switchButton.disabled, true, 'the active third account is not a switch target');
+});
+
+test('every non-active enrolled account is a Switch destination, without a three-account cap', async () => {
+  const body = accounts({ third: true });
+  body.accounts.push({ label: 'fourth-4', enrolled: true, identity: {} });
+  body.labels.push('fourth-4');
+  for (const label of ['work', 'third', 'fourth-4']) {
+    const page = boot({ body, routes: [
+      { status: 200, body },
+      { status: 202, body: { operation: operation('waiting', label) } },
+    ] });
+    await tick();
+    page.ui.buttons.find(button => button.getAttribute('data-account') === label).listeners.click();
+    assert.equal(page.ui.switchButton.disabled, false, label);
+    page.ui.switchButton.listeners.click();
+    await tick();
+    assert.equal(page.requests.find(request => request.method === 'POST').body.account, label);
+  }
+});
+
+test('new enrollments appear on refresh and static labels absent from status stay hidden', async () => {
+  const third = accounts({ third: true, selected: 'third' });
+  const onlyThird = { ...third, accounts: third.accounts.filter(row => row.label === 'third'), labels: ['third'] };
+  const page = boot({ routes: [{ status: 200, body: onlyThird }, { status: 200, body: third }] });
+  await tick();
+  assert.equal(page.ui.personal.hidden, true);
+  assert.equal(page.ui.work.hidden, true);
+  assert.equal(page.ui.current.textContent, 'Third');
+  await page.api.get(page.ui.root).refresh(false);
+  await tick();
+  assert.equal(page.ui.personal.hidden, false);
+  assert.equal(page.ui.work.hidden, false);
+  assert.equal(page.ui.buttons.filter(button => button.getAttribute('data-account') === 'third').length, 1);
+  page.ui.work.listeners.click();
+  assert.equal(page.ui.switchButton.textContent, 'Switch to Work');
+  assert.equal(page.ui.switchButton.disabled, false);
 });
 
 test('already selected says service unchecked and recovery-required exposes the same-ID command', async () => {

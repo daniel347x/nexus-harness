@@ -235,7 +235,7 @@ body.claude-mode #claude-effective { margin:1px 0 3px; padding:2px 8px; font-siz
 #opencode-context, #opencode-observation { color: var(--dim); margin: 3px 0; }
 #opencode-receipts { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12em; overflow: auto; }
 
-/* Claude account switch (account-switch.js): who is signed in, and the two fixed labels beside the pane status. */
+/* Claude account switch (account-switch.js): active login and enrolled labels beside the pane status. */
 .account-switch { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 12px; min-width: 0; max-width: 100%; position: relative; }
 .account-switch .account-label { color: var(--dim); }
 .account-switch .pill { max-width: 10em; padding: 1px 9px; }

@@ -284,7 +284,7 @@ def _failed(receipt):
 #   id=opc@claude_account_acceptance_main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Run folder-parity acceptance; synthetic by default, --live reads actual native auth status and checks the real second folder without inference turns, host actions or configuration writes.,
+#   comment=Run folder-parity acceptance; synthetic by default, --live accepts any enrolled label and checks that extra folder via native auth status without inference turns, host actions or configuration writes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
@@ -292,7 +292,7 @@ def main(argv=None):
     parser.add_argument('--live', action='store_true',
                         help='check the real enrolled second folder read-only (native auth status only; '
                              'no inference turn, no host)')
-    parser.add_argument('--label', choices=accounts.LABELS,
+    parser.add_argument('--label', metavar='LABEL',
                         help='the enrolled label to check in --live mode')
     parser.add_argument('--json', action='store_true', help='print the receipt as one JSON object')
     args = parser.parse_args(argv)

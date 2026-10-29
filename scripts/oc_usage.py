@@ -13,7 +13,7 @@ Spends no model quota on either side:
     account's own CLAUDE_CONFIG_DIR) → five-hour, weekly (all models) and every model-scoped weekly limit (Fable
     today). Every reading names the account it belongs to (label, epoch and a stable login identity, never the token).
     `--account ‹label›` reads ONE named account instead — resolved against the live native logins, never selecting it,
-    never touching ChatGPT — so the Manager can see whether the other account has room before a deliberate switch.
+    never touching ChatGPT — so the Manager can compare enrolled accounts' room before a deliberate switch.
     All callers (pane and CLI) share one private identity-keyed snapshot: ordinary quota TTL 120s, banked resets
     1h, an interprocess lock and persistent 429 Retry-After/backoff (shared across readers per account/endpoint).
     Primary quota is read first; its 429 stops all GETs, while a secondary banked-only 429 never hides healthy quota.
@@ -635,7 +635,7 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
 
 def claude_frame_line(rows: list[dict] | None = None, account: dict | None = None) -> str | None:
     """Fallback: the host's newest native rate-limit frame for the account named (default: the SELECTED one; an
-    explicit read names the other account), or None when the host is unreachable. Frames of any other account are
+    explicit read names any enrolled account), or None when the host is unreachable. Frames of any other account are
     never printed as the current quota."""
     try:
         from oc_backend import connect, quota_line, quota_snapshot
@@ -1069,7 +1069,7 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI: Claude active/named reads share an identity-keyed private cache and provider backoff with pane readers; --refresh requests a deliberate Claude refresh (30s minimum, never bypasses 429). ChatGPT account/renewal/list behavior remains independent; --json retains provenance and stale age, never tokens or OpenCode credential changes.,
+#   comment=Subscription quota CLI: any enrolled Claude label shares its identity-keyed private cache and provider backoff with pane readers; --refresh requests a deliberate Claude refresh (30s minimum, never bypasses 429). ChatGPT account/renewal/list behavior remains independent; --json retains provenance and stale age, never tokens or OpenCode credential changes.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
@@ -1081,7 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="read only this provider (default: both); with --account it says which kind of account the "
                          "label names")
     ap.add_argument("--account", metavar="LABEL",
-                    help="read this account explicitly: a Claude account (personal/work) by default, or with "
+                    help="read this account explicitly: any enrolled Claude label by default, or with "
                          "--provider chatgpt a configured ChatGPT account; nothing is selected or switched")
     ap.add_argument("--list-accounts", action="store_true",
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "

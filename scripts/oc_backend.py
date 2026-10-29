@@ -452,12 +452,12 @@ def selected_account() -> dict:
 #   id=oc-backend@account_for_label,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Resolve a fixed personal/work label through the live native logins (claude_headless.accounts.resolve_account) for an explicit read of that account's quota; the selection is neither consulted nor changed, and a label no enrolled Max login currently holds is a loud SeatError.,
+#   comment=Resolve any enrolled label through the live native logins (claude_headless.accounts.resolve_account) for an explicit read of that account's quota; the selection is neither consulted nor changed, and a label no enrolled Max login currently holds is a loud SeatError.,
 # ]
 def account_for_label(label: str) -> dict:
-    """The Claude account a personal/work label names right now, with its real native identity.
+    """The Claude account an enrolled label names right now, with its real native identity.
 
-    Used by `oc.sh usage --account ‹label›` so the Manager can inspect the OTHER account without selecting it.
+    Used by `oc.sh usage --account ‹label›` so the Manager can inspect any account without selecting it.
     `resolve_account` asks each enrolled folder's own `claude auth status`, so a manual login change is never
     mistaken for the old label. Read-only: nothing about the registry or the selector is written.
     """

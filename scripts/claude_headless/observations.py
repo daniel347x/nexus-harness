@@ -18,6 +18,8 @@ import signal
 import time
 import uuid
 
+from .accounts import valid_label
+
 
 REPO = Path(__file__).resolve().parents[2]
 SCHEMA = 'observation/1'
@@ -95,8 +97,20 @@ def _argv_observation(argv):
             return _argv_observation(['oc_timer.py', *args[1:]])
         if args[:1] in (['seat'], ['claude']):
             return _argv_observation(['oc_seat.py', *args[1:]])
-        if args[:1] == ['usage'] and all(a in ('--json', '--refresh', '--account', '--provider',
-                                                  'personal', 'work', 'claude', 'chatgpt') for a in args[1:]):
+        if args[:1] == ['usage']:
+            options = list(args[1:])
+            while options:
+                option = options.pop(0)
+                if option in ('--json', '--refresh'):
+                    continue
+                key, separator, value = option.partition('=')
+                if key in ('--account', '--provider'):
+                    if not separator and options:
+                        value = options.pop(0)
+                    if (key == '--account' and valid_label(value)) or (
+                            key == '--provider' and value in ('claude', 'chatgpt')):
+                        continue
+                return [], 'unrecognised usage arguments'
             return [{'kind': 'quota_poll', 'argv': args}], None
     if _script(argv[0], ('oc_timer.py',)) and args and _duration(args[0]) is not None:
         if len(args) == 1 or (len(args) == 3 and args[1] == '--label'):

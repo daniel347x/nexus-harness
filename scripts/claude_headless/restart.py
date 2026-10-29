@@ -1462,7 +1462,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "native owner refuses the restart")
     parser.add_argument('--strict', action='store_true',
                         help='reject residual OpenCode warnings in the composition preflight')
-    parser.add_argument('--account', choices=('personal', 'work'), default=None,
+    parser.add_argument('--account', metavar='LABEL', default=None,
                          help='select an enrolled native Max login only after the old host stops')
     parser.add_argument('--notify-manager', action='store_true',
                          help='with --account and --resume: one labelled switch outcome message wakes the Manager')

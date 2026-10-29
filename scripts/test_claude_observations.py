@@ -25,6 +25,8 @@ from claude_headless.store import Store, private_dir
     ('bash -lc "sleep 60; date -u"', 'timer'),
     ('while true; do oc.sh seat info ses_worker; sleep 5; done', 'read_only_poll'),
     ('while true; do oc.sh usage --account work --json; sleep 60; done', 'read_only_poll'),
+    ('while true; do oc.sh usage --account third --json; sleep 60; done', 'read_only_poll'),
+    ('oc.sh usage --account=max-4 --provider=claude --json', 'quota_poll'),
     ('cd /a/repo && oc_seat.sh wait ses_worker --max 540', 'session_doorbell'),
     ('sleep 1; printf "woke up"', 'timer'),
     ('sleep 1; echo done', 'timer'),
@@ -47,6 +49,8 @@ def test_current_and_legacy_full_effect_grammar(command, kind):
     'while true; do sleep 5; touch output; done', 'bash -lc "sleep 1; touch output"',
     'env PATH=/evil sleep 60', '/evil/sleep 60', '/evil/oc_seat.sh wait ses_worker',
     'oc_seat.py wait ses_worker --unknown', 'sleep -1', 'sleep inf',
+    'oc.sh usage --account', 'oc.sh usage --provider third',
+    'oc.sh usage third --json', 'oc.sh usage --account third --buy-credits',
 ])
 def test_real_work_and_unknown_effects_are_not_disposable(command):
     assert obs.recognize(command)['detachable'] is False

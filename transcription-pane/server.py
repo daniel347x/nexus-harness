@@ -19,7 +19,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/focus-request         the current request and its state (pane, or a CodeNomad page with ?watcherId=)
   POST /api/focus-request/claim   CodeNomad text/plain compare-and-claim {nonce, watcherId, visible}
   POST /api/focus-request/report  CodeNomad text/plain outcome {nonce, watcherId, code done|failed|no-tab, ...}
-  GET  /api/usage[?account=personal|work&refresh=1] cached allotments; one Claude cache per login (the
+  GET  /api/usage[?account=LABEL&refresh=1] cached allotments for any enrolled Claude label; one cache per login (the
                                   default view and the same named active label share it) beside an
                                   independent GPT cache; named views read only that Claude login;
                                   same origin policy as /m, read-only
@@ -51,7 +51,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/files/meta            {"paths": [...]} → each file's existence, size, mtime, type and image width/height
   GET  /api/claude/accounts       the selected Claude account, its labels and public identity, and the last switch
                                   operation (same Claude origin policy; never a login folder path or a secret)
-  POST /api/claude/account-switch one durable, fixed-label switch {schemaVersion 1, backend, account, operationId},
+  POST /api/claude/account-switch one durable, enrolled-label switch {schemaVersion 1, backend, account, operationId},
                                   queued through the existing guarded restart; the same operationId never starts a second
   GET  /api/claude/account-switch[?operationId=…] the operation's phase: waiting → switching → active (or refused/failed)
   POST /api/claude/account-switch/cancel atomically cancel a waiting operation before old-process stopping begins
@@ -615,8 +615,8 @@ class UsageReadings:
 
     def snapshot(self, force=False, account=None):
         if account is not None:
-            if account not in claude_accounts.LABELS:
-                raise ReaderError(400, 'schema', 'usage account must be personal or work')
+            if not claude_accounts.valid_label(account):
+                raise ReaderError(400, 'schema', 'usage account must be an enrolled lowercase label')
             return {"schemaVersion": 1, "backend": "usage", "account": account,
                     **self._account(account).snapshot_body(force=force)}
         try:
@@ -624,7 +624,7 @@ class UsageReadings:
         except Exception:
             selected = None
         label = selected.get('label') if isinstance(selected, dict) else None
-        cache = self._account(label) if label in claude_accounts.LABELS else self.selected
+        cache = self._account(label) if claude_accounts.valid_label(label) else self.selected
         cache.check_selected(selected)  # a login change drops its reading before anything is shown
         claude_body = cache.snapshot_body(force=force)
         gpt_body = self.chatgpt_snapshot(force=force)
@@ -2494,7 +2494,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_accounts_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Fixed-label account reads plus deliberate guarded switch/cancel using backend claude; POST /account-switch/cancel arbitrates an exact waiting operation through its durable pre-stop gate. Strict same-origin JSON carries IDs/labels only, never paths or credentials.,
+    #   comment=Enrolled-label account reads (whatever the CLI status reports) plus deliberate guarded switch/cancel using backend claude; POST /account-switch/cancel arbitrates an exact waiting operation through its durable pre-stop gate. Strict same-origin JSON carries IDs/labels only, never paths or credentials.,
     # ]
     def _claude_accounts_route(self, path, query):
         accounts = getattr(self.server, 'claude_accounts', _accounts_switch)
@@ -2732,7 +2732,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._usage_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read-only cached usage under the /m origin policy: optional personal/work views read that Claude login without selection or GPT access; the default view shares the active label's one account cache and composes it with the independent GPT cache. Strict optional refresh=1 is a deliberate read the cache still bounds, and it never bypasses a provider backoff.,
+    #   comment=Read-only cached usage under the /m origin policy: optional account=LABEL views read any enrolled Claude login (personal, work, third or later) without selection or GPT access; the default view shares the active label's one account cache and composes it with the independent GPT cache. Strict optional refresh=1 is a deliberate read the cache still bounds, and it never bypasses a provider backoff.,
     # ]
     def _usage_route(self, query):
         try:
@@ -2743,10 +2743,10 @@ class Handler(BaseHTTPRequestHandler):
                 q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=2)
                 if (set(q) - {'refresh', 'account'} or any(len(v) != 1 for v in q.values())
                         or ('refresh' in q and q['refresh'] != ['1'])
-                        or ('account' in q and q['account'][0] not in claude_accounts.LABELS)):
+                        or ('account' in q and not claude_accounts.valid_label(q['account'][0]))):
                     raise ValueError()
             except ValueError:
-                raise ReaderError(400, 'schema', 'usage takes optional account=personal|work and refresh=1') from None
+                raise ReaderError(400, 'schema', 'usage takes optional account=LABEL (lowercase letters, digits, hyphens) and refresh=1') from None
             args = {'force': q.get('refresh') == ['1']}
             if 'account' in q:
                 args['account'] = q['account'][0]
