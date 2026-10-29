@@ -78,7 +78,7 @@
       resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
-      cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
+      cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
@@ -861,7 +861,7 @@
     async function loadProgramCards(afterWrite=false) {
       const cards=state.cards;if(cards.available===false)return;
       if(cards.busy){if(afterWrite)cards.again=true;return;}
-      cards.busy=true;const revision=state.starRevision;
+      cards.busy=true;cards.nextPoll=Date.now()+10000;const revision=state.starRevision;
       try {
         const data=await json('/api/program-cards',{},Infinity);
         if(data?.schemaVersion!==1 || !Array.isArray(data.groups))throw Error('invalid cards schema');
@@ -4896,11 +4896,14 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Visible-page refreshes keep host summaries, Claude activity, fast OpenCode busy/call facts, the selected validated OpenCode Manager's own two-second readback and glances independent of the two-slot optional-detail lane; refresh the visible freshness caption and admit newly visible details without walking native history. Phone remains sidebar-only; conversation paging is unchanged.,
+    //   comment=The visible page's existing poll clock keeps local cards on the sidebar's ten-second cadence even during a slow inventory/conversation read; no Workflowy or extra timer. Host summaries, backend activity, Manager readback, glances and optional details retain independent lanes. History reads no live sidebar data; an explicitly open card still reads its local file. Conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
-      if(state.pollBusy || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;state.pollBusy=true;
+      if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
+      // Card files are local and must not wait behind a minutes-long inventory or conversation page.
+      if((!state.archive || state.cards.popup) && Date.now()>=state.cards.nextPoll)void loadProgramCards();
+      if(state.pollBusy)return;state.pollBusy=true;
       try {
         // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).
         const live=!state.archive;

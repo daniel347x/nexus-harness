@@ -104,6 +104,11 @@
     const freshCalls=fx.calls.filter(([u])=>u.includes('fresh=1')).length;
     fx.programs[0].result.text='A newer locally written Result';await api.list();await until(()=>body().textContent.includes('A newer locally written Result'),'list-cycle refresh');
     check('existing list cycle updates the open popup locally, no Workflowy read',fx.calls.filter(([u])=>u.includes('fresh=1')).length===freshCalls);
+    fx.programs[0].result.text='Latest local card while the inventory and conversation wait';
+    api.state.inventoryBusy=api.state.pollBusy=true;api.state.cards.nextPoll=0;await api.poll();
+    await until(()=>body().textContent.includes('Latest local card while'),'local refresh bypasses slow readers');
+    check('the existing poll clock refreshes local cards even while inventory and conversation are in flight',fx.calls.filter(([u])=>u.includes('fresh=1')).length===freshCalls);
+    api.state.inventoryBusy=api.state.pollBusy=false;
     const held=card('CARD01');overlay().dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
     fx.programs[0].purpose.text='A card update held while a finger is down';await api.loadProgramCards();
     check('background card arrival never rebuilds under a finger',card('CARD01')===held&&!held.textContent.includes('held while'));
