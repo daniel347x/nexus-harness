@@ -301,15 +301,18 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop has 
   const js=fs.readFileSync(path.join(root,'m.js'),'utf8');
   assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src='\/glimpse\.html';/);
   assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse'\) \{ await pollReceipts\(\); pollControls\(\); return; \}/);
-  // The desktop: the header's 📄 View is a button (no link, no new tab); OpenCode mode's sheet and the conversation
-  // column's View pane each hold one lazy, unsandboxed frame whose id keys View's history as the desktop's.
-  const index=fs.readFileSync(path.join(root,'index.html'),'utf8'),link=index.match(/<[a-z]+ id="glimpse-link"[^>]*>/)?.[0];
-  assert.match(link,/^<button id="glimpse-link" type="button"/);assert.doesNotMatch(index,/target="_blank"|href="\/glimpse\.html"/);
+  // The desktop: the header's 📄 View is the fifth pane toggle, a button (no link, no new tab), starting hidden; OpenCode
+  // mode's sheet and the View pane right of the conversation each hold one lazy, unsandboxed frame whose id keys View's
+  // history as the desktop's.
+  const index=fs.readFileSync(path.join(root,'index.html'),'utf8'),toggle=index.match(/<[a-z]+ [^>]*data-pane-toggle="view"[^>]*>/)?.[0];
+  assert.match(toggle,/^<button type="button" class="mini" data-pane-toggle="view" aria-pressed="false"/);assert.doesNotMatch(index,/id="glimpse-link"|target="_blank"|href="\/glimpse\.html"/);
   for(const [name,html] of [['index.html',index],['sessions.html',fs.readFileSync(path.join(root,'sessions.html'),'utf8')]]){
     const frame=html.match(/<iframe id="desktop-view-frame"[^>]*>/)?.[0];
     assert.ok(frame,name+' has the desktop View frame');assert.doesNotMatch(frame,/sandbox|src=|srcdoc/,name+': unsandboxed, loaded on first use');
   }
-  assert.match(fs.readFileSync(path.join(root,'sessions.html'),'utf8'),/<button id="pane-conversation"[^>]*>💬 Conversation<\/button>\s*<button id="pane-view"[^>]*>📄 View<\/button>/);
+  // The sessions page on its own (no editor header around it) keeps one 📄 View button of its own; no Conversation | View tabs.
+  const sessions=fs.readFileSync(path.join(root,'sessions.html'),'utf8');
+  assert.match(sessions,/<button id="pane-view" type="button" aria-pressed="false"[^>]*>📄 View<\/button>/);assert.doesNotMatch(sessions,/id="pane-conversation"|role="tab/);
   const app=fs.readFileSync(path.join(root,'app.js'),'utf8');
   assert.doesNotMatch(app,/window\.open|\.open\('\/glimpse/,'the editor page never opens a tab');
   assert.match(app,/globalThis\.opcOpenInView = \(handle, context\) => \{[^}]*inspectorTurn\(\)[\s\S]{0,200}?desktopOpenInView\(handle,/);

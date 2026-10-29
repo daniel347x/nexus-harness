@@ -55,14 +55,11 @@
 <div class="children-foot"><span id="subagents-status" role="status"></span><button id="subagents-refresh" class="link" title="Refresh subagents: return to the first page and resume automatic discovery" hidden>refresh</button><button id="subagents-more" class="link" disabled hidden>more</button></div></section>
 </aside>
 <div id="sessions-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Session list width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow the session list; remembered in this browser"></div>
-<section id="history" aria-label="Stored conversation" data-pane="conversation">
-<!-- The conversation column's two panes: the conversation, or View (glimpse.html, loaded on first use) over it in place.
-     The conversation stays laid out underneath, so 💬 brings it back exactly as it was left, Following included. -->
-<div id="history-switch" class="pane-switch" role="tablist" aria-label="Conversation or View">
-<button id="pane-conversation" type="button" role="tab" aria-selected="true" title="The conversation, exactly as you left it">💬 Conversation</button>
-<button id="pane-view" type="button" role="tab" aria-selected="false" title="View: NEXUS documents and their history. A handle clicked anywhere in the Manager App opens here">📄 View</button>
+<section id="history" aria-label="Stored conversation">
+<!-- Only on this page on its own (no editor around it, whose header has the 📄 View pane toggle): show or hide View. -->
+<div id="history-switch" class="pane-switch">
+<button id="pane-view" type="button" aria-pressed="false" title="Show or hide View: NEXUS documents and their history, right of the conversation. A handle clicked on this page opens there">📄 View</button>
 </div>
-<div id="desktop-view" class="desktop-view" role="tabpanel" aria-label="View" hidden><iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe></div>
 <div id="history-topbar"><span id="context-gauge" class="context-gauge" data-known="false" role="img" aria-label="Context gauge: unknown" title="Context: no figure known yet"></span>
 <span id="history-session-name" hidden></span>
 <div id="history-activity" role="status" aria-live="off">Choose a session</div>
@@ -100,6 +97,10 @@
 <div id="running-tools" class="running-tools" aria-label="Current running tools" hidden></div>
 <div id="history-viewport" tabindex="0" aria-label="Scrollable stored events"><div id="history-events"></div><div id="history-edge" role="status" hidden></div><div id="history-latest-dock"><button id="history-latest-badge" type="button" hidden>↓ Latest</button></div></div>
 </section>
+<!-- 📄 View: its own column right of the conversation (glimpse.html, loaded on first use), shown only while this page's root
+     carries view-on: the editor around this frame sets it from its 📄 View pane toggle, a page on its own from 📄 View above. -->
+<div id="view-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="View width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow View; remembered in this browser"></div>
+<div id="desktop-view" class="desktop-view" aria-label="View"><iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe></div>
 </main>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>
 <script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/seen-latest.js"></script><script src="/quota-halt.js"></script><script src="/manager-order.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/read-aloud.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/handle-links.js"></script>

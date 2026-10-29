@@ -12,11 +12,15 @@ CodeNomad heartbeats never retarget Claude. The embed is lazy and its hidden pol
 pause. `/sessions` remains an optional standalone read-only convenience.
 **Layout (round 5):** `[transcription column | tool column] | conversation`. One draggable
 divider sets the transcription/conversation split, another the tool column's width (pointer or
-Left/Right arrows, Home/End; both remembered in this browser). Four header toggles right of
-📄 View (**✎ Dictation · ⚙ Tool · ☰ Sidebar · 💬 Conversation**, Claude mode only, disabled in
-OpenCode mode) show or hide those panes in any combination, remembered in this browser: a hidden
-pane is hidden by CSS, never reloaded, its divider goes with it and the visible panes take its
-room (all off leaves only the header); 📄 View shows a hidden conversation column again. The tool inspector lives in
+Left/Right arrows, Home/End; both remembered in this browser). Five header toggles
+(**✎ Dictation · ⚙ Tool · ☰ Programs · 💬 Conversation · 📄 View**, Claude mode; in OpenCode mode the first four are
+disabled and 📄 View opens View's sheet over the pane) show or hide those panes in any combination, remembered in this
+browser: a hidden pane is hidden by CSS, never reloaded, its divider goes with it and the visible panes take its
+room (all off leaves only the header). **📄 View** is a pane of its own right of the conversation, with its own divider,
+and starts hidden (a layout saved before it keeps it hidden); a handle opened in View shows it, and View's Show in
+conversation shows a hidden conversation again. **Usage**, right of the header's **Status**, shows or hides the Claude
+and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
+Claude switch in progress marks the button (**· switching…**). The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
@@ -1405,8 +1409,9 @@ public identity). The app offers every label that status reports and one durable
   reset. The **green ring** stays on the active login; the **blue selection** and **Viewing ‹label› ·
   NOT active; ‹active› stays active** line identify what is shown. Viewing never switches, even while
   another switch waits.
-- **Desktop header:** the same active label/email and read-only account buttons. Tapping an account
-  opens **Quota & switching**, with that account's readings and the separate action buttons.
+- **Desktop header:** the same active label/email and read-only account buttons, behind the header's **Usage**
+  (collapsed by default). Tapping an account opens **Quota & switching**, with that account's readings and the
+  separate action buttons.
 - Only **Switch to ‹label›** for the viewed non-active enrolled account requests a switch. No
   confirmation dialog. It restarts the host once genuine Claude work is quiet. Proven observation-only
   timers, quota sleeps and session/socket doorbells are listed durably and ended rather than waiting
@@ -2135,9 +2140,9 @@ extension's Markdown dock does, by the same code: `static/glimpse.html` loads th
 around the document). `glimpse.js` holds only the request, the returned Markdown with the daemon's
 rows and render spec, and the view/find state; it reads only the bridge routes above. No key, setup
 or model call.
-On the desktop it opens in place, never in a new tab: in Claude mode as the conversation column's **📄 View** pane (the
-**💬 Conversation | 📄 View** switch at the column's top, or the header's **📄 View**), in OpenCode mode as a sheet over the
-pane with **Close** (both below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
+On the desktop it opens in place, never in a new tab: in Claude mode as the **📄 View** pane right of the conversation (the
+header's fifth pane toggle), in OpenCode mode as a sheet over the pane with **Close** (the same header button; both
+below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
 opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
 - **Layout:** at the very top, always, the two history rows (below, under *View history*); under them one thin
@@ -2353,7 +2358,7 @@ point, so selection, copying a whole message, streaming repaints and the readers
   digits-only included (so a date like `20261022` lights up too; opening a non-handle shows View's "did not resolve").
   Not when glued to `ses_`, `cc-`, `#`, `0x`, a path, URL, `=`, `@` or `:`, nor followed by a word character, hyphen
   or `.ext`; never inside a link, a text box, uppercase hex or a 7- or 40-character SHA.
-- **Desktop:** a left-click opens the handle in View, in place: the conversation column's View pane in Claude mode, the
+- **Desktop:** a left-click opens the handle in View, in place: the View pane in Claude mode (shown if it was hidden), the
   sheet in OpenCode mode (read as Node; View's Node / Subtree / Dock switch changes it). The click does not also open the
   tool bar or row under it;
   a drag-selection or a Ctrl/Cmd/Shift/Alt-click is left alone. **Right-click** or a **press-and-hold** (450 ms)
@@ -2477,24 +2482,29 @@ Strip and sheet cards are whole targets: handles inside them are not decorated (
 **Every tree row shows its own handle at its left:** its socket, or `[ap:CORE]-NNN` on a Conductor, where the scripts'
 title did not already show it.
 
-**The desktop View pane** (Claude mode): the sidebar page's conversation column has a switch at its top,
-**💬 Conversation | 📄 View** (`sessions.html`, `showPane` in `sessions.js`).
-- **📄 View** lies over the conversation, from just below the switch: `glimpse.html` in `desktop-view-frame`, loaded on
-  first use, denser than on the phone (13 px reading type, mouse-sized controls). The conversation stays laid out
-  underneath, out of reach (`inert`), its reads and Following going on, so **💬** brings it back exactly as it was left.
-- **Any handle click on the desktop** opens there as a fresh root, and View comes forward: the conversation and the
-  sidebar through `openInView` → `openView`; the editor page through `app.js`'s `desktopOpenInView` → the sessions
-  frame's `opcDesktopView`. A handle in the inspector roots View at the held call's conversation turn, as one in the
-  conversation does (`callTurn`: its bar on screen, else the turn remembered at Inspect), else "tapped in the inspector". The header's **📄 View** (a button)
-  shows it. Nothing opens a new tab; `handle-links.js` keeps one reused View tab only for a page with no View around it.
-- **Opening a session from the sidebar** (its ▤ icon, a subagent's ▤, a twin, a "waits on" link) brings 💬 forward; **Select in
-  sidebar** from View's pop-up never does.
+**The desktop View pane** (Claude mode): a column of its own in the sidebar page, right of the conversation, with its own
+divider (`--view-width`, `pane_view_width_v1`), shown and hidden by the header's fifth pane toggle **📄 View** (`sessions.html`
+`#desktop-view`; `showPane`, `viewChanged`, `revealPane` in `sessions.js`; `paneToggles` in `app.js` marks the page's root
+`view-on`, the shown state under its own key `pane_view_pane_v1`, hidden unless it says `shown`).
+- **📄 View** is `glimpse.html` in `desktop-view-frame`, loaded on first showing, denser than on the phone (13 px reading
+  type, mouse-sized controls). It never covers the conversation, which keeps its reads, position and Following beside it;
+  hidden, View is only hidden, never reloaded, and shown again it takes up a history the sheet changed meanwhile.
+- **Any handle click on the desktop** opens there as a fresh root, showing View when it was hidden (through the editor's
+  `opcRevealPane`, so the toggle and the saved layout follow): the conversation and the sidebar through `openInView` →
+  `openView`; the editor page through `app.js`'s `desktopOpenInView` → the sessions frame's `opcDesktopView`. A handle in
+  the inspector roots View at the held call's conversation turn, as one in the conversation does (`callTurn`: its bar on
+  screen, else the turn remembered at Inspect), else "tapped in the inspector". Nothing opens a new tab; `handle-links.js`
+  keeps one reused View tab only for a page with no View around it.
+- **Opening a session from the sidebar** (its ▤ icon, a subagent's ▤, a twin, a "waits on" link) and **Select in sidebar**
+  from View's pop-up leave View on screen; View's **Show in conversation** shows the conversation when 💬 hid it.
+- The sidebar page on its own (`/sessions`, no editor around it) has its own **📄 View** button above the conversation
+  that shows or hides the same column; View starts hidden there too.
 - **OpenCode mode** (CodeNomad's split, no conversation column): View is a sheet over the whole editor page
   (`index.html` `#view-sheet`, the same `glimpse.html` in its own `desktop-view-frame`), with **Close** (or Escape);
   dictation keeps its text and gets the focus back. No sidebar is on screen there, so its roots show no program position.
 - **One desktop history:** both frames key it `pane_view_history_v1:desktop`. Whichever is shown again takes up a history
   the other changed meanwhile (`sync` in `view-history.js`, `resume` in `glimpse.js`) and renders its current entry.
-- A page reload starts on 💬; the history survives it.
+- A page reload keeps View shown or hidden as it was; the history survives it.
 
 ### ChatGPT accounts: view quota and switch new OpenCode requests
 
@@ -3349,14 +3359,15 @@ it) and shows a turn again, on screen and in another session read from its posit
 `desktop-view.html` loads, at 1400 px, the actual editor page in Claude mode, the actual sidebar page in its frame and
 the actual View page in that page's `desktop-view-frame` (each View frame given `src` gets the same page as `srcdoc`, its
 query inlined), with an inert transport and a 140-row conversation. Real presses on handles cover:
-- **the switch:** 💬 first, View loaded only on first use; View over the conversation from below the switch, the
-  conversation inert; 💬 back at the same scroll, Paused, and Following kept through a reply that arrived meanwhile;
+- **the pane:** Usage collapsed first; View hidden first and loaded only on first use; View a column right of the
+  conversation, which is never inert; View hidden again with the conversation at the same scroll, Paused, and Following
+  kept through a reply that arrived beside View;
 - **the turn root:** the first handle's URL (handle, where, turn); Show in conversation after ⤒ First (read from
   `fromSeq=111`, in view, flashed); a thinking turn opening its thinking;
 - **the sidebar:** a session row's socket as a Programs root, its pop-up's card, Select in sidebar flashing the row with
-  View still on screen; a row opened from the sidebar bringing 💬 forward; an entry added in View;
+  View still on screen; a row opened from the sidebar leaving View on screen; an entry added in View;
 - **the editor around it:** a handle in the inspector (no held call; then the held call's turn, its row paged away and
-  on screen, Show in conversation flashing its bar with no new Inspect); the header's 📄 View; OpenCode mode's sheet (loaded once, the
+  on screen, Show in conversation flashing its bar with no new Inspect); the header's 📄 View toggle; OpenCode mode's sheet (loaded once, the
   stored history taken up, a reroot, Close, Escape); the pane taking up the history the sheet changed;
 - **layout:** the history rows on top and the thin Controls bar folded under them (a root from outside never opens
   it); opened, mouse-sized View controls; 13 px reading type, no sideways page; no page errors.

@@ -29,6 +29,8 @@
         .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'')
         .replace('</body>',()=>scripts.map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;w=frame.contentWindow;d=w.document;root=d.getElementById(kind==='desktop'?'chatgpt-account':'m-chatgpt-account');
+      // The desktop header's Usage (app.js usageToggle, not loaded here) starts collapsed; show the account widgets as it does.
+      if(kind==='desktop'){const usage=d.getElementById('account-usage');if(!usage?.hidden||!usage.contains(root))throw new Error('desktop GPT account is not behind a collapsed Usage');usage.hidden=false;}
       await until(()=>w.OCChatGPTAccounts?.get(root)?.snapshot().status,'controller mount');api=w.OCChatGPTAccounts.get(root);
       if(kind==='phone'){w.fixturePhone.showView('context');await until(()=>!w.fixturePhone.state.pollBusy&&!w.fixturePhone.state.usageBusy);}
       await until(()=>!api.snapshot().statusBusy&&!api.snapshot().quotaBusy,'initial account reads');

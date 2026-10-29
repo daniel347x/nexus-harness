@@ -13,16 +13,21 @@
 <body>
   <header>
     <div class="title">🎙️ Manager App</div>
-    <button id="glimpse-link" type="button" class="mini" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. Claude mode: in the conversation column (💬 brings the conversation back); OpenCode mode: over this pane, with Close. Dictation stays as it is">📄 View</button>
-    <!-- Pane toggles (app.js paneToggles; Claude mode): pressed = shown. A hidden pane is hidden, never reloaded, and the panes left take its room. -->
+    <!-- Pane toggles (app.js paneToggles; Claude mode): pressed = shown. A hidden pane is hidden, never reloaded, and the panes left take its room.
+         📄 View starts hidden; in OpenCode mode it opens View over this pane instead (the sheet below). -->
     <span id="pane-toggles" class="pane-toggles" role="group" aria-label="Show or hide panes">
       <button type="button" class="mini" data-pane-toggle="dictation" aria-pressed="true" title="Show or hide the dictation column (the draft stays as it is)">✎ Dictation</button>
       <button type="button" class="mini" data-pane-toggle="tool" aria-pressed="true" title="Show or hide the tool column (the selected call stays held)">⚙ Tool</button>
-      <button type="button" class="mini" data-pane-toggle="sidebar" aria-pressed="true" title="Show or hide the sidebar: Programs and Manager sessions">☰ Sidebar</button>
-      <button type="button" class="mini" data-pane-toggle="conversation" aria-pressed="true" title="Show or hide the conversation column (and its View pane); 📄 View shows it again">💬 Conversation</button>
+      <button type="button" class="mini" data-pane-toggle="sidebar" aria-pressed="true" title="Show or hide the Programs pane: programs and Manager sessions">☰ Programs</button>
+      <button type="button" class="mini" data-pane-toggle="conversation" aria-pressed="true" title="Show or hide the conversation column">💬 Conversation</button>
+      <button type="button" class="mini" data-pane-toggle="view" aria-pressed="false" title="Show or hide View, right of the conversation: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. A handle clicked anywhere in the Manager App opens it">📄 View</button>
     </span>
     <div id="status" class="status">starting…</div>
     <button id="status-history" type="button" class="mini" title="Full Send, Refine and other status messages from this page">Status</button>
+    <!-- Usage (app.js usageToggle): shows or hides the account widgets after it, as a group (they wrap together); collapsed
+         by default and remembered. Hidden, they keep working; a Claude account switch in progress marks the button. -->
+    <button id="usage-toggle" type="button" class="mini" aria-pressed="false" aria-controls="account-usage" title="Show or hide the Claude and GPT accounts: active login, quota and switching">Usage</button>
+    <div id="account-usage" class="account-usage" hidden>
     <div id="claude-account" class="account-switch" data-oc-accounts role="group" aria-label="Claude account">
       <span class="account-label">Claude · active</span>
       <span class="pill" data-account-current>—</span>
@@ -57,6 +62,7 @@
           <div class="account-status" data-gpt-status role="status"></div>
         </div>
       </details>
+    </div>
     </div>
   </header>
 
@@ -255,7 +261,7 @@
   </aside>
   </div>
   <!-- OpenCode mode has no conversation column: View opens as a sheet over this pane (loaded on first use), with Close.
-       Claude mode opens View in the conversation column's own View pane instead (sessions.html). -->
+       Claude mode opens View in its own pane right of the conversation instead (sessions.html). -->
   <section id="view-sheet" role="dialog" aria-modal="true" aria-label="View" hidden>
     <div class="view-sheet-head"><strong>📄 View</strong><span class="dim small">dictation stays as it is</span><span class="spacer"></span><button id="view-sheet-close" type="button" class="mini">Close</button></div>
     <iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe>

@@ -29,6 +29,9 @@
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
   const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
+  // The page's two column dividers (sideDivider): the session list's width, and View's, measured from the right.
+  const COLUMNS = Object.freeze({side: {divider: 'sessions-divider', property: '--side-width', key: SIDE_WIDTH, initial: SIDE_DEFAULT, min: SIDE_MIN, max: SIDE_MAX, state: 'sideWidth'},
+    view: {divider: 'view-divider', property: '--view-width', key: 'pane_view_width_v1', initial: 40, min: 16, max: 70, state: 'viewWidth', fromRight: true}});
   // This tab's last accepted Inspect and the conversation it was clicked in (sessionStorage: survives a reload, not the tab).
   const HELD_CALL = 'pane_tool_held';
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
@@ -1578,33 +1581,44 @@
       try{const up=view?.parent && view.parent!==view?view.parent.opcOpenInView:null;if(typeof up==='function')return void up(handle,origin);}catch(_){/* not our origin */}
       view?.open?.('/glimpse.html?handle='+encodeURIComponent(handle),'opc-view');
     }
-    // ---- the desktop View pane: the conversation column's 💬 Conversation | 📄 View (not on the phone's sidebar page).
-    // View lies over the conversation, which stays laid out underneath, out of reach (inert): its scroll, Following and
-    // reads go on, so 💬 brings it back exactly as it was left.
+    // ---- the desktop View pane (not on the phone's sidebar page): a column of its own right of the conversation, shown
+    // while this page's root carries view-on. The editor around this frame owns that mark, as it does the other panes'
+    // (its header pane toggles, app.js paneToggles, remembered there); a page on its own marks itself with its 📄 View.
+    // Hidden, View is only hidden, never reloaded; it never covers the conversation.
     function viewApi() { try{return $('desktop-view-frame')?.contentWindow?.opcGlimpseView || null;}catch(_){return null;} }
-    function viewShown() { return $('history')?.dataset?.pane==='view'; }
+    function viewShown() { return !!doc.documentElement?.classList?.contains('view-on'); }
+    // A pane the editor's toggles hid ('view', 'conversation') shown again through the editor, so its toggle and saved
+    // layout follow; a page on its own has only View to show, by its own mark.
+    function revealPane(pane) {
+      let up=null;try{up=view?.parent && view.parent!==view?view.parent.opcRevealPane:null;}catch(_){up=null;}
+      if(typeof up==='function')return void up(pane);
+      if(pane==='view'){doc.documentElement?.classList?.add('view-on');viewChanged();}
+    }
+    // Called whenever view-on may have changed (the editor calls it after every pane toggle): View coming on screen loads
+    // on first use, or a View already loaded picks up a history another desktop View changed (resume).
+    function viewChanged(resume=true) {
+      const on=viewShown(),was=!!state.viewOn,frame=$('desktop-view-frame');state.viewOn=on;
+      $('pane-view')?.setAttribute('aria-pressed',String(on));
+      if(!on || was || sidebarOnly || !frame?.setAttribute)return;
+      if(!frame.getAttribute('src'))frame.src='/glimpse.html';
+      else if(resume)void viewApi()?.resume?.();
+    }
     // @beacon[
     //   id=opc-pane@desktopShowPane,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop conversation column's switch: 'view' shows the View pane over the conversation (glimpse.html in desktop-view-frame, loaded on first use; a View already loaded picks up a history another desktop View changed, resume), the conversation underneath kept laid out and made inert; 'conversation' takes View away and the conversation is exactly as it was left, Following included. A deliberate open of a session from the sidebar brings the conversation forward; Select in sidebar never does. A no-op on the phone's sidebar page.,
+    //   comment=The desktop View pane, a column of its own right of the conversation: 'view' shows it (through the editor's 📄 View pane toggle, revealPane, or on a page on its own by its own view-on mark), glimpse.html in desktop-view-frame loading on first use and a View already loaded picking up a history another desktop View changed (viewChanged, resume; not when openView renders its own root). 'conversation' changes nothing now: View never covers the conversation, so the sidebar's deliberate opens leave the columns as they are. A no-op on the phone's sidebar page.,
     // ]
     function showPane(pane,resume=true) {
-      const box=$('history'),frame=$('desktop-view-frame'),panel=$('desktop-view'),switcher=$('history-switch');
-      if(sidebarOnly || !box?.dataset || !frame?.setAttribute || !panel)return false;
-      const show=pane==='view',was=viewShown();
-      if(switcher)box.style?.setProperty?.('--view-top',(switcher.offsetTop+switcher.offsetHeight+3)+'px');
-      box.dataset.pane=show?'view':'conversation';panel.hidden=!show;
-      for(const node of box.children || [])if(node!==switcher && node!==panel)node.inert=show;
-      $('pane-conversation')?.setAttribute('aria-selected',String(!show));$('pane-view')?.setAttribute('aria-selected',String(show));
-      if(show && !frame.getAttribute('src'))frame.src='/glimpse.html';
-      else if(show && !was && resume)void viewApi()?.resume?.();
-      if(!show && was && state.follow && state.session)stickToLatest();
+      if(sidebarOnly || !$('desktop-view') || !$('desktop-view-frame')?.setAttribute)return false;
+      if(pane!=='view')return true;
+      if(!resume)state.viewOn=true; // openView renders its own root: no resume on top of it
+      if(viewShown())viewChanged(resume);else revealPane('view');
       return true;
     }
-    // A handle for View (this page's own taps, or the editor around this frame): a fresh root in the View pane, which
-    // comes forward. A frame not loaded yet starts at /glimpse.html?handle=…&from=…&active=…&where=…&turn=…, a loaded one
-    // gets opcGlimpseView.openHandle, one still loading gets it on load.
+    // A handle for View (this page's own taps, or the editor around this frame): a fresh root in the View pane, which is
+    // shown. A frame not loaded yet starts at /glimpse.html?handle=…&from=…&active=…&where=…&turn=…, a loaded one gets
+    // opcGlimpseView.openHandle, one still loading gets it on load.
     function openView(handle,origin={from:'outside'}) {
       const frame=$('desktop-view-frame');if(sidebarOnly || !frame?.setAttribute || !$('desktop-view'))return false;
       if(!frame.getAttribute('src')) {
@@ -1621,11 +1635,11 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View's conversation-turn root on the desktop (Show in conversation): the conversation pane comes forward on that session (already on screen, else found in the list by its identity, a subagent under its parent, an OpenCode conversation by its ses_ id), the window around the turn is read from its position when it is not on screen (⤒ First's paging, from 20 rows before it, Paused; ↓ Latest returns to the newest), then the turn is scrolled to the middle of the conversation and flashed; a thinking turn opens its thinking, a tool turn flashes its bar (never an Inspect).,
+    //   comment=View's conversation-turn root on the desktop (Show in conversation): the conversation pane, shown again if the editor's 💬 toggle hid it (revealPane; View stays on screen beside it), comes to that session (already on screen, else found in the list by its identity, a subagent under its parent, an OpenCode conversation by its ses_ id), the window around the turn is read from its position when it is not on screen (⤒ First's paging, from 20 rows before it, Paused; ↓ Latest returns to the newest), then the turn is scrolled to the middle of the conversation and flashed; a thinking turn opens its thinking, a tool turn flashes its bar (never an Inspect).,
     // ]
     async function showTurn(turn) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
-      showPane('conversation');
+      if(doc.documentElement?.classList?.contains('hide-conversation'))revealPane('conversation');
       if(identityOf(state.session)!==d.identity) {
         if(d.backend==='opencode'){if(typeof d.id!=='string' || !d.id.startsWith('ses_')){notice('That conversation cannot be opened from here.',true);return false;}await openOpenCode(d.id);}
         else {
@@ -5071,35 +5085,35 @@
     //   id=opc-pane@sideDivider,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The draggable divider between the session list and the conversation (pointer capture, Left/Right arrows, Home/End), the round-5 column-divider pattern: one percent width in a CSS variable, clamped and remembered in this browser.,
+    //   comment=The page's draggable column dividers (pointer capture, Left/Right arrows, Home/End), the round-5 column-divider pattern: the session list's width beside the conversation (--side-width) and View's from the right (--view-width), each one percent of main in a CSS variable, clamped and remembered in this browser.,
     // ]
-    function setSideWidth(value,save=false) {
-      const main=$('sessions-divider')?.parentNode,width=Math.max(SIDE_MIN,Math.min(SIDE_MAX,Number.isFinite(value)?value:SIDE_DEFAULT));
-      state.sideWidth=width;main?.style?.setProperty?.('--side-width',width+'%');
-      $('sessions-divider')?.setAttribute?.('aria-valuenow',String(Math.round(width)));
-      if(save)try{doc.defaultView?.localStorage?.setItem(SIDE_WIDTH,String(Math.round(width*10)/10));}catch(_){/* display preference only */}
+    function setSideWidth(value,save=false,column=COLUMNS.side) {
+      const c=column,main=$(c.divider)?.parentNode,width=Math.max(c.min,Math.min(c.max,Number.isFinite(value)?value:c.initial));
+      state[c.state]=width;main?.style?.setProperty?.(c.property,width+'%');
+      $(c.divider)?.setAttribute?.('aria-valuenow',String(Math.round(width)));
+      if(save)try{doc.defaultView?.localStorage?.setItem(c.key,String(Math.round(width*10)/10));}catch(_){/* display preference only */}
       return width;
     }
-    function sideDivider() {
-      const divider=$('sessions-divider');if(!divider?.addEventListener)return;
-      let stored=null;try{stored=Number(doc.defaultView?.localStorage?.getItem(SIDE_WIDTH));}catch(_){stored=null;}
-      setSideWidth(stored || SIDE_DEFAULT);
-      divider.setAttribute('aria-valuemin',String(SIDE_MIN));divider.setAttribute('aria-valuemax',String(SIDE_MAX));
+    function sideDivider(column=COLUMNS.side) {
+      const c=column,divider=$(c.divider),sign=c.fromRight?-1:1;if(!divider?.addEventListener)return;
+      let stored=null;try{stored=Number(doc.defaultView?.localStorage?.getItem(c.key));}catch(_){stored=null;}
+      setSideWidth(stored || c.initial,false,c);
+      divider.setAttribute('aria-valuemin',String(c.min));divider.setAttribute('aria-valuemax',String(c.max));
       let drag=null;
-      const finish=()=>{if(!drag)return;drag=null;divider.classList.remove('dragging');doc.body?.classList?.remove('side-dragging');setSideWidth(state.sideWidth,true);};
+      const finish=()=>{if(!drag)return;drag=null;divider.classList.remove('dragging');doc.body?.classList?.remove('side-dragging');setSideWidth(state[c.state],true,c);};
       divider.addEventListener('pointerdown',event=>{
         if(event.button!==0)return;event.preventDefault();divider.focus?.();
         try{divider.setPointerCapture?.(event.pointerId);}catch(_){/* drag still works inside the divider */}
-        drag={id:event.pointerId,x:event.clientX,width:state.sideWidth};divider.classList.add('dragging');doc.body?.classList?.add('side-dragging');
+        drag={id:event.pointerId,x:event.clientX,width:state[c.state]};divider.classList.add('dragging');doc.body?.classList?.add('side-dragging');
       });
       divider.addEventListener('pointermove',event=>{
         if(!drag || drag.id!==event.pointerId)return;
-        const total=divider.parentNode?.getBoundingClientRect?.().width;if(total)setSideWidth(drag.width+(event.clientX-drag.x)/total*100);
+        const total=divider.parentNode?.getBoundingClientRect?.().width;if(total)setSideWidth(drag.width+sign*(event.clientX-drag.x)/total*100,false,c);
       });
       divider.addEventListener('pointerup',finish);divider.addEventListener('pointercancel',finish);divider.addEventListener('lostpointercapture',finish);
       divider.addEventListener('keydown',event=>{
-        if(event.key==='ArrowLeft' || event.key==='ArrowRight'){event.preventDefault();setSideWidth(state.sideWidth+(event.key==='ArrowLeft'?-2:2),true);}
-        else if(event.key==='Home' || event.key==='End'){event.preventDefault();setSideWidth(event.key==='Home'?SIDE_MIN:SIDE_MAX,true);}
+        if(event.key==='ArrowLeft' || event.key==='ArrowRight'){event.preventDefault();setSideWidth(state[c.state]+sign*(event.key==='ArrowLeft'?-2:2),true,c);}
+        else if(event.key==='Home' || event.key==='End'){event.preventDefault();setSideWidth(event.key==='Home'?c.min:c.max,true,c);}
       });
     }
     function wire() {
@@ -5165,15 +5179,15 @@
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
-      sideDivider();
+      sideDivider();sideDivider(COLUMNS.view);
       $('sessions-role').onchange=inventory;
       if($('sessions-view')){$('sessions-view').value=setView();$('sessions-view').onchange=()=>void setView($('sessions-view').value);}
       // The phone's outdoor glare mode (glare.js) resizes the rows' text: redraw at once, so their telemetry is fitted again.
       if(sidebarOnly)view?.addEventListener?.('opc-glare',()=>inventory(true));
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))tickGlanceTimes();},1000);
       if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
-      if($('pane-conversation'))$('pane-conversation').onclick=()=>showPane('conversation');
-      if($('pane-view'))$('pane-view').onclick=()=>showPane('view');
+      // 📄 View on a page on its own (inside the editor its header's pane toggle does this, and the button is not shown).
+      if($('pane-view'))$('pane-view').onclick=()=>{if(!viewShown())return void showPane('view');doc.documentElement.classList.remove('view-on');viewChanged();};
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
@@ -5251,7 +5265,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn,viewChanged,
       loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
@@ -5265,13 +5279,14 @@
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again; the editor around this frame
-    // opens handles and the 📄 View link here, and asks for the inspector's held call's turn (turnOf).
+    // opens handles in View here, tells it when its 📄 View pane toggle changed (changed), and asks for the inspector's
+    // held call's turn (turnOf).
     if(document.body?.dataset?.view!=='programs') {
       globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
       globalThis.opcRevealSession=key=>history.revealInList(key);
       globalThis.opcShowTurn=turn=>history.showTurn(turn);
       globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
-        turnOf:callRef=>history.callTurn(callRef)});
+        changed:()=>history.viewChanged(),turnOf:callRef=>history.callTurn(callRef)});
     }
   }
 })();

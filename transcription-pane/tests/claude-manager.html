@@ -273,12 +273,14 @@
       panelRight:el('claude-manager-panel').getBoundingClientRect().right,overflow:[...d.body.querySelectorAll('*')].filter(n=>n.getBoundingClientRect().width&&n.getBoundingClientRect().right>frame.clientWidth+1).slice(0,12).map(n=>[n.id||n.className,Math.round(n.getBoundingClientRect().right)])}),
       d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('claude-manager-panel').getBoundingClientRect().right<=frame.clientWidth+1);
     {
-      const root=el('claude-account'),details=root.querySelector('[data-account-details]');
+      // The account widgets sit behind the header's Usage (collapsed by default): show them, so the sheet is measured on screen.
+      const root=el('claude-account'),details=root.querySelector('[data-account-details]'),usage=el('usage-toggle'),collapsed=el('account-usage').hidden;
+      usage.click();await sleep(20);
       root.querySelector('[data-account="work"]').click();await sleep(20);
       const sheet=root.querySelector('.account-sheet').getBoundingClientRect();
-      check('420px account quota sheet stays inside the page, with active login and view kept separate',details.open&&sheet.left>=0&&sheet.right<=frame.clientWidth+1&&
-        d.documentElement.scrollWidth<=frame.clientWidth+1&&root.querySelector('[data-account="personal"]').dataset.active==='true');
-      details.open=false;
+      check('420px account quota sheet (Usage shown) stays inside the page, with active login and view kept separate',collapsed&&!el('account-usage').hidden&&details.open&&sheet.width>100&&
+        sheet.left>=0&&sheet.right<=frame.clientWidth+1&&d.documentElement.scrollWidth<=frame.clientWidth+1&&root.querySelector('[data-account="personal"]').dataset.active==='true');
+      details.open=false;usage.click();
     }
     // Batch B: a collected conversation sleeps, stays selectable, and Send reconnects it.
     await select(sleeping);

@@ -70,9 +70,9 @@
     check('ONE existing viewer renders all forty compact calls without tool-record storm',he('history-events').querySelectorAll('.tool-bar').length===40&&!inert.requests.some(([u])=>u.startsWith('/api/tool-record')));
     check('full Unicode prose remains available',he('history-events').textContent.includes('🌈'.repeat(100001)));
     check('full-width layout puts same-origin live browser to the right',inner.getBoundingClientRect().left>=el('pane-editor').getBoundingClientRect().right&&inner.clientWidth>600);
-    check('the conversation column opens on 💬 Conversation with 📄 View beside it; View is not loaded until used (no frame src, no glimpse read)',
-      he('history').dataset.pane==='conversation'&&he('pane-conversation').getAttribute('aria-selected')==='true'&&he('pane-view').textContent==='📄 View'&&
-      he('desktop-view').hidden&&!he('desktop-view-frame').getAttribute('src')&&!inert.requests.some(([u])=>u.includes('glimpse'))&&el('glimpse-link').tagName==='BUTTON');
+    check('📄 View is the header\'s fifth pane toggle, its pane hidden right of the conversation; View is not loaded until used (no frame src, no glimpse read)',
+      d.querySelector('[data-pane-toggle="view"]').getAttribute('aria-pressed')==='false'&&!hd.documentElement.classList.contains('view-on')&&!he('desktop-view').getClientRects().length&&
+      !he('desktop-view-frame').getAttribute('src')&&!inert.requests.some(([u])=>u.includes('glimpse'))&&!el('glimpse-link'));
     check('inventory distinguishes Manager and all Claude Send disabled',he('sessions-list').textContent.includes('Manager')&&el('send-btn').disabled);
     // Round 6: ＋ New Manager sits at the top of the conversation view's session list, always visible, driven by the editor.
     check('New Manager is visible at the top of the session list in Claude mode, its form closed',!he('claude-new-manager-row').hidden&&he('claude-new-manager').getBoundingClientRect().width>0&&

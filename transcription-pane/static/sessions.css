@@ -117,10 +117,23 @@ main { display:grid; grid-template-columns:clamp(200px,var(--side-width,34%),75%
 .side-divider:hover,.side-divider.dragging { background:var(--side-divider-hover); }
 body.side-dragging { cursor:col-resize; user-select:none; }
 body:not(.embedded) main { height:calc(100vh - 110px); }
-/* The editor page's ☰ Sidebar / 💬 Conversation toggles (app.js paneToggles) mark this embedded page's root: the hidden
+/* The editor page's ☰ Programs / 💬 Conversation toggles (app.js paneToggles) mark this embedded page's root: the hidden
    column and the divider go (CSS only, nothing remounts), and the other column takes the full width. */
 html.hide-sidebar main > aside,html.hide-sidebar main > .side-divider,html.hide-conversation main > .side-divider,html.hide-conversation main > #history { display:none; }
 html.hide-sidebar main,html.hide-conversation main { grid-template-columns:minmax(0,1fr); }
+/* 📄 View: a column of its own right of the conversation, with its own divider, shown only while the root carries view-on
+   (the editor's 📄 View toggle, or this page's own button), so without it the page is exactly as before. With the
+   conversation hidden, View takes its place beside the list, sized by the list's own divider. */
+#view-divider,#desktop-view { display:none; }
+html.view-on main > #desktop-view { display:flex; }
+@media(min-width:641px) {
+  html.view-on main { grid-template-columns:clamp(200px,var(--side-width,34%),75%) 8px minmax(0,1fr) 8px clamp(200px,var(--view-width,40%),75%); }
+  html.view-on.hide-sidebar main { grid-template-columns:minmax(0,1fr) 8px clamp(200px,var(--view-width,40%),75%); }
+  html.view-on.hide-conversation main { grid-template-columns:clamp(200px,var(--side-width,34%),75%) 8px minmax(0,1fr); }
+  html.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
+  html.view-on:not(.hide-conversation) main > #view-divider { display:block; }
+  html.view-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
+}
 aside,section { min-width:0; }
 aside { display:flex; flex-direction:column; overflow:hidden; font-size:var(--side-fs); padding-right:2px; }
 button,select { font:inherit; background:var(--surface-3); color:inherit; border:1px solid var(--line-strong); border-radius:4px; padding:4px 8px; }
@@ -525,14 +538,14 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 
 /* ------------------------------------------------------------------ conversation column */
 #history { position:relative; display:flex; flex-direction:column; min-height:0; }
-/* 💬 Conversation | 📄 View: the column's two panes. View lies over the conversation (from just below the switch,
-   --view-top), which stays laid out underneath with its scroll and Following; a reload starts on the conversation. */
+/* 📄 View's own show/hide button, only on this page on its own: inside the editor its header's pane toggle does it. */
 .pane-switch { flex:none; align-self:flex-start; display:flex; gap:2px; margin:0 0 3px; padding:2px; border:1px solid var(--ribbon-border); border-radius:6px; background:var(--ribbon-bg); }
 .pane-switch button { padding:1px 10px; font-size:var(--ribbon-fs); line-height:1.35; border:0; border-radius:4px; background:transparent; color:var(--text-2); }
 .pane-switch button:hover { background:var(--surface-3); }
-.pane-switch button[aria-selected=true] { background:var(--surface-hi); color:var(--text); font-weight:650; }
-.desktop-view { position:absolute; left:0; right:0; bottom:0; top:var(--view-top,30px); z-index:4; display:flex; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
-.desktop-view[hidden] { display:none; }
+.pane-switch button[aria-pressed=true] { background:var(--surface-hi); color:var(--text); font-weight:650; }
+body.embedded #history-switch { display:none; }
+/* 📄 View's column (sessions.html #desktop-view, shown by html.view-on above): glimpse.html fills it. */
+.desktop-view { min-width:0; min-height:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
 #desktop-view-frame { flex:1; display:block; width:100%; height:100%; border:0; background:var(--bg); }
 body.side-dragging #desktop-view-frame { pointer-events:none; }
 /* The status topbar is one row: the context pie, the conversation's name immediately beside it, then the
@@ -782,7 +795,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .tool-size[data-tier=huge] { font-size:calc(var(--size-huge-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:750; background:var(--size-huge-bg); padding:0 5px; border-radius:3px; }
 
 .tools-only .event-prose,.tools-only .event-thinking { display:none; } .tools-only .history-event:not(.has-tools) { display:none; }
-@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } }
+@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } #desktop-view { height:70vh; } }
 @media(forced-colors:active) { .tool-size { color:CanvasText; } .tool-bar.accepted { border-left-color:Highlight; } }
 /* The same component embedded in the Claude pane needs no second-tab chrome. */
 body.embedded > header { display: none; }
