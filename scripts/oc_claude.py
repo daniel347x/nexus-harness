@@ -930,9 +930,12 @@ def process_account(record: dict) -> dict:
     return record.get('account') or {'label': 'unknown', 'identity': 'unattributed-process', 'epoch': None}
 
 
-def _quota(host: HostConnection, record: dict) -> str:
+def _quota(host: HostConnection, record: dict | None = None) -> str:
+    """A generation's own quota; generic socket observers explicitly label the new-work default."""
     try:
-        return quota_line(quota_snapshot(host.call("list"), account=process_account(record)))
+        account = process_account(record) if record is not None else selected_account()
+        line = quota_line(quota_snapshot(host.call("list"), account=account))
+        return line if record is not None else 'default for new work (not a process reading): ' + line
     except SeatError:
         return "🔋 Max quota: unavailable"
 

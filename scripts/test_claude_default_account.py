@@ -237,6 +237,8 @@ def test_live_followup_info_wait_use_actual_a_not_default_b(tmp_path, logins, mo
     oc_claude.info(record['execution_id'], host=host, out=lines.append)
     assert any('process login: personal' in line for line in lines)
     assert any('default for new work: work' in line for line in lines)
+    generic = oc_claude._quota(host)
+    assert generic.startswith('default for new work (not a process reading):') and 'work' in generic
     lines.clear()
     assert oc_claude.wait(record['execution_id'], host=host, max_s=0, out=lines.append) == 0
     assert any('99%' in line and 'personal' in line for line in lines)
