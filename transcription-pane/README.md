@@ -3172,7 +3172,7 @@ since recording began (focus/blur, input type and length, touch/pointer/mouse/cl
 press hold/release, requested/shown view, and the shell's own scroll writes); continuous viewport/scroller
 and frame samples keep the last 10 seconds. Every row keeps the original scroller/caret/viewport columns,
 then JSON with the actual views and Programs button boxes, active element, selected view, draft length
-and shell ownership (including saved document scroll and held press). Capture/bubble rows distinguish
+and shell ownership (including saved document scroll, held press and measured keyboard dismissal). Capture/bubble rows distinguish
 what arrived from what app handlers did. No dictated text, input data or clipboard content is recorded.
 The log is also shown under *Strip diagnostics* below the setup; it sends and stores nothing.
 For the first Programs tap after Wispr Flow, reload `/m?thumbdebug=1`, dictate into the focused box,
