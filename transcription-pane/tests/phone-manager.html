@@ -244,7 +244,7 @@
       html.indexOf('/vendor/highlight.min.js')>0&&html.indexOf('/vendor/highlight.min.js')<html.indexOf('/diff-view.js')&&html.indexOf('/diff-view.js')<html.indexOf('/m.js')&&
       html.indexOf('/m.css')<html.indexOf('/status-toast.css')&&html.indexOf('/status-toast.css')<html.indexOf('/diff-view.css')&&html.indexOf('/diff-view.css')<html.indexOf('/glare.css')&&
       html.indexOf('/quota-halt.js')<html.indexOf('/status-toast.js')&&html.indexOf('/status-toast.js')<html.indexOf('/m.js')&&
-      [...el('actions').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine|m-refine-break|m-more|m-send'&&el('recheck').title.startsWith('Re-check settings')&&
+      [...el('actions').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine|m-refine-break|m-more|m-refine-send|m-send'&&el('recheck').title.startsWith('Re-check settings')&&
       el('more-menu').contains(el('recheck'))&&el('more-menu').contains(el('paste'))&&el('refine-break').textContent==='After ---'&&el('refine-break').title==='Refine only the text after the last --- line'&&el('more-menu').hidden&&el('more').getBoundingClientRect().width<el('refine').getBoundingClientRect().width);
     check('cold without key completes Manager pagination newest first, no workers/history ['+el('managers').textContent+'; '+el('list-status').textContent+'; '+phoneFixture.errors.join('; ')+']',el('managers').children.length===2&&el('managers').children[0].textContent.includes('Newest Manager')&&
       !el('managers').textContent.includes('Not a Manager')&&!el('managers').textContent.includes('Native history')&&!phoneFixture.store.has('refine_openrouter_api_key'));
@@ -671,12 +671,12 @@
     const margin=el('draft-margin'),composer=el('composer');
     check('outside maximize there is no thumb margin and the composer does not scroll',!margin.getClientRects().length&&w.getComputedStyle(composer).overflowY==='visible');
     el('draft-max').click();
-    check('text maximize fills the screen with the same edit box and compact four-action row, hiding picker/settings/chat',api.state.maximized==='draft'&&
+    check('text maximize fills the screen with the same edit box and compact five-action row, hiding picker/settings/chat',api.state.maximized==='draft'&&
       box===mountedBox&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&el('draft-max').getAttribute('aria-pressed')==='true'&&
       el('composer').getBoundingClientRect().height>=w.innerHeight-1&&box.clientHeight>w.innerHeight-100&&
       w.getComputedStyle(el('chat')).display==='none'&&!el('managers').getClientRects().length&&!el('extras-bar').getClientRects().length&&!el('views').getClientRects().length&&
       d.activeElement===box&&
-      el('actions').querySelectorAll('button').length===4&&el('actions').getBoundingClientRect().bottom<=w.innerHeight);
+      el('actions').querySelectorAll('button').length===5&&el('actions').getBoundingClientRect().bottom<=w.innerHeight);
     phoneFixture.viewport.height=540;phoneFixture.viewport.offsetTop=20;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
     check('the maximized editor and action row follow the keyboard-visible visual viewport',Math.abs(el('composer').getBoundingClientRect().top-20)<=1&&
       Math.abs(el('composer').getBoundingClientRect().height-540)<=1&&el('actions').getBoundingClientRect().bottom<=560&&box.clientHeight>430);
@@ -1413,7 +1413,7 @@
     phoneFixture.receiptMode='mismatch';await api.pollReceipts();
     check('mismatched receipt never clears or permits resend',box.value==='  Uncertain exact original.\n'&&api.state.journals.get(uncertain.messageUuid).state!=='settled');
     phoneFixture.receiptMode='null';phoneFixture.now+=31000;await api.pollReceipts();
-    const release=el('release').querySelector('a');check('stuck Send gets contextual release, not an extra normal button',!!release&&release.textContent==='I checked — release it'&&el('actions').children.length===4);
+    const release=el('release').querySelector('a');check('stuck Send gets contextual release, not an extra normal button',!!release&&release.textContent==='I checked — release it'&&el('actions').children.length===5);
     release.click();check('release preserves text/original and makes no POST/control; it is the lock’s way out: Send opens',box.value==='  Uncertain exact original.\n'&&phoneFixture.posts.length===sendsBefore+1&&
       api.state.journals.get(uncertain.messageUuid).state==='released'&&phoneFixture.controls.length===0&&!el('send').disabled);
     phoneFixture.receiptMode='ack';await api.pollReceipts();

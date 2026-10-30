@@ -302,9 +302,13 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft, #m-composer.m-maximized-panel 
 @keyframes m-refined { 0% { box-shadow: 0 0 0 7px rgba(63,207,122,.55), 0 0 30px rgba(63,207,122,.6); } }
 .m-compose-footer { position: relative; display: flex; gap: 6px; }
 #m-actions { flex: 1; min-width: 0; display: flex; gap: 6px; }
-#m-actions button { flex: 1 1 0; min-width: 0; height: 42px; padding: 0 3px; font-size: 15px; font-weight: 600; border-radius: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Each button is its label's width plus an equal share of the rest, so five fit an iPhone with the keyboard up and every
+   label stays whole (After --- needs the most; R&S and Send the least). */
+#m-actions button { flex: 1 1 auto; min-width: 0; height: 42px; padding: 0 3px; font-size: 15px; font-weight: 600; border-radius: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #m-refine, #m-refine-break { border-color: #4a6ea8; background: #23375a; }
-:is(#m-refine, #m-refine-break)[data-busy="true"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
+:is(#m-refine, #m-refine-break, #m-refine-send)[data-busy="true"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
+/* R&S is a Send (green) that refines first (Refine's blue edge). */
+#m-refine-send { border-color: #4a6ea8; background: #1f4d37; }
 /* After --- only looks unavailable under a selection (a tap then refines the selection, as Refine does): never disabled. */
 #m-refine-break[aria-disabled="true"]:not([data-busy="true"]) { opacity: .45; }
 #m-send { border-color: #3f9e6a; background: #1f4d37; }

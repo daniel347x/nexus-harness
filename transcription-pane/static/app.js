@@ -813,6 +813,7 @@ function renderTarget() {
     const t=state.ocManagerTarget, api=openCodeManagerApi(); let pending=null;
     try { pending=api.pending(t); } catch (e) { state.ocManagerError=e.message; }
     $('send-btn').disabled=!!(state.sending || state.refineAbort || state.targetValidationAbort || pending);
+    if ($('refine-send-btn')) $('refine-send-btn').disabled=$('send-btn').disabled;  // Refine and Send is a Send: available when Send is
     if (!state.refineAbort) $('refine-btn').disabled=!!state.targetValidationAbort && ls.get(K.nativeNoContext,'false') !== 'true';
     $('native-context-choice').hidden=false; $('native-no-context').checked=ls.get(K.nativeNoContext,'false') === 'true';
     $('backend-status').textContent='OpenCode Manager · direct Send (busy → native steer) · no CodeNomad required';
@@ -828,6 +829,7 @@ function renderTarget() {
   $('send-btn').disabled = !!(!!state.sending || !!state.refineAbort ||
    (native && ((!isClaudeManager() && !reconnectableManager()) || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
       (pendingConversationSend() && !reconnectableManager()))));
+  if ($('refine-send-btn')) $('refine-send-btn').disabled = $('send-btn').disabled;  // Refine and Send is a Send: available when Send is
   if (!state.refineAbort) $('refine-btn').disabled = native && (!state.claudeTarget || !!state.targetValidationAbort || !!state.claudePendingSelection) && ls.get(K.nativeNoContext, 'false') !== 'true';
   $('native-context-choice').hidden = !native;
   $('native-no-context').checked = ls.get(K.nativeNoContext, 'false') === 'true';
@@ -1206,10 +1208,12 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status.,
+//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so Refine and Send (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent.,
 // ]
-async function refine() {
-  if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
+async function refine(mode) {
+  // Refine and Send passes 'send' (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
+  const unsent = mode === 'send' ? ' · Refine & Send: nothing sent' : '';
+  if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
   if (state.sending) return status('a Send is running', 'err');
   if (state.backend === 'claude' && (state.targetValidationAbort || state.claudePendingSelection) && ls.get(K.nativeNoContext,'false') !== 'true') return status('Connecting to the selected Manager · original retained','info');
   const frozen = freezeRefineTarget(), targetRevision = frozen.targetRevision;
@@ -1228,7 +1232,7 @@ async function refine() {
   box.readOnly = true; $('send-btn').disabled = true;
   showRefineRunning(ctrl);
   const t0 = Date.now();
-  let doneLabel = null;
+  let doneLabel = null, outcome = 'failed';
   try {
     await copyText(target);
     status('reading context…', 'info');
@@ -1258,9 +1262,9 @@ async function refine() {
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     showCost(res.cost, res.estimated, Date.now() - t0, res.cache);
     if (box.value !== full) {
-      status('input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : '; clipboard unavailable'), 'err');
+      status('input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : '; clipboard unavailable') + unsent, 'err');
       remindThinking(think);
-      doneLabel = '⚠ Selection changed';
+      doneLabel = '⚠ Selection changed'; outcome = 'discarded';
     } else {
       box.value = full.substring(0, a) + cleaned + full.substring(b); draftChanged();
       box.focus({ preventScroll: true });
@@ -1269,18 +1273,19 @@ async function refine() {
       status('✨ refined ✓ · original in recovery' + (copied ? '' : ' · clipboard unavailable')
         + (draftSaved ? '' : ' · refined draft NOT saved; keep page open/save externally'), draftSaved ? 'ok' : 'err');
       remindThinking(think);
-      doneLabel = usingSel ? '✓ Replaced selection' : '✓ Refined';
+      doneLabel = usingSel ? '✓ Replaced selection' : '✓ Refined'; outcome = 'applied';
     }
   } catch (err) {
-    if (err.userCanceled) { status('refine canceled', 'info'); doneLabel = '✓ Canceled'; }
-    else if (err.status === 401 || err.status === 403) { ls.del(K.key[p]); status('API key rejected (' + err.status + '): cleared, refine again to re-enter it', 'err'); }
-    else { status('refine failed: ' + err.message, 'err'); doneLabel = '✗ Failed'; }
+    if (err.userCanceled) { status('refine canceled' + unsent, 'info'); doneLabel = '✓ Canceled'; outcome = 'cancelled'; }
+    else if (err.status === 401 || err.status === 403) { ls.del(K.key[p]); status('API key rejected (' + err.status + '): cleared, refine again to re-enter it' + unsent, 'err'); }
+    else { status('refine failed: ' + err.message + unsent, 'err'); doneLabel = '✗ Failed'; }
   } finally {
     state.refineAbort = null; state.refineTimeoutEnd = null;
     box.readOnly = false; $('send-btn').disabled = state.backend === 'claude';
     restoreRefineButton(doneLabel);
     renderTarget();
   }
+  return outcome;
 }
 
 // The core formats the provider's own reported cache tokens; routers report none, and undefined adds nothing.
@@ -2692,6 +2697,16 @@ async function send() {
   } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; box.focus(); }
 }
 
+// @beacon[
+//   id=opc-pane@refineAndSend,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Desktop Refine and Send (✨📤 beside Send): one refine('send') of the selection or everything and, only when it applied its result, the ordinary send() of the whole box, dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget).,
+// ]
+async function refineAndSend() {
+  if (await refine('send') === 'applied') await send();
+}
+
 // ---------------------------------------------------------------- settings UI
 function renderModelSelect() {
   const p = getProvider();
@@ -2878,6 +2893,7 @@ function wire() {
   box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;
+  if ($('refine-send-btn')) $('refine-send-btn').onclick = () => refineAndSend();
   $('restore-btn').onclick = () => {
     if (state.refineAbort || state.sending) return status('wait for Refine/Send before restoring', 'err');
     const last = ls.get(K.lastSent); if (!last) return status('nothing sent yet', 'err');
@@ -2965,6 +2981,7 @@ function paneActivity(kind, work) {
 }
 send = paneActivity('send', send);
 refine = paneActivity('refine', refine);
+refineAndSend = paneActivity('send', refineAndSend);  // one lease across its Refine and its Send
 controlClaude = paneActivity('control', controlClaude);
 controlOpenCodeManager = paneActivity('control', controlOpenCodeManager);
 recheckClaudeSettings = paneActivity('control', recheckClaudeSettings);
