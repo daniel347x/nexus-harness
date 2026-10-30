@@ -647,6 +647,16 @@
       w.getComputedStyle(itemOf('a nested worker').querySelector('.name-text')).whiteSpace==='normal');
 
     const nameText=itemOf('a nested worker').querySelector('.name-text'),nameBox=nameText.getBoundingClientRect(),copyBox=itemOf('a nested worker').querySelector('.sidebar-menu-toggle').getBoundingClientRect();
+    const firstChar=node=>{const range=d.createRange();range.setStart(node.firstChild,0);range.setEnd(node.firstChild,1);return range.getBoundingClientRect();};
+    for(const width of [390,428]){
+      frame.style.width=width+'px';await sleep(20);
+      const rows=[itemOf('-001'),itemOf('a nested worker'),ocHelperRow()];
+      check(width+'px: Conductor, long worker and OpenCode helper names start beside their category, never as a separate flex line',rows.every(row=>{
+        const label=row.querySelector('.role-word').getBoundingClientRect(),start=firstChar(row.querySelector('.name-text'));
+        return Math.abs(start.top-label.top)<3&&start.left>=label.right&&start.left-label.right<10;
+      }));
+    }
+    frame.style.width='390px';await sleep(20);
     check('the long nested name wraps to more than one line, and the touch copy control stays clear of it, on a 390px phone',
       nameBox.height>=28&&nameBox.right<=copyBox.left+1&&copyBox.width>0&&copyBox.height>0&&
       w.getComputedStyle(itemOf('a nested worker').querySelector('.session-copy')).opacity==='1');

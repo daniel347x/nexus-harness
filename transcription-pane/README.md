@@ -484,7 +484,7 @@ non-Manager conversation **keeps the last chosen Manager family at the top**, on
 Only choosing another Manager or one of its sub-sessions swaps that family; the previous group returns to its normal
 home/Running now placement. This is list placement only, never a Send target change. Line 1 of every row starts with the session's real
 **role word** (`displayRole`: Manager · Conductor · Lead seat · Quick worker · Helper · Worker ·
-History), then its name on one line (ellipsis; the whole name, UUID, folder and role source on
+History), then its name on the same line (desktop ellipsis; phone names continue beside the label and wrap naturally, using every line's remaining space; the whole name, UUID, folder and role source on
 hover); the host registry role, refined by the oc_* seat labels — `labels.quick` → quick worker,
 `seat_role lead` (or, before it was stamped, a fresh `kind seat`) → lead seat, `kind`/role helper → helper; a host
 session's native transcript takes its host row's role and is shown as **↳ its native transcript**

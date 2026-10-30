@@ -523,7 +523,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-tele.tele-wrap .tele-phases { display:block; }
 .tele-detail { margin:0 6px 4px calc(var(--row-gutter) - 2px + var(--row-cont-indent)); padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-item.active { background:var(--running-bg); }
-.session-item.active .session-name::before,.child-list > button.active .child-title::before { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }
+.session-item.active .session-name::before,.child-list > button.active .child-title::before,.phone-programs .session-item.active .name-text::after { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }
 /* Activity stays visible after the name, rather than pushing only a busy row's role word to the right. */
 .session-item.active .session-name::before { order:1; align-self:center; margin:0 0 0 5px; }
 .child-list > button.active { background:var(--running-bg); }
