@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Shared viewer/sidebar owner: phone Read and session Star/Unstar live in actions menus with only a lit margin star on marked sessions; desktop conversation icons and program controls stay put. Section/Pinned filters and favorite paths retain placement and scoped folds; open menus hold replacement and detail lanes stay intact.,
+  //   comment=Shared viewer/sidebar owner: phone Read and session Star/Unstar live in actions menus with only a lit margin star on marked sessions; desktop conversation icons and program controls stay put. Section/Pinned filters and favorite paths retain placement and scoped folds; open menus hold replacement and detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -431,10 +431,11 @@
       const own=shortTitle(title).replace(/^⚡\s*/,'');
       return (Number.isSafeInteger(n)?'-'+String(n).padStart(3,'0'):'number unknown')+(own && own!==programTitle?' · '+own:'')+(entry==='resume'?' · resumed':'');
     }
-    // Line 1 of every row: the role word first, then the name (one line, ellipsis; the full text is on hover).
-    function nameLine(roleName,name,waiting=null,waitingText='waiting') {
+    // Role then name (desktop ellipsis, phone inline wrapping), with its count immediately after the name, before activity flags.
+    function nameLine(roleName,name,waiting=null,waitingText='waiting',under=null) {
       const line=element('span',undefined,'session-name'),word=element('span',(ROLE_BADGE[roleName] || 'Unknown')+':','role-word');
       word.dataset.role=roleName;line.append(word,element('span',name,'name-text'));
+      if(under)line.append(under);
       // Background Waiting is distinct from busy; a foreground helper-wait flag can accompany the spinner.
       if(waiting){const flag=element('span',waitingText,'waiting-flag');flag.title=waiting;line.append(flag);}
       return line;
@@ -2589,7 +2590,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode rows keep the desktop conversation icon exposed and only starred sessions get a margin ★; Star/Unstar and phone Read join copy glance visual pin and scoped folds in the actions menu. Existing keys row/tree taps Manager targeting and detail lanes stay intact.,
+    //   comment=OpenCode rows keep a tight inline count after the name and only starred sessions get a margin ★; Star/Unstar and phone Read join the actions menu while desktop conversation icons stay exposed. Existing keys tree taps Manager targeting and detail lanes stay intact.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -2597,7 +2598,7 @@
       const button=element('button',undefined,'session-open');button.type='button';button.dataset.anchor=it.key;
       const waitText=waits.length?waits.map(waitDescription).join('\n'):entry.own==='waiting'?'Waiting (best effort): idle, while a session started under it is busy. '+OC_WAITING_NOTE:null;
       item.classList.toggle('reveal-flash',flashing(it.key));
-      const line=nameLine(roleName,handleName(nodeName(it),treeHandle(it)),waitText,waits.length?(waits.some(w=>w.recogniser.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):'waiting');
+      const line=nameLine(roleName,handleName(nodeName(it),treeHandle(it)),waitText,waits.length?(waits.some(w=>w.recogniser.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):'waiting',under);
       const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
       const meta=element('span',undefined,'session-meta');
@@ -2660,7 +2661,6 @@
       const star=sessionStar(line,'session:opencode:'+r.id);if(star)actions.append(star);
       sessionActions(actions);item.append(actions);
       const links=waitLinks(waits);if(links)item.append(links);
-      if(under)line.append(under);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
       if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
       return item;
@@ -2750,7 +2750,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with phone Read and Star/Unstar in session menus and a display-only lit margin star. Section/Pinned filters retain placement home order and stubs; roles stay flat. Menus hold replacement; favorite paths paging scoped folds pins/cards and independent detail/conversation lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees with tight name-adjacent counts phone Read and Star/Unstar in session menus and display-only margin stars. Section/Pinned filters retain placement home order and stubs; roles stay flat. Menus hold replacement; favorite paths scoped folds pins/cards and independent detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2901,7 +2901,7 @@
         });
         const waiting=entry.own==='waiting'?'Waiting (waiting, not blocked): its turn is closed; it is woken when one of its '+background+' background task'+(background===1?'':'s')+' completes.'+
           (waitLines.length?'\n'+waitLines.join('\n'):''):null;
-        const line=nameLine(realRole(row),name,waiting,waitingText),halted=haltOf(row);
+        const line=nameLine(realRole(row),name,waiting,waitingText,under),halted=haltOf(row);
         // A Claude Manager's context gauge replaces the green live dot (CSS drops the dot for .has-gauge).
         if(!isOpenCode(row) && row.source==='host' && role(row)==='manager'){line.append(managerGauge(row));item.classList.add('has-gauge');}
         // ⛔ a usage-limit halt (haltOf): the whole line on hover and in its glance.
@@ -2943,7 +2943,6 @@
         if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
         const star=sessionStar(line,starKey(row));
         const visualPin=!crumb && (!node || node.home.forest && !node.parent)?showcaseButton(starKey(row)):null;
-        if(under)line.append(under);
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         const actions=element('span',undefined,'session-actions');

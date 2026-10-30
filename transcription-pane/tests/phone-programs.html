@@ -657,6 +657,15 @@
       }));
     }
     frame.style.width='390px';await sleep(20);
+    const nameLast=node=>{const range=d.createRange(),text=node.firstChild;range.setStart(text,text.length-1);range.setEnd(text,text.length);return range.getBoundingClientRect();};
+    const counts=[...groupOf('Running now').querySelectorAll('.session-name > .session-kids')];
+    check('phone counts are inline immediately after the name; wrapping never floats them to the right rail · '+JSON.stringify(counts.map(k=>{
+      const n=k.previousElementSibling,e=nameLast(n),r=k.getBoundingClientRect(),s=k.parentElement.getBoundingClientRect();return [n.textContent,e.left,e.right,e.bottom,r.left,r.bottom,s.left,w.getComputedStyle(k).marginLeft];})),
+      counts.length>0&&counts.every(k=>{
+        const n=k.previousElementSibling,end=nameLast(n),rect=k.getBoundingClientRect(),start=k.parentElement.getBoundingClientRect();
+        return n.classList.contains('name-text')&&w.getComputedStyle(k).float==='none'&&w.getComputedStyle(k).marginLeft!=='auto'&&
+          (Math.abs(rect.bottom-end.bottom)<5?rect.left-end.right<14:rect.left-start.left<14);
+      }));
     check('the long nested name wraps to more than one line, and the touch copy control stays clear of it, on a 390px phone',
       nameBox.height>=28&&nameBox.right<=copyBox.left+1&&copyBox.width>0&&copyBox.height>0&&
       w.getComputedStyle(itemOf('a nested worker').querySelector('.session-copy')).opacity==='1');

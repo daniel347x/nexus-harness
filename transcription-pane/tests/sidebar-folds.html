@@ -169,7 +169,11 @@
     check('the compact action rails fit beside the yellow count, readable and non-overlapping · '+JSON.stringify(actionRows.map(r=>{
       const a=r.querySelector('.session-actions'),k=r.querySelector('.session-kids');return [style(a.firstElementChild).fontSize,a.getBoundingClientRect().width,k.getBoundingClientRect().right,a.getBoundingClientRect().left];})),
       actionRows.every(r=>{const a=r.querySelector('.session-actions'),icons=[...a.children],rect=a.getBoundingClientRect(),mark=r.querySelector('.session-kids').getBoundingClientRect();
-        return mark.right<=rect.left+1&&rect.right<=r.getBoundingClientRect().right+1&&!!a.querySelector('.sidebar-menu-toggle')&&!!a.querySelector('.sidebar-menu-panel .session-expand');}));
+         return mark.right<=rect.left+1&&rect.right<=r.getBoundingClientRect().right+1&&!!a.querySelector('.sidebar-menu-toggle')&&!!a.querySelector('.sidebar-menu-panel .session-expand');}));
+    check('desktop counts sit tight after the name, not right-aligned on the control rail',actionRows.every(r=>{
+      const n=r.querySelector('.name-text'),k=r.querySelector('.session-kids'),gap=k.getBoundingClientRect().left-n.getBoundingClientRect().right;
+      return n.nextElementSibling===k&&gap>=0&&gap<14&&style(k).marginLeft!=='auto'&&style(k).order==='0';
+    }));
     press(rowFold('-030'));await sleep(10);
     check('session ◉ first collapses everything below its own row, leaving the older Conductor subtree and row in place',
       open('-030')==='false'&&!rowOf('recon card 5')&&!!rowOf('recon card 13')&&/^Show what is running beneath/.test(rowFold('-030').title));

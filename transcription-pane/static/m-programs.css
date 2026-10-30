@@ -44,7 +44,9 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs .session-name > .name-text { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 /* Keep the busy spinner after the name when the name line uses ordinary inline flow. */
 .phone-programs .session-item.active .session-name::before { content: none; }
-.phone-programs .session-item.active .name-text::after { margin: 0 0 0 5px; }
+.phone-programs .session-item.active :is(.name-text,.session-kids)::after { margin: 0 0 0 5px; }
+/* A row with a count keeps that count against the name, with activity after it. */
+.phone-programs .session-item.active .session-name:has(> .session-kids) > .name-text::after { content: none; }
 .phone-programs .session-item .session-meta, .phone-programs .session-item .session-note, .phone-programs .session-item .session-crumb { white-space: normal; overflow-wrap: anywhere; }
 /* The status still wraps in full on the phone; the models and the first/latest times stay whole units. */
 .phone-programs .session-meta.meta-times > .meta-status { display: inline; white-space: normal; }

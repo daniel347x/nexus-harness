@@ -763,7 +763,7 @@ At every tree level, two or more consecutive quiet children fold into one bright
 -001 – -025** (blocks of 25) or **▸ 6 inactive quick workers** (*agents* for a mix). Bars sit one level
 out from their rows, 4px left of the parent name. Active paths, selected/pointer-held rows and explicit
 ⊞ roots stay between them; open bars remain available to close. A row with children shows the muted-yellow
-**▸ children/descendants** (`3/41`), display only and left out of Copy. Section headings still toggle their
+**▸ children/descendants** (`3/41`) tight after its name, inline rather than right-aligned (wrapping as ordinary text on the phone), display only and left out of Copy. Section headings still toggle their
 group; **active only** keeps busy/waiting entries minimally open through its page-only overlay, leaving saved
 folds untouched. Section choices survive reloads. **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
