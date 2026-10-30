@@ -349,6 +349,9 @@ Press **⤡** to restore the header with open forms and drafts untouched; the de
 Phone Programs has the same button at the right end of **Show**: it maximizes the pane, hiding the
 live-scope row and other header extras, leaving Show and the tiny activity/updated line. Press it
 again to restore. The pinned Manager family remains its own foldable list section.
+The global **⋯** always lists **📦 History**, **Last 7 days**, **30 days** and **Everything live**
+by name, desktop and phone, including while compact/maximized. **⋯ → 📦 History** opens the existing
+read-only archive; choose **⋯ → Last 7 days** to return to live programs without restoring header clutter.
 The same sidebar top bar has one quiet host caption while work is behind: **host catching up · N conversations**
 for queued/running row sets, otherwise **host busy · lag X s** when the host's last-60-second maximum
 one-second wake-up lag exceeds one second. It disappears on the next clear inventory read (the existing
@@ -2970,6 +2973,15 @@ or waiting, by the desktop's own per-program fold-to-active rule, applied to eve
 freestanding tree, with only the sections that draw that work left open.
 Program and session **⋯** menus share **⊞** expand-all and the existing scoped folds on both devices.
 The star and **Read ›** stay exposed on session rows; the other actions are touch-sized in the menu.
+**★ Starred sessions** stays exposed globally and beside **◉** on every program root. It reads the
+existing session stars only (Conductors, workers, lead seats, helpers and native subagents), never
+the program's own favorite star. Like the row ◉ toggle: with trees open, the first press collapses;
+press again to open only the minimal paths to the starred sessions, leaving quiet subtrees collapsed.
+The global button works across programs and freestanding trees, unfolding their sections and reaching
+older paged entries; from a role filter or Pinned only it returns to Show: every session and reveals
+the paths immediately. Active-only uses its existing page-only overlay. Quiet bars never swallow a
+revealed target. Native child lists use the existing paged discovery queue. This is a fold action,
+not a favorites mode or another store; ◉ and auto still use busy/waiting alone, and starring is unchanged.
 On a phone-sized frame (either dimension under 500 CSS px, the compact draft's breakpoint; an iPhone
 upright or sideways, maximized or not) the pinned Manager family folds into **one thin line** above the
 list, so the programs get the screen: *▸ 3 Managers: Manager-Session-230, Manager-Session-230-a, …*

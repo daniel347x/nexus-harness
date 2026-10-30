@@ -61,6 +61,7 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs .program-heading-toggle { min-width:36px; min-height:40px; line-height:40px; text-align:center; }
 .phone-programs #sessions-compact-header { margin-left:auto; }
 .phone-programs .sidebar-menu-toggle { min-width:40px; min-height:44px; font-size:22px; }
+.phone-programs .program-title > :is(.program-fold,.program-favorites) { min-width:36px; min-height:44px; padding:0; line-height:44px; text-align:center; font-size:20px; }
 .phone-programs .sidebar-menu-panel > [role=menuitem] { min-height:44px; padding:10px 12px; font-size:16px; }
 .phone-programs .program-meters { margin-left: auto; }
 .phone-programs #sessions-list h3 { white-space: normal; padding-block: 6px; }

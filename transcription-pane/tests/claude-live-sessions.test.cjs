@@ -690,6 +690,42 @@ const ocEnv=sessions=>({schemaVersion:1,backend:'opencode',status:'complete',ses
 const find=(root,cls)=>{const out=[];const walk=n=>{if(String(n.className).split(' ').includes(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(root);return out;};
 const sessionsOf=(...rows)=>url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined;
 
+for(const sidebarOnly of [false,true])test('session favorites: minimal mixed-backend leaves, quiet bars, independent running and collapse on '+(sidebarOnly?'phone':'desktop'),async()=>{
+  const c1=cond(940,'FAV001',1),c2=cond(941,'FAV001',2),c3=cond(942,'OTHER1',1);
+  const lead=seat(943,{program:'FAV001',kind:'seat',conductorN:1,title:'favorite lead'}),quiet=seat(944,{program:'FAV001',kind:'seat',conductorN:1,title:'quiet sibling'});
+  const helper=ocRow('favoriteleaf',{program:'FAV001',kind:'helper',parentSeat:lead.executionId,title:'favorite helper'});
+  const busy=ocRow('busybutnotstarred',{program:'FAV001',kind:'seat',conductorN:2,busy:true,title:'busy unstarred'});
+  const free=ocRow('freefavorite',{program:null,kind:'seat',quick:true,title:'freestanding favorite'});
+  const f=fixture(sessionsOf(c1,c2,c3,lead,quiet),{sidebarOnly,opencode:()=>ocEnv([helper,busy,free])});
+  await f.api.list();await f.api.ocList();f.el('sessions-role').value='all';
+  f.api.state.stars={'program:OTHER1':{pinned_at:1},['session:opencode:'+helper.id]:{pinned_at:2},['session:opencode:'+free.id]:{pinned_at:3}};
+  f.api.inventory();const before=JSON.stringify(f.api.state.stars);
+  f.api.foldFavorites();f.api.foldFavorites(); // first closes the initially active program, second opens favorite paths
+  const opened=f.api.state.foldOpen;
+  assert.equal(opened.get('p:FAV001'),true);assert.equal(opened.get('s:'+c1.executionId),true);assert.equal(opened.get('s:'+lead.executionId),true);
+  assert.equal(opened.get('s:'+c2.executionId),false,'busy unstarred branch is not a favorite path');assert.equal(opened.get('p:OTHER1'),false,'a program star is not a session favorite');
+  const names=find(f.el('sessions-list'),'session-open').map(n=>n.textContent);
+  assert.ok(names.some(n=>n.includes('favorite helper')));assert.ok(names.some(n=>n.includes('freestanding favorite')));
+  assert.equal(JSON.stringify(f.api.state.stars),before);assert.equal(f.pinRequests.filter(([,opts])=>opts?.method==='POST').length,0);
+  const program=find(f.el('sessions-list'),'program').find(p=>find(p,'program-head')[0].dataset.anchor==='p:FAV001');
+  find(program,'program-fold')[0].onclick();
+  assert.equal(f.api.state.foldOpen.get('s:'+c1.executionId),false,'◉ ignores quiet favorites');assert.equal(f.api.state.foldOpen.get('s:'+c2.executionId),true,'◉ keeps its busy-only leaf set');
+  f.api.foldFavorites();assert.equal(f.api.state.foldOpen.get('p:FAV001'),false,'global favorites first closes an open root');
+  assert.equal(f.api.state.lineageOpen.get('p:FAV001'),false);
+});
+
+test('session favorites: native-star paths, active-only overlay and old-page admission use the existing fold/detail owners',async()=>{
+  const rows=Array.from({length:15},(_,i)=>cond(950+i,'FP'+String(i).padStart(4,'0'),1));
+  const target=rows[0],f=fixture(sessionsOf(...rows));await f.api.list();f.el('sessions-role').value='all';
+  f.api.state.stars={[f.api.starKey(target)+'/agent-marked']:{pinned_at:10}};f.api.state.sections.activeOnly.add('programs:quick');f.api.inventory();
+  f.api.foldFavorites();
+  assert.equal(f.api.state.nativeAll.has(target.sessionRef),true,'an existing native star requests the existing paged child-summary path');
+  assert.equal(f.api.state.expanded.has(target.sessionRef),true);
+  assert.ok(f.api.state.activeOnly.get('programs:quick').shown.has('p:FP0000'));
+  assert.ok(find(f.el('sessions-list'),'program-head').some(n=>n.dataset.anchor==='p:FP0000'),'favorite program past normal paging remains reachable');
+  assert.equal(f.api.state.lineageOpen.has('p:FP0000'),false,'active-only retains its page-only overlay');
+});
+
 test('every row keeps its controls in one .session-actions band and every row has a glance, including phone leaves',async()=>{
   const manager={...host,sessionRef:'band-manager',uuid:U(230),executionId:cc(230),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-230',
     cwd:'/r/manager-sessions',capabilities:{subagents:true},liveState:{}};

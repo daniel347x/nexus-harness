@@ -1743,11 +1743,62 @@
     //   id=opc-pane@minimalOpen,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one minimal-active-subtree rule for program toggles, auto (autoFold) and active-only overlays: active programs open, members open only over busy/waiting tree descendants, quiet-run bars closed; native lists stay untouched.,
+    //   comment=The one minimal-path predicate: busy/waiting descendants by default for ◉/auto/active-only; an explicit session-favorite leaf index opens only its ancestor paths and marks those rows outside quiet bars. Program stars never become session leaves; activity semantics stay unchanged.,
     // ]
-    function minimalOpen(key) {
+    function minimalOpen(key,leaves=null) {
+      if(key.startsWith('leaf:'))return !!leaves?.shown.has(key.slice(5));
       if(key.startsWith('fold:'))return false;
+      if(leaves)return leaves.open.has(key);
       const entry=activityOf(key);return key.startsWith('p:')?entry.any:entry.kids.busy+entry.kids.waiting>0;
+    }
+    function nativeFavorites(row) {
+      if(role(row)==='subagent')return false;
+      const key=starKey(row);return !!key && Object.keys(state.stars).some(star=>star.startsWith(key+'/agent-'));
+    }
+    // @beacon[
+    //   id=opc-pane@favoritePaths,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Derives a transient leaf index from existing SessionPins session keys and the sidebar's own launch ancestors, including native-subagent stars by their parent key. No new store or poll; deliberately revealed native lists use the existing paged detail lane.,
+    // ]
+    function favoritePaths() {
+      const leaves={shown:new Set(),open:new Set(),native:new Set()},tree=state.tree;
+      const take=(key,row,parents,star=starKey(row))=>{
+        const native=nativeFavorites(row);if(!Object.hasOwn(state.stars,star) && !native)return;
+        leaves.shown.add(key);for(const at of parents){leaves.shown.add(at);leaves.open.add(at);}
+        if(native){leaves.native.add(row.sessionRef);leaves.open.add(key);}
+      };
+      if(tree)for(const it of tree.byId.values())take(it.key,it.row,tree.ancestors.get(it.key) || [],it.backend==='opencode'?'session:opencode:'+it.id:starKey(it.row));
+      for(const row of state.sidebarRoots || [])take('r:'+identityOf(row),row,[]);
+      return leaves;
+    }
+    // @beacon[
+    //   id=opc-pane@foldFavorites,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Program/global ★ paths toggle through foldSubtree and minimalOpen, reading session stars only: collapse open trees first, otherwise reveal minimal paths through quiet bars, section folds, paging and active-only overlays. Global resets role/Pinned-only filters to every session; no star or target mutation.,
+    // ]
+    function foldFavorites(root=null,entry=root) {
+      if(!state.tree)return;
+      const reset=!root && ($('sessions-role').value || 'all')!=='all';
+      if(reset){$('sessions-role').value='all';inventory(true);}
+      const collapse=!reset && (root?viewOpen(root.key,root.live || root.active,entry):treeExpanded());
+      if(collapse){if(root)foldSubtree(root,entry,false);else foldTree(true,sidebarOnly);return;}
+      const leaves=favoritePaths(),open=key=>minimalOpen(key,leaves),groups=new Set();
+      const apply=(scope,where)=>{foldSubtree(scope,where,open,{leaves,render:false});
+        if(leaves.shown.has(scope.key)){groups.add(where.groupKey);activeOverlay(where)?.shown.add(scope.key);}};
+      if(root)apply(root,entry);
+      else {
+        for(const p of state.tree.programs){const place=placeOf(p),groupKey=['running','favorite','showcase'].includes(place)?'programs:'+place:'programs:'+p.kind;apply(p,{...p,groupKey});}
+        for(const it of state.tree.forest.top){const place=placeOf({key:it.key,node:it}),groupKey=['running','showcase'].includes(place)?'programs:'+place:forestSection(it).key;apply(it,{key:it.key,node:it,groupKey});}
+        for(const row of state.sidebarRoots || []){const key='r:'+identityOf(row),place=placeOf({key,row}),groupKey=['running','showcase'].includes(place)?'programs:'+place:groupOf(row).key;
+          apply({key,members:[{key,backend:'claude',row,children:[]}],top:[]},{groupKey});
+          if(place==='pinned' && leaves.shown.has(key)){state.pinnedOpen=true;try{view?.localStorage?.setItem(PINNED_OPEN,'true');}catch(_){/* display preference only */}}
+        }
+        for(const key of state.groupKeys || [])if(groups.has(key))state.sections.collapsed.delete(key);else state.sections.collapsed.add(key);
+        state.sections.collapsed.delete('programs:running');state.sections.collapsed.delete('programs:showcase');
+      }
+      for(const key of groups)state.sections.collapsed.delete(key);storeSections();inventory(true);
     }
     function activeOverlay(entry) {
       if(!entry)return null;
@@ -1774,7 +1825,7 @@
     //   id=opc-pane@quietRuns,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One tree level's quiet runs: consecutive quiet unselected children fold into bars keyed by their first member, Conductors in numbered blocks of 25 and other sessions together. Fresh every render; hovered shown rows/open bars are held. A session explicitly expanded with ⊞ stays a row rather than being swallowed into a parent's quiet bar; a scoped fold or its next auto activity transition releases it.,
+    //   comment=One tree level's quiet runs: consecutive quiet unselected children fold into numbered Conductor blocks or role bars; explicit minimal-leaf paths stay outside them until another scoped fold clears those display keys. Hover holds and explicit ⊞ roots retain their existing rules.,
     // ]
     // A tree node holding the conversation on screen (or its selected native child, or a reveal) at any depth: never folded
     // into a quiet run, and never closed by auto (autoFold).
@@ -1791,7 +1842,7 @@
       const runs=[];let run=[],expanded=false;
       const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run,conductors:numbered(run[0])});run=[];expanded=false;};
       for(const it of list) {
-        if(activityOf(it.key).any || holdsSelection(it) || state.foldRoots.has(it.key) && state.foldRoots.get(it.key)===activeOverlay(entry) && viewOpen(it.key,true,entry)){flush();continue;}
+        if(activityOf(it.key).any || holdsSelection(it) || viewOpen('leaf:'+it.key,false,entry) || state.foldRoots.has(it.key) && state.foldRoots.get(it.key)===activeOverlay(entry) && viewOpen(it.key,true,entry)){flush();continue;}
         if(run.length && (numbered(run[0])!==numbered(it) || numbered(it) && block(run[0])!==block(it)))flush();
         const opensRibbon=state.sidebarHover && viewOpen('fold:'+it.key,false,entry);
         // A newly quiet predecessor must not swallow an already open ribbon into a
@@ -1806,22 +1857,22 @@
     function programKeys(p,runs) { return [p.key,...p.members.filter(it=>it.children.length).map(it=>it.key),...runs.map(run=>run.key)]; }
     // A scope's fold controls reach every expander and open run bar; whole includes every possible run key,
     // even beneath a closed row or held under the pointer, so ⊞ cannot miss a bar on the next draw.
-    function foldKeys(p,runs,entry,whole=false) { const keys=programKeys(p,runs);return [...new Set([...keys,...p.members.filter(it=>it.key!==p.key).map(it=>'fold:'+it.key).filter(key=>whole || viewOpen(key,false,entry))])]; }
+    function foldKeys(p,runs,entry,whole=false) { const keys=programKeys(p,runs);return [...new Set([...keys,'leaf:'+p.key,...p.members.map(it=>'leaf:'+it.key),...p.members.filter(it=>it.key!==p.key).map(it=>'fold:'+it.key).filter(key=>whole || viewOpen(key,false,entry))])]; }
     // @beacon[
     //   id=opc-pane@foldSubtree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One explicit fold action for a program or one session's subtree: close/minimal/expand-all through setViewOpen, releasing held quiet rows and reaching run bars at every depth. ⊞ opens native lists and exhausts their discovery pages via the existing detail queue; exact in-page choices have no size cap. An explicit open acknowledges pending auto changes only in this scope and its visible ancestors, then later activity transitions resume the existing auto rule.,
+    //   comment=One scoped close/minimal/expand-all/favorite-leaf owner through setViewOpen: clears prior leaf display keys and reaches every run bar. ⊞ or a starred native descendant exhausts discovery through the existing queue. Optional batching avoids one redraw per tree; auto acknowledgment stays scoped.,
     // ]
-    function foldSubtree(root,entry,open) {
+    function foldSubtree(root,entry,open,{leaves=null,render=true}={}) {
       const members=root.members || subtree(root),all=open===true,scope={key:root.key,members},top=root.top || root.children;
       for(const it of members){if(root.members || it!==root)state.unfolded.delete(it.key);state.foldRoots.delete(it.key);if(it.backend==='claude'){
         const key=it.row.sessionRef;
-        if(all){state.expanded.add(key);state.collapsed.delete(key);state.nativeAll.add(key);
+        if(all || leaves?.native.has(key)){state.expanded.add(key);state.collapsed.delete(key);state.nativeAll.add(key);
           const cached=state.childCache.get(key);if(cached?.error)state.childCache.set(key,{...cached,error:null});}
         else{state.expanded.delete(key);state.collapsed.add(key);state.nativeAll.delete(key);}
       }}
-      setViewOpen(foldKeys(scope,quietRuns(top,entry),entry,true),open,entry,true);
+      setViewOpen(foldKeys(scope,quietRuns(top,entry),entry,true),key=>key.startsWith('leaf:')?!!leaves?.shown.has(key.slice(5)):typeof open==='function'?open(key):open,entry,true);
       if(all && !root.members)state.foldRoots.set(root.key,activeOverlay(entry));
       // Auto may have deferred a close while hovered/selected. This deliberate open supersedes that
       // old transition, not just its saved fold bit; unrelated branches keep their pending changes.
@@ -1829,7 +1880,7 @@
         if(seen){seen.set(home.key,minimalOpen(home.key));
           for(const it of members){seen.set(it.key,activityOf(it.key).any);if(it.children.length)seen.set('under:'+it.key,minimalOpen(it.key));}
           for(let at=root.parent;at;at=at.parent)seen.set('under:'+at.key,minimalOpen(at.key));}}
-      inventory(true);
+      if(render)inventory(true);
     }
     // The same scoped actions on desktop and phone, now in their row's menu.
     function sessionFoldControls(actions,open,fold,expand) {
@@ -1891,6 +1942,7 @@
           route(foldKeys(p,runs,p),p);
         }
         routeForest(tree.forest.members.filter(it=>it.children.length));
+        for(const it of tree.forest.members)setViewOpen('leaf:'+it.key,false,forestEntry(it));
         for(const key of state.groupKeys || [])if(state.activeGroups?.has(key))state.sections.collapsed.delete(key);else state.sections.collapsed.add(key);
       }
       if(stored.length)setLineageOpen(stored,open);
@@ -1968,6 +2020,13 @@
       const running=state.treeCycle==='collapsed';
       button.textContent=running?'Show running':'Collapse';button.dataset.next=running?'running':'collapse';
       button.title=running?'Open only what is busy or waiting: the smallest tree that shows it':'Close every top-level row and fold the home sections (Running now stays); inner rows keep their state';
+    }
+    function favoritesLabel() {
+      const button=$('sessions-favorites');if(!button)return;
+      const collapse=($('sessions-role').value || 'all')==='all' && treeExpanded();
+      button.title=collapse?'Starred sessions: collapse open trees first; press again to open only the paths to starred sessions':
+        'Show starred sessions: open only their minimal paths across every program and freestanding tree (program stars do not count)';
+      button.setAttribute('aria-label',collapse?'Starred sessions: collapse trees first':'Show starred sessions');button.dataset.next=collapse?'collapse':'favorites';
     }
     // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click);
     // a freestanding one opens its lead, in the view (its section or Running now) where its tree is drawn.
@@ -2707,6 +2766,7 @@
       if(state.reveal && !state.reveal.opened && Date.now()-state.reveal.at<REVEAL_MS)revealOpen(); // a session drawn for the first time
       for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
       const roots=rows.filter(row=>!inTree.has(row) && !(whole && role(row)==='subagent' && parentOf(row)) && twins.get(row.uuid)!==row);
+      state.sidebarRoots=roots;
       state.activity=sidebarActivity(tree,roots);
       for(const p of tree.programs){p.live=p.members.some(memberLive);p.active=activityOf(p.key).any;}
       renderChildren();
@@ -2841,7 +2901,7 @@
         const treeRow=!!(node || crumb) && typeof row.executionId==='string',tele=treeRow?teleSpan(row.executionId,entry.own!=='quiet'):null;
         if(treeRow)teleWant(row.executionId,open);
         if(row.source==='host' && CLAUDE_UUID.test(row.uuid || ''))detailWant('turn:'+row.uuid,open,entry.any,row.turnFacts?.lastAt || row.createdAt,()=>claudeTurns(row));
-        if(role(row)!=='subagent' && (wantAll && !allNative && !cached?.loading && !cached?.error && (canExpand || row.capabilities?.subagents===true) ||
+        if(role(row)!=='subagent' && (wantAll && !allNative && !cached?.loading && !cached?.error && (canExpand || row.capabilities?.subagents===true || nativeFavorites(row)) ||
           !wantAll && !isWatched && row.capabilities?.subagents===true && !cached && !kids.length))
           detailWant('children:'+identityOf(row),open,entry.any,row.createdAt,()=>peekChildren(row));
         open.append(meta);
@@ -2978,6 +3038,9 @@
         const foldTo=open=>foldSubtree(p,entry,open);
         const fold=element('span','◉','program-fold');fold.title='Show what is running: close everything in this program, then open only what shows each busy or waiting session';
         pressable(fold,()=>foldTo(minimalOpen));
+        const favorites=element('span','★','program-favorites');favorites.title=open?'Starred sessions: collapse this program first; press again to open only the paths to its starred sessions':
+          'Show starred sessions: open only their minimal paths in this program (its program star does not count)';
+        favorites.setAttribute('aria-label',favorites.title);pressable(favorites,()=>foldFavorites(p,entry));
         const shut=element('span','⊟','program-collapse');shut.title='Collapse everything: close this program and everything beneath it (opening it again shows only its first level)';
         pressable(shut,()=>foldTo(false));
         const expand=element('span','⊞','program-expand');expand.title='Expand everything: open this program, every session beneath it and every quiet-session bar';
@@ -2993,7 +3056,7 @@
           const kept=[...state.auto].slice(-PROGRAM_AUTO_MAX);state.auto=new Set(kept);storeList(PROGRAM_AUTO,kept);
           if(autoOn)inventory();else foldTo(minimalOpen);
         });
-        title.append(fold);
+        title.append(fold,favorites);
         const rare=[shut,expand,auto,programHeading(p,head,name),starButton('program:'+p.core,true),showcaseButton('program:'+p.core)];
         if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
           card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';rare.push(card);}
@@ -3026,8 +3089,8 @@
         return box;
       }
       const memberSelected=it=>it.backend==='claude'?isSelected(it.row):ocSelected(it.row.id);
-      const selectedIn=p=>revealing(p.key) || p.members.some(it=>memberSelected(it) || revealing(it.key));
-      const entrySelected=entry=>entry.row?isSelected(entry.row):(entry.crumb?[entry.node]:subtree(entry.node)).some(it=>memberSelected(it) || revealing(it.key));
+      const selectedIn=p=>revealing(p.key) || viewOpen('leaf:'+p.key,false,p) || p.members.some(it=>memberSelected(it) || revealing(it.key));
+      const entrySelected=entry=>viewOpen('leaf:'+entry.key,false,entry) || (entry.row?isSelected(entry.row):(entry.crumb?[entry.node]:subtree(entry.node)).some(it=>memberSelected(it) || revealing(it.key)));
       function foot(group,total,limit,page,unit) {
         // 📦 History: the archive's next page loads behind this same foot once the loaded entries run out.
         const older=!!state.archive?.more && !state.archive.error;
@@ -3116,6 +3179,7 @@
       if(block && !placed){block.hidden=filter==='showcase' || !watched || !!watchedRow || !(state.children.length || state.childError);block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
       collapseLabel();
+      favoritesLabel();
       $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
       teleFlush();
     }
@@ -5260,7 +5324,12 @@
       if($('sessions-actions')){
         const cards=cardButton('📇','program-cards-open',()=>openProgramCards());cards.dataset.menuLabel='Favorite program cards';
         $('sessions-refresh').dataset.menuLabel='Refresh the session list';
-        $('sessions-actions').append(overflowMenu([$('sessions-refresh'),cards],'Programs actions','global-menu'));
+        // The scope row is hidden in compact/maximized mode. Keep every choice discoverable here,
+        // with History named directly rather than buried under a days selector (Dan's trim trial).
+        const choices=[['history','📦','History'],['week','7','Last 7 days'],['month','30','30 days'],['all','∞','Everything live']].map(([value,icon,label])=>{
+          const choice=element('span',icon,'sidebar-view-choice');choice.dataset.view=value;choice.dataset.menuLabel=label;
+          choice.setAttribute('aria-label',label);pressable(choice,()=>void setView(value));return choice;});
+        $('sessions-actions').append(overflowMenu([$('sessions-refresh'),cards,...choices],'Programs actions','global-menu'));
       }
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
@@ -5272,6 +5341,7 @@
       };
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
+      if($('sessions-favorites')){$('sessions-favorites').onclick=()=>foldFavorites();favoritesLabel();}
       if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
       sideDivider();sideDivider(COLUMNS.view);
       $('sessions-role').onchange=inventory;
@@ -5358,7 +5428,7 @@
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
-      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
+      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn,viewChanged,
       compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards};
   }
