@@ -7,12 +7,14 @@
 What it does, and refuses to do:
   0. Reads the target node. The repository's root FOLDER node says `Root: <repo path>` (or --repo-path); a subfolder
      says `Path: <its name>`, and its disk folder is the root plus each ancestor's `Path:` segment.
-  1. FOLDER mode (default): writes a PROBE FILE inside the TARGET folder (the repo root only when the target is the root;
-     a probe outside the refreshed folder would never be mapped) — `zz_oc_map_refresh_probe_<8hex>.py`, one function
-     `oc_map_refresh_probe_<8hex>()` — BEFORE launching. Its name is the sentinel: a brand-new symbol cannot resolve by name
-     until BOTH the refresh job has reconciled the file into Workflowy AND the trailing /nodes-export cache refresh has
-     landed. That is exactly the readiness the conductor needs, and it works whether or not the unit added symbols.
-     The file is deleted afterwards (always — also on failure); its FILE node is a harmless ghost the next refresh removes.
+  1. FOLDER mode (default): rewrites the PROBE FILE inside the TARGET folder (the repo root only when the target is the
+     root; a probe outside the refreshed folder would never be mapped) — `zz_oc_map_refresh_probe.py`, one function
+     `oc_map_refresh_probe_<8hex>()` under a fresh name every run — BEFORE launching. That name is the sentinel: a symbol
+     that did not exist before cannot resolve by name until BOTH the refresh job has reconciled the file into Workflowy
+     AND the trailing /nodes-export cache refresh has landed. That is exactly the readiness the conductor needs, and it
+     works whether or not the unit added symbols. The probe is never deleted, so its FILE node never goes missing and
+     beacon.check never reports it; the script lists it in the checkout's .git/info/exclude (local, never committed).
+     When no job gets launched (a refusal), the probe is put back exactly as it was, so a running job is not disturbed.
      --no-probe disables this and falls back to --expect-symbol / the blind grace. FILE mode never probes.
   2. beacon(verb='map.refresh', {node_handle, mode}) EXACTLY ONCE. Prints the job record, keeps job_id. A refusal
      (cooldown_active with retry_after · overlap_conflict · coherence_barrier_active · map_target_invalid ·
@@ -28,7 +30,7 @@ What it does, and refuses to do:
   6. On --timeout: exit non-zero, print the job_id and "still running detached — poll system.job.status, do not re-fire".
 
 Runs on Windows (repo root as cwd) or from WSL via scripts/oc_map_refresh.sh, which sets the daemon plumbing.
-Reuses oc_common.py (the boom's Workflowy client). Observation plus exactly one launch and one throwaway file.
+Reuses oc_common.py (the boom's Workflowy client). Observation plus exactly one launch and one probe rewrite.
 """
 from __future__ import annotations
 
@@ -53,6 +55,7 @@ EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_TIMEOUT = 2, 3, 4, 5
 ROOT_RE = re.compile(r"^\s*Root:\s*(.+?)\s*$", re.M)
 PATH_RE = re.compile(r"^\s*Path:\s*(.+?)\s*$", re.M)
 UUID_RE = re.compile(r"`([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`")
+PROBE_NAME = "zz_oc_map_refresh_probe.py"  # one persistent probe per refreshed folder: rewritten every run, never deleted
 
 
 def _j(txt: str) -> dict:
@@ -173,14 +176,57 @@ def _host_path(p: str) -> Path:
 
 def _probe_text(fn: str) -> str:
     return (
-        f'"""oc_map_refresh probe — a throwaway sentinel file written by opencode-companion/scripts/oc_map_refresh.py.\n\n'
-        f"It exists only so that the symbol below becomes resolvable by name once the map AND the nodes-export cache are\n"
-        f"current after a refresh. It is deleted as soon as that is observed; its mapped node is removed by the next refresh.\n"
-        f'Safe to delete on sight. Never import, never commit.\n"""\n\n\n'
+        f'"""oc_map_refresh probe — the readiness sentinel of opencode-companion/scripts/oc_map_refresh.py.\n\n'
+        f"Every folder refresh rewrites this file with a fresh function name below; that name becomes resolvable only once\n"
+        f"the map AND the nodes-export cache are current after the refresh. The file stays between refreshes, so its mapped\n"
+        f"FILE node never goes missing; git ignores it through .git/info/exclude. Leave it in place; never import, never commit.\n"
+        f'"""\n\n\n'
         f"def {fn}() -> str:\n"
         f'    """Sentinel: resolvable by name only after the refresh job and the trailing cache refresh have both landed."""\n'
         f'    return "{fn}"\n'
     )
+
+
+def _git_info_dir(start: Path) -> Path | None:
+    """The `info/` directory git reads `exclude` from for the checkout holding `start`: `.git/info`, or, when `.git` is a
+    file (a linked worktree, a submodule), the info of its gitdir's common dir, which every worktree shares."""
+    for d in (start, *start.parents):
+        dot = d / ".git"
+        if dot.is_dir():
+            return dot / "info"
+        if dot.is_file():
+            m = re.search(r"^gitdir:\s*(.+?)\s*$", dot.read_text(encoding="utf-8"), re.M)
+            if not m:
+                return None
+            gitdir = _host_path(m.group(1))
+            gitdir = gitdir if gitdir.is_absolute() else d / gitdir
+            common = gitdir / "commondir"
+            if common.is_file():
+                c = _host_path(common.read_text(encoding="utf-8"))
+                gitdir = c if c.is_absolute() else gitdir / c
+            return gitdir.resolve() / "info"
+    return None
+
+
+def _exclude_probe_from_git(probe_dir: Path) -> str:
+    """Keep the persistent probe out of `git status` without committing anything: its name goes into the checkout's local
+    `info/exclude` (a tracked `.gitignore` line would reach colleagues). Returns the line to print, empty when already there."""
+    try:
+        info = _git_info_dir(probe_dir)
+        if info is None:
+            return ""
+        exclude = info / "exclude"
+        text = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        if PROBE_NAME in (ln.strip() for ln in text.splitlines()):
+            return ""
+        info.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(("" if not text or text.endswith("\n") else "\n")
+                    + "# oc_map_refresh.py's persistent readiness probe: local to this machine, never committed\n"
+                    + PROBE_NAME + "\n")
+        return f"probe kept out of git: {PROBE_NAME} added to {exclude}"
+    except OSError as e:
+        return f"WARNING: could not add {PROBE_NAME} to git's info/exclude ({e}); keep it out of commits by hand"
 
 
 # @beacon[
@@ -188,12 +234,12 @@ def _probe_text(fn: str) -> str:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One map refresh and the existing terminal/readiness wait; each job poll names the summary view, with one logged legacy-schema fallback and no detail fetch. Existing terminal detection, warnings and exits stay unchanged.,
+#   comment=One map refresh and its terminal and readiness waits: folder mode rewrites the one persistent probe with a fresh sentinel (kept and git-excluded so no ghost FILE node is left; put back as it was when nothing launches) and each job poll names the summary view with one logged legacy-schema fallback. Terminal detection warnings and exits stay unchanged.,
 # ]
 async def main(a: argparse.Namespace) -> int:
-    """Launch once and poll summaries; an older schema falls back for this run only."""
+    """Rewrite the probe, launch once, poll summaries, wait for the sentinel; an older schema falls back for this run only."""
     t0 = time.monotonic()
-    probe_path: Path | None = None
+    probe_restore: tuple[Path, bytes | None] | None = None  # (probe, its bytes before this run) until a job is launched
     sentinel_symbol: str | None = a.expect_symbol
     try:
         async with Workflowy() as wf:
@@ -221,9 +267,13 @@ async def main(a: argparse.Namespace) -> int:
                     return EXIT_USAGE
                 tag = secrets.token_hex(4)
                 sentinel_symbol = f"oc_map_refresh_probe_{tag}"
-                probe_path = probe_dir / f"zz_oc_map_refresh_probe_{tag}.py"
+                probe_path = probe_dir / PROBE_NAME
                 if not a.dry_run:
+                    probe_restore = (probe_path, probe_path.read_bytes() if probe_path.is_file() else None)
                     probe_path.write_text(_probe_text(sentinel_symbol), encoding="utf-8")
+                    excluded = _exclude_probe_from_git(probe_dir)
+                    if excluded:
+                        print(excluded)
                 print(f"probe {'would be ' if a.dry_run else ''}written: {probe_path.name} · sentinel {sentinel_symbol}")
             elif a.mode == "file" and a.expect_symbol:
                 print(f"sentinel (caller-supplied): {a.expect_symbol}")
@@ -255,6 +305,7 @@ async def main(a: argparse.Namespace) -> int:
                       "holds the region, wait for it (system.job.status kind=CARTO_REFRESH) · coherence_barrier_active → a human's call.",
                       file=sys.stderr)
                 return EXIT_REFUSED
+            probe_restore = None  # a job is reconciling the new sentinel: the probe stays as written, whatever follows
             print(f"launched {job_id} · status {launch.get('status', '?')}")
 
             # -- 3 · poll to terminal
@@ -315,12 +366,16 @@ async def main(a: argparse.Namespace) -> int:
               + (f" ({sentinel_symbol})" if sentinel == "yes" else ""))
         return 0
     finally:
-        if probe_path is not None and probe_path.exists():
+        if probe_restore is not None:  # nothing was launched: leave the probe exactly as this run found it
+            path, before = probe_restore
             try:
-                probe_path.unlink()
-                print(f"probe removed: {probe_path.name} (its FILE node is a harmless ghost until the next refresh)")
+                if before is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(before)
+                print(f"probe put back as it was: {path.name} (no job was launched)")
             except OSError as e:
-                print(f"WARNING: could not remove probe {probe_path}: {e} — delete it by hand", file=sys.stderr)
+                print(f"WARNING: could not put the probe {path} back: {e} — the next refresh rewrites it anyway", file=sys.stderr)
 
 
 def parse() -> argparse.Namespace:

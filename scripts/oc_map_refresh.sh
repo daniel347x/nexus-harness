@@ -2,21 +2,23 @@
 # oc_map_refresh.sh — ONE blocking Cartographer map refresh at a unit boundary, for the CONDUCTOR ([ap:GIAWVR] · [ap:DOCIEN]).
 #
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_map_refresh.sh "<REPO_FOLDER_UUID>" \
-#        --mode folder (--expect-symbol NAME | --no-sentinel) [--timeout 600] [--poll 15] [--dry-run]
+#        --mode folder|file [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
 #
 # Runs from WSL (where the conductor lives). Same plumbing as oc_self_resume.sh:
 #   • a Python that has fastmcp (the nexus repo's .venv-wsl, else $OC_PY, else python3)
 #   • the Workflowy client pointed at the Windows-side MCP daemon (dial host parsed from ~/.config/opencode/opencode.json;
 #     bearer token from the Windows broker_token file, or WORKFLOWY_BROKER_TOKEN/_FILE if already set)
-# then hands everything to oc_map_refresh.py: launch beacon.map.refresh EXACTLY ONCE · poll system.job.status to terminal ·
-# wait for the trailing cache refresh (sentinel symbol resolves, or a 45 s blind grace) · print ONE summary line.
+# then hands everything to oc_map_refresh.py: folder mode rewrites the folder's persistent probe `zz_oc_map_refresh_probe.py`
+# (a fresh function name, the sentinel; kept between runs and git-excluded locally, so no ghost FILE node) · launch
+# beacon.map.refresh EXACTLY ONCE · poll system.job.status to terminal · wait for the trailing cache refresh (sentinel
+# symbol resolves, or a 45 s blind grace) · print ONE summary line.
 # Exit 0 = the slice and the resolver are current (read the line; a WARNING line is acceptable and is recorded).
 # Non-zero = read the message: 2 usage · 3 refused (cooldown / overlap / barrier — protection, not failure) · 4 job failed ·
 # 5 timeout (the job is still running detached — poll system.job.status; do NOT launch again).
 # Give the bash tool ~12 minutes so the script's own 10-minute cap fires first.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-[ $# -ge 2 ] || { echo "usage: oc_map_refresh.sh \"<FOLDER-or-FILE uuid>\" --mode folder|file (--expect-symbol NAME | --no-sentinel) [--timeout S] [--poll S] [--dry-run]" >&2; exit 2; }
+[ $# -ge 2 ] || { echo "usage: oc_map_refresh.sh \"<FOLDER-or-FILE uuid>\" --mode folder|file [--no-probe] [--expect-symbol NAME] [--timeout S] [--poll S] [--dry-run]" >&2; exit 2; }
 
 # --- interpreter with fastmcp
 PY=""

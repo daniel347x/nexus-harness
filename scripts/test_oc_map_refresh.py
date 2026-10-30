@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for `oc_map_refresh.py` on the cheap summary poll (WaveSpec rev 3 §5.4).
+"""Offline tests for `oc_map_refresh.py`: the cheap summary poll (WaveSpec rev 3 §5.4) and the persistent probe.
 
 What is pinned, all through a fake MCP client that records every call (no network, no daemon, no real waiting):
 
@@ -13,7 +13,11 @@ What is pinned, all through a fake MCP client that records every call (no networ
   * exactly one launch (`beacon.map.refresh`) per run, and the adopt step's job LIST call carries no `view`;
   * an older daemon's `forbidden_parameter` refusal whose message names `view` logs ONE fallback line and every
     poll after it omits `view`; any other error — a different code, or `forbidden_parameter` for a different
-    parameter — never triggers the fallback.
+    parameter — never triggers the fallback;
+  * folder mode keeps ONE probe file per folder, `zz_oc_map_refresh_probe.py`: every run rewrites it with a sentinel
+    function that did not exist before, waits on that name, and never deletes the file (so no ghost FILE node and no
+    `file_missing` from beacon.check); its name lands once in git's local `info/exclude` (the shared one for a linked
+    worktree); a refused launch puts the probe back exactly as it was; file mode never writes one.
 
 "Before" (RED) evidence — the base poller, which never sends `view` and still reads `result_summary.warnings`:
 
@@ -230,7 +234,7 @@ def _completed(files_refreshed, warnings=None, summary_warnings=None) -> dict:
 
 
 def _run(mod, monkeypatch, capsys, *, polls, launch=None, adopt=None, resolve=None, timeout=600, poll=15,
-         mode="file", expect_symbol=SENTINEL) -> tuple[int, str, str, list]:
+         mode="file", expect_symbol=SENTINEL, repo_path=None) -> tuple[int, str, str, list]:
     wf = _FakeWorkflowy(launch=launch, polls=polls, adopt=adopt, resolve=resolve)
     clock = _FakeClock()
 
@@ -244,7 +248,7 @@ def _run(mod, monkeypatch, capsys, *, polls, launch=None, adopt=None, resolve=No
     args = argparse.Namespace(
         node=NODE,
         mode=mode,
-        repo_path=None,
+        repo_path=repo_path,
         no_probe=False,
         expect_symbol=expect_symbol,
         timeout=timeout,
@@ -298,12 +302,13 @@ def _assert_one_launch(calls) -> None:
 # ----------------------------------------------------------------------------------------------------------- the tests
 
 
-def test_loop_asks_for_the_summary_view_and_completed_exits_zero(client, monkeypatch, capsys):
+def test_loop_asks_for_the_summary_view_and_completed_exits_zero(client, monkeypatch, capsys, tmp_path):
     code, out, err, calls = _run(
         client,
         monkeypatch,
         capsys,
         polls=[_running(1, 4, "scan"), _running(2, 4, "files"), _completed(4)],
+        repo_path=str(tmp_path),
     )
     assert code == 0, out + err
     polls = _loop_polls(calls)
@@ -315,7 +320,7 @@ def test_loop_asks_for_the_summary_view_and_completed_exits_zero(client, monkeyp
     assert "files_refreshed=4" in out
     assert "sentinel resolved yes" in out
     # file mode writes no probe and resolves the caller-supplied sentinel
-    assert not list(SCRIPTS.glob("zz_oc_map_refresh_probe_*")), "file mode must never write a probe"
+    assert not list(tmp_path.glob("zz_oc_map_refresh_probe*")), "file mode must never write a probe"
     resolves = [p for f, v, p in calls if (f, v) == ("beacon", "resolve")]
     assert resolves and all(p.get("source_handle") == SENTINEL for p in resolves)
 
@@ -450,3 +455,79 @@ def test_an_unparsed_launch_adopts_the_active_job_and_never_launches_twice(clien
     assert polls and all(p.get("job_id") == ADOPTED_JOB for p in polls)
     assert all(p.get("view") == "summary" for p in polls)
     assert ADOPTED_JOB in out
+
+
+# ------------------------------------------------------------------------------ the persistent probe (folder mode)
+
+_REFUSED_LAUNCH = {"success": False, "error": {"code": "overlap_conflict", "message": "another job holds the region"}}
+_NO_ACTIVE_JOBS = {"detached_jobs": [], "in_memory_jobs": []}
+
+
+def _repo(tmp_path: Path) -> Path:
+    """A disk folder with a plain `.git/info/`, as a refreshed repository root has."""
+    (tmp_path / ".git" / "info").mkdir(parents=True)
+    return tmp_path
+
+
+def _sentinels(calls) -> set:
+    return {p.get("source_handle") for f, v, p in calls if (f, v) == ("beacon", "resolve")}
+
+
+def test_folder_mode_rewrites_one_persistent_probe_with_a_fresh_sentinel(client, monkeypatch, capsys, tmp_path):
+    repo = _repo(tmp_path)
+    probe = repo / client.PROBE_NAME
+    seen = []
+    for _ in range(2):
+        code, out, err, calls = _run(client, monkeypatch, capsys, polls=[_completed(1)], mode="folder",
+                                     expect_symbol=None, repo_path=str(repo))
+        assert code == 0, out + err
+        launches = _launches(calls)
+        assert len(launches) == 1 and launches[0].get("mode") == "folder", launches
+        (sentinel,) = _sentinels(calls)
+        # the run waited on the probe's own function, and the probe outlives the run: its FILE node never goes missing
+        assert probe.is_file(), "the probe must never be deleted"
+        assert f"def {sentinel}()" in probe.read_text(encoding="utf-8")
+        assert "sentinel resolved yes" in out
+        seen.append(sentinel)
+    assert seen[0] != seen[1], "every run needs a sentinel that did not exist before it"
+    assert sorted(p.name for p in repo.iterdir() if p.name.startswith("zz_")) == [client.PROBE_NAME]
+    excluded = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+    assert excluded.count(client.PROBE_NAME) == 1, excluded
+
+
+@pytest.mark.parametrize("before", [None, b"an earlier run's probe\n"], ids=["no_probe_yet", "probe_present"])
+def test_a_refused_launch_puts_the_probe_back_as_it_was(client, monkeypatch, capsys, tmp_path, before):
+    repo = _repo(tmp_path)
+    probe = repo / client.PROBE_NAME
+    if before is not None:
+        probe.write_bytes(before)
+    code, out, err, calls = _run(client, monkeypatch, capsys, polls=[_completed(1)], launch=_REFUSED_LAUNCH,
+                                 adopt=_NO_ACTIVE_JOBS, mode="folder", expect_symbol=None, repo_path=str(repo))
+    assert code == 3, out + err
+    assert len(_launches(calls)) == 1 and not _loop_polls(calls)
+    assert (probe.read_bytes() if probe.exists() else None) == before
+
+
+def test_a_launched_job_keeps_the_new_probe_even_at_the_cap(client, monkeypatch, capsys, tmp_path):
+    repo = _repo(tmp_path)
+    probe = repo / client.PROBE_NAME
+    probe.write_text("an earlier run's probe\n", encoding="utf-8")
+    code, out, err, calls = _run(client, monkeypatch, capsys, polls=[_running(1, 9)] * 5, timeout=10,
+                                 mode="folder", expect_symbol=None, repo_path=str(repo))
+    assert code == 5, out + err
+    assert "def oc_map_refresh_probe_" in probe.read_text(encoding="utf-8"), "the running job is mapping this probe"
+
+
+def test_a_linked_worktree_excludes_the_probe_in_the_shared_git_dir(client, tmp_path):
+    main, wt = tmp_path / "main", tmp_path / "wt"
+    (main / ".git" / "info").mkdir(parents=True)
+    gitdir = main / ".git" / "worktrees" / "wt"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    (wt / "sub").mkdir(parents=True)
+    (wt / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    assert client._git_info_dir(wt / "sub") == (main / ".git" / "info").resolve()
+    assert client._exclude_probe_from_git(wt / "sub"), "the first run reports the line it added"
+    assert client._exclude_probe_from_git(wt / "sub") == "", "a later run adds nothing"
+    assert (main / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines().count(client.PROBE_NAME) == 1
+    assert not (gitdir / "info").exists(), "git reads a worktree's exclude from the common dir, not its own gitdir"
