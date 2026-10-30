@@ -386,8 +386,8 @@ stubs. Unstar returns the program to the ordinary home/Running now rule. Favorit
 its fold and uses the same active-only and global fold controls as the other home sections; the
 role filter stays flattened and 📦 History stays unchanged.
 
-**📌 Pinned is separate from ★.** Every top-level program and freestanding entry has a 📌 beside
-its star (or in that place when no star is shown). Click once to pin, again to unpin: visual only,
+**📌 Pinned is separate from ★.** Every top-level program and freestanding entry has **📌** in
+its **⋯** menu. Click once to pin, again to unpin: visual only,
 never a favorite, card, Workflowy or program-record change. Pinned entries draw once in **📌 Pinned**,
 below the sticky Manager family and above Running now, running, idle or done, all without Show more;
 their homes and Favorite programs keep stubs saying **shown in Pinned**. Normal tree expanders,
@@ -401,10 +401,10 @@ and retained across pane restarts. It keeps pinned whole units available outside
 without starring them or changing lifecycle. Other devices pick up changes on the list's usual cycle.
 **Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
 forgettable**, grey for **Not yet judged**, and ordinary gold for **Running**. A program heading
-with a local card has **📇** beside ◉ ⊟ ⊞ auto ★: one click opens its short **Purpose · Result · Owed**
+with a local card has **📇** in its **⋯** menu: one click opens its short **Purpose · Result · Owed**
 without switching the conversation or opening View or its history. Desktop uses a pop-over (Esc or
 click outside to close); phone Programs uses a full-screen sheet, restoring the normal layout on
-close only if the sheet maximized it. **📇 Cards** beside *active only* opens every favorite, tucked
+close only if the sheet maximized it. **📇 Cards** in the global **⋯** opens every favorite, tucked
 away ones included: Needs you as whole cards, Running with purpose only, the other two groups as
 one-line cards that expand on a tap. Desktop uses two or three columns; phone uses one.
 Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, never seal).
@@ -591,18 +591,18 @@ same display-only `session-names.json` as New Manager. Every row's name line (it
 Claude and OpenCode rows, with a common left gutter; every line of the entry under it (metadata, telemetry, note, waits,
 twin, glance) starts `--row-cont-indent` (16px) further right, just past a child session's name, so an entry's details
 read as its own. The second line is one point larger and a little brighter
-(phone Programs and glare follow). **✎ · ⧉ · 💬 · ▤** sit side by side at the right on desktop, with
-**◉ · ⊞** after them on every row with sessions beneath it (both backends, programs and freestanding
-trees). The compact 14px icons have 22px-wide targets spanning the first two text lines, without a
-control-only third line; ✎ remains Claude-only, ⧉ and 💬 are on both backends. The row's **◉** first
+(phone Programs and glare follow). The session's **☆/★** and conversation opener (**▤** on desktop,
+**Read ›** on phone) stay exposed. Its right-hand **⋯** holds **✎ Rename** (desktop Claude only),
+**⧉ Copy**, **💬 Glance**, and **◉ · ⊞** on every row with sessions beneath it (both backends,
+programs and freestanding trees). The row's **◉** first
 collapses everything beneath it if anything is open; otherwise it opens only the minimal path to
 every busy or waiting descendant, leaving a quiet subtree collapsed. **⊞** opens everything beneath
 that row, including quiet bars and native lists, without moving its row or changing siblings.
 Their tooltips name the next action. There is no session auto toggle; leaves get neither control.
 On desktop **clicking a session row toggles its immediate children**, never its conversation;
 with no children, that click does nothing. There are no per-session chevrons. **▤**, always visible
-beside 💬, opens the conversation and selects that session (a Manager follows the existing Send-target
-validation). **💬** still opens/closes only the inline glance. Phone taps and controls are unchanged.
+at the right, opens the conversation and selects that session (a Manager follows the existing Send-target
+validation). **⋯ → 💬** still opens/closes only the inline glance. Phone row taps keep their tree/glance meaning.
 A thin outline marks the entry (session or
 subagent) whose conversation is on screen. Background list redraws wait through a desktop mouse
 press, in the scrolling list and sticky Manager family, so replacing the pressed node cannot swallow
@@ -651,7 +651,7 @@ session-label/core fallback. Desktop keeps the exact one-line layout: the name u
 busy/waiting beside it, existing widgets on the right, ellipsis only when space runs out. Phone Programs
 wraps the whole name onto as many lines as needed. Activate with the guarded pane-server restart, then
 reload desktop and `/m`; no host/OpenCode/daemon restart.
-Each program root also has **↔**: make just its sticky heading one line, with a middle ellipsis
+Each program root's **⋯ → ↔ One-line sticky heading** makes just its sticky heading one line, with a middle ellipsis
 keeping both ends of its name and the smaller metadata/meters hidden; press again for the full
 heading. This is remembered per program in the existing browser fold preferences, independently
 of its session tree. Desktop and phone share it; sessions and global controls never get it.
@@ -726,7 +726,31 @@ Map-refresh commands have their own flag. Failed activity reads or observations 
 say **activity unknown**, never idle or an indefinitely spinning old fact. Refresh asks for this fast
 activity read immediately (and repeats a click made during an in-flight read); it need not wait for the
 full inventory refresh. A known-idle OpenCode parent with active children is
-flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟** beside the Show filter is the phone's two-state Collapse / Show running control, its state read from what is drawn open: while any program row or freestanding tree is open, a click closes those top-level rows (inner open states kept) and every home section, keeping **Running now** open; with nothing open, a click opens only what is busy or waiting (each program's fold-to-active rule) and only the sections that draw it. Its tooltip says which comes next. There is no global expand-everything button; **⟳ Refresh** stays. Each program heading has **◉ · ⊟ · ⊞ · auto** left of its ★: **◉** (activity yellow) *shows what is running*: every click first closes everything in the program, then opens the least that shows each busy or waiting session, so a newer Conductor's work never leaves an older one open; **⊟** *collapses everything*: the program and every expander and bar beneath it close, so opening it again shows only its first level, and each further click opens one more level; **⊞** *expands everything*: one click opens the program, every descendant and every quiet-run bar, with no session-count cap, size check, warning or confirmation. Native lists opened by ⊞ follow every discovery page through the existing viewport-detail queue; no extra conversation read is made. Whole-subtree choices remain exact on this page even beyond the existing 1,000-key remembered-preference store; that saved-store bound is unchanged. **auto** is a toggle (off by default, remembered per program in this browser, lit yellow while on) that keeps the program folded to what is running by itself: turning it on is one ◉, and from then on it acts only on activity changes: busy or waiting work appearing beneath a closed row (or the program) opens it, the last such work beneath an open row going quiet closes it, and a session gone quiet closes the bar it folds into. What you open or close by hand, including program or session ⊞, stays until its own activity changes; nothing closes while the pointer is over the list (it closes when the pointer leaves) or over the conversation on screen, and a loading list, stale OpenCode activity or failed host activity in that program moves nothing. At every level of the tree (a program's first level, or the sessions any session started), a run of two or more consecutive children that are neither busy nor waiting, with nothing busy or waiting beneath them, folds into one bright, clickable bar: **▸ Conductors -001 – -025** for numbered Conductors (in blocks of 25 by number), else **▸ 6 inactive quick workers** (its role word, or *agents* for a mix); each bar sits one level out from the rows it holds (its left edge 4px left of the text of the row above them, the program's own title at the first level), so it visibly wraps them; busy and waiting rows (a 🔔 doorbell or other background wait counts) and rows with such work beneath them stay between the bars; a selected or pointer-held row never folds, an explicitly expanded session stays a row instead of being hidden in its parent's bar, and an open bar stays available to close at once even under the pointer. A tree row with sessions under it shows a small muted-yellow **▸ children/descendants** (e.g. `3/41`) at the right end of its name line, beside its controls: display only (the row click opens them) and left out of ⧉'s copy. Clicking anywhere on a section header collapses or expands the group (with a pointer cursor on desktop); its independent **active only** control (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
+flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim
+busy/waiting count for hidden activity, including a Claude row's collapsed native-subagent list.
+**⊟** beside Show (phone **Collapse / Show running**) keeps its existing two-state behavior: collapse
+top-level trees and home sections, retaining inner folds and Running now; otherwise open minimal busy/waiting
+paths and the sections drawing them. The phone steps by tap count; desktop reads what is open.
+Global **⋯** holds **⟳ Refresh** and **📇 Cards**; there is no global expand-all.
+Each program keeps **◉** exposed: close everything, then open only the paths to busy or waiting sessions.
+Its right-side **⋯** holds **⊟ Collapse everything**, **⊞ Expand everything**, **auto**, its durable program
+**☆/★**, **📌**, the one-line heading toggle and **📇** where a card exists. The same menus work on desktop
+and phone; phone targets are at least 44 px high. Choices close the menu; Escape or a tap outside dismisses
+it, arrow keys move between its actions, and background list replacement waits while it is open.
+**⊟** closes every expander and quiet bar; reopening shows only the first level. **⊞** opens every descendant
+and bar without a cap or confirmation, paging native lists through the existing detail queue. In-page choices
+remain exact beyond the unchanged 1,000-key remembered-preference store.
+**auto** is off by default, remembered per program and lit yellow while on. Turning it on is one ◉;
+subsequent activity changes alone open new busy/waiting paths, close paths whose last work went quiet and
+refold quiet runs. Hand folds/⊞ stand until their own next activity change. Nothing auto-closes under the
+pointer or over the selected conversation; loading/stale/failed activity moves nothing.
+At every tree level, two or more consecutive quiet children fold into one bright bar: **▸ Conductors
+-001 – -025** (blocks of 25) or **▸ 6 inactive quick workers** (*agents* for a mix). Bars sit one level
+out from their rows, 4px left of the parent name. Active paths, selected/pointer-held rows and explicit
+⊞ roots stay between them; open bars remain available to close. A row with children shows the muted-yellow
+**▸ children/descendants** (`3/41`), display only and left out of Copy. Section headings still toggle their
+group; **active only** keeps busy/waiting entries minimally open through its page-only overlay, leaving saved
+folds untouched. Section choices survive reloads. **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
 same tree, and freestanding ones the quick-worker forest, with an **OpenCode** flag (Claude rows in a tree say **Claude Code**), a busy spinner,
 outcome, model and cost. On the desktop, its **▤** icon opens its **whole conversation** in the same
@@ -2944,8 +2968,8 @@ row (programs, freestanding trees, root rows' subagent lists; inner states kept)
 home sections, keeping Running now open; **Show running** then opens only what is busy
 or waiting, by the desktop's own per-program fold-to-active rule, applied to every program and
 freestanding tree, with only the sections that draw that work left open.
-Program headings also share **⊞** expand-all. The new per-session ◉/⊞ controls stay desktop-only,
-so the phone keeps its existing touch-sized action rail and two-tap control unchanged.
+Program and session **⋯** menus share **⊞** expand-all and the existing scoped folds on both devices.
+The star and **Read ›** stay exposed on session rows; the other actions are touch-sized in the menu.
 On a phone-sized frame (either dimension under 500 CSS px, the compact draft's breakpoint; an iPhone
 upright or sideways, maximized or not) the pinned Manager family folds into **one thin line** above the
 list, so the programs get the screen: *▸ 3 Managers: Manager-Session-230, Manager-Session-230-a, …*

@@ -156,6 +156,22 @@ body.sessions-compact-header #sessions-notice:empty { display:none; }
 /* The phone's maximize uses this same header mode; keep its tiny activity/updated line. */
 body.phone-programs.sessions-compact-header #sessions-freshness { display:block !important; margin:0 0 3px; font-size:var(--fs-micro); }
 #sessions-compact-header[aria-pressed=true] { color:var(--focus); border-color:var(--focus); }
+/* Original controls, not duplicated handlers: the open panel lives on body, outside sticky/scroll clipping. */
+.sidebar-overflow { display:inline-flex; flex:none; align-self:center; }
+.sidebar-menu-toggle { display:inline-flex; align-items:center; justify-content:center; min-width:24px; min-height:26px; font-size:18px; line-height:1; border-radius:4px; color:var(--text); cursor:pointer; user-select:none; }
+.sidebar-menu-toggle:is(:hover,:focus-visible), .sidebar-menu-toggle[aria-expanded=true] { background:var(--surface-3); }
+.sidebar-menu-panel { position:fixed; z-index:50; display:flex; flex-direction:column; width:max-content; min-width:210px; max-width:calc(100vw - 12px); max-height:calc(100dvh - 12px);
+  overflow:auto; padding:5px; border:1px solid var(--line-strong); border-radius:8px; background:var(--surface); color:var(--text); box-shadow:0 8px 28px #0008; font:400 var(--side-fs)/1.35 var(--font, sans-serif); }
+.sidebar-menu-panel[hidden] { display:none !important; }
+.sidebar-menu-panel > [role=menuitem] { position:static; display:flex; align-items:center; flex:none; gap:10px; width:100%; min-height:32px; height:auto; margin:0; padding:6px 10px; border:0; border-radius:4px;
+  background:transparent; color:var(--text); opacity:1; font:inherit; text-align:left; white-space:normal; cursor:pointer; }
+.sidebar-menu-panel > [role=menuitem]::after { content:attr(data-menu-label); }
+.sidebar-menu-panel > [role=menuitem]:is(:hover,:focus-visible) { background:var(--surface-3); }
+.sidebar-menu-panel > [aria-pressed=true] { background:var(--surface-3); color:var(--active-outline); }
+.session-actions > .sidebar-overflow { order:9; width:var(--row-action-w); height:100%; }
+.session-actions > .sidebar-overflow > .sidebar-menu-toggle { width:100%; height:100%; min-width:0; min-height:0; font-size:var(--row-action-fs); }
+.program-title > .sidebar-overflow { margin-left:5px; }
+.sidebar-child > .sidebar-overflow, .child-list > button > .sidebar-overflow { float:right; }
 .new-manager { margin-bottom:6px; }
 #claude-new-manager { width:100%; font-weight:650; background:var(--new-manager-bg); border-color:var(--new-manager-border); color:var(--new-manager-text); }
 #claude-new-manager:hover:not(:disabled) { filter:brightness(1.2); }

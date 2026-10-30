@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Shared viewer/sidebar owner: compact headers hide only extras without remounting forms; phone maximize shares that mode and its Show-row restore. Program-only sticky one-line headings use the existing remembered fold store. Scoped subtree folds, mouse/touch holds, conversation validation, pins and detail lanes stay intact.,
+    //   comment=Shared viewer/sidebar owner: desktop and phone reuse compact headers, program-only one-line sticky headings and global/program/session overflow menus over the original controls. Scoped folds, mouse/touch holds, conversation validation, stars/pins and detail lanes stay intact; an open menu holds background list replacement.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -1226,6 +1226,8 @@
       const star=starButton(starKey(row));if(star)button.children[0].append(star);
       // Native subagents have no children here: only their icon opens the desktop conversation.
       if(!sidebarOnly)button.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row)));
+      const copy=element('span','⧉','session-copy');copy.title='Copy session ID';pressable(copy,()=>copyText(copy,row.uuid || row.agentId || row.sessionRef));
+      button.append(overflowMenu([copy],'Subagent actions','session-menu'));
       return button;
     }
     // Phone Programs only: Read › asks the phone page around this frame to open the session read-only
@@ -1258,6 +1260,49 @@
       node.setAttribute('role','button');node.setAttribute('tabindex','0');
       node.onclick=event=>{event?.stopPropagation?.();action();};
       node.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault?.();event.stopPropagation?.();action();}};
+    }
+    // @beacon[
+    //   id=opc-pane@overflowMenu,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One shared global/program/session actions menu: moves the original controls into a viewport-fitted body portal while open, preserving their callbacks and identities. Escape/outside/choice closes; arrow keys navigate, touch scrolling stays native and background list replacements wait until it closes.,
+    // ]
+    function overflowMenu(controls,label,cls='') {
+      const home=element('span',undefined,'sidebar-overflow'+(cls?' '+cls:'')),button=element('span','⋯','sidebar-menu-toggle'),panel=element('div',undefined,'sidebar-menu-panel');
+      button.title=label;button.setAttribute('aria-label',label);button.setAttribute('aria-haspopup','menu');button.setAttribute('aria-expanded','false');
+      panel.hidden=true;panel.setAttribute('role','menu');panel.setAttribute('aria-label',label);
+      for(const control of controls.filter(Boolean)){
+        const labels={'session-rename':'Rename session','session-copy':'Copy session summary / ID','session-glance-chip':'Open / close glance','oc-glance-chip':'Open / close glance',
+          'session-fold':'Collapse / show running descendants','session-expand':'Expand all descendants','program-collapse':'Collapse everything','program-expand':'Expand everything',
+          'program-auto':'Auto-fold to running','program-heading-toggle':'One-line sticky heading','session-star':'Star / unstar program','session-showcase':'Pin / unpin in Pinned','program-card-open':'Purpose · Result · Owed'};
+        control.dataset.menuLabel=control.dataset.menuLabel || Object.entries(labels).find(([cls])=>control.classList.contains(cls))?.[1] || control.getAttribute('aria-label') || control.title || control.textContent;
+        control.setAttribute('role','menuitem');panel.append(control);
+      }
+      const show=()=>{if(state.actionMenu?.button===button){closeActionMenu();return;}closeActionMenu();
+        state.actionMenu={home,button,panel};button.setAttribute('aria-expanded','true');panel.hidden=false;doc.body.append(panel);
+        const r=button.getBoundingClientRect(),width=view?.innerWidth || 400,height=view?.innerHeight || 600,p=panel.getBoundingClientRect();
+        panel.style.setProperty('left',Math.max(6,Math.min(r.right-p.width,width-p.width-6))+'px');
+        panel.style.setProperty('top',Math.max(6,Math.min(r.bottom+4,height-p.height-6))+'px');
+      };
+      pressable(button,show);
+      button.addEventListener?.('keydown',event=>{if(event.key==='ArrowDown'){event.preventDefault();show();panel.children[0]?.focus?.();}});
+      panel.addEventListener?.('click',()=>closeActionMenu(true),true);
+      panel.addEventListener?.('keydown',event=>{if(event.key==='Enter' || event.key===' ')closeActionMenu(true);},true);
+      panel.addEventListener?.('keydown',event=>{const items=[...panel.children].filter(n=>!n.disabled && !n.hidden),at=items.indexOf(doc.activeElement);
+        if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){event.preventDefault();event.stopPropagation();
+          items[event.key==='Home'?0:event.key==='End'?items.length-1:(at+(event.key==='ArrowUp'?-1:1)+items.length)%items.length]?.focus?.();}
+      });
+      home.append(button,panel);return home;
+    }
+    function closeActionMenu(focus=false) {
+      const menu=state.actionMenu;if(!menu)return;state.actionMenu=null;
+      menu.panel.hidden=true;menu.home.append(menu.panel);menu.button.setAttribute('aria-expanded','false');if(focus)menu.button.focus?.();
+      if(state.inventoryDirty)settleList();
+    }
+    // Keep only the conversation opener on the action rail; the star remains on the name line.
+    function sessionActions(actions) {
+      const rare=[...actions.children].filter(n=>n.className!=='session-conversation');
+      actions.append(overflowMenu(rare,'Session actions','session-menu'));
     }
     function conversationChip(action,selected,manager=false) {
       const chip=element('span','▤','session-conversation');
@@ -1786,9 +1831,8 @@
           for(let at=root.parent;at;at=at.parent)seen.set('under:'+at.key,minimalOpen(at.key));}}
       inventory(true);
     }
-    // Desktop row actions only: the phone keeps its existing touch-sized rail and two-tap control.
+    // The same scoped actions on desktop and phone, now in their row's menu.
     function sessionFoldControls(actions,open,fold,expand) {
-      if(sidebarOnly)return;
       const toggle=element('span','◉','session-fold');toggle.title=open?'Collapse everything beneath this session':
         'Show what is running beneath this session: open only what shows every busy or waiting session (leave it collapsed if none)';
       toggle.setAttribute('aria-label',toggle.title);toggle.setAttribute('aria-expanded',String(open));pressable(toggle,fold);
@@ -2471,7 +2515,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode desktop row toggles immediate children; rows with a subtree add scoped ◉ (collapse/minimal running) and ⊞ (expand everything) after their existing action icons, beside the yellow children/descendants count. Conversation/validated Manager selection, copy, glance, top-level 📌 and phone tree/glance/Read behavior stay separate.,
+    //   comment=OpenCode rows keep their star and conversation opener exposed; copy, glance, visual pin and scoped subtree folds move into the shared actions menu on either device. Row/tree taps, validated Manager targeting and glance/detail lanes remain separate.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -2528,6 +2572,7 @@
         item.append(button);
         // Phone: a row with sessions under it opens or closes them; its glance moves to a small chip.
         if(tap){button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));}
+        item.classList.add('readable');item.append(readChip({backend:'opencode',id:r.id,title:r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'}));
       } else {
         // Desktop: row = children, ▤ = conversation/validated Manager target, 💬 = glance.
         const selected=ocSelected(r.id);item.classList.toggle('selected',selected);
@@ -2536,10 +2581,11 @@
         actions.append(conversationChip(()=>{showPane('conversation');void openOpenCode(r);},selected,roleName==='manager'));
         item.append(button);
       }
-      actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);item.append(actions);
+      actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
+      if(!crumb && it.home.forest && !it.parent)actions.append(showcaseButton('session:opencode:'+r.id));
+      sessionActions(actions);item.append(actions);
       const links=waitLinks(waits);if(links)item.append(links);
       const star=starButton('session:opencode:'+r.id);if(star)line.append(star);
-      if(!crumb && it.home.forest && !it.parent)line.append(showcaseButton('session:opencode:'+r.id));
       if(under)line.append(under);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
       if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
@@ -2617,19 +2663,20 @@
     // flags say. A mouse press is held too: a redraw between button-down and button-up replaces the row under the
     // pointer, and the browser delivers no click to it (the press would do nothing).
     function listBusy() {
+      if(state.actionMenu)return true;
       const now=Date.now();
       if(state.listHeldAt && now-state.listHeldAt>=LIST_HOLD_MS)return false;
       return ((state.listTouch && now-state.listTouchAt<LIST_HOLD_MS) || (state.listPress && now-state.listPressAt<LIST_HOLD_MS)) || now-state.listScrolledAt<LIST_SETTLE_MS;
     }
     function settleList() {
-      if(state.listSettle)return;
+      if(state.listSettle || state.actionMenu)return;
       state.listSettle=setTimeout(()=>{state.listSettle=null;if(!state.inventoryDirty || state.renaming)return;if(listBusy())settleList();else inventory();},LIST_SETTLE_MS);
     }
     // @beacon[
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with sticky Manager family then Pinned/Running now/Favorites/homes and one drawing per entry; Claude rows display their recorded generation login independently of the new-work default. Existing subtree controls paging phone taps pins cards anchors and separate conversation/glance/detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees with one drawing per entry and original actions in right-side menus; open menus hold background replacement. Keeps sticky family/placement, actual login labels, scoped folds, phone taps, pins/cards, anchors and independent details/conversation lanes.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2667,6 +2714,7 @@
       // Nor under a finger on the list or a moving scroll (a tap is never held back): settleList redraws once it rests,
       // or once it has been held LIST_HOLD_MS.
       if(now!==true && !state.listHint && listBusy()){state.inventoryDirty=true;if(!state.listHeldAt)state.listHeldAt=Date.now();settleList();return;}
+      closeActionMenu();
       state.inventoryDirty=false;state.listHeldAt=0;state.teleWanted=new Map();state.detailWanted=new Map();
       autoFold(tree); // before the runs and the open states are read for this draw
       const folds=new Map(tree.programs.map(p=>[p.key,quietRuns(p.top,p)]));
@@ -2805,7 +2853,7 @@
         open.dataset.role=role(row);open.dataset.anchor=activityKey;
         if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
         const star=starButton(starKey(row));if(star)line.append(star);
-        if(!crumb && (!node || node.home.forest && !node.parent)){const pin=showcaseButton(starKey(row));if(pin)line.append(pin);}
+        const visualPin=!crumb && (!node || node.home.forest && !node.parent)?showcaseButton(starKey(row)):null;
         if(under)line.append(under);
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
@@ -2831,6 +2879,7 @@
         }
         if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
         else if(canExpand)sessionFoldControls(actions,expanded,()=>toggleNative('running'),()=>toggleNative('all'));
+        if(visualPin)actions.append(visualPin);sessionActions(actions);
         if(actions.children.length)item.append(actions);
         if(glancing) {
           const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:readable(row)?claudeOpen(row,displayName(row)):null,halt:halted?.line || null});
@@ -2944,12 +2993,10 @@
           const kept=[...state.auto].slice(-PROGRAM_AUTO_MAX);state.auto=new Set(kept);storeList(PROGRAM_AUTO,kept);
           if(autoOn)inventory();else foldTo(minimalOpen);
         });
-        title.append(fold,shut,expand,auto);
-        title.append(programHeading(p,head,name));
-        const star=starButton('program:'+p.core,true);if(star)title.append(star);
-        title.append(showcaseButton('program:'+p.core));
+        title.append(fold);
+        const rare=[shut,expand,auto,programHeading(p,head,name),starButton('program:'+p.core,true),showcaseButton('program:'+p.core)];
         if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
-          card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';title.append(card);}
+          card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';rare.push(card);}
         const meters=element('span',undefined,'program-meters');
         const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');
         const countBucket=1+[4,8,16,32,64].filter(edge=>p.count>=edge).length;count.dataset.bucket=String(countBucket);
@@ -2964,6 +3011,7 @@
         meters.append(count,duration,age);title.append(meters);
         // Reserve the live dot's existing width on quiet roots too, without restyling that dot.
         if(!p.live){const tail=element('span',undefined,'program-meter-tail');tail.setAttribute('aria-hidden','true');title.append(tail);}
+        title.append(overflowMenu(rare,'Program actions','program-menu'));
         // The meta line, then the program's first and latest turn as on a session row: the hover's own
         // facts (no read), so it fills in on the refresh that completes them and is absent while neither is known.
         const meta=element('span',undefined,'program-meta'),hover=turnTimes(facts.firstAt,facts.lastAt,facts.why);
@@ -3019,7 +3067,6 @@
           active.title='Show only entries with something busy or waiting; once shown, an entry stays until you turn this off';
           pressable(active,()=>{if(on){state.sections.activeOnly.delete(group.key);state.activeOnly.delete(group.key);}else{state.sections.activeOnly.add(group.key);state.activeOnly.set(group.key,{shown:new Set(),open:new Map()});}storeSections();inventory();});heading.append(active);
         }
-        if(favorite && state.cards.available===true)heading.append(cardButton('📇 Cards','program-cards-open',()=>openProgramCards()));
         box.append(heading);
         if(collapsed){fragment.append(box);continue;}
         const includeEntry=entry=>{
@@ -5202,11 +5249,19 @@
       // from the latest inventory.
       for(const type of ['click','change','keydown'])doc.addEventListener?.(type,event=>{
         state.listHint={row:tappedAnchor(event.target)};
-        setTimeout(()=>{state.listHint=null;if(state.inventoryDirty && !state.renaming)inventory(true);},0);},true);
+        setTimeout(()=>{state.listHint=null;if(state.inventoryDirty && !state.renaming && !state.actionMenu)inventory(true);},0);},true);
+      doc.addEventListener?.('pointerdown',event=>{const menu=state.actionMenu;if(menu && !menu.panel.contains?.(event.target) && !menu.home.contains?.(event.target))closeActionMenu();},true);
+      doc.addEventListener?.('keydown',event=>{if(!state.actionMenu)return;if(event.key==='Escape'){event.preventDefault?.();event.stopPropagation?.();closeActionMenu(true);}else if(event.key==='Tab')closeActionMenu();},true);
+      view?.addEventListener?.('resize',()=>closeActionMenu());
       if(childControls.refresh)childControls.refresh.onclick=event=>{event?.stopPropagation?.();state.childPaged=false;void children();};
       if(childControls.more)childControls.more.onclick=event=>{event?.stopPropagation?.();void children(state.childNext);};
       // ⟳ reads the list's own source again: 📦 History from its first page, the live list as before.
       $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
+      if($('sessions-actions')){
+        const cards=cardButton('📇','program-cards-open',()=>openProgramCards());cards.dataset.menuLabel='Favorite program cards';
+        $('sessions-refresh').dataset.menuLabel='Refresh the session list';
+        $('sessions-actions').append(overflowMenu([$('sessions-refresh'),cards],'Programs actions','global-menu'));
+      }
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
       compactHeader(!sidebarOnly && storedOpen(COMPACT_HEADER));
