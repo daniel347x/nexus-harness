@@ -1726,7 +1726,7 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View's conversation-turn root on the desktop (Show in conversation): the conversation pane, shown again if the editor's 💬 toggle hid it (revealPane; View stays on screen beside it), comes to that session (already on screen, else found in the list by its identity, a subagent under its parent, an OpenCode conversation by its ses_ id), the window around the turn is read from its position when it is not on screen (⤒ First's paging, from 20 rows before it, Paused; ↓ Latest returns to the newest), then the turn is scrolled to the middle of the conversation and flashed; a thinking turn opens its thinking, a tool turn flashes its bar (never an Inspect).,
+    //   comment=View's conversation-turn root on the desktop (Show in conversation), and the rounds panel's jump (jumpRound): the conversation pane, shown again if the editor's 💬 toggle hid it (revealPane; View stays on screen beside it), comes to that session (already on screen, else found in the list by its identity, a subagent under its parent, an OpenCode conversation by its ses_ id), the window around the turn is read from its position when it is not on screen (⤒ First's paging, from 20 rows before it, Paused; ↓ Latest returns to the newest), then the turn is scrolled to the middle of the conversation and flashed; a thinking turn opens its thinking, a tool turn flashes its bar (never an Inspect).,
     // ]
     async function showTurn(turn) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
@@ -3609,13 +3609,13 @@
       clearTimeout(state.targetAction?.timer);state.targetAction=null;
       state.abort?.abort();state.generation++;state.loading=false;state.loadingMode=null;state.blocked=false;
       state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.rowsAhead=null;state.indexingContinuation=null;state.startKey=undefined;
-      state.rows.clear();state.identities.clear();state.warnings.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
+      state.rows.clear();state.identities.clear();state.warnings.clear();state.order=[];state.roundItems=null;state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
       state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
       state.resync=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
-      state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
+      state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;roundsPanel(false);
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
     // @beacon[
@@ -4117,19 +4117,29 @@
     //   id=opc-pane@setClaudeFollow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Follow toggle: on pins the newest turn (jumping to latest first) and stays pinned to the last pixel, and counts everything as seen; off never moves the reading position. A deliberate scroll up or a text selection pauses it visibly; scrolling back to the bottom, clearing the selection or leaving the frame resumes.,
+    //   comment=Follow toggle: on pins the newest turn (jumping to latest first) and stays pinned to the last pixel; only what then comes on screen counts as seen (rounds passed over stay unseen above). Off never moves the reading position. A deliberate scroll up or a text selection pauses it visibly; scrolling back to the bottom, clearing the selection or leaving the frame resumes.,
     // ]
     function setFollow(on,{byScroll=false}={}) {
       state.follow=!!on;state.followPaused=!on && byScroll;state.selectionPause=false;
-      if(on){state.newCount=0;seen().seenAll();if(!byScroll && state.session)void latest();else stickToLatest();}
+      if(on){state.newCount=0;if(!byScroll && state.session)void latest();else stickToLatest();}
       ribbon();
     }
-    // The rows' seen-ness (seen-latest.js): one tracker for the conversation viewport; a final reply is classify's turn-final.
+    const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,first:null,rounds:[],recent:[],live:null});
+    // The rows' and rounds' seen-ness (seen-latest.js): one tracker for the conversation viewport; nothing becomes seen
+    // while the conversation is not on the screen (💬 hidden, the frame hidden, a hidden page). A final reply is turn-final.
     function seen() {
       return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('history-viewport'),{onChange:()=>ribbon(),isFinal:node=>node.classList.contains('turn-final')}) ||
-        {enabled:false,track:()=>false,seenAll(){},below:()=>0});
+        {enabled:false,track:()=>false,seenAll(){},below:()=>0,rounds:()=>NO_ROUNDS});
     }
-    // live: the rows came from the live tail while paused; answers whether new material arrived.
+    // This conversation's rounds (seen-latest.js rounds), kept per conversation identity and scope, with a Claude host
+    // Manager's pending background tasks, so a wake-up names its task by run id even from a server without task run ids.
+    function historyRounds() {
+      if(!state.session || !state.roundItems)return NO_ROUNDS;
+      const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;
+      return seen().rounds(roundsKey(),state.roundItems,{epoch:state.epoch,end:!state.next,tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[]});
+    }
+    const roundsKey=()=>identityOf(state.session)+'|'+(state.scope?.label || '');
+    // live: the rows came from the live tail (Following or not); answers whether new material arrived.
     function trackRows(rows,live) {
       let arrived=false;
       for(const row of rows)if(state.rows.get(row.key)===row)arrived=seen().track(row.node,{live,version:row.signature})||arrived;
@@ -4147,13 +4157,46 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The floating ↓ Latest badge at the bottom right of the conversation (the phone's, on the desktop): shown while paused with the last row wholly off screen or newer rows not loaded; plain when all below has been seen, the accent (orange) "N new ↓" (seen-latest.js) while the unseen rows ending below the view are only working turns, red while at least one of them is a final reply (classify's turn-final, judged at every repaint), pulsing on each arrival and on turning red; the same count feeds the Paused label. Click = the Follow toggle's jump.,
+    //   comment=The floating ↓ Latest pill at the bottom right of the conversation (the phone's, on the desktop), per ROUND (seen-latest.js rounds over state.roundItems, recounted at every repaint and scroll): shown while paused with the last row wholly off screen or newer rows not loaded, or whenever completed rounds are unseen ABOVE (then even Following at the bottom); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain; pulsing on each arrival and on turning red; the same counts feed the Paused label. Its click opens the rounds panel (roundsPanel), repainted here while open.,
     // ]
     function latestBadge() {
-      const tracker=seen(),unseen=tracker.enabled?tracker.tally():{count:state.newCount,final:0};state.unseenBelow=unseen.count;
+      const rounds=state.rounds=historyRounds(); // also marks rows and rounds whose end is on screen now
+      state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
       const badge=$('history-latest-badge');if(typeof badge?.getClientRects!=='function')return; // no layout (a test double): nothing to place
-      badge.hidden=!state.session || !state.order.length || state.follow || (loadState()!=='behind' && lastInView());
-      if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?0:state.unseenBelow,'↓ Latest',unseen.final);
+      badge.hidden=!state.session || !state.order.length || (!rounds.above && (state.follow || (loadState()!=='behind' && lastInView())));
+      if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:rounds,'↓ Latest');
+      if(state.roundsShown)paintRoundsPanel();
+    }
+    // @beacon[
+    //   id=opc-pane@historyRoundsPanel,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): each unseen finished round, the last few seen and the one under way, with what woke it, its first line, its tool calls and time, the first unseen ringed and focused. A round jumps to it (jumpRound through showTurn); ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
+    // ]
+    function roundsPanel(open,back=false) {
+      const panel=$('history-rounds');if(!panel?.setAttribute || open===!!state.roundsShown)return;
+      panel.hidden=!open;state.roundsShown=open?new Set():null;
+      if(open)$('history-rounds-list').replaceChildren();
+      latestBadge();  // paints the open panel
+      if(open)(panel.querySelector('[data-state=first] button') || $('history-rounds-latest')).focus?.({preventScroll:true});
+      else if(back && !$('history-latest-badge').hidden)$('history-latest-badge').focus?.({preventScroll:true});
+    }
+    function paintRoundsPanel() {
+      const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
+      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound}):0;
+      $('history-rounds-empty').hidden=shown>0;text($('history-rounds-summary'),lib?lib.summary(s):'');
+      text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
+    }
+    // A round clicked in the panel: it closes and showTurn shows the round's row (its final reply; without one its last
+    // row; the round under way: its first row), an instant scroll, so the rounds passed over stay unseen; a round no
+    // longer loaded is read again around its position (fromStart).
+    function jumpRound(id) {
+      const s=state.rounds || NO_ROUNDS,entry=id==='live'?null:s.rounds.find(e=>e.id===id),at=id==='live'?s.live:entry?.info;
+      const node=(id==='live'?s.live?.node:entry?.node) || null;
+      roundsPanel(false);
+      if(!state.session || !at)return;
+      const any=node?.isConnected?node:state.order.map(key=>state.rows.get(key)?.node).find(n=>n?.isConnected),turn=any && turnAt(any);
+      if(turn)void showTurn({...turn,seq:at.seq,uuid:at.uuid || null,call:null});
     }
     function ribbon() {
       const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
@@ -4166,7 +4209,7 @@
       if(stale)button.dataset.state='stale';else delete button.dataset.state;
       const suffix={newer:' · loading newer',older:' · loading older','still-loading':' · still loading',reconnecting:' · reconnecting'}[loading] || '';
       text($('history-follow-label'),stale?'Not updating':state.follow?'Following'+suffix:
-        (state.selectionPause?'Paused · text selected':'Paused')+(state.unseenBelow?` · ${state.unseenBelow} new ↓`:'')+(behind?' · newer below':''));
+        (state.selectionPause?'Paused · text selected':'Paused')+(state.roundsNote?' · '+state.roundsNote:'')+(behind?' · newer below':''));
       button.title=stale?'This conversation stopped updating: '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) reloads it at its newest turn.':
         state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
         'Paused: new turns are added below without moving your view. Click to jump to the newest turn and follow it'+(state.followPaused?'; scrolling to the bottom also resumes.':'.');
@@ -4387,9 +4430,12 @@
       // Native task observations (a background command finished, a task started) are
       // bookkeeping, not conversation: always a one-line flag.
       const empty=event.kind==='task' || (!result && event.partial!==true && typeof event.text==='string' && !event.text.trim() && !calls.length && !thinking.length && !orphans.length);
+      // The rounds (seen-latest.js) read the same facts: its uuid and time, the start of its text (a first line, an
+      // OpenCode notice's command), a receipt's fields and a Claude task's run id (what woke a round).
       row.facts={kind:event.kind,result,empty,partial:event.partial===true,calls:calls.length,thinking:thinking.length,
         text:!result && (typeof event.text!=='string' || !!event.text.trim()),toolResults:Number.isSafeInteger(event.toolResults)?event.toolResults:null,
-        oc:oc?ocRowFacts(event,calls.length):null};
+        oc:oc?ocRowFacts(event,calls.length):null,uuid:typeof event.uuid==='string' && event.uuid?event.uuid:null,time:event.time,
+        head:typeof event.text==='string' && !result?event.text.slice(0,2000):'',receipt:result?event.receipt || {}:null,runId:typeof event.runId==='string'?event.runId:null};
       if(empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
       row.renderedSignature=JSON.stringify(event);row.deferred=null;
     }
@@ -4617,9 +4663,9 @@
 
     // @beacon[
     //   id=opc-pane@classifyClaudeTurns,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=Display-only turn roles over the resident window: your messages, final answers (assistant prose with no tool call before the next user turn), mid-round prose, tool rows; tool-result carrier records fold away, other empty records become flags. OpenCode blocks read "OpenCode · tools / answer / thinking", unusual rows keep a labelled readable line (synthetic, system, skill, shell, unknown type or part) and empty or encrypted reasoning is one quiet dim line.,
+    //   comment=Display-only turn roles over the resident window: your messages, final answers (assistant prose with no tool call before the next user turn or the round's end-of-turn receipt), mid-round prose, tool rows; tool-result carrier records fold away, other empty records become flags. OpenCode blocks read "OpenCode · tools / answer / thinking", unusual rows keep a labelled readable line (synthetic, system, skill, shell, unknown type or part) and empty or encrypted reasoning is one quiet dim line. Lays out the window for the rounds (state.roundItems).,
     // ]
     function classify() {
       const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';let previousTools=false;
@@ -4651,6 +4697,11 @@
         if(row.model)text(row.model,f.kind==='assistant' && label && row.turnModel?row.turnModel.text:'');
       }
       markRunning(child);
+      // The window in conversation order for the rounds (seen-latest.js rounds): every row's facts, and the node of each
+      // displayed message (yours, the Manager's prose, tools or thinking) a round can be read and jumped by.
+      state.roundItems=state.order.map(key=>{const row=state.rows.get(key),f=row?.facts;if(!f)return null;
+        const content=!f.empty && (f.kind==='user'?f.text:f.kind==='assistant');
+        return {seq:row.seq,kind:f.kind,uuid:f.uuid,time:f.time,text:f.head,partial:f.partial,calls:f.calls,receipt:f.receipt,runId:f.runId,node:content?row.node:null};}).filter(Boolean);
     }
     // @beacon[
     //   id=opc-pane@paintCallTime,
@@ -4835,7 +4886,7 @@
       // an older page filled in above a following view keeps it on the newest pixel too.
       if(state.follow ||(mode==='latest' && !selected(host) && !contains(host,doc.activeElement)))stickToLatest();else restoreAnchor(saved);
       trackRows(above,false);
-      const arrived=trackRows(touched,!state.follow && (mode==='delta' || (mode==='summary' && state.loadingMode==='delta')));
+      const arrived=trackRows(touched,mode==='delta' || (mode==='summary' && state.loadingMode==='delta'));
       mark(); controls();
       const badge=$('history-latest-badge');if(arrived && badge?.dataset.unseen)opcSeenLatest.pulseBadge(badge);
       return added;
@@ -4967,7 +5018,7 @@
       const generation=state.generation;state.newCount=0;
       // Yield between bounded pages. No first-N/age cutoff; evicted history stays reloadable.
       while(state.next && !state.blocked && generation===state.generation){const next=state.next;await pageWhenIdle(next,'latest');if(generation!==state.generation)return;if(state.next===next){message('history-status','Paging did not advance or is unavailable; last page retained. Reload/reselect before continuing.',true);break;}await new Promise(resolve=>setTimeout(resolve,0));}
-      if(generation===state.generation){$('history-viewport').scrollTop=$('history-viewport').scrollHeight;seen().seenAll();ribbon();
+      if(generation===state.generation){$('history-viewport').scrollTop=$('history-viewport').scrollHeight;ribbon();
         $('history-status').textContent=$('history-status').textContent.replace(/\b[0-9]+ new events/,'0 new events');}
     }
     // ---------------------------------------------------------- earlier / later history
@@ -5437,7 +5488,16 @@
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();
-      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(true);
+      // ↓ Latest always opens the rounds panel (roundsPanel); its own ↓ Latest is the old jump (⟳ Reconnect on a view that
+      // stopped updating); ✕, Escape or a press outside the panel and the pill only close it.
+      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>roundsPanel(!state.roundsShown);
+      if($('history-rounds')){
+        $('history-rounds-close').onclick=()=>roundsPanel(false,true);
+        $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
+        $('history-rounds-seen').onclick=()=>{if(state.session)seen().seenAll(roundsKey());roundsPanel(false,true);};
+        doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target))roundsPanel(false);},true);
+        doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape'){event.preventDefault?.();roundsPanel(false,true);}});
+      }
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
       // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
       if($('history-follow'))$('history-follow').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(!state.follow);
@@ -5464,7 +5524,7 @@
         observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
         // The floating ↓ Latest badge follows every scroll, the viewer's own included (a few unseen rows measured).
-        const unseen=state.unseenBelow;latestBadge();if(state.unseenBelow!==unseen)ribbon();
+        const note=state.roundsNote;latestBadge();if(state.roundsNote!==note)ribbon();
         if(Date.now()-state.scrollIntent>1500)return;
         const at=atLatest();
         if(state.follow && !at)setFollow(false,{byScroll:true});

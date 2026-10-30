@@ -147,10 +147,15 @@ selection on the newest turn (it traverses later pages like Jump to latest) and 
 every arrival or growth into view (new rows, streaming rows, subagent groups gaining entries);
 scrolling up by hand pauses it, and scrolling back to the
 bottom resumes it. Paused never moves the reading position and counts new turns.
-While paused with the last turn wholly off screen (or newer turns not loaded), a floating **↓ Latest**
-badge sits at the bottom right of the conversation, as on the phone (same seen rule and states, below);
-clicking it does what the toggle does: the newest turn, Following. The Paused label's *N new ↓* is
-the same unseen count.
+While paused with the last turn wholly off screen (or newer turns not loaded), or whenever finished
+rounds above are unseen, a floating **↓ Latest** pill sits at the bottom right of the conversation, as
+on the phone (the same rounds, seen rule and states, below). Clicking it always opens the rounds panel
+just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.js`, the same list with
+the first unseen round ringed and focused): a round jumps straight to it (`showTurn`, an instant scroll,
+so the rounds passed over stay unseen); its **↓ Latest** does what the toggle does (the newest turn,
+Following, which marks seen only what then comes on screen; ⟳ Reconnect on a view that stopped
+updating); **Mark all seen** counts this conversation's rounds as seen; ✕, Escape or a click outside
+only close it. The Paused label carries the same counts (*Paused · ↑1 ↓2*).
 Turns are told apart: your messages green, final answers (assistant prose with no tool
 call before the next user turn) red, prose inside a tool-using round an orange bar on a
 dim red ground, tool calls a gentle blue. Hovering a block lights its left bar bright blue. Claude Code stores every tool result as a `user` record whose
@@ -2918,22 +2923,50 @@ Both modes retain choices while this conversation is open (including same-conver
 or a page reload starts fresh. Switching modes reapplies its defaults. Paging back keeps the newest known round boundary,
 so earlier history does not reopen itself. The rule is shared by Manager chats and viewed sessions on both backends.
 This browser-only change activates with a `/m` reload, no server restart. Each message shows its time
-and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to
-the newest message, and is offered only while every part of the last item (message, thinking or
-tool call) is off screen. It also says whether anything below is **new**: a row counts as seen once
-its end has been on screen (a zero-height `.seen-end` marker at each row's end, watched by one
-IntersectionObserver; `static/seen-latest.js`). Rows that arrive from the live tail while you are
-scrolled up are new; everything the view loads otherwise (the opening page after a load, a
-conversation switch or a reconnect, which opens at the newest; continuation pages; earlier
-history filled in above) counts as seen. A seen row that grows past the view while you are scrolled
-up (a streaming reply, a tool result filling in) is new again until its new end has been on screen.
-All of it seen: the plain blue **↓ Latest**. Something unseen below: amber **N new ↓**, with a ~5 s
-pulse each time new material arrives; it stays amber until you have seen it, scroll to the end or
-tap it. It turns **red** (the final-answer red) while at least one unseen row below is a final reply
-(the row classified final: settled prose with no tool call after it before your next message),
-whatever the newest row is, and pulses as it turns; tool turns alone keep it amber, so a doorbell
-round still at work reads amber and a finished one red. Final-ness is judged at every repaint, so a
-reply still streaming, or prose a tool call then follows, never holds it red. The same on the desktop viewer, in ☀ glare mode, and with no layout shift. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
+and a ⧉ that copies its own Markdown. Scrolling up pauses following; the **↓ Latest** pill is
+offered while every part of the last item (message, thinking or tool call) is off screen, and also at
+the very bottom whenever finished **rounds** above are unseen; a tap on it opens the rounds sheet
+(below), whose own ↓ Latest returns to the newest message.
+A round is the run of rows that ends in its end-of-turn receipt (your message or a wake-up such as a
+doorbell, a timer or a finished worker; its tool calls; its final reply); `static/seen-latest.js` keeps
+each conversation's rounds in this page's memory by the receipt's uuid (a reload starts fresh). A row
+counts as seen once its end has been on screen (a zero-height `.seen-end` marker at each row's end,
+watched by one IntersectionObserver), and a round once the end of its final reply has (a round with no
+final reply, an interrupted turn: its last row). Only what was really on screen counts: ↓ Latest, a
+jump to a round, Following and reaching the end mark nothing else seen, and nothing becomes seen while
+the conversation is not displayed (the maximized text box, another tab, a hidden page, the rounds sheet
+over it), arrivals while Following included. Rows that arrive from the live tail are new unless their end is on screen; everything the
+view loads otherwise (the opening page after a load or a conversation switch, continuation pages,
+earlier history filled in above) counts as seen, but a round already unseen stays unseen when its rows
+are read again (⤒ First, a resync, a turn opened from View). A seen row that grows past the view (a
+streaming reply) is new again until its new end has been on screen. The pill counts unseen finished
+rounds above (**↑2**) and below (**↓1**), with **⋯** while a round is still under way: **red** (the
+final-answer red) while any finished round is unseen, amber **⋯ ↓** while only the round under way
+has new rows below, the plain blue **↓ Latest** otherwise; it pulses ~5 s as new material arrives and
+as it turns red. A reply just before a receipt stays final (red) whatever the next round does first, so
+a wake-up's tool calls never turn the unseen answer before it orange. The same on the desktop viewer, in ☀ glare mode, and with no layout shift.
+**A tap on the pill always opens the rounds sheet** (never a jump), a bottom sheet over the visible
+screen (`setRounds` in `m.js`; the list is `seen-latest.js` `paintRounds`): oldest first, every unseen
+finished round, the last three seen and the one under way, each with what woke it (💬 your message;
+🔔 a doorbell, ⏱ a timer, 🤖 a subagent or ⚙ another background command, from OpenCode's notice or,
+on Claude, the receipt's origin joined by its run id to the task row, or to the pending task the page saw
+in the Manager's live state, else "Background task"; ⓘ a notice), its first line, its tool calls and
+its time. The first unseen is ringed and scrolled into view; a round arriving while it is open is
+added below without moving anything. A tap on a round closes the sheet and jumps straight to it
+(`phoneShowTurn`): an instant scroll that puts its final reply (no final reply: its last row; the round
+under way: its first row) in the middle of what is on screen of the conversation, a reply taller than
+that from its top, and flashes it, so the rounds passed over stay unseen; a maximized text box gives
+the conversation back first, and a round no longer loaded is read again from 20 rows before it, as
+View's Show in conversation does. The sheet's **↓ Latest** is the old jump to the newest, Following;
+**Mark all seen** counts this conversation's rounds and rows as seen; **Close**, a tap outside the
+sheet or Escape only close it, the conversation, the keyboard and the text box exactly as they were.
+Its taps keep the keyboard while it is up and hold the keyboard shell still, as the text box's own
+buttons do. With the text box maximized, where the conversation is not on screen, the same rounds show
+as a small pill over the editor's top right corner beside the thumb margin, counted without layout:
+**2 new** (red) for finished rounds not yet seen, **⋯** while one is under way (amber while its rows are
+unseen); it pulses as material arrives, and its tap opens the same sheet, keyboard and caret kept. Only a
+window that reaches the conversation's end has a round under way (after ⤒ First or a round read around
+its position, the last rows' receipt lies beyond it). **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page) and holds it
 still at the top, so the startup prompt can be copied with its ⧉; **↓ Latest** reopens the live
 newest window. **Scrolling past either end of what is loaded reads the next batch that way**, as
@@ -3504,6 +3537,20 @@ fling reads one batch, never cascading toward the start: under a momentum that c
 way), one that keeps its own position (iOS's UI process; a mid-fling write is lost), slow flicks with pauses, the paging notice,
 trusted wheel events and, in Chrome, a real touch fling (`run_phone_device_browser.cjs` answers `wheelAt` / `gestureAt`).
 Desktop engines have no iOS momentum: the modelled flings are evidence for the mechanism, not iPhone acceptance.
+`rounds-pill` loads the actual `/m` page and the actual desktop viewer against inert readers whose rounds each end in
+their receipt: rounds read at load are seen; finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no
+layout shift); a wake-up round's tools never turn the unseen reply before it orange; only a final reply's END counts; a
+round under way is amber ⋯ ↓ until its receipt; ↓ Latest leaves the round passed over unseen above (↑N, offered at the
+bottom); an interrupted round counts until its last row is seen; nothing is seen under the maximized text box or while
+the page is hidden; ⤒ First then ↓ Latest keeps an unseen round unseen; on the desktop, Follow on and a hidden 💬 the same.
+The pill's tap opens the rounds sheet (phone) or panel (desktop): the last seen rounds and the unseen ones, the first
+ringed; what woke each (a doorbell by its pending task's command from the live state, a timer by its task row's run id,
+an unknown task as "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was;
+a round finishing while it is open stays unseen under it and moves nothing in it; a round tapped lands at the top (a tall
+reply) and flashes, the rounds passed over staying unseen; Mark all seen; ↓ Latest; a round no longer loaded is read
+around its position. The maximized text box's own pill: hidden with nothing new, ⋯ amber for a round under way, "2 new"
+red in the editor's top right corner beside the thumb margin, its tap opening the sheet and a round tapped there giving
+the conversation back.
 `?app=` loads another `m.js` for a before/after comparison. `phone-caret.html` taps the actual `/m` text box for
 real at the end of a long draft scrolled to its end: the caret lands in the last paragraph, and nothing under the finger
 ever changes (iOS places the caret after the focus event, possibly later still; Chrome resolves the click earlier and cannot
@@ -3554,9 +3601,10 @@ late compatibility mousedown/blur and fresh click hit-test. A trusted CDP mouse 
 browser's real focus default too. The row stays under the first tap; a second attempt is never needed.
 `?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
 line lands near the bottom, on closing it jumps about 2,000 px up, and a second untouched cycle carries the stale hold).
-`phone-shell-lifetime` adds the first plain/red Latest tap after keyboard hide and while it is up,
-trusted touch/mouse input and a separate late-click replay, actual target bounds/click delivery through
-blur, a neutral-tap control, cancellation and accessibility. It checks full-height dismissal before the
+`phone-shell-lifetime` adds the first plain/red Latest tap after keyboard hide and while it is up (it
+opens the rounds sheet; one tap on the sheet's ↓ Latest then reaches the end), trusted touch/mouse input
+and a separate late-click replay, actual target bounds/click delivery through blur, a neutral-tap
+control, cancellation (the sheet's controls under the same press hold) and accessibility. It checks full-height dismissal before the
 next tap, focus before resize, long-draft end, repeated retained-focus reopening and the real format-2
 capture's blur-with-stale-active-draft → More → late draft-focus boundary events. Those OS events are
 explicit replay, never an application focus-restoration call or physical-iPhone acceptance.

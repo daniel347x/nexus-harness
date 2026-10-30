@@ -1,99 +1,260 @@
 'use strict';
 
-// What is NEW below the reading position: which rows of a conversation view have been seen (and
-// whether an unseen one is a final reply), for the "Latest ↓" badge of the phone (m.js) and the
-// desktop viewer (sessions.js). See createSeenTracker.
+// What is NEW to the reader of a conversation view: which rows have been seen, and which ROUNDS (the run of rows that
+// ends in one end-of-turn receipt) are still unseen above or below the reading position, for the ↓ Latest pill of the
+// phone (m.js) and the desktop viewer (sessions.js) and the rounds pop-up it opens. See createSeenTracker.
 (() => {
-  const PULSE_MS = 5000, SLACK = 4, pulses = new WeakMap();
-  const inert = Object.freeze({enabled: false, track: () => false, seenAll() {}, below: () => 0, tally: () => ({count: 0, final: 0})});
+  const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, RECENT = 3, pulses = new WeakMap(), ledgers = new Map();
+  const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], recent: [], live: null});
+  const inert = Object.freeze({enabled: false, track: () => false, seenAll() {}, isSeen: () => true, below: () => 0,
+    tally: () => ({count: 0, final: 0}), rounds: () => none});
+  const said = text => typeof text === 'string' && !!text.trim();
+  const decode = text => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  // The first readable line of a message: Markdown heading, list and quote marks, bold and code ticks left out. It reads
+  // only the text's start (a long reply is recounted at every repaint).
+  function firstLine(text) {
+    for (const raw of String(text || '').slice(0, 4000).split('\n')) {
+      const line = raw.replace(/^\s*(?:#{1,6}\s+|[-*+>]\s+|\d+[.)]\s+)*/, '').replace(/\*\*|`/g, '').trim();
+      if (line) return line.length > 160 ? line.slice(0, 159) + '…' : line;
+    }
+    return '';
+  }
+  // A background command's label for the pop-up (display only; the sidebar's WAIT_RECOGNISERS judge blocking argv):
+  // a seat wait is a doorbell, `oc.sh timer` a timer (its --label), a native subagent a robot, anything else a gear.
+  function commandWake(command, description, type) {
+    const c = String(command || ''), timer = /\boc\.sh["']?\s+timer\b/.test(c);
+    const bell = /\bwait\b/.test(c) && /\boc(?:_seat\.(?:sh|py)|\.sh["']?\s+seat)\b/.test(c);
+    const label = description || (timer && /--label[= ]+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(c)?.slice(1).find(Boolean)) || c;
+    return {icon: type === 'local_agent' ? '🤖' : bell ? '🔔' : timer ? '⏱' : '⚙', label: firstLine(label) || 'Background command'};
+  }
+  // A Claude task row's own label: its description line, else the quoted command its summary names.
+  function taskLabel(text) {
+    const lines = String(text || '').split('\n'), field = key => lines.find(l => l.startsWith(key + ': '))?.slice(key.length + 2);
+    return field('description') || /"([^"]+)"/.exec(field('summary') || '')?.[1] || field('summary') || '';
+  }
+  // What woke a round, from rows alone: Dan's message, an OpenCode notice (a background shell's command, a subagent's
+  // description, a system line) or, on Claude (no row at a wake-up's start), the receipt's origin joined to the waking
+  // task by its run id; null when nothing says.
+  function wakeOf(first, rows, end, tasks) {
+    if (first?.kind === 'user' && said(first.text)) return {icon: '💬', kind: 'you', label: firstLine(first.text)};
+    if (first?.kind === 'synthetic' || first?.kind === 'system') {
+      const text = String(first.text || '').replace(/^OpenCode · \w+\n/, '');
+      const agent = /<subagent\b[^>]*\bdescription="([^"]*)"/.exec(text), shell = /<shell\b[^>]*\bcommand="([^"]*)"/.exec(text);
+      if (agent) return {icon: '🤖', kind: 'subagent', label: firstLine(decode(agent[1])) || 'Subagent'};
+      if (shell) return {...commandWake(decode(shell[1])), kind: 'shell'};
+      return {icon: 'ⓘ', kind: 'notice', label: firstLine(text) || 'Notice'};
+    }
+    const origin = end?.receipt?.origin;
+    if (origin?.kind === 'task-notification') {
+      const task = tasks.get(origin.runId);
+      return {...(task ? commandWake(task.command, task.description, task.type) : {icon: '⚙', label: 'Background task'}), kind: 'task'};
+    }
+    const user = rows.find(row => row.kind === 'user' && said(row.text));
+    return user ? {icon: '💬', kind: 'you', label: firstLine(user.text)} : null;
+  }
+  // One round's facts, from its rows in order (marks and displayed rows; a displayed row carries its node) and its
+  // receipt (null while it streams): its final reply (the last settled assistant prose with no tool call, and no
+  // message of Dan's, after it), the row it is judged and jumped by (the final; without one, its last displayed row; a
+  // streaming round's first), what woke it, its first line, its tool calls and its times.
+  function summarize(rows, end, whole, tasks) {
+    const content = rows.filter(row => row.node);
+    let final = null;
+    for (let i = content.length - 1; i >= 0; i--) {
+      const row = content[i];
+      if (row.calls || row.kind === 'user') break;
+      if (row.kind === 'assistant' && said(row.text) && !(row.partial && !end)) { final = row; break; }
+    }
+    const times = rows.map(row => row.time).filter(Number.isFinite), spoke = [...content].reverse().find(row => said(row.text));
+    return {final, target: final || (end ? content.at(-1) : content[0]) || null, whole,
+      wake: wakeOf(whole ? rows[0] : null, rows, end, tasks), line: firstLine((final || spoke)?.text),
+      tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
+      end: Number.isFinite(end?.time) ? end.time : times.length ? Math.max(...times) : null,
+      outcome: !end ? 'streaming' : final ? 'done' : end.receipt?.subtype || (end.receipt?.is_error ? 'error' : 'ended')};
+  }
+  // One conversation's rounds, kept by the receipt row's uuid (never result_index, which restarts with each generation),
+  // in this page's memory only: a handful of conversations, the least recent forgotten first.
+  function ledgerOf(key) {
+    let ledger = ledgers.get(key);
+    if (ledger) ledgers.delete(key); else ledger = {entries: new Map(), tasks: new Map(), epochs: []};
+    ledgers.set(key, ledger);
+    while (ledgers.size > LEDGERS) ledgers.delete(ledgers.keys().next().value);
+    return ledger;
+  }
   // @beacon[
   //   id=opc-pane@createSeenTracker,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Seen-ness per conversation row for the Latest badge: a row is seen once its END (a zero-height .seen-end sentinel kept as the row's last child) has been inside the scroll viewport, watched by ONE IntersectionObserver (the badge's recount, below(), also marks unseen rows whose end is on screen; per-scroll work touches the unseen rows only). Rows are born seen unless track() says live (arrived from the live tail while the reader is scrolled up) and their end is off screen; a seen row whose version changes and grows taller while live becomes unseen until its new end is in view. below() counts unseen, displayed rows whose end is under the viewport; tally() also counts how many of them are final replies right now (the page's isFinal(node), asked at every recount, so a row that stops or starts being final while it streams is judged as it is now); seenAll() clears (the jump, reaching the bottom). Without IntersectionObserver it is inert (count 0, the plain badge).,
+  //   comment=Seen-ness for the Latest pill: per ROW, seen once its END (a zero-height .seen-end sentinel kept as the row's last child) has been inside the scroll viewport of a DISPLAYED conversation (never while the page is hidden, the conversation/frame not rendered, or the page's own displayed() says no: the phone's rounds sheet over it), watched by ONE IntersectionObserver plus each recount; rows read by a page load are born seen, live arrivals (Following or not) are unseen unless their end is in view. Per ROUND (rounds(): a receipt-delimited run, kept by the receipt row's uuid in a per-conversation ledger that survives re-reads, resync and trimming): a round is seen once its final reply's end has been seen (no final: its last displayed row); a round re-read born seen stays unseen until it is really seen; a seen round's rows stop being new. rounds() answers unseen completed rounds above and below (by its row's end, else by position when not loaded), the streaming round and whether its unseen rows are below (amber) or anywhere (fresh: the maximized text box's pill), the first unseen round and the pop-up's list. seenAll(key) is the pop-up's Mark all seen. No jump or Follow clears anything. Without IntersectionObserver it is inert.,
   // ]
-  function createSeenTracker(viewport, {onChange, isFinal} = {}) {
+  function createSeenTracker(viewport, {onChange, isFinal, displayed} = {}) {
     const IO = viewport?.ownerDocument?.defaultView?.IntersectionObserver;
     if (typeof IO !== 'function') return inert;
-    const records = new WeakMap(), owners = new WeakMap(), unseen = new Set();
+    const doc = viewport.ownerDocument, win = doc.defaultView, records = new WeakMap(), owners = new WeakMap(), unseen = new Set();
+    // The conversation is on the screen: the page visible, the scroller rendered (not a maximized panel's hidden chat,
+    // another tab, the desktop's hidden 💬), in a frame the frame rendered, and nothing of the page's own over it
+    // (displayed: the phone's rounds sheet). Nothing becomes seen otherwise.
+    const rendered = () => !doc.hidden && viewport.getClientRects().length > 0 &&
+      !(win.frameElement && !win.frameElement.getClientRects().length);
+    const shown = displayed ? () => rendered() && !!displayed() : rendered;
     function endInView(record) {
       const end = record.end;
       if (!end.isConnected || !end.getClientRects().length) return false;
       const r = end.getBoundingClientRect(), v = viewport.getBoundingClientRect();
       return r.top <= v.bottom + SLACK && r.bottom >= v.top;
     }
+    // Where a tracked row's end is now: above, below or in the viewport; null when it is not rendered.
+    function where(node) {
+      const end = node.isConnected && records.get(node)?.end;
+      if (!end || !end.getClientRects().length) return null;
+      const r = end.getBoundingClientRect(), v = viewport.getBoundingClientRect();
+      return r.top > v.bottom + SLACK ? 'below' : r.bottom < v.top ? 'above' : 'in';
+    }
     function markSeen(node) {
-      records.get(node).height = node.offsetHeight;
+      const record = records.get(node);
+      record.height = node.offsetHeight; record.viewed = true;
       return unseen.delete(node);
     }
     // A queued entry can be older than the row's latest growth: the end must still be in view.
     const observer = new IO(entries => {
       let changed = false;
+      if (!shown()) return;
       for (const entry of entries) {
         const node = entry.isIntersecting ? owners.get(entry.target) : null;
         if (node && unseen.has(node) && endInView(records.get(node))) changed = markSeen(node) || changed;
       }
       if (changed) onChange?.();
     }, {root: viewport, rootMargin: `0px 0px ${SLACK}px 0px`});
-    // Register a row node after it is rendered (and again after every repaint of it): keeps its
-    // sentinel last and answers whether the row has just become unseen (new material arrived).
+    // Register a row node after it is rendered (and again after every repaint of it): keeps its sentinel last and
+    // answers whether the row has just become unseen (new material arrived). live: it arrived from the live tail; it is
+    // new unless its end is on a displayed screen now (viewed). Anything else a read brings is born seen (not viewed).
     function track(node, {live = false, version = ''} = {}) {
       let record = records.get(node);
       if (!record) {
         const end = node.ownerDocument.createElement('i');
         end.className = 'seen-end'; end.setAttribute('aria-hidden', 'true');
-        record = {end, version, height: 0}; records.set(node, record); owners.set(end, node);
+        record = {end, version, height: 0, viewed: false}; records.set(node, record); owners.set(end, node);
         node.append(end); observer.observe(end);
-        if (live && !endInView(record)) { unseen.add(node); return true; }
-        record.height = node.offsetHeight;
+        if (live && !(shown() && endInView(record))) { unseen.add(node); return true; }
+        record.height = node.offsetHeight; record.viewed = live;
         return false;
       }
       if (node.lastChild !== record.end) node.append(record.end);
       if (version === record.version) return false;
       record.version = version;
       if (unseen.has(node)) return false;
-      if (live && node.offsetHeight > record.height + 1 && !endInView(record)) { unseen.add(node); return true; }
+      if (live && node.offsetHeight > record.height + 1 && !(shown() && endInView(record))) { unseen.add(node); record.viewed = false; return true; }
       record.height = node.offsetHeight;
       return false;
     }
-    function seenAll() {
+    // Mark all seen (the pop-up's deliberate act): every row, and every round of that conversation.
+    function seenAll(key) {
       for (const node of unseen) if (node.isConnected) markSeen(node);
       unseen.clear();
+      if (key != null) for (const entry of ledgerOf(key).entries.values()) entry.seen = true;
     }
-    // Unseen rows whose end is still under the viewport (count), and how many of those are final
-    // replies (final: the page's own classification, read now); a hidden row (tools-only, a folded
-    // group) is not counted, and a row no longer in the page is dropped. An unseen row whose end is
-    // on screen right now is marked seen here too, so a frame the observer has not reported yet (or
-    // a browser that throttles it) never leaves a seen row counted. Cost: the unseen rows only.
+    const isSeen = node => records.has(node) && !unseen.has(node);
+    // Unseen rows whose end is still under the viewport (count), and how many of those are final replies (the page's
+    // own classification, read now); a hidden row is not counted, and a row no longer in the page is dropped. An unseen
+    // row whose end is on a displayed screen right now is marked seen here too, so a frame the observer has not
+    // reported yet (or a browser that throttles it) never leaves a seen row counted. Cost: the unseen rows only.
     function tally() {
       if (!unseen.size) return {count: 0, final: 0};
-      const v = viewport.getBoundingClientRect(), bottom = v.bottom + SLACK;
+      const v = viewport.getBoundingClientRect(), bottom = v.bottom + SLACK, on = shown();
       let count = 0, final = 0;
       for (const node of unseen) {
         if (!node.isConnected) { unseen.delete(node); continue; }
         const end = records.get(node).end;
         if (!end.getClientRects().length) continue;
         const r = end.getBoundingClientRect();
-        if (r.top > bottom) { count++; if (isFinal?.(node)) final++; } else if (r.bottom >= v.top) markSeen(node);
+        if (r.top > bottom) { count++; if (isFinal?.(node)) final++; } else if (on && r.bottom >= v.top) markSeen(node);
       }
       return {count, final};
     }
     const below = () => tally().count;
-    return Object.freeze({enabled: true, track, seenAll, below, tally});
+    // @beacon[
+    //   id=opc-pane@seenRounds,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=The round ledger, recounted at every pill repaint: items are the page's window in conversation order (displayed rows with their node, plus marks: receipts, task and notice rows), split at each result row. A NEW completed round takes its row's state (born seen by a load, unseen if it arrived live off screen); an UNSEEN one turns seen only when its row was really viewed, and a fresh row of it read again (born seen) is put back unseen. Not-loaded rounds count by position (older epochs above). Claude task run ids (task rows' runId, the live background_tasks) label task wake-ups. Answers counts, the streaming round (amber when its unseen rows are below), the first unseen round and the list.,
+    // ]
+    // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
+    // its position) has no round under way, its last rows' receipt being beyond it.
+    function rounds(key, items, {epoch = null, tasks = [], end = true} = {}) {
+      tally();  // whatever is on screen now is seen first
+      const ledger = ledgerOf(key), on = shown(), groups = [];
+      if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
+      for (const task of tasks) if (typeof task?.run_id === 'string' && task.run_id)
+        ledger.tasks.set(task.run_id, {description: task.description || task.tool_input?.description || '', command: task.tool_input?.command || '', type: task.task_type});
+      for (const item of items) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
+        ledger.tasks.set(item.runId, {description: taskLabel(item.text), command: '', type: null});
+      let rows = [], whole = items[0]?.seq === 0;
+      for (const item of items) {
+        if (item.kind !== 'result') { rows.push(item); continue; }
+        groups.push({rows, end: item, whole}); rows = []; whole = true;
+      }
+      const loaded = new Set();
+      for (const group of groups) {
+        const id = group.end.uuid || 'seq:' + epoch + ':' + group.end.seq, facts = summarize(group.rows, group.end, group.whole, ledger.tasks);
+        let entry = ledger.entries.get(id);
+        if (!entry) ledger.entries.set(id, entry = {id, seen: null, info: null});
+        if (!entry.info || group.whole || !entry.info.whole)
+          entry.info = {...facts, final: !!facts.final, target: undefined, seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
+        entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
+        const node = entry.node, record = node && records.get(node);
+        if (entry.seen === true || node && !record) continue;  // decided; or its row is not tracked yet (the next repaint)
+        if (!node) entry.seen = true;                          // nothing to read in it
+        else if (entry.seen === null) entry.seen = !unseen.has(node);
+        else if (record.viewed) entry.seen = true;
+        else if (!unseen.has(node)) { if (on && endInView(record)) entry.seen = markSeen(node) || true; else unseen.add(node); }
+        if (entry.seen) for (const n of entry.nodes) if (unseen.has(n)) markSeen(n);
+      }
+      for (const entry of ledger.entries.values()) if (!loaded.has(entry)) { entry.node = null; entry.nodes = []; }
+      const order = entry => [ledger.epochs.indexOf(entry.info.epoch), entry.info.receipt];
+      const list = [...ledger.entries.values()].filter(entry => entry.info).sort((a, b) => {
+        const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1] - y[1];
+      });
+      const seqs = items.map(item => item.seq).filter(Number.isSafeInteger), lo = seqs.length ? Math.min(...seqs) : Infinity;
+      let above = 0, below = 0, total = 0, first = null; const loose = [];
+      for (const entry of list) {
+        if (entry.seen !== false) continue;
+        total++; first = first || entry;
+        const at = entry.node ? where(entry.node) : null;
+        if (at === 'above') above++; else if (at === 'below') below++;
+        else if (!entry.node) (entry.info.epoch !== epoch || entry.info.seq < lo ? above++ : below++);
+        else loose.push(entry);  // loaded but not on a displayed screen (a hidden view, Tools only)
+      }
+      if (loose.length && on) {
+        const v = viewport.getBoundingClientRect();
+        const top = items.find(item => item.node?.isConnected && item.node.getClientRects().length && item.node.getBoundingClientRect().bottom > v.top);
+        for (const entry of loose) if (top && entry.info.seq < top.seq) above++; else below++;
+      }
+      const tail = end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
+      const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
+      const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
+      const recent = list.filter(entry => entry.seen).slice(-RECENT).map(entry => entry.id);
+      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list, recent,
+        live: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null}};
+    }
+    return Object.freeze({enabled: true, track, seenAll, isSeen, below, tally, rounds});
   }
-  // The badge's three lit states: plain ("↓ Latest") when everything below has been seen; the accent
-  // "N new ↓" (data-unseen="true") while unseen rows below are only working turns (tool calls, mid-
-  // round prose); the red "N new ↓" (data-unseen="final") while at least one unseen row below is a
-  // final reply, whatever the newest row is. Turning red pulses on its own (a streaming reply can
-  // become final without any new row). The click behaviour stays the page's own.
-  function paintBadge(button, count, plain, final = 0) {
-    const label = count > 0 ? count + ' new ↓' : plain, lit = count > 0 ? (final > 0 ? 'final' : 'true') : '';
+  // The pill's lit states, per ROUND: red (data-unseen="final") while any completed round is unseen, the accent amber
+  // (data-unseen="true") while only the streaming round has unseen rows below, else plain. Its label counts unseen
+  // completed rounds above (↑N) and below (↓N), and ⋯ while a round streams in; compact (no layout: the phone's
+  // maximized text box, the conversation not on screen) counts them all as "N new", ⋯ while one streams in, amber while
+  // only that round has unseen rows. Turning red pulses on its own. The click (opening the rounds list) is the page's.
+  function paintBadge(button, rounds, plain, {compact = false} = {}) {
+    const s = rounds || none, done = compact ? s.total : s.above + s.below, parts = [];
+    if (compact) { if (s.total) parts.push(s.total + ' new'); }
+    else { if (s.above) parts.push('↑' + s.above); if (s.below) parts.push('↓' + s.below); }
+    if (s.streaming) parts.push(parts.length || compact ? '⋯' : '⋯ ↓');
+    const label = parts.length ? parts.join(' ') : plain, lit = done > 0 ? 'final' : (compact ? s.fresh : s.working) ? 'true' : '';
     const was = button.dataset.unseen;
     if (button.textContent !== label) button.textContent = label;
     if (lit) button.dataset.unseen = lit; else { delete button.dataset.unseen; stopPulse(button); }
     if (lit === 'final' && was !== 'final') pulseBadge(button);
-    button.setAttribute('aria-label', !lit ? 'Jump to the newest message' :
-      count + ' new below, not yet seen' + (lit === 'final' ? ', including a final reply' : '') + ': jump to the newest');
+    const say = n => n + (n === 1 ? ' unseen round' : ' unseen rounds');
+    const where = compact ? (s.total ? [say(s.total)] : []) : [s.above && say(s.above) + ' above', s.below && say(s.below) + ' below'].filter(Boolean);
+    button.setAttribute('aria-label', [...where, s.streaming && 'a round under way'].filter(Boolean).join(', ') + (where.length || s.streaming ? ': ' : '') + 'open the rounds list');
   }
   // A short attention pulse (about 5 s), restarted each time new material arrives.
   function pulseBadge(button) {
@@ -102,5 +263,49 @@
     pulses.set(button, setTimeout(() => stopPulse(button), PULSE_MS));
   }
   function stopPulse(button) { clearTimeout(pulses.get(button)); pulses.delete(button); delete button.dataset.pulse; }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, PULSE_MS});
+  const clock = t => Number.isFinite(t) ? new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '';
+  // The rounds list's one-line summary: "2 unseen below · one under way", "1 unseen · ↑1 ↓1"… or "Nothing unseen".
+  function summary(rounds) {
+    const s = rounds || none, where = s.above && s.below ? ' · ↑' + s.above + ' ↓' + s.below : s.above ? ' above' : s.below ? ' below' : '';
+    return [s.total ? s.total + ' unseen' + where : 'Nothing unseen', s.streaming && 'one under way'].filter(Boolean).join(' · ');
+  }
+  // @beacon[
+  //   id=opc-pane@paintRounds,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike): one button per round in conversation order, the unseen ones, the last few seen and the streaming one, each saying what woke it, its first line, its tool calls and time; the first unseen is marked. While it stays open the set only grows and each button is updated in place under its round's id (nothing moves under a finger); jump(id) is the page's ('live' for the streaming round). Display only: no request, no scroll of the conversation.,
+  // ]
+  function paintRounds(list, rounds, {shown, jump}) {
+    const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.round, li]));
+    for (const entry of s.rounds) if (entry.seen === false || s.recent.includes(entry.id)) shown.add(entry.id);
+    const items = s.rounds.filter(entry => shown.has(entry.id)).map(entry => ({id: entry.id, info: entry.info,
+      state: entry.id === s.first ? 'first' : entry.seen === false ? 'unseen' : 'seen'}));
+    if (s.live) items.push({id: 'live', info: s.live, state: 'live'});
+    const nodes = items.map(({id, info, state}) => {
+      let li = keep.get(id);
+      if (!li) {
+        li = doc.createElement('li'); li.dataset.round = id;
+        const button = doc.createElement('button'); button.type = 'button'; button.className = 'round-jump';
+        const head = doc.createElement('span'), wake = doc.createElement('span'), meta = doc.createElement('span'), line = doc.createElement('span');
+        head.className = 'round-head'; wake.className = 'round-wake'; meta.className = 'round-meta'; line.className = 'round-line';
+        head.append(wake, meta); button.append(head, line); li.append(button);
+        button.addEventListener('click', () => jump(li.dataset.round));
+      }
+      const [wake, meta] = li.firstChild.firstChild.children, line = li.firstChild.lastChild;
+      const what = info.wake ? info.wake.icon + ' ' + info.wake.label : state === 'live' ? '⋯ Under way' : info.whole ? '⚙ Round' : '⚙ Round (its start is earlier)';
+      const gist = info.final ? info.line : state === 'live' ? (info.line || 'working…') : '⚠ ' + info.outcome + (info.line ? ' · ' + info.line : '');
+      const tools = info.tools + (info.tools === 1 ? ' tool' : ' tools') + (info.whole ? '' : '+');
+      const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+      text(wake, what); text(line, gist || '—');
+      text(meta, [tools, state === 'live' ? 'since ' + clock(info.start) : clock(info.end)].filter(Boolean).join(' · '));
+      li.dataset.state = state;
+      const called = {live: 'Round under way', seen: 'Seen round', first: 'First unseen round'}[state] || 'Unseen round';
+      li.firstChild.setAttribute('aria-label', called + ': ' + what + '. ' + gist + '. ' + meta.textContent + '. Jump to it');
+      return li;
+    });
+    for (const [id, li] of keep) if (!nodes.includes(li)) li.remove();
+    nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
+    return items.length;
+  }
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, summary, firstLine, PULSE_MS});
 })();

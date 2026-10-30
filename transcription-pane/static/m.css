@@ -162,16 +162,22 @@ button:disabled { opacity: .5; cursor: default; }
 #m-conversation { flex: 1 1 0; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
   padding: 8px 8px 2px; border: 1px solid var(--line); border-radius: 10px; background: #12161e; }
 #m-latest { position: absolute; right: 12px; bottom: 10px; padding: 6px 12px; font-size: 13px; font-weight: 600; border-radius: 999px; background: #283d5b; border-color: #91baff; box-shadow: 0 2px 10px rgba(0,0,0,.45); }
-/* Something below not yet seen (seen-latest.js): the accent "N new ↓", pulsing about 5 s as new material arrives. */
-#m-latest[data-unseen="true"] { background: #8a5200; border-color: #ffc04d; color: #fff; }
-/* A final reply is among the unseen rows: the final-answer bubble's red (--final-accent), not the working orange. */
-#m-latest[data-unseen="final"] { background: #9a2a22; border-color: var(--final-accent); color: #fff; }
-#m-latest[data-pulse="on"] { animation: m-new-pulse 1.25s ease-out 4; }
-#m-latest[data-unseen="final"][data-pulse="on"] { animation: m-final-pulse 1.25s ease-out 4; }
+/* The maximized text box's own rounds pill (m.js offerLatest), the conversation not on screen there: the same rounds
+   counted without layout ("2 new", ⋯ while one is under way), over the editor's top right corner beside the thumb margin. */
+#m-rounds-pill { display: none; padding: 5px 12px; font-size: 13px; font-weight: 600; border-radius: 999px; background: #283d5b; border-color: #91baff;
+  box-shadow: 0 2px 10px rgba(0,0,0,.45); }
+body[data-maximized="draft"] #m-composer.m-maximized-panel #m-draft-row { position: relative; }
+body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { display: block; position: absolute; z-index: 1; top: 6px; right: 56px; }
+/* Something not yet seen (seen-latest.js): the accent amber, pulsing about 5 s as new material arrives. */
+:is(#m-latest, #m-rounds-pill)[data-unseen="true"] { background: #8a5200; border-color: #ffc04d; color: #fff; }
+/* A finished round is unseen: the final-answer bubble's red (--final-accent), not the working orange. */
+:is(#m-latest, #m-rounds-pill)[data-unseen="final"] { background: #9a2a22; border-color: var(--final-accent); color: #fff; }
+:is(#m-latest, #m-rounds-pill)[data-pulse="on"] { animation: m-new-pulse 1.25s ease-out 4; }
+:is(#m-latest, #m-rounds-pill)[data-unseen="final"][data-pulse="on"] { animation: m-final-pulse 1.25s ease-out 4; }
 @keyframes m-new-pulse { 0% { box-shadow: 0 2px 10px rgba(0,0,0,.45), 0 0 0 0 rgba(255,192,77,.9); } 100% { box-shadow: 0 2px 10px rgba(0,0,0,.45), 0 0 0 14px rgba(255,192,77,0); } }
 @keyframes m-final-pulse { 0% { box-shadow: 0 2px 10px rgba(0,0,0,.45), 0 0 0 0 rgba(255,107,97,.9); } 100% { box-shadow: 0 2px 10px rgba(0,0,0,.45), 0 0 0 14px rgba(255,107,97,0); } }
-@media (prefers-reduced-motion: reduce) { #m-latest[data-pulse="on"] { animation: none; box-shadow: 0 2px 10px rgba(0,0,0,.45), 0 0 0 3px #ffc04d; }
-  #m-latest[data-unseen="final"][data-pulse="on"] { animation: none; box-shadow: 0 2px 10px rgba(0,0,0,.45), 0 0 0 3px var(--final-accent); } }
+@media (prefers-reduced-motion: reduce) { :is(#m-latest, #m-rounds-pill)[data-pulse="on"] { animation: none; box-shadow: 0 2px 10px rgba(0,0,0,.45), 0 0 0 3px #ffc04d; }
+  :is(#m-latest, #m-rounds-pill)[data-unseen="final"][data-pulse="on"] { animation: none; box-shadow: 0 2px 10px rgba(0,0,0,.45), 0 0 0 3px var(--final-accent); } }
 .seen-end { display: block; height: 0; margin: 0; padding: 0; }
 .m-row { min-width: 0; margin: 0 0 8px; overflow-wrap: anywhere; }
 .m-user, .m-final, .m-mid { padding: 5px 10px 7px; border-left: 4px solid; border-radius: 0 8px 8px 0; }
@@ -523,6 +529,39 @@ body.m-tune-open { overflow: hidden; }
 #m-tune-note, #m-tune-status { font-size: 13.5px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
 #m-tune-note:empty, #m-tune-status:empty { display: none; }
 #m-tune-status[data-error="true"] { color: #ffbdad; }
+/* ↓ Latest's tap: the rounds list (m.js setRounds, seen-latest.js paintRounds) in a bottom sheet over the visible screen,
+   within thumb reach; as tall as its rounds, at most most of the screen, the list scrolling inside. Nothing under it pans,
+   moves or counts as seen while it is open. A round's left bar: red unseen (the first unseen ringed), dim seen, amber under way. */
+#m-rounds { position: fixed; z-index: 35; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
+  display: flex; flex-direction: column; justify-content: flex-end; touch-action: none; }
+#m-rounds-backdrop { position: absolute; inset: 0; background: rgba(5,8,14,.62); }
+#m-rounds-panel { position: relative; width: 100%; max-width: 560px; max-height: 88%; margin: 0 auto; display: flex; flex-direction: column; gap: 8px;
+  padding: 12px max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  border: 1px solid var(--control-border); border-bottom: 0; border-radius: 16px 16px 0 0; background: #1d2431; box-shadow: 0 -10px 30px rgba(0,0,0,.5); }
+.m-rounds-head { flex: none; display: flex; align-items: flex-start; gap: 10px; }
+.m-rounds-head > div { flex: 1; min-width: 0; }
+#m-rounds-title { margin: 0; font-size: 17px; font-weight: 650; }
+#m-rounds-summary { display: block; font-size: 13px; color: var(--dim); }
+#m-rounds-close { flex: none; padding: 7px 14px; font-size: 15px; }
+#m-rounds-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px;
+  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
+#m-rounds-list > li { flex: none; }
+#m-rounds-list .round-jump { display: block; width: 100%; min-height: 48px; padding: 7px 10px 8px; text-align: left; font-size: 15px;
+  border: 0; border-left: 4px solid var(--line); border-radius: 0 10px 10px 0; background: #151a24; }
+#m-rounds-list .round-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+#m-rounds-list .round-wake { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#m-rounds-list .round-meta { flex: none; font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
+#m-rounds-list .round-line { display: -webkit-box; margin-top: 2px; font-size: 14px; line-height: 1.35; color: var(--dim);
+  overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+#m-rounds-list [data-state="unseen"] .round-jump, #m-rounds-list [data-state="first"] .round-jump { border-left-color: var(--final-accent); background: var(--final-bg); }
+#m-rounds-list [data-state="unseen"] .round-line, #m-rounds-list [data-state="first"] .round-line { color: #e4e8ef; }
+#m-rounds-list [data-state="first"] .round-jump { box-shadow: inset 0 0 0 2px var(--final-border); background: rgba(255,107,97,.16); }
+#m-rounds-list [data-state="live"] .round-jump { border-left-color: var(--running-border); background: var(--running-bg); }
+#m-rounds-list .round-jump:active { filter: brightness(1.25); }
+#m-rounds-empty { margin: 2px; font-size: 14px; color: var(--dim); }
+.m-rounds-foot { flex: none; display: flex; gap: 8px; }
+.m-rounds-foot button { flex: 1 1 0; min-width: 0; height: 46px; font-size: 15.5px; font-weight: 650; border-radius: 12px; }
+#m-rounds-latest { border-color: #91baff; background: #283d5b; }
 /* A turn View's conversation-turn root jumps back to (phoneShowTurn): a short flash on the row. */
 @keyframes m-turn-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #9ac3ff; background: rgba(154,195,255,.16); } 100% { box-shadow: inset 0 0 0 0 transparent; background: transparent; } }
 .m-row.m-flash { animation: m-turn-flash 1.2s ease-out 2; border-radius: 10px; }

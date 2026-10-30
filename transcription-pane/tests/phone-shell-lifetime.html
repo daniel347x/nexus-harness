@@ -64,7 +64,7 @@
       const snapshot=()=>({shell:d.body.dataset.thumb==='on',focused:d.activeElement===box,focus:d.activeElement?.id,view:api.state.view,
         viewTop:el('scroll').scrollTop,windowY:w.scrollY,vvHeight:w.visualViewport.height,vvTop:w.visualViewport.offsetTop,
         bell:bounds(el('latest')),programs:bounds(el('view-programs')),chat:bounds(el('chat')),page:bounds(el('page')),
-        following:api.state.follow,convTop:conv.scrollTop,convMax:conv.scrollHeight-conv.clientHeight,latestHidden:el('latest').hidden});
+        following:api.state.follow,convTop:conv.scrollTop,convMax:conv.scrollHeight-conv.clientHeight,latestHidden:el('latest').hidden,sheet:!el('rounds').hidden});
       return {w,d,el,api,box,conv,bounds,snapshot};
     }
     const nativeTap=async(p,x,y,kind)=>{
@@ -79,27 +79,33 @@
       p.conv.scrollTop-=Math.max(p.conv.clientHeight*2,last.height+p.conv.clientHeight);p.conv.dispatchEvent(new p.w.Event('scroll'));
       p.conv.dispatchEvent(new p.w.Event('touchend',{bubbles:true}));await sleep(150);
     };
-    async function tapBell(p,kind,red=false){
-      const trace=[],r=p.el('latest').getBoundingClientRect(),x=r.left+r.width*(red ? .25 : .5),y=r.top+r.height/2;
+    // One tap on the bell (the ↓ Latest pill: it opens the rounds sheet) or on a control of that sheet (target).
+    async function tapBell(p,kind,red=false,target=p.el('latest')){
+      const trace=[],r=target.getBoundingClientRect(),x=r.left+r.width*(red ? .25 : .5),y=r.top+r.height/2;
       const hitNode=()=>p.d.elementFromPoint(x,y+p.w.visualViewport.offsetTop),hit=()=>hitNode()?.id||hitNode()?.tagName;
       const note=(event,e)=>trace.push({event,target:e?.target?.id||e?.target?.tagName,trusted:e?.isTrusted,hit:hit(),...p.snapshot()});
       const kinds=['pointerdown','pointerup','touchstart','touchend','mousedown','mouseup','click','blur','focus'];
       const listeners=kinds.map(kind=>{const fn=e=>note(kind,e);p.w.addEventListener(kind,fn,{capture:true,passive:true});return [kind,fn];});
-      const click=()=>note('latest-handler-completed');p.el('latest').addEventListener('click',click);
+      const click=()=>note(target.id+'-handler-completed');target.addEventListener('click',click);
       note('before');
-      record(kind+' · bell is actually visible/hittable before the first tap',y>0&&y<p.w.visualViewport.height&&hitNode()===p.el('latest'));
+      record(kind+' · '+target.id+' is actually visible/hittable before its tap',y>0&&y<p.w.visualViewport.height&&hitNode()===target);
       if(kind==='replay'){
-        for(const type of ['pointerdown','pointerup'])p.el('latest').dispatchEvent(new p.w.PointerEvent(type,{bubbles:true,cancelable:true,
+        for(const type of ['pointerdown','pointerup'])target.dispatchEvent(new p.w.PointerEvent(type,{bubbles:true,cancelable:true,
           pointerType:'touch',isPrimary:true,pointerId:51,button:0,clientX:x,clientY:y}));
-        const down=new p.w.MouseEvent('mousedown',{bubbles:true,cancelable:true,button:0,clientX:x,clientY:y});p.el('latest').dispatchEvent(down);
+        const down=new p.w.MouseEvent('mousedown',{bubbles:true,cancelable:true,button:0,clientX:x,clientY:y});target.dispatchEvent(down);
         if(!down.defaultPrevented)p.box.blur(); // explicit iOS replay only; native paths never call blur
         note('after compatibility focus default');
         const under=hitNode();under?.dispatchEvent(new p.w.MouseEvent('mouseup',{bubbles:true,clientX:x,clientY:y}));
-        if(under===p.el('latest'))under.dispatchEvent(new p.w.MouseEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y}));
+        if(under===target)under.dispatchEvent(new p.w.MouseEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y}));
       }else await nativeTap(p,x,y,kind);
       note('after input');await sleep(1200);note('after polls/layout');
-      for(const [kind,fn]of listeners)p.w.removeEventListener(kind,fn,true);p.el('latest').removeEventListener('click',click);
+      for(const [kind,fn]of listeners)p.w.removeEventListener(kind,fn,true);target.removeEventListener('click',click);
       return trace;
+    }
+    // The bell's tap opens the rounds sheet (nothing jumps); one tap on the sheet's ↓ Latest then reaches the actual end.
+    async function bellToEnd(p,kind,red=false){
+      const trace=await tapBell(p,kind,red),opened=p.snapshot();
+      return {trace,opened,latestTrace:await tapBell(p,kind,false,p.el('rounds-latest'))};
     }
     record('actual /m markup/modules and native fixed-point input driver, 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!window.nativeTapDriver);
     const inputs=['replay',...(window.nativeTouchDriver?['touch']:[]),...(window.nativeTapDriver?['mouse']:[])];
@@ -108,23 +114,27 @@
       const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(150);if(mode!=='up')p.w.__vv(751,0);await sleep(150);
       await scrollUp(p);
       if(mode==='red'){
-        fixture.extraEvents.push({seq:70,kind:'assistant',uuid:'event-70',recordRef:'record-70',scope:'main',calls:[],partial:false,text:'A newly arrived final reply. '+('The actual unseen final reply paints the badge red. ').repeat(15)});
+        // A finished round (its final reply, then its end-of-turn receipt) unseen below paints the pill red.
+        fixture.extraEvents.push({seq:70,kind:'assistant',uuid:'event-70',recordRef:'record-70',scope:'main',calls:[],partial:false,text:'A newly arrived final reply. '+('The actual unseen final reply paints the badge red. ').repeat(15)},
+          {seq:71,kind:'result',uuid:'event-71',recordRef:'record-71',scope:'main',calls:[],partial:false,text:'',receipt:{subtype:'success',is_error:false}});
         await p.api.readChat();await until(()=>p.el('latest').dataset.unseen==='final','red final-reply badge');
       }
       const before=p.snapshot(),label=mode+' · '+kind;
       record(label+' · focused draft, measured keyboard viewport, bell offered above a paused conversation',
         before.focused&&before.vvHeight===(mode==='up'?411:751)&&!before.following&&!before.latestHidden);
-      const trace=await tapBell(p,kind,mode==='red'),after=p.snapshot();
-      record(label+' · FIRST bell tap reaches the actual end and withdraws Latest (no second tap)',after.following&&after.convMax-after.convTop<=1&&after.latestHidden);
+      const {trace,opened,latestTrace}=await bellToEnd(p,kind,mode==='red'),after=p.snapshot();
+      record(label+' · FIRST bell tap opens the rounds sheet, jumping nothing',opened.sheet&&!opened.following);
+      record(label+' · ONE tap on its ↓ Latest reaches the actual end and withdraws Latest',!after.sheet&&after.following&&after.convMax-after.convTop<=1&&after.latestHidden);
       const at=fixture.clipboard.length;p.el('strip-log').click();await until(()=>fixture.clipboard.length>at,'diagnostic copy');
-      steps.push({scenario:'first bell tap · '+label,before,trace,after,diagnostics:fixture.clipboard.at(-1)});
+      steps.push({scenario:'first bell tap · '+label,before,trace,opened,latestTrace,after,diagnostics:fixture.clipboard.at(-1)});
       // Independent control: naturally end the shell with a neutral trusted tap BEFORE measuring/tapping Latest.
       if(kind!=='replay'&&mode==='hidden'){
         const c=await boot();c.box.focus();c.w.__vv(411,340);await sleep(100);c.w.__vv(751,0);await sleep(100);await scrollUp(c);
         const r=c.conv.getBoundingClientRect();await nativeTap(c,r.left+35,Math.max(20,r.top+60),kind);
-        const controlBefore=c.snapshot(),controlTrace=await tapBell(c,kind),controlAfter=c.snapshot();
-        record(kind+' · neutral-tap control ends the shell first, then ONE bell tap reaches the end',!controlBefore.shell&&controlAfter.following&&controlAfter.convMax-controlAfter.convTop<=1&&controlAfter.latestHidden);
-        steps.push({scenario:'neutral tap control · '+kind,before:controlBefore,trace:controlTrace,after:controlAfter});
+        const controlBefore=c.snapshot(),control=await bellToEnd(c,kind),controlAfter=c.snapshot();
+        record(kind+' · neutral-tap control ends the shell first, then ONE bell tap opens the sheet and ONE ↓ Latest tap reaches the end',
+          !controlBefore.shell&&control.opened.sheet&&controlAfter.following&&controlAfter.convMax-controlAfter.convTop<=1&&controlAfter.latestHidden);
+        steps.push({scenario:'neutral tap control · '+kind,before:controlBefore,trace:control.trace,opened:control.opened,latestTrace:control.latestTrace,after:controlAfter});
       }
     }
     // The proposed shared lifetime, independently of a button: focus precedes keyboard resize, then a measured
@@ -183,7 +193,16 @@
       fire('pointerdown');p.box.blur();
       record('cancelled bell press · blur holds shell until click or native cancellation, no activation on press',p.snapshot().shell&&!p.api.state.follow);
       fire('pointercancel');await sleep(80);record('cancelled bell press · cancellation releases shell without jumping',!p.snapshot().shell&&!p.api.state.follow);
-      p.el('latest').click();await sleep(80);record('ordinary accessibility click · Latest retains its existing click owner',p.api.state.follow&&p.el('latest').hidden);
+      p.el('latest').click();await sleep(80);record('ordinary accessibility click · the bell opens the rounds sheet, no jump',p.snapshot().sheet&&!p.api.state.follow);
+      p.el('rounds-latest').click();await sleep(80);record('ordinary accessibility click · the sheet\'s ↓ Latest reaches the end',!p.snapshot().sheet&&p.api.state.follow&&p.el('latest').hidden);
+    }
+    // The rounds sheet's controls are under the same press hold as the bell (#m-rounds in its selector and cancellation).
+    {
+      const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(80);await scrollUp(p);p.api.rounds(true);await sleep(40);
+      const button=p.el('rounds-latest'),r=point(button),fire=type=>button.dispatchEvent(new p.w.PointerEvent(type,{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:54,button:0,clientX:r.x,clientY:r.y}));
+      fire('pointerdown');p.box.blur();
+      record('cancelled sheet press · blur holds the shell until click or native cancellation, no activation on press',p.snapshot().shell&&p.snapshot().sheet&&!p.api.state.follow);
+      fire('pointercancel');await sleep(80);record('cancelled sheet press · cancellation releases the shell, the sheet still open, no jump',!p.snapshot().shell&&p.snapshot().sheet&&!p.api.state.follow);
     }
     }
     // Real capture 2 [ap:H9KUBV]: hide emits blur but activeElement STILL reports the draft; a later control tap is

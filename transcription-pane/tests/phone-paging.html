@@ -104,11 +104,11 @@
 
     // A live row arriving while Dan reads up here: kept below, new to him, nothing above it trimmed.
     phoneFixture.total=451;await until(()=>resident().at(-1)===450&&settled(),'live row');
-    check('a new row from the live tail while reading at the top is appended, the earlier pages kept, the badge says new',
-      resident()[0]===0&&/new/.test(el('latest').textContent)&&!el('latest').hidden&&conv.scrollTop<50);
+    check('a new row from the live tail while reading at the top is appended, the earlier pages kept, the pill says something new is below (amber)',
+      resident()[0]===0&&el('latest').dataset.unseen==='true'&&!el('latest').hidden&&conv.scrollTop<50);
 
     // ↓ Latest: back at the newest; the earlier pages may go again (the 80-turn window), and scrolling up reloads them.
-    el('latest').click();await until(()=>resident()[0]>300&&settled(),'trim after Latest');
+    el('latest').click();el('rounds-latest').click();await until(()=>resident()[0]>300&&settled(),'trim after Latest');
     check('↓ Latest follows the newest again and lets the earlier pages go: the window is the newest 80 turns again',
       api.state.follow&&chat().keep===null&&resident()[0]>300&&resident().at(-1)===450&&chat().top===resident()[0]);
     const trimmedTop=chat().top;await touchTo(0);
@@ -135,7 +135,7 @@
     check('the joined view reads on by its delta: new rows arrive at the end',reads().slice(before).some(u=>u.includes('cursor=delta%3A451')));
 
     // A turn opened from View (its window from 20 rows before it) pages both ways too.
-    el('latest').click();await until(()=>resident()[0]>300&&settled(),'trim before the turn');
+    el('latest').click();el('rounds-latest').click();await until(()=>resident()[0]>300&&settled(),'trim before the turn');
     await api.showTurn({session:{kind:'manager',executionId:A.executionId},seq:230,uuid:'event-230'});await until(settled);
     check('a turn shown from View opens its window from 20 rows before it (210–309)',same(resident(),visible(210,309))&&chat().start&&chat().from===210);
     await touchTo(0);

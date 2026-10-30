@@ -1102,6 +1102,31 @@ class SubagentActivityTests(unittest.TestCase):
         # Never Refine context: the main path holds only Dan's message.
         self.assertNotIn('pytest', json.dumps(self.reader.context(page['targetRef'], 0)))
 
+    def test_a_main_background_task_event_carries_its_run_id_for_the_waking_receipt(self):
+        # A wake-up's receipt names its task only by origin.runId: the task row's event carries the same run id as
+        # its own runId field (not only in its prose), so the rounds pop-up can say what woke a round from the rows.
+        h = self.host
+        h.user('ring me when the program is done')
+        h.frame('assistant', [{'type': 'tool_use', 'id': 'bell', 'name': 'Bash',
+                               'input': {'command': 'oc.sh seat wait ses_x'}}], 'primary-bell')
+        self.system('task_started', task_id='t1', run_id='run-bell', tool_use_id='bell', task_type='local_bash',
+                    description='Doorbell on the program')
+        h.add({'type': 'result', 'uuid': 'res-1', 'session_id': UUID, 'subtype': 'success', 'is_error': False})
+        self.system('task_notification', task_id='t1', run_id='run-bell', tool_use_id='bell', status='completed',
+                    summary='Background command "Doorbell on the program" completed (exit code 0)')
+        h.add({'type': 'result', 'uuid': 'res-2', 'session_id': UUID, 'subtype': 'success', 'is_error': False,
+               'origin': {'kind': 'task-notification', 'producer': 'session-task', 'runId': 'run-bell'}})
+        for n, event in enumerate(h.events):
+            event['time'] = 1792000000.0 + n
+        inventory = self.reader.sessions()['sessions'][0]
+        page = self.reader.events(sessionRef=inventory['sessionRef'], scopeRef=inventory['scopes'][0]['scopeRef'])
+        tasks = [e for e in page['events'] if e['kind'] == 'task']
+        self.assertEqual([t['runId'] for t in tasks], ['run-bell'])
+        self.assertIn('"Doorbell on the program"', tasks[0]['text'])  # the notification's summary, updated in place
+        wake = page['events'][-1]
+        self.assertEqual((wake['kind'], wake['receipt']['origin']['runId']), ('result', tasks[0]['runId']))
+        self.assertTrue(all('runId' not in e for e in page['events'] if e['kind'] != 'task'))
+
 
 if __name__ == '__main__':
     unittest.main()

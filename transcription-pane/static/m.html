@@ -103,6 +103,8 @@
             <div id="m-composer-body">
               <div id="m-draft-row">
                 <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
+                <!-- The maximized text box's rounds pill (m.css shows it there only; m.js offerLatest paints it): its tap opens the rounds sheet. -->
+                <button id="m-rounds-pill" type="button" hidden></button>
                 <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
               </div>
               <div class="m-compose-footer">
@@ -242,6 +244,21 @@
         <button id="m-tune-apply" type="button">Nothing to apply</button>
         <div id="m-tune-note" role="status"></div>
         <div id="m-tune-status" role="status" aria-live="polite"></div>
+      </div>
+    </section>
+    <!-- ↓ Latest's tap: the rounds list (seen-latest.js paintRounds), a sheet over the visible screen within thumb reach;
+         a round jumps to it, Close or a tap outside leaves the conversation exactly as it was (m.js setRounds). -->
+    <section id="m-rounds" role="dialog" aria-modal="true" aria-labelledby="m-rounds-title" hidden>
+      <div id="m-rounds-backdrop"></div>
+      <div id="m-rounds-panel">
+        <div class="m-rounds-head"><div><h2 id="m-rounds-title">Rounds</h2><span id="m-rounds-summary" role="status"></span></div>
+          <button id="m-rounds-close" type="button" class="m-small">Close</button></div>
+        <ol id="m-rounds-list" aria-label="Rounds, oldest first: tap one to jump to it"></ol>
+        <p id="m-rounds-empty" hidden>No finished round here yet.</p>
+        <div class="m-rounds-foot">
+          <button id="m-rounds-seen" type="button" title="Count every round and message here as seen">Mark all seen</button>
+          <button id="m-rounds-latest" type="button" title="The newest message, following">↓ Latest</button>
+        </div>
       </div>
     </section>
   </main>
