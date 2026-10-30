@@ -4136,7 +4136,7 @@
     function historyRounds() {
       if(!state.session || !state.roundItems)return NO_ROUNDS;
       const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;
-      return seen().rounds(roundsKey(),state.roundItems,{epoch:state.epoch,tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[]});
+      return seen().rounds(roundsKey(),state.roundItems,{epoch:state.epoch,end:!state.next,tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[]});
     }
     const roundsKey=()=>identityOf(state.session)+'|'+(state.scope?.label || '');
     // live: the rows came from the live tail (Following or not); answers whether new material arrived.

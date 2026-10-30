@@ -179,6 +179,30 @@
       api.state.follow&&rounds().total===1&&rounds().above===1&&pill.textContent==='↑1'&&!pill.hidden);
     await endInView('Ninth answer');api.latest();await sleep(80);
 
+    // The maximized text box's own pill (the conversation not on screen there): the same rounds counted without layout,
+    // "N new", ⋯ while one is under way; its tap opens the same sheet, and a round tapped gives the conversation back.
+    const mpill=el('rounds-pill');
+    api.maximize('draft');await sleep(40);
+    check('phone: the maximized text box with nothing unseen or under way shows no pill '+say(),mpill.hidden&&w.getComputedStyle(mpill).display==='none');
+    await arrive(()=>P.add('user',{text:'# Interlude\nDan asks once more.'}),'Interlude');
+    check('phone: a round under way while maximized: "⋯", amber (its rows unseen) ['+mpill.textContent+']',!mpill.hidden&&mpill.textContent==='⋯'&&mpill.dataset.unseen==='true');
+    await arrive(()=>{P.add('assistant',{text:P.reply('Interlude')});P.add('result',{text:P.reply('Interlude'),receipt:{subtype:'success'}});P.round('Coda',{by:'run-bell'});},'Coda answer');
+    await until(()=>!rounds().streaming,'coda receipt');await sleep(40);
+    const pr=mpill.getBoundingClientRect(),dr=el('draft').getBoundingClientRect(),mr=el('draft-margin').getBoundingClientRect();
+    check('phone: two rounds finished under the maximized box: "2 new" in red, pulsing, over the editor\'s top right corner, clear of the thumb margin '+JSON.stringify([pr.top,pr.right,dr.top,dr.right,mr.left]),
+      mpill.textContent==='2 new'&&mpill.dataset.unseen==='final'&&mpill.dataset.pulse==='on'&&pr.top>=dr.top&&pr.top<dr.top+20&&pr.right<=dr.right&&pr.right<=mr.left&&
+      /2 unseen rounds/.test(mpill.getAttribute('aria-label'))&&rounds().total===2);
+    mpill.click();await sleep(40);
+    check('phone: its tap opens the rounds sheet over the maximized box ['+items()+']',!sheet.hidden&&api.state.maximized==='draft'&&/first:Interlude,unseen:Coda$/.test(items()));
+    el('rounds-close').click();await sleep(40);
+    check('phone: closed, still the maximized text box, both rounds still unseen '+say(),sheet.hidden&&api.state.maximized==='draft'&&rounds().total===2&&mpill.textContent==='2 new');
+    mpill.click();await sleep(40);li('Interlude').querySelector('button').click();await sleep(80);
+    const interlude=rowOf('Interlude answer');
+    check('phone: a round tapped there gives the conversation back and shows it, its reply at the top and flashed '+say(),
+      sheet.hidden&&!api.state.maximized&&w.getComputedStyle(el('chat')).display!=='none'&&interlude.classList.contains('m-flash')&&!api.state.follow&&
+      Math.abs(interlude.getBoundingClientRect().top-conv.getBoundingClientRect().top-conv.clientTop-8)<=2);
+    await endInView('Interlude answer');await endInView('Coda answer');api.latest();await sleep(80);
+
     // A read landing while the page is hidden: in view, Following, still unseen until the page shows again.
     phoneFixture.hidden=true;P.round('Eleventh');await api.readChat();await sleep(40);
     check('phone: a round read while the page is hidden is unseen though Following at the end '+say(),has('Eleventh answer')&&rounds().total===1);
@@ -199,7 +223,7 @@
     // unseen although Following pins it on screen (the sheet covers it); the sheet keeps its height, so nothing in it moves.
     pill.click();await sleep(40);
     check('phone: at the bottom the pill\'s tap opens the sheet too: the unseen round above ringed among the last seen ['+items()+'] '+el('rounds-summary').textContent,
-      !sheet.hidden&&items()==='seen:Tenth,seen:Eleventh,first:Twelfth,seen:Thirteenth'&&el('rounds-summary').textContent==='1 unseen above');
+      !sheet.hidden&&items()==='seen:Coda,seen:Eleventh,first:Twelfth,seen:Thirteenth'&&el('rounds-summary').textContent==='1 unseen above');
     const firstTop=list.firstElementChild.getBoundingClientRect().top,sheetHeight=panel.getBoundingClientRect().height;
     await arrive(()=>P.round('Fourteenth',{by:'run-gone'}),'Fourteenth answer');
     check('phone: a round finishing while the sheet is open: listed unseen (its task unknown: "Background task"), not seen though pinned on screen, nothing in the sheet moved '+say(),

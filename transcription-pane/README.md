@@ -2953,7 +2953,12 @@ View's Show in conversation does. The sheet's **↓ Latest** is the old jump to 
 **Mark all seen** counts this conversation's rounds and rows as seen; **Close**, a tap outside the
 sheet or Escape only close it, the conversation, the keyboard and the text box exactly as they were.
 Its taps keep the keyboard while it is up and hold the keyboard shell still, as the text box's own
-buttons do. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
+buttons do. With the text box maximized, where the conversation is not on screen, the same rounds show
+as a small pill over the editor's top right corner beside the thumb margin, counted without layout:
+**2 new** (red) for finished rounds not yet seen, **⋯** while one is under way (amber while its rows are
+unseen); it pulses as material arrives, and its tap opens the same sheet, keyboard and caret kept. Only a
+window that reaches the conversation's end has a round under way (after ⤒ First or a round read around
+its position, the last rows' receipt lies beyond it). **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page) and holds it
 still at the top, so the startup prompt can be copied with its ⧉; **↓ Latest** reopens the live
 newest window. **Scrolling past either end of what is loaded reads the next batch that way**, as
@@ -3511,6 +3516,14 @@ layout shift); a wake-up round's tools never turn the unseen reply before it ora
 round under way is amber ⋯ ↓ until its receipt; ↓ Latest leaves the round passed over unseen above (↑N, offered at the
 bottom); an interrupted round counts until its last row is seen; nothing is seen under the maximized text box or while
 the page is hidden; ⤒ First then ↓ Latest keeps an unseen round unseen; on the desktop, Follow on and a hidden 💬 the same.
+The pill's tap opens the rounds sheet (phone) or panel (desktop): the last seen rounds and the unseen ones, the first
+ringed; what woke each (a doorbell by its pending task's command from the live state, a timer by its task row's run id,
+an unknown task as "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was;
+a round finishing while it is open stays unseen under it and moves nothing in it; a round tapped lands at the top (a tall
+reply) and flashes, the rounds passed over staying unseen; Mark all seen; ↓ Latest; a round no longer loaded is read
+around its position. The maximized text box's own pill: hidden with nothing new, ⋯ amber for a round under way, "2 new"
+red in the editor's top right corner beside the thumb margin, its tap opening the sheet and a round tapped there giving
+the conversation back.
 `?app=` loads another `m.js` for a before/after comparison. `phone-caret.html` taps the actual `/m` text box for
 real at the end of a long draft scrolled to its end: the caret lands in the last paragraph, and nothing under the finger
 ever changes (iOS places the caret after the focus event, possibly later still; Chrome resolves the click earlier and cannot
@@ -3549,9 +3562,10 @@ late compatibility mousedown/blur and fresh click hit-test. A trusted CDP mouse 
 browser's real focus default too. The row stays under the first tap; a second attempt is never needed.
 `?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
 line lands near the bottom, on closing it jumps about 2,000 px up, and a second untouched cycle carries the stale hold).
-`phone-shell-lifetime` adds the first plain/red Latest tap after keyboard hide and while it is up,
-trusted touch/mouse input and a separate late-click replay, actual target bounds/click delivery through
-blur, a neutral-tap control, cancellation and accessibility. It checks full-height dismissal before the
+`phone-shell-lifetime` adds the first plain/red Latest tap after keyboard hide and while it is up (it
+opens the rounds sheet; one tap on the sheet's ↓ Latest then reaches the end), trusted touch/mouse input
+and a separate late-click replay, actual target bounds/click delivery through blur, a neutral-tap
+control, cancellation (the sheet's controls under the same press hold) and accessibility. It checks full-height dismissal before the
 next tap, focus before resize, long-draft end, repeated retained-focus reopening and the real format-2
 capture's blur-with-stale-active-draft → More → late draft-focus boundary events. Those OS events are
 explicit replay, never an application focus-restoration call or physical-iPhone acceptance.

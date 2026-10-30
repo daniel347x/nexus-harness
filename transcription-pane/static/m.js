@@ -1559,14 +1559,14 @@ const phoneManager = (() => {
   function chatRounds(chat) {
     if (!chat?.roundItems) return NO_ROUNDS;
     const live=chat.reader.backend === 'claude' ? (chat.viewer ? state.viewing?.liveState : state.target?.liveState) : null, tasks=live?.background_tasks;
-    return seen().rounds(thinkingMemory(chat).conversation,chat.roundItems,{epoch:chat.fileEpoch,
+    return seen().rounds(thinkingMemory(chat).conversation,chat.roundItems,{epoch:chat.fileEpoch,end:!chat.start,
       tasks:tasks && typeof tasks === 'object' && !tasks.status ? Object.values(tasks) : []});
   }
   // @beacon[
   //   id=opc-pane@phoneRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest pill's tap, always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): each unseen finished round, the last few seen and the one under way, with what woke it, its first line, its tool calls and time, the first unseen ringed and scrolled into the list's view. A round jumps to it (phoneJumpRound); ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
+  //   comment=The ↓ Latest pill's tap (and the maximized text box's rounds pill's), always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): each unseen finished round, the last few seen and the one under way, with what woke it, its first line, its tool calls and time, the first unseen ringed and scrolled into the list's view. A round jumps to it (phoneJumpRound); ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
   // ]
   const roundsOpen=()=>$('rounds')?.hidden === false;
   function setRounds(open) {
@@ -1609,7 +1609,7 @@ const phoneManager = (() => {
   //   id=opc-pane@offerLatest,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): offered while every part of the last item is off screen, after ⤒ First, or whenever completed rounds are unseen ABOVE (then even at the bottom, Following); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain ↓ Latest; pulsing about 5 s as new material arrives (trackRows) or it turns red. Its tap opens the rounds sheet (setRounds), repainted here while open.,
+  //   comment=The ↓ Latest pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): offered while every part of the last item is off screen, after ⤒ First, or whenever completed rounds are unseen ABOVE (then even at the bottom, Following); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain ↓ Latest; pulsing about 5 s as new material arrives (trackRows) or it turns red. The maximized text box's own pill (#m-rounds-pill, shown only there) carries the same rounds counted without layout ("2 new", ⋯ while one is under way, amber while only that round has unseen rows). Either tap opens the rounds sheet (setRounds), repainted here while open.,
   // ]
   // ↓ Latest means "something below you": offered only while every part of the
   // last item (the last visible block of the last row: a message, its thinking or its last tool
@@ -1620,6 +1620,10 @@ const phoneManager = (() => {
     const badge=$('latest'), rounds=state.rounds=chatRounds(chat); // also marks rows and rounds whose end is on screen now
     badge.hidden=!chat?.rows.size || (!chat.start && !rounds.above && (state.follow || lastInView()));
     if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden ? null : rounds,'↓ Latest');
+    // The maximized text box's own pill (m.css shows it only there): the same rounds counted without layout ("2 new ⋯").
+    const pill=$('rounds-pill');
+    if (pill) { pill.hidden=!chat?.rows.size || !(rounds.total || rounds.streaming);
+      if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(pill,pill.hidden ? null : rounds,'',{compact:true}); }
     if (roundsOpen()) paintRoundsSheet();
   }
   function lastInView() {
@@ -1697,7 +1701,7 @@ const phoneManager = (() => {
       else { if (scroll.scrollTop !== top) scroll.scrollTop=top; keepAnchor(anchor); }  // no write mid-fling unless something moved
       const arrived=trackRows(touched,fromTail);
       offerLatest(chat);
-      if (arrived && $('latest').dataset.unseen) opcSeenLatest.pulseBadge($('latest'));
+      for (const pill of [$('latest'),$('rounds-pill')]) if (arrived && pill?.dataset?.unseen) opcSeenLatest.pulseBadge(pill);
       notice(chat.start && chat.rows.size ? (chat.from ? 'The turn you came from · ↓ Latest returns to the newest.' : 'First messages · ↓ Latest returns to the newest.') : chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
         chat.rows.size ? '' : 'No prose messages in this conversation yet.',false,'read-status');
       // Keep the cold path quick, including a tail made entirely of tools. Yield between pages.
@@ -4235,8 +4239,9 @@ const phoneManager = (() => {
     // Keep Safari's live-keyboard range on action taps, but activeElement can remain the draft AFTER hide-keyboard.
     // At measured full height leave the control's native focus default alone; preventing it can revive that old draft
     // focus on iOS. This owner never calls draft.focus(), and wireTapOnLift still owns action-row lift activation.
-    // The rounds sheet too: opened mid-dictation, any tap in it (a round, Close, the backdrop) keeps the text box as it was.
-    for (const action of ['paste','refine','refine-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds']) $(action).addEventListener('pointerdown',event=>{
+    // The maximized text box's rounds pill and the rounds sheet too: opened mid-dictation, any tap in it (a round, Close,
+    // the backdrop) keeps the text box as it was.
+    for (const action of ['paste','refine','refine-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds']) $(action).addEventListener('pointerdown',event=>{
       const viewport=window.visualViewport;
       if (document.activeElement === box && (!viewport || viewport.height < window.innerHeight)) event.preventDefault();
     });
@@ -4352,7 +4357,7 @@ const phoneManager = (() => {
     document.addEventListener('selectionchange',()=>eachTool(call=>{if (call.deferred) paintTool(call);}));
     // ↓ Latest always opens the rounds sheet (setRounds); its own ↓ Latest is the jump to the newest; Close, the backdrop
     // (the sheet opened on a click, so no earlier tap's click can land on it) and Escape only close.
-    $('latest').addEventListener('click',()=>setRounds(true));
+    for (const id of ['latest','rounds-pill']) $(id).addEventListener('click',()=>setRounds(true));
     for (const id of ['rounds-close','rounds-backdrop']) $(id).addEventListener('click',()=>setRounds(false));
     $('rounds-latest').addEventListener('click',()=>{ setRounds(false); phoneLatest(); });
     $('rounds-seen').addEventListener('click',()=>{ const chat=shown(); if (chat) seen().seenAll(thinkingMemory(chat).conversation); setRounds(false); });

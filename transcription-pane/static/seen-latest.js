@@ -177,7 +177,9 @@
     //   kind=ast,
     //   comment=The round ledger, recounted at every pill repaint: items are the page's window in conversation order (displayed rows with their node, plus marks: receipts, task and notice rows), split at each result row. A NEW completed round takes its row's state (born seen by a load, unseen if it arrived live off screen); an UNSEEN one turns seen only when its row was really viewed, and a fresh row of it read again (born seen) is put back unseen. Not-loaded rounds count by position (older epochs above). Claude task run ids (task rows' runId, the live background_tasks) label task wake-ups. Answers counts, the streaming round (amber when its unseen rows are below), the first unseen round and the list.,
     // ]
-    function rounds(key, items, {epoch = null, tasks = []} = {}) {
+    // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
+    // its position) has no round under way, its last rows' receipt being beyond it.
+    function rounds(key, items, {epoch = null, tasks = [], end = true} = {}) {
       tally();  // whatever is on screen now is seen first
       const ledger = ledgerOf(key), on = shown(), groups = [];
       if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
@@ -226,7 +228,7 @@
         const top = items.find(item => item.node?.isConnected && item.node.getClientRects().length && item.node.getBoundingClientRect().bottom > v.top);
         for (const entry of loose) if (top && entry.info.seq < top.seq) above++; else below++;
       }
-      const tail = rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
+      const tail = end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
       const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
       const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
       const recent = list.filter(entry => entry.seen).slice(-RECENT).map(entry => entry.id);
