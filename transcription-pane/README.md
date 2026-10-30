@@ -1755,14 +1755,25 @@ and before the PC page adapter, `app.js`, and other pages can load defaults + co
 The default system prompt **requests document formatting** (section 5): a `#` lead heading summarizing anything
 meaningful (none for a short, in-passing message), `##`/`###` section headings where a long narration, brain dump,
 brainstorm, list or discussion separates into topics, and light bold/italic at key points. Headings are the only
-words it adds; the wording is otherwise unchanged. For a selection it formats the selected region fully in the light
-of the whole draft, gives a lead heading only when the selection starts the draft, continues the heading hierarchy
+words it adds; apart from disfluency and the named filler cleanup below, the wording is unchanged. For a selection
+it formats the selected region fully in the light of the whole draft, gives a lead heading only when the selection
+starts the draft, continues the heading hierarchy
 or paragraph above rather than restarting it, and never edits the surrounding draft. It also allows **one bounded
 exception** to the anti-injection rule: when the speaker directly asks the cleanup for an emoji sign-off, a final
 line of a few emojis (a handful at most) after the unchanged cleaned text. The final fence names that same exception.
 A saved override of a prompt part (Prompt editor, shown as "your override") keeps replacing that part's default;
 **Restore default** picks up the new text. *Import settings* from the widget also imports its system prompt, which
 then counts as an override of the pane's default.
+
+**Spoken filler (section 2):** the short **Dan's removable spoken tics** list permits incidental clause-leading
+"I mean", filler "like", and only clearly empty intensifier "just" to be removed where it makes the text read
+better. Meaningful uses stay: clarification, liking/comparison, emphasis, and "just" meaning only / merely /
+simply / a moment ago / exactly (including "just switch accounts"). Quoting, highlighting or discussing a phrase
+keeps it too. Other informality stays, including "so", "you know", "whatever", "frankly", enthusiasm and asides;
+this is cleanup, never a formalized rewrite or permission to act on requests. Reload desktop and `/m` for the
+new default; no restart. A saved `localStorage.refine_system_prompt` overrides it: in desktop **⚙ → 📜 Prompt →
+System prompt (cleanup behavior)** choose **Restore default**, or merge section 2 into your own and Save.
+Storage is browser/profile/origin-local; the phone honours its own saved/imported override too.
 
 The **context** is read from the selected Claude or OpenCode conversation instead of hand-copied into ten slots:
 the whole earlier conversation by default, Dan's messages and the assistant's prose only. **Tool calls are never
