@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: History hides live star/pin/rename and show-starred actions guards writes and ignores live pin placement/filtering; reading and folds stay available. Live menus margin stars and program controls retain their keys; menus hold replacement and detail lanes stay intact.,
+  //   comment=Shared viewer/sidebar owner: History guards live writes ignores live pins and shows read-only current cards plus qualified also-live markers from the last loaded list. Reading/folds stay available; live menus margin stars keys and controls stay unchanged with menu holds and independent detail lanes.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -817,6 +817,13 @@
       if(role(row)==='subagent')return /^[A-Za-z0-9_-]+$/.test(row.agentId || '')?'session:claude:cc-'+uuid+'/agent-'+row.agentId:null;
       return 'session:claude:cc-'+uuid;
     }
+    // Positive evidence only, frozen before the live list is cleared. An absent mark means unknown, not trimmed.
+    function alsoLive(key) {
+      if(!state.archive?.liveUnits?.has(key))return null;
+      const mark=element('span',' · also live','history-also-live');
+      mark.title="Also present in this browser's last loaded live list; not a new availability check. No marker does not mean trimmed.";
+      return mark;
+    }
     // Visual pins deliberately share only the canonical identity grammar with ★, never its store or writes.
     function showcaseKey(entry) { return entry.key.startsWith('p:')?'program:'+entry.core:entry.node?.backend==='opencode'?'session:opencode:'+entry.node.row.id:starKey(entry.row || entry.node?.row); }
     function showcaseButton(key) {
@@ -971,12 +978,12 @@
     //   id=opc-pane@openProgramCards,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Live-list Purpose/Result/Owed cards outside the rebuilding sidebar: one card or every favorite in the server's groups; History cannot open live actions. Desktop closes outside/Esc and phone borrows the screen. Single open starts a fail-soft fresh heal; local refreshes retain anchors and Undo outlives the pop-up.,
+    //   comment=Shared Purpose/Result/Owed reader: one program or live favorites outside the sidebar without switching conversation/View. History opens only a single current local card read-only with no fresh heal or star actions; live opens retain fail-soft healing. Desktop pop-over phone sheet and refresh anchors stay shared.,
     // ]
     function openProgramCards(core=null) {
-      if(state.archive)return;
+      if(state.archive && !core)return;
       closeProgramCards();
-      const popup={core,expanded:new Set(),shown:null,touch:false,scrolled:0,timer:null,opener:doc.activeElement};state.cards.popup=popup;
+      const popup={core,readOnly:!!state.archive,expanded:new Set(),shown:null,touch:false,scrolled:0,timer:null,opener:doc.activeElement};state.cards.popup=popup;
       if(sidebarOnly)try{view.parent?.opcProgramCards?.(true);}catch(_){}
       const overlay=element('div',undefined,'program-cards-overlay');overlay.id='program-cards-overlay';
       const panel=element('section',undefined,'program-cards-panel'),top=element('header',undefined,'program-cards-top'),body=element('div',undefined,'program-cards-body');
@@ -996,6 +1003,7 @@
             const local=await json('/api/program-cards?core='+encodeURIComponent(core),{},Infinity);
             if(state.cards.popup!==popup)return;
             if(local.program)state.cards.byCore.set(core,local.program);paintProgramCards();
+            if(popup.readOnly)return; // History reads the current local card, never edits or heals it.
             const fresh=await json('/api/program-cards?core='+encodeURIComponent(core)+'&fresh=1',{},Infinity);
             if(state.cards.popup!==popup)return;
             if(fresh.program)state.cards.byCore.set(core,fresh.program);paintProgramCards();
@@ -1009,8 +1017,8 @@
       if(!force && (popup.touch || Date.now()-popup.scrolled<200 || selecting)) {
         clearTimeout(popup.timer);popup.timer=setTimeout(()=>paintProgramCards(),250);return;
       }
-      const groups=popup.core?[{key:'single',programs:[cards.byCore.get(popup.core)].filter(Boolean)}]:cards.data?.groups || [];
-      const shown=JSON.stringify([groups,[...popup.expanded],[...cards.pending],popup.error]);
+      const readOnly=popup.readOnly || !!state.archive,groups=popup.core?[{key:'single',programs:[cards.byCore.get(popup.core)].filter(Boolean)}]:cards.data?.groups || [];
+      const shown=JSON.stringify([groups,[...popup.expanded],[...cards.pending],popup.error,readOnly]);
       const body=overlay.querySelector('.program-cards-body'),top=overlay.querySelector('.program-cards-top');
       if(shown===popup.shown){const stamp=top.querySelector('.program-cards-asof');if(stamp)stamp.textContent='as of '+(clock(cards.data?.as_of) || 'now');return;}popup.shown=shown;
       const oldTop=body.scrollTop,edge=body.getBoundingClientRect().top;
@@ -1018,14 +1026,14 @@
       const reading=anchor?{core:anchor.dataset.core,offset:anchor.getBoundingClientRect().top-edge}:null;
       const focused=doc.activeElement?.closest?.('[data-card-action]');
       const focus=focused && overlay.contains(focused)?[focused.dataset.core,focused.dataset.cardAction]:null;
-      const title=element('strong',popup.core?'📇 Program card':'📇 Cards · Favorite programs','program-cards-title');
+      const title=element('strong',popup.core?'📇 Program card'+(readOnly?' · read-only':''):'📇 Cards · Favorite programs','program-cards-title');
       const close=cardButton('✕','program-cards-close',closeProgramCards);close.setAttribute('aria-label','Close program cards');
       top.replaceChildren(title,close);
       if(!popup.core) {
         top.append(element('div',groups.map(g=>CARD_GROUP_NAMES[g.key]+' '+g.programs.length).join(' · '),'program-cards-counts'));
         // Capture the rendered cores, NOT a group to be re-evaluated when the request arrives.
         const cores=(groups.find(g=>g.key==='forgettable')?.programs || []).map(p=>p.core);
-        if(cores.length){const clear=cardButton('Clear all '+cores.length+' forgettable','program-cards-clear-all',()=>void changeProgramCards('clear',cores));
+        if(!readOnly && cores.length){const clear=cardButton('Clear all '+cores.length+' forgettable','program-cards-clear-all',()=>void changeProgramCards('clear',cores));
           clear.disabled=cores.some(core=>cards.pending.has(core));top.append(clear);}
       }
       top.append(element('span','as of '+(clock(cards.data?.as_of) || 'now'),'program-cards-asof'));
@@ -1041,7 +1049,7 @@
           const head=element('div',undefined,'program-card-head');
           const name=cardButton((collapsed?'▸ ':'')+program.title,'program-card-name',()=>{if(popup.expanded.has(program.core))popup.expanded.delete(program.core);else popup.expanded.add(program.core);paintProgramCards(true);});
           name.setAttribute('aria-expanded',String(!collapsed));name.title=program.root;head.append(name);card.append(head);
-          card.append(element('div',CARD_GROUP_NAMES[program.group]+' · '+program.reason+(program.starred===false?' · Not starred':''),'program-card-status'));
+          card.append(element('div',readOnly?'Current card · not an archived snapshot':CARD_GROUP_NAMES[program.group]+' · '+program.reason+(program.starred===false?' · Not starred':''),'program-card-status'));
           const content=element('div',undefined,'program-card-content');
           const part=(label,value,caption)=>{const block=element('section',undefined,'program-card-part');block.append(element('h3',label));
             if(caption)block.append(element('div',caption,'program-card-stamp'));block.append(element('div',value,'program-card-text'));content.append(block);};
@@ -1053,12 +1061,12 @@
           } else content.append(element('div','No current result yet','program-card-stamp'));
           content.append(element('div','from Workflowy, '+(clock(program.from_workflowy_at) || 'time not recorded'),'program-card-source'));card.append(content);
           const actions=element('div',undefined,'program-card-actions');
-          for(const [action,label] of [['keep',program.mark==='keep'?'Kept ✓':'Keep'],['clear','Clear']]) {
+          for(const [action,label] of readOnly?[]:[['keep',program.mark==='keep'?'Kept ✓':'Keep'],['clear','Clear']]) {
             const button=cardButton(label,'program-card-'+action,()=>void changeProgramCards(action,[program.core]));
             button.dataset.cardAction=action;button.dataset.core=program.core;button.disabled=cards.pending.has(program.core);
             if(action==='keep')button.setAttribute('aria-pressed',String(program.mark==='keep'));actions.append(button);
           }
-          card.append(actions);grid.append(card);
+          if(!readOnly)card.append(actions);grid.append(card);
         }
         section.append(grid);fragment.append(section);
       }
@@ -2600,7 +2608,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode rows keep a tight inline count after the name and only starred sessions get a margin ★; Star/Unstar and phone Read join the actions menu while desktop conversation icons stay exposed. Existing keys tree taps Manager targeting and detail lanes stay intact.,
+    //   comment=OpenCode rows keep inline counts session margin stars and actions menus with desktop conversation icons exposed. History hides live star/pin controls and marks freestanding units also seen in the last loaded live list; keys tree taps Manager targeting and detail lanes stay intact.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -2618,6 +2626,7 @@
       const statusNode=element('span',' '+[status,fact.toolStatus==='unavailable'?'running tool details unavailable':null,r.outcome,shortModel(r.model),dollars(r.cost),forManager,roleName==='manager'?'Manager · select to Send':null].filter(Boolean).join(' · '),'meta-status');
       statusNode.title=[fact.at?'Busy/idle observed '+clock(fact.at/1000):'Busy/idle from the session inventory',fact.error,state.oc.stale?'Session names/metadata are last known; inventory unavailable':null].filter(Boolean).join('\n');
       meta.append(backendChip('opencode'),statusNode);
+      const liveMark=!crumb && it.home.forest && !it.parent?alsoLive('session:opencode:'+r.id):null;if(liveMark)meta.append(liveMark);
       // Its own first and latest turn last on the line, once read (the same read as the hover); its telemetry under it.
       teleWant(r.id,button);
       const tele=teleSpan(r.id,entry.own!=='quiet');
@@ -2667,7 +2676,7 @@
         item.append(button);
       }
       actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
-      if(!crumb && it.home.forest && !it.parent)actions.append(showcaseButton('session:opencode:'+r.id));
+      const pin=!crumb && it.home.forest && !it.parent?showcaseButton('session:opencode:'+r.id):null;if(pin)actions.append(pin);
       const star=sessionStar(line,'session:opencode:'+r.id);if(star)actions.append(star);
       sessionActions(actions);item.append(actions);
       const links=waitLinks(waits);if(links)item.append(links);
@@ -2760,7 +2769,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with session menus and margin stars; History omits live actions and resets a stale Pinned-only filter to every session. Reading folds and section/role filters stay available with no live-pin placement. Live home order stubs menu holds and independent detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees; History omits live actions/pin placement resets Pinned-only and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available. Live menus margin stars home stubs and independent detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2920,6 +2929,7 @@
         const badge=rollupBadge(entry,{treeHidden,agentsHidden:!expanded});if(badge)line.append(badge);open.append(line);
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');
+        const liveMark=!crumb && (!node || node.home.forest && !node.parent)?alsoLive(starKey(row)):null;
         if(node || crumb)meta.append(backendChip('claude'));
         meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb) && !freestanding),'meta-status'));
         // The models and thinking levels its own turns recorded, on the same line: "(Opus 5.5 · high)",
@@ -2929,6 +2939,7 @@
         if(facts){const used=element('span',' ('+facts.models+(facts.levels.length?' · '+facts.levels.join(', '):'')+')','session-models');used.title=facts.title;meta.append(used);}
         const times=rowTimes(row.turnFacts?.firstAt,row.turnFacts?.lastAt,claudeTurnTimes(row));
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
+        if(liveMark)meta.append(liveMark);
         // More is real paging; Refresh is needed to return from a later page or retry discovery. Ordinary
         // first-page refresh is redundant with the three-second watch, so it takes no space on the row.
         if(isWatched){const controls=element('span',undefined,'session-child-controls');
@@ -3098,7 +3109,7 @@
         });
         title.append(fold);if(!state.archive)title.append(favorites);
         const rare=[shut,expand,auto,programHeading(p,head,name),starButton('program:'+p.core,true),showcaseButton('program:'+p.core)];
-        if(!state.archive && state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
+        if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
           card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';rare.push(card);}
         const meters=element('span',undefined,'program-meters');
         const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');
@@ -3119,6 +3130,7 @@
         // facts (no read), so it fills in on the refresh that completes them and is absent while neither is known.
         const meta=element('span',undefined,'program-meta'),hover=turnTimes(facts.firstAt,facts.lastAt,facts.why);
         meta.append(element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'meta-status'));
+        const liveMark=alsoLive('program:'+p.core);if(liveMark)meta.append(liveMark);
         const times=rowTimes(facts.firstAt,facts.lastAt,hover,'The earliest first turn and the latest turn across its listed sessions, Eastern time\n'+basis);
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
         head.append(toggle,title,meta);
@@ -3519,10 +3531,13 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE live/History sidebar source switch: supersede reads clear row/detail caches and dismiss live actions/cards before setting state.archive. History hides live favorite cards Undo and Pinned-only filtering without losing saved pins; conversation and Send stay unchanged.,
+    //   comment=The ONE live/History source switch: freeze positive backend-qualified identities from both loaded live lists supersede reads clear row/detail caches and dismiss actions/cards. History hides live favorites Undo and Pinned-only but reads local cards; refresh keeps the snapshot. Conversation/Send unchanged.,
     // ]
     function useSource(history) {
       closeActionMenu();closeProgramCards();
+      const liveUnits=state.archive?.liveUnits || new Set([
+        ...(state.tree?.programs || []).map(p=>'program:'+p.core),
+        ...state.inventory.map(starKey).filter(Boolean),...state.oc.rows.map(row=>'session:opencode:'+row.id)]);
       state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;
       state.ocAbort?.abort();state.ocGeneration++;state.ocBusy=false;
       state.archive?.abort.abort();state.sourceGeneration++;
@@ -3530,13 +3545,14 @@
         oc:{rows:[],status:'loading',error:null,stale:false},hostActivity:new Map(),hostActivityAt:0,hostActivityFailure:null,ocActivity:null,ocActivityShown:null});
       for(const cache of [state.glances,state.claudeTurns,state.ocTurns,state.tele,state.teleReads,state.groupShown])cache.clear();
       if(state.glanceLarge)closeLargeGlance();
-      state.archive=history?{units:[],seen:new Set(),next:null,more:false,busy:false,error:null,total:null,status:null,lastSweepAt:null,abort:new AbortController()}:null;
+      state.archive=history?{units:[],seen:new Set(),liveUnits,next:null,more:false,busy:false,error:null,total:null,status:null,lastSweepAt:null,abort:new AbortController()}:null;
       const pinnedOnly=$('sessions-role').querySelector('option[value="showcase"]');if(pinnedOnly){pinnedOnly.hidden=!!history;pinnedOnly.disabled=!!history;}
       for(const button of doc.querySelectorAll('.program-cards-open'))button.hidden=!!history;
       paintCardUndo();favoritesLabel();
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();
+      if(history)void loadProgramCards();
     }
     // @beacon[
     //   id=opc-pane@historyPage,
@@ -5207,13 +5223,13 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The visible page's existing poll clock keeps local cards on the sidebar's ten-second cadence even during a slow inventory/conversation read; no Workflowy or extra timer. Host summaries, backend activity, Manager readback, glances and optional details retain independent lanes. History reads no live sidebar data; an explicitly open card still reads its local file. Conversation paging is unchanged.,
+    //   comment=The existing poll clock keeps local cards on the sidebar's ten-second cadence including History; no Workflowy or extra timer. History otherwise reads no live sidebar data. Host/activity Manager glances and optional details retain independent lanes; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
       if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
       // Card files are local and must not wait behind a minutes-long inventory or conversation page.
-      if((!state.archive || state.cards.popup) && Date.now()>=state.cards.nextPoll)void loadProgramCards();
+      if(Date.now()>=state.cards.nextPoll)void loadProgramCards();
       if(state.pollBusy)return;state.pollBusy=true;
       try {
         // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).

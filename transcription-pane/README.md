@@ -455,6 +455,11 @@ Refine, Inspect or context target. Before the first sweep the list says the arch
 History hides live program/session stars, 📌 pins, Rename and the per-program/global ★ show-starred controls;
 their write paths are inert there too. Read ›, glances, Copy, folds, filters and Show more remain available.
 Live 📌 pins never place archived copies in Pinned; Pinned-only is hidden in History (a prior selection returns to every session).
+Each program with a local 📇 card can open its current Purpose, Result and Owed read-only (not an archived snapshot),
+using the same pop-over/phone sheet, with no Keep, Clear, Undo, editing or fresh Workflowy heal. Local card metadata
+refreshes on the existing ten-second cadence. A quiet **also live** marks an archived unit seen in this browser's last
+loaded live list, frozen when entering History; it makes no extra live read. An absent mark does not mean trimmed.
+These History controls/cards/markers activate with a desktop and phone page reload only; no pane restart.
 Activate with the Manager's guarded host restart (`program_activity` in health `implemented`),
 `transcription-pane/start.sh restart` (view/pins routes and independent caches), then a desktop
 and phone page reload. Before the host restart, a slow settings-window list supplies idle

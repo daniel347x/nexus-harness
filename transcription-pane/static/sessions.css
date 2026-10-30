@@ -163,6 +163,7 @@ body.phone-programs.sessions-compact-header #sessions-freshness { display:block 
 .sidebar-menu-panel { position:fixed; z-index:50; display:flex; flex-direction:column; width:max-content; min-width:210px; max-width:calc(100vw - 12px); max-height:calc(100dvh - 12px);
   overflow:auto; padding:5px; border:1px solid var(--line-strong); border-radius:8px; background:var(--surface); color:var(--text); box-shadow:0 8px 28px #0008; font:400 var(--side-fs)/1.35 var(--font, sans-serif); }
 .sidebar-menu-panel[hidden] { display:none !important; }
+.sidebar-menu-panel > [hidden], #sessions-favorites[hidden] { display:none !important; }
 .sidebar-menu-panel > [role=menuitem] { position:static; display:flex; align-items:center; flex:none; gap:10px; width:100%; min-height:32px; height:auto; margin:0; padding:6px 10px; border:0; border-radius:4px;
   background:transparent; color:var(--text); opacity:1; font:inherit; text-align:left; white-space:normal; cursor:pointer; }
 .sidebar-menu-panel > [role=menuitem]::after { content:attr(data-menu-label); }
@@ -345,6 +346,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .rollup-badge[data-state=waiting] { color:var(--waiting-text); }
 .program.live > .program-head .program-title::after { content:""; flex:none; align-self:center; width:7px; height:7px; margin-left:6px; border-radius:50%; background:var(--side-live); }
 .program-meta { display:block; color:var(--program-meta); font-size:var(--fs-micro); overflow:hidden; text-overflow:ellipsis; }
+.history-also-live { font-size:.9em; font-weight:400; white-space:nowrap; }
 /* Fixed cells on NEW elements only: the existing name ellipsizes before these shrink. */
 .program-meters { flex:none; display:inline-grid; grid-template-columns:var(--program-meter-count-width) var(--program-meter-duration-width) var(--program-meter-age-width); gap:var(--program-meter-gap); align-self:center; margin-left:var(--program-meter-gap); font:400 var(--program-meter-fs)/1.45 var(--mono); font-variant-numeric:tabular-nums; color:var(--program-meter-text); text-align:right; }
 .program-meter-count,.program-meter-duration { display:flex; justify-content:flex-end; align-items:center; gap:4px; min-width:0; }

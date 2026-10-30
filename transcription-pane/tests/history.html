@@ -35,6 +35,12 @@
       const TITLE='[ap:HISTRY]-001 · ⚡ archived program',SEAT='[ap:HISTRY]-001 ▸ ⚡ quick worker · the archived seat';
       const COND=host(1,{program:'HISTRY',kind:'conductor',conductorN:1,quickProgram:true,title:TITLE},{role:'conductor',displayRole:'conductor'});
       const SEATROW=host(2,{program:'HISTRY',kind:'seat',conductorN:1,conductorId:'cc-'+U(1),quick:true,title:SEAT},{role:'worker',displayRole:'quick-worker'});
+      const OLD=host(3,{program:'OLDONE',kind:'conductor',conductorN:1,quickProgram:true,title:'[ap:OLDONE]-001 · ⚡ not seen live'},{role:'conductor',displayRole:'conductor'});
+      const LIVE_COND={...COND,archived:undefined,sessionRef:'live-1',title:'[ap:HISTRY]-001 · ⚡ live counterpart',lineage:{...COND.lineage,title:'[ap:HISTRY]-001 · ⚡ live counterpart'}};
+      const FREE=host(60,{program:null,kind:'seat',quick:true,title:'freestanding archive Claude'},{role:'worker',displayRole:'quick-worker'});
+      const LIVE_FREE={...FREE,archived:undefined,sessionRef:'live-free',title:'freestanding live Claude',lineage:{...FREE.lineage,title:'freestanding live Claude'}};
+      const FREE_OC=row('opencode:ses_free00000001',{id:'ses_free00000001',program:null,kind:'worker',quick:true,title:'freestanding archive OpenCode',createdAt:now-800,updatedAt:now-700,busy:false});
+      const LIVE_OC={...FREE_OC,archived:undefined,title:'freestanding live OpenCode'};
       const CHILDKEY='opencode:ses_child00000001';
       const CHILD=row(CHILDKEY,{id:'ses_child00000001',busy:false,kind:'helper',program:'HISTRY',parentSeat:'cc-'+U(2),title:'ARCHIVED_HELPER',createdAt:now-800,updatedAt:now-700,
         turnFacts:{status:'complete',firstAt:now-800,lastAt:now-700}});
@@ -50,20 +56,23 @@
       const live={source:'host',uuid:U(50),executionId:'cc-'+U(50),generation:1,sessionRef:'live-50',scopes:[{label:'main',scopeRef:'main-50'}],role:'Manager',displayRole:'manager',
         title:'Manager-Session-196 · LIVE_MANAGER',cwd:'/r',state:'ready',lifecycle:'live',createdAt:now,targetRef:'target-50',capabilities:{nativeInput:true,controls:true,reconnect:true},liveState:{}};
       const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+      const card=()=>({core:'HISTRY',root:'[ap:HISTRY]',title:'History card',group:'needs_you',reason:'fixture',starred:true,mark:'keep',from_workflowy_at:now,
+        purpose:{text:'CARD_PURPOSE'+(fx.cardExtra||''),at:now,by:'Manager'},result:{text:'CARD_RESULT',at:now,by:'Conductor'},owed:{items:['CARD_OWED'],at:now,by:'Conductor'}});
       const env=x=>({schemaVersion:1,backend:'claude',...x}),ocv=x=>({schemaVersion:1,backend:'opencode',...x}),hv=x=>({schemaVersion:1,backend:'history',...x});
       window.fetch=async(url,options={})=>{
         url=String(url);(inPrograms?fx.programRequests:fx.requests).push([url,options.method||'GET']);
         const u=new URL(url,'http://pane.fixture/'),q=Object.fromEntries(u.searchParams);
         if(options.method==='POST')fx.posts.push([u.pathname,options.body]);
-        if(u.pathname==='/api/history/programs')return json(hv({status:'complete',units:[{unit:'program:HISTRY',kind:'program',program:'HISTRY',firstAt:now-1000,lastAt:now-300,sessions:3,
-          sealedAt:now-200,costUsd:null,telemetry:null}],claude:[COND,SEATROW],opencode:[CHILD],hasMore:false,nextBefore:null,total:{units:1,sessions:3},archive:{lastSweepAt:now-100}}));
+        if(u.pathname==='/api/history/programs')return json(hv({status:'complete',units:[{unit:q.before?'program:OLDONE':'program:HISTRY',kind:'program',program:q.before?'OLDONE':'HISTRY',firstAt:now-1000,lastAt:now-300,sessions:q.before?1:3,
+          sealedAt:now-200,costUsd:null,telemetry:null},...(q.before?[]:[{unit:'session:'+FREE.archived.key,kind:'session',sessions:1},{unit:'session:'+FREE_OC.archived.key,kind:'session',sessions:1}])],
+          claude:q.before?[OLD]:[COND,SEATROW,FREE],opencode:q.before?[]:[CHILD,FREE_OC],hasMore:!q.before,nextBefore:q.before?null:'older1',total:{units:4,sessions:6},archive:{lastSweepAt:now-100}}));
         if(u.pathname==='/api/history/sessions'){const all={[fx.keys.seat]:SEATROW,[CHILDKEY]:CHILD,['claude:cc-'+U(1)]:COND},keys=q.keys.split(','),hit=keys.map(k=>all[k]).filter(Boolean);
           return json(hv({status:'complete',claude:hit.filter(r=>!r.id),opencode:hit.filter(r=>r.id),missing:keys.filter(k=>!all[k])}));}
         if(u.pathname==='/api/history/glance')return json(hv({status:'complete',key:q.key,messages:[{role:'assistant',time:now-300,chars:15,text:'ARCHIVED_GLANCE'}],call:null,lastAt:now-300,model:'claude-opus-5-5',partial:false}));
         if(u.pathname==='/api/history/events'){const events=convs[q.key];if(!events)return json(hv({status:'missing',error:'no archived session has this key'}),404);
           return json(hv({source:'history',...refs(q.key),fileEpoch:'h_e1',events,hasMore:false,nextCursor:null,deltaCursor:null,rowsAhead:0,leafRef:null,targetRef:null,indexLimit:null,branches:[],
             traces:[],summaryUpdates:[],subagentActivity:[],diagnostics:[],eventUpdates:[],status:'complete',change:'snapshot',busy:false,runningCalls:[],observedAt:null,sessionInfo:null}));}
-        if(u.pathname==='/api/claude/sessions')return json(env({sessions:[live],hasMore:false,status:'complete',listWindowDays:7}));
+        if(u.pathname==='/api/claude/sessions')return json(env({sessions:[live,LIVE_COND,LIVE_FREE],hasMore:false,status:'complete',listWindowDays:7}));
         if(u.pathname==='/api/claude/events')return json(env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch-live',events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
           source:'host',role:'Manager',executionId:live.executionId,generation:1,targetRef:live.targetRef,liveState:{native_session_state:'idle',primary_turn_open:false}}));
         if(u.pathname==='/api/claude/state')return json(env({targetRef:live.targetRef,executionId:live.executionId,generation:1,uuid:live.uuid,source:'host',role:'Manager',capabilities:live.capabilities,
@@ -71,7 +80,9 @@
         if(u.pathname==='/api/pins')return json({schemaVersion:1,pins:{'program:HISTRY':{pinned_at:1,mark:'keep'},
           ['session:claude:cc-'+U(2)]:{pinned_at:2},'session:opencode:ses_child00000001':{pinned_at:3}}});
         if(u.pathname==='/api/showcase')return json({schemaVersion:1,showcase:{'program:HISTRY':{pinned_at:1}}});
+        if(u.pathname==='/api/program-cards')return json(q.core?{schemaVersion:1,program:card()}:{schemaVersion:1,as_of:now,card_cores:['HISTRY'],groups:[{key:'needs_you',programs:[card()]}]});
         if(u.pathname==='/api/tool-selection')return json(env({epoch:'mail',revision:1,selection:null}));
+        if(u.pathname==='/api/opencode/programs')return json(ocv({status:'complete',error:null,sessions:[LIVE_OC]}));
         if(u.pathname.startsWith('/api/opencode/'))return json(ocv({status:'complete',error:null,sessions:[],active:[],observedAt:Date.now()/1000}));
         return json(env({status:'unavailable',error:'offline fixture: '+u.pathname}),503);
       };`;
@@ -85,8 +96,11 @@
     check('desktop: the view selector has its fourth entry, 📦 History, and a new page starts on Last 7 days',
       [...select.options].map(o=>o.value+':'+o.textContent).join('|')==='week:Last 7 days|month:30 days|all:Everything live|history:📦 History'&&select.value==='week'&&api.setView()==='week');
     check('desktop: nothing reads the archive before History is picked',!reqs().some(u=>u.startsWith('/api/history/')));
+    await api.ocList(); // The optional marker claims only identities actually loaded before entering History.
     await until(()=>api.state.starsAvailable===true,'live stars loaded');
     const staleStar=api.starButton('program:HISTRY',true),stalePin=dd.querySelector('.session-showcase');
+    api.openProgramCards('HISTRY');await until(()=>dd.querySelector('.program-card-keep'),'live card');
+    const staleKeep=dd.querySelector('.program-card-keep'),staleClear=dd.querySelector('.program-card-clear');
     let release;const held=new Promise(resolve=>release=resolve);
     api.state.starQueues.set('program:HISTRY',held);api.state.showcaseQueues.set('program:HISTRY',held);
     api.state.starQueues.set('program:CARDQQ',held);
@@ -96,6 +110,9 @@
       check(label+': History hides live star/pin/rename and show-starred controls, including margin marks',
         !doc.querySelector('.session-star,.session-star-mark,.session-showcase,.session-rename,.program-favorites')&&doc.getElementById('sessions-favorites').hidden&&
         [...doc.querySelectorAll('.program-cards-open')].every(n=>n.hidden));
+      const menu=doc.querySelector('.global-menu .sidebar-menu-toggle');menu.click();
+      check(label+': opening the global menu never exposes live favorite Cards or show-starred controls',
+        !doc.querySelector('body > .sidebar-menu-panel .program-cards-open').checkVisibility()&&!doc.getElementById('sessions-favorites').checkVisibility());menu.click();
       for(const control of stale)control?.click();
       for(const key of ['program:HISTRY','program:UNSTAR','session:claude:cc-00000002-0000-4000-8000-000000000000','session:opencode:ses_child00000001']){
         await api.toggleStar(key);await api.toggleShowcase(key);
@@ -108,6 +125,9 @@
         fx.posts.length===at&&JSON.stringify(api.state.stars)===stars&&JSON.stringify(api.state.showcase)===pins&&!doc.querySelector('.session-rename-input'));
       const copy=doc.querySelector('.session-copy');copy?.click();
       check(label+': Copy stays available without any live write',!!copy&&fx.posts.length===at);
+      const glance=doc.querySelector('.session-glance-chip');glance.closest('.sidebar-overflow').querySelector('.sidebar-menu-toggle').click();glance.click();
+      await until(()=>doc.querySelector('.glance-msg')?.textContent.includes('ARCHIVED_GLANCE'),'archived glance');
+      check(label+': remaining glance menu action reads the archive and writes nothing',fx.posts.length===at&&!!doc.querySelector('.glance-msg'));
       const filter=doc.getElementById('sessions-role'),option=filter.querySelector('option[value="showcase"]');
       filter.value='showcase';api.inventory(true);
       check(label+': History ignores live pins with no Pinned section/stubs or Pinned-only behaviour',option.hidden&&option.disabled&&filter.value==='all'&&
@@ -119,6 +139,7 @@
     check('desktop: live star/pin/card actions still queued at the source switch never dispatch a POST in History',fx.posts.length===0&&!api.state.starQueues.size&&!api.state.showcaseQueues.size);
     await until(()=>$('sessions-list').textContent.includes('archived program'),'History list');
     fx.deskDrawMs=Math.round(performance.now()-startedAt);
+    check('desktop: a live card popup is dismissed when entering History',!dd.querySelector('#program-cards-overlay'));
     check('desktop: picking 📦 History reads page 1 and draws the archived program through the existing tree',reqs().filter(u=>u.startsWith('/api/history/programs')).length===1&&
       !$('sessions-list').textContent.includes('LIVE_MANAGER')&&/📦 History/.test($('sessions-freshness').textContent));
     const liveAt=fx.requests.length;await sleep(2200);
@@ -129,7 +150,32 @@
     openProgram(dd);
     let seatOpen;await until(()=>seatOpen=[...dd.querySelectorAll('#sessions-list .session-item .session-open')].find(b=>b.textContent.includes('the archived seat')),'archived seat row');
     check('desktop: the archived seat is drawn under its program',!!seatOpen);
-    await readonly(api,dd,'desktop',[staleStar,stalePin]);
+    await readonly(api,dd,'desktop',[staleStar,stalePin,staleKeep,staleClear]);
+    const bonuses=async(api,doc,label,requests)=>{
+      const core=()=>[...doc.querySelectorAll('.program')].find(n=>n.querySelector('.program-meta')?.textContent.includes('[ap:HISTRY]'));
+      check(label+': archived unit also seen in the last live list has a small inert qualified marker',core().querySelector('.history-also-live')?.textContent===' · also live'&&
+        /last loaded live list/.test(core().querySelector('.history-also-live').title)&&!core().querySelector('.history-also-live').hasAttribute('role'));
+      const free=word=>[...doc.querySelectorAll('.session-item')].find(n=>n.textContent.includes('freestanding archive '+word));
+      check(label+': also-live markers cover freestanding Claude and OpenCode units without a hidden-pin null label',
+        ['Claude','OpenCode'].every(word=>free(word)?.querySelector('.history-also-live')&&!free(word).textContent.includes('null')));
+      await until(()=>core()?.querySelector('.program-card-open'),'History card button');
+      const cardAt=requests.length,posts=fx.posts.length;core().querySelector('.program-card-open').click();
+      await until(()=>doc.querySelector('.program-card')?.textContent.includes('CARD_OWED'),'read-only card');
+      check(label+': same card reader shows current Purpose Result Owed read-only, without any live star actions',
+        doc.querySelector('.program-cards-title').textContent.includes('read-only')&&doc.querySelector('.program-card-status').textContent==='Current card · not an archived snapshot'&&
+        ['CARD_PURPOSE','CARD_RESULT','CARD_OWED'].every(s=>doc.querySelector('.program-card').textContent.includes(s))&&
+        !doc.querySelector('.program-card-keep,.program-card-clear,.program-cards-clear-all,#program-card-undo')&&!doc.querySelector('#program-cards-overlay input,#program-cards-overlay textarea')&&
+        requests.slice(cardAt).some(([u])=>u==='/api/program-cards?core=HISTRY')&&!requests.slice(cardAt).some(([u])=>u.includes('fresh=1'))&&fx.posts.length===posts);
+      fx.cardExtra=' · refreshed locally';await api.loadProgramCards();
+      await until(()=>doc.querySelector('.program-card')?.textContent.includes('refreshed locally'),'local card refresh');
+      check(label+': History card follows the same local-only refresh without live writes',fx.posts.length===posts&&!requests.slice(cardAt).some(([u])=>u.includes('fresh=1')));
+      doc.querySelector('.program-cards-close').click();fx.cardExtra='';
+      const more=[...doc.querySelectorAll('.group-foot button')].find(n=>n.textContent.includes('History'));more.click();
+      await until(()=>doc.getElementById('sessions-list').textContent.includes('not seen live'),'older unit');
+      const old=[...doc.querySelectorAll('.program')].find(n=>n.textContent.includes('not seen live'));
+      check(label+': Show more reads older units; an unseen unit has no also-live or invented trimmed marker',!!old&&!old.querySelector('.history-also-live')&&!old.textContent.includes('trimmed')&&requests.some(([u])=>u.includes('/api/history/programs?before=older1')));
+    };
+    await bonuses(api,dd,'desktop',fx.requests);
     seatOpen.closest('.session-item').querySelector('.session-conversation').click();
     await until(()=>$('history-events').textContent.includes('ARCHIVED_ANSWER'),'archived conversation');
     const bar=$('history-events').querySelector('.tool-bar');
@@ -150,6 +196,13 @@
       !$('sessions-list').textContent.includes('archived program')&&$('history-events').textContent.includes('ARCHIVED_HELPER_ANSWER'));
     check('desktop: returning live restores the live star/pin/rename and show-starred controls',!$('sessions-favorites').hidden&&!!dd.querySelector('.session-star,.session-showcase')&&!!dd.querySelector('.session-rename'));
     check('desktop: Pinned-only is available again in the live list',!$('sessions-role').querySelector('option[value="showcase"]').disabled);
+    await until(()=>api.state.inventory.some(r=>r.title?.includes('LIVE_MANAGER')),'restored live inventory');
+    const liveRow=api.state.inventory.find(r=>r.title?.includes('LIVE_MANAGER')),liveOpen=[...dd.querySelectorAll('.session-item .session-open')].find(n=>n.textContent.includes('LIVE_MANAGER'));
+    api.startRename(liveRow,liveOpen);const rename=dd.querySelector('.session-rename-input');rename.value='Must not rename live work';
+    await api.setView('history');rename.dispatchEvent(new dw.Event('blur'));
+    await until(()=>!dd.querySelector('.session-rename-input'),'deferred list replacement after rename blur');
+    check('desktop: a rename input opened live cannot save on blur after switching to History',fx.posts.length===0&&!api.state.renaming);
+    await api.setView('week');
     // ---------------------------------------------------------------- phone: Programs' Read › opens it read-only in Chat
     const phone=document.getElementById('phone');
     phone.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,quotaHalt,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
@@ -162,12 +215,15 @@
     m('view-programs').click();
     let pd;await until(()=>(pd=programs.contentDocument)&&pd.getElementById('sessions-list').textContent.includes('LIVE_MANAGER'),'phone Programs list');
     check('phone: the Programs selector has the same fourth entry',[...pd.getElementById('sessions-view').options].map(o=>o.value).join(',')==='week,month,all,history');
+    await fx.programs.ocList();
     const pStart=performance.now(),psel=pd.getElementById('sessions-view');psel.value='history';psel.dispatchEvent(new programs.contentWindow.Event('change'));
     await until(()=>pd.getElementById('sessions-list').textContent.includes('archived program'),'phone History list');
     fx.phoneDrawMs=Math.round(performance.now()-pStart);
     openProgram(pd);
     let row;await until(()=>row=[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('the archived seat')),'phone archived seat row');
     await readonly(fx.programs,pd,'phone Programs');
+    await bonuses(fx.programs,pd,'phone Programs',fx.programRequests);
+    row=[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('the archived seat'));
     row.querySelector('.sidebar-menu-toggle').click();const chip=pd.querySelector('body > .sidebar-menu-panel > .session-read');
     check('phone: an archived row carries Read › in its menu',chip?.dataset.menuLabel==='Read ›'&&chip.getAttribute('role')==='menuitem');
     const at=fx.requests.length;chip.click();
