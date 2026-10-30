@@ -84,7 +84,7 @@ const phoneManager = (() => {
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
   const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(), bootDraft:null,
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
-    refineAbort:null, follow:true, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
+    refineAbort:null, follow:true, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0, stripUsageNext:0,
@@ -1410,7 +1410,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phonePage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Scrolling past either end of what is loaded reads the next batch that way, so no stretch of a long conversation is out of reach (the desktop's loadOlder/loadNewer on the phone; edgePage is the trigger). Up: the rows just above the oldest one on screen, by position (fromSeq, stepping on until they meet it), placed above with the reading position anchored; the live tail then keeps them (chat.keep) until Dan follows the newest again. Down, after ⤒ First or a turn opened from View: the rows after the newest loaded, by position; past the conversation's last row the view becomes the live tail (that page's delta cursor), everything loaded kept. One read at a time, serialized with the poll's; rows it loads count as seen; a failed read says so and the next scroll retries.,
+  //   comment=Scrolling past either end of what is loaded reads the next batch that way, so no stretch of a long conversation is out of reach (the desktop's loadOlder/loadNewer on the phone; edgePage is the trigger). Up: the rows just above the oldest one on screen, by position (fromSeq, stepping on until they meet it), read at once but placed above only when Dan's own scroll is still (scrollStill: mid-drag or mid-fling iOS owns the position and the anchoring write was lost, throwing him up the conversation), with the reading position anchored; the live tail then keeps them (chat.keep) until Dan follows the newest again. Down, after ⤒ First or a turn opened from View: the rows after the newest loaded, by position; past the conversation's last row the view becomes the live tail (that page's delta cursor), everything loaded kept. One read at a time, serialized with the poll's; rows it loads count as seen; a failed read says so and the next scroll retries.,
   // ]
   async function phonePage(direction) {
     const chat=shown();
@@ -1447,6 +1447,7 @@ const phoneManager = (() => {
   const PAGE_ROWS=100;  // the readers' page bound
   // The batch just above the oldest row on screen, read whole before any of it is shown (a page can stop short of its
   // bound), so the window never has a gap; a batch of rows that show nothing (tool results) reads on to the next one.
+  // It is placed when the conversation is still (scrollStill), so the anchoring write is never made mid-fling.
   async function pageEarlier(chat) {
     for (let batch=0; batch<20 && chat.top > 0; batch++) {
       const end=chat.top, from=Math.max(0,end-PAGE_ROWS), events=[];
@@ -1458,6 +1459,7 @@ const phoneManager = (() => {
         events.push(...rows); at=rows.at(-1).seq+1;
       }
       if (at < end) throw new Error('the rows above did not come back whole');  // the history changed under it: no gap, never spin
+      if (!await scrollStill(chat)) return 0;  // placed once Dan's own scroll is still (scrollStill)
       const anchor=readingAnchor();
       if (!chat.start) chat.keep=from;  // the live tail keeps them while Dan reads up here
       chat.top=from;
@@ -1491,10 +1493,28 @@ const phoneManager = (() => {
     for (const node of $('messages').children) { const r=node.getBoundingClientRect(); if (r.bottom > top) return {node,y:r.top-top}; }
     return null;
   }
+  // Writes only when the row actually moved: on iOS even a same-place write is computed from the page's late copy of the
+  // position, so mid-scroll it would pull the view back.
   function keepAnchor(anchor) {
     if (!anchor?.node.isConnected) return;
     const box=$('conversation');  // whole pixels: WebKit drops a scroll position's fraction
-    box.scrollTop=Math.round(box.scrollTop+anchor.node.getBoundingClientRect().top-box.getBoundingClientRect().top-anchor.y);
+    const to=Math.round(box.scrollTop+anchor.node.getBoundingClientRect().top-box.getBoundingClientRect().top-anchor.y);
+    if (Math.abs(to-box.scrollTop) >= 1) box.scrollTop=to;
+  }
+  // While Dan's own scroll is moving (a finger dragging, a fling gliding on, the wheel), iOS WebKit owns the scroll position
+  // and the page only sees it late: a write then is lost or lands off, and with rows just placed above it threw him up the
+  // conversation, and edgePage, still near the top, read batch after batch (Manager-Session-237). Resolves true once nothing
+  // has moved the conversation for STILL_MS (a resting finger counts as still); false if another conversation took the screen.
+  const STILL_MS=150;
+  function scrollStill(chat) {
+    return new Promise(resolve=>{
+      const check=()=>{
+        if (shown() !== chat) return resolve(false);
+        const wait=STILL_MS-(performance.now()-state.scrollMoved);
+        if (wait <= 0) resolve(true); else setTimeout(check,Math.max(16,wait));
+      };
+      check();
+    });
   }
   // Only Dan's own scrolling pages (a touch, the wheel, keys, the thumb strip), never the page's own scroll writes;
   // a touch pushing against an end pages even where no scroll event comes.
@@ -1608,7 +1628,8 @@ const phoneManager = (() => {
         !(chat.lo === null && !data.hasMore && data.status === 'complete');
       // The opening page is read once; an index still being built is read again on the next poll.
       chat.loaded=!chat.start || chat.rows.size > 0 || data.status !== 'indexing';
-      if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight; else { scroll.scrollTop=top; keepAnchor(anchor); }
+      if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight;
+      else { if (scroll.scrollTop !== top) scroll.scrollTop=top; keepAnchor(anchor); }  // no write mid-fling unless something moved
       const arrived=trackRows(touched,fromTail && !state.follow);
       offerLatest(chat);
       if (arrived && $('latest').dataset.unseen) opcSeenLatest.pulseBadge($('latest'));
@@ -4243,14 +4264,17 @@ const phoneManager = (() => {
       catch (e) { notice('Dictionary not saved: '+e.message,true,'setup-status'); }
     });
     $('import').addEventListener('change',importSettings);
-    // Scrolling near either end of what is loaded reads the next batch that way (phonePage), on Dan's own scrolling only.
-    const conversation=$('conversation'), intent=()=>{ state.scrollIntent=performance.now(); };
+    // Scrolling near either end of what is loaded reads the next batch that way (phonePage), on Dan's own scrolling only;
+    // the batch above is placed once the conversation is still (scrollMoved: any scroll, a moving finger, the wheel).
+    const conversation=$('conversation'), intent=()=>{ state.scrollIntent=performance.now(); }, moved=()=>{ state.scrollMoved=performance.now(); };
     for (const kind of ['touchstart','touchend','wheel','pointerdown']) conversation.addEventListener(kind,intent,{passive:true});
+    conversation.addEventListener('wheel',moved,{passive:true});
     conversation.addEventListener('keydown',event=>{ if (['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(event.key)) intent(); });
-    conversation.addEventListener('touchmove',()=>{ intent(); edgePage(); },{passive:true});
+    conversation.addEventListener('touchmove',()=>{ intent(); moved(); edgePage(); },{passive:true});
     // A scroll event at exactly the place the thumb strip left the conversation is the strip's own, already judged at
     // once (stripScroll); the first scroll anywhere else judges following again.
     conversation.addEventListener('scroll',()=>{
+      moved();
       if (state.stripConvAt === null || conversation.scrollTop !== state.stripConvAt) { state.stripConvAt=null; followCheck(); }
       edgePage();
     },{passive:true});

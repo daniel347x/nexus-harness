@@ -21,7 +21,7 @@ from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
-          'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-thinking', 'phone-glare', 'opencode-conversations',
+          'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-thinking', 'phone-glare', 'opencode-conversations',
           'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
           'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
@@ -31,7 +31,8 @@ CDP_SUITES = ('phone-caret', 'desktop-toast')
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs'}
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
-DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max')
+DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
+                 'phone-paging-fling')
 
 
 def nexus_md_root():

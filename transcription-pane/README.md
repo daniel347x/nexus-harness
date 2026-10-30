@@ -2930,7 +2930,11 @@ newest window. **Scrolling past either end of what is loaded reads the next batc
 on the desktop, so no stretch of a long conversation is out of reach (`phonePage` in `m.js`; the
 readers already page by position, so the server is unchanged). Near the top: the 100 rows just
 above the oldest one on screen, by position (`fromSeq`, stepping on when a byte-bounded page stops
-short), placed above without moving what you are reading, on back to the very first message. Near
+short), read at once and placed above without moving what you are reading, on back to the very first
+message. They are placed the moment your own scroll is still (`scrollStill`: nothing moved it for
+150 ms, a resting finger included): while a finger drags or a fling glides on, iOS owns the scroll
+position and the page sees it late, so the anchoring write made then was lost and threw the view up
+the conversation, batch after batch. Near
 the bottom of ⤒ First's window (or of a turn opened from View): the rows after the newest loaded;
 at the conversation's last row the view becomes the live tail again (⤒ First released, new rows
 arriving below). Only your own scrolling pages (a touch, the wheel, keys, the thumb strip), never
@@ -3464,7 +3468,14 @@ the cold tail; a scroll the page made itself reading nothing; a touch near the t
 read kept in place; pushing on to the very first message with every row on screen and nothing read past it; a live row
 arriving meanwhile (earlier pages kept, the badge new); ↓ Latest letting them go and scrolling up reading them again; a
 byte-bounded page stepping on without a gap; ⤒ First paging down through the middle to the end and joining the live tail
-(its delta read next); and a turn opened from View paging both ways. `phone-caret.html` taps the actual `/m` text box for
+(its delta read next); and a turn opened from View paging both ways. `phone-paging-fling` (a device suite) loads the actual
+`/m` page at 428×751 with scroll anchoring off against a 1,500-row positional reader whose earlier page lands mid-fling, and
+checks at every frame that the row being read moves only by the fling itself, that the batch then appears above, and that one
+fling reads one batch, never cascading toward the start: under a momentum that carries on from the page's writes (Chrome's
+way), one that keeps its own position (iOS's UI process; a mid-fling write is lost), slow flicks with pauses, the paging notice,
+trusted wheel events and, in Chrome, a real touch fling (`run_phone_device_browser.cjs` answers `wheelAt` / `gestureAt`).
+Desktop engines have no iOS momentum: the modelled flings are evidence for the mechanism, not iPhone acceptance.
+`?app=` loads another `m.js` for a before/after comparison. `phone-caret.html` taps the actual `/m` text box for
 real at the end of a long draft scrolled to its end: the caret lands in the last paragraph, and nothing under the finger
 ever changes (iOS places the caret after the focus event, possibly later still; Chrome resolves the click earlier and cannot
 show the jump itself, so these are the decisive checks): the text column's width, the text's height and scroll and the box's

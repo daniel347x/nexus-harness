@@ -1,0 +1,250 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>iPhone: earlier messages load above while Dan is still scrolling, and the line he is reading never moves — actual /m page, flings, scroll anchoring off</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page at the emulated device"></iframe><pre id="results">running…</pre>
+<script>
+// Dan (Manager-Session-237, iPhone, Chrome on iOS) reads up a long conversation; the moment the earlier batch loaded, his
+// whole view jumped up toward the conversation's first message and he lost his place. iOS WebKit has no scroll anchoring on
+// the conversation, and while a finger drags or a fling glides on, the scroll position belongs to iOS's UI process: the page
+// sees it late, and WebKit's request path never stops a user's momentum (ScrollingTreeScrollingNode::handleScrollPositionRequest
+// stops only programmatic animations). A desktop engine has no such momentum, so the flings are modelled here at the page
+// boundary, never claimed as iPhone evidence:
+//   'follows' — a momentum that carries on from wherever the page put the scroller (as Chrome's own fling does);
+//   'owns'    — a momentum that keeps its own position and writes it every frame, so a scroll write the page makes mid-fling
+//               is lost (the iOS reading: the UI process's position wins over the page's late one);
+//   trusted wheel events and (Chrome) a real touch fling, when the driver offers them (window.nativeWheelDriver /
+//   window.nativeGestureDriver).
+// The actual m.html/m.js/m.css load with inert IO against a positional reader of a 1,500-row conversation (100-row pages, the
+// earlier page answered after fixture.delay ms so it lands mid-fling), at Dan's 428×751 page, scroll anchoring OFF everywhere
+// (?anchoring=1 or the one 'anchoring on' scenario leaves Chrome's on). Each scenario records the row Dan was reading, on the
+// screen, at every momentum frame: it may move only by the fling's own step. Also: the batch must actually land mid-fling (no
+// vacuous green), it must then appear above with the reading row unmoved, and one fling must read one batch, never cascade to
+// the conversation's start. ?app=PATH loads another m.js (a before/after comparison).
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),info={};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what,n=400)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw new Error(what+' did not settle');};
+  const Q=new URLSearchParams(location.search),HELD_PX=2,TOTAL=1500,PAGE=100;
+  try {
+    const want={width:428,height:751};
+    if(innerWidth!==want.width||innerHeight!==want.height){
+      window.deviceRequest={...want,mobile:true,token:'fling'};
+      for(let i=0;i<80&&window.deviceApplied!=='fling';i++)await sleep(50);
+      await sleep(200);
+    }
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const files=await Promise.all(['m.html','m.css','diff-view.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
+      'refine-defaults.js','refine-core.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','quota-halt.js',
+      'manager-order.js','status-toast.js',Q.get('app')||'m.js'].map(read));
+    const [html,css,diffCss,glareCss,toastCss,...scripts]=files,app=scripts.at(-1);
+    record('the fixture loaded the actual m.html, m.css and '+(Q.get('app')||'m.js')+' at '+innerWidth+'×'+innerHeight,
+      app.length>1000&&html.includes('id="m-conversation"')&&innerWidth===want.width&&innerHeight===want.height);
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const uuid='44444444-4444-4444-8444-444444444444';
+    const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
+      scopes:[{label:'main',scopeRef:'main-'+uuid}],title:'Manager-Session-237',createdAt:'2026-10-30T10:00:00Z',lifecycle:'live',
+      capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    // A tool-heavy Manager conversation: per ten rows Dan's message, the Manager's prose, three tool calls (compact bars) with
+    // their results (rows that show nothing) and a final reply.
+    const words='the conductor landed the unit and the phone page keeps the line Dan reads where it is while earlier messages load above it'.split(' ');
+    const para=(seed,n)=>{const w=[];for(let i=0;i<n;i++)w.push(words[(seed*7+i*13)%words.length]);const s=w.join(' ');return s[0].toUpperCase()+s.slice(1)+'.';};
+    const call=n=>({block:1,id:'id-'+n,name:'Bash',callRef:'call-'+n,inputBytes:120,outputBytes:900,status:'stored',previewData:null});
+    const rowAt=n=>{const k=n%10;
+      return k===0?{kind:'user',text:'ROW '+n+' from Dan. '+para(n,36)}:
+        k===3||k===5||k===8?{kind:'user',text:''}:
+        k===2||k===4||k===7?{kind:'assistant',text:'',calls:[call(n)]}:
+        k===6?{kind:'assistant',text:'ROW '+n+' from the Manager. '+para(n,70)+'\n\n'+para(n+1,40)}:
+        {kind:'assistant',text:'ROW '+n+' from the Manager. '+para(n,28)};};
+    const event=n=>({seq:n,uuid:'event-'+n,recordRef:'record-'+n,scope:'main',calls:[],partial:false,time:1761800000+n,...rowAt(n)});
+    const fixture=window.fling={errors:[],requests:[],answered:[],delay:120,api:null};
+    const mock=`
+      const fixture=parent.fling;
+      addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      const vv=new EventTarget();vv.offsetTop=0;vv.offsetLeft=0;vv.width=innerWidth;vv.height=innerHeight;vv.scale=1;
+      Object.defineProperty(vv,'pageTop',{get:()=>vv.offsetTop});
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      const identity=()=>({targetRef:'target-${uuid}',executionId:'cc-${uuid}',generation:1,uuid:'${uuid}',source:'host',role:'Manager'});
+      window.fetch=async(url,options={})=>{
+        url=String(url);fixture.requests.push(url);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);
+        let data;
+        if(u.pathname==='/api/claude/sessions')data=env({sessions:[${JSON.stringify(manager)}],hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/claude/events'){
+          // No position: the newest page. fromSeq: 100 rows from that row, answered late (it lands mid-fling). A cursor: on from it.
+          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):${TOTAL-PAGE};
+          if(q.fromSeq!==undefined){await new Promise(r=>setTimeout(r,fixture.delay));fixture.answered.push({fromSeq:at,t:performance.now()});}
+          const end=Math.min(${TOTAL},at+${PAGE}),events=Array.from({length:Math.max(0,end-at)},(_,i)=>fixture.event(at+i)),more=end<${TOTAL};
+          data=env({...identity(),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch',events,eventUpdates:[],status:'complete',
+            hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end});
+        }else if(u.pathname==='/api/claude/state'){
+          data=env({...identity(),capabilities:${JSON.stringify(manager.capabilities)},lifecycle:'live',
+            liveState:{native_session_state:'idle',primary_turn_open:false,settings_mismatch:false,settings_unverified:false,
+              controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
+        }else if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        else if(u.pathname==='/api/claude/receipt')data=env({...identity(),receipt:null});
+        else if(u.pathname==='/api/claude/control-receipt')data=env({...identity(),controlReceipt:null});
+        else throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };
+    `;
+    fixture.event=event;
+    const frame=document.getElementById('phone');
+    let w,d,api,conv,el;
+    const chat=()=>api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
+    const pages=()=>fixture.requests.filter(u=>u.startsWith('/api/claude/events')&&u.includes('fromSeq')).length;
+    // One fresh page per scenario, the conversation loaded and following its newest message.
+    async function boot(anchoring){
+      fixture.api=null;fixture.requests.length=0;fixture.answered.length=0;
+      const extraCss=anchoring||Q.get('anchoring')==='1'?'':'*,*::before,*::after{overflow-anchor:none !important}';
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>[css,diffCss,glareCss,toastCss,extraCss].map(x=>'<style>'+x+'</style>').join('')+'</head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      await new Promise(r=>frame.onload=r);
+      await until(()=>fixture.api,'the actual page start');
+      w=frame.contentWindow;d=w.document;api=fixture.api;el=id=>d.getElementById('m-'+id);conv=el('conversation');
+      await until(()=>el('managers').children.length===1,'Managers');
+      el('managers').children[0].click();
+      await until(()=>settled()&&el('messages').children.length>0&&api.state.follow,'cold tail');
+      await sleep(150);
+    }
+    // The row Dan is reading (the first whose bottom is below the conversation's top) and where it sits on the screen.
+    const readingRow=()=>{const top=conv.getBoundingClientRect().top;return [...el('messages').children].find(n=>n.getBoundingClientRect().bottom>top+1);};
+    const screenY=node=>node.getBoundingClientRect().top;
+    const label=node=>(node?.querySelector('.m-prose')?.textContent||node?.textContent||'').slice(0,14);
+    // Dan's touch: the finger down, a short drag up the conversation (scrolling toward earlier messages), the finger lifting.
+    async function drag(px,steps=6){
+      conv.dispatchEvent(new w.Event('touchstart'));
+      for(let i=0;i<steps;i++){conv.scrollTop-=px/steps;conv.dispatchEvent(new w.Event('touchmove'));await sleep(16);}
+      conv.dispatchEvent(new w.Event('touchend'));
+    }
+    // A fling toward earlier messages, frame by frame; returns the reading row's unexplained movement at each frame.
+    // model 'follows': each frame moves on from wherever the scroller is. 'owns': the momentum keeps its own position and
+    // writes it (a write the page made since is lost). The momentum ends at the top (iOS bounces there) or when it slows.
+    async function momentum(model,v0,decay=.95){
+      const row=readingRow(),trace=[];let v=v0,own=conv.scrollTop,y=screenY(row),frames=0;
+      const t0=performance.now();
+      while(v>.5){
+        await sleep(16);frames++;
+        const before=screenY(row),at=conv.scrollTop,was=own;
+        if(model==='owns'){own=Math.max(0,own-v);conv.scrollTop=own;}else conv.scrollTop=at-v;
+        const after=screenY(row),step=model==='owns'?was-own:at-conv.scrollTop;
+        // Between frames only the page can move the row (it must not); across a frame the row moves by the fling's step.
+        trace.push({t:Math.round(performance.now()-t0),scrollTop:Math.round(conv.scrollTop),own:Math.round(own),
+          pageMoved:Math.round(before-y),unexplained:Math.round((after-before)-step),top:chat().top});
+        y=after;v*=decay;
+        if(model==='owns'?own<=0:conv.scrollTop<=0)break;  // the top: iOS bounces and the momentum ends
+      }
+      return {row,trace,ended:performance.now(),frames};
+    }
+    const worst=trace=>trace.reduce((m,x)=>Math.max(m,Math.abs(x.unexplained),Math.abs(x.pageMoved)),0);
+
+    // ---- one scenario: from a reading position just below the edge, a fling up; the earlier page lands mid-fling
+    async function flingScenario(name,model,{anchoring=false,start=900,v0=34,delay=120}={}){
+      await boot(anchoring);fixture.delay=delay;
+      await drag(conv.scrollTop-start,8);await until(settled,name+': settle after the drag');await sleep(300);
+      const top0=chat().top,pages0=pages();
+      const row=readingRow(),name0=label(row);
+      // the finger flicks: a short fast drag (intent), then the momentum carries on alone
+      conv.dispatchEvent(new w.Event('touchstart'));conv.scrollTop-=40;conv.dispatchEvent(new w.Event('touchmove'));await sleep(16);
+      conv.dispatchEvent(new w.Event('touchend'));
+      const run=await momentum(model,v0);
+      const landed=fixture.answered.filter(a=>a.t<run.ended).length;
+      await until(settled,name+': settle after the fling');await sleep(400);await until(settled,name+': settle');
+      const reading=readingRow(),tail=run.trace.slice(-3);
+      const result={model,anchoring,frames:run.frames,landedMidFling:landed,pages:pages()-pages0,top0,top:chat().top,
+        worstPx:worst(run.trace),firstBad:run.trace.find(x=>Math.abs(x.unexplained)>HELD_PX||Math.abs(x.pageMoved)>HELD_PX)||null,
+        readingBefore:name0,readingAfter:label(reading),rowStillAt:Math.round(screenY(run.row)-conv.getBoundingClientRect().top),tail};
+      info[name]=result;
+      return result;
+    }
+
+    // 1. A fling that carries on from wherever the page put the scroller (Chrome's own way).
+    let r=await flingScenario('follows','follows');
+    record('follows: the earlier page really landed while the fling was still gliding ('+r.landedMidFling+' answer(s) mid-fling, '+r.frames+' frames)',r.landedMidFling>=1);
+    record('follows: the row Dan was reading never moved except by the fling itself (worst '+r.worstPx+' px'+(r.firstBad?', first at '+JSON.stringify(r.firstBad):'')+')',r.worstPx<=HELD_PX);
+    record('follows: the batch appeared above (top '+r.top0+' → '+r.top+') and one fling read one batch, no cascade to the start ('+r.pages+' read(s))',r.top===r.top0-PAGE&&r.pages===1);
+
+    // 2. A momentum that keeps its own position (the iOS reading): a scroll write the page makes mid-fling is lost.
+    r=await flingScenario('owns','owns');
+    record('owns: the earlier page really landed while the fling was still gliding ('+r.landedMidFling+' answer(s) mid-fling, '+r.frames+' frames)',r.landedMidFling>=1);
+    record('owns: the row Dan was reading never moved except by the fling itself (worst '+r.worstPx+' px'+(r.firstBad?', first at '+JSON.stringify(r.firstBad):'')+')',r.worstPx<=HELD_PX);
+    record('owns: the batch appeared above (top '+r.top0+' → '+r.top+') and one fling read one batch, no cascade to the start ('+r.pages+' read(s))',r.top===r.top0-PAGE&&r.pages===1);
+
+    // 3. The same with Chrome's scroll anchoring on: no double correction.
+    r=await flingScenario('anchoring on','follows',{anchoring:true});
+    record('anchoring on: the row never moved except by the fling (worst '+r.worstPx+' px), one batch above ('+r.top0+' → '+r.top+', '+r.pages+' read(s))',
+      r.landedMidFling>=1&&r.worstPx<=HELD_PX&&r.top===r.top0-PAGE&&r.pages===1);
+
+    // 4. Reading slowly upward: small flicks (either momentum) with pauses to read, into the batch; the line never jumps.
+    await boot(false);fixture.delay=120;
+    {
+      await drag(conv.scrollTop-900,8);await until(settled,'slow: settle');await sleep(300);
+      const top0=chat().top,moved=[];let worstPx=0,after=0;
+      for(let i=0;i<60&&after<6;i++){
+        conv.dispatchEvent(new w.Event('touchstart'));conv.scrollTop-=20;conv.dispatchEvent(new w.Event('touchmove'));await sleep(16);conv.dispatchEvent(new w.Event('touchend'));
+        const run=await momentum(i%2?'owns':'follows',16,.9);worstPx=Math.max(worstPx,worst(run.trace));moved.push(...run.trace.filter(x=>x.unexplained||x.pageMoved));
+        await sleep(i%3===0?60:350);
+        if(chat().top<top0)after++;
+      }
+      await until(settled,'slow reading settle');
+      info.slow={top0,top:chat().top,worstPx,moved:moved.slice(0,4)};
+      record('slow reading: small flicks with pauses read the batch above ('+top0+' → '+chat().top+'), never cascading, and the line never jumped (worst '+worstPx+' px)',
+        chat().top<=top0-PAGE&&chat().top>=top0-2*PAGE&&worstPx<=HELD_PX);
+    }
+
+    // 5. The paging notice ("Loading earlier messages…") must not move the conversation on the screen either.
+    await boot(false);fixture.delay=400;
+    {
+      await drag(conv.scrollTop-700,6);await until(settled,'notice: settle');await sleep(300);
+      const row=readingRow(),y0=screenY(row),box0=conv.getBoundingClientRect().top;
+      conv.dispatchEvent(new w.Event('touchstart'));conv.scrollTop=300;conv.dispatchEvent(new w.Event('scroll'));conv.dispatchEvent(new w.Event('touchend'));
+      await until(()=>/Loading earlier/.test(el('read-status').textContent),'notice shown',80);
+      const during=screenY(row)-(y0+400),boxDuring=conv.getBoundingClientRect().top-box0;
+      await until(settled,'notice: page');await sleep(300);
+      const after=screenY(row)-(y0+400),boxAfter=conv.getBoundingClientRect().top-box0;
+      info.notice={during:Math.round(during),boxDuring:Math.round(boxDuring),after:Math.round(after),boxAfter:Math.round(boxAfter)};
+      record('the paging notice moves nothing on the screen: the row stays put while it shows ('+Math.round(during)+' px) and after the batch lands ('+Math.round(after)+' px)',
+        Math.abs(during)<=HELD_PX&&Math.abs(after)<=HELD_PX);
+    }
+
+    // 6. Trusted wheel events from the driver (both engines' own wheel scrolling), the batch landing mid-burst.
+    if(window.nativeWheelDriver){
+      await boot(false);fixture.delay=120;
+      await drag(conv.scrollTop-900,8);await until(settled,'wheel: settle');await sleep(300);
+      const row=readingRow(),r0=conv.getBoundingClientRect(),top0=chat().top,pages0=pages(),samples=[];let y=screenY(row),jump=0;
+      window.wheelAt={x:Math.round(r0.left+r0.width/2),y:Math.round(r0.top+r0.height/2),deltaY:-50,count:40,interval:16};window.wheeled=false;
+      const t0=performance.now();
+      while(!window.wheeled&&performance.now()-t0<8000){await sleep(8);const now=screenY(row);samples.push(Math.round(now-y));jump=Math.max(jump,Math.abs(now-y));y=now;}
+      const ended=performance.now();await sleep(600);await until(settled,'wheel: settle after');
+      const landed=fixture.answered.filter(a=>a.t<ended).length;
+      info.wheel={jumpPx:Math.round(jump),landed,top0,top:chat().top,pages:pages()-pages0,samples:samples.filter(Boolean).slice(0,40)};
+      record('trusted wheel: the batch landed mid-burst ('+landed+'), the reading row moved only by wheel steps (largest '+Math.round(jump)+' px per sample), one batch above ('+top0+' → '+chat().top+')',
+        landed>=1&&jump<=300&&chat().top===top0-PAGE&&pages()-pages0===1);
+    }
+    // 7. A real touch fling (Chrome's compositor momentum through CDP), the batch landing mid-fling.
+    if(window.nativeGestureDriver){
+      await boot(false);fixture.delay=100;
+      await drag(conv.scrollTop-760,8);await until(settled,'gesture: settle');await sleep(300);
+      const row=readingRow(),r0=conv.getBoundingClientRect(),top0=chat().top,pages0=pages(),samples=[];let y=screenY(row),jump=0;
+      window.gestureAt={x:Math.round(r0.left+r0.width/2),y:Math.round(r0.top+r0.height*0.25),yDistance:300,steps:12,interval:8};window.gestured=false;
+      const t0=performance.now();let still=0,last=conv.scrollTop,lastMove=t0;
+      while(performance.now()-t0<6000){await sleep(8);const now=screenY(row);samples.push(Math.round(now-y));jump=Math.max(jump,Math.abs(now-y));y=now;
+        if(conv.scrollTop!==last)lastMove=performance.now();
+        if(window.gestured){still=conv.scrollTop===last?still+1:0;if(still>40)break;}
+        last=conv.scrollTop;}
+      await sleep(400);await until(settled,'gesture: settle after');
+      const landed=fixture.answered.filter(a=>a.t<lastMove).length,moved=samples.filter(Boolean);
+      info.gesture={jumpPx:Math.round(jump),landed,top0,top:chat().top,pages:pages()-pages0,flingMs:Math.round(lastMove-t0),samples:moved.slice(0,60)};
+      record('real touch fling: it scrolled ('+moved.length+' moving samples over '+Math.round(lastMove-t0)+' ms; '+landed+' answer(s) before it stopped), the reading row moved only by the fling (largest '+Math.round(jump)+' px per sample), batch(es) above ('+top0+' → '+chat().top+', '+(pages()-pages0)+' read(s)) with no cascade to the start',
+        moved.length>5&&jump<=300&&chat().top<top0&&chat().top>=top0-2*PAGE);
+    }
+    record('all transports stayed inert and the actual scripts had no uncaught errors ['+fixture.errors.join('; ')+']',fixture.errors.length===0);
+  } catch(e) { checks.push({name:e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,info},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

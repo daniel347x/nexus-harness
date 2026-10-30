@@ -2,7 +2,9 @@
 // 744×1133, rotated 844×390) and touch emulation, with focus enabled so a synthetic focus behaves like the real page.
 // The fixture asks for a layout with window.deviceRequest {width, height, mobile}; this applies it and resolves the
 // page's deviceRequest handshake. window.tapAt asks for a trusted mouse click (or kind:'touch' tap) at a fixed point (the browser's own
-// focus/blur and hit-testing, not element.click). No screenshots (the headless surface lagged a state); numbered JSON
+// focus/blur and hit-testing, not element.click). window.wheelAt {x, y, deltaY, count, interval} asks for that many trusted
+// wheel events; window.gestureAt {x, y, yDistance, steps, interval} for a trusted touch drag released while still moving,
+// which flings on (Chrome's own compositor momentum). No screenshots (the headless surface lagged a state); numbered JSON
 // checks are the receipt. Called by run_browser_checks.py; all page IO is the inert fixture server.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=9900+Math.floor(Math.random()*400);
@@ -24,7 +26,7 @@ const metrics=(width,height)=>({width,height,deviceScaleFactor:2,mobile:true,scr
     try{await call('Emulation.setFocusEmulationEnabled',{enabled:true});}catch(e){console.error('focus emulation unavailable: '+e.message);}
     await call('Emulation.setDeviceMetricsOverride',metrics(390,844));
     await call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
-    await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.nativeTapDriver=true;window.nativeTouchDriver=true;'});
+    await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.nativeTapDriver=true;window.nativeTouchDriver=true;window.nativeWheelDriver=true;window.nativeGestureDriver=true;'});
     await call('Page.navigate',{url});
     const deadline=Date.now()+90000;
     while(Date.now()<deadline){
@@ -49,6 +51,21 @@ const metrics=(width,height)=>({width,height,deviceScaleFactor:2,mobile:true,scr
         }else for(const type of ['mousePressed','mouseReleased'])await call('Input.dispatchMouseEvent',{
           type,x,y,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
         await evaluate('window.tapped=true');
+      }
+      const wheel=await evaluate('window.wheelAt?JSON.stringify(window.wheelAt):""');
+      if(wheel){
+        const {x,y,deltaY,count,interval}=JSON.parse(wheel);await evaluate('window.wheelAt=null');
+        for(let i=0;i<count;i++){await call('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX:0,deltaY});await sleep(interval);}
+        await evaluate('window.wheeled=true');
+      }
+      const gesture=await evaluate('window.gestureAt?JSON.stringify(window.gestureAt):""');
+      if(gesture){
+        // A finger dragging yDistance px down the screen in steps, released while still moving: Chrome flings on by itself.
+        const {x,y,yDistance,steps=12,interval=8}=JSON.parse(gesture);await evaluate('window.gestureAt=null');
+        await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y,id:1}]});
+        for(let i=1;i<=steps;i++){await sleep(interval);await call('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x,y:y+yDistance*i/steps,id:1}]});}
+        await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate('window.gestured=true');
       }
       await sleep(40);
     }
