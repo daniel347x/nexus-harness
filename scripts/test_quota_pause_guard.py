@@ -138,6 +138,46 @@ def test_overage_never_arms():
     assert host.calls == []
 
 
+# ---------------------------------------------------------------- Anthropic retires Max's five-hour window (2026-10-30)
+
+WEEKLY = {"utilization": .40, "resetsAt": RESET + 86400}
+
+
+def weekly_frame(windows, *, status="allowed", type_="seven_day"):
+    return {"execution_id": "cc-x", "last_rate_limit_cursor": "x:1", "last_rate_limit_info": {
+        "status": status, "rateLimitType": type_, "resetsAt": RESET + 86400, "unifiedWindows": windows}}
+
+
+@pytest.mark.parametrize("windows", [
+    {"seven_day": WEEKLY},                                                           # (a) gone
+    {"five_hour": None, "seven_day": WEEKLY},                                        # (b) null
+    {"five_hour": {}, "seven_day": WEEKLY},                                          # (b) empty
+    {"five_hour": {"utilization": None, "resetsAt": None}, "seven_day": WEEKLY},     # (b) empty figures
+    {"five_hour": {"utilization": "0.99", "resetsAt": "soon"}, "seven_day": WEEKLY},  # (c) not numbers
+    {"five_hour": {"utilization": .99, "resetsAt": NOW - 30 * 86400}, "seven_day": WEEKLY},  # (c) reset long past
+])
+def test_without_a_live_five_hour_figure_a_new_seat_starts_on_the_weekly_window_alone(windows):
+    host, lines = Host(), []
+    result = guard(host, records=[weekly_frame(windows)], out=lines.append, actual_launch={})
+    assert result["busy_seats"] == 0 and host.calls == []
+    assert "seven-day 40%" in lines[0] and "five-hour 99%" not in lines[0]
+
+
+@pytest.mark.parametrize("unified", ["five_hour", [{"utilization": .99}], 7])
+def test_a_reshaped_window_map_reads_as_no_windows_never_a_crash(unified):
+    host, lines = Host(), []
+    guard(host, records=[weekly_frame(unified)], out=lines.append, actual_launch={})
+    assert host.calls == [] and "no utilization windows in the frame" in lines[0]
+
+
+@pytest.mark.parametrize("type_", ["seven_day", "weekly_all", None])
+def test_a_weekly_or_unknown_exhaustion_refuses_a_new_seat_but_never_arms_the_five_hour_check(type_):
+    host = Host()
+    with pytest.raises(B.SeatError) as e:
+        guard(host, records=[weekly_frame({"seven_day": WEEKLY}, status="rejected", type_=type_)], actual_launch={})
+    assert e.value.exit_code == B.EXIT_QUOTA and "exhausted" in str(e.value) and host.calls == []
+
+
 def test_a_delivery_problem_from_the_host_is_reported_and_the_refusal_stands():
     episode = {**EPISODE, "status": "delivery_problem", "failure": "Manager transport unavailable"}
     host, lines = Host(episode=episode), []

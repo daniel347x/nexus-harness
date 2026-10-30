@@ -564,7 +564,7 @@ def _frame_belongs_to(frame: dict, selected: dict) -> bool:
 #   id=oc-backend@quota_snapshot,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Only the selected account's frames count (identity decides; a legacy frame counts only for the untouched default login, after its credential file's time), freshest by time with the cursor as tie-break; five-hour/seven-day utilization, reset times, exhausted status and the account itself; a window whose reset has passed counts as reset, and no frame at all is unknown (warns, never blocks).,
+#   comment=Only the selected account's frames count (identity decides; a legacy frame counts only for the untouched default login, after its credential file's time), freshest by time with the cursor as tie-break; five-hour/seven-day utilization, reset times, exhausted status and the account itself; a window whose reset has passed counts as reset, a missing or malformed window map reads as no windows (never a crash), and no frame at all is unknown (warns, never blocks).,
 # ]
 def quota_snapshot(records: list[dict], now: float | None = None, login_at: float | None = None,
                    account: dict | None = None) -> dict:
@@ -603,7 +603,10 @@ def quota_snapshot(records: list[dict], now: float | None = None, login_at: floa
         return {"known": False, "account": account_summary(selected)}
     info = best["last_rate_limit_info"]
     windows = {}
-    for name, w in (info.get("unifiedWindows") or {}).items():
+    unified = info.get("unifiedWindows")
+    # Absent, null or reshaped windows read as none (the five-hour window is being retired): never a crash that
+    # would refuse every launch; the frame's status and the windows that do parse still apply.
+    for name, w in (unified.items() if isinstance(unified, dict) else ()):
         if not isinstance(w, dict):
             continue
         util = w.get("utilization")

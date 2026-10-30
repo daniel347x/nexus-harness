@@ -11,7 +11,9 @@ Spends no model quota on either side:
   • Claude Max: GET https://api.anthropic.com/api/oauth/usage (what Claude Code's /usage screen reads) with Claude
     Code's own OAuth token from the SELECTED account's login folder (~/.claude for the default account, or the
     account's own CLAUDE_CONFIG_DIR) → five-hour, weekly (all models) and every model-scoped weekly limit (Fable
-    today). Every reading names the account it belongs to (label, epoch and a stable login identity, never the token).
+    today). Anthropic is retiring the five-hour window: one listed with no figure, or with a reset over an hour old,
+    is left out, so the weekly windows stand alone. Every reading names the account it belongs to (label, epoch and a
+    stable login identity, never the token).
     `--account ‹label›` reads ONE named account instead — resolved against the live native logins, never selecting it,
     never touching ChatGPT — so the Manager can compare enrolled accounts' room before a deliberate switch.
     All callers (pane and CLI) share one private identity-keyed snapshot: ordinary quota TTL 120s, banked resets
@@ -556,6 +558,17 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: 
     return _read_claude_usage(fetch, path, time.time() if now is None else now, cli_version, selected)
 
 
+def _retired_five_hour(window: dict, now: float) -> bool:
+    """Anthropic is retiring Max's five-hour window (2026-10-30). One the endpoint still lists with no figure, or with
+    a reset more than an hour behind this reading, is a leftover, not current quota: the reading leaves it out, so
+    every display shows the weekly windows alone. An idle five-hour window (0%, no reset yet) is still current."""
+    percent = window.get("percent")
+    if not isinstance(percent, (int, float)) or isinstance(percent, bool):
+        return True
+    reset = _epoch(window.get("resets_at"))
+    return reset is not None and reset < now - 3600
+
+
 def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
                        selected: dict, _banked: dict | None = None) -> dict:
     """Primary quota first; its 429 stops further GETs, while secondary banked limits cannot hide healthy quota."""
@@ -613,6 +626,8 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
         else:
             label = str(kind or "?")
         row = {"label": label, "kind": kind, "percent": lim.get("percent"), "resets_at": lim.get("resets_at")}
+        if kind == "session" and _retired_five_hour(row, now):
+            continue
         share = shares.get(i)
         if kind == "weekly_scoped" and share:
             row["allowance_percent_of_weekly"] = share.get("allowance_percent_of_weekly")
@@ -622,8 +637,9 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
         for key, label in (("five_hour", "five-hour"), ("seven_day", "weekly")):
             w = data.get(key)
             if isinstance(w, dict):
-                windows.append({"label": label, "kind": key, "percent": w.get("utilization"),
-                                "resets_at": w.get("resets_at")})
+                row = {"label": label, "kind": key, "percent": w.get("utilization"), "resets_at": w.get("resets_at")}
+                if not (key == "five_hour" and _retired_five_hour(row, now)):
+                    windows.append(row)
     opus_scoped = any("opus" in w["label"].lower() for w in windows)
     if not windows:
         return {"ok": False, "error": "usage endpoint returned no quota windows", "account": summary, **banked}

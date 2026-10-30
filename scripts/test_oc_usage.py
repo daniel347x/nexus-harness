@@ -68,6 +68,42 @@ def test_both_providers_render_fable_opus_and_astra(tmp_path):
     assert "c-tok" not in text and "xx." not in text  # tokens never printed
 
 
+# Anthropic retires Max's five-hour window (2026-10-30): whatever shape the endpoint gives it, the weekly windows stand.
+@pytest.mark.parametrize("session", [
+    None,                                                                         # (a) the limit is gone
+    {"kind": "session", "percent": None, "resets_at": None},                      # (b) listed, no figure
+    {"kind": "session", "resets_at": "2026-10-17T07:40:00+00:00"},                # (b) no percent at all
+    {"kind": "session", "percent": "6", "resets_at": None},                       # (c) not a number
+    {"kind": "session", "percent": 0, "resets_at": "2026-09-01T00:00:00+00:00"},  # (c) a reset long past
+])
+def test_a_retired_five_hour_window_leaves_the_weekly_windows_alone(tmp_path, session):
+    claude_path, _ = _files(tmp_path, NOW + 3600)
+    limits = ([session] if session else []) + [lim for lim in CLAUDE_PAYLOAD["limits"] if lim["kind"] != "session"]
+    payload = {**CLAUDE_PAYLOAD, "five_hour": None, "limits": limits,
+               "weekly_scoped_shares": [{**CLAUDE_PAYLOAD["weekly_scoped_shares"][0], "limit_index": len(limits) - 1}]}
+    claude = oc_usage.claude_usage(lambda url, headers: payload, claude_path, now=NOW)
+    assert claude["ok"] and [w["label"] for w in claude["windows"]] == ["weekly", "Fable weekly"]
+    assert claude["windows"][1]["allowance_percent_of_weekly"] == 50
+    text = "\n".join(oc_usage.render(claude, None))
+    assert "five-hour" not in text and "weekly" in text and "53%" in text
+
+
+def test_the_older_payload_shape_drops_an_empty_five_hour_window_too(tmp_path):
+    claude_path, _ = _files(tmp_path, NOW + 3600)
+    payload = {"five_hour": {"utilization": None, "resets_at": None}, "seven_day": CLAUDE_PAYLOAD["seven_day"]}
+    claude = oc_usage.claude_usage(lambda url, headers: payload, claude_path, now=NOW)
+    assert claude["ok"] and [w["label"] for w in claude["windows"]] == ["weekly"]
+
+
+def test_an_idle_five_hour_window_is_still_current_quota(tmp_path):
+    # Today's idle reading: 0% and no reset until the next use opens a window. It stays until Anthropic drops it.
+    claude_path, _ = _files(tmp_path, NOW + 3600)
+    limits = [{"kind": "session", "percent": 0, "resets_at": None}, *CLAUDE_PAYLOAD["limits"][1:]]
+    claude = oc_usage.claude_usage(lambda url, headers: {**CLAUDE_PAYLOAD, "limits": limits}, claude_path, now=NOW)
+    assert [w["label"] for w in claude["windows"]] == ["five-hour", "weekly", "Fable weekly"]
+    assert claude["windows"][0]["percent"] == 0
+
+
 def test_expired_codex_token_is_one_line_and_never_fetched(tmp_path):
     claude_path, codex_path = _files(tmp_path, NOW - 60)
     calls = []

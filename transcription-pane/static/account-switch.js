@@ -231,13 +231,15 @@
         (retryAt ? ' · next read in ' + untilText(retryAt - Date.now()) : ''));
       else {
         const windows = Array.isArray(reading.windows) ? reading.windows : [];
-        // Keep missing windows visible as unknown, never as zero or another account's data.
+        // Keep missing weekly windows visible as unknown, never as zero or another account's data. Anthropic is
+        // retiring the five-hour window: a reading without one shows the weekly windows alone, no unknown 5-hour row.
         const names = ['5-hour', 'Weekly', 'Fable weekly'];
         const matches = [/^(five[- ]hour|5[- ]hour|5h)$/i, /^(weekly|seven[- ]day)$/i, /fable/i];
         const used = new Set();
         names.forEach((name, i) => {
           const index = windows.findIndex((w, n) => !used.has(n) && matches[i].test(String(w.label)));
           if (index >= 0) used.add(index);
+          else if (i === 0) return;
           quotaRow(name, index >= 0 ? windows[index] : {}, now, rows);
         });
         windows.forEach((w, i) => { if (!used.has(i)) quotaRow(String(w.label || 'Window'), w, now, rows); });

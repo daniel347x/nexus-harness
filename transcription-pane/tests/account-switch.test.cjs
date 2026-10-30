@@ -403,6 +403,19 @@ test('a foreign quota label is never displayed and a passed reset never shows it
   assert.doesNotMatch(expired.ui.quotas.outerHTML,/76%/);
 });
 
+test('a reading without a five-hour window shows the weekly windows alone; a missing weekly stays unknown', async () => {
+  // Anthropic retires Max's five-hour window (2026-10-30): no unknown 5-hour row once the reading drops it.
+  const without=(label,keep)=>{const q=quota(label);q.claude.windows=q.claude.windows.filter(w=>keep.includes(w.label));return q;};
+  const page=boot({quotaRoute:label=>({status:200,body:without(label,['weekly','Fable weekly'])})});
+  await tick();
+  assert.doesNotMatch(page.ui.quotas.outerHTML,/5-hour|— used/);
+  assert.match(page.ui.quotas.outerHTML,/Weekly.*34% used.*Fable weekly.*56% used/);
+  const weeklyOnly=boot({quotaRoute:label=>({status:200,body:without(label,['weekly'])})});
+  await tick();
+  assert.doesNotMatch(weeklyOnly.ui.quotas.outerHTML,/5-hour/);
+  assert.match(weeklyOnly.ui.quotas.outerHTML,/Fable weekly.*— used.*Reset time unknown/);
+});
+
 test('Cancel while waiting is terminal, leaves Personal ringed and immediately re-enables Switch', async () => {
   const cancelled=operation('cancelled','work','Switch cancelled; personal is still active');
   const page=boot({routes:[{status:200,body:accounts({operation:operation('waiting')})},

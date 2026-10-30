@@ -1433,7 +1433,8 @@ current behavior only.
   `--session 219-b` from then on.
 * **Quota row** (desktop sidebar only, under ＋ New Manager, above the Show filter; `static/sessions-quota.js`,
   never loaded by `/m` or `/m-programs.html`): one small gauge per allotment window the phone's Context
-  view shows (Claude five-hour `5h`, `wk`, `Fable`; every ChatGPT window), each a pie, short label and
+  view shows (Claude five-hour `5h` while Anthropic still reports it, `wk`, `Fable`; every ChatGPT window; the
+  usage reading leaves out a five-hour window with no figure or a reset over an hour old), each a pie, short label and
   the share **used** with the time until that window resets in brackets (`(4h 50m)` under a day,
   `(5d 3h)` beyond; nothing once passed or unknown), turning green → orange → red (`--quota-*` thresholds in the `sessions.css`
   theme block); hover gives left/used, reset time, freshness (Fable's weekly share, ChatGPT model
@@ -1514,7 +1515,8 @@ label → folder mapping and the selector (its `status --json` supplies the acti
 public identity). The app offers every label that status reports and one durable operation:
 
 - **Phone → Context → Claude Max:** tap any enrolled label (**Personal**, **Work**, a third label …) to
-  view that account's own 5-hour, weekly and Fable-weekly percentages used and the countdown/time to each
+  view that account's own 5-hour (only while the reading carries it), weekly and Fable-weekly percentages
+  used (a missing weekly window shows as unknown) and the countdown/time to each
   reset. The **green ring** stays on the default for new work; the **blue selection** and **Viewing ‹label›**
   line identify what is shown. Viewing never switches, even while
   another switch waits.
@@ -3076,7 +3078,7 @@ while hidden; meanwhile the phone page polls only Send receipts and controls, as
 **Context** shows four sections, in this order. **Manager context**: one line each, the desktop's
 context gauge, percent and `current / allowed` (e.g. `412K / 1M`) for every live Claude Manager and
 the selected one (marked). Then Dan's subscription allotments, each window with its percent and when
-it resets: **Claude Max** (five-hour, weekly and Fable weekly windows, with Fable's share of the
+it resets: **Claude Max** (five-hour while Anthropic still reports it, weekly and Fable weekly windows, with Fable's share of the
 weekly total) and **ChatGPT** (its windows and model availability, Astra). Each provider's block
 carries its own banked resets at its bottom: Claude's are the active account's, followed by the
 allotment reading's age and its **Refresh**; ChatGPT's belong to its viewed login. Last, **OpenCode
