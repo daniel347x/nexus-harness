@@ -725,7 +725,7 @@ the finger. The anchor is captured before a redraw's layout changes and also aro
 updates; it does not rely on CSS scroll anchoring. Whole-pixel positions and carried rounding slack prevent
 WebKit creep. Every active program carries one complete tan rectangle, including its own root row when
 collapsed or expanded; it paints above the sticky header, so an old dim name still visibly runs
-(the row outlines when the Show filter flattens the tree are unchanged). Waiting Claude rows, Managers included, show a small **waiting** flag:
+(the row outlines when a Show role choice flattens the tree are unchanged). Waiting Claude rows, Managers included, show a small **waiting** flag:
 hover for each background task's shared compact command preview and “waiting, not blocked”. Recorded
 `oc_seat.sh wait` / `oc.sh seat wait` commands show **🔔 Doorbell** (target name, role, program and socket;
 “not blocking: wakes when that session stops”); `oc_map_refresh.sh` shows **🗺️ Map refresh** (folder's first

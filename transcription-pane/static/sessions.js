@@ -1782,7 +1782,7 @@
     //   id=opc-pane@foldFavorites,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Program/global ★ paths toggle through foldSubtree and minimalOpen, reading session stars only: collapse open trees first, otherwise reveal minimal paths through quiet bars, section folds, paging and active-only overlays. Global resets role/Pinned-only filters to every session; no star or target mutation.,
+    //   comment=Program/global ★ paths toggle through foldSubtree and minimalOpen reading session stars only: collapse open trees first otherwise reveal minimal paths through quiet bars section folds paging and active-only overlays. Global returns any narrower Show filter to every session; no star or target mutation.,
     // ]
     function foldFavorites(root=null,entry=root) {
       if(!state.tree)return;

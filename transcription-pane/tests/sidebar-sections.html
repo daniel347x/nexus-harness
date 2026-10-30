@@ -1,0 +1,88 @@
+<!doctype html><meta charset="utf-8"><title>Section projections · desktop and phone actual markup</title>
+<style>body{margin:0}iframe{height:1000px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  window.sectionsFixture={errors:[],calls:[]};
+  try{
+    const [desktop,phone,css,phoneCss,js,order,core]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
+    for(const mobile of [false,true]){
+      const frame=document.getElementById('pane'),label=mobile?'phone':'desktop';frame.style.width=mobile?'390px':'1400px';
+      const mock=`
+        const fx=parent.sectionsFixture;addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason)));
+        window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
+        const store=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)||null,setItem:(k,v)=>store.set(k,String(v))}});
+        const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+        const program=(n,id,quick=false,busy=false)=>({uuid:U(n),executionId:'cc-'+U(n),sessionRef:'s'+n,source:'host',generation:1,role:'conductor',displayRole:'conductor',title:id,sessionLabel:id,createdAt:now-n,cwd:'/fixture',lifecycle:busy?'live':'ended',state:busy?'ready':'exited',capabilities:{},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:busy},lineage:{program:id,kind:'conductor',conductorN:1,quickProgram:quick,title:id}});
+        const full=Array.from({length:15},(_,i)=>program(i+10,'FULL'+String(i).padStart(2,'0'),false,i===0||i===3||i===5));
+        const quick=program(40,'QUICK1',true,true),manager={...program(50,'MAN001'),role:'manager',displayRole:'manager',lineage:null,title:'Manager-Session-233'};
+        const lead={id:'ses_sectionlead1',program:'QUICK1',kind:'seat',quick:true,conductorN:1,title:'mixed backend lead',createdAt:now-41,busy:false};
+        const helper={id:'ses_sectionhelp1',program:'QUICK1',kind:'helper',parentSeat:lead.id,title:'mixed backend helper',createdAt:now-42,busy:false};
+        const free={id:'ses_sectionfree1',kind:'seat',quick:true,title:'freestanding worker',createdAt:now-43,busy:true};
+        const child={id:'ses_sectionchild',kind:'helper',parentSeat:free.id,title:'freestanding helper',createdAt:now-44,busy:false};
+        window.rows={claude:[...full,quick,manager],oc:[lead,helper,free,child]};
+        const env=x=>({schemaVersion:1,backend:'claude',...x});
+        window.fetch=async(url,opts={})=>{const u=new URL(url,'http://fixture');fx.calls.push([u.pathname,opts.method||'GET']);if(opts.method&&opts.method!=='GET')throw Error('unexpected mutation');let data,status=200;
+          if(u.pathname==='/api/pins')data={schemaVersion:1,pins:{'program:FULL03':{pinned_at:1},'program:FULL05':{pinned_at:2},'program:QUICK1':{pinned_at:3}}};
+          else if(u.pathname==='/api/showcase')data={schemaVersion:1,showcase:{'program:FULL05':{pinned_at:4}}};
+          else if(u.pathname==='/api/claude/sessions')data=env({sessions:rows.claude,status:'complete',hasMore:false});
+          else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:rows.oc,observedAt:now};
+          else if(u.pathname==='/api/program-cards'){status=404;data={};}
+          else if(u.pathname==='/api/claude/turns')data=env({turnFacts:null});
+          else if(u.pathname==='/api/claude/subagents')data=env({sessions:[],status:'complete',hasMore:false});
+          else data={schemaVersion:1,status:'unavailable',backend:'telemetry',sessions:{},error:'not needed'};
+          return new Response(JSON.stringify(data),{status});};`;
+      const ready=new Promise(r=>frame.onload=r);
+      frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
+        .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
+        .replace('</body>',()=>[mock,core,order,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+          'window.api=opcClaudeHistory.create(document);api.state.inventory=rows.claude;api.state.inventoryAt=Date.now();api.state.oc={rows:rows.oc,status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await ready;await sleep(30);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,select=d.getElementById('sessions-role');
+      await api.loadStars();await api.loadShowcase();await sleep(30);
+      const group=k=>d.querySelector('[data-group="'+k+'"]'),choose=v=>{select.value=v;select.dispatchEvent(new w.Event('change'));},
+        anchors=k=>[...group(k).children].filter(n=>n.matches('.program,.session-stub,.session-item')).map(n=>n.dataset.anchor||n.querySelector('[data-anchor]')?.dataset.anchor),
+        snapshot=()=>[...d.querySelectorAll('#sessions-list > .session-group')].map(g=>({key:g.dataset.group,anchors:anchors(g.dataset.group)})),
+        has=(k,id)=>!!group(k)?.querySelector('.program-head[data-anchor="p:'+id+'"]'),stubs=k=>[...group(k).querySelectorAll('.session-stub')].map(n=>n.dataset.anchor);
+      const values=['programs:full','programs:quick','programs:favorite','folder:quick-worker','folder:forklifts','managers','folder:manager-sessions','other'];
+      check(label+': all eight Sections options coexist with the Quick workers role',values.every(v=>select.querySelector('optgroup[label^="Sections"] option[value="section:'+v+'"]'))&&!!select.querySelector('option[value="quick-worker"]'));
+      const all=snapshot(),fullOrder=anchors('programs:full'),fullStubs=stubs('programs:full');
+      check(label+': ordinary running home stub leads, running favorite stays between newer and older entries',fullOrder[0]==='stub:p:FULL00'&&fullOrder.indexOf('stub:p:FULL03')>fullOrder.indexOf('p:FULL02')&&fullOrder.indexOf('stub:p:FULL03')<fullOrder.indexOf('p:FULL04'));
+      check(label+': running visual pin has one full Pinned tree and home/favorite stubs',has('programs:showcase','FULL05')&&!has('programs:running','FULL05')&&fullStubs.includes('stub:p:FULL05')&&stubs('programs:favorite').includes('stub:programs:favorite:p:FULL05'));
+      choose('section:programs:full');
+      check(label+': Full projects identical home order and stub anchors from All',JSON.stringify(anchors('programs:full'))===JSON.stringify(fullOrder)&&JSON.stringify(stubs('programs:full'))===JSON.stringify(fullStubs));
+      check(label+': Full excludes quick members from Running and Favorite without losing Pinned',!d.querySelector('.program-head[data-anchor="p:QUICK1"]')&&has('programs:showcase','FULL05')&&has('programs:running','FULL00'));
+      const more=[...group('programs:full').querySelectorAll('button')].find(n=>/^Show .*more/.test(n.textContent));
+      check(label+': thirteen-plus Full programs expose Show more',!!more);more.click();
+      check(label+': Show more reaches the oldest full program',has('programs:full','FULL14'));
+      group('programs:full').querySelector('h3').click();choose('all');choose('section:programs:full');
+      check(label+': section fold survives filter changes',group('programs:full').querySelector('.section-toggle').getAttribute('aria-expanded')==='false'&&!group('programs:full').querySelector('.program'));
+      group('programs:full').querySelector('h3').click();group('programs:full').querySelector('.section-active').click();
+      check(label+': active-only keeps live home stubs and removes quiet programs',stubs('programs:full').includes('stub:p:FULL00')&&!has('programs:full','FULL14'));
+      group('programs:full').querySelector('.section-active').click();
+      choose('section:programs:quick');check(label+': Quick section preserves program grouping and excludes full pins',has('programs:running','QUICK1')&&!group('programs:showcase')&&stubs('programs:quick').includes('stub:p:QUICK1'));
+      group('programs:running').querySelector('.program-expand').click();await sleep(20);
+      check(label+': mixed-backend quick program retains conductor, worker and helper tree',!!group('programs:running').querySelector('.session-item')&&group('programs:running').textContent.includes('mixed backend lead')&&group('programs:running').textContent.includes('mixed backend helper'));
+      choose('section:folder:quick-worker');check(label+': Quick workers section retains worker tree and home stub, not programs',!d.querySelector('.program-head')&&group('programs:running').textContent.includes('freestanding worker')&&!!group('folder:quick-worker').querySelector('.session-stub'));
+      choose('section:programs:favorite');check(label+': Favorite selects starred programs with both homes and pin destination',has('programs:showcase','FULL05')&&has('programs:running','FULL03')&&has('programs:running','QUICK1')&&!has('programs:running','FULL00')&&!!group('programs:full')&&!!group('programs:quick'));
+      choose('all');group('programs:showcase').querySelector('.program-expand').click();await sleep(20);
+      const pinTree=group('programs:showcase').querySelector('.program').textContent,
+        pinSubset=snapshot().map(g=>({key:g.key,anchors:g.anchors.filter(a=>a&&a.includes('p:FULL05'))})).filter(g=>g.anchors.length);
+      choose('showcase');check(label+': Pinned only preserves All subset headings/order/stubs and complete running-pin tree',JSON.stringify(snapshot())===JSON.stringify(pinSubset)&&has('programs:showcase','FULL05')&&!group('programs:running')&&group('programs:showcase').querySelector('.program').textContent===pinTree);
+      group('programs:showcase').querySelector('.program-menu .sidebar-menu-toggle').click();
+      const headingAction=d.querySelector('body > .sidebar-menu-panel .program-heading-toggle');
+      check(label+': filtered program exposes the one-line heading action through its real menu',headingAction?.checkVisibility());headingAction.click();
+      choose('section:programs:full');
+      check(label+': one-line sticky heading survives a section change',group('programs:showcase').querySelector('.program-head').classList.contains('heading-compact')&&
+        getComputedStyle(group('programs:showcase').querySelector('.program-head')).position==='sticky');
+      choose('conductor');check(label+': role filter still flattens with breadcrumbs',!!d.querySelector('.session-crumb')&&!d.querySelector('.program-head'));
+      api.compactHeader(true);check(label+': compact/max retains Show',select.checkVisibility());
+      check(label+': All snapshot included grouped full and quick homes',all.some(g=>g.key==='programs:full')&&all.some(g=>g.key==='programs:quick'));
+    }
+    check('inert IO and no browser errors · '+JSON.stringify(sectionsFixture.errors),sectionsFixture.calls.every(([,m])=>m==='GET')&&sectionsFixture.errors.length===0);
+    document.body.dataset.testPassed='true';
+  }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}
+  document.getElementById('results').textContent=JSON.stringify(checks,null,2);
+})();
+</script>
