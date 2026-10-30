@@ -103,6 +103,7 @@
     }
     record('actual /m markup/modules and native fixed-point input driver, 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!window.nativeTapDriver);
     const inputs=['replay',...(window.nativeTouchDriver?['touch']:[]),...(window.nativeTapDriver?['mouse']:[])];
+    if(!Q.has('capture')){
     for(const mode of ['hidden','up','red'])for(const kind of inputs){
       const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(150);if(mode!=='up')p.w.__vv(751,0);await sleep(150);
       await scrollUp(p);
@@ -174,6 +175,36 @@
       record('cancelled bell press · blur holds shell until click or native cancellation, no activation on press',p.snapshot().shell&&!p.api.state.follow);
       fire('pointercancel');await sleep(80);record('cancelled bell press · cancellation releases shell without jumping',!p.snapshot().shell&&!p.api.state.follow);
       p.el('latest').click();await sleep(80);record('ordinary accessibility click · Latest retains its existing click owner',p.api.state.follow&&p.el('latest').hidden);
+    }
+    }
+    // Real capture 2 [ap:H9KUBV]: hide emits blur but activeElement STILL reports the draft; a later control tap is
+    // followed by another draft focus at FULL height. Replay those observed browser boundary events, not invented
+    // movement or a guessed focus-restoring app owner. Trusted control input is separate from the replayed OS focus.
+    for(const kind of inputs){
+      const p=await boot(),trace=[],snap=label=>{const s=p.snapshot();trace.push({label,...s});return s;};
+      p.box.focus();p.w.__vv(378,373);await sleep(80);
+      const text='Wispr insertText '+('A single captured insertion. ').repeat(10),insert=text.slice(0,262).padEnd(262,'.');
+      p.box.setRangeText(insert,0,0,'end');p.box.dispatchEvent(new p.w.InputEvent('input',{bubbles:true,inputType:'insertText',data:insert}));
+      // dispatchEvent is intentional: this is the phone's blur notification with activeElement retained, NOT box.blur().
+      p.box.dispatchEvent(new p.w.FocusEvent('blur'));p.w.__vv(751,0);await sleep(100);const hidden=snap('captured blur + full-height hide, active draft retained');
+      record('capture 2 · '+kind+' · observed post-hide state reproduced without a forced reveal',!hidden.shell&&hidden.focused&&hidden.programs[1]>=0&&p.box.value.length===262);
+      const more=p.el('more'),r=point(more),focus=p.w.HTMLElement.prototype.focus,clicks=[],defaults=[];let appDraftFocus=0;
+      p.w.HTMLElement.prototype.focus=function(...args){if(this===p.box)appDraftFocus++;return focus.apply(this,args);};
+      p.w.addEventListener('pointerdown',e=>defaults.push({target:e.target?.id||e.target?.tagName,prevented:e.defaultPrevented}),{passive:true});
+      more.addEventListener('click',e=>clicks.push({trusted:e.isTrusted,x:e.clientX,y:e.clientY}));
+      if(kind==='replay')for(const type of ['pointerdown','pointerup'])more.dispatchEvent(new p.w.PointerEvent(type,{bubbles:true,cancelable:true,
+        pointerType:'touch',isPrimary:true,pointerId:53,button:0,clientX:r.x,clientY:r.y}));
+      else await nativeTap(p,r.x,r.y,kind);
+      snap('after control input (native or explicitly replayed)');
+      record('capture 2 · '+kind+' · More still acts once; source action-row owner does not call draft.focus',!p.el('more-menu').hidden&&appDraftFocus===0);
+      record('capture 2 · '+kind+' · full-height control pointerdown does not suppress its native focus default',defaults.length>0&&defaults.every(e=>!e.prevented));
+      // The phone's later focus notification. No script focus() or planted target displacement; the existing focus
+      // handler alone decides whether a dismissed keyboard is permission to recreate the shell.
+      p.box.dispatchEvent(new p.w.FocusEvent('focus'));await sleep(100);const after=snap('captured late draft focus notification, viewport STILL full');
+      record('capture 2 · '+kind+' · a control-associated draft focus at full height does NOT resurrect the shell or move Programs',
+        !after.shell&&Math.abs(after.programs[1]-hidden.programs[1])<=1&&after.programs[1]>=0);
+      steps.push({scenario:'capture 2 browser-focus replay · '+kind,trace,clicks,defaults,appDraftFocus,limits:'Only the control input is trusted where labelled; OS blur/stale activeElement/focus are explicit recorded-event replay, not physical Wispr/iPhone.'});
+      p.w.HTMLElement.prototype.focus=focus;
     }
     record('no real or mutating transport and no page errors ['+fixture.errors.join('; ')+']',!fixture.errors.length&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage)/.test(url)));
   }catch(e){record(e.stack||e.message,false);}
