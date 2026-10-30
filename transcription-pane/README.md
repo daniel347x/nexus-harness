@@ -454,6 +454,7 @@ older turns as Dan scrolls, a call's **↳ Open child conversation** opening the
 Refine, Inspect or context target. Before the first sweep the list says the archive is empty.
 History hides live program/session stars, 📌 pins, Rename and the per-program/global ★ show-starred controls;
 their write paths are inert there too. Read ›, glances, Copy, folds, filters and Show more remain available.
+Live 📌 pins never place archived copies in Pinned; Pinned-only is hidden in History (a prior selection returns to every session).
 Activate with the Manager's guarded host restart (`program_activity` in health `implemented`),
 `transcription-pane/start.sh restart` (view/pins routes and independent caches), then a desktop
 and phone page reload. Before the host restart, a slow settings-window list supplies idle

@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: History hides live star/pin/rename and show-starred actions and guards their write paths; reading and folds stay available. Live session menus and margin stars retain their keys with desktop conversation icons and program controls unchanged; menus hold replacement and detail lanes stay intact.,
+  //   comment=Shared viewer/sidebar owner: History hides live star/pin/rename and show-starred actions guards writes and ignores live pin placement/filtering; reading and folds stay available. Live menus margin stars and program controls retain their keys; menus hold replacement and detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -1210,11 +1210,11 @@
     //   id=opc-pane@placeOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole whole-entry placement decision: visual pins in Pinned first then the sticky Manager family active or pointer-held work in Running now starred programs in Favorite programs else home. Section and Pinned-only filters project the same placement including home stubs; ordinary role filters stay flattened. Session stars and History never create favorites.,
+    //   comment=The sole whole-entry placement decision: live visual pins in Pinned first then sticky Manager family active/pointer-held work in Running now starred programs in Favorites else home. Section/Pinned filters project the same placement with stubs; History ignores live pins and stars. Roles stay flattened.,
     // ]
     function placeOf(entry) {
       const whole=wholeFilter($('sessions-role').value || 'all');
-      if(whole && Object.hasOwn(state.showcase,showcaseKey(entry)))return 'showcase';
+      if(!state.archive && whole && Object.hasOwn(state.showcase,showcaseKey(entry)))return 'showcase';
       if(whole && entry.node?.backend==='opencode' && !entry.node.parent && entry.node.lin.kind==='manager' && sameManagerFamily(entry.node.row))return 'pinned';
       if(whole && entry.key.startsWith('r:') &&
         realRole(entry.row)==='manager' && role(entry.row)!=='subagent' && sameManagerFamily(entry.row))return 'pinned';
@@ -2760,10 +2760,11 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with session menus and margin stars; History omits live star/pin/rename and show-starred controls while reading and folds stay available. Section filters retain home order and stubs; roles stay flat. Menus hold replacement and independent detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees with session menus and margin stars; History omits live actions and resets a stale Pinned-only filter to every session. Reading folds and section/role filters stay available with no live-pin placement. Live home order stubs menu holds and independent detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
+      if(state.archive && $('sessions-role').value==='showcase')$('sessions-role').value='all';
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -3518,7 +3519,7 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE live/History sidebar source switch: supersede reads clear row/detail caches and dismiss live actions/cards before setting state.archive. History hides live favorite cards and Undo without losing their state; conversation and Send stay unchanged.,
+    //   comment=The ONE live/History sidebar source switch: supersede reads clear row/detail caches and dismiss live actions/cards before setting state.archive. History hides live favorite cards Undo and Pinned-only filtering without losing saved pins; conversation and Send stay unchanged.,
     // ]
     function useSource(history) {
       closeActionMenu();closeProgramCards();
@@ -3530,6 +3531,7 @@
       for(const cache of [state.glances,state.claudeTurns,state.ocTurns,state.tele,state.teleReads,state.groupShown])cache.clear();
       if(state.glanceLarge)closeLargeGlance();
       state.archive=history?{units:[],seen:new Set(),next:null,more:false,busy:false,error:null,total:null,status:null,lastSweepAt:null,abort:new AbortController()}:null;
+      const pinnedOnly=$('sessions-role').querySelector('option[value="showcase"]');if(pinnedOnly){pinnedOnly.hidden=!!history;pinnedOnly.disabled=!!history;}
       for(const button of doc.querySelectorAll('.program-cards-open'))button.hidden=!!history;
       paintCardUndo();favoritesLabel();
       paintHostLoad(null);

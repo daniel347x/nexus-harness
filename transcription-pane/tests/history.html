@@ -108,7 +108,12 @@
         fx.posts.length===at&&JSON.stringify(api.state.stars)===stars&&JSON.stringify(api.state.showcase)===pins&&!doc.querySelector('.session-rename-input'));
       const copy=doc.querySelector('.session-copy');copy?.click();
       check(label+': Copy stays available without any live write',!!copy&&fx.posts.length===at);
+      const filter=doc.getElementById('sessions-role'),option=filter.querySelector('option[value="showcase"]');
+      filter.value='showcase';api.inventory(true);
+      check(label+': History ignores live pins with no Pinned section/stubs or Pinned-only behaviour',option.hidden&&option.disabled&&filter.value==='all'&&
+        !doc.querySelector('[data-group="programs:showcase"],.showcase-empty')&&![...doc.querySelectorAll('.session-stub')].some(n=>/Pinned/.test(n.textContent)));
     };
+    $('sessions-role').value='showcase';api.inventory(true);
     const startedAt=performance.now();select.value='history';select.dispatchEvent(new dw.Event('change'));
     release();await Promise.all(queued);
     check('desktop: live star/pin/card actions still queued at the source switch never dispatch a POST in History',fx.posts.length===0&&!api.state.starQueues.size&&!api.state.showcaseQueues.size);
@@ -144,6 +149,7 @@
     check('desktop: Last 7 days restores the live list and its reads; the archived conversation stays readable',reqs(backAt).some(u=>u.startsWith('/api/claude/sessions')&&u.includes('view=week'))&&
       !$('sessions-list').textContent.includes('archived program')&&$('history-events').textContent.includes('ARCHIVED_HELPER_ANSWER'));
     check('desktop: returning live restores the live star/pin/rename and show-starred controls',!$('sessions-favorites').hidden&&!!dd.querySelector('.session-star,.session-showcase')&&!!dd.querySelector('.session-rename'));
+    check('desktop: Pinned-only is available again in the live list',!$('sessions-role').querySelector('option[value="showcase"]').disabled);
     // ---------------------------------------------------------------- phone: Programs' Read › opens it read-only in Chat
     const phone=document.getElementById('phone');
     phone.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,quotaHalt,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
