@@ -1498,6 +1498,14 @@ view → open `http://127.0.0.1:9911` on the other side). He works only in this 
 3. **📤 Send** (Ctrl+Enter · Ctrl+Alt+Shift+Enter · Shift+F11 · F4) posts it to the OpenCode session, and
    CodeNomad shows it. Nothing is typed into CodeNomad.
 
+**✨📤 Refine & Send**, beside Send, does both for when you will send as soon as Refine returns: Refine runs exactly
+as ✨ Refine does (the selection, or everything; ⏹ Cancel and +30s in Refine's place), and only once it has applied its
+result does the ordinary Send send the whole box, to whatever Send would send it to. A failed or canceled Refine, a
+changed target, or text edited meanwhile sends nothing and keeps the text; the status line then ends *Refine & Send:
+nothing sent*. It adds no question of its own (the legacy CodeNomad target keeps Send's own existing prompts), is
+available whenever Send is, and holds one pane-activity lease across both steps. The phone's R&S is the same idea
+(see *Phone Manager page*).
+
 ### Claude accounts: new-work default and separate full restart
 
 **Use ‹label› for new work** changes only the default for new native generations, immediately,
@@ -1889,8 +1897,8 @@ selected `<transcription>`, and `<draft-after>` (from the selection to the end o
 instruction fence. The two draft blocks have fixed wrappers (not editable parts), so they stay labelled even with
 older overrides; all of it is background only, never cleaned, echoed, moved or merged into the output. Only the
 selected text is returned and spliced back. With no selection (the whole box) there are no draft blocks and the
-prompt tells the agent the transcription **is** the whole draft; that request layout is otherwise unchanged. Both
-Refine entry points (the button and Alt+R / Alt+Shift+R) take this path. Whitespace-only sides are omitted, and
+prompt tells the agent the transcription **is** the whole draft; that request layout is otherwise unchanged. Every
+Refine entry point (the button, Alt+R / Alt+Shift+R and ✨📤 Refine & Send) takes this path. Whitespace-only sides are omitted, and
 **Refine without conversation context** suppresses chat history only, never the draft.
 
 **History choice:** ⚙ → **Refine context** defaults to **Whole conversation**, with no history crop on desktop,
@@ -3522,7 +3530,9 @@ OpenCode Manager; nothing sent and the text kept, said by an error that stays, w
 own Cancel or the Refine button), the draft is edited, another chip is chosen or the box is empty; an OpenCode witness
 change refused by Send; R&S sharing Send's hold for an unresolved earlier Send; a session read meanwhile not stopping
 it; one trusted touch with the keyboard up acting once on its lift; and the wake lock held, taken again after the page
-was hidden, and released by every outcome.
+was hidden, and released by every outcome. The desktop's ✨📤 Refine & Send is `refine-and-send.test.cjs` (`node --test`,
+the actual `app.js` offline): the button beside Send and following its availability, one send of the refined box, the
+selection refined alone, and nothing sent on a failed or canceled Refine, an edited text or a changed target.
 `phone-programs-max` runs the same way: the actual `/m` page with the actual Programs page in its frame (three Managers of
 one family, a dozen programs) at 390×844 with the visual viewport smaller than the layout viewport (664 px, as iOS reports
 it): Programs maximized fills exactly that visual viewport, the family is one line and the programs list keeps at least 70%
