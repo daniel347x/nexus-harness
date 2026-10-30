@@ -3126,11 +3126,12 @@ finger on one of the text box's buttons (Refine, After ---, ⋯ and its items, S
 top view buttons (Chat, Programs, Context, View) holds the
 frame still until that tap's click: the keyboard resizing or the box losing
 focus waits until the click has landed (or the touch was cancelled, or the next touch lands
-elsewhere), so a tap on Refine with the keyboard up lands on Refine. This also keeps a revealed top
-view button under the first tap after text-box focus, even when dismissing the keyboard kept focus:
-blur cannot restore the old document scroll before its ordinary click lands. Sliding a thumb on the
-lower button row still scrolls the shell to reveal the top row without pressing a button; neither
-the hidden-by-default top row nor the gesture changes. The action row itself
+elsewhere), so a tap on Refine with the keyboard up lands on Refine. With the top views revealed by
+a lower-row slide, this also holds that revealed button through blur until its ordinary click lands.
+The distinct Wispr Flow insertion → hide-keyboard → first Programs tap, with the row already visible
+without a slide, still needs the physical phone's event/geometry capture; that desktop reproduction
+does not establish its cause. Sliding a thumb on the lower button row still scrolls the shell to reveal
+the top row without pressing a button; neither the hidden-by-default top row nor the gesture changes. The action row itself
 (Refine, After ---, ⋯, Send) acts when the touch **lifts** on a button (within 12 px of where it
 went down, inside the button as it was then), not on the click iOS sends afterwards: between the
 two, focus moves (Send leaves the box) and the frame and its strip can come or go, shifting the row
@@ -3151,11 +3152,18 @@ has no strip (the keyboard is down there).
 
 **Strip diagnostics**, for a strip that misbehaves on a real phone: ⋯ → **Strip diagnostics** starts
 recording for this page load (or open `/m?thumbdebug=1`); use the strip; then ⋯ → **Copy strip
-diagnostics** copies the last 10 seconds to paste into the Manager chat: every strip event and drag
-frame, each move that keeps the reading line still (`hold:N`) and each draft-end correction (`draft-pin:N`), with
-the view/conversation/draft scrollers, the caret range, the window and visual-viewport offsets and the frame's and strip's
-screen positions. The log is also shown under *Strip diagnostics* below the setup. It sends and
-stores nothing.
+diagnostics** copies the log to paste into the Manager chat. **Format 2** keeps interaction milestones
+since recording began (focus/blur, input type and length, touch/pointer/mouse/click targets and hit-tests,
+press hold/release, requested/shown view, and the shell's own scroll writes); continuous viewport/scroller
+and frame samples keep the last 10 seconds. Every row keeps the original scroller/caret/viewport columns,
+then JSON with the actual views and Programs button boxes, active element, selected view, draft length
+and shell ownership (including saved document scroll and held press). Capture/bubble rows distinguish
+what arrived from what app handlers did. No dictated text, input data or clipboard content is recorded.
+The log is also shown under *Strip diagnostics* below the setup; it sends and stores nothing.
+For the first Programs tap after Wispr Flow, reload `/m?thumbdebug=1`, dictate into the focused box,
+use Wispr's checkmark, hide the keyboard, tap Programs once without a slide or second attempt, and copy
+immediately (return to Chat only if needed). A separate fresh reload and capture immediately after hiding,
+**before** any Programs tap, records the already-visible row without changing that tap's preconditions.
 
 Dictate/type in the box, then use the button row, **Refine · After --- · ⋯ · Send**, with the text
 box's maximize icon after it. Send is last, and the small ⋯ keeps it away from the Refine buttons. ⋯ opens a
@@ -3446,6 +3454,13 @@ late compatibility mousedown/blur and fresh click hit-test. A trusted CDP mouse 
 browser's real focus default too. The row stays under the first tap; a second attempt is never needed.
 `?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
 line lands near the bottom, on closing it jumps about 2,000 px up, and a second untouched cycle carries the stale hold).
+`phone-wispr-first-tap` uses the same 428×751 device/coordinate boundary and actual modules, Following,
+one insertion into an already-focused box (`insertText` and `insertFromPaste` probes, not a claim about
+Wispr's native event type), then keyboard dismissal without blur. It records the natural views geometry:
+no pre-scrolled document, forced reveal, or click on an off-screen tab. This is an evidence probe, **not**
+physical-iPhone reproduction or acceptance; desktop engines do not reproduce Dan's already-visible row.
+Separate recorder controls check original target/hit versus held press, blur/cancellation/view ownership,
+no text in the log, and milestones surviving beyond ten seconds while continuous samples expire.
 `handle-links.html` runs the actual `handle-links.js` on pane markup (prose from the actual message renderer under
 `sessions.css`, a tool-bar `<button>`, a `<summary>`, a `<pre>`, highlight.js tokens, a pressable row, a link, a text box):
 exactly the handles decorated, the rendered DOM unchanged, hits at each handle and none past a line's end, a click/tap

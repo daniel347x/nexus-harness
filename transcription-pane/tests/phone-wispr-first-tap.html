@@ -125,6 +125,11 @@
         find('input:bubble')?.focus==='m-draft'&&!log.includes('WISPR_FIXTURE_TEXT'));
       record(inputType+' · diagnostics measure the top row and Programs, not an inference from shell height',
         rows.some(r=>r.info?.focus==='m-draft'&&r.info?.programs?.[1]<0&&r.info?.shellState?.pageScroll===0&&r.info?.view==='chat'));
+      const clock=w.performance.now.bind(w.performance);Object.defineProperty(w.performance,'now',{configurable:true,value:()=>clock()+11000});
+      const aged=records(await copyLog(el)),last=aged.at(-1)?.ms;
+      record(inputType+' · the insertion and original focus survive a dictation longer than ten seconds',
+        aged.some(r=>r.event==='input:bubble'&&r.info?.inputType===inputType&&last-r.ms>10000)&&
+        aged.some(r=>r.event==='focus:capture'&&last-r.ms>10000));
     }
     // Separate RECORDER control, not Dan's no-slide reproduction: exercise the existing press/blur/cancel path
     // on the naturally visible composer button, then an ordinary accessibility click after the shell has closed.
@@ -132,14 +137,22 @@
       const {w,d,el,box}=await boot();el('strip-log').click();box.focus();w.__vv(411,340);await sleep(100);w.__vv(751,0);await sleep(100);
       const more=el('more'),r=more.getBoundingClientRect(),fire=kind=>more.dispatchEvent(new w.PointerEvent(kind,{bubbles:true,cancelable:true,
         pointerType:'touch',pointerId:17,isPrimary:true,button:0,clientX:r.left+r.width/2,clientY:r.top+r.height/2}));
-      fire('pointerdown');box.blur();fire('pointercancel');el('view-programs').click();
+      fire('pointerdown');box.blur();fire('pointercancel');
+      // The existing action-on-lift swallows its late click before a recorder enabled from the menu can see it.
+      // Its OWNER must name that disposition; logging must not change it into a view activation.
+      fire('pointerdown');fire('pointerup');
+      const late=new w.MouseEvent('click',{bubbles:true,cancelable:true,clientX:100,clientY:20});el('view-programs').dispatchEvent(late);
+      const swallowed=late.defaultPrevented&&el('view-programs').getAttribute('aria-pressed')==='false';
+      el('view-programs').click();
       const firstLog=await copyLog(el),rows=records(firstLog),events=rows.map(r=>r.event),press=rows.find(r=>r.event==='press-blur');
       record('recorder control · capture sees the original target/hit and bubble sees the press held',
-        rows.some(r=>r.event==='pointerdown:capture'&&r.info?.target==='m-more'&&r.info?.hit==='m-more')&&
+        rows.some(r=>r.event==='pointerdown:capture'&&r.info?.target==='m-more'&&(r.info?.hit==='m-more'||r.info?.hit?.endsWith('@m-more')))&&
         rows.some(r=>r.event==='pointerdown:bubble'&&r.info?.shellState?.press==='held'));
       record('recorder control · blur is held, cancellation names its release, view request and shown state are distinct',
         press?.info?.shellState?.press==='blurred'&&events.includes('press-release:pointercancel')&&
         events.indexOf('press-blur')<events.indexOf('shell-off')&&events.includes('view-request:programs')&&events.includes('view-shown:programs'));
+      record('recorder control · the existing action-row late-click disposition is observable even with recording enabled later',
+        swallowed&&events.includes('action-late-click-swallowed'));
       // Age ONLY the recorder's clock after the behavioral probe; no 11-second sleep or product timing assumption.
       const now=w.performance.now.bind(w.performance);Object.defineProperty(w.performance,'now',{configurable:true,value:()=>now()+11000});
       const aged=await copyLog(el),old=records(aged),last=old.at(-1)?.ms;

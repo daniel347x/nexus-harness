@@ -3599,6 +3599,7 @@ const phoneManager = (() => {
   }
   const PHONE_VIEWS=['chat','programs','context','glimpse'];
   function showPhoneView(view) {
+    stripLog?.record('view-request:'+view);
     setMaximized(null); setMoreMenu(false); closeTune();
     state.view=view;
     $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
@@ -3618,16 +3619,18 @@ const phoneManager = (() => {
       state.contextNext.clear(); state.ocContextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false);
       void window.OCChatGPTAccounts?.get($('chatgpt-account'))?.refresh(); void poll();
     } else { state.nextList=0; void poll(); }
+    stripLog?.record('view-shown:'+view);
   }
   function updatePhoneViewport() {
     const viewport=window.visualViewport, style=document.documentElement.style, height=viewport?.height || window.innerHeight;
     style.setProperty('--m-viewport-top',(viewport?.offsetTop || 0)+'px');
     // Under a pressed text-box button the shell keeps its height (the chat is one screen tall, so a resize would move the
     // button); it follows the screen's top only, and the tap's end applies the rest (wireThumbStrip letGo).
-    if (thumbStrip?.held()) return;
+    if (thumbStrip?.held()) { stripLog?.record('viewport-held'); return; }
     style.setProperty('--m-viewport-height',height+'px');
     document.body.dataset.keyboard=String(window.innerHeight-height > 120);
     thumbStrip?.fit();  // the keyboard shell keeps the text box and its buttons at home as the keyboard comes and goes
+    stripLog?.record('viewport-fit');
   }
   // The keyboard shell's handle (wireThumbStrip), so maximize can hand the shell back.
   let thumbStrip=null;
@@ -3635,7 +3638,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone keyboard shell: while the draft has focus, #m-page is fixed over visualViewport and #m-scroll scrolls inside it, the chat one screen tall, its right-edge strip immovable. stripScroll joins frame, conversation history and rows above into one continuous scroll; a downward flick rests at home with the draft and buttons visible. Nothing moves under the caret-placing focus tap, even when iOS places it later: m.css reserves the strip's room so draft text never rewraps, and opening on focus keeps the box's screen position until a viewport resize brings it home. Home follows layout changes until a drag/touch moves away. A draft showing its end before focus keeps its INNER scroll at the end after viewport size/pan or box-height changes and subsequent fits, normal or maximized; no focus-time scroll, caret write, timer or scroll-event correction. A compact box keeps the opening tap's last-line caret; a tall/maximized editor leaves a caret before nonblank trailing text to native scrolling instead of pinning it off screen. A pre-scrolled-up draft is untouched; its own touchmove/wheel/navigation, second tap, range selection, mid-text input or blur releases the end pin. Independently, the conversation's top visible reading line is taken afresh on each shell opening/closing and restored after sync/off/fit, viewport resize/pan and iOS page scroll-back, using visualViewport.pageTop less window.scrollY for iOS WebKit and Chrome client coordinates. This corrects the shell's conversation rewrap without scroll anchoring; Dan's press/touch/wheel releases that line, and Following keeps following instead. Composer and top-view button presses hold frame height/home/blur-shell-off until their ordinary click, cancellation or next press elsewhere, so blur cannot restore the old document scroll and move a revealed view button before hit-testing. Native slides still scroll the shell and cancel the press; no timer, synthetic view click or scroll reversal. wireTapOnLift still acts only the composer action row on lift. Only the exact conversation end counts as Following while the strip drives, never rejudged by its delayed scroll event. A strip tap blurs, a drag keeps focus/range; the maximized draft has its own thumb margin.,
+  //   comment=Phone keyboard shell: while the draft has focus, #m-page is fixed over visualViewport and #m-scroll scrolls inside it, the chat one screen tall, its right-edge strip immovable. stripScroll joins frame, conversation history and rows above into one continuous scroll; a downward flick rests at home with the draft and buttons visible. Nothing moves under the caret-placing focus tap, even when iOS places it later: m.css reserves the strip's room so draft text never rewraps, and opening on focus keeps the box's screen position until a viewport resize brings it home. Home follows layout changes until a drag/touch moves away. A draft showing its end before focus keeps its INNER scroll at the end after viewport size/pan or box-height changes and subsequent fits, normal or maximized; no focus-time scroll, caret write, timer or scroll-event correction. A compact box keeps the opening tap's last-line caret; a tall/maximized editor leaves a caret before nonblank trailing text to native scrolling instead of pinning it off screen. A pre-scrolled-up draft is untouched; its own touchmove/wheel/navigation, second tap, range selection, mid-text input or blur releases the end pin. Independently, the conversation's top visible reading line is taken afresh on each shell opening/closing and restored after sync/off/fit, viewport resize/pan and iOS page scroll-back, using visualViewport.pageTop less window.scrollY for iOS WebKit and Chrome client coordinates. This corrects the shell's conversation rewrap without scroll anchoring; Dan's press/touch/wheel releases that line, and Following keeps following instead. Composer and top-view button presses hold frame height/home/blur-shell-off until their ordinary click, cancellation or next press elsewhere, so blur cannot restore the old document scroll and move a revealed view button before hit-testing. Native slides still scroll the shell and cancel the press; no timer, synthetic view click or scroll reversal. wireTapOnLift still acts only the composer action row on lift. Only the exact conversation end counts as Following while the strip drives, never rejudged by its delayed scroll event. A strip tap blurs, a drag keeps focus/range; the maximized draft has its own thumb margin. Opt-in diagnostics observe press ownership, saved document scroll and each shell/home/off write without changing their behavior.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -3670,7 +3673,10 @@ const phoneManager = (() => {
     const draftSelection=()=>{ if (document.activeElement === box && box.selectionStart !== box.selectionEnd) releaseDraftEnd(); };
     box.addEventListener('select',draftSelection); document.addEventListener('selectionchange',draftSelection);
     box.addEventListener('input',()=>{ if (box.selectionEnd !== box.value.length) releaseDraftEnd(); },{capture:true});
-    function goHome() { view.scrollTop=homeAt(); home=true; }
+    function goHome() {
+      const was=view.scrollTop; view.scrollTop=homeAt(); home=true;
+      if (view.scrollTop !== was) stripLog?.record('go-home',undefined,{from:was,to:view.scrollTop});
+    }
     function stop() {
       glideRun++; cancelAnimationFrame(glide); glide=0; carry=0; drag=null; settle=null; delete strip.dataset.pressed; state.stripDriving=false;
     }
@@ -3736,14 +3742,21 @@ const phoneManager = (() => {
       shell=on; stop(); stripLog?.record(on ? 'shell-on' : 'shell-off');
       if (on && was === null) goHome();
       else if (on) {
+        const at=view.scrollTop;
         view.scrollTop+=box.getBoundingClientRect().top-was;
+        if (view.scrollTop !== at) stripLog?.record('sync-keep',undefined,{from:at,to:view.scrollTop});
         home=Math.abs(view.scrollTop-homeAt()) < 2; if (!home) settle=view.clientHeight;
       }
       keepReading();
     }
     function off() {
+      stripLog?.record('off-enter');
       const was=shell; sync(false);
-      if (was && pageScroll) { window.scrollTo(0,pageScroll); keepReading(); }
+      if (was && pageScroll) {
+        const from=window.scrollY; window.scrollTo(0,pageScroll); keepReading();
+        stripLog?.record('off-page-scroll',undefined,{from,to:window.scrollY,requested:pageScroll});
+      }
+      stripLog?.record('off-done');
     }
     // A tap that focuses the box places its caret at the finger's point in the layout as the browser finds it then, which
     // on iOS can be after this handler and after the next task. So the shell moves nothing under the finger: the box's
@@ -3754,20 +3767,28 @@ const phoneManager = (() => {
       draftOpening={viewport:draftViewport(),top:window.visualViewport?.offsetTop || 0,height:box.clientHeight,resized:false};
       if (!shell) pageScroll=window.scrollY; sync(true,true);
     });
-    box.addEventListener('blur',()=>{ releaseDraftEnd(); draftOpening=null; if (press) press.blurred=true; else off(); });
+    box.addEventListener('blur',()=>{
+      releaseDraftEnd(); draftOpening=null;
+      if (press) { press.blurred=true; stripLog?.record('press-blur'); }
+      else { stripLog?.record('blur-off'); off(); }
+    });
     // A finger on a text-box button (or its release link) or a top view button holds the shell until that tap's click: no
     // home keeping (the status line changing size), no new frame height (the keyboard resizing; updatePhoneViewport) and
     // no shell going off on a blur moves the button between the touch and the click, which iOS hit-tests again where the
     // finger lifted. With the top row revealed by a native slide, off() would also restore the document's pre-focus scroll
     // and throw that row off screen before Programs/Context got their click. Keep that same press lifetime for both rows;
     // their ordinary click still owns the action. A cancelled native scroll or the next press elsewhere lets go too.
-    function letGo() {
-      const held=press; press=null; if (!held) return;
+    function letGo(event) {
+      const held=press;
+      if (held) stripLog?.record('press-release:'+(event?.type || 'other'));
+      press=null; if (!held) return;
       if (held.blurred && document.activeElement !== box) off();
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
-      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button')) press=press || {blurred:false}; else letGo();
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button')) {
+        press=press || {blurred:false}; stripLog?.record('press-start');
+      } else letGo(event);
     },true);
     document.addEventListener('click',letGo);
     for (const node of [$('composer'),$('views')]) node.addEventListener('pointercancel',letGo);
@@ -3857,7 +3878,12 @@ const phoneManager = (() => {
       if (state.follow && room(conv)-conv.scrollTop > .5) conv.scrollTop=conv.scrollHeight;
       if (press) return;
       if (shell && settle !== null && Math.abs(view.clientHeight-settle) > .5) { settle=null; home=true; }
-      if (shell && home && !drag && !glide) { const at=homeAt(); if (Math.abs(view.scrollTop-at) > .5) view.scrollTop=at; }
+      if (shell && home && !drag && !glide) {
+        const at=homeAt();
+        if (Math.abs(view.scrollTop-at) > .5) {
+          const from=view.scrollTop; view.scrollTop=at; stripLog?.record('fit-home',undefined,{from,to:view.scrollTop});
+        }
+      }
       if (!drag && !glide) keepReading();
       if (draftEnd && draftOpening && document.activeElement === box && box.clientHeight > 0) {
         const viewport=draftViewport(), top=window.visualViewport?.offsetTop || 0, height=box.clientHeight;
@@ -3875,13 +3901,14 @@ const phoneManager = (() => {
     // The page scrolling under the conversation moves what is on screen of it (iOS scrolls the page back as the keyboard
     // leaves, after the shell has gone): the held line goes back to the top.
     window.addEventListener('scroll',()=>{ if (hold && !press && !drag && !glide) keepReading(); },{passive:true});
-    return {sync:()=>sync(document.activeElement === box),fit,held:()=>!!press};
+    return {sync:()=>{ stripLog?.record('shell-sync'); sync(document.activeElement === box); },fit,held:()=>!!press,
+      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',hold:!!hold,draftEnd})};
   }
   // @beacon[
   //   id=opc-pane@phoneTapOnLift,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The text box's action row (Refine, After ---, ⋯, Send) acts when a touch lifts on a button, not on the click iOS sends after it: between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A lift within 12 px of its touch and inside the button as it was then clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). The pointerdown selection guard (wirePasteSelection) is untouched; mouse, keyboard and VoiceOver keep the ordinary click.,
+  //   comment=The text box's action row (Refine, After ---, ⋯, Send) acts when a touch lifts on a button, not on the click iOS sends after it: between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A lift within 12 px of its touch and inside the button as it was then clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). The pointerdown selection guard (wirePasteSelection) is untouched; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a swallowed late click even when its capture listener was enabled after this handler.,
   // ]
   function wireTapOnLift() {
     let tap=null, swallowUntil=0;
@@ -3901,7 +3928,10 @@ const phoneManager = (() => {
     window.addEventListener('click',event=>{
       if (!swallowUntil) return;
       const late=performance.now() < swallowUntil; swallowUntil=0;
-      if (late) { event.preventDefault(); event.stopImmediatePropagation(); }
+      if (late) {
+        stripLog?.record('action-late-click-swallowed',event.clientY,{target:event.target?.id || event.target?.tagName,x:event.clientX,y:event.clientY});
+        event.preventDefault(); event.stopImmediatePropagation();
+      }
     },true);
   }
   // ⋯ → Strip diagnostics (or ?thumbdebug=1): null until switched on for this page load.
@@ -3910,19 +3940,24 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStripLog,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=On-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1, for this page load: strip pointer/glide, focus/blur/shell, reading-line hold:N and inner-draft draft-pin:N corrections, viewport/window/scroller events and frames during a drag/glide. Each row carries the finger, view/conversation/draft scroll positions and maxima, caret range, windowY, visualViewport offsets/height/pageTop and shell/strip screen boxes. Copy retains the last 10 s, also shown below setup; browser-only, no request or stored log.,
+  //   comment=Passive on-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1. Format 2 retains interaction/input/focus/press/view and shell-owner milestones since recording began, with continuous geometry only for the last 10 s. Window capture/bubble rows distinguish original target/hit, native event provenance and focus before/after app handlers; snapshots include the actual views/Programs boxes, draft length (never text), selected view, saved page scroll and press/home/hold ownership, beside the existing viewport/scroller/caret columns. Existing shell writes name their from/to and call site; no input/focus/scroll behavior change, request or stored log.,
   // ]
   function phoneStripLog() {
-    const rows=[], t0=performance.now(), KEEP_MS=10000, n=v=>Number.isFinite(v) ? String(Math.round(v*10)/10) : '-';
+    const recent=[], milestones=[], t0=performance.now(), KEEP_MS=10000, n=v=>Number.isFinite(v) ? String(Math.round(v*10)/10) : '-';
     let frames=0, until=0;
-    const record=(kind, finger)=>{
+    const identity=node=>node?.id || (node?.tagName ? node.tagName.toLowerCase()+(node.closest?.('[id]')?.id ? '@'+node.closest('[id]').id : '') : '-');
+    const bounds=node=>{ const r=node.getBoundingClientRect(); return [r.left,r.top,r.width,r.height].map(v=>Math.round(v*10)/10); };
+    const prune=now=>{ while (recent.length && (recent.length > 4000 || now-recent[0][0] > KEEP_MS)) recent.shift(); };
+    const record=(kind, finger, detail={}, milestone=false)=>{
       const now=performance.now(), vv=window.visualViewport, view=$('scroll'), conv=$('conversation'), box=$('draft');
       const shellBox=$('page').getBoundingClientRect(), stripBox=$('thumb').getBoundingClientRect();
-      rows.push([now,[n(now-t0),kind,n(finger),n(view.scrollTop),n(view.scrollHeight-view.clientHeight),n(conv.scrollTop),n(conv.scrollHeight-conv.clientHeight),
+      const info={view:state.view,focus:identity(document.activeElement),draftLength:box.value.length,documentY:document.scrollingElement?.scrollTop,
+        views:bounds($('views')),programs:bounds($('view-programs')),shellState:thumbStrip?.diagnostics(),...detail};
+      (milestone ? milestones : recent).push([now,[n(now-t0),kind,n(finger),n(view.scrollTop),n(view.scrollHeight-view.clientHeight),n(conv.scrollTop),n(conv.scrollHeight-conv.clientHeight),
         n(window.scrollY),n(vv?.offsetTop),n(vv?.height),n(vv?.pageTop),n(window.innerHeight),n(shellBox.top),n(shellBox.height),n(stripBox.top),n(stripBox.height),
         state.follow ? 'follow' : '-',document.body.dataset.thumb === 'on' ? (state.maximized ? 'maximized' : 'shell') : '-',
-        n(box.scrollTop),n(box.scrollHeight-box.clientHeight),n(box.selectionStart),n(box.selectionEnd)].join(' ')]);
-      while (rows.length > 4000 || now-rows[0][0] > KEEP_MS) rows.shift();
+        n(box.scrollTop),n(box.scrollHeight-box.clientHeight),n(box.selectionStart),n(box.selectionEnd)].join(' ')+' | '+JSON.stringify(info)]);
+      prune(now);
     };
     // Every frame while a drag or glide runs, and a little after it: what the screen did between the events.
     const frame=()=>{ record('frame'); frames=performance.now() < until ? requestAnimationFrame(frame) : 0; };
@@ -3931,23 +3966,39 @@ const phoneManager = (() => {
     $('scroll').addEventListener('scroll',()=>record('view-scroll'),{passive:true});
     $('conversation').addEventListener('scroll',()=>record('conv-scroll'),{passive:true});
     $('draft').addEventListener('scroll',()=>record('draft-scroll'),{passive:true});
-    $('draft').addEventListener('focus',()=>record('focus')); $('draft').addEventListener('blur',()=>record('blur'));
-    record('start');
+    // Window capture runs before the document's press handler and the draft's blur/input handlers, even when recording
+    // was enabled later. Bubble sees their effects. No preventDefault, focus, caret, scroll or activation writes here.
+    const eventRow=(event,phase)=>{
+      const point=event.changedTouches?.[0] || event, x=point.clientX, y=point.clientY;
+      const detail={target:identity(event.target),related:identity(event.relatedTarget),trusted:event.isTrusted,defaultPrevented:event.defaultPrevented};
+      if (Number.isFinite(x) && Number.isFinite(y)) Object.assign(detail,{x,y,hit:identity(document.elementFromPoint(x,y)),pointerType:event.pointerType || (event.changedTouches ? 'touch' : 'mouse'),
+        targetBox:event.target?.getBoundingClientRect ? bounds(event.target) : null});
+      if ('inputType' in event) Object.assign(detail,{inputType:event.inputType,dataLength:typeof event.data === 'string' ? event.data.length : null,composing:event.isComposing});
+      record(event.type+':'+phase,y,detail,true);
+    };
+    for (const kind of ['pointerdown','pointerup','pointercancel','touchstart','touchend','touchcancel','mousedown','mouseup','click','focus','blur','focusin','focusout','beforeinput','input','paste']) {
+      window.addEventListener(kind,event=>eventRow(event,'capture'),{capture:true,passive:true});
+      if (kind !== 'focus' && kind !== 'blur') window.addEventListener(kind,event=>eventRow(event,'bubble'),{passive:true});
+    }
+    record('start',undefined,{},true);
     return {
-      record(kind, finger) {
-        record(kind,finger); until=Math.max(until,performance.now()+600);
+      record(kind, finger, detail) {
+        record(kind,finger,detail,!/^(move|glide|hold:|draft-pin:)/.test(kind)); until=Math.max(until,performance.now()+600);
         if (!frames) frames=requestAnimationFrame(frame);
       },
-      text:()=>['Thumb strip diagnostics · '+new Date(Date.now()).toISOString()+' · '+rows.length+' rows, the last '+KEEP_MS/1000+' s',navigator.userAgent,
+      text:()=>{
+        prune(performance.now()); const rows=[...milestones,...recent].sort((a,b)=>a[0]-b[0]);
+        return ['Thumb strip diagnostics · '+new Date(Date.now()).toISOString()+' · format 2 · '+milestones.length+' interaction rows since recording began; '+recent.length+' geometry rows, the last '+KEEP_MS/1000+' s',navigator.userAgent,
         'screen '+screen.width+'x'+screen.height+' @'+devicePixelRatio+' · window '+innerWidth+'x'+innerHeight+' · standalone '+(navigator.standalone === true)+
           ' · visualViewport '+!!window.visualViewport,
-        'columns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight vvPageTop innerHeight shellTop shellHeight stripTop stripHeight follow mode draftTop draftMax caretStart caretEnd',
-        ...rows.map(row=>row[1])].join('\n')};
+        'columns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight vvPageTop innerHeight shellTop shellHeight stripTop stripHeight follow mode draftTop draftMax caretStart caretEnd | JSON (view, focus, draftLength, documentY, views/Programs [left,top,width,height], shellState; event target/hit/provenance, input type/length only)',
+        ...rows.map(row=>row[1])].join('\n');
+      }};
   }
   function startStripLog() {
     if (stripLog) return;
     stripLog=phoneStripLog();
-    const item=$('strip-log'); item.firstChild.textContent='Copy strip diagnostics'; item.lastChild.textContent='Recording: copies the last 10 s for the Manager';
+    const item=$('strip-log'); item.firstChild.textContent='Copy strip diagnostics'; item.lastChild.textContent='Recording: interactions since start, geometry for the last 10 s';
   }
   // ⋯ → Strip diagnostics: the first tap starts recording, each later tap copies the log for the Manager chat.
   async function phoneStripDiagnostics() {
@@ -4073,7 +4124,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/Send, the ⋯ menu, First/Latest and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/Send, the ⋯ menu, First/Latest and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4092,6 +4143,7 @@ const phoneManager = (() => {
     } catch (e) { notice('Phone draft recovery unavailable: '+e.message,true); }
     restoreJournals(); restoreControls(); restoreOpenCodeLaunch(); showSetup(); fitDraft(); setMaximized(null);
     compactDraft.addEventListener('change',fitDraft);
+    if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();
     wirePasteSelection();
     $('paste').addEventListener('click',()=>{const pasting=phonePaste(); setMoreMenu(false); return pasting;}); // the clipboard read starts first
     for (const key of Object.keys(EXTRAS)) $(key+'-toggle').addEventListener('click',()=>setExtra($(EXTRAS[key]).hidden ? key : null));
@@ -4105,7 +4157,6 @@ const phoneManager = (() => {
     wireTapOnLift();  // Refine, After ---, ⋯ and Send act on a touch's lift, before the shell can come or go under the finger
     // ⋯ → Strip diagnostics, or /m?thumbdebug=1 recording from the start.
     $('strip-log').addEventListener('click',()=>void phoneStripDiagnostics());
-    if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
     $('refine').addEventListener('click',paneActivity('refine',()=>phoneRefine()));
