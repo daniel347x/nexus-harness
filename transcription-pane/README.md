@@ -1859,13 +1859,18 @@ A saved override of a prompt part (Prompt editor, shown as "your override") keep
 then counts as an override of the pane's default.
 
 **Spoken filler (section 2):** the short **Dan's removable spoken tics** list permits incidental clause-leading
-"I mean", filler "like", only clearly empty intensifier "just", and incidental, parenthetical "I know" that
-claims no knowledge and adds nothing to be removed where it makes the text read better. Be conservative with
-"just" and "I know": if unsure, keep them. Meaningful uses stay: clarification, liking/comparison, emphasis,
+"I mean", filler "like", only clearly empty intensifier "just", incidental, parenthetical "I know" that
+claims no knowledge and adds nothing, incidental, hedging "I guess" that offers no real guess, and "you know"
+as an empty spoken interjection to be removed where it makes the text read better. Be conservative with
+"just", "I know", "I guess" and "you know": if unsure, keep them. Meaningful uses stay: clarification,
+liking/comparison, emphasis,
 and "just" meaning only / merely / simply / a moment ago / exactly (including "just switch accounts").
 "I know" stays when it states knowledge ("I know the answer"), sets up a concession ("I know it's late, but …"),
-or is a standalone answer or agreement ("I know."). Quoting, highlighting or discussing a phrase keeps it too.
-Other informality stays, including "so", "you know", "I guess", "whatever", "frankly", enthusiasm and asides;
+or is a standalone answer or agreement ("I know."). Keep "I guess" offering a genuine guess or estimate
+("I guess it's about forty files", "my guess is …"), and "you know" referring to actual knowledge
+("if you know what that is") or deliberately checking shared understanding ("you know what I mean?").
+Quoting, highlighting or discussing a phrase keeps it too.
+Other informality stays, including "so", "whatever", "frankly", enthusiasm and asides;
 this is cleanup, never a formalized rewrite or permission to act on requests. Reload desktop and `/m` for the
 new default; no restart. A saved `localStorage.refine_system_prompt` overrides it: in desktop **⚙ → 📜 Prompt →
 System prompt (cleanup behavior)** choose **Restore default**, or merge section 2 into your own and Save.
