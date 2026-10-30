@@ -452,6 +452,8 @@ entry (or a reload) returns to the live list. An archived conversation opens rea
 or in Chat through Read › (phone): its prompts, answers and a one-line preview of each tool call (no thinking), its
 older turns as Dan scrolls, a call's **↳ Open child conversation** opening the archived child; it is never a Send,
 Refine, Inspect or context target. Before the first sweep the list says the archive is empty.
+History hides live program/session stars, 📌 pins, Rename and the per-program/global ★ show-starred controls;
+their write paths are inert there too. Read ›, glances, Copy, folds, filters and Show more remain available.
 Activate with the Manager's guarded host restart (`program_activity` in health `implemented`),
 `transcription-pane/start.sh restart` (view/pins routes and independent caches), then a desktop
 and phone page reload. Before the host restart, a slow settings-window list supplies idle

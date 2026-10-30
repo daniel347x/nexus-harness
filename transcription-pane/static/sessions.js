@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: phone Read and session Star/Unstar live in actions menus with only a lit margin star on marked sessions; desktop conversation icons and program controls stay put. Section/Pinned filters and favorite paths retain placement and scoped folds; open menus hold replacement and detail lanes stay intact.,
+  //   comment=Shared viewer/sidebar owner: History hides live star/pin/rename and show-starred actions and guards their write paths; reading and folds stay available. Live session menus and margin stars retain their keys with desktop conversation icons and program controls unchanged; menus hold replacement and detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -820,7 +820,7 @@
     // Visual pins deliberately share only the canonical identity grammar with ★, never its store or writes.
     function showcaseKey(entry) { return entry.key.startsWith('p:')?'program:'+entry.core:entry.node?.backend==='opencode'?'session:opencode:'+entry.node.row.id:starKey(entry.row || entry.node?.row); }
     function showcaseButton(key) {
-      if(!key)return null;
+      if(state.archive || !key)return null;
       const on=Object.hasOwn(state.showcase,key),button=element('span','📌','session-showcase');
       button.classList.toggle('showcased',on);button.dataset.showcase=key;
       button.title=(on?'Unpin from Pinned':'Pin to Pinned')+' · visual only; stars and cards stay unchanged';
@@ -847,17 +847,20 @@
     //   id=opc-pane@toggleShowcase,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One-click visual pin/unpin through /api/showcase only, optimistic with per-key write ordering and stale-read protection. Failed writes restore the prior display and say so; no confirmation, cap, favorites/card mutation or program-record change.,
+    //   comment=Live-list visual pin/unpin through /api/showcase only; History blocks stale controls and not-yet-dispatched queued writes. Optimistic per-key ordering and stale-read protection retain rollback on failure; no favorites/card or program-record mutation.,
     // ]
     async function toggleShowcase(key) {
+      if(state.archive)return;
       const previous=state.showcase[key],on=!Object.hasOwn(state.showcase,key),revision=++state.showcaseRevision;
       state.showcaseVersions.set(key,revision);
       if(on)state.showcase[key]={pinned_at:Date.now()/1000};else delete state.showcase[key];inventory(true);
-      const write=(state.showcaseQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>json('/api/showcase',{
+      const write=(state.showcaseQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>state.archive?null:json('/api/showcase',{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})},Infinity));
       state.showcaseQueues.set(key,write);
       try {
-        const data=await write;if(data?.schemaVersion!==1 || !data.showcase)throw Error('invalid showcase schema');
+        const data=await write;
+        if(data===null){if(state.showcaseVersions.get(key)===revision){if(previous)state.showcase[key]=previous;else delete state.showcase[key];}return;}
+        if(data?.schemaVersion!==1 || !data.showcase)throw Error('invalid showcase schema');
         if(state.showcaseVersions.get(key)===revision){if(data.showcase[key])state.showcase[key]=data.showcase[key];else delete state.showcase[key];}
       } catch(e) {
         if(state.showcaseVersions.get(key)===revision){if(previous)state.showcase[key]=previous;else delete state.showcase[key];}
@@ -871,10 +874,10 @@
     //   id=opc-pane@starButton,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing durable ★ control: session menu actions say Star or Unstar and keep the same key and toggle; program controls retain their original labels and card-group colours (red needs you green forgettable grey unjudged gold running).,
+    //   comment=Live-list durable ★ control only, absent in History: session menus say Star or Unstar with unchanged keys; program controls retain labels and card-group colours (red needs you green forgettable grey unjudged gold running).,
     // ]
     function starButton(key,program=false) {
-      if(!key || state.starsAvailable!==true)return null;
+      if(state.archive || !key || state.starsAvailable!==true)return null;
       const on=Object.hasOwn(state.stars,key),button=element('span',on?'★':'☆','session-star');
       button.classList.toggle('starred',on);button.dataset.star=key;
       if(!program)button.dataset.menuLabel=on?'Unstar':'Star';
@@ -906,19 +909,23 @@
     //   id=opc-pane@toggleStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Toggle one durable session/program/subagent star without confirmation or cap; per-key queues/revisions keep overlapping reads and writes honest, and a post-action local card read cannot be lost behind a periodic read. The one SessionPins store owns persistence; an older pane's 404 hides stars without hiding the list.,
+    //   comment=Toggle one live session/program/subagent star; History blocks stale controls and not-yet-dispatched queued writes. Per-key queues/revisions retain overlapping-read/write ordering and local card refresh. SessionPins owns persistence; an older pane's 404 hides stars without hiding the list.,
     // ]
     async function toggleStar(key) {
+      if(state.archive)return;
       const previous=state.stars[key],on=!Object.hasOwn(state.stars,key),revision=++state.starRevision;
       state.starVersions.set(key,revision);
       if(on)state.stars[key]={pinned_at:Date.now()/1000};else delete state.stars[key];inventory();
-      const write=(state.starQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>json('/api/pins',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})}));
+      const write=(state.starQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>state.archive?null:json('/api/pins',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})}));
       state.starQueues.set(key,write);
       try {
         const data=await write;
-        if(data?.schemaVersion!==1 || !data.pins || typeof data.pins!=='object')throw new Error('invalid pins schema');
-        if(state.starVersions.get(key)===revision){if(Object.hasOwn(data.pins,key))state.stars[key]=data.pins[key];else delete state.stars[key];}
-        void list();void ocList();
+        if(data===null){if(state.starVersions.get(key)===revision){if(previous)state.stars[key]=previous;else delete state.stars[key];}}
+        else {
+          if(data?.schemaVersion!==1 || !data.pins || typeof data.pins!=='object')throw new Error('invalid pins schema');
+          if(state.starVersions.get(key)===revision){if(Object.hasOwn(data.pins,key))state.stars[key]=data.pins[key];else delete state.stars[key];}
+          void list();void ocList();
+        }
       } catch(e) {
         if(e.code===404){state.starsAvailable=false;state.stars={};}
         else {if(state.starVersions.get(key)===revision){if(previous)state.stars[key]=previous;else delete state.stars[key];}
@@ -964,9 +971,10 @@
     //   id=opc-pane@openProgramCards,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Instant local Purpose/Result/Owed cards outside the rebuilding sidebar: one card or every favorite in the server's groups, never View or a conversation switch. Desktop closes outside/Esc; phone borrows the whole screen. Only a single open starts a fail-soft fresh heal; local list/post-action reads retain touch/scroll anchors, and Undo outlives the pop-up.,
+    //   comment=Live-list Purpose/Result/Owed cards outside the rebuilding sidebar: one card or every favorite in the server's groups; History cannot open live actions. Desktop closes outside/Esc and phone borrows the screen. Single open starts a fail-soft fresh heal; local refreshes retain anchors and Undo outlives the pop-up.,
     // ]
     function openProgramCards(core=null) {
+      if(state.archive)return;
       closeProgramCards();
       const popup={core,expanded:new Set(),shown:null,touch:false,scrolled:0,timer:null,opener:doc.activeElement};state.cards.popup=popup;
       if(sidebarOnly)try{view.parent?.opcProgramCards?.(true);}catch(_){}
@@ -1062,6 +1070,7 @@
     }
     // Share the star owner's per-key queues and revision discipline; no second store or JS grouping rule.
     async function changeProgramCards(action,cores,cleared=null) {
+      if(state.archive)return;
       const cards=state.cards,keys=cores.map(core=>'program:'+core),revision=++state.starRevision;
       const previous=new Map(keys.map(key=>[key,state.stars[key]]));
       for(const key of keys)state.starVersions.set(key,revision);
@@ -1070,10 +1079,10 @@
       const path=action==='keep'?'/api/pins':'/api/program-cards/'+action;
       const body=action==='keep'?{schemaVersion:1,key:keys[0],mark:keep?'keep':null}:action==='clear'?{schemaVersion:1,cores}:{schemaVersion:1,cleared};
       const write=Promise.all(keys.map(key=>(state.starQueues.get(key) || Promise.resolve()).catch(()=>{})))
-        .then(()=>json(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},Infinity));
+        .then(()=>state.archive?null:json(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},Infinity));
       for(const key of keys)state.starQueues.set(key,write);
       try {
-        const data=await write;if(data?.schemaVersion!==1 || !data.pins)throw Error('invalid pins schema');
+        const data=await write;if(data===null)return;if(data?.schemaVersion!==1 || !data.pins)throw Error('invalid pins schema');
         for(const key of keys)if(state.starVersions.get(key)===revision){if(data.pins[key])state.stars[key]=data.pins[key];else delete state.stars[key];}
         if(action==='keep' && !data.pins[keys[0]])notice('Not starred: Keep marks an existing favorite. Use ★ to star it.');
         if(action==='clear' && data.cleared?.length)cards.undo.push(data.cleared);
@@ -1088,9 +1097,9 @@
       }
     }
     function paintCardUndo() {
-      $('program-card-undo')?.remove();const cards=state.cards,cleared=cards.undo.at(-1);if(!cleared)return;
+      $('program-card-undo')?.remove();const cards=state.cards,cleared=cards.undo.at(-1);if(state.archive || !cleared)return;
       const toast=element('div',undefined,'program-card-undo');toast.id='program-card-undo';toast.setAttribute('role','status');
-      const undo=cardButton('Undo','program-card-undo-button',()=>{if(cards.undoBusy)return;cards.undoBusy=true;undo.disabled=true;void changeProgramCards('restore',cleared.map(p=>p.core),cleared);});
+      const undo=cardButton('Undo','program-card-undo-button',()=>{if(state.archive || cards.undoBusy)return;cards.undoBusy=true;undo.disabled=true;void changeProgramCards('restore',cleared.map(p=>p.core),cleared);});
       undo.disabled=cards.undoBusy;toast.append(element('span','Cleared '+cleared.length+' star'+(cleared.length===1?'':'s')),undo);doc.body.append(toast);
     }
     // An OpenCode tree row (an /api/opencode/programs row, or its 📦 History copy) is outlined by its own ses_ id.
@@ -1792,10 +1801,10 @@
     //   id=opc-pane@foldFavorites,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Program/global ★ paths toggle through foldSubtree and minimalOpen reading session stars only: collapse open trees first otherwise reveal minimal paths through quiet bars section folds paging and active-only overlays. Global returns any narrower Show filter to every session; no star or target mutation.,
+    //   comment=Live program/global ★ paths through foldSubtree and minimalOpen using session stars only; History does nothing. Collapse open trees first otherwise reveal minimal paths through bars folds paging and active-only overlays. Global resets narrower Show filters; no star or target mutation.,
     // ]
     function foldFavorites(root=null,entry=root) {
-      if(!state.tree)return;
+      if(state.archive || !state.tree)return;
       const reset=!root && ($('sessions-role').value || 'all')!=='all';
       if(reset){$('sessions-role').value='all';inventory(true);}
       const collapse=!reset && (root?viewOpen(root.key,root.live || root.active,entry):treeExpanded());
@@ -2039,6 +2048,7 @@
     }
     function favoritesLabel() {
       const button=$('sessions-favorites');if(!button)return;
+      button.hidden=!!state.archive;
       const collapse=($('sessions-role').value || 'all')==='all' && treeExpanded();
       button.title=collapse?'Starred sessions: collapse open trees first; press again to open only the paths to starred sessions':
         'Show starred sessions: open only their minimal paths across every program and freestanding tree (program stars do not count)';
@@ -2750,7 +2760,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with tight name-adjacent counts phone Read and Star/Unstar in session menus and display-only margin stars. Section/Pinned filters retain placement home order and stubs; roles stay flat. Menus hold replacement; favorite paths scoped folds pins/cards and independent detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees with session menus and margin stars; History omits live star/pin/rename and show-starred controls while reading and folds stay available. Section filters retain home order and stubs; roles stay flat. Menus hold replacement and independent detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2948,7 +2958,7 @@
         const actions=element('span',undefined,'session-actions');
         if(readable(row))actions.append(readChip(claudeOpen(row,displayName(row))));
         if(star)actions.append(star);
-        if(!sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
+        if(!state.archive && !archived(row) && !sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
           const pencil=element('span','✎','session-rename');pencil.title='Rename this session (display name only; an empty name restores the automatic one)';
           pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));actions.append(pencil);
         }
@@ -3085,9 +3095,9 @@
           const kept=[...state.auto].slice(-PROGRAM_AUTO_MAX);state.auto=new Set(kept);storeList(PROGRAM_AUTO,kept);
           if(autoOn)inventory();else foldTo(minimalOpen);
         });
-        title.append(fold,favorites);
+        title.append(fold);if(!state.archive)title.append(favorites);
         const rare=[shut,expand,auto,programHeading(p,head,name),starButton('program:'+p.core,true),showcaseButton('program:'+p.core)];
-        if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
+        if(!state.archive && state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
           card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';rare.push(card);}
         const meters=element('span',undefined,'program-meters');
         const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');
@@ -3216,10 +3226,10 @@
     //   id=opc-pane@renameSession,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Sidebar rename: the row's name turns into an input (Enter or leaving saves, Escape cancels, empty restores the automatic name) and writes the same display-only name store New Manager writes; never identity or Send authority.,
+    //   comment=Live-sidebar rename only; History and archived rows cannot start or save a rename. Enter or leaving saves Escape cancels and empty restores the automatic name in New Manager's display-only name store; never identity or Send authority.,
     // ]
     function startRename(row,open) {
-      if(state.renaming || !open.parentNode)return;
+      if(state.archive || archived(row) || state.renaming || !open.parentNode)return;
       const current=sessionName(row),automatic=current===row.uuid || /^Session [0-9a-f]{8}$/.test(current);
       const input=element('input',undefined,'session-rename-input');input.type='text';input.maxLength=80;input.spellcheck=false;
       input.value=automatic?'':current;input.placeholder='Manager-Session-NNN';input.setAttribute('aria-label','New name for '+current);
@@ -3228,7 +3238,7 @@
       const finish=async save=>{
         if(done)return;done=true;
         const value=input.value.trim();
-        if(save && value!==(automatic?'':current)) {
+        if(save && !state.archive && !archived(row) && value!==(automatic?'':current)) {
           notice('Renaming …');
           try {
             const data=await json('/api/claude/rename',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -3508,9 +3518,10 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE sidebar live/History source switch: supersede live reads, clear their load caption and row/evidence/detail caches, then set state.archive, the one polling/rendering flag; History fills the same inventory/oc fields without new host reads, conversation or Send changes.,
+    //   comment=The ONE live/History sidebar source switch: supersede reads clear row/detail caches and dismiss live actions/cards before setting state.archive. History hides live favorite cards and Undo without losing their state; conversation and Send stay unchanged.,
     // ]
     function useSource(history) {
+      closeActionMenu();closeProgramCards();
       state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;
       state.ocAbort?.abort();state.ocGeneration++;state.ocBusy=false;
       state.archive?.abort.abort();state.sourceGeneration++;
@@ -3519,6 +3530,8 @@
       for(const cache of [state.glances,state.claudeTurns,state.ocTurns,state.tele,state.teleReads,state.groupShown])cache.clear();
       if(state.glanceLarge)closeLargeGlance();
       state.archive=history?{units:[],seen:new Set(),next:null,more:false,busy:false,error:null,total:null,status:null,lastSweepAt:null,abort:new AbortController()}:null;
+      for(const button of doc.querySelectorAll('.program-cards-open'))button.hidden=!!history;
+      paintCardUndo();favoritesLabel();
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();

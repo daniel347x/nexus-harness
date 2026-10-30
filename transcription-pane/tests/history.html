@@ -68,7 +68,9 @@
           source:'host',role:'Manager',executionId:live.executionId,generation:1,targetRef:live.targetRef,liveState:{native_session_state:'idle',primary_turn_open:false}}));
         if(u.pathname==='/api/claude/state')return json(env({targetRef:live.targetRef,executionId:live.executionId,generation:1,uuid:live.uuid,source:'host',role:'Manager',capabilities:live.capabilities,
           lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false}}));
-        if(u.pathname==='/api/pins')return json({schemaVersion:1,pins:{}});
+        if(u.pathname==='/api/pins')return json({schemaVersion:1,pins:{'program:HISTRY':{pinned_at:1,mark:'keep'},
+          ['session:claude:cc-'+U(2)]:{pinned_at:2},'session:opencode:ses_child00000001':{pinned_at:3}}});
+        if(u.pathname==='/api/showcase')return json({schemaVersion:1,showcase:{'program:HISTRY':{pinned_at:1}}});
         if(u.pathname==='/api/tool-selection')return json(env({epoch:'mail',revision:1,selection:null}));
         if(u.pathname.startsWith('/api/opencode/'))return json(ocv({status:'complete',error:null,sessions:[],active:[],observedAt:Date.now()/1000}));
         return json(env({status:'unavailable',error:'offline fixture: '+u.pathname}),503);
@@ -83,7 +85,33 @@
     check('desktop: the view selector has its fourth entry, 📦 History, and a new page starts on Last 7 days',
       [...select.options].map(o=>o.value+':'+o.textContent).join('|')==='week:Last 7 days|month:30 days|all:Everything live|history:📦 History'&&select.value==='week'&&api.setView()==='week');
     check('desktop: nothing reads the archive before History is picked',!reqs().some(u=>u.startsWith('/api/history/')));
+    await until(()=>api.state.starsAvailable===true,'live stars loaded');
+    const staleStar=api.starButton('program:HISTRY',true),stalePin=dd.querySelector('.session-showcase');
+    let release;const held=new Promise(resolve=>release=resolve);
+    api.state.starQueues.set('program:HISTRY',held);api.state.showcaseQueues.set('program:HISTRY',held);
+    api.state.starQueues.set('program:CARDQQ',held);
+    const queued=[api.toggleStar('program:HISTRY'),api.toggleShowcase('program:HISTRY'),api.changeProgramCards('clear',['CARDQQ'])];
+    const readonly=async(api,doc,label,stale=[])=>{
+      const at=fx.posts.length,stars=JSON.stringify(api.state.stars),pins=JSON.stringify(api.state.showcase);
+      check(label+': History hides live star/pin/rename and show-starred controls, including margin marks',
+        !doc.querySelector('.session-star,.session-star-mark,.session-showcase,.session-rename,.program-favorites')&&doc.getElementById('sessions-favorites').hidden&&
+        [...doc.querySelectorAll('.program-cards-open')].every(n=>n.hidden));
+      for(const control of stale)control?.click();
+      for(const key of ['program:HISTRY','program:UNSTAR','session:claude:cc-00000002-0000-4000-8000-000000000000','session:opencode:ses_child00000001']){
+        await api.toggleStar(key);await api.toggleShowcase(key);
+      }
+      for(const action of ['keep','clear','restore'])await api.changeProgramCards(action,['HISTRY'],[{core:'HISTRY',pinned_at:1}]);
+      api.foldFavorites();
+      const row=doc.querySelector('.session-item .session-open');if(row)api.startRename(api.state.inventory[0],row);
+      await sleep(20);
+      check(label+': stale controls and all star/pin/card/rename write entry points are inert in History',
+        fx.posts.length===at&&JSON.stringify(api.state.stars)===stars&&JSON.stringify(api.state.showcase)===pins&&!doc.querySelector('.session-rename-input'));
+      const copy=doc.querySelector('.session-copy');copy?.click();
+      check(label+': Copy stays available without any live write',!!copy&&fx.posts.length===at);
+    };
     const startedAt=performance.now();select.value='history';select.dispatchEvent(new dw.Event('change'));
+    release();await Promise.all(queued);
+    check('desktop: live star/pin/card actions still queued at the source switch never dispatch a POST in History',fx.posts.length===0&&!api.state.starQueues.size&&!api.state.showcaseQueues.size);
     await until(()=>$('sessions-list').textContent.includes('archived program'),'History list');
     fx.deskDrawMs=Math.round(performance.now()-startedAt);
     check('desktop: picking 📦 History reads page 1 and draws the archived program through the existing tree',reqs().filter(u=>u.startsWith('/api/history/programs')).length===1&&
@@ -96,6 +124,7 @@
     openProgram(dd);
     let seatOpen;await until(()=>seatOpen=[...dd.querySelectorAll('#sessions-list .session-item .session-open')].find(b=>b.textContent.includes('the archived seat')),'archived seat row');
     check('desktop: the archived seat is drawn under its program',!!seatOpen);
+    await readonly(api,dd,'desktop',[staleStar,stalePin]);
     seatOpen.closest('.session-item').querySelector('.session-conversation').click();
     await until(()=>$('history-events').textContent.includes('ARCHIVED_ANSWER'),'archived conversation');
     const bar=$('history-events').querySelector('.tool-bar');
@@ -114,6 +143,7 @@
     await until(()=>$('sessions-list').textContent.includes('LIVE_MANAGER'),'live list again');
     check('desktop: Last 7 days restores the live list and its reads; the archived conversation stays readable',reqs(backAt).some(u=>u.startsWith('/api/claude/sessions')&&u.includes('view=week'))&&
       !$('sessions-list').textContent.includes('archived program')&&$('history-events').textContent.includes('ARCHIVED_HELPER_ANSWER'));
+    check('desktop: returning live restores the live star/pin/rename and show-starred controls',!$('sessions-favorites').hidden&&!!dd.querySelector('.session-star,.session-showcase')&&!!dd.querySelector('.session-rename'));
     // ---------------------------------------------------------------- phone: Programs' Read › opens it read-only in Chat
     const phone=document.getElementById('phone');
     phone.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,quotaHalt,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
@@ -131,6 +161,7 @@
     fx.phoneDrawMs=Math.round(performance.now()-pStart);
     openProgram(pd);
     let row;await until(()=>row=[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('the archived seat')),'phone archived seat row');
+    await readonly(fx.programs,pd,'phone Programs');
     row.querySelector('.sidebar-menu-toggle').click();const chip=pd.querySelector('body > .sidebar-menu-panel > .session-read');
     check('phone: an archived row carries Read › in its menu',chip?.dataset.menuLabel==='Read ›'&&chip.getAttribute('role')==='menuitem');
     const at=fx.requests.length;chip.click();
