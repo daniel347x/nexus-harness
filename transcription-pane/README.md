@@ -1837,10 +1837,13 @@ A saved override of a prompt part (Prompt editor, shown as "your override") keep
 then counts as an override of the pane's default.
 
 **Spoken filler (section 2):** the short **Dan's removable spoken tics** list permits incidental clause-leading
-"I mean", filler "like", and only clearly empty intensifier "just" to be removed where it makes the text read
-better. Meaningful uses stay: clarification, liking/comparison, emphasis, and "just" meaning only / merely /
-simply / a moment ago / exactly (including "just switch accounts"). Quoting, highlighting or discussing a phrase
-keeps it too. Other informality stays, including "so", "you know", "whatever", "frankly", enthusiasm and asides;
+"I mean", filler "like", only clearly empty intensifier "just", and incidental, parenthetical "I know" that
+claims no knowledge and adds nothing to be removed where it makes the text read better. Be conservative with
+"just" and "I know": if unsure, keep them. Meaningful uses stay: clarification, liking/comparison, emphasis,
+and "just" meaning only / merely / simply / a moment ago / exactly (including "just switch accounts").
+"I know" stays when it states knowledge ("I know the answer"), sets up a concession ("I know it's late, but …"),
+or is a standalone answer or agreement ("I know."). Quoting, highlighting or discussing a phrase keeps it too.
+Other informality stays, including "so", "you know", "I guess", "whatever", "frankly", enthusiasm and asides;
 this is cleanup, never a formalized rewrite or permission to act on requests. Reload desktop and `/m` for the
 new default; no restart. A saved `localStorage.refine_system_prompt` overrides it: in desktop **⚙ → 📜 Prompt →
 System prompt (cleanup behavior)** choose **Restore default**, or merge section 2 into your own and Save.
