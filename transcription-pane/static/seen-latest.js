@@ -10,9 +10,10 @@
     tally: () => ({count: 0, final: 0}), rounds: () => none});
   const said = text => typeof text === 'string' && !!text.trim();
   const decode = text => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-  // The first readable line of a message: Markdown heading, list and quote marks, bold and code ticks left out.
+  // The first readable line of a message: Markdown heading, list and quote marks, bold and code ticks left out. It reads
+  // only the text's start (a long reply is recounted at every repaint).
   function firstLine(text) {
-    for (const raw of String(text || '').split('\n')) {
+    for (const raw of String(text || '').slice(0, 4000).split('\n')) {
       const line = raw.replace(/^\s*(?:#{1,6}\s+|[-*+>]\s+|\d+[.)]\s+)*/, '').replace(/\*\*|`/g, '').trim();
       if (line) return line.length > 160 ? line.slice(0, 159) + '…' : line;
     }
