@@ -3277,6 +3277,9 @@ than a `file://` opaque origin for their direct parent handshake.
 
 `sidebar-pinned` exercises actual desktop and phone markup: 📌 round trips, the section order,
 home/favorite stubs, Pinned only and back, empty guidance, keyboard toggles and untouched stars.
+`sidebar-favorites` checks program/global minimal session-star paths on both devices, quiet-bar
+visibility, freestanding and native-subagent favorites, unchanged ◉/star writes, and choosing the
+clearly named History / Last 7 days menu entries while compact/maximized.
 `sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.
 `sidebar-folds` checks program ⊞, both states of the desktop row ◉, row ⊞ and compact action-rail
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in

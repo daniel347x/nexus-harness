@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Shared viewer/sidebar owner: desktop and phone reuse compact headers, program-only one-line sticky headings and global/program/session overflow menus over the original controls. Scoped folds, mouse/touch holds, conversation validation, stars/pins and detail lanes stay intact; an open menu holds background list replacement.,
+    //   comment=Shared viewer/sidebar owner: desktop/phone compact headers, one-line sticky program headings and actions menus retain original controls; session-star paths reuse the scoped fold router independently of busy/waiting. History stays reachable while compact. Open menus hold background replacement; validation, pins and detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -1917,7 +1917,7 @@
     //   id=opc-pane@foldTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared phone/desktop two-state fold: close top-level trees and home sections including Favorite programs, retaining inner states and the Pinned/Running now sections; otherwise open only busy/waiting work in the sections drawing it, every open run bar folded again. Phone mirrors overlays into saved keys; desktop follows each row's placement and active-only route.,
+    //   comment=Shared phone/desktop two-state activity fold: close top-level trees/home sections while retaining inner states and Pinned/Running now; otherwise clear explicit favorite-leaf display keys and open only busy/waiting paths, refolding bars. Phone mirrors overlays into saved keys; desktop follows actual placement and active-only routing.,
     // ]
     function foldTree(collapse,mirror) {
       const tree=state.tree;if(!tree)return;
@@ -2735,7 +2735,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with one drawing per entry and original actions in right-side menus; open menus hold background replacement. Keeps sticky family/placement, actual login labels, scoped folds, phone taps, pins/cards, anchors and independent details/conversation lanes.,
+    //   comment=Rebuild shared sidebar trees with one drawing per entry and original actions in right-side menus; open menus hold background replacement. Retains plain roots for favorite-path indexing and admits revealed targets beyond group paging. Sticky placement, login labels, scoped folds, pins/cards and independent details/conversation lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
