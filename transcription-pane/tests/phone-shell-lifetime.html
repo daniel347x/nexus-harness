@@ -75,7 +75,8 @@
     const scrollUp=async p=>{
       p.conv.dispatchEvent(new p.w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true}));
       p.conv.dispatchEvent(new p.w.Event('touchstart',{bubbles:true}));p.conv.dispatchEvent(new p.w.Event('touchmove',{bubbles:true}));
-      p.conv.scrollTop=p.conv.scrollHeight-p.conv.clientHeight*3;p.conv.dispatchEvent(new p.w.Event('scroll'));
+      const last=p.el('messages').lastElementChild.getBoundingClientRect();
+      p.conv.scrollTop-=Math.max(p.conv.clientHeight*2,last.height+p.conv.clientHeight);p.conv.dispatchEvent(new p.w.Event('scroll'));
       p.conv.dispatchEvent(new p.w.Event('touchend',{bubbles:true}));await sleep(150);
     };
     async function tapBell(p,kind,red=false){

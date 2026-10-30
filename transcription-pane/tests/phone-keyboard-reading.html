@@ -254,6 +254,25 @@
     p.box.blur();await sleep(60);following('the blur');
     p.w.__vv(0,0);await sleep(400);following('the keyboard gone');
 
+    // ---- 8b · hide-keyboard WITHOUT blur: the measured return to full height ends the shell before a later tap.
+    // Reopen that same focused draft, repeatedly; neither a new focus event nor a scroll reset is a precondition.
+    for(const model of ['webkit','chrome']){
+      p=await boot(model,false);await tenUp(p);
+      for(let i=1;i<=3;i++){
+        const scenario=model+' · retained-focus hide/reopen '+i,line=p.line();
+        if(i===1)p.box.focus();
+        else{
+          const r=p.box.getBoundingClientRect();p.box.dispatchEvent(new p.w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true,button:0,clientX:r.left+20,clientY:r.top+20}));
+          p.box.dispatchEvent(new p.w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch',isPrimary:true,button:0,clientX:r.left+20,clientY:r.top+20}));
+        }
+        await sleep(80);held(p,scenario,'opening before keyboard resize',line,now=>now.shell&&p.d.activeElement===p.box);
+        p.w.__vv(411,340);await sleep(120);held(p,scenario,'keyboard up',line,now=>now.shell);
+        if(i===3){await touchScroll(p,p.conv.scrollTop-600);}
+        const atHide=i===3?p.line():line;
+        p.w.__vv(0,0);await sleep(120);held(p,scenario,'keyboard hidden, focus retained, shell off',atHide,now=>!now.shell&&p.d.activeElement===p.box);
+      }
+    }
+
     // ---- 9 · Manager-Session-236: keyboard dismissal leaves the draft focused. A slide ON the action row scrolls the
     // shell (not the conversation and not the button); the first Programs/Context tap must land before blur can reframe it.
     const pointer=(p,node,kind,x,y)=>node.dispatchEvent(new p.w.PointerEvent(kind,{bubbles:true,cancelable:true,
