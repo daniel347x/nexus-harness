@@ -816,9 +816,16 @@ test('U2.2 stars cover program, Claude, native subagent and OpenCode rows on des
     const keys=new Set(find(f.el('sessions-list'),'session-star').map(node=>node.dataset.star));
     const sessionKey='session:claude:cc-'+c.uuid,childKey=sessionKey+'/agent-a1';
     for(const key of ['program:STARS1',sessionKey,childKey,'session:opencode:'+oc.id])assert.ok(keys.has(key),key+' has its own star');
-    await f.api.toggleStar(childKey);assert.ok(pins[childKey]);
+    const controls=()=>find(f.el('sessions-list'),'session-star').filter(n=>n.dataset.star.startsWith('session:'));
+    assert.ok(controls().every(n=>n.getAttribute('role')==='menuitem'&&n.parentNode.className==='sidebar-menu-panel'&&n.dataset.menuLabel==='Star'));
+    assert.equal(find(f.el('sessions-list'),'session-star-mark').length,0,'unstarred sessions reserve no visible star');
+    controls().find(n=>n.dataset.star===childKey).onclick({stopPropagation(){}});await f.flush();await f.flush();assert.ok(pins[childKey]);
+    assert.equal(find(f.el('sessions-list'),'session-star-mark').length,1,'only the starred native child has a display mark');
+    assert.equal(controls().find(n=>n.dataset.star===childKey).dataset.menuLabel,'Unstar');
     assert.equal(f.api.starButton(childKey).getAttribute('aria-pressed'),'true');
-    await f.api.toggleStar(childKey);assert.equal(pins[childKey],undefined);
+    controls().find(n=>n.dataset.star===childKey).onclick({stopPropagation(){}});await f.flush();await f.flush();assert.equal(pins[childKey],undefined);
+    assert.equal(find(f.el('sessions-list'),'session-star-mark').length,0);
+    assert.equal(find(f.el('sessions-list'),'program-head')[0].children[1].className,'program-title','program layout stays unchanged');
     assert.equal(f.api.state.target,null,'stars never retarget Send');
   }
 });

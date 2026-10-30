@@ -359,8 +359,8 @@ health reply; Everything live also makes this optional health read, while the fa
 stays list-only. There is no new browser poll, control/history lock, setting, dialog or work gate.
 An older host/server without load simply shows no caption. Host and pane activate independently:
 a guarded host restart, then the guarded pane-server restart and a desktop/phone page reload.
-The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. A **☆/★** on every
-row and program header keeps that whole unit in the live universe, without a confirmation,
+The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. **⋯ → Star / Unstar** on a session
+and the unchanged program-header **☆/★** keep that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
 In the whole-tree live view, a **program header's ★** also puts it in **Favorite programs**,
 the expandable section directly below **Running now**, above Manager Sessions and the other homes,
@@ -605,8 +605,9 @@ same display-only `session-names.json` as New Manager. Every row's name line (it
 Claude and OpenCode rows, with a common left gutter; every line of the entry under it (metadata, telemetry, note, waits,
 twin, glance) starts `--row-cont-indent` (16px) further right, just past a child session's name, so an entry's details
 read as its own. The second line is one point larger and a little brighter
-(phone Programs and glare follow). The session's **☆/★** and desktop **▤** conversation opener stay exposed;
-on phone, use **⋯ → Read ›**. The right-hand **⋯** also holds **✎ Rename** (desktop Claude only),
+(phone Programs and glare follow). Only starred sessions show a lit **★**, hung in the left margin so names still line up;
+**⋯ → Star / Unstar** uses the same session star on desktop and phone. Program stars and Favorites controls are unchanged.
+The desktop **▤** conversation opener stays exposed; on phone, use **⋯ → Read ›**. The right-hand **⋯** also holds **✎ Rename** (desktop Claude only),
 **⧉ Copy**, **💬 Glance**, and **◉ · ⊞** on every row with sessions beneath it (both backends,
 programs and freestanding trees). The row's **◉** first
 collapses everything beneath it if anything is open; otherwise it opens only the minimal path to

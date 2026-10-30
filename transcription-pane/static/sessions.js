@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Shared viewer/sidebar owner: phone session Read lives in the actions menu; desktop conversation icons and program controls stay put. Compact headers and section/Pinned filters retain whole-view placement and stubs while roles stay flat. Session-star paths reuse scoped folds independently of activity; open menus hold replacement and detail lanes stay intact.,
+    //   comment=Shared viewer/sidebar owner: phone Read and session Star/Unstar live in actions menus with only a lit margin star on marked sessions; desktop conversation icons and program controls stay put. Section/Pinned filters and favorite paths retain placement and scoped folds; open menus hold replacement and detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -870,17 +870,26 @@
     //   id=opc-pane@starButton,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing durable ★ control, coloured for program stars by the server's shared card group only: red needs you, green forgettable, grey unjudged, ordinary gold running. Session stars and the toggle's persistence/placement stay unchanged.,
+    //   comment=The existing durable ★ control: session menu actions say Star or Unstar and keep the same key and toggle; program controls retain their original labels and card-group colours (red needs you green forgettable grey unjudged gold running).,
     // ]
     function starButton(key,program=false) {
       if(!key || state.starsAvailable!==true)return null;
       const on=Object.hasOwn(state.stars,key),button=element('span',on?'★':'☆','session-star');
       button.classList.toggle('starred',on);button.dataset.star=key;
+      if(!program)button.dataset.menuLabel=on?'Unstar':'Star';
       const card=program && state.cards.byCore.get(key.slice(8));if(on && card)button.dataset.cardGroup=card.group;
       button.title=(on?'Unstar':'Star')+' this '+(program?'program · shown in Favorite programs when not running':'session')+' · a star keeps its whole unit in the live list';
       if(on && card)button.title+='\n'+CARD_GROUP_NAMES[card.group]+' · '+card.reason;
       button.setAttribute('aria-label',(on?'Unstar':'Star')+' '+(program?'program':'session'));button.setAttribute('aria-pressed',String(on));
       pressable(button,()=>void toggleStar(key));return button;
+    }
+    // A display-only margin mark, not another toggle or star store. The original control goes in ⋯.
+    function sessionStar(line,key) {
+      const control=starButton(key);
+      if(control?.classList.contains('starred')){
+        const mark=element('span','★','session-star-mark');mark.title='Starred session · Unstar in ⋯';mark.setAttribute('aria-label','Starred session');line.prepend(mark);
+      }
+      return control;
     }
     async function loadStars() {
       if(state.starsBusy || state.starsAvailable===false)return;
@@ -1228,11 +1237,11 @@
       button.setAttribute('aria-pressed',String(isSelected(row)));
       if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
       button.dataset.anchor='a:'+identityOf(parent)+':'+(row.agentId || row.sessionRef);
-      const star=starButton(starKey(row));if(star)button.children[0].append(star);
+      const star=sessionStar(button.children[0],starKey(row));
       // Native subagents have no children here: only their icon opens the desktop conversation.
       if(!sidebarOnly)button.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row)));
       const copy=element('span','⧉','session-copy');copy.title='Copy session ID';pressable(copy,()=>copyText(copy,row.uuid || row.agentId || row.sessionRef));
-      button.append(overflowMenu([readable(row)?readChip(claudeOpen(row,desc || type)):null,copy],'Subagent actions','session-menu'));
+      button.append(overflowMenu([readable(row)?readChip(claudeOpen(row,desc || type)):null,star,copy],'Subagent actions','session-menu'));
       return button;
     }
     // Phone Programs only: the row menu's Read › (or a glance/wait link) asks the phone page around this frame to open the session read-only
@@ -1305,7 +1314,7 @@
       menu.panel.hidden=true;menu.home.append(menu.panel);menu.button.setAttribute('aria-expanded','false');if(focus)menu.button.focus?.();
       if(state.inventoryDirty)settleList();
     }
-    // Keep only the conversation opener on the action rail; the star remains on the name line.
+    // Keep only the desktop conversation opener on the action rail; Read and Star/Unstar join ⋯.
     function sessionActions(actions) {
       const rare=[...actions.children].filter(n=>n.className!=='session-conversation');
       actions.append(overflowMenu(rare,'Session actions','session-menu'));
@@ -1317,7 +1326,7 @@
     }
     // Copy the text already drawn, including late-arriving times and each telemetry line, not another read.
     function sessionSummary(id,line,meta,tele) {
-      const parts=(node,omit)=>[...(node?.children || [])].filter(n=>n.className!==omit && n.className!=='session-kids' && !String(n.className).split(' ').includes('session-showcase')).map(n=>n.textContent).join(' ').replace(/\s+/g,' ').trim();
+      const parts=(node,omit)=>[...(node?.children || [])].filter(n=>n.className!==omit && n.className!=='session-star-mark' && n.className!=='session-kids' && !String(n.className).split(' ').includes('session-showcase')).map(n=>n.textContent).join(' ').replace(/\s+/g,' ').trim();
       return [id+' '+parts(line,'session-star'),parts(meta,'session-child-controls'),...[...(tele?.children || [])].map(n=>n.textContent)].filter(Boolean).join('\n');
     }
     function copyText(node,value) {
@@ -2580,7 +2589,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode rows keep the desktop conversation icon exposed; phone Read joins copy, glance, visual pin and scoped subtree folds in the shared actions menu. Session stars, row/tree taps, validated Manager targeting and glance/detail lanes remain separate.,
+    //   comment=OpenCode rows keep the desktop conversation icon exposed and only starred sessions get a margin ★; Star/Unstar and phone Read join copy glance visual pin and scoped folds in the actions menu. Existing keys row/tree taps Manager targeting and detail lanes stay intact.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -2648,9 +2657,9 @@
       }
       actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
       if(!crumb && it.home.forest && !it.parent)actions.append(showcaseButton('session:opencode:'+r.id));
+      const star=sessionStar(line,'session:opencode:'+r.id);if(star)actions.append(star);
       sessionActions(actions);item.append(actions);
       const links=waitLinks(waits);if(links)item.append(links);
-      const star=starButton('session:opencode:'+r.id);if(star)line.append(star);
       if(under)line.append(under);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
       if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
@@ -2741,7 +2750,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with one drawing per entry and phone Read in each session menu: section and Pinned filters retain headings placement home order and stubs; role filters stay flat. Menus hold replacement. Favorite paths paging login labels scoped folds pins/cards and independent detail/conversation lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees with phone Read and Star/Unstar in session menus and a display-only lit margin star. Section/Pinned filters retain placement home order and stubs; roles stay flat. Menus hold replacement; favorite paths paging scoped folds pins/cards and independent detail/conversation lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2932,13 +2941,14 @@
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;
         if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
-        const star=starButton(starKey(row));if(star)line.append(star);
+        const star=sessionStar(line,starKey(row));
         const visualPin=!crumb && (!node || node.home.forest && !node.parent)?showcaseButton(starKey(row)):null;
         if(under)line.append(under);
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         const actions=element('span',undefined,'session-actions');
         if(readable(row))actions.append(readChip(claudeOpen(row,displayName(row))));
+        if(star)actions.append(star);
         if(!sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
           const pencil=element('span','✎','session-rename');pencil.title='Rename this session (display name only; an empty name restores the automatic one)';
           pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));actions.append(pencil);

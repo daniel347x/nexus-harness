@@ -427,6 +427,9 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-rename:hover { color:var(--text); background:var(--surface-3); }
 .session-star { flex:none; display:inline-block; color:var(--side-meta); font-size:14px; line-height:18px; padding:0 3px; cursor:pointer; user-select:none; border-radius:3px; }
 .session-star.starred { color:#e8bd58; }
+/* Session-only display mark: hangs in the existing nesting gutter, never shifts a name or toggles a star. */
+.session-name,.child-title { position:relative; }
+.session-star-mark { position:absolute; left:-1.15em; top:0; width:1em; color:#e8bd58; font-size:14px; line-height:inherit; text-align:center; pointer-events:none; }
 .session-star.starred[data-card-group=needs_you] { color:#ff8d8d; }
 .session-star.starred[data-card-group=forgettable] { color:#7bdba1; }
 .session-star.starred[data-card-group=unjudged] { color:var(--side-meta); }

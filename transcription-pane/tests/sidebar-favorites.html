@@ -29,7 +29,10 @@
       const stars={'program:OTHER1':{pinned_at:1},['session:opencode:'+helper.id]:{pinned_at:2},['session:opencode:'+free.id]:{pinned_at:3}};
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,opts={})=>{fx.calls.push([String(url),opts.method||'GET']);const u=new URL(url,'http://fixture');let data;
-        if(opts.method && opts.method!=='GET')throw Error('favorite paths must not mutate stars');
+        if(opts.method && opts.method!=='GET'){
+          const body=JSON.parse(opts.body);if(u.pathname!=='/api/pins'||body.key!=='session:opencode:'+free.id)throw Error('only the explicit session menu star test may write');
+          if(body.pinned)stars[body.key]={pinned_at:3};else delete stars[body.key];
+        }
         if(u.pathname==='/api/claude/sessions')data=env({sessions:u.searchParams.get('role')==='Manager'?[]:[c1,c2,c3,other],status:'complete',hasMore:false});
         else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:[lead,helper,quiet,busy,free],observedAt:now};
         else if(u.pathname==='/api/opencode/activity')data={schemaVersion:1,backend:'opencode',status:'complete',active:[busy.id],observedAt:now};
@@ -65,6 +68,18 @@
       api.state.stars['session:claude:cc-00000001-0000-4000-8000-000000000000/agent-marked']={pinned_at:4};
       api.foldFavorites();api.foldFavorites();await sleep(100);
       check(prefix+': native subagent star opens its known parent list through existing child discovery',!!d.querySelector('[data-anchor="a:host:cc-00000001-0000-4000-8000-000000000000:marked"]'));
+      const freeItem=()=>row('free starred root').closest('.session-item'),freeStar=()=>freeItem().querySelector('.session-star'),mark=()=>freeItem().querySelector('.session-star-mark');
+      const beforeName=freeItem().querySelector('.role-word').offsetLeft;
+      check(prefix+': session star is display-only and outdented; its original toggle is in the menu',!!mark()&&
+        mark().getBoundingClientRect().right<=freeItem().querySelector('.role-word').getBoundingClientRect().left&&
+        !mark().hasAttribute('tabindex')&&freeStar().closest('.sidebar-menu-panel')&&freeStar().dataset.menuLabel==='Unstar'&&
+        ![...d.querySelectorAll('.session-name > .session-star, .child-title > .session-star')].length);
+      freeItem().querySelector('.sidebar-menu-toggle').click();d.querySelector('body > .sidebar-menu-panel > .session-star').click();await sleep(40);
+      check(prefix+': menu Unstar removes the visible mark without moving the name; Star remains available',!mark()&&freeStar().dataset.menuLabel==='Star'&&
+        freeItem().querySelector('.role-word').offsetLeft===beforeName);
+      freeItem().querySelector('.sidebar-menu-toggle').click();d.querySelector('body > .sidebar-menu-panel > .session-star').click();await sleep(40);
+      check(prefix+': menu Star restores the same session key and lit mark without changing the program star',!!mark()&&freeStar().dataset.star==='session:opencode:ses_freestarred01'&&
+        !!api.state.stars['program:OTHER1']&&freeStar().dataset.menuLabel==='Unstar');
       api.compactHeader(true);await sleep(20);check(prefix+': compact/maximized hides the scope row without losing Show',!el('sessions-view-row').checkVisibility()&&el('sessions-role').checkVisibility());
       el('sessions-actions').querySelector('.sidebar-menu-toggle').click();await sleep(10);
       check(prefix+': global menu has no special History or live-scope shortcuts',!d.querySelector('.sidebar-view-choice')&&
@@ -76,7 +91,8 @@
       el('sessions-view').value='week';el('sessions-view').dispatchEvent(new w.Event('change'));await sleep(70);
       check(prefix+': ordinary selector returns to live work without a menu escape hatch',api.state.view==='week'&&!api.state.archive&&el('sessions-view-row').checkVisibility());
     }
-    check('all favorite/History actions were reads, with no source errors · '+JSON.stringify(favoritesFixture.errors),favoritesFixture.calls.every(([,m])=>m==='GET')&&favoritesFixture.errors.length===0);
+    check('favorite paths and History are reads; only four explicit session-menu star writes, with no source errors · '+JSON.stringify(favoritesFixture.errors),
+      favoritesFixture.calls.filter(([,m])=>m==='POST').length===4&&favoritesFixture.errors.length===0);
     document.body.dataset.testPassed='true';
   }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}
   document.getElementById('results').textContent=JSON.stringify(checks,null,2);
