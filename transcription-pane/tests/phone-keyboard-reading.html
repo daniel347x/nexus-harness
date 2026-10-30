@@ -273,6 +273,9 @@
         const atHide=i===3?p.line():line;
         p.w.__vv(0,0);await sleep(120);held(p,scenario,'keyboard hidden, focus retained, shell off',atHide,now=>!now.shell&&p.d.activeElement===p.box);
       }
+      const line=p.line();p.w.__vv(411,340);await sleep(120);
+      held(p,model+' · viewport-only reopening','keyboard returns without another focus/press',line,now=>now.shell);
+      p.w.__vv(0,0);await sleep(120);held(p,model+' · viewport-only reopening','keyboard hidden again',line,now=>!now.shell);
     }
 
     // ---- 9 · Manager-Session-236: keyboard dismissal leaves the draft focused. A slide ON the action row scrolls the

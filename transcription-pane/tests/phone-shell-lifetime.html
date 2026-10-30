@@ -167,6 +167,15 @@
       }else record('lifetime · naturally visible Programs takes its FIRST trusted tap after retained-focus hide',false);
       steps.push({scenario:'shared shell lifetime (not Wispr or original-phone acceptance)',trace,after:p.snapshot()});
     }
+    {
+      const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(80);
+      const r=point(p.box);for(const type of ['pointerdown','pointerup'])p.box.dispatchEvent(new p.w.PointerEvent(type,{bubbles:true,pointerType:'touch',isPrimary:true,button:0,clientX:r.x,clientY:r.y}));
+      p.w.__vv(751,0);await sleep(80);
+      record('lifetime · a second draft tap while the keyboard is UP does not forget its measured contraction at the next hide',!p.snapshot().shell&&p.d.activeElement===p.box);
+      p.w.scrollTo(0,p.d.scrollingElement.scrollHeight);await sleep(100);const own=p.w.scrollY;
+      p.w.__vv(411,340);await sleep(80);p.w.__vv(751,0);await sleep(100);
+      record('lifetime · viewport-only reopening preserves a no-keyboard document/reveal gesture, never saving the new keyboard pan',own>0&&p.w.scrollY===own&&!p.snapshot().shell);
+    }
     // Cancellation/accessibility use the same click owner, with no invented activation on pointerup.
     {
       const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(80);await scrollUp(p);

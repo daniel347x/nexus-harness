@@ -3100,8 +3100,8 @@ notes, so an automatic notice never covers dictated text or the action buttons. 
 do not pop composer notices over their own controls; the notes remain in Status messages on return.
 These browser-only changes activate with a page reload after merge, no server restart.
 
-The combined view has the same way out over the whole screen. While the text box has focus (the
-keyboard is up), the page stops scrolling as a document: it becomes a frame over exactly the
+The combined view has the same way out over the whole screen. A fresh draft tap starts the keyboard
+shell without moving the text under that tap; while the keyboard is up, the page stops scrolling as a document: it becomes a frame over exactly the
 visible screen that scrolls inside (the views, the chat one screen tall, the text box and its
 buttons, the setup below and some extra room), and a thumb-wide strip runs down its right edge; the
 content narrows so the strip covers nothing. The frame moves nothing under the finger of the tap
@@ -3111,7 +3111,12 @@ box's right padding already holds the room the strip takes (the cost: the text w
 width, about 42 px, short of the box's right edge even with the keyboard down), and the box stays
 exactly where it was on the screen. Once the keyboard resizes the frame, the text box and its
 buttons go to the bottom of the screen and stay there as the keyboard settles or the box grows.
-The draft's own inner scroll is kept separately: if its end was visible before focus (within one
+Once a contracted visual viewport returns to the full window height, the shell and strip end—even
+if iOS still reports the draft as active, or emits a late draft-focus notification during a control tap.
+Only a fresh press in the draft or a measured keyboard reopening starts that dismissed shell again.
+Focus before the keyboard's first resize still keeps the caret-placing tap steady; no timer, guessed
+keyboard height, forced blur or focus is used. With no keyboard, controls keep their native focus default
+rather than preserving a stale draft focus. The draft's own inner scroll is kept separately: if its end was visible before focus (within one
 CSS pixel of the bottom), viewport/box resize and the shell's existing layout fits keep that end
 in view, in normal and maximized composers. Focus itself never re-scrolls the text under the tap,
 and nothing changes the caret, raises the keyboard or retries on a timer. A draft already scrolled
@@ -3131,15 +3136,17 @@ both where positions count from the visible screen (iOS WebKit) and where they c
 page's layout (Chrome). Your own touch, press or wheel lets the line go, and a conversation
 following its newest message keeps following. A
 finger on one of the text box's buttons (Refine, After ---, ⋯ and its items, Send, maximize) or the
-top view buttons (Chat, Programs, Context, View) holds the
+top view buttons (Chat, Programs, Context, View) or **↓ Latest** holds the
 frame still until that tap's click: the keyboard resizing or the box losing
 focus waits until the click has landed (or the touch was cancelled, or the next touch lands
 elsewhere), so a tap on Refine with the keyboard up lands on Refine. With the top views revealed by
 a lower-row slide, this also holds that revealed button through blur until its ordinary click lands.
-The distinct Wispr Flow insertion → hide-keyboard → first Programs tap, with the row already visible
-without a slide, still needs the physical phone's event/geometry capture; that desktop reproduction
-does not establish its cause. Sliding a thumb on the lower button row still scrolls the shell to reveal
-the top row without pressing a button; neither the hidden-by-default top row nor the gesture changes. The action row itself
+The shared lifecycle handles both hide-with-focus-retained and the captured blur-with-stale-active-draft
+followed by late focus: a control tap cannot resurrect the dismissed shell and move the views off screen.
+That captured late focus is replayed in desktop checks, not reproduced by a real iPhone keyboard;
+the original first Programs tap after Wispr still needs its phone recheck/capture below.
+Sliding a thumb on the lower button row still reveals the top row without pressing a button: it scrolls
+the shell with the keyboard up, the ordinary document after dismissal. The action row itself
 (Refine, After ---, ⋯, Send) acts when the touch **lifts** on a button (within 12 px of where it
 went down, inside the button as it was then), not on the click iOS sends afterwards: between the
 two, focus moves (Send leaves the box) and the frame and its strip can come or go, shifting the row
@@ -3380,7 +3387,7 @@ recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditiona
 the ⋯ menu with Interrupt (busy/idle, exact selected target, saved request, refusal, lost reply/reload,
 no confirmation or draft changes), read-only Re-check and What Refine sends (opened at the bottom, the draft panes,
 a Full prompt equal to the request Refine then sends, a failed context read), the three maximize
-views, the combined view's keyboard shell and thumb strip (shown only with the text box focused: the document locked under a
+views, the combined view's keyboard shell and thumb strip (a draft tap opens it; measured keyboard dismissal ends it even with focus retained: the document locked under a
 fixed frame that follows the visual viewport and opens at home, the chat one screen tall, the strip covering nothing, one fixed
 grip; one continuous drag from home up through the conversation's history to its oldest message and the rows above, and back,
 each part handing over to the next exactly; a small drag into the history ending following so a poll leaves it there; history
@@ -3462,11 +3469,20 @@ late compatibility mousedown/blur and fresh click hit-test. A trusted CDP mouse 
 browser's real focus default too. The row stays under the first tap; a second attempt is never needed.
 `?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
 line lands near the bottom, on closing it jumps about 2,000 px up, and a second untouched cycle carries the stale hold).
+`phone-shell-lifetime` adds the first plain/red Latest tap after keyboard hide and while it is up,
+trusted touch/mouse input and a separate late-click replay, actual target bounds/click delivery through
+blur, a neutral-tap control, cancellation and accessibility. It checks full-height dismissal before the
+next tap, focus before resize, long-draft end, repeated retained-focus reopening and the real format-2
+capture's blur-with-stale-active-draft → More → late draft-focus boundary events. Those OS events are
+explicit replay, never an application focus-restoration call or physical-iPhone acceptance.
 `phone-wispr-first-tap` uses the same 428×751 device/coordinate boundary and actual modules, Following,
 one insertion into an already-focused box (`insertText` and `insertFromPaste` probes, not a claim about
 Wispr's native event type), then keyboard dismissal without blur. It records the natural views geometry:
 no pre-scrolled document, forced reveal, or click on an off-screen tab. This is an evidence probe, **not**
-physical-iPhone reproduction or acceptance; desktop engines do not reproduce Dan's already-visible row.
+physical-iPhone reproduction or acceptance. The measured shell dismissal now naturally exposes Programs
+and its first trusted tap is checked; unchanged main left it off screen, unlike Dan's report. The separate
+captured blur/late-focus replay above explains how a visible row can disappear again without a slide,
+but is not a recording of his original Programs tap.
 Separate recorder controls check original target/hit versus held press, blur/cancellation/view ownership,
 no text in the log, and milestones surviving beyond ten seconds while continuous samples expire.
 `handle-links.html` runs the actual `handle-links.js` on pane markup (prose from the actual message renderer under
