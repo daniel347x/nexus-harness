@@ -2129,8 +2129,14 @@ class ClaudeFacade:
                 calls[-1].update(time=row.get('time'), resultTime=self._result_time(idx, output, reuse=True) if output else None)
         return calls
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._event,
+    #   slice_labels=opc-pane,opc-rounds,
+    #   kind=ast,
+    #   comment=One host row as a conversation event: prose, thinking, calls and turn facts; a result row's fixed receipt fields (origin, subtype, usage, cost); a native task row's labelled observation text plus its run id as its own runId field (a wake-up receipt's origin.runId names that task, so the rounds pop-up says what woke a round from the rows alone, across reloads).,
+    # ]
     def _event(self, idx, row, cache, turns=None):
-        receipt = None
+        receipt = run_id = None
         if row['kind'] == 'task':
             text, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
             fields = root.members()
@@ -2141,6 +2147,8 @@ class ClaudeFacade:
                     parts.append(key+': '+(value if len(value) <= 4096 else value[:4096]+' [display label shortened]'))
             prose = '\n'.join(parts)
             size, status = len(prose.encode()), row['status']
+            run_id = scalar(fields, 'run_id', 'string')
+            run_id = run_id if run_id and len(run_id) <= 256 else None
         elif row['kind'] == 'result':
             text, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
             fields = root.members()
@@ -2187,7 +2195,8 @@ class ClaudeFacade:
                 'replays': row.get('replays', 0), 'source': 'host', 'time': row.get('time'),
                 'generation': row['generation'], 'provenance': 'host-durable-feed',
                 'replayGenerations': row.get('replay_generations', []),
-                **({'receipt': receipt} if receipt is not None else {})}
+                **({'receipt': receipt} if receipt is not None else {}),
+                **({'runId': run_id} if run_id is not None else {})}
 
     @staticmethod
     def _host_raw_bytes(state):
