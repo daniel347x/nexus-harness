@@ -1229,8 +1229,12 @@
     check('paste replacing a selection selects exactly normalized Unicode/multiline pasted text',box.value.slice(box.selectionStart,box.selectionEnd)===pasted&&box.selectionStart===9&&
       JSON.parse(phoneFixture.store.get('pane_m_v1:draft')).text===box.value);
     const fullPaste=box.value,range=[box.selectionStart,box.selectionEnd];
+    // These range guards protect a LIVE keyboard, not activeElement left over after hide-keyboard. Model that viewport
+    // explicitly; full-height controls' native focus defaults are separately exercised by phone-shell-lifetime.
+    const rangeKeyboard=on=>{phoneFixture.viewport.height=on?540:w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));};
+    rangeKeyboard(true);
     const touch=new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'});el('refine').dispatchEvent(touch);
-    check('Refine touch preserves the editor range and focus',touch.defaultPrevented&&d.activeElement===box&&box.selectionStart===range[0]&&box.selectionEnd===range[1]);
+    check('live-keyboard Refine touch preserves the editor range and focus',touch.defaultPrevented&&d.activeElement===box&&box.selectionStart===range[0]&&box.selectionEnd===range[1]);
     await click('refine',()=>!api.state.refineAbort&&box.classList.contains('m-refined'));
     check('Refine sends only the selected paste with untouched surrounding draft as read-only context',phoneFixture.builder.transcription===pasted&&
       phoneFixture.builder.draftBefore===fullPaste.slice(0,range[0])&&phoneFixture.builder.draftAfter===fullPaste.slice(range[1])&&
@@ -1247,6 +1251,7 @@
       [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-interrupt|m-paste|m-refine-view|m-recheck|m-teams|m-strip-log|m-status-history'&&touchDown('strip-log')&&touchDown('paste')&&
       el('more-menu').getBoundingClientRect().bottom<=el('actions').getBoundingClientRect().top&&el('more-menu').getBoundingClientRect().left>=0);
     const viewKept=touchDown('refine-view'),contextsBefore=phoneFixture.contexts.length,sentBeforeView=phoneFixture.providers.length;el('refine-view').click();
+    rangeKeyboard(false); // the View's existing blur dismisses the OS keyboard before the full-screen sheet is measured
     const rv=sel=>d.querySelector('#m-rv-body '+sel);
     await until(()=>rv('.rv-history .rv-text')?.textContent.includes('More context'));
     const sheet=el('refine-sheet'),hist=rv('.rv-history .rv-text');
@@ -1310,6 +1315,7 @@
     const breakDraft='Old refined.\n\n---\n\nOld two.\n\n```\n---\n```\n\n---\n\nNew dictation one.\n\nNew two.\n',breakAt=breakDraft.lastIndexOf('New dictation');
     const refinedText='Use [ap:ABC123] and buildContext.',breakIdle=()=>el('refine-break').getAttribute('aria-disabled')==='false';
     edit(breakDraft);box.focus();box.setSelectionRange(breakDraft.length,breakDraft.length);await until(breakIdle);
+    rangeKeyboard(true);
     const breakKept=touchDown('refine-break'),breakSent=phoneFixture.providers.length;
     await click('refine-break',()=>!api.state.refineAbort&&box.value===breakDraft.slice(0,breakAt)+refinedText+'\n');
     check('After --- refines only the text after the last --- line (a --- inside a code fence ignored): everything above is draft-before, only that block is replaced and the caret lands at the actual end ['+JSON.stringify(phoneFixture.builder.transcription)+']',
@@ -1337,6 +1343,7 @@
     const busyLabels=[el('refine-break').textContent,el('refine').textContent];await api.refine();await breakCancel;phoneFixture.providerRelease=null;phoneFixture.providerMode='ok';
     check('After --- turns into Cancel while it runs (Refine keeps its label), either button cancels, and nothing is applied ['+busyLabels+']',busyLabels.join('|')==='Cancel|Refine'&&
       box.value===breakDraft&&el('refine-break').textContent==='After ---'&&el('refine-break').dataset.busy==='false');
+    rangeKeyboard(false);
     // Long real textarea results: whole box, explicitly selected tail, and After --- (including preserved blank space).
     // Run each in the normal and maximized composer, keyboard down; placing the caret must never focus the editor.
     const longRefined=Array.from({length:70},(_,i)=>'Refined line '+i+' with Unicode 雪 and enough text to wrap.').join('\n');
