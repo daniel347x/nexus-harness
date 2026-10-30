@@ -701,11 +701,11 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneShowTurn,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's conversation-turn root (Show in conversation): Chat shows that session again (its Manager chip, or the viewed session reopened read-only), the window around the turn is read from its position when it is not on screen (⤒ First's one held page, from 20 rows before it; ↓ Latest returns to the newest), then the turn is scrolled into view and flashed; a tool turn opens, and the input or output it came from is scrolled into view.,
+  //   comment=View's conversation-turn root (Show in conversation) and the rounds sheet's jump (phoneJumpRound): Chat shows that session again (its Manager chip, or the viewed session reopened read-only; already in Chat only a maximized text box gives the conversation back, the keyboard shell left at home), the window around the turn is read from its position when it is not on screen (⤒ First's one held page, from 20 rows before it; ↓ Latest returns to the newest), then the turn is scrolled, instantly, into the middle of the part of the conversation on the screen (with the keyboard up, above the text box) and flashed, and the reading line the shell keeps through the keyboard's coming and going is taken there; a tool turn opens, and the input or output it came from is scrolled into view.,
   // ]
   async function phoneShowTurn(turn) {
     if (!turn?.session || !Number.isSafeInteger(turn.seq)) return false;
-    showPhoneView('chat');
+    if (state.view !== 'chat') showPhoneView('chat'); else if (state.maximized === 'draft') setMaximized(null);
     const s=turn.session, find=chat=>[...(chat?.rows.values() || [])].find(r=>turn.uuid ? r.event.uuid === turn.uuid : r.event.seq === turn.seq);
     if (s.kind === 'manager') {
       const id=s.executionId || s.opencodeSessionId;
@@ -725,9 +725,10 @@ const phoneManager = (() => {
     const call=turn.call ? row.calls.get(turn.call) : null;
     if (call && !call.node.open) { call.node.open=true; call.node.dispatchEvent(new Event('toggle')); }
     const target=call ? (turn.part ? call.node.querySelector('pre.m-io[aria-label="Tool '+turn.part+'"]') || call.node : call.node) : row.node;
-    const box=$('conversation'), r=target.getBoundingClientRect(), c=box.getBoundingClientRect();
-    box.scrollTop+=r.top-c.top-Math.max(8,(box.clientHeight-Math.min(r.height,box.clientHeight))/2);
-    state.follow=false; offerLatest(shown());
+    const box=$('conversation'), r=target.getBoundingClientRect(), c=box.getBoundingClientRect(), on=thumbStrip?.part();
+    const part=on && on.bottom-on.top > 40 ? on : {top:c.top+box.clientTop,bottom:c.top+box.clientTop+box.clientHeight}, room=part.bottom-part.top;
+    box.scrollTop+=Math.round(r.top-part.top-Math.max(8,(room-Math.min(r.height,room))/2));
+    state.follow=false; thumbStrip?.reading(); offerLatest(shown());
     row.node.classList.remove('m-flash'); void row.node.offsetWidth; row.node.classList.add('m-flash');
     setTimeout(()=>row.node.classList.remove('m-flash'),2600);
     return true;
@@ -1543,13 +1544,15 @@ const phoneManager = (() => {
     else if (chat.start && n.scrollHeight-n.clientHeight-n.scrollTop < EDGE_PX) void phonePage(1);
   }
   // The rows' and rounds' seen-ness (seen-latest.js), one tracker for the conversation scroller whatever it shows; nothing
-  // becomes seen while the conversation is not on the screen (the maximized text box, another view, a hidden page).
-  // A final reply is classify's m-final (prose, settled, no tool call after it before your next message or its receipt).
+  // becomes seen while the conversation is not on the screen (the maximized text box, another view, a hidden page, the
+  // rounds sheet over it). A final reply is classify's m-final (prose, settled, no tool call after it before your next
+  // message or its receipt).
   function seen() {
-    return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('conversation'),{onChange:()=>offerLatest(shown()),isFinal:node=>node.classList.contains('m-final')}) ||
+    return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('conversation'),{onChange:()=>offerLatest(shown()),
+      isFinal:node=>node.classList.contains('m-final'),displayed:()=>!roundsOpen()}) ||
       {track:()=>false,seenAll(){},below:()=>0,tally:()=>({count:0,final:0}),rounds:()=>NO_ROUNDS});
   }
-  const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,first:null,rounds:[],recent:[],live:null});
+  const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,fresh:false,first:null,rounds:[],recent:[],live:null});
   // The shown conversation's rounds (seen-latest.js rounds), kept per conversation (thinkingMemory's identity, so a resync,
   // ⤒ First, ↓ Latest or a turn opened from View keeps them), with a Claude conversation's pending background tasks, so a
   // wake-up names its task by run id even from a server that sends task rows without one.
@@ -1558,6 +1561,41 @@ const phoneManager = (() => {
     const live=chat.reader.backend === 'claude' ? (chat.viewer ? state.viewing?.liveState : state.target?.liveState) : null, tasks=live?.background_tasks;
     return seen().rounds(thinkingMemory(chat).conversation,chat.roundItems,{epoch:chat.fileEpoch,
       tasks:tasks && typeof tasks === 'object' && !tasks.status ? Object.values(tasks) : []});
+  }
+  // @beacon[
+  //   id=opc-pane@phoneRounds,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=The ↓ Latest pill's tap, always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): each unseen finished round, the last few seen and the one under way, with what woke it, its first line, its tool calls and time, the first unseen ringed and scrolled into the list's view. A round jumps to it (phoneJumpRound); ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
+  // ]
+  const roundsOpen=()=>$('rounds')?.hidden === false;
+  function setRounds(open) {
+    if (!$('rounds') || open === roundsOpen()) return;
+    const panel=$('rounds-panel'), list=$('rounds-list');
+    $('rounds').hidden=!open; state.roundsShown=open ? new Set() : null; panel.style.height='';
+    if (open) list.replaceChildren();
+    offerLatest(shown());  // paints the open sheet; closed, what is on screen now counts as seen
+    if (!open) return;
+    // Its height is kept while it stays open: a round arriving grows the list inside it, never moves a row under a finger.
+    panel.style.height=Math.ceil(panel.getBoundingClientRect().height)+'px';
+    const first=list.querySelector('[data-state="first"]'); if (!first) return;
+    const r=first.getBoundingClientRect(), l=list.getBoundingClientRect();
+    if (r.top < l.top || r.bottom > l.bottom) list.scrollTop+=Math.round(r.top-l.top);  // the list's own scroll, never the page's
+  }
+  function paintRoundsSheet() {
+    const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, shown=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound}) : 0;
+    $('rounds-empty').hidden=shown > 0; text($('rounds-summary'),lib ? lib.summary(s) : '');
+  }
+  // A round tapped in the sheet: it closes, and phoneShowTurn shows the round's row (its final reply; without one its last
+  // row; the round under way: its first row), an instant scroll from where he is, so the rounds passed over stay unseen; a
+  // round no longer loaded is read again around its position. A maximized text box gives the conversation back first.
+  function phoneJumpRound(id) {
+    const s=state.rounds || NO_ROUNDS, entry=id === 'live' ? null : s.rounds.find(e=>e.id === id), at=id === 'live' ? s.live : entry?.info;
+    const chat=shown(), node=(id === 'live' ? s.live?.node : entry?.node) || null;
+    setRounds(false);
+    if (!chat || !at) return;
+    const any=node?.isConnected ? node : [...chat.rows.values()].find(row=>row.node.isConnected)?.node, turn=any && turnAt(any);
+    if (turn) void phoneShowTurn({...turn,seq:at.seq,uuid:at.uuid || null,call:null,part:null});
   }
   // Rows a read created or repainted. live: they came from the live tail (the delta), Following or not, so a new row (or
   // a seen row that grew) whose end is not on a displayed screen is new; everything else (the opening read, continuation
@@ -1571,7 +1609,7 @@ const phoneManager = (() => {
   //   id=opc-pane@offerLatest,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): offered while every part of the last item is off screen, after ⤒ First, or whenever completed rounds are unseen ABOVE (then even at the bottom, Following); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain ↓ Latest; pulsing about 5 s as new material arrives (trackRows) or it turns red.,
+  //   comment=The ↓ Latest pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): offered while every part of the last item is off screen, after ⤒ First, or whenever completed rounds are unseen ABOVE (then even at the bottom, Following); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain ↓ Latest; pulsing about 5 s as new material arrives (trackRows) or it turns red. Its tap opens the rounds sheet (setRounds), repainted here while open.,
   // ]
   // ↓ Latest means "something below you": offered only while every part of the
   // last item (the last visible block of the last row: a message, its thinking or its last tool
@@ -1582,6 +1620,7 @@ const phoneManager = (() => {
     const badge=$('latest'), rounds=state.rounds=chatRounds(chat); // also marks rows and rounds whose end is on screen now
     badge.hidden=!chat?.rows.size || (!chat.start && !rounds.above && (state.follow || lastInView()));
     if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden ? null : rounds,'↓ Latest');
+    if (roundsOpen()) paintRoundsSheet();
   }
   function lastInView() {
     const shows=node=>!node.hidden && !node.classList.contains('seen-end') && node.getClientRects().length > 0;
@@ -3647,7 +3686,7 @@ const phoneManager = (() => {
   const PHONE_VIEWS=['chat','programs','context','glimpse'];
   function showPhoneView(view) {
     stripLog?.record('view-request:'+view);
-    setMaximized(null); setMoreMenu(false); closeTune();
+    setMaximized(null); setMoreMenu(false); closeTune(); setRounds(false);
     state.view=view;
     $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
     $('glimpse').hidden=view !== 'glimpse';
@@ -3685,7 +3724,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the phone keyboard shell and strip: focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest presses keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
+  //   comment=Owns the phone keyboard shell and strip: focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -3830,7 +3869,7 @@ const phoneManager = (() => {
       if (press) { press.blurred=true; stripLog?.record('press-blur'); }
       else { stripLog?.record('blur-off'); off(); }
     });
-    // A finger on a text-box button (or its release link), a top view button or Latest holds the shell until that tap's click: no
+    // A finger on a text-box button (or its release link), a top view button, Latest or the rounds sheet holds the shell until that tap's click: no
     // home keeping (the status line changing size), no new frame height (the keyboard resizing; updatePhoneViewport) and
     // no shell going off on a blur moves the button between the touch and the click, which iOS hit-tests again where the
     // finger lifted. With the top row revealed by a native slide, off() would also restore the document's pre-focus scroll
@@ -3844,12 +3883,12 @@ const phoneManager = (() => {
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
-      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest')) {
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-rounds')) {
         press=press || {blurred:false}; stripLog?.record('press-start');
       } else letGo(event);
     },true);
     document.addEventListener('click',letGo);
-    for (const node of [$('composer'),$('views'),$('latest')]) node.addEventListener('pointercancel',letGo);
+    for (const node of [$('composer'),$('views'),$('latest'),$('rounds')]) node.addEventListener('pointercancel',letGo);
     // One continuous scroll through the combined view read as one document (+ toward the text box, − toward the oldest
     // message): the shell first brings the chat to fill the screen, then the conversation scrolls to its end, then the
     // shell goes on. Each part hands on exactly what it did not move (scrollers snap to whole pixels, WebKit's always);
@@ -3978,7 +4017,10 @@ const phoneManager = (() => {
       if (!shell && (!window.visualViewport || window.visualViewport.height >= window.innerHeight)) pageScroll=window.scrollY;
       if (hold && !press && !drag && !glide) keepReading();
     },{passive:true});
+    // part: what is on the screen of the conversation now; reading: the conversation was moved on purpose (a jump), so a
+    // line held through the keyboard's coming and going is the one at the top now.
     return {sync:()=>{ stripLog?.record('shell-sync'); sync(document.activeElement === box); },fit,held:()=>!!press,
+      part:seenPart,reading:()=>{ if (hold) hold=readingLine(); },
       diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',hold:!!hold,draftEnd,keyboardSeen,keyboardHidden})};
   }
   // @beacon[
@@ -4193,7 +4235,8 @@ const phoneManager = (() => {
     // Keep Safari's live-keyboard range on action taps, but activeElement can remain the draft AFTER hide-keyboard.
     // At measured full height leave the control's native focus default alone; preventing it can revive that old draft
     // focus on iOS. This owner never calls draft.focus(), and wireTapOnLift still owns action-row lift activation.
-    for (const action of ['paste','refine','refine-break','draft-max','more','interrupt','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{
+    // The rounds sheet too: opened mid-dictation, any tap in it (a round, Close, the backdrop) keeps the text box as it was.
+    for (const action of ['paste','refine','refine-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds']) $(action).addEventListener('pointerdown',event=>{
       const viewport=window.visualViewport;
       if (document.activeElement === box && (!viewport || viewport.height < window.innerHeight)) event.preventDefault();
     });
@@ -4206,7 +4249,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/Send, the ⋯ menu, First/Latest and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/Send, the ⋯ menu, First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4276,7 +4319,7 @@ const phoneManager = (() => {
     document.addEventListener('pointerdown',event=>{if (!$('more-menu').hidden && !event.target.closest?.('#m-more-menu, #m-more')) setMoreMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
-      if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
       else if (!$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
@@ -4307,7 +4350,12 @@ const phoneManager = (() => {
     // Outdoor glare mode (glare.js) grows the text: a conversation following its newest message keeps following it.
     window.addEventListener('opc-glare',()=>{if (state.follow) { const n=$('conversation'); n.scrollTop=n.scrollHeight; }});
     document.addEventListener('selectionchange',()=>eachTool(call=>{if (call.deferred) paintTool(call);}));
-    $('latest').addEventListener('click',phoneLatest);
+    // ↓ Latest always opens the rounds sheet (setRounds); its own ↓ Latest is the jump to the newest; Close, the backdrop
+    // (the sheet opened on a click, so no earlier tap's click can land on it) and Escape only close.
+    $('latest').addEventListener('click',()=>setRounds(true));
+    for (const id of ['rounds-close','rounds-backdrop']) $(id).addEventListener('click',()=>setRounds(false));
+    $('rounds-latest').addEventListener('click',()=>{ setRounds(false); phoneLatest(); });
+    $('rounds-seen').addEventListener('click',()=>{ const chat=shown(); if (chat) seen().seenAll(thinkingMemory(chat).conversation); setRounds(false); });
     $('first').addEventListener('click',()=>void phoneFirst());
     thinkingButton(); $('thinking-mode').addEventListener('click',toggleThinkingMode);
     // Only the Programs view (the same-origin sidebar frame) opens a session here.
@@ -4324,7 +4372,7 @@ const phoneManager = (() => {
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
-    openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
+    openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
     rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};

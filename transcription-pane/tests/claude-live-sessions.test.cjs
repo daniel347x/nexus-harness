@@ -542,7 +542,8 @@ test('Dan: follow on lands a reload on the newest turn, pins arrivals, and pause
   const viewport=f.el('history-viewport');assert.equal(viewport.scrollTop,viewport.scrollHeight);
   delta=true;f.setNow(f.api.state.nextPoll);await f.api.poll();assert.ok(f.api.state.rows.has('r9'));assert.equal(viewport.scrollTop,viewport.scrollHeight);
   f.api.setFollow(false,{byScroll:true});viewport.scrollTop=40;f.api.reconcile([event(10,'later')],'delta','epoch');
-  assert.equal(viewport.scrollTop,40);assert.equal(f.api.state.newCount,1);assert.match(f.el('history-follow-label').textContent,/Paused · 1 new/);
+  // The Paused label counts finished ROUNDS (seen-latest.js; rounds-pill.html): a lone arrival without its receipt is a round under way.
+  assert.equal(viewport.scrollTop,40);assert.equal(f.api.state.newCount,1);assert.equal(f.el('history-follow-label').textContent,'Paused');
   f.api.setFollow(true);await f.flush();assert.equal(f.api.state.newCount,0);assert.equal(f.el('history-follow').attributes['aria-pressed'],'true');
 });
 test('Dan: turns are told apart and tool-result carrier records fold away',async()=>{

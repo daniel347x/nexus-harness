@@ -149,9 +149,13 @@ scrolling up by hand pauses it, and scrolling back to the
 bottom resumes it. Paused never moves the reading position and counts new turns.
 While paused with the last turn wholly off screen (or newer turns not loaded), or whenever finished
 rounds above are unseen, a floating **↓ Latest** pill sits at the bottom right of the conversation, as
-on the phone (the same rounds, seen rule and states, below); clicking it does what the toggle does: the
-newest turn, Following, which marks seen only what then comes on screen. The Paused label carries the
-same counts (*Paused · ↑1 ↓2*).
+on the phone (the same rounds, seen rule and states, below). Clicking it always opens the rounds panel
+just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.js`, the same list with
+the first unseen round ringed and focused): a round jumps straight to it (`showTurn`, an instant scroll,
+so the rounds passed over stay unseen); its **↓ Latest** does what the toggle does (the newest turn,
+Following, which marks seen only what then comes on screen; ⟳ Reconnect on a view that stopped
+updating); **Mark all seen** counts this conversation's rounds as seen; ✕, Escape or a click outside
+only close it. The Paused label carries the same counts (*Paused · ↑1 ↓2*).
 Turns are told apart: your messages green, final answers (assistant prose with no tool
 call before the next user turn) red, prose inside a tool-using round an orange bar on a
 dim red ground, tool calls a gentle blue. Hovering a block lights its left bar bright blue. Claude Code stores every tool result as a `user` record whose
@@ -2911,18 +2915,19 @@ Both modes retain choices while this conversation is open (including same-conver
 or a page reload starts fresh. Switching modes reapplies its defaults. Paging back keeps the newest known round boundary,
 so earlier history does not reopen itself. The rule is shared by Manager chats and viewed sessions on both backends.
 This browser-only change activates with a `/m` reload, no server restart. Each message shows its time
-and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to
-the newest message, and is offered while every part of the last item (message, thinking or
-tool call) is off screen, and also at the very bottom whenever finished **rounds** above are unseen.
+and a ⧉ that copies its own Markdown. Scrolling up pauses following; the **↓ Latest** pill is
+offered while every part of the last item (message, thinking or tool call) is off screen, and also at
+the very bottom whenever finished **rounds** above are unseen; a tap on it opens the rounds sheet
+(below), whose own ↓ Latest returns to the newest message.
 A round is the run of rows that ends in its end-of-turn receipt (your message or a wake-up such as a
 doorbell, a timer or a finished worker; its tool calls; its final reply); `static/seen-latest.js` keeps
 each conversation's rounds in this page's memory by the receipt's uuid (a reload starts fresh). A row
 counts as seen once its end has been on screen (a zero-height `.seen-end` marker at each row's end,
 watched by one IntersectionObserver), and a round once the end of its final reply has (a round with no
-final reply, an interrupted turn: its last row). Only what was really on screen counts: ↓ Latest,
-Following and reaching the end mark nothing else seen, and nothing becomes seen while the conversation
-is not displayed (the maximized text box, another tab, a hidden page), arrivals while Following
-included. Rows that arrive from the live tail are new unless their end is on screen; everything the
+final reply, an interrupted turn: its last row). Only what was really on screen counts: ↓ Latest, a
+jump to a round, Following and reaching the end mark nothing else seen, and nothing becomes seen while
+the conversation is not displayed (the maximized text box, another tab, a hidden page, the rounds sheet
+over it), arrivals while Following included. Rows that arrive from the live tail are new unless their end is on screen; everything the
 view loads otherwise (the opening page after a load or a conversation switch, continuation pages,
 earlier history filled in above) counts as seen, but a round already unseen stays unseen when its rows
 are read again (⤒ First, a resync, a turn opened from View). A seen row that grows past the view (a
@@ -2931,7 +2936,24 @@ rounds above (**↑2**) and below (**↓1**), with **⋯** while a round is stil
 final-answer red) while any finished round is unseen, amber **⋯ ↓** while only the round under way
 has new rows below, the plain blue **↓ Latest** otherwise; it pulses ~5 s as new material arrives and
 as it turns red. A reply just before a receipt stays final (red) whatever the next round does first, so
-a wake-up's tool calls never turn the unseen answer before it orange. The same on the desktop viewer, in ☀ glare mode, and with no layout shift. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
+a wake-up's tool calls never turn the unseen answer before it orange. The same on the desktop viewer, in ☀ glare mode, and with no layout shift.
+**A tap on the pill always opens the rounds sheet** (never a jump), a bottom sheet over the visible
+screen (`setRounds` in `m.js`; the list is `seen-latest.js` `paintRounds`): oldest first, every unseen
+finished round, the last three seen and the one under way, each with what woke it (💬 your message;
+🔔 a doorbell, ⏱ a timer, 🤖 a subagent or ⚙ another background command, from OpenCode's notice or,
+on Claude, the receipt's origin joined by its run id to the task row, or to the pending task the page saw
+in the Manager's live state, else "Background task"; ⓘ a notice), its first line, its tool calls and
+its time. The first unseen is ringed and scrolled into view; a round arriving while it is open is
+added below without moving anything. A tap on a round closes the sheet and jumps straight to it
+(`phoneShowTurn`): an instant scroll that puts its final reply (no final reply: its last row; the round
+under way: its first row) in the middle of what is on screen of the conversation, a reply taller than
+that from its top, and flashes it, so the rounds passed over stay unseen; a maximized text box gives
+the conversation back first, and a round no longer loaded is read again from 20 rows before it, as
+View's Show in conversation does. The sheet's **↓ Latest** is the old jump to the newest, Following;
+**Mark all seen** counts this conversation's rounds and rows as seen; **Close**, a tap outside the
+sheet or Escape only close it, the conversation, the keyboard and the text box exactly as they were.
+Its taps keep the keyboard while it is up and hold the keyboard shell still, as the text box's own
+buttons do. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page) and holds it
 still at the top, so the startup prompt can be copied with its ⧉; **↓ Latest** reopens the live
 newest window. **Scrolling past either end of what is loaded reads the next batch that way**, as

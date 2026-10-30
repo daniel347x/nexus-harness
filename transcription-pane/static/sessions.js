@@ -1726,7 +1726,7 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View's conversation-turn root on the desktop (Show in conversation): the conversation pane, shown again if the editor's 💬 toggle hid it (revealPane; View stays on screen beside it), comes to that session (already on screen, else found in the list by its identity, a subagent under its parent, an OpenCode conversation by its ses_ id), the window around the turn is read from its position when it is not on screen (⤒ First's paging, from 20 rows before it, Paused; ↓ Latest returns to the newest), then the turn is scrolled to the middle of the conversation and flashed; a thinking turn opens its thinking, a tool turn flashes its bar (never an Inspect).,
+    //   comment=View's conversation-turn root on the desktop (Show in conversation), and the rounds panel's jump (jumpRound): the conversation pane, shown again if the editor's 💬 toggle hid it (revealPane; View stays on screen beside it), comes to that session (already on screen, else found in the list by its identity, a subagent under its parent, an OpenCode conversation by its ses_ id), the window around the turn is read from its position when it is not on screen (⤒ First's paging, from 20 rows before it, Paused; ↓ Latest returns to the newest), then the turn is scrolled to the middle of the conversation and flashed; a thinking turn opens its thinking, a tool turn flashes its bar (never an Inspect).,
     // ]
     async function showTurn(turn) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
@@ -3615,7 +3615,7 @@
       state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
       state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
       state.resync=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
-      state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
+      state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;roundsPanel(false);
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
     // @beacon[
@@ -4136,9 +4136,9 @@
     function historyRounds() {
       if(!state.session || !state.roundItems)return NO_ROUNDS;
       const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;
-      return seen().rounds(identityOf(state.session)+'|'+(state.scope?.label || ''),state.roundItems,{epoch:state.epoch,
-        tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[]});
+      return seen().rounds(roundsKey(),state.roundItems,{epoch:state.epoch,tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[]});
     }
+    const roundsKey=()=>identityOf(state.session)+'|'+(state.scope?.label || '');
     // live: the rows came from the live tail (Following or not); answers whether new material arrived.
     function trackRows(rows,live) {
       let arrived=false;
@@ -4157,7 +4157,7 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The floating ↓ Latest pill at the bottom right of the conversation (the phone's, on the desktop), per ROUND (seen-latest.js rounds over state.roundItems, recounted at every repaint and scroll): shown while paused with the last row wholly off screen or newer rows not loaded, or whenever completed rounds are unseen ABOVE (then even Following at the bottom); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain; pulsing on each arrival and on turning red; the same counts feed the Paused label.,
+    //   comment=The floating ↓ Latest pill at the bottom right of the conversation (the phone's, on the desktop), per ROUND (seen-latest.js rounds over state.roundItems, recounted at every repaint and scroll): shown while paused with the last row wholly off screen or newer rows not loaded, or whenever completed rounds are unseen ABOVE (then even Following at the bottom); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain; pulsing on each arrival and on turning red; the same counts feed the Paused label. Its click opens the rounds panel (roundsPanel), repainted here while open.,
     // ]
     function latestBadge() {
       const rounds=state.rounds=historyRounds(); // also marks rows and rounds whose end is on screen now
@@ -4165,6 +4165,38 @@
       const badge=$('history-latest-badge');if(typeof badge?.getClientRects!=='function')return; // no layout (a test double): nothing to place
       badge.hidden=!state.session || !state.order.length || (!rounds.above && (state.follow || (loadState()!=='behind' && lastInView())));
       if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:rounds,'↓ Latest');
+      if(state.roundsShown)paintRoundsPanel();
+    }
+    // @beacon[
+    //   id=opc-pane@historyRoundsPanel,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): each unseen finished round, the last few seen and the one under way, with what woke it, its first line, its tool calls and time, the first unseen ringed and focused. A round jumps to it (jumpRound through showTurn); ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
+    // ]
+    function roundsPanel(open,back=false) {
+      const panel=$('history-rounds');if(!panel?.setAttribute || open===!!state.roundsShown)return;
+      panel.hidden=!open;state.roundsShown=open?new Set():null;
+      if(open)$('history-rounds-list').replaceChildren();
+      latestBadge();  // paints the open panel
+      if(open)(panel.querySelector('[data-state=first] button') || $('history-rounds-latest')).focus?.({preventScroll:true});
+      else if(back && !$('history-latest-badge').hidden)$('history-latest-badge').focus?.({preventScroll:true});
+    }
+    function paintRoundsPanel() {
+      const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
+      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound}):0;
+      $('history-rounds-empty').hidden=shown>0;text($('history-rounds-summary'),lib?lib.summary(s):'');
+      text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
+    }
+    // A round clicked in the panel: it closes and showTurn shows the round's row (its final reply; without one its last
+    // row; the round under way: its first row), an instant scroll, so the rounds passed over stay unseen; a round no
+    // longer loaded is read again around its position (fromStart).
+    function jumpRound(id) {
+      const s=state.rounds || NO_ROUNDS,entry=id==='live'?null:s.rounds.find(e=>e.id===id),at=id==='live'?s.live:entry?.info;
+      const node=(id==='live'?s.live?.node:entry?.node) || null;
+      roundsPanel(false);
+      if(!state.session || !at)return;
+      const any=node?.isConnected?node:state.order.map(key=>state.rows.get(key)?.node).find(n=>n?.isConnected),turn=any && turnAt(any);
+      if(turn)void showTurn({...turn,seq:at.seq,uuid:at.uuid || null,call:null});
     }
     function ribbon() {
       const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
@@ -5456,7 +5488,16 @@
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();
-      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(true);
+      // ↓ Latest always opens the rounds panel (roundsPanel); its own ↓ Latest is the old jump (⟳ Reconnect on a view that
+      // stopped updating); ✕, Escape or a press outside the panel and the pill only close it.
+      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>roundsPanel(!state.roundsShown);
+      if($('history-rounds')){
+        $('history-rounds-close').onclick=()=>roundsPanel(false,true);
+        $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
+        $('history-rounds-seen').onclick=()=>{if(state.session)seen().seenAll(roundsKey());roundsPanel(false,true);};
+        doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target))roundsPanel(false);},true);
+        doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape'){event.preventDefault?.();roundsPanel(false,true);}});
+      }
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
       // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
       if($('history-follow'))$('history-follow').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(!state.follow);

@@ -5,7 +5,7 @@
 // phone (m.js) and the desktop viewer (sessions.js) and the rounds pop-up it opens. See createSeenTracker.
 (() => {
   const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, RECENT = 3, pulses = new WeakMap(), ledgers = new Map();
-  const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, first: null, rounds: [], recent: [], live: null});
+  const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], recent: [], live: null});
   const inert = Object.freeze({enabled: false, track: () => false, seenAll() {}, isSeen: () => true, below: () => 0,
     tally: () => ({count: 0, final: 0}), rounds: () => none});
   const said = text => typeof text === 'string' && !!text.trim();
@@ -84,16 +84,18 @@
   //   id=opc-pane@createSeenTracker,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Seen-ness for the Latest pill: per ROW, seen once its END (a zero-height .seen-end sentinel kept as the row's last child) has been inside the scroll viewport of a DISPLAYED conversation (never while the page is hidden or the conversation/frame not rendered: displayed()), watched by ONE IntersectionObserver plus each recount; rows read by a page load are born seen, live arrivals (Following or not) are unseen unless their end is in view. Per ROUND (rounds(): a receipt-delimited run, kept by the receipt row's uuid in a per-conversation ledger that survives re-reads, resync and trimming): a round is seen once its final reply's end has been seen (no final: its last displayed row); a round re-read born seen stays unseen until it is really seen; a seen round's rows stop being new. rounds() answers unseen completed rounds above and below (by its row's end, else by position when not loaded), the streaming round and whether its unseen rows are below (amber), the first unseen round and the pop-up's list. seenAll(key) is Mark all seen. No jump or Follow clears anything. Without IntersectionObserver it is inert.,
+  //   comment=Seen-ness for the Latest pill: per ROW, seen once its END (a zero-height .seen-end sentinel kept as the row's last child) has been inside the scroll viewport of a DISPLAYED conversation (never while the page is hidden, the conversation/frame not rendered, or the page's own displayed() says no: the phone's rounds sheet over it), watched by ONE IntersectionObserver plus each recount; rows read by a page load are born seen, live arrivals (Following or not) are unseen unless their end is in view. Per ROUND (rounds(): a receipt-delimited run, kept by the receipt row's uuid in a per-conversation ledger that survives re-reads, resync and trimming): a round is seen once its final reply's end has been seen (no final: its last displayed row); a round re-read born seen stays unseen until it is really seen; a seen round's rows stop being new. rounds() answers unseen completed rounds above and below (by its row's end, else by position when not loaded), the streaming round and whether its unseen rows are below (amber) or anywhere (fresh: the maximized text box's pill), the first unseen round and the pop-up's list. seenAll(key) is the pop-up's Mark all seen. No jump or Follow clears anything. Without IntersectionObserver it is inert.,
   // ]
   function createSeenTracker(viewport, {onChange, isFinal, displayed} = {}) {
     const IO = viewport?.ownerDocument?.defaultView?.IntersectionObserver;
     if (typeof IO !== 'function') return inert;
     const doc = viewport.ownerDocument, win = doc.defaultView, records = new WeakMap(), owners = new WeakMap(), unseen = new Set();
     // The conversation is on the screen: the page visible, the scroller rendered (not a maximized panel's hidden chat,
-    // another tab, the desktop's hidden 💬) and, in a frame, the frame rendered. Nothing becomes seen otherwise.
-    const shown = displayed || (() => !doc.hidden && viewport.getClientRects().length > 0 &&
-      !(win.frameElement && !win.frameElement.getClientRects().length));
+    // another tab, the desktop's hidden 💬), in a frame the frame rendered, and nothing of the page's own over it
+    // (displayed: the phone's rounds sheet). Nothing becomes seen otherwise.
+    const rendered = () => !doc.hidden && viewport.getClientRects().length > 0 &&
+      !(win.frameElement && !win.frameElement.getClientRects().length);
+    const shown = displayed ? () => rendered() && !!displayed() : rendered;
     function endInView(record) {
       const end = record.end;
       if (!end.isConnected || !end.getClientRects().length) return false;
@@ -225,9 +227,10 @@
         for (const entry of loose) if (top && entry.info.seq < top.seq) above++; else below++;
       }
       const tail = rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
-      const working = !!live && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
+      const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
+      const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
       const recent = list.filter(entry => entry.seen).slice(-RECENT).map(entry => entry.id);
-      return {above, below, total, streaming: !!live, working, first: first?.id ?? null, rounds: list, recent,
+      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list, recent,
         live: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null}};
     }
     return Object.freeze({enabled: true, track, seenAll, isSeen, below, tally, rounds});
@@ -235,13 +238,14 @@
   // The pill's lit states, per ROUND: red (data-unseen="final") while any completed round is unseen, the accent amber
   // (data-unseen="true") while only the streaming round has unseen rows below, else plain. Its label counts unseen
   // completed rounds above (↑N) and below (↓N), and ⋯ while a round streams in; compact (no layout: the phone's
-  // maximized text box) counts them all as "N new". Turning red pulses on its own. The click behaviour stays the page's.
+  // maximized text box, the conversation not on screen) counts them all as "N new", ⋯ while one streams in, amber while
+  // only that round has unseen rows. Turning red pulses on its own. The click (opening the rounds list) is the page's.
   function paintBadge(button, rounds, plain, {compact = false} = {}) {
     const s = rounds || none, done = compact ? s.total : s.above + s.below, parts = [];
     if (compact) { if (s.total) parts.push(s.total + ' new'); }
     else { if (s.above) parts.push('↑' + s.above); if (s.below) parts.push('↓' + s.below); }
-    if (s.streaming) parts.push(parts.length ? '⋯' : '⋯ ↓');
-    const label = parts.length ? parts.join(' ') : plain, lit = done > 0 ? 'final' : s.working ? 'true' : '';
+    if (s.streaming) parts.push(parts.length || compact ? '⋯' : '⋯ ↓');
+    const label = parts.length ? parts.join(' ') : plain, lit = done > 0 ? 'final' : (compact ? s.fresh : s.working) ? 'true' : '';
     const was = button.dataset.unseen;
     if (button.textContent !== label) button.textContent = label;
     if (lit) button.dataset.unseen = lit; else { delete button.dataset.unseen; stopPulse(button); }
@@ -258,6 +262,11 @@
   }
   function stopPulse(button) { clearTimeout(pulses.get(button)); pulses.delete(button); delete button.dataset.pulse; }
   const clock = t => Number.isFinite(t) ? new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '';
+  // The rounds list's one-line summary: "2 unseen below · one under way", "1 unseen · ↑1 ↓1"… or "Nothing unseen".
+  function summary(rounds) {
+    const s = rounds || none, where = s.above && s.below ? ' · ↑' + s.above + ' ↓' + s.below : s.above ? ' above' : s.below ? ' below' : '';
+    return [s.total ? s.total + ' unseen' + where : 'Nothing unseen', s.streaming && 'one under way'].filter(Boolean).join(' · ');
+  }
   // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
@@ -288,12 +297,13 @@
       text(wake, what); text(line, gist || '—');
       text(meta, [tools, state === 'live' ? 'since ' + clock(info.start) : clock(info.end)].filter(Boolean).join(' · '));
       li.dataset.state = state;
-      li.firstChild.setAttribute('aria-label', (state === 'live' ? 'Round under way' : state === 'seen' ? 'Seen round' : 'Unseen round') + ': ' + what + '. ' + gist + '. ' + meta.textContent + '. Jump to it');
+      const called = {live: 'Round under way', seen: 'Seen round', first: 'First unseen round'}[state] || 'Unseen round';
+      li.firstChild.setAttribute('aria-label', called + ': ' + what + '. ' + gist + '. ' + meta.textContent + '. Jump to it');
       return li;
     });
     for (const [id, li] of keep) if (!nodes.includes(li)) li.remove();
     nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
     return items.length;
   }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, firstLine, PULSE_MS});
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, summary, firstLine, PULSE_MS});
 })();

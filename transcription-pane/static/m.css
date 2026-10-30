@@ -519,6 +519,39 @@ body.m-tune-open { overflow: hidden; }
 #m-tune-note, #m-tune-status { font-size: 13.5px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
 #m-tune-note:empty, #m-tune-status:empty { display: none; }
 #m-tune-status[data-error="true"] { color: #ffbdad; }
+/* ↓ Latest's tap: the rounds list (m.js setRounds, seen-latest.js paintRounds) in a bottom sheet over the visible screen,
+   within thumb reach; as tall as its rounds, at most most of the screen, the list scrolling inside. Nothing under it pans,
+   moves or counts as seen while it is open. A round's left bar: red unseen (the first unseen ringed), dim seen, amber under way. */
+#m-rounds { position: fixed; z-index: 35; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
+  display: flex; flex-direction: column; justify-content: flex-end; touch-action: none; }
+#m-rounds-backdrop { position: absolute; inset: 0; background: rgba(5,8,14,.62); }
+#m-rounds-panel { position: relative; width: 100%; max-width: 560px; max-height: 88%; margin: 0 auto; display: flex; flex-direction: column; gap: 8px;
+  padding: 12px max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  border: 1px solid var(--control-border); border-bottom: 0; border-radius: 16px 16px 0 0; background: #1d2431; box-shadow: 0 -10px 30px rgba(0,0,0,.5); }
+.m-rounds-head { flex: none; display: flex; align-items: flex-start; gap: 10px; }
+.m-rounds-head > div { flex: 1; min-width: 0; }
+#m-rounds-title { margin: 0; font-size: 17px; font-weight: 650; }
+#m-rounds-summary { display: block; font-size: 13px; color: var(--dim); }
+#m-rounds-close { flex: none; padding: 7px 14px; font-size: 15px; }
+#m-rounds-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px;
+  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
+#m-rounds-list > li { flex: none; }
+#m-rounds-list .round-jump { display: block; width: 100%; min-height: 48px; padding: 7px 10px 8px; text-align: left; font-size: 15px;
+  border: 0; border-left: 4px solid var(--line); border-radius: 0 10px 10px 0; background: #151a24; }
+#m-rounds-list .round-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+#m-rounds-list .round-wake { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#m-rounds-list .round-meta { flex: none; font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
+#m-rounds-list .round-line { display: -webkit-box; margin-top: 2px; font-size: 14px; line-height: 1.35; color: var(--dim);
+  overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+#m-rounds-list [data-state="unseen"] .round-jump, #m-rounds-list [data-state="first"] .round-jump { border-left-color: var(--final-accent); background: var(--final-bg); }
+#m-rounds-list [data-state="unseen"] .round-line, #m-rounds-list [data-state="first"] .round-line { color: #e4e8ef; }
+#m-rounds-list [data-state="first"] .round-jump { box-shadow: inset 0 0 0 2px var(--final-border); background: rgba(255,107,97,.16); }
+#m-rounds-list [data-state="live"] .round-jump { border-left-color: var(--running-border); background: var(--running-bg); }
+#m-rounds-list .round-jump:active { filter: brightness(1.25); }
+#m-rounds-empty { margin: 2px; font-size: 14px; color: var(--dim); }
+.m-rounds-foot { flex: none; display: flex; gap: 8px; }
+.m-rounds-foot button { flex: 1 1 0; min-width: 0; height: 46px; font-size: 15.5px; font-weight: 650; border-radius: 12px; }
+#m-rounds-latest { border-color: #91baff; background: #283d5b; }
 /* A turn View's conversation-turn root jumps back to (phoneShowTurn): a short flash on the row. */
 @keyframes m-turn-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #9ac3ff; background: rgba(154,195,255,.16); } 100% { box-shadow: inset 0 0 0 0 transparent; background: transparent; } }
 .m-row.m-flash { animation: m-turn-flash 1.2s ease-out 2; border-radius: 10px; }

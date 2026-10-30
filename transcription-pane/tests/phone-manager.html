@@ -332,7 +332,8 @@
       d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
     const conversation=el('conversation');conversation.scrollTop=0;conversation.dispatchEvent(new w.Event('scroll'));
     check('scrolled up, a ↓ Latest pill appears and following pauses',!el('latest').hidden&&!api.state.follow);
-    el('latest').click();check('↓ Latest returns to the newest message and resumes following',el('latest').hidden&&api.state.follow&&
+    el('latest').click();check('the ↓ Latest pill opens the rounds sheet and moves nothing',!el('rounds').hidden&&!api.state.follow&&conversation.scrollTop===0);
+    el('rounds-latest').click();check('the sheet\'s ↓ Latest returns to the newest message and resumes following',el('rounds').hidden&&el('latest').hidden&&api.state.follow&&
       conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2);
     // Dan: Latest means "something new below"; parked over any part of the last item there is nothing to fetch.
     const lastPiece=()=>[...el('messages').lastElementChild.children].filter(n=>!n.hidden&&!n.classList.contains('seen-end')&&n.getClientRects().length).at(-1);
@@ -350,7 +351,7 @@
     phoneFixture.eventQueue.push({events:[],eventUpdates:[event(19,'assistant','')]});await api.readChat();
     check('once that item is gone again, the visible last item withdraws ↓ Latest',!el('messages').textContent.includes('NEW_BELOW')&&el('latest').hidden);
     phoneFixture.eventQueue.push({events:[],eventUpdates:[event(18,'assistant','')]});await api.readChat();
-    el('latest').click();
+    el('latest').click();el('rounds-latest').click();
     {
     // Dan: "what matters isn't that I'm not at the bottom, but whether there's anything NEW beyond what I've looked at".
     // A row is seen once its end has been on screen; rows arriving from the live tail while scrolled up are new.
@@ -371,7 +372,7 @@
       toolTurn(25,'TOOL_B'),event(26,'assistant','FINAL_B the real answer. '.repeat(30)),event(27,'user','YOU_NEXT another question.'),toolTurn(28,'TOOL_C')]});await api.readChat();await frames();
     }
     phoneFixture.eventQueue.push({events:[],eventUpdates:[5,6,20,21,22,23,24,25,26,27,28].map(n=>event(n,[5,27].includes(n)?'user':'assistant',''))});await api.readChat();
-    el('latest').click();
+    el('latest').click();el('rounds-latest').click();
     phoneFixture.toolInput='{"file_path":"/tmp/雪.txt","old_string":"a\\nb","new_string":"c","replace_all":false}';refreshTool(tool);
     await until(()=>ios()[0].querySelector('.inspector-document'));
     check('Readable input is the desktop reading view: pretty JSON keeps every key, the multiline value is a document block with real newlines ['+captions()[0].textContent+']',
@@ -507,7 +508,7 @@
       took.getBoundingClientRect().right<=inSize.getBoundingClientRect().left&&Math.abs(took.getBoundingClientRect().top-inSize.getBoundingClientRect().top)<2&&
       w.getComputedStyle(took).fontSize==='11.5px'&&inSize.textContent.startsWith('in '));
     // Dan: while a tool executes on the phone he must see it and how long, not only its spinner.
-    el('latest').click(); // the Diff/reader probes above may have paused scrolling; test the timer while following
+    el('latest').click();el('rounds-latest').click(); // the Diff/reader probes above may have paused scrolling; test the timer while following
     phoneFixture.live={native_session_state:'running',primary_turn_open:true};await api.observeState();
     const runStart=(phoneFixture.now-5000)/1000;
     const runEvent=event(900,'assistant','A tool is running now.',{calls:[{...call('tick-tool','TICK_INPUT'),time:runStart}]});
@@ -563,7 +564,7 @@
     el('messages').firstElementChild.querySelector('.m-copy').click();await until(()=>phoneFixture.clipboardWrites.length);
     check('the first message’s copy button copies its exact Markdown source',phoneFixture.clipboardWrites.at(-1)==='FIRST_PROMPT: you are the **Manager**.');
     phoneFixture.clipboardWrites.length=0;phoneFixture.firstPage=null;
-    el('latest').click();await until(()=>el('messages').querySelector('table'));
+    el('latest').click();el('rounds-latest').click();await until(()=>el('messages').querySelector('table'));
     check('↓ Latest returns to the live newest window and resumes following',!el('messages').textContent.includes('FIRST_PROMPT')&&api.state.follow&&el('latest').hidden&&
       !api.state.chat.start&&firstButton.getAttribute('aria-pressed')==='false'&&box.value==='Draft survives a stale read.');
     // Dan, iPhone: with the keyboard up and a long dictation the conversation must keep a real screenful. On any layout
