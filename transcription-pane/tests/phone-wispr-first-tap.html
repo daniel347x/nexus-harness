@@ -1,0 +1,122 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Phone: a single insertion into the focused draft, keyboard hidden, no slide — evidence probe, not physical-iPhone acceptance</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
+<script>
+// Dan's real capture [ap:G8JTJH]: Following, shell on after hide-keyboard, viewTop 205, windowY 0,
+// but he saw the views WITHOUT a slide. Do not manufacture that sighting with reveal()/scrollTop=0,
+// a pre-scrolled document, an element.click on an off-screen tab, or a synthetic view activation.
+// Model only what desktop emulation can: one insertion into an ALREADY focused box and a viewport
+// restored without blur. Record the natural tab geometry and whether a real tap can even be attempted.
+// The two input types are probes, not a claim about what Wispr Flow actually dispatches on iOS.
+(async()=>{
+  const checks=[],steps=[],record=(name,ok)=>checks.push({name,passed:!!ok});
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what)=>{for(let i=0;i<240;i++){if(fn())return;await sleep(25);}throw Error(what+' did not settle');};
+  try {
+    if(innerWidth!==428||innerHeight!==751){
+      window.deviceRequest={width:428,height:751,mobile:true,token:'wispr'};
+      await until(()=>window.deviceApplied==='wispr','phone metrics');
+    }
+    const Q=new URLSearchParams(location.search),base=new URL('../static/',location.href);
+    const read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,css,toastCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js',Q.get('app')||'m.js'].map(read));
+    const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    record('actual phone modules at 428×751, scroll anchoring disabled',innerWidth===428&&innerHeight===751&&html.includes('m-view-programs')&&app.length>1000);
+    const fixture=window.wispr={errors:[],requests:[],clipboard:[],api:null};
+    const uuid='11111111-1111-4111-8111-111111111111';
+    const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target',sessionRef:'session',
+      scopes:[{label:'main',scopeRef:'main'}],title:'Manager-Session-236',createdAt:'2026-10-30T04:00:00Z',lifecycle:'live',
+      capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    const events=Array.from({length:70},(_,i)=>({seq:i,kind:i%2?'assistant':'user',uuid:'event-'+i,recordRef:'record-'+i,scope:'main',calls:[],partial:false,
+      text:'TURN-'+i+' '+('A conversation long enough to rewrap when the shell narrows it. ').repeat(30)}));
+    const mock=`
+      const fixture=parent.wispr;
+      addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:s=>{fixture.clipboard.push(s);return Promise.resolve();}}});
+      // The same iOS-client-coordinate boundary as phone-keyboard-reading; no scroll writes or focus substitutions.
+      const rect=Element.prototype.getBoundingClientRect,layoutY=()=>document.scrollingElement?.scrollTop||0;
+      const vv=new EventTarget();Object.assign(vv,{offsetTop:0,offsetLeft:0,width:innerWidth,height:innerHeight,scale:1});
+      Object.defineProperty(vv,'pageTop',{get:()=>layoutY()+vv.offsetTop});
+      fixture.rect=rect;
+      Element.prototype.getBoundingClientRect=function(){const r=rect.call(this);return new DOMRect(r.x,r.y-vv.offsetTop,r.width,r.height);};
+      for(const key of ['scrollY','pageYOffset'])Object.defineProperty(window,key,{configurable:true,get:()=>vv.pageTop});
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
+      window.__vv=(height,top)=>{vv.height=height;vv.offsetTop=top;vv.dispatchEvent(new Event('resize'));vv.dispatchEvent(new Event('scroll'));};
+      const env=x=>({schemaVersion:1,backend:'claude',...x}),manager=${JSON.stringify(manager)};
+      window.fetch=async(url,options={})=>{
+        url=String(url);fixture.requests.push([url,options.method||'GET']);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);let data;
+        if(u.pathname==='/api/claude/sessions')data=env({sessions:[manager],hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/claude/events')data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:manager.executionId,generation:1,
+          fileEpoch:'epoch',events:q.cursor||q.fromSeq==='9007199254740991'?[]:${JSON.stringify(events)},eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/claude/state')data=env({...manager,liveState:{native_session_state:'idle',primary_turn_open:false,settings_unverified:false,
+          controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
+        else if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        else if(u.pathname==='/api/claude/receipt')data=env({...manager,receipt:null});
+        else if(u.pathname==='/api/claude/control-receipt')data=env({...manager,controlReceipt:null});
+        else throw Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };
+    `;
+    const frame=document.getElementById('phone');
+    async function boot(){
+      fixture.api=null;
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nfixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await new Promise(r=>frame.onload=r);await until(()=>fixture.api,'phone start');
+      const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fixture.api,box=el('draft');
+      await until(()=>el('managers').children.length,'Managers');el('managers').children[0].click();
+      await until(()=>el('messages').querySelectorAll('article').length===70,'conversation');await sleep(150);
+      const snapshot=()=>{
+        const top=el('top').getBoundingClientRect(),tab=el('view-programs').getBoundingClientRect();
+        return {windowY:w.scrollY,documentY:d.scrollingElement.scrollTop,viewTop:el('scroll').scrollTop,viewMax:el('scroll').scrollHeight-el('scroll').clientHeight,
+          convTop:el('conversation').scrollTop,convMax:el('conversation').scrollHeight-el('conversation').clientHeight,
+          vvHeight:w.visualViewport.height,vvTop:w.visualViewport.offsetTop,focused:d.activeElement===box,follow:api.state.follow,
+          shell:d.body.dataset.thumb==='on',top:top.top,tabTop:tab.top,tabBottom:tab.bottom,tabVisible:tab.top>=0&&tab.bottom<=w.visualViewport.height,
+          caret:[box.selectionStart,box.selectionEnd],draftLength:box.value.length,view:api.state.view};
+      };
+      return {w,d,el,api,box,snapshot};
+    }
+    for(const inputType of ['insertText','insertFromPaste']){
+      const p=await boot(),{w,d,el,api,box}=p,trace=[];
+      const snap=label=>{const s=p.snapshot();trace.push({label,...s});return s;};
+      const before=snap('before focus');
+      record(inputType+' · fresh Following page, no pre-scrolled document',before.follow&&before.windowY===0&&before.documentY===0&&before.viewTop===0);
+      box.focus();w.__vv(411,340);await sleep(150);snap('keyboard up, focused draft');
+      const text='WISPR_FIXTURE_TEXT '+('One checkmark inserts this dictation, not a sequence of typed keys. ').repeat(16);
+      let inputs=0,keys=0;
+      box.addEventListener('input',()=>inputs++);box.addEventListener('keydown',()=>keys++);
+      if(inputType==='insertFromPaste')box.dispatchEvent(new w.Event('paste',{bubbles:true}));
+      box.dispatchEvent(new w.InputEvent('beforeinput',{bubbles:true,cancelable:true,inputType,data:text}));
+      box.setRangeText(text,box.selectionStart,box.selectionEnd,'end');
+      box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType,data:text}));await sleep(100);
+      const inserted=snap('one insertion into already focused textarea');
+      record(inputType+' · insertion kept focus, one input and no key events',inserted.focused&&inputs===1&&keys===0&&box.value===text);
+      // Hide-keyboard icon: only the viewport restores; no draft.blur(), reveal() or shell/document scroll write.
+      w.__vv(751,0);await sleep(150);const hidden=snap('keyboard hidden, no slide');
+      record(inputType+' · keyboard hidden with focus and Following intact',hidden.vvHeight===751&&hidden.vvTop===0&&hidden.focused&&hidden.shell&&hidden.follow&&
+        Math.abs(hidden.convMax-hidden.convTop)<=1&&hidden.windowY===0&&hidden.documentY===0);
+      // This is evidence, not an assertion that Dan did not see the row. A hidden target cannot be genuinely tapped here.
+      const probe={inputType,trace,attempted:false,reproduced:false,reason:'Desktop model did not expose the views without a slide; physical event/geometry capture still needed.'};
+      if(hidden.tabVisible&&window.nativeTapDriver){
+        const r=el('view-programs').getBoundingClientRect(),outer=frame.getBoundingClientRect();window.tapped=false;
+        window.tapAt={x:Math.round(outer.left+r.left+r.width/2),y:Math.round(outer.top+r.top+r.height/2)};
+        await until(()=>window.tapped,'trusted first Programs tap');await sleep(100);
+        probe.attempted=true;probe.reproduced=api.state.view!=='programs';probe.reason='Trusted desktop click only; not iOS touch or Wispr acceptance.';snap('after trusted first tap');
+      }
+      steps.push(probe);
+      record(inputType+' · probe reports whether a visible target was available, without manufacturing one',hidden.tabVisible||!probe.attempted);
+    }
+    record('no page errors or real/mutating transport ['+fixture.errors.join('; ')+']',fixture.errors.length===0&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage)/.test(url)));
+  }catch(e){record(e.stack||e.message,false);}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,steps},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>
