@@ -1,7 +1,7 @@
 // Windows Node + isolated Chrome CDP for a REAL phone/tablet layout: Emulation.setDeviceMetricsOverride (390×844,
 // 744×1133, rotated 844×390) and touch emulation, with focus enabled so a synthetic focus behaves like the real page.
 // The fixture asks for a layout with window.deviceRequest {width, height, mobile}; this applies it and resolves the
-// page's deviceRequest handshake. window.tapAt asks for a trusted mouse click at a fixed point (the browser's own
+// page's deviceRequest handshake. window.tapAt asks for a trusted mouse click (or kind:'touch' tap) at a fixed point (the browser's own
 // focus/blur and hit-testing, not element.click). No screenshots (the headless surface lagged a state); numbered JSON
 // checks are the receipt. Called by run_browser_checks.py; all page IO is the inert fixture server.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
@@ -24,7 +24,7 @@ const metrics=(width,height)=>({width,height,deviceScaleFactor:2,mobile:true,scr
     try{await call('Emulation.setFocusEmulationEnabled',{enabled:true});}catch(e){console.error('focus emulation unavailable: '+e.message);}
     await call('Emulation.setDeviceMetricsOverride',metrics(390,844));
     await call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
-    await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.nativeTapDriver=true;'});
+    await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.nativeTapDriver=true;window.nativeTouchDriver=true;'});
     await call('Page.navigate',{url});
     const deadline=Date.now()+90000;
     while(Date.now()<deadline){
@@ -42,8 +42,11 @@ const metrics=(width,height)=>({width,height,deviceScaleFactor:2,mobile:true,scr
       }
       const tap=await evaluate('window.tapAt?JSON.stringify(window.tapAt):""');
       if(tap){
-        const {x,y}=JSON.parse(tap);await evaluate('window.tapAt=null');
-        for(const type of ['mousePressed','mouseReleased'])await call('Input.dispatchMouseEvent',{
+        const {x,y,kind}=JSON.parse(tap);await evaluate('window.tapAt=null');
+        if(kind==='touch'){
+          await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y,id:1}]});
+          await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        }else for(const type of ['mousePressed','mouseReleased'])await call('Input.dispatchMouseEvent',{
           type,x,y,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
         await evaluate('window.tapped=true');
       }
