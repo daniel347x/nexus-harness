@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Shared viewer/sidebar owner: desktop/phone compact headers, one-line sticky program headings and actions menus retain original controls; session-star paths reuse the scoped fold router independently of busy/waiting. History stays reachable while compact. Open menus hold background replacement; validation, pins and detail lanes stay intact.,
+    //   comment=Shared viewer/sidebar owner: desktop/phone compact headers, one-line sticky program headings and actions menus retain original controls; section and Pinned filters keep whole-view placement and stubs while roles stay flat. Session-star paths reuse scoped folds independently of activity; History uses the ordinary scope selector. Open menus hold replacement; validation pins and detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -545,6 +545,11 @@
       title:'Forks of a Manager that prepare and launch one program (🚜). The program itself is listed under Quick or Full programs, exactly as without a forklift.'});
     const MANAGER_SECTION=Object.freeze({key:'managers',label:'Manager Sessions',
       title:'Manager conversations on Claude Code or OpenCode: by Manager-Session number, highest first, each primary followed by its sub-sessions (a first); names without a number last, newest first. A green dot marks the live ones; it never moves a row. Native registry roles and actual OpenCode root Manager agents decide who is listed; a name only orders, never confers authority.'});
+    const MANAGER_FOLDER_SECTION=Object.freeze({key:'folder:manager-sessions',label:'manager-sessions folder · not Managers',title:'Sessions in the manager-sessions working folder that are not identified as Managers.'});
+    const OTHER_SECTION=Object.freeze({key:'other',label:'Other',title:'Every other session outside a program or the recognised Manager/quick-worker groups; each row keeps its working folder on hover.'});
+    // Section filters are a projection of the whole view, never another placement policy.
+    const sectionKey=filter=>filter.startsWith('section:')?filter.slice(8):null;
+    const wholeFilter=filter=>filter==='all' || filter==='showcase' || !!sectionKey(filter);
     // Structural home groups: true Managers, quick workers and helpers, the manager-sessions
     // workspace, then one catch-all. The role decides; the working folder only where no role is
     // known (label-less history). Arbitrary folder names never create sections or need an allowlist.
@@ -552,7 +557,7 @@
     //   id=opc-pane@groupOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The home section of a session outside a program: actual OpenCode Manager inventory or native role places Managers together; quick workers/helpers keep their existing section, and folders only classify unknown roles. A Manager's own subagent tree stays with it, never in the quick-worker section.,
+    //   comment=The shared home-section definitions for standalone rows and section filters: actual Manager inventory or native role places Managers together quick workers/helpers keep their section and folders classify other rows. A Manager's own subagent tree stays with it never among quick workers.,
     // ]
     function groupOf(row) {
       const real=isOpenCode(row) && row.kind==='manager'?'manager':realRole(row);
@@ -560,8 +565,8 @@
       if(real==='quick-worker' || real==='helper')return QUICK_SECTION;
       const cwd=String(row.cwd || 'unknown'),leaf=cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd;
       if(leaf==='quick-worker')return QUICK_SECTION;
-      if(leaf==='manager-sessions')return {key:'folder:manager-sessions',label:'manager-sessions folder · not Managers',title:'Sessions in the manager-sessions working folder that are not identified as Managers.'};
-      return {key:'other',label:'Other',title:'Every other session outside a program or the recognised Manager/quick-worker groups; each row keeps its working folder on hover.'};
+      if(leaf==='manager-sessions')return MANAGER_FOLDER_SECTION;
+      return OTHER_SECTION;
     }
     // @beacon[
     //   id=opc-pane@forestSection,
@@ -1186,16 +1191,17 @@
     //   id=opc-pane@placeOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole whole-entry placement decision: explicit visual pins in Pinned (showcase) first, then the remembered sticky Manager family, active or pointer-held work in Running now, starred programs in Favorite programs, everything else home. Pinned only uses the same placement; ordinary role filters stay flattened. Session stars and History never create favorites.,
+    //   comment=The sole whole-entry placement decision: visual pins in Pinned first then the sticky Manager family active or pointer-held work in Running now starred programs in Favorite programs else home. Section and Pinned-only filters project the same placement including home stubs; ordinary role filters stay flattened. Session stars and History never create favorites.,
     // ]
     function placeOf(entry) {
-      if(['all','showcase'].includes($('sessions-role').value || 'all') && Object.hasOwn(state.showcase,showcaseKey(entry)))return 'showcase';
-      if(($('sessions-role').value || 'all')==='all' && entry.node?.backend==='opencode' && !entry.node.parent && entry.node.lin.kind==='manager' && sameManagerFamily(entry.node.row))return 'pinned';
-      if(($('sessions-role').value || 'all')==='all' && entry.key.startsWith('r:') &&
+      const whole=wholeFilter($('sessions-role').value || 'all');
+      if(whole && Object.hasOwn(state.showcase,showcaseKey(entry)))return 'showcase';
+      if(whole && entry.node?.backend==='opencode' && !entry.node.parent && entry.node.lin.kind==='manager' && sameManagerFamily(entry.node.row))return 'pinned';
+      if(whole && entry.key.startsWith('r:') &&
         realRole(entry.row)==='manager' && role(entry.row)!=='subagent' && sameManagerFamily(entry.row))return 'pinned';
       if(activityOf(entry.key).any)return 'running';
       if(state.sidebarHover && state.placed.get(entry.key)==='running')return 'running';
-      if(($('sessions-role').value || 'all')==='all' && programStarred(entry))return 'favorite';
+      if(whole && programStarred(entry))return 'favorite';
       return 'home';
     }
     // @beacon[
@@ -1998,12 +2004,12 @@
     //   id=opc-pane@treeExpanded,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop ⊟'s state from actually open program/freestanding trees, including Pinned, Favorite programs and Manager homes, judged at their current placement through the renderer's same viewOpen rule; Pinned only counts only its visible trees. No remembered toggle flag.,
+    //   comment=The desktop ⊟ state from actually open program/freestanding trees judged at their placement through viewOpen and saved section folds; section and Pinned-only projections count only included entries. No remembered toggle flag.,
     // ]
     function treeExpanded() {
       const tree=state.tree;if(!tree)return false;
-      const shown=(key,home)=>{const place=state.placed.get(key),only=$('sessions-role').value==='showcase',groupKey=['running','favorite','showcase'].includes(place)?'programs:'+place:home;
-        return only && place!=='showcase' || state.sections.collapsed.has(groupKey) && !(only && place==='showcase')?null:groupKey;};
+      const shown=(key,home)=>{const place=state.placed.get(key),groupKey=['running','favorite','showcase'].includes(place)?'programs:'+place:home;
+        return state.visibleEntries && !state.visibleEntries.has(key) || state.sections.collapsed.has(groupKey)?null:groupKey;};
       for(const p of tree.programs){const groupKey=shown(p.key,'programs:'+p.kind);if(groupKey && viewOpen(p.key,p.live || p.active,{...p,groupKey}))return true;}
       for(const it of tree.forest.top)if(it.children.length){const groupKey=shown(it.key,forestSection(it).key);if(groupKey && viewOpen(it.key,true,{key:it.key,node:it,groupKey}))return true;}
       return false;
@@ -2735,14 +2741,14 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with one drawing per entry and original actions in right-side menus; open menus hold background replacement. Retains plain roots for favorite-path indexing and admits revealed targets beyond group paging. Sticky placement, login labels, scoped folds, pins/cards and independent details/conversation lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees with one drawing per entry: section and Pinned filters prune the existing whole-view groups by entry identity retaining headings placement home order and stubs; role filters stay flat. Menus hold replacement. Favorite paths paging login labels scoped folds pins/cards and independent detail/conversation lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
-      const whole=filter==='all' || filter==='showcase';
+      const whole=wholeFilter(filter),section=sectionKey(filter),narrowed=whole && filter!=='all';
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
       const created=row=>typeof row.createdAt==='number' && Number.isFinite(row.createdAt) ? row.createdAt : 0;
@@ -2819,6 +2825,21 @@
           if(place==='running' || place==='showcase')groupFor(programGroup(place)).entries.push(entry);
         }
       }
+      // First build the ordinary whole view, then retain the chosen section's identities in
+      // EVERY group. A running/pinned/favorite member keeps its destination AND its home stub;
+      // unrelated entries cannot leak through Running now or Pinned. Placement is not recomputed.
+      let visibleEntries=null;
+      if(narrowed){
+        const selected=groupFor(filter==='showcase'?programGroup('showcase'):
+          [MANAGER_SECTION,QUICK_SECTION,FORKLIFT_SECTION,MANAGER_FOLDER_SECTION,OTHER_SECTION].find(g=>g.key===section) || programGroup(section.slice(9)));
+        visibleEntries=new Set([...selected.entries,...(selected.programs || [])].map(entry=>entry.key));
+        matching=sessionsIn(selected.entries)+(selected.programs || []).reduce((n,p)=>n+p.count,0);
+        for(const group of groups.values()){
+          group.entries=group.entries.filter(entry=>visibleEntries.has(entry.key));
+          if(group.programs)group.programs=group.programs.filter(p=>visibleEntries.has(p.key));
+        }
+      }
+      state.visibleEntries=visibleEntries;
       // Program groups newest first; home sections keep open (writable: the green dot) sessions first, then newest
       // first, freestanding trees by their root's creation among the flat rows. Manager Sessions orders by number
       // instead (manager-order.js: Manager-Session number highest first, each primary followed by its sub-sessions,
@@ -2830,20 +2851,19 @@
       for(const group of groups.values())group.entries.sort(group.programs?(a,b)=>b.created-a.created:homeOrder(group));
       // Pin in the SAME Manager order as home, not in backend/read/creation order; the selected sub-session never
       // jumps ahead of its primary, and a closed sibling never falls back into the lists below.
-      const pinnedEntries=filter==='all'?(groups.get(MANAGER_SECTION.key)?.entries || []).filter(entry=>placements.get(entry.key)==='pinned'):[];
+      const pinnedEntries=whole?(groups.get(MANAGER_SECTION.key)?.entries || []).filter(entry=>placements.get(entry.key)==='pinned'):[];
       for(const entry of pinnedEntries)pinned.append(entry.node?treeNode(entry.node,{...entry,groupKey:MANAGER_SECTION.key}):item(entry.row));
       // The listed Managers' names, for the editor's ↳ New sub-session (opcSidebar.managerNames); a view filtered to
       // another role keeps the last full list.
-      if(groups.has(MANAGER_SECTION.key) && ['all','manager'].includes(filter))state.managerNames=groups.get(MANAGER_SECTION.key).entries.map(entry=>managerKey(entry).names);
+      if(groups.has(MANAGER_SECTION.key) && (['all','manager'].includes(filter) || section===MANAGER_SECTION.key))state.managerNames=groups.get(MANAGER_SECTION.key).entries.map(entry=>managerKey(entry).names);
       // Active work leads in Running now; home sections have the fixed structural order.
       // Favorite programs is the one flat section between Running now and all the homes.
       const rank=g=>g.key==='programs:showcase'?-2:g.key==='programs:running'?-1:g.key==='programs:favorite'?-.5:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:forklifts'?3.5:g.key==='folder:manager-sessions'?4:5;
-      const ordered=[...groups.values()].filter(g=>filter!=='showcase' || g.key==='programs:showcase').sort((a,b)=>rank(a)-rank(b));
-      if(filter==='showcase'){const group=groups.get('programs:showcase');matching=group.programs.reduce((n,p)=>n+p.count,0)+sessionsIn(group.entries);}
+      const ordered=[...groups.values()].filter(g=>!narrowed || g.key===(section || 'programs:showcase') || g.entries.length || g.programs?.length).sort((a,b)=>rank(a)-rank(b));
       // foldTree's fold-to-active (phone "Show running", desktop ⊟'s second click) opens exactly the
       // sections that draw active work in full (everything else has a stub at home while Running now shows it).
       state.groupKeys=ordered.map(g=>g.key);
-      state.activeGroups=new Set(ordered.filter(g=>filter==='all'?g.key==='programs:running' || g.key==='programs:showcase':
+      state.activeGroups=new Set(ordered.filter(g=>whole?g.key==='programs:running' || g.key==='programs:showcase':
         g.entries.some(e=>activityOf(e.key).any) || (g.programs || []).some(p=>activityOf(p.key).any)).map(g=>g.key));
       // freestanding: a node outside any program (no program row above it names its Manager Session).
       // tap: {open,toggle} of the launch tree under this row, shared by desktop clicks and phone taps.
@@ -3120,10 +3140,10 @@
         const count=running || showcase?[group.programs.length?group.programs.length+' program'+(group.programs.length===1?'':'s'):null,
           sessions?sessions+' session'+(sessions===1?'':'s'):null].filter(Boolean).join(' · '):
           group.programs?.length ? group.programs.length+' program'+(group.programs.length===1?'':'s') : group.programs ? String(group.entries.length) : String(sessions);
-        const collapsed=!(showcase && filter==='showcase') && state.sections.collapsed.has(group.key),sectionToggle=element('span',collapsed?'▸':'▾','section-toggle');
+        const collapsed=state.sections.collapsed.has(group.key),sectionToggle=element('span',collapsed?'▸':'▾','section-toggle');
         sectionToggle.title=collapsed?'Show this section':'Collapse this section';sectionToggle.setAttribute('aria-expanded',String(!collapsed));
         const toggleSection=()=>{if(collapsed)state.sections.collapsed.delete(group.key);else state.sections.collapsed.add(group.key);storeSections();inventory();};
-        if(!(showcase && filter==='showcase')){pressable(sectionToggle,toggleSection);heading.onclick=toggleSection;heading.append(sectionToggle);}
+        pressable(sectionToggle,toggleSection);heading.onclick=toggleSection;heading.append(sectionToggle);
         heading.append(element('span',group.label));if(count)heading.append(element('span',' · '+count,'group-count'));heading.title=group.title;
         if(group.key!=='programs:running' && !showcase){
           const on=state.sections.activeOnly.has(group.key),active=element('span','active only','section-active');active.setAttribute('aria-pressed',String(on));
@@ -3172,11 +3192,11 @@
       // The rows being read keep their place on screen across the swap (listAnchor), whatever moved above them.
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
       paintPinnedFold(pinnedEntries); // before the telemetry fit and the detail reads measure the rows it may hide
-      const nativeHistory=$('sessions-native-history');if(nativeHistory)nativeHistory.hidden=filter==='showcase';
+      const nativeHistory=$('sessions-native-history');if(nativeHistory)nativeHistory.hidden=narrowed;
       $('sessions-list').replaceChildren(fragment);
       teleFit();restoreList(reading);rememberList();
       if(state.reveal?.opened && !state.reveal.done && Date.now()-state.reveal.at<REVEAL_MS)revealScroll();
-      if(block && !placed){block.hidden=filter==='showcase' || !watched || !!watchedRow || !(state.children.length || state.childError);block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
+      if(block && !placed){block.hidden=narrowed || !watched || !!watchedRow || !(state.children.length || state.childError);block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
       collapseLabel();
       favoritesLabel();
@@ -5324,12 +5344,7 @@
       if($('sessions-actions')){
         const cards=cardButton('📇','program-cards-open',()=>openProgramCards());cards.dataset.menuLabel='Favorite program cards';
         $('sessions-refresh').dataset.menuLabel='Refresh the session list';
-        // The scope row is hidden in compact/maximized mode. Keep every choice discoverable here,
-        // with History named directly rather than buried under a days selector (Dan's trim trial).
-        const choices=[['history','📦','History'],['week','7','Last 7 days'],['month','30','30 days'],['all','∞','Everything live']].map(([value,icon,label])=>{
-          const choice=element('span',icon,'sidebar-view-choice');choice.dataset.view=value;choice.dataset.menuLabel=label;
-          choice.setAttribute('aria-label',label);pressable(choice,()=>void setView(value));return choice;});
-        $('sessions-actions').append(overflowMenu([$('sessions-refresh'),cards,...choices],'Programs actions','global-menu'));
+        $('sessions-actions').append(overflowMenu([$('sessions-refresh'),cards],'Programs actions','global-menu'));
       }
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});

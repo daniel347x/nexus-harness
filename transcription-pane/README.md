@@ -349,9 +349,6 @@ Press **⤡** to restore the header with open forms and drafts untouched; the de
 Phone Programs has the same button at the right end of **Show**: it maximizes the pane, hiding the
 live-scope row and other header extras, leaving Show and the tiny activity/updated line. Press it
 again to restore. The pinned Manager family remains its own foldable list section.
-The global **⋯** always lists **📦 History**, **Last 7 days**, **30 days** and **Everything live**
-by name, desktop and phone, including while compact/maximized. **⋯ → 📦 History** opens the existing
-read-only archive; choose **⋯ → Last 7 days** to return to live programs without restoring header clutter.
 The same sidebar top bar has one quiet host caption while work is behind: **host catching up · N conversations**
 for queued/running row sets, otherwise **host busy · lag X s** when the host's last-60-second maximum
 one-second wake-up lag exceeds one second. It disappears on the next clear inventory read (the existing
@@ -365,7 +362,7 @@ a guarded host restart, then the guarded pane-server restart and a desktop/phone
 The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. A **☆/★** on every
 row and program header keeps that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
-In the every-session live view, a **program header's ★** also puts it in **Favorite programs**,
+In the whole-tree live view, a **program header's ★** also puts it in **Favorite programs**,
 the expandable section directly below **Running now**, above Manager Sessions and the other homes,
 on desktop and phone Programs. It is one flat list: full programs first, then quick programs, each
 in its home order, with every favorite shown (no Show more). The existing `/api/pins` program key
@@ -389,16 +386,30 @@ stubs. Unstar returns the program to the ordinary home/Running now rule. Favorit
 its fold and uses the same active-only and global fold controls as the other home sections; the
 role filter stays flattened and 📦 History stays unchanged.
 
+**Show: sections or roles.** Desktop and phone offer **Section: Full programs**, **Quick programs**,
+**Quick workers and helpers**, **Forklifts**, **Favorite programs**, **Manager Sessions**,
+**manager-sessions folder (not Managers)** and **Other**, grouped apart from the role choices.
+A section choice is the every-session view restricted to that section's entries, not a flattened
+list: its own heading and normal home order stay, with only its members in **Running now**, **📌 Pinned**
+or **Favorite programs**, and the same yellow stubs at home. An ordinary running program's stub leads
+its home list; a starred program's home stub stays in its chronological position, even in the middle.
+Favorite programs selects starred programs of either kind, retaining their related home stub sections.
+Manager Sessions keeps its numbered family and trees; **Managers only** remains the flat role view.
+Section folds, active-only, Show more, program/session controls, cards and one-line headings are the
+same shared choices as in every-session view. Role choices still flatten matches with breadcrumbs.
+
 **📌 Pinned is separate from ★.** Every top-level program and freestanding entry has **📌** in
 its **⋯** menu. Click once to pin, again to unpin: visual only,
 never a favorite, card, Workflowy or program-record change. Pinned entries draw once in **📌 Pinned**,
 below the sticky Manager family and above Running now, running, idle or done, all without Show more;
 their homes and Favorite programs keep stubs saying **shown in Pinned**. Normal tree expanders,
 ◉, ⊟, ⊞ and auto still work. There is no active-only filter on Pinned. The **Show → 📌 Pinned only**
-choice shows just that section (even if folded in the ordinary view), without the Manager family,
-Running now, favorites or homes. An empty selection quietly explains how to pin; with no pins the
-ordinary view needs no empty section. Choose **Show: every session**, or any role, to return to its
-usual layout and saved folds. Desktop and phone Programs use this same code. The independent
+choice restricts this same whole-tree view to visually pinned entries, with **📌 Pinned** and their
+favorite/home stub sections, retaining the usual section folds. A running pin stays fully in Pinned,
+not duplicated into Running now; its yellow stubs still say **shown in Pinned**. No unrelated Manager
+family or running entry appears. An empty selection quietly explains how to pin; with no pins the
+ordinary view needs no empty section. Choose **Show: every session**, a section or a role to switch
+the selection without changing saved folds. Desktop and phone Programs use this same code. The independent
 `showcase.py` store is `sidebar-showcase.json` beside `session-pins.json`, shared by both devices
 and retained across pane restarts. It keeps pinned whole units available outside the live age window,
 without starring them or changing lifecycle. Other devices pick up changes on the list's usual cycle.
@@ -668,7 +679,7 @@ section level with the dim note). Edges come from the stamped launch facts only:
 no title is parsed. Trees and the label-less history rows of that section are ordered together, newest created
 first (a tree by its root); rows carry their backend flag and, having no program row above them, "for
 Manager-Session-NNN". A busy or waiting tree moves to Running now whole, with a stub at home, like a program; the
-Show filter flattens it with a `Quick workers ▸ …` breadcrumb; selecting a session opens its lead.
+role filter flattens it with a `Quick workers ▸ …` breadcrumb; selecting a session opens its lead.
 
 Every full/quick program root, in Running now or its home section, also has three fixed-width,
 right-aligned cells: blue count blocks (1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+) plus the same session
@@ -694,8 +705,8 @@ No browser request, timer or cache is added. Activate with a pane-server restart
 
 Open/closed choices per program, Conductor and seat are remembered in this browser
 (`pane_lineage_open`, keyed by AP core and session id); a program is open while it runs and closed
-once it has ended, unless Dan chose otherwise; selecting a session opens its ancestors. The **Show**
-filter flattens the programs into one list with a one-line breadcrumb (`[ap:CORE] ▸ -001 ▸ Lead seat
+once it has ended, unless Dan chose otherwise; selecting a session opens its ancestors. The **Show role**
+choices flatten the programs into one list with a one-line breadcrumb (`[ap:CORE] ▸ -001 ▸ Lead seat
 …`) under each match; a program group's "Show more" counts programs (12 at a time). **Live programs
 first** (round 8): within a home group unstarred live programs lead, then newest;
 starred programs keep their chronological stub positions. **Running now** (round 9b) leads the whole list, with **Favorite programs** immediately after it:
@@ -2945,7 +2956,7 @@ a refused launch reopens the draft with the reason. A lost reply
 keeps watching the list for that launch.
 
 **Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only for conversations:
-Running now, Favorite programs (the same program ★ and stub rules as the desktop), program → Conductors → workers → helpers, freestanding quick-worker trees, role
+Running now, Favorite programs (the same program ★ and stub rules as the desktop), program → Conductors → workers → helpers, freestanding quick-worker trees, section and role
 filters, fold/expand, busy/waiting states, native-subagent expanders and glances (both backends).
 The sidebar loads only on the first tap and stays mounted when you return to **Chat**; switching
 views never changes your Manager or draft. It reads `/api/claude/{sessions,subagents,glance,turns}`
@@ -2978,7 +2989,7 @@ existing session stars only (Conductors, workers, lead seats, helpers and native
 the program's own favorite star. Like the row ◉ toggle: with trees open, the first press collapses;
 press again to open only the minimal paths to the starred sessions, leaving quiet subtrees collapsed.
 The global button works across programs and freestanding trees, unfolding their sections and reaching
-older paged entries; from a role filter or Pinned only it returns to Show: every session and reveals
+older paged entries; from any narrower Show filter it returns to Show: every session and reveals
 the paths immediately. Active-only uses its existing page-only overlay. Quiet bars never swallow a
 revealed target. Native child lists use the existing paged discovery queue. This is a fold action,
 not a favorites mode or another store; ◉ and auto still use busy/waiting alone, and starring is unchanged.
@@ -3276,10 +3287,14 @@ stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_
 than a `file://` opaque origin for their direct parent handshake.
 
 `sidebar-pinned` exercises actual desktop and phone markup: 📌 round trips, the section order,
-home/favorite stubs, Pinned only and back, empty guidance, keyboard toggles and untouched stars.
+home/favorite stubs (also in Pinned only), empty guidance, keyboard toggles and untouched stars.
+`sidebar-sections` checks the eight section options on both real selects, full trees and filtered
+Running now/Pinned, ordinary leading and starred chronological home stubs, section folds, paging,
+active-only and compact/one-line headings. Focused `section filters:` Node cases also cover every
+freestanding home, mixed-backend helper trees, Manager-family placement, scoped controls and reveal.
 `sidebar-favorites` checks program/global minimal session-star paths on both devices, quiet-bar
-visibility, freestanding and native-subagent favorites, unchanged ◉/star writes, and choosing the
-clearly named History / Last 7 days menu entries while compact/maximized.
+visibility, freestanding and native-subagent favorites, unchanged ◉/star writes, and the ordinary
+History/live-scope selector after restoring the header (no scope shortcuts in the global menu).
 `sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.
 `sidebar-folds` checks program ⊞, both states of the desktop row ◉, row ⊞ and compact action-rail
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in

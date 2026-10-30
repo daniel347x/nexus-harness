@@ -15,13 +15,19 @@
     <aside aria-label="Program and session inventory">
       <div class="side-top">
         <div class="side-bar">
-          <select id="sessions-role" aria-label="Show pinned entries or sessions of one role">
-            <option value="all">Show: every session</option><option value="showcase">📌 Pinned only</option><option value="manager">Managers only</option>
+          <select id="sessions-role" aria-label="Show a section, pinned entries or sessions of one role" title="Sections and Pinned keep trees, headings and home stubs; roles show flat matches">
+            <option value="all">Show: every session</option><option value="showcase">📌 Pinned only</option>
+            <optgroup label="Sections · keep trees and headings">
+              <option value="section:programs:full">Section: Full programs</option><option value="section:programs:quick">Section: Quick programs</option>
+              <option value="section:folder:quick-worker">Section: Quick workers and helpers</option><option value="section:folder:forklifts">Section: Forklifts</option>
+              <option value="section:programs:favorite">Section: Favorite programs</option><option value="section:managers">Section: Manager Sessions</option>
+              <option value="section:folder:manager-sessions">Section: manager-sessions folder (not Managers)</option><option value="section:other">Section: Other</option>
+            </optgroup><optgroup label="Roles · flat matches"><option value="manager">Managers only</option>
             <option value="conductor">Conductors only</option><option value="lead-seat">Lead seats only</option>
             <option value="quick-worker">Quick workers only</option><option value="helper">Helpers only</option>
             <option value="worker">Workers only</option><option value="subagent">Native subagents only</option>
             <option value="base">Base sessions only</option><option value="history">Other history only</option>
-            <option value="unknown">Unknown host role only</option>
+            <option value="unknown">Unknown host role only</option></optgroup>
           </select>
           <button id="sessions-cycle" type="button" data-next="collapse">Collapse</button>
           <button id="sessions-favorites" type="button" class="icon" title="Show starred sessions: minimal paths through every program and freestanding tree" aria-label="Show starred sessions">★</button>

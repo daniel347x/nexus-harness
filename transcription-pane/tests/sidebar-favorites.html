@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>Starred-session paths and History while maximized · actual shared sidebar</title>
+<!doctype html><meta charset="utf-8"><title>Starred-session paths and ordinary History selector · actual shared sidebar</title>
 <style>body{margin:0}iframe{height:800px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="pane"></iframe><pre id="results">running…</pre>
 <script>
@@ -67,13 +67,14 @@
       check(prefix+': native subagent star opens its known parent list through existing child discovery',!!d.querySelector('[data-anchor="a:host:cc-00000001-0000-4000-8000-000000000000:marked"]'));
       api.compactHeader(true);await sleep(20);check(prefix+': compact/maximized hides the scope row without losing Show',!el('sessions-view-row').checkVisibility()&&el('sessions-role').checkVisibility());
       el('sessions-actions').querySelector('.sidebar-menu-toggle').click();await sleep(10);
-      const history=d.querySelector('body > .sidebar-menu-panel [data-view="history"]');
-      check(prefix+': History is named directly and findable in the global menu while compact',!!history&&history.checkVisibility()&&history.dataset.menuLabel==='History');
-      history.click();await sleep(50);
-      check(prefix+': choosing History reaches the archive and stays compact, no hidden-select manipulation',api.state.view==='history'&&!!api.state.archive&&
-        !api.state.archive.error&&!el('sessions-view-row').checkVisibility()&&!d.querySelector('body > .sidebar-menu-panel'));
-      el('sessions-actions').querySelector('.sidebar-menu-toggle').click();d.querySelector('body > .sidebar-menu-panel [data-view="week"]').click();await sleep(70);
-      check(prefix+': the menu returns to Last 7 days while remaining compact',api.state.view==='week'&&!api.state.archive&&!el('sessions-view-row').checkVisibility());
+      check(prefix+': global menu has no special History or live-scope shortcuts',!d.querySelector('.sidebar-view-choice')&&
+        d.querySelectorAll('body > .sidebar-menu-panel [role="menuitem"]').length===2);
+      d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));api.compactHeader(false);
+      el('sessions-view').value='history';el('sessions-view').dispatchEvent(new w.Event('change'));await sleep(50);
+      check(prefix+': restored header uses the ordinary selector to reach History',api.state.view==='history'&&!!api.state.archive&&
+        !api.state.archive.error&&el('sessions-view-row').checkVisibility());
+      el('sessions-view').value='week';el('sessions-view').dispatchEvent(new w.Event('change'));await sleep(70);
+      check(prefix+': ordinary selector returns to live work without a menu escape hatch',api.state.view==='week'&&!api.state.archive&&el('sessions-view-row').checkVisibility());
     }
     check('all favorite/History actions were reads, with no source errors · '+JSON.stringify(favoritesFixture.errors),favoritesFixture.calls.every(([,m])=>m==='GET')&&favoritesFixture.errors.length===0);
     document.body.dataset.testPassed='true';

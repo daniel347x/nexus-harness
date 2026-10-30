@@ -54,14 +54,15 @@
         [...d.querySelectorAll('.session-stub')].filter(n=>n.textContent.includes('Demo program')).every(n=>n.textContent.endsWith('shown in Pinned')));
       check(label+': 📌 is a labelled menu action',pin('program:DEMO01').getAttribute('role')==='menuitem'&&!!pin('program:DEMO01').dataset.menuLabel);
       const before=JSON.stringify([...api.state.lineageOpen]);choose('showcase');
-      check(label+': Pinned only has exactly one section, no Manager family or native-history panel',d.querySelectorAll('#sessions-list > .session-group').length===1&&
+      check(label+': Pinned only keeps Pinned and its favorite/home stub sections, no unrelated running work or Manager family',
+        [...d.querySelectorAll('#sessions-list > .session-group')].map(n=>n.dataset.group).join(',')==='programs:showcase,programs:favorite,programs:quick'&&
         !!group()&&d.getElementById('sessions-pinned').hidden&&d.getElementById('sessions-native-history').hidden&&(!mobile||d.getElementById('sessions-pinned-fold').hidden));
       check(label+': changing filter preserves folds',JSON.stringify([...api.state.lineageOpen])===before);
       group().querySelector('.program-head').click();await sleep(10);
       check(label+': demo can be clicked through live in only mode',!!group().querySelector('.session-item .session-conversation, .session-item .session-read'));
       press(group().querySelector('.program-expand'));await sleep(10);
       check(label+': pinned program ⊞ is present and opens it without changing Pinned-only placement',
-        group().querySelector('.program-head').getAttribute('aria-expanded')==='true'&&d.querySelectorAll('#sessions-list > .session-group').length===1&&select.value==='showcase');
+        group().querySelector('.program-head').getAttribute('aria-expanded')==='true'&&d.querySelectorAll('#sessions-list .session-stub').length===2&&select.value==='showcase');
       if(mobile)check('phone: row folds live in menus, not the exposed rail',[...d.querySelectorAll('.session-fold,.session-expand')].every(n=>!!n.closest('.sidebar-menu-panel'))&&d.getElementById('sessions-cycle').textContent==='Collapse');
       choose('conductor');check(label+': other role views return their flattened list',!group()&&d.querySelectorAll('.session-crumb').length===2);
       choose('all');check(label+': All restores Manager family, running and home sections',!d.getElementById('sessions-pinned').hidden&&!!d.querySelector('[data-group="programs:running"]')&&!!d.querySelector('[data-group="programs:full"]'));

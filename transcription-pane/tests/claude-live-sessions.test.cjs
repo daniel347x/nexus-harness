@@ -949,9 +949,12 @@ for(const sidebarOnly of [false,true])test(`Pinned showcase section and only fil
   const before=JSON.stringify([...f.api.state.lineageOpen]),target=f.api.state.target;
   f.api.state.sections.collapsed.add('programs:showcase');f.api.inventory();
   f.el('sessions-role').value='showcase';f.el('sessions-role').onchange();
-  assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['programs:showcase']);
+  assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['programs:showcase','programs:favorite','programs:full','programs:quick','folder:quick-worker','other']);
   assert.equal(f.el('sessions-pinned').hidden,true);if(sidebarOnly)assert.equal(f.el('sessions-pinned-fold').hidden,true);
-  assert.equal(f.el('sessions-native-history').hidden,true);assert.equal(find(group(),'program').length,2,'Pinned only opens the section even when folded in All');
+  assert.equal(f.el('sessions-native-history').hidden,true);assert.equal(find(group(),'program').length,0,'Pinned only preserves the section fold from All');
+  group().children[0].onclick();assert.equal(find(group(),'program').length,2,'the ordinary section toggle opens running and ended pins');
+  assert.ok(find(f.el('sessions-list'),'session-stub').every(n=>n.textContent.endsWith('shown in Pinned')),'Pinned only retains all home/favorite stubs, not the unrelated Manager family');
+  group().children[0].onclick();
   assert.equal(JSON.stringify([...f.api.state.lineageOpen]),before,'switching filters changes no saved tree choices');
   assert.equal(f.api.state.target,target);assert.deepEqual(JSON.parse(JSON.stringify(f.api.state.stars)),stars);
   assert.equal(f.pinRequests.filter(([,o])=>o?.method==='POST').length,0);
@@ -3082,4 +3085,81 @@ test('expand-all: a launch-tree leaf with known native children keeps its own ex
   f.api.setSidebarHover(true);ownState(f,cs[0]);f.api.inventory();clickNode(branchControl(f,cs[0].executionId,'session-expand'));f.api.setSidebarHover(false);
   assert.ok(branchRow(f,cs[0].executionId),'expanding the native list preserves its row, without opening a containing sibling bar');
   assert.equal(find(branchRow(f,cs[0].executionId),'child-list').length,1);assert.equal(treeOf(f,cs[1]),undefined);assert.equal(treeOf(f,cs[2]),undefined);
+});
+
+// Section filters project the ordinary grouping, rather than flattening or choosing placement again.
+const chooseSection=(f,key)=>{f.el('sessions-role').value=key==='showcase' || key==='all'?key:'section:'+key;f.el('sessions-role').onchange();};
+const sectionGroup=(f,key)=>f.el('sessions-list').children.find(g=>g.dataset.group===key);
+const sectionRows=group=>group.children.filter(n=>n.className==='program' || n.className==='session-stub').map(n=>
+  [n.className,n.className==='program'?n.children[0].dataset.anchor:n.dataset.anchor,n.className==='session-stub'?n.textContent:null]);
+for(const sidebarOnly of [false,true])test('section filters: whole Full program placement, both stub orders, pins and favorites on '+(sidebarOnly?'phone':'desktop'),async()=>{
+  const full=(n,core,createdAt,busy=false)=>cond(n,core,1,{createdAt,lineage:{quickProgram:false,title:core},
+    ...(busy?{lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}}:{})});
+  const rows=[full(5001,'SECNEW',5000),full(5002,'SECSTR',3000,true),full(5003,'SECPIN',2000,true),full(5004,'SECOLD',1000),full(5005,'SECRUN',100,true),
+    cond(5006,'SECQCK',1,{lifecycle:'live',state:'ready',liveState:{primary_turn_open:true},lineage:{title:'unrelated quick program'}})];
+  const f=fixture(sessionsOf(...rows),{sidebarOnly,opencode:()=>ocEnv([])});await f.api.list();await f.api.ocList();
+  f.api.state.stars={'program:SECSTR':{},'program:SECPIN':{}};f.api.state.showcase={'program:SECPIN':{}};f.api.inventory();
+  const allHome=sectionRows(sectionGroup(f,'programs:full')),allFavorite=sectionRows(sectionGroup(f,'programs:favorite')),
+    allPin=sectionRows(sectionGroup(f,'programs:showcase')),placed=JSON.stringify([...f.api.state.placed]),folds=JSON.stringify([...f.api.state.lineageOpen]);
+  assert.deepEqual(allHome.map(r=>r[1]),['stub:p:SECRUN','p:SECNEW','stub:p:SECSTR','stub:p:SECPIN','p:SECOLD']);
+  chooseSection(f,'programs:full');
+  assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['programs:showcase','programs:running','programs:favorite','programs:full']);
+  assert.deepEqual(sectionRows(sectionGroup(f,'programs:full')),allHome,'ordinary running stub leads, starred stub stays between newer/older home entries');
+  assert.deepEqual(sectionRows(sectionGroup(f,'programs:favorite')),allFavorite);
+  assert.deepEqual(sectionRows(sectionGroup(f,'programs:showcase')),allPin);
+  assert.deepEqual(find(sectionGroup(f,'programs:running'),'program-head').map(h=>h.dataset.anchor),['p:SECSTR','p:SECRUN']);
+  assert.equal(find(f.el('sessions-list'),'session-crumb').length,0);assert.equal(JSON.stringify([...f.api.state.placed]),placed,'the filter cannot change placement');
+  assert.equal(JSON.stringify([...f.api.state.lineageOpen]),folds,'the filter cannot change saved tree folds');
+  assert.equal(headingText(sectionGroup(f,'programs:full').children[0]),'Full programs · 5 programs');
+  assert.match(f.el('sessions-filter-status').textContent,/5 match the filter/,'matching counts units once, not every stub');
+  chooseSection(f,'showcase');
+  assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['programs:showcase','programs:favorite','programs:full']);
+  assert.equal(find(f.el('sessions-list'),'program-head').length,1,'a running pin still draws only in Pinned, just like All');
+  assert.equal(find(f.el('sessions-list'),'session-stub').length,2,'its Favorite and Full home stubs remain');
+  assert.ok(find(f.el('sessions-list'),'session-stub').every(n=>n.textContent.endsWith('shown in Pinned')));
+  chooseSection(f,'programs:favorite');
+  assert.deepEqual(find(sectionGroup(f,'programs:running'),'program-head').map(h=>h.dataset.anchor),['p:SECSTR']);
+  assert.deepEqual(sectionRows(sectionGroup(f,'programs:full')).map(r=>r[1]),['stub:p:SECSTR','stub:p:SECPIN']);
+  chooseSection(f,'programs:quick');assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['programs:running','programs:quick']);
+  assert.deepEqual(find(sectionGroup(f,'programs:running'),'program-head').map(h=>h.dataset.anchor),['p:SECQCK']);
+  f.el('sessions-role').value='conductor';f.el('sessions-role').onchange();assert.equal(find(f.el('sessions-list'),'session-crumb').length,6,'role filters remain flattened');
+});
+for(const sidebarOnly of [false,true])test('section filters: every freestanding home uses its root membership and retains Manager families on '+(sidebarOnly?'phone':'desktop'),async()=>{
+  const lead=seat(5101,{kind:'seat',quick:true,title:'section lead'}),kid=seat(5102,{kind:'helper',quick:true,parentSeat:lead.executionId,title:'section helper'}),
+    forklift=seat(5103,{kind:'seat',quick:true,title:'Manager-Session-236 ▸ 🚜 forklift · prepare program'}),
+    folder=seat(5104,{}, {lineage:undefined,displayRole:'history',cwd:'/r/manager-sessions',title:'folder transcript'}),
+    other=seat(5105,{}, {lineage:undefined,displayRole:'history',cwd:'/r/elsewhere',title:'other transcript'}),
+    manager={...host,uuid:U(5106),executionId:cc(5106),sessionRef:'sec-manager',sessionLabel:'Manager-Session-236',liveState:{primary_turn_open:true}},
+    ocKid=ocRow('sectionkid',{program:null,kind:'helper',parentSeat:lead.executionId,title:'OpenCode section helper',busy:true});
+  const f=fixture(sessionsOf(lead,kid,forklift,folder,other,manager),{sidebarOnly,opencode:()=>ocEnv([ocKid])});await f.api.list();await f.api.ocList();
+  const allFamily=f.el('sessions-pinned').textContent;chooseSection(f,'folder:quick-worker');
+  assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['programs:running','folder:quick-worker']);
+  for(const name of ['section lead','section helper','OpenCode section helper'])assert.ok(sectionGroup(f,'programs:running').textContent.includes(name));
+  assert.doesNotMatch(f.el('sessions-list').textContent,/forklift|folder transcript|other transcript/);assert.equal(f.el('sessions-pinned').hidden,true);
+  chooseSection(f,'folder:forklifts');assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['folder:forklifts']);assert.match(f.el('sessions-list').textContent,/prepare program/);
+  chooseSection(f,'folder:manager-sessions');assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['folder:manager-sessions']);assert.match(f.el('sessions-list').textContent,/folder transcript/);
+  chooseSection(f,'other');assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['other']);assert.match(f.el('sessions-list').textContent,/other transcript/);
+  chooseSection(f,'managers');assert.deepEqual(f.el('sessions-list').children.map(g=>g.dataset.group),['managers']);
+  assert.equal(f.el('sessions-pinned').textContent,allFamily,'the selected Manager family keeps All placement, not a flattened Manager role row');
+  assert.equal(find(sectionGroup(f,'managers'),'session-stub').length,1);assert.equal(f.el('sessions-pinned').hidden,false);
+  f.api.state.inventory=[];f.api.state.oc.rows=[];chooseSection(f,'folder:forklifts');
+  assert.equal(headingText(sectionGroup(f,'folder:forklifts').children[0]),'Forklifts · 0','an empty chosen section still has its own heading');
+});
+for(const sidebarOnly of [false,true])test('section filters: shared paging, section folds, active-only and scoped controls on '+(sidebarOnly?'phone':'desktop'),async()=>{
+  const a=threeBranches('SECFOL',5200);for(const r of a.rows)r.lineage.quickProgram=false;a.helpers[1].liveState={primary_turn_open:true};
+  const quiet=Array.from({length:13},(_,i)=>cond(5300+i,'SPG'+String(i).padStart(3,'0'),1,{createdAt:100-i,lineage:{quickProgram:false}}));
+  const f=fixture(sessionsOf(...a.rows,...quiet),{sidebarOnly});await f.api.list();chooseSection(f,'programs:full');
+  let home=()=>sectionGroup(f,'programs:full');assert.equal(sectionRows(home()).length,12);assert.match(headingText(home().children[0]),/14 programs/);
+  find(home(),'group-foot')[0].children[0].onclick();assert.equal(sectionRows(home()).length,14);
+  home().children[0].onclick();assert.equal(home().children.length,1);chooseSection(f,'all');chooseSection(f,'programs:full');assert.equal(home().children.length,1,'section folds are shared with All');home().children[0].onclick();
+  sectionControl(f,'Full programs','section-active').onclick({stopPropagation(){}});assert.equal(sectionRows(home()).length,1);assert.equal(find(home(),'session-stub').length,1);
+  find(programOf(f,'SECFOL'),'program-expand')[0].onclick();assert.ok(treeOf(f,a.helpers[0]));
+  find(programOf(f,'SECFOL'),'program-collapse')[0].onclick();assert.equal(find(programOf(f,'SECFOL'),'session-item').length,0);
+  programFold(f,'SECFOL').onclick();assert.ok(treeOf(f,a.helpers[1]));assert.equal(treeOf(f,a.helpers[0]),undefined,'◉ still uses active paths');
+  find(programOf(f,'SECFOL'),'program-auto')[0].onclick();assert.ok(f.api.state.auto.has('p:SECFOL'));
+  ownState(f,a.helpers[1]);f.api.inventory();assert.equal(f.api.state.placed.get('p:SECFOL'),'home','a quiet member returns to the same filtered home');
+  assert.ok(programOf(f,'SECFOL'),'active-only retains its admitted program');
+  f.api.state.sections.activeOnly.delete('programs:full');f.api.state.activeOnly.clear();f.api.inventory();
+  f.el('sessions-scroll').clientHeight=0; // This DOM stub has no layout; actual scrolling is covered by browser fixtures.
+  f.api.revealInList('s:'+quiet.at(-1).executionId);assert.equal(f.el('sessions-role').value,'all','View reveal still restores All before opening paths');
 });
