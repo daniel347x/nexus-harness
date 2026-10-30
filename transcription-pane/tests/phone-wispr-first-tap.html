@@ -66,6 +66,10 @@
       };
     `;
     const frame=document.getElementById('phone');
+    const records=log=>log.split('\n').filter(s=>/^\d/.test(s)).map(s=>{
+      const [columns,detail]=s.split(' | ');return {event:columns.split(' ')[1],ms:+columns.split(' ')[0],info:detail?JSON.parse(detail):null};
+    });
+    const copyLog=async el=>{const at=fixture.clipboard.length;el('strip-log').click();await until(()=>fixture.clipboard.length>at,'diagnostics copy');return fixture.clipboard.at(-1);};
     async function boot(){
       fixture.api=null;
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
@@ -87,6 +91,7 @@
     for(const inputType of ['insertText','insertFromPaste']){
       const p=await boot(),{w,d,el,api,box}=p,trace=[];
       const snap=label=>{const s=p.snapshot();trace.push({label,...s});return s;};
+      el('strip-log').click();  // enable the real, opt-in recorder BEFORE focus/dictation
       const before=snap('before focus');
       record(inputType+' · fresh Following page, no pre-scrolled document',before.follow&&before.windowY===0&&before.documentY===0&&before.viewTop===0);
       box.focus();w.__vv(411,340);await sleep(150);snap('keyboard up, focused draft');
@@ -113,6 +118,37 @@
       }
       steps.push(probe);
       record(inputType+' · probe reports whether a visible target was available, without manufacturing one',hidden.tabVisible||!probe.attempted);
+      const log=await copyLog(el),rows=records(log),find=event=>rows.find(r=>r.event===event)?.info;
+      probe.diagnostics=log;
+      record(inputType+' · diagnostics distinguish input type and focus without recording dictated text',log.includes('format 2')&&
+        find('beforeinput:capture')?.inputType===inputType&&find('input:bubble')?.draftLength===text.length&&
+        find('input:bubble')?.focus==='m-draft'&&!log.includes('WISPR_FIXTURE_TEXT'));
+      record(inputType+' · diagnostics measure the top row and Programs, not an inference from shell height',
+        rows.some(r=>r.info?.focus==='m-draft'&&r.info?.programs?.[1]<0&&r.info?.shellState?.pageScroll===0&&r.info?.view==='chat'));
+    }
+    // Separate RECORDER control, not Dan's no-slide reproduction: exercise the existing press/blur/cancel path
+    // on the naturally visible composer button, then an ordinary accessibility click after the shell has closed.
+    {
+      const {w,d,el,box}=await boot();el('strip-log').click();box.focus();w.__vv(411,340);await sleep(100);w.__vv(751,0);await sleep(100);
+      const more=el('more'),r=more.getBoundingClientRect(),fire=kind=>more.dispatchEvent(new w.PointerEvent(kind,{bubbles:true,cancelable:true,
+        pointerType:'touch',pointerId:17,isPrimary:true,button:0,clientX:r.left+r.width/2,clientY:r.top+r.height/2}));
+      fire('pointerdown');box.blur();fire('pointercancel');el('view-programs').click();
+      const firstLog=await copyLog(el),rows=records(firstLog),events=rows.map(r=>r.event),press=rows.find(r=>r.event==='press-blur');
+      record('recorder control · capture sees the original target/hit and bubble sees the press held',
+        rows.some(r=>r.event==='pointerdown:capture'&&r.info?.target==='m-more'&&r.info?.hit==='m-more')&&
+        rows.some(r=>r.event==='pointerdown:bubble'&&r.info?.shellState?.press==='held'));
+      record('recorder control · blur is held, cancellation names its release, view request and shown state are distinct',
+        press?.info?.shellState?.press==='blurred'&&events.includes('press-release:pointercancel')&&
+        events.indexOf('press-blur')<events.indexOf('shell-off')&&events.includes('view-request:programs')&&events.includes('view-shown:programs'));
+      // Age ONLY the recorder's clock after the behavioral probe; no 11-second sleep or product timing assumption.
+      const now=w.performance.now.bind(w.performance);Object.defineProperty(w.performance,'now',{configurable:true,value:()=>now()+11000});
+      const aged=await copyLog(el),old=records(aged),last=old.at(-1)?.ms;
+      record('recorder control · focus/input/press/view milestones survive beyond the old ten-second window',
+        old.some(r=>r.event==='focus:capture'&&last-r.ms>10000)&&old.some(r=>r.event==='press-blur'&&last-r.ms>10000)&&
+        old.some(r=>r.event==='view-shown:programs'&&last-r.ms>10000));
+      record('recorder control · continuous geometry still uses the recent ten-second window',
+        old.filter(r=>['frame','conv-scroll','view-scroll','vv-scroll','vv-resize'].includes(r.event)).every(r=>last-r.ms<=10000));
+      steps.push({scenario:'recorder only, not first-tap acceptance',firstLog,agedLog:aged});
     }
     record('no page errors or real/mutating transport ['+fixture.errors.join('; ')+']',fixture.errors.length===0&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage)/.test(url)));
   }catch(e){record(e.stack||e.message,false);}
