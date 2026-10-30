@@ -1854,10 +1854,11 @@ const phoneManager = (() => {
   function renderJournals() {
     // Send is locked from the press until that Send's outcome is known (its exact ACK, a refusal, a failure before the
     // POST) or Dan releases it after 30 s with the link below, the way out of a receipt that never resolves; a reload
-    // restores the same lock from the journal. Each backend/target holds only its own Send.
+    // restores the same lock from the journal. Each backend/target holds only its own Send. R&S is a Send too: it shares
+    // this hold (so it never pays for a Refine whose Send would only be refused); its Refine alone never holds anything.
     const ocPendingTarget=(backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || '')) ? state.target : null;
     const ocHeld=ocPendingTarget ? ocPending(ocPendingTarget) : null;
-    $('send').disabled=state.sending || !!pending(state.target) || !!ocHeld;
+    $('send').disabled=$('refine-send').disabled=state.sending || !!pending(state.target) || !!ocHeld;
     const releases=$('release'); releases.replaceChildren();
     for (const op of state.journals.values()) {
       if (op.target.executionId === state.selected && !['settled','refused','released'].includes(op.state) && Date.now()-op.createdAt >= 30000) {
@@ -1981,10 +1982,11 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals).,
+  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). R&S calls it chained after its applied Refine: the same Send, except that a session opened read-only from Programs meanwhile does not stop it (R&S began on this Manager's own composer).,
   // ]
-  async function phoneSend() {
-    if (state.viewing) return notice('Read-only · Send goes to Managers; draft kept.',true); // a viewed session never receives Send
+  async function phoneSend(chained=false) {
+    // A viewed session never receives Send; R&S, begun on the Manager's own composer, still sends to that Manager.
+    if (state.viewing && chained !== true) return notice('Read-only · Send goes to Managers; draft kept.',true);
     $('draft').classList.remove('m-refined');
     if (state.sending) return;
     let t=state.target;
@@ -2220,36 +2222,40 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels.,
+  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. mode 'send' is R&S's Refine (phoneRefineAndSend): After ---'s passage, Cancel on the R&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so R&S sends only an applied result.,
   // ]
   async function phoneRefine(mode) {
-    if (state.viewing) return; // Refine reads a Manager's context; a viewed session has no composer
+    if (state.viewing) return 'refused'; // Refine reads a Manager's context; a viewed session has no composer
     $('draft').classList.remove('m-refined');
-    if (state.refineAbort) { state.refineAbort.abort(); return; }
-    const sinceBreak=mode === 'break', button=$(sinceBreak ? 'refine-break' : 'refine'), label=button.textContent;
-    const box=$('draft'), passage=sinceBreak ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
+    if (state.refineAbort) { state.refineAbort.abort(); return 'cancelled'; }
+    const sinceBreak=mode === 'break', chained=mode === 'send', button=$(chained ? 'refine-send' : sinceBreak ? 'refine-break' : 'refine'), label=button.textContent;
+    // R&S marks its notes as its own; a stop adds that nothing was sent and stays on screen (an error) until Dan is back.
+    const say=(text,error=false)=>notice(chained ? 'Refine & Send · '+text : text,error);
+    const stop=(text,error=false)=>notice(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text,error || chained);
+    const box=$('draft'), passage=sinceBreak || chained ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
       draftRevision=state.draftRevision, omit=noContext();
-    if (!original.trim()) return notice('Nothing to Refine.');
-    if (!transcription.trim()) return notice(passage.sinceBreak ? 'Nothing after the last ---; text kept.' : 'The selection is empty; text kept.');
-    if (!omit && !registered(t) && !ocReady(t)) return notice('Choose a validated Manager for Refine; text kept.',true);
-    if (backendOf(t) === 'opencode' && !noContext() && !ocReady(t)) return notice('This OpenCode Manager is not validated yet; text kept.',true);
+    if (!original.trim()) { stop('Nothing to Refine.'); return 'refused'; }
+    if (!transcription.trim()) { stop(passage.sinceBreak ? 'Nothing after the last ---; text kept.' : 'The selection is empty; text kept.'); return 'refused'; }
+    if (!omit && !registered(t) && !ocReady(t)) { stop('Choose a validated Manager for Refine; text kept.',true); return 'refused'; }
+    if (backendOf(t) === 'opencode' && !noContext() && !ocReady(t)) { stop('This OpenCode Manager is not validated yet; text kept.',true); return 'refused'; }
     const p=provider(), apiKey=setting('refine_'+p+'_api_key','').trim();
-    if (!apiKey) { setExtra('setup'); $('key').focus(); return notice('Enter or import your Refine key. Reading and Send need no key.'); }
+    if (!apiKey) { setExtra('setup'); $('key').focus(); stop('Enter or import your Refine key. Reading and Send need no key.'); return 'refused'; }
     const backupNote=retainOriginal(original), controller=new AbortController();
     state.refineAbort=controller; button.textContent='Cancel'; button.dataset.busy='true';
-    notice((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''));
+    say((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''));
     try {
       const ctx=omit ? null : await refineContext(t,selection,controller.signal);
       if (controller.signal.aborted) throw new Error('Refine cancelled');
-      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || draftRevision !== state.draftRevision || box.value !== original) throw new Error('Manager or text changed; Refine not applied');
+      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || draftRevision !== state.draftRevision || box.value !== original)
+        throw Object.assign(new Error('Manager or text changed; Refine not applied'),{discarded:true});
       const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : []), thinking=setting('refine_think_level','medium');
-      notice((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context and your dictionary')+'…'+(backupNote ? ' '+backupNote : ''));
+      say((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context and your dictionary')+'…'+(backupNote ? ' '+backupNote : ''));
       const result=await opcRefineCore.callWithRetry({provider:p,model:model(p),apiKey,thinking,
         system:requestText.system,user:requestText.user,anthropicUser:requestText.anthropicUser,routerCache:true,
         cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
       if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || draftRevision !== state.draftRevision || box.value !== original) {
-        notice('Refine completed, but the Manager or text changed; your text was kept.'); return remindThinking(thinking);
+        stop('Refine completed, but the Manager or text changed; your text was kept.'); remindThinking(thinking); return 'discarded';
       }
       const cleaned=result.text.replace(/\s+$/,'');
       box.value=original.slice(0,start)+cleaned+original.slice(end); changedDraft();
@@ -2260,10 +2266,45 @@ const phoneManager = (() => {
       } else { box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined'); }
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
       recordLastRefine(cache,result);
-      notice((passage.sinceBreak ? 'Refined the part after the last ---.' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
+      say((passage.sinceBreak ? 'Refined the part after the last ---.' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : ''));
       remindThinking(thinking);
-    } catch (e) { notice((controller.signal.aborted ? 'Refine cancelled; text kept.' : 'Refine failed: '+e.message+' · text kept; tap Refine to retry.'),!controller.signal.aborted); }
+      return 'applied';
+    } catch (e) {
+      if (controller.signal.aborted) { say('Refine cancelled; text kept.'+(chained ? ' Nothing sent.' : '')); return 'cancelled'; }
+      stop('Refine failed: '+e.message+' · text kept'+(chained ? '.' : '; tap Refine to retry.'),true);
+      return e.discarded ? 'discarded' : 'failed';
+    }
     finally { state.refineAbort=null; button.textContent=label; button.dataset.busy='false'; markBreakButton(); }
+  }
+  // While R&S runs the screen stays awake, where the browser offers a Screen Wake Lock (iOS 18.4+ in a browser tab), so the
+  // phone's own auto-lock cannot pause the page's provider call before the Send. The chain's outcome releases it, never a
+  // timer. The browser drops it while the page is hidden (Dan locks the phone, or leaves Chrome): coming back while R&S still
+  // runs takes it again. Without one, or refused, R&S runs exactly the same.
+  function holdScreenAwake() {
+    let held=true, lock=null, asking=false;
+    const take=()=>{
+      if (!held || asking || document.hidden || (lock && !lock.released) || typeof navigator.wakeLock?.request !== 'function') return;
+      asking=true;
+      try {
+        navigator.wakeLock.request('screen').then(l=>{ asking=false; if (held) lock=l; else l.release().catch(()=>{}); },()=>{ asking=false; });
+      } catch (_) { asking=false; }
+    };
+    document.addEventListener('visibilitychange',take); take();
+    return ()=>{ held=false; document.removeEventListener('visibilitychange',take); lock?.release().catch(()=>{}); lock=null; };
+  }
+  // @beacon[
+  //   id=opc-pane@phoneRefineAndSend,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=R&S, so Dan can tap and walk away: phoneRefine('send') refines After ---'s passage (the selection, else the text after the last --- line, else the whole box) and, only when it applied its result, the ordinary phoneSend sends the whole box once to the same Manager (Claude or OpenCode, journalled, reconnecting or steering as ever). Refine's own checks are the only stops, each saying nothing was sent; no confirmation. Its button shares Send's hold (renderJournals) and is Cancel while its Refine runs. Holds the screen awake for the chain (holdScreenAwake); its wiring holds one pane-activity lease across both steps.,
+  // ]
+  async function phoneRefineAndSend() {
+    const release=holdScreenAwake();
+    try {
+      if (await phoneRefine('send') !== 'applied') return;
+      await phoneSend(true);
+      remindThinking(setting('refine_think_level','medium'));  // the costly-level reminder, under the Send's line now
+    } finally { release(); }
   }
   // @beacon[
   //   id=opc-pane@phoneRecheck,
@@ -3959,7 +4000,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneTapOnLift,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The text box's action row (Refine, After ---, ⋯, Send) acts when a touch lifts on a button, not on the click iOS sends after it: between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A lift within 12 px of its touch and inside the button as it was then clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). wirePasteSelection separately preserves the live-keyboard range and leaves full-height controls' focus native; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a swallowed late click even when its capture listener was enabled after this handler.,
+  //   comment=The text box's action row (Refine, After ---, ⋯, R&S, Send; any #m-actions > button) acts when a touch lifts on a button, not on the click iOS sends after it: between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A lift within 12 px of its touch and inside the button as it was then clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). wirePasteSelection separately preserves the live-keyboard range and leaves full-height controls' focus native; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a swallowed late click even when its capture listener was enabled after this handler.,
   // ]
   function wireTapOnLift() {
     let tap=null, swallowUntil=0;
@@ -4167,7 +4208,7 @@ const phoneManager = (() => {
     // Keep Safari's live-keyboard range on action taps, but activeElement can remain the draft AFTER hide-keyboard.
     // At measured full height leave the control's native focus default alone; preventing it can revive that old draft
     // focus on iOS. This owner never calls draft.focus(), and wireTapOnLift still owns action-row lift activation.
-    for (const action of ['paste','refine','refine-break','draft-max','more','interrupt','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{
+    for (const action of ['paste','refine','refine-break','refine-send','draft-max','more','interrupt','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{
       const viewport=window.visualViewport;
       if (document.activeElement === box && (!viewport || viewport.height < window.innerHeight)) event.preventDefault();
     });
@@ -4180,7 +4221,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/Send, the ⋯ menu, First/Latest and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/R&S/Send (R&S holding one send lease across both steps), the ⋯ menu, First/Latest and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4210,13 +4251,14 @@ const phoneManager = (() => {
     // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.
     $('draft-margin').addEventListener('click',()=>$('draft').blur());
     thumbStrip=wireThumbStrip();  // the combined view's equivalent: the keyboard shell and its strip while the text box has focus
-    wireTapOnLift();  // Refine, After ---, ⋯ and Send act on a touch's lift, before the shell can come or go under the finger
+    wireTapOnLift();  // Refine, After ---, ⋯, R&S and Send act on a touch's lift, before the shell can come or go under the finger
     // ⋯ → Strip diagnostics, or /m?thumbdebug=1 recording from the start.
     $('strip-log').addEventListener('click',()=>void phoneStripDiagnostics());
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
     $('refine').addEventListener('click',paneActivity('refine',()=>phoneRefine()));
-    $('refine-break').addEventListener('click',paneActivity('refine',()=>phoneRefine('break'))); $('send').addEventListener('click',paneActivity('send',phoneSend));
+    $('refine-break').addEventListener('click',paneActivity('refine',()=>phoneRefine('break'))); $('send').addEventListener('click',paneActivity('send',()=>phoneSend()));
+    $('refine-send').addEventListener('click',paneActivity('send',phoneRefineAndSend));  // one lease across R&S's Refine and its Send
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
     $('interrupt').addEventListener('click',paneActivity('control',phoneInterrupt));
     $('status-history').addEventListener('click',()=>setMoreMenu(false)); // status-toast.js opens the log without changing the draft
@@ -4296,7 +4338,7 @@ const phoneManager = (() => {
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
-    paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
+    paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',()=>phoneSend()),refineSend:paneActivity('send',phoneRefineAndSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
