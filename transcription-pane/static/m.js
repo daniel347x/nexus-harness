@@ -287,13 +287,13 @@ const phoneManager = (() => {
   //   id=opc-pane@syncProgramManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shares the phone's existing selected Manager and full picker summaries with the lazy Programs sidebar, on selection/list updates and frame load; no new reads, no frame opened for it, and no target, draft or saved-state mutation.,
+  //   comment=Shares the phone's selected Manager and full picker summaries plus its maximize/header state with the lazy Programs sidebar on selection/list updates and frame load; no new reads, targeting or draft mutation.,
   // ]
   function syncProgramManager() {
     const frame=$('programs-frame');
     if(!state.programManagerWired){frame.addEventListener('load',syncProgramManager);state.programManagerWired=true;}
     const row=state.managers.find(t=>mid(t) === state.selected) || (mid(state.target) === state.selected ? state.target : null);
-    try { frame.contentWindow?.opcSidebar?.selectManager?.(row,state.managers); } catch (_) { /* frame not ready yet; its load retries */ }
+    try { const sidebar=frame.contentWindow?.opcSidebar;sidebar?.selectManager?.(row,state.managers);sidebar?.compactHeader?.(state.maximized==='programs'); } catch (_) { /* frame not ready yet; its load retries */ }
   }
   // A chip's context share, from what the page already holds: the selected Claude Manager's own newest measured
   // figure (its chat pages and the Context view), else the list row's lastContext (the host's last completed call);
@@ -3963,7 +3963,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMaximize,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Independent text box/chat/programs maximize toggles reuse mounted DOM over the visual viewport, restoring the combined view and keyboard shell without moving the reader. View's immersive/maximized hooks and Programs' card-sheet hook lend their frames the whole screen; the card hook restores only a maximize it owns. The maximized text box retains its scroll runway and thumb margin.,
+  //   comment=Independent text box/chat/programs maximize toggles reuse mounted DOM over the visual viewport without moving the reader; Programs synchronizes its Show-row restore button and hides header extras including live scope. View/card hooks retain their whole-screen ownership and the text box its scroll runway and thumb margin.,
   // ]
   function setMaximized(kind) {
     const previous=state.maximized;
@@ -3976,6 +3976,7 @@ const phoneManager = (() => {
       button.setAttribute('aria-pressed',String(on)); button.setAttribute('aria-label',label); button.title=label;
     }
     $('glimpse').classList.toggle('m-maximized-panel',kind === 'glimpse' || kind === 'view');
+    try { $('programs-frame').contentWindow?.opcSidebar?.compactHeader?.(kind==='programs'); } catch (_) { /* lazy frame load synchronizes it */ }
     if (kind !== 'draft') $('composer').scrollTop=0;
     updatePhoneViewport();
     // Maximizing never opens the keyboard by itself; tap into the text to type.
@@ -4186,7 +4187,7 @@ const phoneManager = (() => {
     paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',phoneSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,
-    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
+    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
     rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};
 })();
@@ -4201,6 +4202,7 @@ globalThis.opcShowTurn=turn=>phoneManager.showTurn(turn);
 // View's image lightbox (its frame): the whole screen while it is open; View maximized by its own button, the same.
 globalThis.opcViewImmersive=on=>phoneManager.viewImmersive(!!on);
 globalThis.opcViewMaximized=on=>phoneManager.viewMaximized(!!on);
+globalThis.opcProgramsMaximized=on=>phoneManager.maximize(on?'programs':null);
 globalThis.opcProgramCards=on=>phoneManager.programCards(!!on);
 
 phoneManager.start();

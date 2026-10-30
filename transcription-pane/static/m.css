@@ -387,6 +387,8 @@ textarea[readonly] { background: #181e2a; }
 #m-programs-frame { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #151820; }
 /* Programs' card sheet fills the screen, not merely the space below the Programs heading. */
 body.m-program-cards #m-programs.m-maximized-panel { padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); gap:0; }
+/* In maximized Programs the Show row inside its frame owns Restore; no duplicate caption row. */
+body[data-maximized="programs"] #m-programs > .m-bar { display:none; }
 body.m-program-cards #m-programs > .m-bar { display:none; }
 body.m-program-cards #m-programs-frame { border:0; border-radius:0; }
 /* View: the View page (glimpse.html) in a frame of its own; it scrolls its document inside itself */

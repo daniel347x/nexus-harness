@@ -153,6 +153,8 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
    The sticky Manager family and every scrolling list section remain; a nonempty problem notice still shows. */
 body.sessions-compact-header :is(#claude-new-manager-row,#quota-bar,#sessions-view-row,#sessions-host-load,#sessions-freshness,#sessions-info,#sessions-native-history) { display:none !important; }
 body.sessions-compact-header #sessions-notice:empty { display:none; }
+/* The phone's maximize uses this same header mode; keep its tiny activity/updated line. */
+body.phone-programs.sessions-compact-header #sessions-freshness { display:block !important; margin:0 0 3px; font-size:var(--fs-micro); }
 #sessions-compact-header[aria-pressed=true] { color:var(--focus); border-color:var(--focus); }
 .new-manager { margin-bottom:6px; }
 #claude-new-manager { width:100%; font-weight:650; background:var(--new-manager-bg); border-color:var(--new-manager-border); color:var(--new-manager-text); }
@@ -304,6 +306,14 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .program-head > .tree-toggle { left:0; top:3px; }
 .program-title { display:flex; min-width:0; color:var(--program-title); font-weight:650; }
 .program-title > .name-text { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+/* A program-only preference: one sticky line, not a fold of the sessions beneath it. */
+.program-head.heading-compact .program-meta, .program-head.heading-compact .program-meters, .program-head.heading-compact .program-meter-tail { display:none; }
+.program-head.heading-compact .program-title { flex-wrap:nowrap; align-items:center; }
+.program-head.heading-compact .program-title > .name-text { display:flex; flex:1 1 auto; min-width:0; white-space:nowrap; overflow:hidden; }
+.program-name-start { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.program-name-end { flex:0 0 auto; max-width:50%; overflow:hidden; white-space:nowrap; direction:rtl; text-align:left; }
+.program-heading-toggle { flex:none; align-self:center; padding:0 5px; font-weight:400; color:var(--side-group); cursor:pointer; }
+.program-heading-toggle[aria-pressed=true] { color:var(--focus); }
 /* First-turn age changes the root name's colour only; the existing meta colour is its floor. */
 .program-name-age { color:color-mix(in srgb, var(--program-title), var(--program-name-faded) var(--program-name-fade)); }
 /* One rectangle ABOVE the opaque sticky head: complete on a collapsed root too.

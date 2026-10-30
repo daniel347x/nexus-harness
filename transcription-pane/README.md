@@ -345,7 +345,10 @@ Busy/waiting sessions and their launch ancestors lead the host pages;
 the OpenCode inventory is read alongside it.
 **Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
 On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before.
-Press **⤡** to restore the header with open forms and drafts untouched; the choice is remembered in this browser across reloads (the phone header is unchanged).
+Press **⤡** to restore the header with open forms and drafts untouched; the desktop choice is remembered in this browser across reloads.
+Phone Programs has the same button at the right end of **Show**: it maximizes the pane, hiding the
+live-scope row and other header extras, leaving Show and the tiny activity/updated line. Press it
+again to restore. The pinned Manager family remains its own foldable list section.
 The same sidebar top bar has one quiet host caption while work is behind: **host catching up · N conversations**
 for queued/running row sets, otherwise **host busy · lag X s** when the host's last-60-second maximum
 one-second wake-up lag exceeds one second. It disappears on the next clear inventory read (the existing
@@ -648,6 +651,10 @@ session-label/core fallback. Desktop keeps the exact one-line layout: the name u
 busy/waiting beside it, existing widgets on the right, ellipsis only when space runs out. Phone Programs
 wraps the whole name onto as many lines as needed. Activate with the guarded pane-server restart, then
 reload desktop and `/m`; no host/OpenCode/daemon restart.
+Each program root also has **↔**: make just its sticky heading one line, with a middle ellipsis
+keeping both ends of its name and the smaller metadata/meters hidden; press again for the full
+heading. This is remembered per program in the existing browser fold preferences, independently
+of its session tree. Desktop and phone share it; sessions and global controls never get it.
 
 **Freestanding quick workers.** A quick worker a Manager starts outside any program (`oc_seat quick` without
 `--program`), and its helpers, on either backend, sit in **Quick workers and helpers** as one forest built by

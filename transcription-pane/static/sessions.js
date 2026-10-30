@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: desktop compact-header preference hides only header extras through CSS without remounting forms or changing filters or folds; phone markup can omit it. Program ⊞ and desktop session ◉/⊞ share the scoped fold router including quiet bars and native lists; whole-subtree choices stay uncapped in-page. Mouse-press holds protect list/family clicks; conversation/Manager validation, phone taps, pins and detail lanes stay intact.,
+    //   comment=Shared viewer/sidebar owner: compact headers hide only extras without remounting forms; phone maximize shares that mode and its Show-row restore. Program-only sticky one-line headings use the existing remembered fold store. Scoped subtree folds, mouse/touch holds, conversation validation, pins and detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -1669,6 +1669,21 @@
       return true;
     }
     function lineageOpen(key,fallback) { return state.foldOpen.has(key)?state.foldOpen.get(key):state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
+    // @beacon[
+    //   id=opc-pane@programHeading,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Program-root-only one-line sticky heading toggle: remembers its own key in the existing fold store, hides metadata/meters and splits the full name into flex-fitted beginning/end halves for a middle ellipsis. Session folds and stars stay untouched.,
+    // ]
+    function programHeading(p,head,name) {
+      const key='heading:'+p.key,compact=lineageOpen(key,false);
+      head.classList.toggle('heading-compact',compact);
+      if(compact){const chars=Array.from(p.title),at=Math.ceil(chars.length/2),end=element('span',undefined,'program-name-end'),text=element('bdi',chars.slice(at).join(''));
+        text.setAttribute('dir','ltr');end.append(text);name.replaceChildren(element('span',chars.slice(0,at).join(''),'program-name-start'),end);}
+      const button=element('span','↔','program-heading-toggle');button.setAttribute('aria-pressed',String(compact));
+      button.title=compact?'Expand this sticky program heading: show its full name and metadata':'Make this sticky program heading one line (middle ellipsis; sessions stay as they are)';
+      button.setAttribute('aria-label',button.title);pressable(button,()=>{setLineageOpen(key,!compact);inventory(true);});return button;
+    }
     function setLineageOpen(key,open,whole=false) {
       for(const k of typeof key==='string'?[key]:key){const value=!!(typeof open==='function'?open(k):open);
         state.lineageOpen.delete(k);state.lineageOpen.set(k,value);
@@ -2930,6 +2945,7 @@
           if(autoOn)inventory();else foldTo(minimalOpen);
         });
         title.append(fold,shut,expand,auto);
+        title.append(programHeading(p,head,name));
         const star=starButton('program:'+p.core,true);if(star)title.append(star);
         title.append(showcaseButton('program:'+p.core));
         if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
@@ -5123,10 +5139,10 @@
     //   id=opc-pane@compactHeader,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop Programs header toggle: one CSS class hides header extras while Show and its controls and all list sections stay; forms and folds never change. Paints pressed state and the next-action tooltip and optionally remembers the choice in this browser; absent phone control is a no-op.,
+    //   comment=One compact Programs header mode: desktop remembers it; the phone's maximize synchronizes it through opcSidebar. Hides extras including live scope without remounting forms/sections; phone keeps its tiny status line and a Show-row restore button.,
     // ]
     function compactHeader(compact,save=false) {
-      const button=$('sessions-compact-header');if(sidebarOnly || !button)return;
+      const button=$('sessions-compact-header');if(!button)return;
       doc.body?.classList?.toggle('sessions-compact-header',compact);
       button.setAttribute('aria-pressed',String(compact));button.textContent=compact?'⤡':'⤢';
       button.title=compact?'Restore the full Programs header; list sections, filters and folds stay unchanged':
@@ -5193,8 +5209,12 @@
       $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
-      compactHeader(storedOpen(COMPACT_HEADER));
-      if(!sidebarOnly && $('sessions-compact-header'))$('sessions-compact-header').onclick=()=>compactHeader($('sessions-compact-header').getAttribute('aria-pressed')!=='true',true);
+      compactHeader(!sidebarOnly && storedOpen(COMPACT_HEADER));
+      if($('sessions-compact-header'))$('sessions-compact-header').onclick=()=>{
+        const next=$('sessions-compact-header').getAttribute('aria-pressed')!=='true';
+        if(sidebarOnly && view?.parent!==view && typeof view?.parent?.opcProgramsMaximized==='function')view.parent.opcProgramsMaximized(next);
+        else compactHeader(next,true);
+      };
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
@@ -5285,7 +5305,7 @@
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn,viewChanged,
-      loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards};
+      compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
@@ -5294,7 +5314,7 @@
     // View's root widget asks this list where a socket sits and to show a session (through /m, or the desktop pane);
     // the editor's ↳ New sub-session asks it for the listed Managers' names.
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
-      selectManager:history.selectManagerFamily,managerNames:()=>(history.state.managerNames || []).map(names=>[...names])});
+      selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,managerNames:()=>(history.state.managerNames || []).map(names=>[...names])});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again; the editor around this frame

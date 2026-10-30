@@ -113,10 +113,25 @@
     check('Programs on the iPhone: the pinned family of three is one thin line naming it ('+Math.round(rect(fold()).height)+' px), its rows hidden, the list right under it',
       thin()&&!shown(box())&&fold().textContent===family230&&box().querySelectorAll('.session-item').length===3);
 
-    el('programs-max').click();await sleep(200);
+    const max=()=>pd.getElementById('sessions-compact-header');
+    max().click();await sleep(200);
     const panel=rect(el('programs')),frameBox=rect(programsFrame);
     check('maximized, Programs fills exactly the visual viewport ('+Math.round(panel.top)+'+'+Math.round(panel.height)+' px of 844), its frame inside it',
-      api.state.maximized==='programs'&&Math.abs(panel.top)<1&&Math.abs(panel.height-664)<1&&frameBox.top>=panel.top&&frameBox.bottom<=panel.bottom+1&&!shown(el('top')));
+       api.state.maximized==='programs'&&Math.abs(panel.top)<1&&Math.abs(panel.height-664)<1&&frameBox.top>=panel.top&&frameBox.bottom<=panel.bottom+1&&!shown(el('top')));
+    check('maximized header: Show and Restore share one row, live scope and header extras hide, tiny status stays',
+      max().getAttribute('aria-pressed')==='true'&&shown(max())&&shown(pd.getElementById('sessions-role'))&&max().parentNode===pd.getElementById('sessions-role').parentNode&&
+      !shown(pd.getElementById('sessions-view-row'))&&!shown(pd.getElementById('sessions-info'))&&!shown(pd.getElementById('sessions-native-history'))&&
+      shown(pd.getElementById('sessions-freshness'))&&!shown(el('programs').querySelector('.m-bar')));
+    const ph=()=>pd.querySelector('.program-head[data-anchor="p:PROG01"]'),heading=()=>ph().querySelector('.program-heading-toggle'),
+      fullHeight=rect(ph()).height,treeBefore=ph().getAttribute('aria-expanded');
+    heading().click();await sleep(40);
+    check('program-only heading toggle makes one sticky line, hides metadata/meters, keeps both name ends and the tree unchanged · '+rect(ph()).height,
+      ph().classList.contains('heading-compact')&&rect(ph()).height<fullHeight&&rect(ph()).height<=58&&pw.getComputedStyle(ph()).position==='sticky'&&
+      !shown(ph().querySelector('.program-meta'))&&!shown(ph().querySelector('.program-meters'))&&!!ph().querySelector('.program-name-start')&&!!ph().querySelector('.program-name-end')&&
+      ph().querySelector('.name-text').textContent.includes('wrap onto a second line on a phone')&&ph().getAttribute('aria-expanded')===treeBefore&&
+      !pd.querySelector('.session-item .program-heading-toggle')&&JSON.parse(fx.frameStore.get('pane_lineage_open')).some(([k,v])=>k==='heading:p:PROG01'&&v));
+    heading().click();await sleep(40);
+    check('second press restores the full sticky heading without changing its session fold',!ph().classList.contains('heading-compact')&&shown(ph().querySelector('.program-meta'))&&ph().getAttribute('aria-expanded')===treeBefore);
     const share=()=>list().clientHeight/pw.innerHeight,folded=list().clientHeight;
     check('inside it the programs get the screen: the list is '+Math.round(share()*100)+'% of the frame ('+folded+' of '+pw.innerHeight+' px) under the one-line family',
       thin()&&!shown(box())&&share()>=0.7);
@@ -131,7 +146,7 @@
     fold().click();await until(()=>!shown(box()),'the family folded');
     check('a second tap folds it into the line again and the list has its room back',thin()&&list().clientHeight===folded&&fx.frameStore.get('pane_sidebar_pinned_open')==='false');
 
-    el('programs-max').click();await sleep(200);
+    max().click();await sleep(200);
     check('restored, Programs is the ordinary view again and the family stays folded',api.state.maximized===null&&shown(el('top'))&&!el('programs').hidden&&thin()&&!shown(box()));
     const draft=el('draft').value,viewBefore=api.state.view;
     w.opcProgramCards(true);await sleep(100);
@@ -140,7 +155,7 @@
       Math.abs(cardFrame.top-cardPanel.top)<1&&Math.abs(cardFrame.height-cardPanel.height)<1&&Math.abs(cardFrame.width-cardPanel.width)<1&&api.state.view===viewBefore&&el('draft').value===draft);
     w.opcProgramCards(false);await sleep(100);
     check('closing 📇 restores only the maximize it started',api.state.maximized===null&&!d.body.classList.contains('m-program-cards')&&shown(el('top')));
-    el('programs-max').click();await sleep(200);
+    max().click();await sleep(200);
     check('maximized again: still folded, the list '+Math.round(share()*100)+'% of the frame',api.state.maximized==='programs'&&thin()&&!shown(box())&&list().clientHeight===folded);
     w.opcProgramCards(true);w.opcProgramCards(false);await sleep(100);
     check('a pre-maximized Programs pane stays maximized after 📇 closes',api.state.maximized==='programs'&&!d.body.classList.contains('m-program-cards'));
@@ -156,7 +171,7 @@
     await device(744,1133,{top:0,less:0});
     check('an iPad Mini (744×1133) keeps the family in full, as before: no line, all three rows shown above the list',
       w.innerWidth===744&&!shown(fold())&&shown(box())&&[...box().querySelectorAll('.session-item')].every(shown)&&rect(list()).top>=rect(box()).bottom-1);
-    el('programs-max').click();await sleep(200);
+    max().click();await sleep(200);
     check('and so in the iPad\'s ordinary view',api.state.maximized===null&&!shown(fold())&&shown(box()));
 
     check('the Programs frame made only read-only GETs and raised no error ['+fx.frameErrors.join('; ')+']',

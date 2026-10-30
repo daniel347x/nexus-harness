@@ -98,8 +98,11 @@
       check(label+': OFF is also remembered after reload',f.el('sessions-compact-header').getAttribute('aria-pressed')==='false'&&f.visible(f.el('quota-bar'))&&f.visible(f.el('sessions-info')));
     }
     localStorage.setItem(key,'true');let f=await mount({mobile:true});
-    check('phone: absent button loads normally even with desktop compact preference ON',!f.el('sessions-compact-header')&&!f.d.body.classList.contains('sessions-compact-header')&&
+    check('phone: maximize button starts normal even with desktop compact preference ON',!!f.el('sessions-compact-header')&&!f.d.body.classList.contains('sessions-compact-header')&&
       f.visible(f.el('sessions-view'))&&f.visible(f.el('sessions-freshness'))&&f.visible(f.el('sessions-cycle'))&&f.el('sessions-list').children.length>0);
+    f.el('sessions-compact-header').click();await sleep(20);
+    check('phone standalone compact: live scope and captions hide, Show and tiny activity status stay',!f.visible(f.el('sessions-view-row'))&&!f.visible(f.el('sessions-host-load'))&&
+      !f.visible(f.el('sessions-info'))&&!f.visible(f.el('sessions-native-history'))&&f.visible(f.el('sessions-role'))&&f.visible(f.el('sessions-freshness')));
     f=await mount({absent:true});check('old desktop markup without the button also loads',!f.el('sessions-compact-header')&&f.visible(f.el('quota-bar'))&&f.el('sessions-list').children.length>0);
     f=await mount({denied:true});f.el('sessions-compact-header').click();
     check('unavailable storage does not stop the toggle or the list',f.el('sessions-compact-header').getAttribute('aria-pressed')==='true'&&!f.visible(f.el('quota-bar'))&&f.el('sessions-list').children.length>0);
