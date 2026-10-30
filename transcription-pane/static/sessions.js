@@ -641,7 +641,7 @@
     //   id=opc-pane@WAIT_RECOGNISERS,
     //   slice_labels=opc-pane,
     //   kind=span,
-    //   comment=Owned-script wait recognisers shared by Claude background tasks and OpenCode foreground calls; commandWaits follows literal executable argv and common shell/env/timeout wrappers (not echoed examples), quoted paths/IDs work, and foreground helper waits stay busy rather than claiming a nonblocking doorbell.,
+    //   comment=Owned-script wait recognisers shared by Claude background tasks and OpenCode owned shells/foreground calls; literal executable argv and shell/env/timeout wrappers distinguish actual waits from echoed examples. Background seat waits are doorbells; foreground waits stay busy.,
     // ]
     const WAIT_RECOGNISERS=Object.freeze([
       {kind:'doorbell', flag:'🔔 Doorbell', pattern:/\boc(?:_seat\.(?:sh|py)["']?\s+wait|\.sh["']?\s+seat\s+wait)\s+["']?((?:cc-|ses_)[A-Za-z0-9_-]+)/, note:'not blocking: wakes when that session stops'},
@@ -691,9 +691,11 @@
     //   id=opc-pane@WAIT_RECOGNISERS,
     // ]
     function waitsOf(row) {
-      if(row?.source!=='host')return [];
-      const tasks=liveOf(row).background_tasks;
-      if(!tasks || typeof tasks!=='object' || Array.isArray(tasks) || tasks.status)return [];
+      const oc=typeof row?.id==='string' && row.id.startsWith('ses_');
+      const tasks=oc ?
+        ocEvidence(row).shells.map(shell=>({started_at:shell.time,tool_input:{command:shell.command,name:'shell'}})) :
+        row?.source==='host'?liveOf(row).background_tasks:null;
+      if(!tasks || typeof tasks!=='object' || (!oc && Array.isArray(tasks)) || tasks.status)return [];
       return Object.values(tasks).map(task=>{
         const command=typeof task?.tool_input?.command==='string'?task.tool_input.command:'';
         const recognised=commandWaits(command)[0];
@@ -703,16 +705,23 @@
     // Newer evidence wins, never the completion time of the slow inventory request. Unknown is
     // not idle: keep the last observation available on hover, but don't spin it forever.
     function ocEvidence(row) {
-      if(archived(row))return {busy:false,calls:[],at:null,error:null,stale:false}; // as archived: idle, nothing to observe
+      if(archived(row))return {busy:false,calls:[],shells:[],at:null,error:null,stale:false}; // as archived: idle, nothing to observe
       const a=state.ocActivity,now=Date.now();let fact=null;
       if(a){const detail=a.sessions.get(row.id);fact={busy:a.active.has(row.id),at:a.observedAt,error:a.error,calls:detail?.toolStatus==='unavailable'?null:detail?.runningCalls || [],toolStatus:detail?.toolStatus};}
       if(ocSelected(row.id) && Number.isFinite(state.ocObservedAt) && (!fact || state.ocObservedAt>=fact.at))
         fact={busy:state.ocBusyFact,at:state.ocObservedAt,error:state.observationError,calls:state.ocRunningCalls || []};
       if(!fact){const error=ocSelected(row.id) && state.observationError || state.oc.error;
         const at=state.oc.observedAt,stale=state.oc.stale || error || !Number.isFinite(at) || now-at>OC_EVIDENCE_MS;
-        return {busy:stale?null:typeof row.busy==='boolean'?row.busy:null,calls:[],at,error};}
+        fact={busy:stale?null:typeof row.busy==='boolean'?row.busy:null,calls:[],at,error};}
       const stale=!!fact.error || !Number.isFinite(fact.at) || now-fact.at>OC_EVIDENCE_MS;
-      return {...fact,busy:stale?null:fact.busy,calls:stale?[]:fact.calls,stale};
+      // Shells have their OWN source clock. A newer conversation busy read must
+      // not erase an idle owner's independently observed long-lived shell.
+      const detail=a?.sessions.get(row.id),scope=a?.shellLocations?.get(row.directory ?? null);
+      const shellAt=Number.isFinite(detail?.shellObservedAt)?detail.shellObservedAt*1000:scope?.observedAt*1000;
+      const shellError=a?.shellLocations ? a.error || (detail?.runningShells?.length?null:scope?.status!=='complete'?
+        scope?.error || 'shell location not checked yet':null) || (!Number.isFinite(shellAt) || now-shellAt>OC_EVIDENCE_MS?'shell observation stale; refreshing':null) : null;
+      const shells=!shellError && Number.isFinite(shellAt) && now-shellAt<=OC_EVIDENCE_MS && Array.isArray(detail?.runningShells)?detail.runningShells:[];
+      return {...fact,busy:stale?null:fact.busy,calls:stale?[]:fact.calls,stale,shells,shellAt,shellError};
     }
     function ocBusy(it) { return ocEvidence(it.row).busy===true; }
     function blockingWaits(row) {
@@ -749,12 +758,12 @@
       }
       return seen.size?box:null;
     }
-    const OC_WAITING_NOTE='OpenCode reports only busy or idle (/api/session/active): a parent can read idle while its background subagents run, so this "waiting" is a best guess from a busy session started under it.';
+    const OC_WAITING_NOTE='Its own turn is idle; this waiting state is a best guess from busy or waiting work in its launch descendants, not proof of an explicit join.';
     // @beacon[
     //   id=opc-pane@sidebarActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Fresh per-render activity for every program and session; OpenCode uses independent timestamped activity evidence (foreground waits stay busy), Claude uses host turn/task evidence; only a known-idle OpenCode parent may get the labelled child-wait inference.,
+    //   comment=One per-render activity map drives badges counts Running now and minimal paths: OpenCode busy turns take precedence, idle owners of freshly observed shells are waiting, and known-idle ancestors may infer child waiting; Claude keeps host turn/task evidence.,
     // ]
     function sidebarActivity(tree,roots) {
       const map=new Map(),parents=new Set();
@@ -774,9 +783,11 @@
       };
       const visit=it=>{
         for(const child of it.children)visit(child);
-        const own=it.backend==='opencode' ? (ocBusy(it)?'busy':ocEvidence(it.row).busy===false && it.children.some(c=>map.get(c.key).own!=='quiet')?'waiting':'quiet') :
+        const fact=it.backend==='opencode'?ocEvidence(it.row):null;
+        const inferred=fact?.busy===false && !fact.shells.length && it.children.some(c=>map.get(c.key).any);
+        const own=fact ? (fact.busy===true?'busy':fact.shells.length || inferred?'waiting':'quiet') :
           activeNow(it.row)?'busy':waitingNow(it.row)?'waiting':'quiet';
-        map.set(it.key,entry(own,sumKids(it.children),it.backend==='claude'?nativeAgents(it.row):0));
+        map.set(it.key,{...entry(own,sumKids(it.children),it.backend==='claude'?nativeAgents(it.row):0),inferred});
       };
       for(const p of tree.programs){for(const it of p.top)visit(it);map.set(p.key,entry('quiet',sumKids(p.top)));}
       for(const it of tree.forest?.top || [])visit(it);
@@ -793,7 +804,7 @@
       badge.dataset.state=waiting?'waiting':'busy';
       badge.title='Under this row: '+text+'. Busy = the yellow spinner (a turn is open). Waiting = its turn is closed while a background task runs (not blocked).';
       // Backend provenance only: counts/states still come exclusively from the activity entries.
-      if(treeHidden && [...(state.tree?.byId.values() || [])].some(it=>it.backend==='opencode' && activityOf(it.key).own!=='quiet' &&
+      if(treeHidden && [...(state.tree?.byId.values() || [])].some(it=>activityOf(it.key).inferred &&
           (state.tree.ancestors.get(it.key) || []).some(key=>activityOf(key)===entry)))badge.title+=' OpenCode waiting is a best guess.';
       return badge;
     }
@@ -2100,12 +2111,12 @@
     //   id=opc-pane@pollOpenCodeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Two-second busy and foreground-call observations independent of the slow inventory; source timestamps prevent stale-cache spinners, failures say unknown, unchanged displayed facts do not rebuild the list, and a deliberate Refresh during an in-flight read is replayed once.,
+    //   comment=Two-second independent busy foreground-call and owned-shell observations: separate source clocks retain idle-owner waits through selected-history reads, shell-only changes redraw the shared tree, failures/staleness stay unknown, and a Refresh during an in-flight read is replayed once.,
     // ]
     async function pollOpenCodeActivity(force=false) {
       if(state.ocActivityBusy){if(force)state.ocActivityAgain=true;return;}
       state.ocActivityBusy=true;
-      const signature=()=>JSON.stringify(state.oc.rows.map(r=>{const f=ocEvidence(r);return [r.id,f.busy,f.calls,f.toolStatus,f.error || null];}));
+      const signature=()=>JSON.stringify(state.oc.rows.map(r=>{const f=ocEvidence(r);return [r.id,f.busy,f.calls,f.toolStatus,f.error || null,f.shells,f.shellError];}));
       const before=state.ocActivityShown ?? signature(),source=state.sourceGeneration;
       try {
         const data=await json('/api/opencode/activity');
@@ -2114,7 +2125,9 @@
             !Array.isArray(data.sessions) || !Number.isFinite(data.observedAt))throw new Error(data?.error || 'OpenCode activity unavailable');
         const at=data.observedAt*1000;
         if(!state.ocActivity || at>=state.ocActivity.observedAt)state.ocActivity={active:new Set(data.active),
-          sessions:new Map(data.sessions.filter(r=>typeof r?.id==='string').map(r=>[r.id,r])),observedAt:at,error:data.stale?(data.error || 'OpenCode activity refresh failed'):null};
+          sessions:new Map(data.sessions.filter(r=>typeof r?.id==='string').map(r=>[r.id,r])),
+          shellLocations:Array.isArray(data.shellLocations)?new Map(data.shellLocations.map(r=>[r.directory,r])):null,
+          observedAt:at,error:data.stale?(data.error || 'OpenCode activity refresh failed'):null};
       } catch(e) {
         state.ocActivity={...(state.ocActivity || {active:new Set(),sessions:new Map(),observedAt:0}),error:String(e.message || e)};
       } finally {
@@ -2608,23 +2621,32 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode rows keep inline counts session margin stars and actions menus with desktop conversation icons exposed. History hides live star/pin controls and marks freestanding units also seen in the last loaded live list; keys tree taps Manager targeting and detail lanes stay intact.,
+    //   comment=Shared desktop/phone OpenCode rows show owned-shell waiting and background doorbells separately from busy foreground waits and inferred ancestor waits; source failures stay unknown. Existing inline counts stars menus conversation icons History and detail lanes remain intact.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
-      const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
+      const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),blocking=blockingWaits(r),background=waitsOf(r),waits=[...blocking,...background];
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',entry.own==='busy');item.classList.toggle('glancing',open);
       const button=element('button',undefined,'session-open');button.type='button';button.dataset.anchor=it.key;
-      const waitText=waits.length?waits.map(waitDescription).join('\n'):entry.own==='waiting'?'Waiting (best effort): idle, while a session started under it is busy. '+OC_WAITING_NOTE:null;
+      const shellLines=background.map(wait=>wait.recogniser?waitDescription(wait):
+        (globalThis.opcToolPreview?.preview(wait.task.tool_input,'shell') || 'running shell (command not recorded)')+
+        ' · since '+(clock(wait.task.started_at) || 'not recorded'));
+      const waitText=[blocking.length?blocking.map(waitDescription).join('\n'):null,
+        background.length?'Waiting on '+background.length+' running shell'+(background.length===1?'':'s')+' (waiting, not blocked). Shell completion notifies its owner; a remote job is observed only through that shell.\n'+shellLines.join('\n'):null,
+        entry.inferred?'Waiting (best effort): '+OC_WAITING_NOTE:null].filter(Boolean).join('\n') || null;
+      const recognised=background[0]?.recogniser,backgroundFlag=recognised && background.every(w=>w.recogniser===recognised)?recognised.flag:'waiting';
       item.classList.toggle('reveal-flash',flashing(it.key));
-      const line=nameLine(roleName,handleName(nodeName(it),treeHandle(it)),waitText,waits.length?(waits.some(w=>w.recogniser.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):'waiting',under);
+      const line=nameLine(roleName,handleName(nodeName(it),treeHandle(it)),waitText,blocking.length?(blocking.some(w=>w.recogniser.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):backgroundFlag,under);
       const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
       const meta=element('span',undefined,'session-meta');
       // A freestanding row has no program row above it to name its Manager Session, so it names it itself.
       const forManager=it.home.forest && typeof r.managerSession==='string'?'for Manager-Session-'+r.managerSession:null;
-      const status=fact.busy===null?(state.oc.stale?'OpenCode unavailable (last known) · ':'')+'activity unknown (last observation stale/unavailable)':entry.own==='busy'?'busy':'idle';
+      const status=fact.busy===null?(state.oc.stale?'OpenCode unavailable (last known) · ':'')+'activity unknown (last observation stale/unavailable)':
+        entry.own==='busy'?'busy':entry.own==='waiting'?'waiting':fact.shellError?'activity unknown (shell activity unavailable)':'idle';
       const statusNode=element('span',' '+[status,fact.toolStatus==='unavailable'?'running tool details unavailable':null,r.outcome,shortModel(r.model),dollars(r.cost),forManager,roleName==='manager'?'Manager · select to Send':null].filter(Boolean).join(' · '),'meta-status');
-      statusNode.title=[fact.at?'Busy/idle observed '+clock(fact.at/1000):'Busy/idle from the session inventory',fact.error,state.oc.stale?'Session names/metadata are last known; inventory unavailable':null].filter(Boolean).join('\n');
+      statusNode.title=[fact.at?'Busy/idle observed '+clock(fact.at/1000):'Busy/idle from the session inventory',fact.error,
+        fact.shellAt?'Owned shells observed '+clock(fact.shellAt/1000):null,fact.shellError,
+        state.oc.stale?'Session names/metadata are last known; inventory unavailable':null].filter(Boolean).join('\n');
       meta.append(backendChip('opencode'),statusNode);
       const liveMark=!crumb && it.home.forest && !it.parent?alsoLive('session:opencode:'+r.id):null;if(liveMark)meta.append(liveMark);
       // Its own first and latest turn last on the line, once read (the same read as the hover); its telemetry under it.

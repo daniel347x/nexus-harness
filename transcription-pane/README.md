@@ -740,16 +740,33 @@ hover for each background task's shared compact command preview and “waiting, 
 “not blocking: wakes when that session stops”); `oc_map_refresh.sh` shows **🗺️ Map refresh** (folder's first
 eight characters and observed start time). Mixed waits keep **waiting**; missing commands or provenance
 say not recorded / not listed. Commands begin with tasks started after the host's guarded activation restart.
-**OpenCode foreground waits:** every two seconds, `/api/opencode/activity` reads busy/idle and running
-tools independently of the slower inventory. A running `oc_seat.sh wait SID` / `oc.sh seat wait SID`
+**OpenCode waits:** every two seconds, `/api/opencode/activity` reads busy/idle, running
+tools and the live `/api/shell` registry independently of the slower inventory. Shell lists are
+location-scoped: one read per known session directory plus the server default, shared across rows,
+with the existing fanout/deadline and single-flight cache; newly discovered locations join the next cycle.
+An idle session owning a running shell shows **waiting** (its command preview and start time on hover),
+including a background timer or SSH/remote-job watcher. A background `oc_seat.sh wait SID` /
+`oc.sh seat wait SID` shows **🔔 Doorbell**, with the target's details and conversation link.
+The shell registry itself includes foreground and background shells; idle-owner waiting does not
+claim it records an explicit background flag. A busy owner keeps its spinner, counted once, even
+when it also owns a shell. A running foreground `oc_seat.sh wait SID` / `oc.sh seat wait SID`
 (quoted paths/IDs included; OpenCode or Claude target) shows **🔔 Waiting on helper** beside the busy
 spinner, with each helper's name, role, program and socket on hover and a read-only conversation link
-below the row. This is a **blocking foreground wait**, not the nonblocking Claude background **Doorbell**.
-Map-refresh commands have their own flag. Failed activity reads or observations older than 15 seconds
-say **activity unknown**, never idle or an indefinitely spinning old fact. Refresh asks for this fast
+below the row. This is a **blocking foreground wait**, not a nonblocking background **Doorbell**.
+Map-refresh commands have their own flag. Successful empty shell lists clear waits; missing, failed
+or older-than-15-second shell observations say **shell activity unavailable/unknown**, not idle or a
+still-current wait. Busy evidence has its own clock; a conversation read cannot erase an independent
+shell observation. OpenCode's in-memory shell registry is lost on a server/location restart; retained
+output files never prove a command still runs. The pane only observes: shell-tool completion wakes
+its owner through OpenCode's existing notification mechanism. A detached remote job with no owned
+watcher cannot be discovered or made waitable by this display.
+Failed activity reads or observations older than 15 seconds say **activity unknown**, never idle or
+an indefinitely spinning old fact. Refresh asks for this fast
 activity read immediately (and repeats a click made during an in-flight read); it need not wait for the
-full inventory refresh. A known-idle OpenCode parent with active children is
-flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim
+full inventory refresh. A known-idle OpenCode ancestor with busy or waiting descendants is
+flagged waiting as a best guess (not an explicit join), and its tooltip says so. Shell waits feed
+the same Running now, active-only, ◉, auto and collapsed counts as other waits; a fresh owned-shell
+wait also keeps the whole program in the live age-window view. A collapsed program or session shows a small dim
 busy/waiting count for hidden activity, including a Claude row's collapsed native-subagent list.
 **⊟** beside Show (phone **Collapse / Show running**) keeps its existing two-state behavior: collapse
 top-level trees and home sections, retaining inner folds and Running now; otherwise open minimal busy/waiting
@@ -899,11 +916,16 @@ handling; no cross-origin OPTIONS grant; no-store):
   (10 s): it publishes the first source page and catches up old members in the background.
   Neither backend waits on the other's cold read. OpenCode down answers `status:"unavailable"` with the reason.
 - `GET /api/opencode/activity` — no query; independent fast `active` session IDs, source `observedAt`
-  (epoch seconds), and each active session's `runningCalls` plus `toolStatus`. One-second cache, single
+  (epoch seconds), and each active session's `runningCalls` plus `toolStatus`. `sessions` also includes
+  idle shell owners with `runningShells` (`id`, `status`, full `command`, start `time` in seconds) and
+  `shellObservedAt`. `shellLocations` reports each known directory's separate observation clock/status;
+  a failed directory is unavailable, not a verified empty shell list. No shell outputs or PIDs travel.
+  One-second cache, single
   refresh in flight; cached replies disclose `refreshing`/`stale`, never reset the observation clock.
   An active-map failure is unavailable, not an empty/idle map; a tool-detail failure keeps busy known
   and labels the details unavailable. Details read newest message pages, paging past notifications to
   the latest assistant/idle boundary, eight reads in parallel within one nine-second observer deadline.
+  The location shell-list reads share those same slots and deadline, not the history/detail queue.
   Full shell commands reach the wait recogniser (not cropped preview strings); no tool output does.
   This read never waits for the full inventory. It neither controls a session nor changes telemetry.
 - `GET /api/opencode/glance` — exactly one `id=ses_…`; one session's status, outcome, model, cost,
@@ -3332,6 +3354,9 @@ History/live-scope selector after restoring the header (no scope shortcuts in th
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in
 `claude-live-sessions.test.cjs` cover both backends and freestanding trees, exact expansion beyond
 1,000 foldable sessions, active-only overlays, pending auto transitions, held rows and native paging.
+`sidebar-shell-waits` checks actual desktop and 390px phone markup: idle timer/SSH shell owners,
+background Doorbell versus foreground helper wait, inferred ancestors, collapsed counts, ◉/auto,
+shell-only redraw/completion, independent conversation evidence and failed/stale shell observations.
 `sidebar-click-press` uses real headless CDP mouse-down/up across a forced background redraw on a
 header, session, action and sticky Manager action; it also checks release outside the list,
 cancellation, blur and keyboard activation. Both named browser runners use its trusted-input driver.

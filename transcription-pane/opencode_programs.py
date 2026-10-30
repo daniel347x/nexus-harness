@@ -37,12 +37,13 @@ TURN_CACHE = 2500                    # sessions whose turn times are kept (8 s e
 TURN_TYPES = ("user", "assistant", "synthetic")  # turns; idle and agent/model-switch markers are not
 ACTIVITY_SECONDS = 1.0               # the busy map is served for this long before one background refresh
 ACTIVITY_RETRY = 3.0                 # after a failure, do not start another activity read sooner than this
-ACTIVITY_TOTAL = 9.0                 # whole activity read (active map + every detail), below the browser's 12 s
+ACTIVITY_TOTAL = 9.0                 # active map + location shell lists + call details, below the browser's 12 s
 ACTIVITY_ACTIVE_TIMEOUT = 5.0        # the one /api/session/active read
 ACTIVITY_CALL_TIMEOUT = 3.0          # one session's newest message page
 ACTIVITY_FANOUT = 8                  # session detail reads in flight at once
 ACTIVITY_MESSAGES = 4                # small tail pages; continue past notifications to the newest assistant/idle
 SESSION_ID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
+SHELL_ID = re.compile(r"sh_[A-Za-z0-9]{8,64}")
 CLAUDE_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
 # `[ap:CORE]-NNN · name` is a Conductor; `[ap:CORE](-NNN) ▸ …` a seat, helper or warm fork (the scripts' titles).
@@ -305,7 +306,7 @@ def opencode_evidence(rows):
     """
     return [{'key': 'opencode:' + row['id'], 'program': row.get('program'),
              'parent_key': session_key(row.get('parentId') or row.get('parentSeat')),
-             'manager': row.get('manager') is True, 'live': row.get('busy') is True,
+             'manager': row.get('manager') is True, 'live': row.get('busy') is True or row.get('waiting') is True,
              'last_at': max(row.get('updatedAt', 0), row.get('idleAt', 0)) * 1000}
             for row in rows]
 
@@ -457,7 +458,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/programs: project the ONE shared whole-unit universe over an independent cached inventory; newest-updated incremental refresh stops at unchanged members, uncapped full enumeration catches deletions/old members at the settings cadence, and a cold first page starts that catch-up without waiting. No-view stays all for the Manager picker; observedAt remains the source busy-read time.,
+    #   comment=GET /api/opencode/programs: project the shared whole-unit universe over independent cached inventory plus fresh owned-shell waits; incremental reads stop at unchanged members and uncapped background enumeration catches old members/deletions. Never waits for activity; source busy timestamps stay unchanged.,
     # ]
     def programs(self, view='all') -> dict:
         """Read a page-local view; no query preserves the Manager picker's all scope."""
@@ -492,7 +493,16 @@ class OpenCodePrograms:
                   self.universe.settings.view_wide_window_days if view == 'month' else None)
         result['windowDays'] = window
         if result.get('status') == 'complete':
+            # A multi-day shell wait keeps its whole unit available, without
+            # making the slow inventory wait for the fast activity lane.
+            with self.activity_cond:
+                activity = self.activity_cached[1] if self.activity_cached and not self.activity_last_error else {}
+            owners = {row['id'] for row in activity.get('sessions', []) if row.get('runningShells') and
+                      now - row.get('shellObservedAt', 0) <= 15}
+            result['sessions'] = [{**row, 'waiting': row['id'] in owners and not row.get('busy')}
+                                  for row in result['sessions']]
             evidence = opencode_evidence(result['sessions'])
+            self.universe.publish('opencode', evidence)  # Claude members of an old mixed unit stay available too.
             units, assignment = self.universe.project(view, now * 1000, opencode=evidence)
             result['sessions'] = [row for row in result['sessions']
                                   if assignment['opencode:' + row['id']] in units]
@@ -502,10 +512,10 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.activity,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/activity: the sidebar's fast busy map from /api/session/active alone (no inventory wait), every busy session id and, for each, the newest messages' still-open tool calls (running_calls) read fanout-bounded within one deadline; a detail failure keeps the busy fact and says toolStatus unavailable, a malformed active map is unavailable (never fabricated idle), and the last good answer is served for 1 s / while a single background refresh runs, with observedAt/refreshing/stale disclosure.,
+    #   comment=GET /api/opencode/activity: independent busy facts plus owned running shells from every known session location even when the owner is idle. Location-shell and foreground-call reads share one fanout/deadline; failures remain unknown by source. One-second single-flight cache retains real observation timestamps and stale disclosure; no outputs or execution changes.,
     # ]
     def activity(self) -> dict:
-        """Busy session ids and their running tool calls, cached ~1 s with one refresh in flight."""
+        """Busy turns and owned running shells (idle owners included), single-flight cached ~1 s."""
         now = self.clock()
         work, result = None, None
         with self.activity_cond:
@@ -614,46 +624,110 @@ class OpenCodePrograms:
         return {"id": sid, "toolStatus": "complete",
                 "runningCalls": running_calls(sid, messages, True, newest_first=True)}
 
-    def _activity_sessions(self, ids: list, deadline: float) -> list:
-        """One detail per active id, at most ACTIVITY_FANOUT in flight, all inside the one deadline."""
+    # @beacon[
+    #   id=opc-pane@OpenCodePrograms._shell_list,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Read one location's live /api/shell registry and retain only session-owned running shell identities commands and start times; no outputs/PIDs or completed launch-part guesses. Location read failure stays unknown rather than empty.,
+    # ]
+    def _shell_list(self, directory, timeout: float) -> dict:
+        """One location's live registry, not retained output files or completed launch tool parts."""
+        path = '/api/shell'
+        if directory is not None:
+            path += '?' + urllib.parse.urlencode({'location[directory]': directory})
+        observed = self.clock()
+        parsed = self.request(path, timeout)
+        data = parsed.get('data') if isinstance(parsed, dict) and 'data' in parsed else parsed
+        if not isinstance(data, list):
+            raise Unavailable('OpenCode running-shell list has an unexpected shape')
+        location = parsed.get('location') if isinstance(parsed, dict) else None
+        actual = _directory({'location': location}) or directory
+        shells = []
+        for shell in data:
+            if (not isinstance(shell, dict) or not isinstance(shell.get('id'), str) or
+                    not SHELL_ID.fullmatch(shell['id']) or shell.get('status') != 'running' or
+                    not isinstance(shell.get('command'), str)):
+                raise Unavailable('OpenCode running-shell entry has an unexpected shape')
+            metadata = shell.get('metadata') if isinstance(shell.get('metadata'), dict) else {}
+            sid = metadata.get('sessionID')
+            if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+                continue  # Shells created outside a session have no owner to badge.
+            times = shell.get('time') if isinstance(shell.get('time'), dict) else {}
+            shells.append({'id': shell['id'], 'sessionID': sid, 'status': 'running',
+                           'command': shell['command'], 'time': _ms(times.get('started'))})
+        return {'directory': actual, 'status': 'complete', 'observedAt': observed, 'shells': shells}
+
+    def _activity_sessions(self, ids: list, deadline: float) -> dict:
+        """Fan out foreground details AND location shell lists within the same observer budget.
+
+        Locations come from the already-read inventory, never a new inventory wait.
+        Always read the server default too, so the cold activity lane works before
+        the inventory arrives. The next cycle picks up newly discovered locations.
+        """
         outcome, tasks, done = {}, queue.Queue(), queue.Queue()
-        for sid in ids:
-            tasks.put(sid)
+        locations = {directory for session in self.sessions_by_id.values()
+                     if (directory := _directory(session)) is not None}
+        jobs = [('shells', directory) for directory in [None, *sorted(locations)]] + [('calls', sid) for sid in ids]
+        for job in jobs:
+            tasks.put(job)
+
+        def failure(kind, key, error):
+            return ({'directory': key, 'status': 'unavailable', 'error': error} if kind == 'shells' else
+                    {'id': key, 'toolStatus': 'unavailable', 'error': error, 'runningCalls': []})
 
         def worker():
             while True:
                 try:
-                    sid = tasks.get_nowait()
+                    kind, key = tasks.get_nowait()
                 except queue.Empty:
                     return
                 remaining = deadline - time.monotonic()
                 try:
                     if remaining <= 0:
-                        raise Unavailable("OpenCode call detail was not read within the activity deadline")
-                    value = self._activity_detail(sid, min(ACTIVITY_CALL_TIMEOUT, remaining))
+                        raise Unavailable('OpenCode activity source was not read within the activity deadline')
+                    read = self._shell_list if kind == 'shells' else self._activity_detail
+                    value = read(key, min(ACTIVITY_CALL_TIMEOUT, remaining))
                 except Unavailable as error:
-                    value = {"id": sid, "toolStatus": "unavailable", "error": str(error), "runningCalls": []}
+                    value = failure(kind, key, str(error))
                 except Exception as error:  # noqa: BLE001 -- detail is display only
-                    value = {"id": sid, "toolStatus": "unavailable", "error": str(error)[:200], "runningCalls": []}
-                done.put((sid, value))
+                    value = failure(kind, key, str(error)[:200])
+                done.put(((kind, key), value))
 
-        for _ in range(min(ACTIVITY_FANOUT, len(ids))):
+        for _ in range(min(ACTIVITY_FANOUT, len(jobs))):
             threading.Thread(target=worker, daemon=True, name="opencode-activity-detail").start()
-        wanted = len(ids)
+        wanted = len(jobs)
         while len(outcome) < wanted:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             try:
-                sid, value = done.get(timeout=remaining)
+                job, value = done.get(timeout=remaining)
             except queue.Empty:
                 break
-            outcome[sid] = value
-        missed = {"toolStatus": "unavailable", "runningCalls": [],
-                  "error": "OpenCode call detail was not read within the activity deadline"}
-        for sid in ids:
-            outcome.setdefault(sid, {"id": sid, **missed})
-        return [outcome[sid] for sid in ids]
+            outcome[job] = value
+        for kind, key in jobs:
+            outcome.setdefault((kind, key), failure(kind, key, 'OpenCode activity source was not read within the activity deadline'))
+        sessions = {sid: outcome[('calls', sid)] for sid in ids}
+        scopes, seen = {}, set()
+        for kind, key in jobs:
+            if kind != 'shells':
+                continue
+            source = dict(outcome[(kind, key)])
+            for shell in source.pop('shells', []):
+                sid = shell.pop('sessionID')
+                identity = (sid, shell['id'])
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                row = sessions.setdefault(sid, {'id': sid, 'toolStatus': 'complete', 'runningCalls': []})
+                row.setdefault('runningShells', []).append(shell)
+                row['shellObservedAt'] = min(row.get('shellObservedAt', source['observedAt']), source['observedAt'])
+            # Default and explicit requests may resolve to the same location.
+            # Retain the latest observation, not a duplicated scope or task.
+            previous = scopes.get(source['directory'])
+            if previous is None or source.get('observedAt', 0) >= previous.get('observedAt', 0):
+                scopes[source['directory']] = source
+        return {'sessions': list(sessions.values()), 'shellLocations': list(scopes.values())}
 
     def _activity_read(self, limit: float) -> dict:
         deadline = time.monotonic() + limit
@@ -662,7 +736,7 @@ class OpenCodePrograms:
             ids = sorted(active)
             return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
                     "observedAt": self.clock(), "active": ids,
-                    "sessions": self._activity_sessions(ids, deadline)}
+                    **self._activity_sessions(ids, deadline)}
         except Unavailable as error:
             return self._activity_failure(str(error))
 
