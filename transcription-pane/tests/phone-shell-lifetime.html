@@ -108,7 +108,9 @@
       const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(150);if(mode!=='up')p.w.__vv(751,0);await sleep(150);
       await scrollUp(p);
       if(mode==='red'){
-        fixture.extraEvents.push({seq:70,kind:'assistant',uuid:'event-70',recordRef:'record-70',scope:'main',calls:[],partial:false,text:'A newly arrived final reply. '+('The actual unseen final reply paints the badge red. ').repeat(15)});
+        // A finished round (its final reply, then its end-of-turn receipt) unseen below paints the pill red.
+        fixture.extraEvents.push({seq:70,kind:'assistant',uuid:'event-70',recordRef:'record-70',scope:'main',calls:[],partial:false,text:'A newly arrived final reply. '+('The actual unseen final reply paints the badge red. ').repeat(15)},
+          {seq:71,kind:'result',uuid:'event-71',recordRef:'record-71',scope:'main',calls:[],partial:false,text:'',receipt:{subtype:'success',is_error:false}});
         await p.api.readChat();await until(()=>p.el('latest').dataset.unseen==='final','red final-reply badge');
       }
       const before=p.snapshot(),label=mode+' · '+kind;

@@ -1299,15 +1299,18 @@ const phoneManager = (() => {
   }
   // @beacon[
   //   id=opc-pane@phoneClassify,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The desktop's turn roles on the phone: your messages green, final answers red, mid-round prose dim orange, tool records blue and thinking-only records quiet; labels name the actual speaker. Applies the phone's current-round/keep-open thinking rule over the same ordered conversation rows.,
+  //   comment=The desktop's turn roles on the phone: your messages green, final answers red (the last prose before your next message or the round's end-of-turn receipt, so a wake-up round's tools never turn the reply before it orange), mid-round prose dim orange, tool records blue and thinking-only records quiet; labels name the actual speaker. Applies the phone's current-round/keep-open thinking rule over the same ordered rows, and lays out the window for the rounds (chat.roundItems: displayed rows with their node, plus chat.marks, in conversation order).,
   // ]
   function classify(ordered, chat) {
     const who=chat.label || 'Manager', you=chat.you || 'You';
-    let toolsAhead=false;
+    // Receipts end rounds (seen-latest.js): a reply before one stays final whatever the next round does first.
+    const marks=[...(chat.marks?.values() || [])], ends=marks.filter(m=>m.kind === 'result').map(m=>m.seq).sort((a,b)=>a-b);
+    let toolsAhead=false, end=ends.length-1;
     for (let i=ordered.length-1;i>=0;i--) {
       const row=ordered[i], event=row.event;
+      for (; end >= 0 && ends[end] > event.seq; end--) toolsAhead=false;
       let kind;
       if (event.kind === 'user') { kind='m-user'; toolsAhead=false; }
       else if (row.calls.size) { kind='m-tools'; toolsAhead=true; }
@@ -1318,18 +1321,30 @@ const phoneManager = (() => {
       row.head.hidden=!['m-user','m-final','m-mid'].includes(kind);
     }
     applyThinkingMode(chat,ordered);
+    chat.roundItems=[...ordered.map(({event,node})=>({seq:event.seq,kind:event.kind,uuid:event.uuid || null,time:event.time,text:event.text,
+      partial:!!event.partial,calls:event.calls?.length || 0,receipt:null,runId:null,node})),...marks].sort((a,b)=>a.seq-b.seq);
   }
+  // Events that show no row but matter to the rounds: the receipt that ends one; what woke one (an OpenCode notice,
+  // a Claude task with its run id). A tool-result carrier says nothing about rounds.
+  const MARKS=new Set(['result','task','synthetic','system']);
   // Answers the rows it created or repainted, for the seen tracker (trackRows).
   function applyEvents(chat, events, summaries=[]) {
     const touched=new Set();
     for (const event of [...events,...summaries.filter(update=>Array.isArray(update.calls))]) {
       // The end-of-turn receipt barrier: a call before the newest result row is not running, whatever
-      // its stored status says. The row itself stays out of the conversation (as on the desktop).
+      // its stored status says. The row itself stays out of the conversation (as on the desktop), kept as a mark.
       if (event.kind === 'result' && Number.isInteger(event.seq)) chat.receiptSeq=Math.max(chat.receiptSeq ?? -1,event.seq);
       const key=event.uuid ? (event.scope || 'main')+':'+event.uuid : event.recordRef || chat.fileEpoch+':'+event.seq;
       let row=chat.rows.get(key) || [...chat.rows.values()].find(r=>r.event.recordRef && r.event.recordRef === event.recordRef);
       const visible=event.kind === 'user' ? prose(event) : event.kind === 'assistant' && (prose(event) || !!event.calls?.length || hasThinking(event));
-      if (!visible) { if (row) { row.node.remove(); chat.rows.delete(row.key); } continue; }
+      if (!visible) {
+        if (row) { row.node.remove(); chat.rows.delete(row.key); }
+        if (MARKS.has(event.kind) && Number.isSafeInteger(event.seq) && (!event.scope || event.scope === 'main'))
+          (chat.marks ||= new Map()).set(key,{seq:event.seq,kind:event.kind,uuid:event.uuid || null,time:event.time,calls:0,node:null,
+            text:typeof event.text === 'string' ? event.text.slice(0,2000) : '',receipt:event.receipt || null,runId:event.runId || null});
+        continue;
+      }
+      chat.marks?.delete(key);
       row=row || makeRow(chat,key);
       row.event=event; row.body.hidden=!prose(event); row.speak.hidden=!speakable(event);
       if (row.text !== event.text || row.partial !== !!event.partial) {
@@ -1363,6 +1378,7 @@ const phoneManager = (() => {
     let cutoff=chat.start ? undefined : proseRows.at(-80)?.event.seq;
     if (cutoff !== undefined && chat.keep !== null) cutoff=Math.min(cutoff,chat.keep);
     for (const row of ordered) if (cutoff !== undefined && row.event.seq < cutoff) { row.node.remove(); chat.rows.delete(row.key); }
+    for (const [key,mark] of chat.marks || []) if (cutoff !== undefined && mark.seq < cutoff) chat.marks.delete(key);
     if (cutoff !== undefined) chat.top=Math.max(chat.top ?? cutoff,cutoff);
     const kept=ordered.filter(row=>chat.rows.has(row.key));
     classify(kept,chat);
@@ -1394,15 +1410,16 @@ const phoneManager = (() => {
     } else return false;
     return true;
   }
+  // The newest message, Following (the rounds pop-up's ↓ Latest). Only what then comes on screen counts as seen: rounds
+  // passed over stay unseen above (seen-latest.js).
   function phoneLatest() {
     if (shown()?.start && rebindShown()) { void phoneReadChat(); return; }
-    const n=$('conversation'); n.scrollTop=n.scrollHeight; seen().seenAll(); followCheck();
+    const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();
   }
   function followCheck() {
     // Near the end counts as following, except while the thumb strip drives the conversation: there only the very end
     // does (within the pixel a scroller may snap), so the poll's follow never pulls a drag back as it leaves the newest message.
     const n=$('conversation'), chat=shown(); state.follow=!chat?.start && n.scrollHeight-n.clientHeight-n.scrollTop<(state.stripDriving ? 2 : 32);
-    if (state.follow) seen().seenAll(); // reaching the end has shown everything
     if (state.follow && chat) chat.keep=null; // back at the newest: the earlier pages loaded above may go again
     offerLatest(chat);
   }
@@ -1525,16 +1542,26 @@ const phoneManager = (() => {
     if (n.scrollTop < EDGE_PX && chat.top > 0) void phonePage(-1);
     else if (chat.start && n.scrollHeight-n.clientHeight-n.scrollTop < EDGE_PX) void phonePage(1);
   }
-  // The rows' seen-ness (seen-latest.js), one tracker for the conversation scroller whatever it shows.
-  // A final reply is classify's m-final (prose, settled, no tool call after it before your next message).
+  // The rows' and rounds' seen-ness (seen-latest.js), one tracker for the conversation scroller whatever it shows; nothing
+  // becomes seen while the conversation is not on the screen (the maximized text box, another view, a hidden page).
+  // A final reply is classify's m-final (prose, settled, no tool call after it before your next message or its receipt).
   function seen() {
     return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('conversation'),{onChange:()=>offerLatest(shown()),isFinal:node=>node.classList.contains('m-final')}) ||
-      {track:()=>false,seenAll(){},below:()=>0,tally:()=>({count:0,final:0})});
+      {track:()=>false,seenAll(){},below:()=>0,tally:()=>({count:0,final:0}),rounds:()=>NO_ROUNDS});
   }
-  // Rows a read created or repainted. live: they came from the live tail (the delta) while Dan is
-  // scrolled up, so a new row (or a seen row that grew) whose end is off screen is new; everything
-  // else (the opening read, continuation pages, earlier history filled in above, any read while
-  // following) is born seen. Answers whether new material arrived.
+  const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,first:null,rounds:[],recent:[],live:null});
+  // The shown conversation's rounds (seen-latest.js rounds), kept per conversation (thinkingMemory's identity, so a resync,
+  // ⤒ First, ↓ Latest or a turn opened from View keeps them), with a Claude conversation's pending background tasks, so a
+  // wake-up names its task by run id even from a server that sends task rows without one.
+  function chatRounds(chat) {
+    if (!chat?.roundItems) return NO_ROUNDS;
+    const live=chat.reader.backend === 'claude' ? (chat.viewer ? state.viewing?.liveState : state.target?.liveState) : null, tasks=live?.background_tasks;
+    return seen().rounds(thinkingMemory(chat).conversation,chat.roundItems,{epoch:chat.fileEpoch,
+      tasks:tasks && typeof tasks === 'object' && !tasks.status ? Object.values(tasks) : []});
+  }
+  // Rows a read created or repainted. live: they came from the live tail (the delta), Following or not, so a new row (or
+  // a seen row that grew) whose end is not on a displayed screen is new; everything else (the opening read, continuation
+  // pages, earlier history filled in above) is born seen. Answers whether new material arrived.
   function trackRows(rows, live) {
     let arrived=false;
     for (const row of rows) arrived=seen().track(row.node,{live,version:JSON.stringify(row.event)}) || arrived;
@@ -1542,20 +1569,19 @@ const phoneManager = (() => {
   }
   // @beacon[
   //   id=opc-pane@offerLatest,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest badge: offered only while every part of the last item is off screen (or after ⤒ First); lit plain "↓ Latest" when all below has been seen, the accent (orange) "N new ↓" (seen-latest.js paintBadge) while the unseen rows ending below the view are only working turns, and red while at least one of them is a final reply (classify's m-final, judged at every repaint), pulsing about 5 s whenever new material arrives (trackRows) or it turns red.,
+  //   comment=The ↓ Latest pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): offered while every part of the last item is off screen, after ⤒ First, or whenever completed rounds are unseen ABOVE (then even at the bottom, Following); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain ↓ Latest; pulsing about 5 s as new material arrives (trackRows) or it turns red.,
   // ]
   // ↓ Latest means "something below you": offered only while every part of the
   // last item (the last visible block of the last row: a message, its thinking or its last tool
   // call) is off screen, so a view parked just above the end does not offer it, and anything new
   // arriving below brings it back. After ⤒ First the newest window is not loaded, so it stays offered.
-  // Whether what is below is NEW (not yet seen) turns it into the accent "N new ↓"; red once a final reply is among it.
+  // Unseen rounds above keep it offered at the bottom too: they are why it is there.
   function offerLatest(chat) {
-    const badge=$('latest');
-    badge.hidden=!chat?.rows.size || (!chat.start && (state.follow || lastInView()));
-    const unseen=seen().tally(); // also marks unseen rows whose end is on screen now
-    if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden || chat.start ? 0 : unseen.count,'↓ Latest',unseen.final);
+    const badge=$('latest'), rounds=state.rounds=chatRounds(chat); // also marks rows and rounds whose end is on screen now
+    badge.hidden=!chat?.rows.size || (!chat.start && !rounds.above && (state.follow || lastInView()));
+    if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden ? null : rounds,'↓ Latest');
   }
   function lastInView() {
     const shows=node=>!node.hidden && !node.classList.contains('seen-end') && node.getClientRects().length > 0;
@@ -1630,7 +1656,7 @@ const phoneManager = (() => {
       chat.loaded=!chat.start || chat.rows.size > 0 || data.status !== 'indexing';
       if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight;
       else { if (scroll.scrollTop !== top) scroll.scrollTop=top; keepAnchor(anchor); }  // no write mid-fling unless something moved
-      const arrived=trackRows(touched,fromTail && !state.follow);
+      const arrived=trackRows(touched,fromTail);
       offerLatest(chat);
       if (arrived && $('latest').dataset.unseen) opcSeenLatest.pulseBadge($('latest'));
       notice(chat.start && chat.rows.size ? (chat.from ? 'The turn you came from · ↓ Latest returns to the newest.' : 'First messages · ↓ Latest returns to the newest.') : chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
