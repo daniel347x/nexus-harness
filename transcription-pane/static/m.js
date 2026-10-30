@@ -3940,11 +3940,11 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStripLog,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Passive on-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1. Format 2 retains interaction/input/focus/press/view and shell-owner milestones since recording began, with continuous geometry only for the last 10 s. Window capture/bubble rows distinguish original target/hit, native event provenance and focus before/after app handlers; snapshots include the actual views/Programs boxes, draft length (never text), selected view, saved page scroll and press/home/hold ownership, beside the existing viewport/scroller/caret columns. Existing shell writes name their from/to and call site; no input/focus/scroll behavior change, request or stored log.,
+  //   comment=Passive on-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1. Format 2 retains interaction/input/focus/press/view and shell-owner milestones since recording began, with continuous geometry only for the last 10 s, preserving arrival order even at equal clock ticks. Window capture/bubble rows distinguish original target/hit, native event provenance and focus before/after app handlers; snapshots include the actual views/Programs boxes, draft length (never text), selected view, saved page scroll and press/home/hold ownership, beside the existing viewport/scroller/caret columns. Existing shell writes name their from/to and call site; no input/focus/scroll behavior change, request or stored log.,
   // ]
   function phoneStripLog() {
     const recent=[], milestones=[], t0=performance.now(), KEEP_MS=10000, n=v=>Number.isFinite(v) ? String(Math.round(v*10)/10) : '-';
-    let frames=0, until=0;
+    let frames=0, until=0, order=0;
     const identity=node=>node?.id || (node?.tagName ? node.tagName.toLowerCase()+(node.closest?.('[id]')?.id ? '@'+node.closest('[id]').id : '') : '-');
     const bounds=node=>{ const r=node.getBoundingClientRect(); return [r.left,r.top,r.width,r.height].map(v=>Math.round(v*10)/10); };
     const prune=now=>{ while (recent.length && (recent.length > 4000 || now-recent[0][0] > KEEP_MS)) recent.shift(); };
@@ -3956,7 +3956,7 @@ const phoneManager = (() => {
       (milestone ? milestones : recent).push([now,[n(now-t0),kind,n(finger),n(view.scrollTop),n(view.scrollHeight-view.clientHeight),n(conv.scrollTop),n(conv.scrollHeight-conv.clientHeight),
         n(window.scrollY),n(vv?.offsetTop),n(vv?.height),n(vv?.pageTop),n(window.innerHeight),n(shellBox.top),n(shellBox.height),n(stripBox.top),n(stripBox.height),
         state.follow ? 'follow' : '-',document.body.dataset.thumb === 'on' ? (state.maximized ? 'maximized' : 'shell') : '-',
-        n(box.scrollTop),n(box.scrollHeight-box.clientHeight),n(box.selectionStart),n(box.selectionEnd)].join(' ')+' | '+JSON.stringify(info)]);
+        n(box.scrollTop),n(box.scrollHeight-box.clientHeight),n(box.selectionStart),n(box.selectionEnd)].join(' ')+' | '+JSON.stringify(info),order++]);
       prune(now);
     };
     // Every frame while a drag or glide runs, and a little after it: what the screen did between the events.
@@ -3987,7 +3987,7 @@ const phoneManager = (() => {
         if (!frames) frames=requestAnimationFrame(frame);
       },
       text:()=>{
-        prune(performance.now()); const rows=[...milestones,...recent].sort((a,b)=>a[0]-b[0]);
+        prune(performance.now()); const rows=[...milestones,...recent].sort((a,b)=>a[2]-b[2]);
         return ['Thumb strip diagnostics · '+new Date(Date.now()).toISOString()+' · format 2 · '+milestones.length+' interaction rows since recording began; '+recent.length+' geometry rows, the last '+KEEP_MS/1000+' s',navigator.userAgent,
         'screen '+screen.width+'x'+screen.height+' @'+devicePixelRatio+' · window '+innerWidth+'x'+innerHeight+' · standalone '+(navigator.standalone === true)+
           ' · visualViewport '+!!window.visualViewport,

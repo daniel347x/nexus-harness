@@ -161,6 +161,13 @@
         old.some(r=>r.event==='view-shown:programs'&&last-r.ms>10000));
       record('recorder control · continuous geometry still uses the recent ten-second window',
         old.filter(r=>['frame','conv-scroll','view-scroll','vv-scroll','vv-resize'].includes(r.event)).every(r=>last-r.ms<=10000));
+      // Coarse WebKit clocks can give a viewport sample and the following view click the SAME timestamp.
+      // Joining the recent/milestone buffers must preserve their real arrival order, not group milestones first.
+      const frozen=w.performance.now();Object.defineProperty(w.performance,'now',{configurable:true,value:()=>frozen});
+      w.__vv(751,0);el('view-chat').click();
+      const tied=records(await copyLog(el)),kinds=tied.map(r=>r.event),resize=kinds.lastIndexOf('vv-resize'),request=kinds.lastIndexOf('view-request:chat');
+      record('recorder control · equal-clock geometry and interaction rows retain arrival order',
+        resize>=0&&request>=0&&tied[resize].ms===tied[request].ms&&resize<request);
       steps.push({scenario:'recorder only, not first-tap acceptance',firstLog,agedLog:aged});
     }
     record('no page errors or real/mutating transport ['+fixture.errors.join('; ')+']',fixture.errors.length===0&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage)/.test(url)));
