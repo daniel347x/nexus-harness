@@ -124,13 +124,14 @@
       shown(pd.getElementById('sessions-freshness'))&&!shown(el('programs').querySelector('.m-bar')));
     const ph=()=>pd.querySelector('.program-head[data-anchor="p:PROG01"]'),heading=()=>ph().querySelector('.program-heading-toggle'),
       fullHeight=rect(ph()).height,treeBefore=ph().getAttribute('aria-expanded');
-    heading().click();await sleep(40);
+    const pressHeading=()=>{const original=heading();ph().querySelector('.sidebar-menu-toggle').click();check('one-line heading action is visible in menu',shown(original));original.click();};
+    pressHeading();await sleep(40);
     check('program-only heading toggle makes one sticky line, hides metadata/meters, keeps both name ends and the tree unchanged · '+rect(ph()).height,
       ph().classList.contains('heading-compact')&&rect(ph()).height<fullHeight&&rect(ph()).height<=58&&pw.getComputedStyle(ph()).position==='sticky'&&
       !shown(ph().querySelector('.program-meta'))&&!shown(ph().querySelector('.program-meters'))&&!!ph().querySelector('.program-name-start')&&!!ph().querySelector('.program-name-end')&&
       ph().querySelector('.name-text').textContent.includes('wrap onto a second line on a phone')&&ph().getAttribute('aria-expanded')===treeBefore&&
       !pd.querySelector('.session-item .program-heading-toggle')&&JSON.parse(fx.frameStore.get('pane_lineage_open')).some(([k,v])=>k==='heading:p:PROG01'&&v));
-    heading().click();await sleep(40);
+    pressHeading();await sleep(40);
     check('second press restores the full sticky heading without changing its session fold',!ph().classList.contains('heading-compact')&&shown(ph().querySelector('.program-meta'))&&ph().getAttribute('aria-expanded')===treeBefore);
     const share=()=>list().clientHeight/pw.innerHeight,folded=list().clientHeight;
     check('inside it the programs get the screen: the list is '+Math.round(share()*100)+'% of the frame ('+folded+' of '+pw.innerHeight+' px) under the one-line family',

@@ -936,7 +936,7 @@ for(const sidebarOnly of [false,true])test(`Pinned showcase section and only fil
   const pins=find(f.el('sessions-list'),'session-showcase').map(n=>n.dataset.showcase);
   for(const key of keys)assert.ok(pins.includes(key),'top-level pin '+key);
   for(const button of find(f.el('sessions-list'),'session-showcase')){const siblings=button.parentNode.children;
-    assert.equal(siblings[siblings.indexOf(button)-1]?.className,'session-star','📌 is beside ★ even when the top-level tree has a child-count marker');}
+    assert.equal(button.getAttribute('role'),'menuitem','📌 is an original action in the overflow menu');}
   assert.ok(!pins.includes(f.api.starKey(child)) && !pins.includes(f.api.starKey(full)),'program members and nested helpers do not get top-level visual pins');
   for(const key of keys)await f.api.toggleShowcase(key);
   const group=()=>f.el('sessions-list').children.find(g=>g.dataset.group==='programs:showcase');
@@ -2368,7 +2368,7 @@ test('demo: ◉ is fresh on every click (a newer Conductor holding the active wo
   helper1.liveState={primary_turn_open:true};
   const f=fixture(sessionsOf(...cs,lead1,helper1,lead2));await f.api.list();const open=key=>f.api.state.lineageOpen.get(key);
   const title=find(programOf(f,core),'program-title')[0],shut=()=>find(programOf(f,core),'program-collapse')[0];
-  assert.equal(title.children.indexOf(programFold(f,core))+1,title.children.indexOf(shut()),'⊟ sits just right of ◉');
+  assert.equal(shut().getAttribute('role'),'menuitem','⊟ is in the program menu; ◉ stays exposed');
   assert.equal(shut().textContent,'⊟');assert.match(shut().title,/^Collapse everything/);assert.equal(find(f.el('sessions-list'),'program-fold').filter(n=>n.textContent==='⊞').length,0);
   programFold(f,core).onclick();
   assert.equal(open('s:'+cs[0].executionId),true);assert.equal(open('s:'+lead1.executionId),true);assert.ok(treeOf(f,helper1));
@@ -2447,8 +2447,8 @@ test('demo: auto keeps a program folded to what is running: on = one ◉; a sess
   const f=fixture(sessionsOf(c,...agents,helper),{storage});await f.api.list();
   const level=()=>treeOf(f,c).children.find(n=>n.className==='tree-children').children.map(n=>n.className==='quiet-fold'?n.textContent:find(n,'name-text')[0].textContent.replace(/^.*(agent \d+)$/,'$1'));
   const auto=()=>find(programOf(f,core),'program-auto')[0],bar=i=>find(treeOf(f,c),'quiet-fold')[i],open=row=>f.api.state.lineageOpen.get('s:'+row.executionId);
-  assert.equal(auto().textContent,'auto');assert.equal(auto().getAttribute('role'),'button');assert.equal(auto().getAttribute('aria-pressed'),'false','off by default');
-  const controls=find(programOf(f,core),'program-title')[0].children;
+  assert.equal(auto().textContent,'auto');assert.equal(auto().getAttribute('role'),'menuitem');assert.equal(auto().getAttribute('aria-pressed'),'false','off by default');
+  const controls=auto().parentNode.children;
   assert.equal(controls.indexOf(auto()),controls.indexOf(find(programOf(f,core),'program-expand')[0])+1,'right of ⊞');
   assert.deepEqual(level(),['▸ 2 inactive quick workers','agent 3','▸ 2 inactive quick workers','agent 6','agent 7']);
   bar(1).onclick();assert.equal(level()[2],'▾ 2 inactive quick workers');
@@ -2940,7 +2940,7 @@ test('expand-all: a program opens every mixed-backend descendant and quiet bar, 
   const f=fixture(sessionsOf(...a.rows,...b.rows),{storage,opencode:()=>ocEnv([oc])});await f.api.list();await f.api.ocList();
   programFold(f,'EXPALL').onclick();const outside=JSON.stringify(b.rows.map(r=>f.api.state.lineageOpen.get('s:'+r.executionId)));
   const control=()=>find(programOf(f,'EXPALL'),'program-expand')[0];
-  assert.equal(control().textContent,'⊞');assert.equal(control().getAttribute('role'),'button');assert.match(control().title,/every session.*every quiet-session bar/);
+  assert.equal(control().textContent,'⊞');assert.equal(control().getAttribute('role'),'menuitem');assert.match(control().title,/every session.*every quiet-session bar/);
   const reads=f.requests.length+f.ocRequests.length,writes=storage.writes.length;clickNode(control());
   assert.equal(storage.writes.length,writes+1,'one bounded saved-preference write, not one per row');
   assert.equal(find(programOf(f,'EXPALL'),'session-item').length,a.rows.length+1);
@@ -2997,7 +2997,7 @@ test('expand-all: both backends have subtree controls in the freestanding forest
     const f=fixture(sessionsOf(lead,child),{sidebarOnly,opencode:()=>ocEnv([oc,ocChild])});await f.api.list();await f.api.ocList();
     for(const id of [lead.executionId,oc.id]){
       const row=()=>branchRow(f,id),actions=()=>row().children.find(n=>n.className==='session-actions');
-      assert.equal(find(actions(),'session-fold').length,sidebarOnly?0:1);assert.equal(find(actions(),'session-expand').length,sidebarOnly?0:1);
+      assert.equal(find(actions(),'session-fold').length,1);assert.equal(find(actions(),'session-expand').length,1);
       assert.equal(find(actions(),'session-copy').length,1);assert.equal(find(actions(),'session-conversation').length,sidebarOnly?0:1);
       assert.equal(find(actions(),'session-glance-chip').length+find(actions(),'oc-glance-chip').length,1);
       if(sidebarOnly)continue;

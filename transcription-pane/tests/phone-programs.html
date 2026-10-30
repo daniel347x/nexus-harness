@@ -170,7 +170,8 @@
     const ocHelperRow=()=>ocOf('an OpenCode row under the program worker');
     const ocFree=()=>ocOf('an OpenCode worker outside any program');
     const ocFreeHelperRow=()=>ocOf('under the OpenCode worker');
-    const click=async(node,done)=>{node.click();await until(done);};
+    const press=node=>{const panel=node.closest('.sidebar-menu-panel');if(panel?.hidden)panel.parentElement.querySelector('.sidebar-menu-toggle').click();check('menu choice is visible before activation',node.checkVisibility());node.click();};
+    const click=async(node,done)=>{press(node);await until(done);};
     // A real iPhone tap as WebKit delivers it: touch pointer events on the finger's node, then (a touch
     // pointer cannot hover) pointerout and a non-bubbling pointerleave on every ancestor after the lift.
     // WebKit commits the click only if the node responding to clicks at that point is still the one
@@ -318,7 +319,7 @@
     // Each redraw fits the rows' telemetry to the list's width (teleFit, before the reading position is put back). A width
     // change alone, or the hidden frame shown again, fits them on the next frame (a ResizeObserver, an animation frame):
     // rendering callbacks this virtual-time harness runs only now and then, so these checks redraw.
-    const redrawTele=async done=>{const pages=fx.sessionPages.length;$('sessions-refresh').click();return until(()=>fx.sessionPages.length>=pages+2&&done());};
+    const redrawTele=async done=>{const pages=fx.sessionPages.length;if(frame.style.display==='none'){void fx.history.list();void fx.history.ocList();}else press($('sessions-refresh'));return until(()=>fx.sessionPages.length>=pages+2&&done());};
     frame.style.width='900px';
     await redrawTele(()=>!nested().classList.contains('tele-wrap')&&runsOf(nested()).every(r=>lines(r)===1));
     const wideTele=nested();
@@ -348,8 +349,8 @@
 
     check('an OpenCode row with sessions under it toggles them on tap, and every OpenCode row now carries its own 💬 chip',
       ocFree().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&!!ocFreeHelperRow()&&
-      ocFree().querySelector('.session-actions > .oc-glance-chip')?.getAttribute('aria-expanded')==='false'&&
-      ocHelperRow().querySelector('.session-actions > .oc-glance-chip')?.getAttribute('aria-expanded')==='false');
+      ocFree().querySelector('.session-actions .oc-glance-chip')?.getAttribute('aria-expanded')==='false'&&
+      ocHelperRow().querySelector('.session-actions .oc-glance-chip')?.getAttribute('aria-expanded')==='false');
     await click(ocFree().querySelector('.session-open'),()=>!ocFreeHelperRow());
     check('tapping the OpenCode worker row closes the helper under it without a glance read',
       ocFree().querySelector('.session-open').getAttribute('aria-expanded')==='false'&&fx.glanceReads.length===0&&!ocFree().querySelector('.oc-glance'));
@@ -372,7 +373,7 @@
       ocFree().querySelector('.oc-glance-chip').getAttribute('aria-expanded')==='false'&&!ocFree().classList.contains('glancing')&&!!ocFreeHelperRow());
     await click(ocHelperRow().querySelector('.session-open'),()=>ocHelperRow()?.querySelector('.glance-msg[data-role=assistant]'));
     check('an OpenCode leaf row also carries its 💬 chip, and a tap on the row still opens its glance',
-      ocHelperRow().querySelector('.session-actions > .oc-glance-chip')?.getAttribute('aria-expanded')==='true'&&
+      ocHelperRow().querySelector('.session-actions .oc-glance-chip')?.getAttribute('aria-expanded')==='true'&&
       ocHelperRow().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&fx.glanceReads.at(-1)==='ses_treehelp1');
     await click(ocHelperRow().querySelector('.session-open'),()=>!ocHelperRow().querySelector('.oc-glance'));
 
@@ -380,7 +381,7 @@
     // a row with nothing under it is still its own glance tap.
     const oldRow=()=>itemOf('An old transcript with no host record'),glanceReqs=fx.requests.length;
     check('a Claude leaf row carries its 💬 chip on the rail, and a tap on the row is still its glance',
-      !!oldRow().querySelector('.session-actions > .session-glance-chip')&&oldRow().querySelector('.session-open').getAttribute('role')==='button'&&
+      !!oldRow().querySelector('.session-actions .session-glance-chip')&&oldRow().querySelector('.session-open').getAttribute('role')==='button'&&
       oldRow().querySelector('.session-open').getAttribute('aria-expanded')==='false'&&!oldRow().querySelector('.claude-glance'));
     await click(oldRow().querySelector('.session-open'),()=>oldRow()?.querySelector('.claude-glance .glance-call'));
     const cg=oldRow().querySelector('.claude-glance');
@@ -400,8 +401,8 @@
     const cRail=conductorItem().querySelector(':scope > .session-actions'),cChip=cRail?.querySelector('.session-glance-chip'),cCopy=cRail?.querySelector('.session-copy');
     const cChipBox=cChip?.getBoundingClientRect(),cCopyBox=cCopy?.getBoundingClientRect();
     check('a Claude row with sessions under it carries ⧉ 💬 as one horizontal rail inside the row, closed',
-      !!cRail&&!!cChip&&!!cCopy&&cChip.getAttribute('aria-expanded')==='false'&&cChipBox.left>=cCopyBox.right-1&&Math.abs(cChipBox.top-cCopyBox.top)<2&&
-      cChipBox.bottom<=conductorItem().querySelector('.session-open').getBoundingClientRect().bottom+1&&
+      !!cRail&&!!cChip&&!!cCopy&&cChip.getAttribute('aria-expanded')==='false'&&cChip.closest('.sidebar-menu-panel')===cCopy.closest('.sidebar-menu-panel')&&
+      cRail.querySelector('.sidebar-menu-toggle').checkVisibility()&&
       conductorItem().querySelector('.session-open').getAttribute('aria-expanded')==='true');
     await click(cChip,()=>conductorItem()?.querySelector('.claude-glance .glance-call'));
     const runningCall=conductorItem().querySelector('.claude-glance .glance-call');
@@ -444,11 +445,11 @@
     await click($('glance-large').querySelector('.glance-large-close'),()=>!$('glance-large'));
     check('Close puts the sheet away and leaves the glance open under its row',!!conductorItem().querySelector('.claude-glance')&&!fx.history.state.glanceLarge);
     await click(conductorItem().querySelector('.claude-glance .glance-large-open'),()=>$('glance-large'));
-    await click(conductorItem().querySelector('.session-actions > .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
+    await click(conductorItem().querySelector('.session-actions .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
     check('closing the glance closes its sheet too',!$('glance-large')&&!fx.history.state.glanceLarge);
     fx.claudeGlanceText='Checking the tree first.';
     // Outdoor glare mode: this frame follows the phone page around it (opcGlare.apply); its glance turns bright and larger, and back.
-    await click(conductorItem().querySelector('.session-actions > .session-glance-chip'),()=>conductorItem()?.querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text'));
+    await click(conductorItem().querySelector('.session-actions .session-glance-chip'),()=>conductorItem()?.querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text'));
     const gText=()=>conductorItem().querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text'),normal=[glanceStyle(gText()).fontSize,glanceStyle(gText()).color];
     w.opcGlare.apply(true);await sleep(30);
     check('in glare mode the frame\'s glance is bright and larger ('+normal.join(' ')+' → '+glanceStyle(gText()).fontSize+' '+glanceStyle(gText()).color+'), with no storage of its own',
@@ -456,11 +457,11 @@
       !fx.storage.some(([,key])=>/glare/.test(key)));
     w.opcGlare.apply(false);await sleep(30);
     check('and back to the normal glance',!d.documentElement.dataset.glare&&glanceStyle(gText()).fontSize==='10.5px'&&glanceStyle(gText()).color==='rgb(184, 191, 203)');
-    await click(conductorItem().querySelector('.session-actions > .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
+    await click(conductorItem().querySelector('.session-actions .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
     fx.claudeCall=null;
     const before=fx.requests.length;
     check('a Claude row still offers its copy control',itemOf('Manager with native subagents').querySelector('.session-copy').getAttribute('aria-label')==='Copy session UUID');
-    itemOf('Manager with native subagents').querySelector('.session-copy').click();await sleep(10);
+    press(itemOf('Manager with native subagents').querySelector('.session-copy'));await sleep(10);
     check('the copy control copies the UUID through the inert clipboard and makes no other request',
       fx.clipboardWrites.length===1&&fx.clipboardWrites[0]===fx.rows.manager.uuid&&fx.requests.length===before);
 
@@ -487,6 +488,11 @@
       [...d.querySelectorAll('#sessions-list .sidebar-child')].every(n=>!n.onclick&&!n.onkeydown)&&
       !itemOf('Manager with native subagents').querySelector('.children-foot')&&
       itemOf('Manager with native subagents').querySelector('.session-toggle').getAttribute('aria-expanded')==='true');
+    const nativeRow=kidsOf('Read the archive folder'),nativeCopy=nativeRow.querySelector('.session-copy'),copiedBefore=fx.clipboardWrites.length,nativeReads=fx.requests.length;
+    press(nativeCopy);await sleep(10);
+    check('native child ⋯ Copy uses its original handler without selecting or folding its parent',
+      fx.clipboardWrites.length===copiedBefore+1&&!!fx.clipboardWrites.at(-1)&&fx.requests.length===nativeReads&&
+      !!kidsOf('Read the archive folder')&&itemOf('Manager with native subagents').querySelector('.session-toggle').getAttribute('aria-expanded')==='true');
 
     await click(itemOf('waits on its Conductor').querySelector('.session-toggle'),()=>!!kidsOf('Counting the waiting tasks'));
     check('a native subagent the host reports running is marked active under its helper, still view-only',
@@ -540,11 +546,11 @@
     await click(fold(),()=>!itemOf('quiet leaf under the quiet branch'));
     check('◉ keeps every busy/waiting row and hides only the quiet branch; it stays ◉, with ⊟ and the program-only ⊞ beside it',
       !itemOf('quiet leaf under the quiet branch')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet branch that folds away')&&fold().textContent==='◉'&&
-      shut()?.textContent==='⊟'&&fold().nextElementSibling===shut()&&shut().nextElementSibling?.classList.contains('program-expand')&&shut().nextElementSibling.textContent==='⊞');
+      shut()?.textContent==='⊟'&&!!shut().closest('.sidebar-menu-panel')&&shut().nextElementSibling?.classList.contains('program-expand')&&shut().nextElementSibling.textContent==='⊞');
     {
       const auto=shut().nextElementSibling.nextElementSibling,ar=auto?.getBoundingClientRect(),hr=head().getBoundingClientRect();
       check('the phone heading shares the auto toggle right of ⊞: a button, off by default, inside the heading · '+JSON.stringify(ar&&[ar.left,ar.right,hr.right]),
-        auto?.classList.contains('program-auto')&&auto.textContent==='auto'&&auto.getAttribute('role')==='button'&&auto.getAttribute('aria-pressed')==='false'&&ar.right<=hr.right+0.5&&ar.width>0);
+        auto?.classList.contains('program-auto')&&auto.textContent==='auto'&&auto.getAttribute('role')==='menuitem'&&auto.getAttribute('aria-pressed')==='false'&&!!auto.closest('.sidebar-menu-panel'));
     }
     await click(shut(),()=>head().getAttribute('aria-expanded')==='false');
     await click(head(),()=>!!itemOf('-001'));
@@ -636,11 +642,11 @@
       layout.height>=w.innerHeight-65&&aside.height>=layout.height-2&&scroll.clientHeight>w.innerHeight*.8&&scroll.scrollHeight>=scroll.clientHeight&&
       d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&w.getComputedStyle($('sessions-role')).fontSize==='16px'&&
       parseFloat(w.getComputedStyle($('sessions-role')).minHeight)>=40&&parseFloat(w.getComputedStyle($('sessions-cycle')).minHeight)>=40&&
-      $('sessions-cycle').getBoundingClientRect().right<=$('sessions-refresh').getBoundingClientRect().left+1&&
+      $('sessions-cycle').getBoundingClientRect().right<=d.querySelector('.global-menu .sidebar-menu-toggle').getBoundingClientRect().left+1&&
       w.getComputedStyle(itemOf('a nested worker').querySelector('.session-name')).whiteSpace==='normal'&&
       w.getComputedStyle(itemOf('a nested worker').querySelector('.name-text')).whiteSpace==='normal');
 
-    const nameText=itemOf('a nested worker').querySelector('.name-text'),nameBox=nameText.getBoundingClientRect(),copyBox=itemOf('a nested worker').querySelector('.session-copy').getBoundingClientRect();
+    const nameText=itemOf('a nested worker').querySelector('.name-text'),nameBox=nameText.getBoundingClientRect(),copyBox=itemOf('a nested worker').querySelector('.sidebar-menu-toggle').getBoundingClientRect();
     check('the long nested name wraps to more than one line, and the touch copy control stays clear of it, on a 390px phone',
       nameBox.height>=28&&nameBox.right<=copyBox.left+1&&copyBox.width>0&&copyBox.height>0&&
       w.getComputedStyle(itemOf('a nested worker').querySelector('.session-copy')).opacity==='1');
@@ -658,7 +664,7 @@
     const sets=fx.storage.filter(([op])=>op==='set').map(([,key])=>key);
     check('the phone wrote only its three display preferences and never a PC or phone-Manager key',
       sets.length>0&&sets.every(key=>key==='pane_lineage_open'||key==='pane_sidebar_sections'||key==='pane_sidebar_pinned_open')&&
-      !fx.storage.some(([,key])=>/pane_m_v1|refine_|pane_draft|pane_target|pane_journal/.test(key))&&fx.clipboardWrites.length===1);
+      !fx.storage.some(([,key])=>/pane_m_v1|refine_|pane_draft|pane_target|pane_journal/.test(key))&&fx.clipboardWrites.length===2);
 
     // The key to the telemetry: inside the collapsed "list info" block, plain words, laid out for a 390 px phone.
     const info=d.querySelector('#sessions-scroll > details.mini-more'),key=$('telemetry-key');
@@ -682,7 +688,7 @@
     frame.style.height='460px';await sleep(60);
     const scroller=$('sessions-scroll'),reading=()=>itemOf('Manager with native subagents').querySelector('.session-open');
     const at=()=>reading().getBoundingClientRect().top-scroller.getBoundingClientRect().top;
-    const redraw=async done=>{const pages=fx.sessionPages.length;$('sessions-refresh').click();return until(()=>fx.sessionPages.length>=pages+2&&done());};
+    const redraw=async done=>{const pages=fx.sessionPages.length;press($('sessions-refresh'));return until(()=>fx.sessionPages.length>=pages+2&&done());};
     check('the list does not lean on the browser\'s scroll anchoring (WebKit has none): its own anchoring is the only one',
       w.getComputedStyle(scroller).overflowAnchor==='none');
     // Inside a program, the preceding row can be partly hidden by its sticky header. Holding that
@@ -764,7 +770,7 @@
     // A glance open above the row being read re-reads on its own (its refresh, pollGlances, run here at once instead of
     // after GLANCE_POLL_MS) and grows: that row stays put.
     const runningConductor=()=>[...groupOf('Running now').querySelectorAll('.session-item')].find(n=>n.querySelector('.role-word')?.textContent==='Conductor:');
-    runningConductor().querySelector('.session-actions > .session-glance-chip').click();
+    press(runningConductor().querySelector('.session-actions .session-glance-chip'));
     await until(()=>!!runningConductor()?.querySelector('.claude-glance .glance-msg'));
     scroller.scrollTop+=at()-y0;await sleep(60);
     const yG=at(),readsG=fx.claudeGlanceReads.length;
@@ -776,7 +782,7 @@
       !!runningConductor()?.querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text')?.textContent.startsWith('A longer latest'));
     check('the open glance re-reads by itself (one read) and grows above the row being read; that row stays where it was ('+Math.round((at()-yG)*100)/100+' px)',
       grew&&Math.abs(at()-yG)<1.5);
-    runningConductor().querySelector('.session-actions > .session-glance-chip').click();await until(()=>!runningConductor()?.querySelector('.claude-glance'));
+    press(runningConductor().querySelector('.session-actions .session-glance-chip'));await until(()=>!runningConductor()?.querySelector('.claude-glance'));
     fx.claudeGlanceText='Checking the tree first.';scroller.scrollTop+=at()-y0;await sleep(60);
     // WebKit (Chrome on iOS) keeps whole-pixel scroll positions and drops the fraction of any it is given, so each
     // correction landed up to a pixel low and the next started from there: a creep. Emulated on the list's scroller here
@@ -795,7 +801,7 @@
     const list=$('sessions-list'),firstGroup=list.firstElementChild;
     scroller.dispatchEvent(new w.Event('touchstart',{bubbles:true}));
     newConductor.liveState={primary_turn_open:true};fx.delay=20;
-    const pagesTouch=fx.sessionPages.length;$('sessions-refresh').click();
+    const pagesTouch=fx.sessionPages.length;press($('sessions-refresh'));
     await until(()=>fx.sessionPages.length>=pagesTouch+2);await sleep(120);fx.delay=0;
     check('while a finger is on the list, a refresh does not rebuild the rows under it',list.firstElementChild===firstGroup&&
       !groupOf('Running now').textContent.includes('A program that starts while Dan reads'));
@@ -819,7 +825,7 @@
       const row=seat2(n,{role:'conductor',displayRole:'conductor',title,liveState:{primary_turn_open:true},
         lineage:{program:'TREE0'+n,kind:'conductor',conductorN:1,quickProgram:true,managerSession:'198',entryAction:'start',title}});
       scroller.dispatchEvent(new w.Event('touchstart',{bubbles:true}));
-      fx.extra.push(row);fx.delay=20;const pages=fx.sessionPages.length;$('sessions-refresh').click();
+      fx.extra.push(row);fx.delay=20;const pages=fx.sessionPages.length;press($('sessions-refresh'));
       await until(()=>fx.sessionPages.length>=pages+2);await sleep(120);fx.delay=0;
     };
     const runningHas=text=>groupOf('Running now').textContent.includes(text);
@@ -841,7 +847,7 @@
     const lateTitle='[ap:TREE07]-001 · ⚡ A program listed on the first page of a walk that fails later';
     fx.extra.push(seat2(7,{role:'conductor',displayRole:'conductor',title:lateTitle,liveState:{primary_turn_open:true},
       lineage:{program:'TREE07',kind:'conductor',conductorN:1,quickProgram:true,managerSession:'198',entryAction:'start',title:lateTitle}}));
-    fx.laterPageFails=true;const pagesLate=fx.sessionPages.length;$('sessions-refresh').click();
+    fx.laterPageFails=true;const pagesLate=fx.sessionPages.length;press($('sessions-refresh'));
     await until(()=>fx.sessionPages.length>=pagesLate+2);await sleep(200);
     check('a refresh whose later page fails still shows the new session its first page listed',
       runningHas('first page of a walk that fails later')&&/List unavailable/.test($('sessions-status').textContent));
@@ -856,7 +862,7 @@
     const resumedSeat=seat2(42,{displayRole:'quick-worker',socket:'[ap:SOCKOC]',createdAt:1301,title:'[ap:TREE01]-002 ▸ ⚡ quick worker · the same socket, resumed',
       lineage:{program:'TREE01',kind:'seat',quick:true,conductorN:2,parentSeat:resumed.executionId,title:'[ap:TREE01]-002 ▸ ⚡ quick worker · the same socket, resumed'}});
     fx.extra.push(resumed,resumedSeat);
-    $('sessions-refresh').click();
+    press($('sessions-refresh'));
     await until(()=>w.opcSidebar.position('[ap:SOCKOC]')?.total===2&&w.opcSidebar.position('[ap:SOCKFW]'));
     const two=w.opcSidebar.position('[ap:SOCKOC]','ses_treehelp1'),chain=c=>c.chain.map(l=>l.role+' '+(l.handle||'—')).join(' → ');
     check('two sessions on one socket: two cards, the tapped one first and active, each its branch from its Conductor ['+two.cards.map(chain).join(' | ')+']',
@@ -961,7 +967,7 @@
     check('Favorite programs: at home a starred program ignores the live-first boost while an unstarred live program keeps it ['+favPhoneHomeOrder+']',
       favPhoneHomeOrder==='Favorite live unstarred|Favorite running full|Favorite full newer|Favorite full older live');
     const favPhonePosts=fx.pinPosts.length;
-    [...favGroup().querySelectorAll(':scope > .program')].find(p=>favNameOf(p)==='Favorite full newer').querySelector('.session-star').click();
+    press([...favGroup().querySelectorAll(':scope > .program')].find(p=>favNameOf(p)==='Favorite full newer').querySelector('.session-star'));
     check('Favorite programs: unstarring posts program:CORE through the phone\'s pin transport and sends the program home',
       await until(()=>fx.pinPosts.length===favPhonePosts+1)&&
       fx.pinPosts.at(-1).key==='program:FAVF01'&&fx.pinPosts.at(-1).pinned===false&&!Object.hasOwn(fx.pins,'program:FAVF01')&&
@@ -1007,7 +1013,7 @@
     const loadControlsBefore=loadControls(),loadPostsBefore=fx.pinPosts.length,loadReadsBefore=fx.requests.length;
     const loadStep=async(hostLoad,expectShown,expectText)=>{
       await until(()=>fx.history.state.inventoryBusy===false);
-      fx.hostLoad=hostLoad;const pages=fx.sessionPages.length;$('sessions-refresh').click();
+      fx.hostLoad=hostLoad;const pages=fx.sessionPages.length;press($('sessions-refresh'));
       return until(()=>fx.sessionPages.length>=pages+2&&fx.history.state.inventoryBusy===false&&loadShown()===expectShown&&loadText()===expectText);
     };
     check('host load (phone 390 px): the page carries exactly one static caption line inside .side-top, and no dialog is involved',
@@ -1031,7 +1037,7 @@
     const loadOkFetch=w.fetch;
     w.fetch=async(url,opts)=>String(url).startsWith('/api/claude/sessions')&&!/[?&]role=Manager\b/.test(String(url))&&!/[?&]live=1\b/.test(String(url))
       ?new Response('{}',{status:503}):loadOkFetch(url,opts);
-    $('sessions-refresh').click();
+    press($('sessions-refresh'));
     check('host load (phone): a failed inventory read clears the caption instead of leaving a stale one',
       await until(()=>fx.history.state.inventoryBusy===false&&loadCleared()&&/List unavailable/.test($('sessions-status').textContent)));
     w.fetch=loadOkFetch;

@@ -69,7 +69,7 @@
         'window.api=opcClaudeHistory.create(document);api.state.inventory=fixture.rows;api.state.inventoryAt=Date.now();api.state.oc={rows:[],status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'</script>').join('')+'</body>');
     await ready;await sleep(30);
     const w=frame.contentWindow,d=frame.contentDocument,api=w.api,style=n=>w.getComputedStyle(n);
-    const press=node=>{if(!node)throw Error('missing press target');if(phone){node.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
+    const press=node=>{if(!node)throw Error('missing press target');const panel=node.closest('.sidebar-menu-panel');if(panel?.hidden)panel.parentElement.querySelector('.sidebar-menu-toggle').click();check('action is visibly reachable',node.checkVisibility());if(phone){node.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
       check('a touch press never acts before lift',node.isConnected);node.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));
       for(let n=node;n;n=n.parentElement)n.dispatchEvent(new w.PointerEvent('pointerleave',{bubbles:false,pointerType:'touch'}));}
       check('the tap target stays mounted through lift',node.isConnected);node.click();};
@@ -80,7 +80,7 @@
     const star=core=>head(core).querySelector('.session-star');
     check('all four server groups colour stars, running stays ordinary gold',style(star('CARD01')).color==='rgb(255, 141, 141)'&&style(star('CARD04')).color==='rgb(232, 189, 88)'&&style(star('CARD05')).color==='rgb(123, 219, 161)'&&star('CARD25').dataset.cardGroup==='unjudged');
     check('📇 exists only with a local card',!!head('CARD01').querySelector('.program-card-open')&&!head('CARD25').querySelector('.program-card-open'));
-    check('existing ◉ ⊟ auto ★ keep their order, then 📇',head('CARD01').querySelector('.program-fold').nextElementSibling.matches('.program-collapse')&&head('CARD01').querySelector('.program-auto').nextElementSibling.matches('.session-star')&&star('CARD01').nextElementSibling.matches('.program-card-open'));
+    check('◉ stays exposed; star and card are original program menu actions',head('CARD01').querySelector('.program-fold').checkVisibility()&&star('CARD01').closest('.sidebar-menu-panel')===head('CARD01').querySelector('.program-card-open').closest('.sidebar-menu-panel'));
     if(!phone)check('desktop program name stays on one line',style(head('CARD01').querySelector('.name-text')).whiteSpace==='nowrap');
     if(stop('sidebar'))return;
     fx.holdFresh=true;

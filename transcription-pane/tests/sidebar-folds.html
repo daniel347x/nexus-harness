@@ -54,12 +54,13 @@
     const ribbons=()=>[...program().querySelectorAll('.conductor-fold')].map(n=>n.textContent);
     const visible=()=>[...program().querySelectorAll('.session-item .name-text')].map(n=>n.textContent);
     const mark=text=>rowOf(text)?.querySelector('.session-name > .session-kids')?.textContent;
+    const press=node=>{const panel=node.closest('.sidebar-menu-panel');if(panel?.hidden)panel.parentElement.querySelector('.sidebar-menu-toggle').click();check('original menu action is visible',node.checkVisibility());node.click();};
 
     check('the swarm program is active and drawn in Running now, open',!!program()&&program().classList.contains('active-program')&&head().getAttribute('aria-expanded')==='true');
     // ◉ and ⊟ keep their meanings; expand-everything is scoped to programs/sessions, never global.
     check('the heading has ◉ (show what is running) and ⊟ (collapse everything) side by side, both buttons, ◉ in activity yellow',
-      fold()?.textContent==='◉'&&shut()?.textContent==='⊟'&&fold().nextElementSibling===shut()&&fold().getAttribute('role')==='button'&&shut().getAttribute('role')==='button'&&
-      style(fold()).cursor==='pointer'&&style(shut()).cursor==='pointer'&&style(fold()).color==='rgb(233, 196, 121)'&&shut().getBoundingClientRect().left>fold().getBoundingClientRect().right-1);
+      fold()?.textContent==='◉'&&shut()?.textContent==='⊟'&&fold().checkVisibility()&&fold().getAttribute('role')==='button'&&shut().getAttribute('role')==='menuitem'&&
+      style(fold()).cursor==='pointer'&&style(shut()).cursor==='pointer'&&style(fold()).color==='rgb(233, 196, 121)'&&!!shut().closest('.sidebar-menu-panel'));
     check('⊞ expands just this program; no global expand-everything control',!d.querySelector('#sessions-expand')&&head().querySelector('.program-expand')?.textContent==='⊞');
     // Item 4: the quiet Conductors fold into one bright, obviously clickable bar.
     const bar=()=>program().querySelector('.conductor-fold'),bs=style(bar());
@@ -112,7 +113,7 @@
       JSON.stringify(ribbons())==='["▸ Conductors -001 – -025","▸ Conductors -026 – -029"]'&&!visible().some(t=>t.includes('sweep'))&&!visible().some(t=>t.includes('recon card 5'))&&
       JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers'])&&
       rowOf('recon card 3').querySelector('.session-open').getAttribute('aria-expanded')==='false');
-    shut().click();await sleep(10);
+    press(shut());await sleep(10);
     check('⊟ closes the program',head().getAttribute('aria-expanded')==='false'&&!program().querySelector('.session-item'));
     head().click();await sleep(10);
     check('opened again, only its first level shows: the bar and the newest Conductor, closed · '+JSON.stringify(visible()),
@@ -125,10 +126,9 @@
     const auto=()=>head().querySelector('.program-auto'),as=()=>style(auto()),fresh=async()=>{api.state.oc.observedAt=Date.now();api.inventory();await sleep(10);};
     const open=text=>rowOf(text)?.querySelector('.session-open').getAttribute('aria-expanded'),wbar=i=>rowOf('-030').closest('.tree-node').querySelectorAll(':scope > .tree-children > .quiet-fold')[i];
     check('auto sits right of ⊞ inside the heading: a button, off by default, dim · '+JSON.stringify([auto()?.textContent,as().color,as().opacity]),
-      auto()?.textContent==='auto'&&shut().nextElementSibling?.classList.contains('program-expand')&&shut().nextElementSibling.nextElementSibling===auto()&&auto().getAttribute('role')==='button'&&auto().getAttribute('aria-pressed')==='false'&&as().cursor==='pointer'&&
-      parseFloat(as().opacity)<1&&auto().getBoundingClientRect().left>=shut().getBoundingClientRect().right-1&&auto().getBoundingClientRect().right<=head().getBoundingClientRect().right);
+      auto()?.textContent==='auto'&&shut().nextElementSibling?.classList.contains('program-expand')&&shut().nextElementSibling.nextElementSibling===auto()&&auto().getAttribute('role')==='menuitem'&&auto().getAttribute('aria-pressed')==='false'&&as().cursor==='pointer'&&parseFloat(as().opacity)===1);
     rows.conductors[29].liveState={primary_turn_open:true}; // the newest Conductor is busy itself from here on
-    auto().click();await sleep(10);
+    press(auto());await sleep(10);
     check('auto on: lit (activity yellow in an outlined pill) and at once folded to what is running, as ◉ · '+JSON.stringify([as().color,as().borderTopColor,level()]),
       auto().getAttribute('aria-pressed')==='true'&&as().color==='rgb(233, 196, 121)'&&as().borderTopColor!=='rgba(0, 0, 0, 0)'&&parseFloat(as().opacity)===1&&
       JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers']));
@@ -147,42 +147,41 @@
     rows.workers[4].busy=true;await fresh();
     check('new busy work opens the path to it: the Conductor opens on recon card 5 · '+JSON.stringify(level()),
       open('-030')==='true'&&JSON.stringify(level())===JSON.stringify(['▸ 4 inactive quick workers','recon card 5','▸ 5 inactive quick workers']));
-    auto().click();await sleep(10);rows.workers[4].busy=false;await fresh();
+    press(auto());await sleep(10);rows.workers[4].busy=false;await fresh();
     check('auto off: unlit, and a row whose work goes quiet stays as it is · '+JSON.stringify([auto().getAttribute('aria-pressed'),open('-030')]),
-      auto().getAttribute('aria-pressed')==='false'&&open('-030')==='true'&&parseFloat(as().opacity)<1);
+      auto().getAttribute('aria-pressed')==='false'&&open('-030')==='true'&&parseFloat(as().opacity)===1);
     // The 💬 glance opens under its row at that same edge as the lines above it (its name line stays where it was).
     const chip=()=>rowOf('-030').querySelector('.session-glance-chip'),glance=()=>rowOf('-030').querySelector(':scope > .claude-glance'),nameBefore=textLeft(rowOf('-030'));
-    chip().click();await sleep(30);
+    press(chip());await sleep(30);
     check('entry indent: the 💬 glance opens --row-cont-indent right of the name line, at the edge of the lines above it · '+JSON.stringify([glance()&&left(glance()),line2(rowOf('-030')),textLeft(rowOf('-030'))]),
       !!glance()&&near(left(glance()),line2(rowOf('-030')))&&near(left(glance())-textLeft(rowOf('-030')),cont)&&near(textLeft(rowOf('-030')),nameBefore));
-    chip().click();await sleep(10);
+    press(chip());await sleep(10);
     // Explicit expansion is scoped to this program or one row, reaches every nested bar, and leaves the old actions separate.
-    const expand=()=>head().querySelector('.program-expand'),rowFold=text=>rowOf(text)?.querySelector('.session-actions > .session-fold'),rowAll=text=>rowOf(text)?.querySelector('.session-actions > .session-expand');
-    expand().click();await sleep(10);
+    const expand=()=>head().querySelector('.program-expand'),rowFold=text=>rowOf(text)?.querySelector('.session-actions .session-fold'),rowAll=text=>rowOf(text)?.querySelector('.session-actions .session-expand');
+    press(expand());await sleep(10);
     check('program ⊞ shows every one of the 46 sessions, including older workers and quiet helpers, with all bars open · '+JSON.stringify([visible().length,ribbons()]),
       visible().length===46&&[...program().querySelectorAll('.conductor-fold,.quiet-fold')].every(n=>n.getAttribute('aria-expanded')==='true')&&
       !!rowOf('sweep 1')&&!!rowOf('recon card 13'));
     check('Claude and OpenCode parents have ◉/⊞ at the right after the old action icons; leaves have neither',
       rowFold('-030')?.textContent==='◉'&&rowAll('-030')?.textContent==='⊞'&&rowFold('recon card 5')?.textContent==='◉'&&rowAll('recon card 5')?.textContent==='⊞'&&
-      !rowFold('recon card 4')&&!rowAll('sweep 1')&&rowFold('-030').getAttribute('role')==='button'&&rowAll('-030').tabIndex===0);
+      !rowFold('recon card 4')&&!rowAll('sweep 1')&&rowFold('-030').getAttribute('role')==='menuitem'&&rowAll('-030').tabIndex===0);
     const actionRows=[rowOf('-030'),rowOf('recon card 5')];
     check('the compact action rails fit beside the yellow count, readable and non-overlapping · '+JSON.stringify(actionRows.map(r=>{
       const a=r.querySelector('.session-actions'),k=r.querySelector('.session-kids');return [style(a.firstElementChild).fontSize,a.getBoundingClientRect().width,k.getBoundingClientRect().right,a.getBoundingClientRect().left];})),
       actionRows.every(r=>{const a=r.querySelector('.session-actions'),icons=[...a.children],rect=a.getBoundingClientRect(),mark=r.querySelector('.session-kids').getBoundingClientRect();
-        return parseFloat(style(icons[0]).fontSize)===14&&mark.right<=rect.left+1&&rect.right<=r.getBoundingClientRect().right+1&&icons.every(n=>n.getBoundingClientRect().width===22)&&
-          icons.find(n=>n.classList.contains('session-expand')).getBoundingClientRect().left>=icons.find(n=>n.classList.contains('session-fold')).getBoundingClientRect().right-1;}));
-    rowFold('-030').click();await sleep(10);
+        return mark.right<=rect.left+1&&rect.right<=r.getBoundingClientRect().right+1&&!!a.querySelector('.sidebar-menu-toggle')&&!!a.querySelector('.sidebar-menu-panel .session-expand');}));
+    press(rowFold('-030'));await sleep(10);
     check('session ◉ first collapses everything below its own row, leaving the older Conductor subtree and row in place',
       open('-030')==='false'&&!rowOf('recon card 5')&&!!rowOf('recon card 13')&&/^Show what is running beneath/.test(rowFold('-030').title));
-    rowFold('-030').click();await sleep(10);
+    press(rowFold('-030'));await sleep(10);
     check('session ◉ with nothing busy beneath it leaves it collapsed (its own busy row does not open quiet children)',open('-030')==='false'&&!rowOf('recon card 7'));
-    rows.workers[6].busy=true;await fresh();rowFold('-030').click();await sleep(10);
+    rows.workers[6].busy=true;await fresh();press(rowFold('-030'));await sleep(10);
     check('session ◉ then opens only the minimal path to busy work and changes its next-action tooltip',
       open('-030')==='true'&&!!rowOf('recon card 7')&&!rowOf('recon card 5')&&/^Collapse everything beneath/.test(rowFold('-030').title));
     rowAll('-030').dispatchEvent(new w.KeyboardEvent('keydown',{key:' ',bubbles:true,cancelable:true}));await sleep(10);
     check('keyboard session ⊞ opens every descendant and quiet bar without a conversation or parent fold',
       !!rowOf('sweep 1')&&!!rowOf('sweep 2')&&!!rowOf('recon card 13')&&open('-030')==='true'&&api.state.session===null);
-    rowFold('recon card 5').click();await sleep(10);rowAll('recon card 5').click();await sleep(10);
+    press(rowFold('recon card 5'));await sleep(10);press(rowAll('recon card 5'));await sleep(10);
     check('OpenCode row ◉ and ⊞ close and restore its quiet helpers without losing copy, glance or conversation controls',
       !!rowOf('sweep 1')&&!!rowOf('sweep 2')&&!!rowOf('recon card 5').querySelector('.session-copy')&&!!rowOf('recon card 5').querySelector('.oc-glance-chip')&&
       !!rowOf('recon card 5').querySelector('.session-conversation')&&api.state.session===null);

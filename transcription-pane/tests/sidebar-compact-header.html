@@ -45,11 +45,38 @@
       return {w,d,api,el:id=>d.getElementById(id),visible:node=>!!node?.checkVisibility()};
     };
     localStorage.removeItem(key);
+    const menuPress=node=>{const panel=node.closest('.sidebar-menu-panel');if(panel?.hidden)panel.parentElement.querySelector('.sidebar-menu-toggle').click();check('menu action is visible before activation',node.checkVisibility());node.click();};
+    const exerciseMenus=async(f,mobile)=>{
+      const {w,d,api,el}=f,label=mobile?'phone menus':'desktop menus',head=()=>d.querySelector('.program-head[data-anchor="p:PINNED"]');
+      const trigger=head().querySelector('.sidebar-menu-toggle'),panel=trigger.parentElement.querySelector('.sidebar-menu-panel'),original=[...panel.children],folds=JSON.stringify([...api.state.lineageOpen]);
+      const open=()=>trigger.click(),key=k=>d.activeElement.dispatchEvent(new w.KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}));
+      open();
+      check(label+': right-side trigger opens original controls in a body portal without folding',panel.parentElement===d.body&&trigger.getAttribute('aria-expanded')==='true'&&JSON.stringify([...api.state.lineageOpen])===folds&&original.every((n,i)=>panel.children[i]===n)&&trigger.getBoundingClientRect().left>head().getBoundingClientRect().left+head().getBoundingClientRect().width/2);
+      const r=panel.getBoundingClientRect();check(label+': viewport contains menu and visible labelled items',r.left>=0&&r.top>=0&&r.right<=w.innerWidth&&r.bottom<=w.innerHeight&&original.every(n=>n.checkVisibility()&&!!n.dataset.menuLabel));
+      if(mobile)check(label+': every menu target is at least 44px',original.every(n=>n.getBoundingClientRect().height>=44));
+      await sleep(10);api.inventory();await sleep(20);check(label+': redraw holds the original trigger and menu items',trigger.isConnected&&head().contains(trigger)&&original.every((n,i)=>panel.children[i]===n));
+      d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));check(label+': Escape closes and restores controls',panel.hidden&&original.every(n=>trigger.parentElement.contains(n)));
+      trigger.focus();key('ArrowDown');check(label+': ArrowDown opens and focuses first item',d.activeElement===original[0]);key('End');check(label+': End focuses last item',d.activeElement===original.at(-1));key('Home');key('ArrowDown');check(label+': arrows navigate original items',d.activeElement===original[1]);
+      d.body.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true}));check(label+': outside closes without changing folds',panel.hidden&&JSON.stringify([...api.state.lineageOpen])===folds);
+      const heading=head().querySelector('.program-heading-toggle'),before=head().getAttribute('aria-expanded');menuPress(heading);await sleep(20);
+      check(label+': one-line choice closes, persists and leaves fold untouched',panel.hidden&&head().classList.contains('heading-compact')&&head().getAttribute('aria-expanded')===before&&JSON.parse(w.localStorage.getItem('pane_lineage_open')).some(([k,v])=>k==='heading:p:PINNED'&&v));
+      menuPress(head().querySelector('.program-heading-toggle'));await sleep(10);
+      // Place the trigger near the viewport bottom, then check the portal fits rather than clipping with the scroller.
+      head().style.setProperty('position','fixed');head().style.setProperty('top',(w.innerHeight-35)+'px');head().style.setProperty('width','90%');
+      head().querySelector('.sidebar-menu-toggle').click();const bottom=d.querySelector('body > .sidebar-menu-panel').getBoundingClientRect();check(label+': bottom-row menu stays in viewport',bottom.top>=0&&bottom.bottom<=w.innerHeight);d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));head().removeAttribute('style');
+      const manager=el('sessions-pinned').querySelector('.session-item'),managerToggle=manager.querySelector('.sidebar-menu-toggle'),managerPanel=managerToggle.parentElement.querySelector('.sidebar-menu-panel'),rowFold=manager.querySelector('.session-open').getAttribute('aria-expanded'),selected=api.state.session;
+      managerToggle.click();const sticky=managerPanel.getBoundingClientRect();
+      check(label+': sticky Manager menu fits and preserves row/conversation state',sticky.left>=0&&sticky.top>=0&&sticky.right<=w.innerWidth&&sticky.bottom<=w.innerHeight&&manager.querySelector('.session-open').getAttribute('aria-expanded')===rowFold&&api.state.session===selected);
+      if(mobile)check(label+': sticky row menu targets are thumb-sized',[...managerPanel.children].every(n=>n.getBoundingClientRect().height>=44));
+      check(label+': session menu has copy and glance, never auto',!!managerPanel.querySelector('.session-copy')&&!!managerPanel.querySelector('.session-glance-chip')&&!managerPanel.querySelector('.program-auto'));
+      d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    };
     for(const embedded of [false,true]) {
       const label=embedded?'embedded':'standalone';let f=await mount({embedded});const {w,d,api,el,visible}=f;
       const toggle=el('sessions-compact-header'),show=el('sessions-role'),top=show.closest('.side-top'),scroller=el('sessions-scroll');
-      check(label+': one native icon toggle immediately after Show, then the unchanged collapse and refresh',
-        show.nextElementSibling===toggle&&toggle.nextElementSibling===el('sessions-collapse')&&el('sessions-collapse').nextElementSibling===el('sessions-refresh')&&
+      if(!embedded)await exerciseMenus(f,false);
+      check(label+': native maximize stays after Show; Refresh is in the global menu',
+        show.nextElementSibling===toggle&&toggle.nextElementSibling===el('sessions-collapse')&&el('sessions-refresh').closest('.global-menu')&&
         toggle.classList.contains('icon')&&toggle.getAttribute('aria-pressed')==='false'&&toggle.type==='button'&&!!toggle.getAttribute('aria-label'));
       // Simulate the editor opening its own form, retaining both drafts and its own hidden attributes.
       for(const id of ['claude-new-manager-row','claude-new-manager-form'])el(id).hidden=false;
@@ -65,7 +92,7 @@
       toggle.click();await sleep(20);
       check(label+': ON hides exactly the header extras, without changing hidden attributes',hiddenIds.every(id=>!visible(el(id)))&&hiddenIds.every((id,i)=>el(id).hidden===hiddenAttrs[i]));
       check(label+': ON leaves only Show above the family, and the list gets the freed vertical space',
-        [...top.children].filter(visible).length===2&&visible(show)&&visible(toggle)&&visible(el('sessions-collapse'))&&visible(el('sessions-refresh'))&&
+        [...top.children].filter(visible).length===2&&visible(show)&&visible(toggle)&&visible(el('sessions-collapse'))&&visible(d.querySelector('.global-menu .sidebar-menu-toggle'))&&!visible(el('sessions-refresh'))&&
         [...top.children].filter(visible)[0]===show.parentElement&&visible(family)&&visible(list)&&scroller.clientHeight>oldHeight+50);
       check(label+': toggling does not redraw a section, a family row or a fold',sections.every((s,i)=>list.children[i]===s)&&familyNodes.every((s,i)=>family.children[i]===s)&&JSON.stringify([...api.state.lineageOpen])===folds);
       check(label+': ON is pressed and labelled with its restore action',toggle.getAttribute('aria-pressed')==='true'&&toggle.title!==oldTitle&&/Restore the full Programs header/.test(toggle.title)&&localStorage.getItem(key)==='true');
@@ -84,7 +111,7 @@
       check(label+': existing collapse closes program trees while the header stays compact',list.querySelector('.program-head[data-anchor="p:PINNED"]').getAttribute('aria-expanded')==='false'&&toggle.getAttribute('aria-pressed')==='true');
       el('sessions-collapse').click();await sleep(10);
       check(label+': the second collapse click still shows the minimal running tree',list.querySelector('.program-head[data-anchor="p:RUNN01"]').getAttribute('aria-expanded')==='true');
-      const reads=fixture.requests.filter(([p])=>p==='/api/claude/sessions').length;el('sessions-refresh').click();await sleep(50);
+      const reads=fixture.requests.filter(([p])=>p==='/api/claude/sessions').length;menuPress(el('sessions-refresh'));await sleep(50);
       check(label+': refresh still reads the list without changing compact mode',fixture.requests.filter(([p])=>p==='/api/claude/sessions').length>reads&&toggle.getAttribute('aria-pressed')==='true');
       const foldsBeforeOff=JSON.stringify([...api.state.lineageOpen]);toggle.click();await sleep(20);
       check(label+': OFF restores open forms, draft nodes, choices and disclosure states untouched',hiddenIds.every(id=>visible(el(id)))&&
@@ -98,6 +125,7 @@
       check(label+': OFF is also remembered after reload',f.el('sessions-compact-header').getAttribute('aria-pressed')==='false'&&f.visible(f.el('quota-bar'))&&f.visible(f.el('sessions-info')));
     }
     localStorage.setItem(key,'true');let f=await mount({mobile:true});
+    await exerciseMenus(f,true);
     check('phone: maximize button starts normal even with desktop compact preference ON',!!f.el('sessions-compact-header')&&!f.d.body.classList.contains('sessions-compact-header')&&
       f.visible(f.el('sessions-view'))&&f.visible(f.el('sessions-freshness'))&&f.visible(f.el('sessions-cycle'))&&f.el('sessions-list').children.length>0);
     f.el('sessions-compact-header').click();await sleep(20);

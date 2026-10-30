@@ -43,31 +43,32 @@
       const w=frame.contentWindow,d=frame.contentDocument,api=w.api,select=d.getElementById('sessions-role'),group=()=>d.querySelector('[data-group="programs:showcase"]'),
         pin=key=>d.querySelector('.session-showcase[data-showcase="'+key+'"]'),choose=value=>{select.value=value;select.dispatchEvent(new w.Event('change'));};
       await api.loadShowcase();await api.loadStars();await sleep(20);
+      const press=node=>{const panel=node.closest('.sidebar-menu-panel');if(panel?.hidden)panel.parentElement.querySelector('.sidebar-menu-toggle').click();check(label+': pin/menu choice is visible',node.checkVisibility());node.click();};
       check(label+': real drop-down has Pinned only',select.querySelector('option[value="showcase"]')?.textContent==='📌 Pinned only');
       check(label+': program and freestanding quick-fork rows have 📌',!!pin('program:DEMO01')&&!!pin('session:opencode:ses_freepinned12'));
-      if(!mobile){pin('program:DEMO01').click();await sleep(30);}
+      if(!mobile){press(pin('program:DEMO01'));await sleep(30);}
       check(label+': pin round trip paints the complete ended program in Pinned',!!group()?.querySelector('.program-head[data-anchor="p:DEMO01"]')&&pin('program:DEMO01').getAttribute('aria-pressed')==='true');
       check(label+': Pinned follows the sticky Manager family and precedes Running now',!d.getElementById('sessions-pinned').hidden&&
         [...d.querySelectorAll('#sessions-list > .session-group')].slice(0,2).map(n=>n.dataset.group).join(',')==='programs:showcase,programs:running');
       check(label+': home/favorites have stubs, never a second complete drawing',d.querySelectorAll('.program-head[data-anchor="p:DEMO01"]').length===1&&
         [...d.querySelectorAll('.session-stub')].filter(n=>n.textContent.includes('Demo program')).every(n=>n.textContent.endsWith('shown in Pinned')));
-      check(label+': 📌 is adjacent to ★',pin('program:DEMO01').previousElementSibling?.classList.contains('session-star'));
+      check(label+': 📌 is a labelled menu action',pin('program:DEMO01').getAttribute('role')==='menuitem'&&!!pin('program:DEMO01').dataset.menuLabel);
       const before=JSON.stringify([...api.state.lineageOpen]);choose('showcase');
       check(label+': Pinned only has exactly one section, no Manager family or native-history panel',d.querySelectorAll('#sessions-list > .session-group').length===1&&
         !!group()&&d.getElementById('sessions-pinned').hidden&&d.getElementById('sessions-native-history').hidden&&(!mobile||d.getElementById('sessions-pinned-fold').hidden));
       check(label+': changing filter preserves folds',JSON.stringify([...api.state.lineageOpen])===before);
       group().querySelector('.program-head').click();await sleep(10);
       check(label+': demo can be clicked through live in only mode',!!group().querySelector('.session-item .session-conversation, .session-item .session-read'));
-      group().querySelector('.program-expand').click();await sleep(10);
+      press(group().querySelector('.program-expand'));await sleep(10);
       check(label+': pinned program ⊞ is present and opens it without changing Pinned-only placement',
         group().querySelector('.program-head').getAttribute('aria-expanded')==='true'&&d.querySelectorAll('#sessions-list > .session-group').length===1&&select.value==='showcase');
-      if(mobile)check('phone: session action rails keep their existing controls, no new tiny ◉/⊞',!d.querySelector('.session-fold,.session-expand')&&d.getElementById('sessions-cycle').textContent==='Collapse');
+      if(mobile)check('phone: row folds live in menus, not the exposed rail',[...d.querySelectorAll('.session-fold,.session-expand')].every(n=>!!n.closest('.sidebar-menu-panel'))&&d.getElementById('sessions-cycle').textContent==='Collapse');
       choose('conductor');check(label+': other role views return their flattened list',!group()&&d.querySelectorAll('.session-crumb').length===2);
       choose('all');check(label+': All restores Manager family, running and home sections',!d.getElementById('sessions-pinned').hidden&&!!d.querySelector('[data-group="programs:running"]')&&!!d.querySelector('[data-group="programs:full"]'));
-      pin('program:DEMO01').click();await sleep(30);choose('showcase');
+      press(pin('program:DEMO01'));await sleep(30);choose('showcase');
       check(label+': empty only mode is one quiet how-to line',!group().querySelector('.program,.session-item')&&group().querySelectorAll('.showcase-empty').length===1&&/Nothing pinned yet.*📌/.test(group().textContent));
       check(label+': stars and Keep remain byte-for-byte unchanged',JSON.stringify(fixture.stars)==='{"program:DEMO01":{"pinned_at":42,"mark":"keep"}}');
-      choose('all');pin('program:DEMO01').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await sleep(30);
+      choose('all');pin('program:DEMO01').closest('.sidebar-overflow').querySelector('.sidebar-menu-toggle').click();pin('program:DEMO01').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await sleep(30);
       check(label+': keyboard pins again without toggling the program',Object.hasOwn(fixture.showcase,'program:DEMO01'));
     }
     check('only the separate showcase route was mutated; no browser errors · '+JSON.stringify(fixture.errors),fixture.posts.every(([route])=>route==='/api/showcase')&&fixture.errors.length===0);
