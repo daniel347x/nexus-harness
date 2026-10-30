@@ -35,12 +35,13 @@
       for(const key of ['scrollY','pageYOffset'])Object.defineProperty(window,key,{configurable:true,get:()=>vv.pageTop});
       Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
       window.__vv=(height,top=0)=>{vv.height=height;vv.offsetTop=top;vv.dispatchEvent(new Event('resize'));vv.dispatchEvent(new Event('scroll'));};
+      fixture.extraEvents=[];
       const env=x=>({schemaVersion:1,backend:'claude',...x}),manager=${JSON.stringify(manager)};
       window.fetch=async(url,options={})=>{
         url=String(url);fixture.requests.push([url,options.method||'GET']);const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);let data;
         if(u.pathname==='/api/claude/sessions')data=env({sessions:[manager],hasMore:false,status:'complete'});
         else if(u.pathname==='/api/claude/events')data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:manager.executionId,generation:1,
-          fileEpoch:'epoch',events:q.cursor||q.fromSeq==='9007199254740991'?[]:${JSON.stringify(events)},eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});
+          fileEpoch:'epoch',events:q.cursor?fixture.extraEvents.splice(0):q.fromSeq==='9007199254740991'?[]:${JSON.stringify(events)},eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});
         else if(u.pathname==='/api/claude/state')data=env({...manager,liveState:{native_session_state:'idle',primary_turn_open:false,settings_unverified:false,
           controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
         else if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
@@ -67,7 +68,7 @@
       return {w,d,el,api,box,conv,bounds,snapshot};
     }
     const nativeTap=async(p,x,y,kind)=>{
-      const outer=frame.getBoundingClientRect();window.tapped=false;window.tapAt={x:Math.round(outer.left+x),y:Math.round(outer.top+y),kind};
+      const outer=frame.getBoundingClientRect();window.tapped=false;window.tapAt={x:Math.round(outer.left+x),y:Math.round(outer.top+y+p.w.visualViewport.offsetTop),kind};
       await until(()=>window.tapped,'trusted '+kind+' tap');await sleep(100);
     };
     const point=node=>{const r=node.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};};
@@ -77,21 +78,22 @@
       p.conv.scrollTop=p.conv.scrollHeight-p.conv.clientHeight*3;p.conv.dispatchEvent(new p.w.Event('scroll'));
       p.conv.dispatchEvent(new p.w.Event('touchend',{bubbles:true}));await sleep(150);
     };
-    async function tapBell(p,kind){
-      const trace=[],{x,y}=point(p.el('latest')),hit=()=>p.d.elementFromPoint(x,y)?.id||p.d.elementFromPoint(x,y)?.tagName;
+    async function tapBell(p,kind,red=false){
+      const trace=[],r=p.el('latest').getBoundingClientRect(),x=r.left+r.width*(red ? .25 : .5),y=r.top+r.height/2;
+      const hitNode=()=>p.d.elementFromPoint(x,y+p.w.visualViewport.offsetTop),hit=()=>hitNode()?.id||hitNode()?.tagName;
       const note=(event,e)=>trace.push({event,target:e?.target?.id||e?.target?.tagName,trusted:e?.isTrusted,hit:hit(),...p.snapshot()});
       const kinds=['pointerdown','pointerup','touchstart','touchend','mousedown','mouseup','click','blur','focus'];
       const listeners=kinds.map(kind=>{const fn=e=>note(kind,e);p.w.addEventListener(kind,fn,{capture:true,passive:true});return [kind,fn];});
       const click=()=>note('latest-handler-completed');p.el('latest').addEventListener('click',click);
       note('before');
-      record(kind+' · bell is actually visible/hittable before the first tap',y>0&&y<751&&p.d.elementFromPoint(x,y)===p.el('latest'));
+      record(kind+' · bell is actually visible/hittable before the first tap',y>0&&y<p.w.visualViewport.height&&hitNode()===p.el('latest'));
       if(kind==='replay'){
         for(const type of ['pointerdown','pointerup'])p.el('latest').dispatchEvent(new p.w.PointerEvent(type,{bubbles:true,cancelable:true,
           pointerType:'touch',isPrimary:true,pointerId:51,button:0,clientX:x,clientY:y}));
         const down=new p.w.MouseEvent('mousedown',{bubbles:true,cancelable:true,button:0,clientX:x,clientY:y});p.el('latest').dispatchEvent(down);
         if(!down.defaultPrevented)p.box.blur(); // explicit iOS replay only; native paths never call blur
         note('after compatibility focus default');
-        const under=p.d.elementFromPoint(x,y);under?.dispatchEvent(new p.w.MouseEvent('mouseup',{bubbles:true,clientX:x,clientY:y}));
+        const under=hitNode();under?.dispatchEvent(new p.w.MouseEvent('mouseup',{bubbles:true,clientX:x,clientY:y}));
         if(under===p.el('latest'))under.dispatchEvent(new p.w.MouseEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y}));
       }else await nativeTap(p,x,y,kind);
       note('after input');await sleep(1200);note('after polls/layout');
@@ -99,23 +101,78 @@
       return trace;
     }
     record('actual /m markup/modules and native fixed-point input driver, 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!window.nativeTapDriver);
-    for(const kind of ['replay',...(window.nativeTouchDriver?['touch']:[]),...(window.nativeTapDriver?['mouse']:[])]){
-      const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(150);p.w.__vv(751,0);await sleep(150);
+    const inputs=['replay',...(window.nativeTouchDriver?['touch']:[]),...(window.nativeTapDriver?['mouse']:[])];
+    for(const mode of ['hidden','up','red'])for(const kind of inputs){
+      const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(150);if(mode!=='up')p.w.__vv(751,0);await sleep(150);
       await scrollUp(p);
-      const before=p.snapshot();record(kind+' · hide-keyboard leaves draft focused, viewport full height, bell offered above a paused conversation',
-        before.focused&&before.vvHeight===751&&!before.following&&!before.latestHidden);
-      const trace=await tapBell(p,kind),after=p.snapshot();
-      record(kind+' · FIRST bell tap reaches the actual end and withdraws Latest (no second tap)',after.following&&after.convMax-after.convTop<=1&&after.latestHidden);
+      if(mode==='red'){
+        fixture.extraEvents.push({seq:70,kind:'assistant',uuid:'event-70',recordRef:'record-70',scope:'main',calls:[],partial:false,text:'A newly arrived final reply. '+('The actual unseen final reply paints the badge red. ').repeat(15)});
+        await p.api.readChat();await until(()=>p.el('latest').dataset.unseen==='final','red final-reply badge');
+      }
+      const before=p.snapshot(),label=mode+' · '+kind;
+      record(label+' · focused draft, measured keyboard viewport, bell offered above a paused conversation',
+        before.focused&&before.vvHeight===(mode==='up'?411:751)&&!before.following&&!before.latestHidden);
+      const trace=await tapBell(p,kind,mode==='red'),after=p.snapshot();
+      record(label+' · FIRST bell tap reaches the actual end and withdraws Latest (no second tap)',after.following&&after.convMax-after.convTop<=1&&after.latestHidden);
       const at=fixture.clipboard.length;p.el('strip-log').click();await until(()=>fixture.clipboard.length>at,'diagnostic copy');
-      steps.push({scenario:'first bell tap · '+kind,before,trace,after,diagnostics:fixture.clipboard.at(-1)});
+      steps.push({scenario:'first bell tap · '+label,before,trace,after,diagnostics:fixture.clipboard.at(-1)});
       // Independent control: naturally end the shell with a neutral trusted tap BEFORE measuring/tapping Latest.
-      if(kind!=='replay'){
+      if(kind!=='replay'&&mode==='hidden'){
         const c=await boot();c.box.focus();c.w.__vv(411,340);await sleep(100);c.w.__vv(751,0);await sleep(100);await scrollUp(c);
         const r=c.conv.getBoundingClientRect();await nativeTap(c,r.left+35,Math.max(20,r.top+60),kind);
         const controlBefore=c.snapshot(),controlTrace=await tapBell(c,kind),controlAfter=c.snapshot();
         record(kind+' · neutral-tap control ends the shell first, then ONE bell tap reaches the end',!controlBefore.shell&&controlAfter.following&&controlAfter.convMax-controlAfter.convTop<=1&&controlAfter.latestHidden);
         steps.push({scenario:'neutral tap control · '+kind,before:controlBefore,trace:controlTrace,after:controlAfter});
       }
+    }
+    // The proposed shared lifetime, independently of a button: focus precedes keyboard resize, then a measured
+    // contraction and FULL restoration, with no blur. No guessed keyboard threshold or native event-order fixture.
+    {
+      const p=await boot(),trace=[],snap=label=>{const s=p.snapshot();trace.push({label,...s});return s;};
+      const text=('A long draft whose last line must stay visible.\n').repeat(60);p.box.value=text;
+      p.box.dispatchEvent(new p.w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
+      p.box.setSelectionRange(text.length,text.length);p.box.scrollTop=p.box.scrollHeight;
+      const draftEnd=()=>p.box.scrollHeight-p.box.clientHeight-p.box.scrollTop<=1;
+      const old=p.bounds(p.box);p.box.focus();const focused=snap('focus before any keyboard resize');
+      record('lifetime · focus opens without moving/rewrapping text under the caret-placing tap',focused.shell&&Math.abs(p.bounds(p.box)[1]-old[1])<=1&&draftEnd());
+      p.w.__vv(751,0);await sleep(80);record('lifetime · a full viewport BEFORE any contraction does not prematurely close the opening shell',snap('still waiting for keyboard').shell);
+      p.box.scrollTop-=45;p.w.__vv(411,340);await sleep(100);
+      record('lifetime · keyboard contraction keeps shell and visible draft end, with the exact caret',snap('keyboard up').shell&&draftEnd()&&p.box.selectionStart===text.length&&p.box.selectionEnd===text.length);
+      p.w.__vv(750.5,0);await sleep(80);record('lifetime · nearly full is not a guessed keyboard-hide threshold',snap('not fully returned yet').shell);
+      p.w.__vv(751,0);await sleep(120);const hidden=snap('full viewport, keyboard hidden, focus retained');
+      record('lifetime · the measured full-height return ends shell/strip BEFORE the next tap, keeping draft focus/end and Following',
+        !hidden.shell&&hidden.focused&&draftEnd()&&hidden.following&&hidden.convMax-hidden.convTop<=1&&p.w.getComputedStyle(p.el('thumb')).display==='none');
+      record('lifetime · Programs is naturally visible after hide, no slide or document/shell scroll planted',hidden.programs[1]>=0&&hidden.programs[1]+hidden.programs[3]<=751&&hidden.windowY===0&&hidden.viewTop===0);
+      // Repeated reopen/close without new focus events: a real second draft press opens at the current caret geometry.
+      const textWidth=()=>{const s=p.w.getComputedStyle(p.box);return p.box.clientWidth-parseFloat(s.paddingLeft)-parseFloat(s.paddingRight);};
+      let focuses=0;p.box.addEventListener('focus',()=>focuses++);
+      for(let cycle=1;cycle<=2;cycle++){
+        const before=p.bounds(p.box),width=textWidth(),r=point(p.box);
+        p.box.dispatchEvent(new p.w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true,button:0,clientX:r.x,clientY:r.y}));
+        p.box.dispatchEvent(new p.w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch',isPrimary:true,button:0,clientX:r.x,clientY:r.y}));
+        const opening=snap('retained-focus reopen '+cycle);
+        record('lifetime · retained-focus draft press '+cycle+' reopens without moving its text or refocusing',opening.shell&&opening.focused&&focuses===0&&Math.abs(p.bounds(p.box)[1]-before[1])<=1&&Math.abs(textWidth()-width)<=1);
+        p.w.__vv(411,340);await sleep(80);p.w.__vv(751,0);await sleep(100);
+        const closed=snap('retained-focus hide '+cycle);record('lifetime · repeated hide '+cycle+' closes the shell while retaining the same focus',!closed.shell&&closed.focused&&focuses===0);
+      }
+      // A viewport contraction can also reopen without a pointer/focus event (accessibility/OS input route).
+      p.w.__vv(411,340);await sleep(80);record('lifetime · measured keyboard reopening without a pointer/focus event restores the shell',snap('viewport-only reopen').shell&&focuses===0);
+      p.w.__vv(751,0);await sleep(100);snap('viewport-only hide');
+      const visible=p.snapshot().programs;
+      if(visible[1]>=0&&visible[1]+visible[3]<=751&&window.nativeTouchDriver){
+        const r=point(p.el('view-programs'));await nativeTap(p,r.x,r.y,'touch');
+        record('lifetime · naturally visible Programs takes its FIRST trusted tap after retained-focus hide',p.api.state.view==='programs');
+      }else record('lifetime · naturally visible Programs takes its FIRST trusted tap after retained-focus hide',false);
+      steps.push({scenario:'shared shell lifetime (not Wispr or original-phone acceptance)',trace,after:p.snapshot()});
+    }
+    // Cancellation/accessibility use the same click owner, with no invented activation on pointerup.
+    {
+      const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(80);await scrollUp(p);
+      const r=point(p.el('latest')),fire=type=>p.el('latest').dispatchEvent(new p.w.PointerEvent(type,{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:52,button:0,clientX:r.x,clientY:r.y}));
+      fire('pointerdown');p.box.blur();
+      record('cancelled bell press · blur holds shell until click or native cancellation, no activation on press',p.snapshot().shell&&!p.api.state.follow);
+      fire('pointercancel');await sleep(80);record('cancelled bell press · cancellation releases shell without jumping',!p.snapshot().shell&&!p.api.state.follow);
+      p.el('latest').click();await sleep(80);record('ordinary accessibility click · Latest retains its existing click owner',p.api.state.follow&&p.el('latest').hidden);
     }
     record('no real or mutating transport and no page errors ['+fixture.errors.join('; ')+']',!fixture.errors.length&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage)/.test(url)));
   }catch(e){record(e.stack||e.message,false);}
