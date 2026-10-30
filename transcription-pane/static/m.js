@@ -3638,7 +3638,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone keyboard shell: while the draft has focus, #m-page is fixed over visualViewport and #m-scroll scrolls inside it, the chat one screen tall, its right-edge strip immovable. stripScroll joins frame, conversation history and rows above into one continuous scroll; a downward flick rests at home with the draft and buttons visible. Nothing moves under the caret-placing focus tap, even when iOS places it later: m.css reserves the strip's room so draft text never rewraps, and opening on focus keeps the box's screen position until a viewport resize brings it home. Home follows layout changes until a drag/touch moves away. A draft showing its end before focus keeps its INNER scroll at the end after viewport size/pan or box-height changes and subsequent fits, normal or maximized; no focus-time scroll, caret write, timer or scroll-event correction. A compact box keeps the opening tap's last-line caret; a tall/maximized editor leaves a caret before nonblank trailing text to native scrolling instead of pinning it off screen. A pre-scrolled-up draft is untouched; its own touchmove/wheel/navigation, second tap, range selection, mid-text input or blur releases the end pin. Independently, the conversation's top visible reading line is taken afresh on each shell opening/closing and restored after sync/off/fit, viewport resize/pan and iOS page scroll-back, using visualViewport.pageTop less window.scrollY for iOS WebKit and Chrome client coordinates. This corrects the shell's conversation rewrap without scroll anchoring; Dan's press/touch/wheel releases that line, and Following keeps following instead. Composer and top-view button presses hold frame height/home/blur-shell-off until their ordinary click, cancellation or next press elsewhere, so blur cannot restore the old document scroll and move a revealed view button before hit-testing. Native slides still scroll the shell and cancel the press; no timer, synthetic view click or scroll reversal. wireTapOnLift still acts only the composer action row on lift. Only the exact conversation end counts as Following while the strip drives, never rejudged by its delayed scroll event. A strip tap blurs, a drag keeps focus/range; the maximized draft has its own thumb margin. Opt-in diagnostics observe press ownership, saved document scroll and each shell/home/off write without changing their behavior.,
+  //   comment=Owns the phone keyboard shell and strip: focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest presses keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -3655,6 +3655,10 @@ const phoneManager = (() => {
     // keyboard); press: a finger on one of the text box's buttons, holding the shell still (below); hold: the line at the
     // top of what Dan sees of the conversation, kept the top line as the keyboard comes and goes (below).
     let shell=false, home=true, drag=null, glide=0, glideRun=0, carry=0, pageScroll=0, settle=null, press=null, hold=null;
+    // Focus is not keyboard visibility on iOS: hide can retain activeElement, emit blur, or later re-emit focus.
+    // Remember a MEASURED contraction/full-height return, not event order or a guessed keyboard-size threshold.
+    // Only a fresh press in the draft (before caret placement) or another contraction starts it again.
+    let keyboardSeen=false, keyboardHidden=false;
     // The draft's INNER scroll, independent of shell home and the conversation's reading line. Remember the end before
     // focus can scroll it; re-pin only after the viewport/box changes size, never under the caret-placing focus tap.
     // No scroll-event correction (which would fight native scrolling), focus, caret write or timed retry.
@@ -3665,6 +3669,10 @@ const phoneManager = (() => {
     box.addEventListener('pointerdown',event=>{
       releaseDraftEnd();
       if (document.activeElement !== box && event.isPrimary && event.button === 0) draftTap=draftAtEnd();
+      if (event.isPrimary && event.button === 0) {
+        keyboardSeen=false; keyboardHidden=false;
+        if (document.activeElement === box && !shell) { pageScroll=window.scrollY; sync(true,true); }
+      }
     },{passive:true});
     for (const kind of ['touchmove','wheel','pointercancel']) box.addEventListener(kind,releaseDraftEnd,{passive:true});
     box.addEventListener('keydown',event=>{ if (/^(Arrow|Page|Home|End)/.test(event.key)) releaseDraftEnd(); });
@@ -3730,11 +3738,14 @@ const phoneManager = (() => {
       const at=conv.scrollTop; conv.scrollTop=at+move;
       if (conv.scrollTop !== at) stripLog?.record('hold:'+Math.round(conv.scrollTop-at));
     }
-    // The shell is on while the text box has focus in the combined view (not maximized, not a read-only view); it opens at
+    // The shell belongs to the draft's keyboard session, not activeElement alone. A measured hide stays dismissed even
+    // if iOS later re-emits draft focus during a control tap. A fresh draft press permits opening before keyboard resize.
+    // In the combined view (not maximized, not a read-only view), it opens at
     // home, or, for the box's own focus (keep), exactly where the box already is. The reading line is taken afresh first
     // (one still held from an earlier change stays only while the conversation is not on the screen to take it from)
     // and put back once the shell has changed (opening at home, where the box was, or closing).
     function sync(focused, keep=false) {
+      focused=focused && !keyboardHidden;
       const was=keep && !shell ? box.getBoundingClientRect().top : null, on=focused && !state.viewing && !state.maximized;
       if (on !== shell) hold=readingLine() || (state.follow ? null : hold);
       document.body.dataset.thumb=focused && !state.viewing ? 'on' : '';
@@ -3772,7 +3783,7 @@ const phoneManager = (() => {
       if (press) { press.blurred=true; stripLog?.record('press-blur'); }
       else { stripLog?.record('blur-off'); off(); }
     });
-    // A finger on a text-box button (or its release link) or a top view button holds the shell until that tap's click: no
+    // A finger on a text-box button (or its release link), a top view button or Latest holds the shell until that tap's click: no
     // home keeping (the status line changing size), no new frame height (the keyboard resizing; updatePhoneViewport) and
     // no shell going off on a blur moves the button between the touch and the click, which iOS hit-tests again where the
     // finger lifted. With the top row revealed by a native slide, off() would also restore the document's pre-focus scroll
@@ -3786,12 +3797,12 @@ const phoneManager = (() => {
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
-      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button')) {
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest')) {
         press=press || {blurred:false}; stripLog?.record('press-start');
       } else letGo(event);
     },true);
     document.addEventListener('click',letGo);
-    for (const node of [$('composer'),$('views')]) node.addEventListener('pointercancel',letGo);
+    for (const node of [$('composer'),$('views'),$('latest')]) node.addEventListener('pointercancel',letGo);
     // One continuous scroll through the combined view read as one document (+ toward the text box, − toward the oldest
     // message): the shell first brings the chat to fill the screen, then the conversation scrolls to its end, then the
     // shell goes on. Each part hands on exactly what it did not move (scrollers snap to whole pixels, WebKit's always);
@@ -3875,6 +3886,19 @@ const phoneManager = (() => {
     // else. A shell opened where the box was goes home once the frame resizes; under a pressed button nothing moves until
     // that tap is done (letGo).
     function fit() {
+      const viewport=window.visualViewport;
+      if (viewport && !press) {
+        if (viewport.height < window.innerHeight && (shell || document.activeElement === box)) {
+          keyboardSeen=true;
+          if (keyboardHidden) {
+            keyboardHidden=false; if (!shell) pageScroll=window.scrollY;
+            sync(true,true); stripLog?.record('keyboard-reopened');
+          }
+        } else if (viewport.height >= window.innerHeight && keyboardSeen && !keyboardHidden) {
+          // Finish the existing reading hold in the newly measured viewport BEFORE taking the closing boundary anew.
+          keepReading(); keyboardHidden=true; stripLog?.record('keyboard-hidden'); off();
+        }
+      }
       if (state.follow && room(conv)-conv.scrollTop > .5) conv.scrollTop=conv.scrollHeight;
       if (press) return;
       if (shell && settle !== null && Math.abs(view.clientHeight-settle) > .5) { settle=null; home=true; }
@@ -3902,7 +3926,7 @@ const phoneManager = (() => {
     // leaves, after the shell has gone): the held line goes back to the top.
     window.addEventListener('scroll',()=>{ if (hold && !press && !drag && !glide) keepReading(); },{passive:true});
     return {sync:()=>{ stripLog?.record('shell-sync'); sync(document.activeElement === box); },fit,held:()=>!!press,
-      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',hold:!!hold,draftEnd})};
+      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',hold:!!hold,draftEnd,keyboardSeen,keyboardHidden})};
   }
   // @beacon[
   //   id=opc-pane@phoneTapOnLift,
@@ -4113,8 +4137,13 @@ const phoneManager = (() => {
       if (end < before.start || value.slice(0,before.start) !== before.value.slice(0,before.start) || value.slice(end) !== before.value.slice(before.end)) return;
       setTimeout(()=>{if (box.value === value && state.draftRevision === revision) box.setSelectionRange(before.start,end);},0);
     });
-    // A touch on either action must not discard Safari's textarea range before its click.
-    for (const action of ['paste','refine','refine-break','draft-max','more','interrupt','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
+    // Keep Safari's live-keyboard range on action taps, but activeElement can remain the draft AFTER hide-keyboard.
+    // At measured full height leave the control's native focus default alone; preventing it can revive that old draft
+    // focus on iOS. This owner never calls draft.focus(), and wireTapOnLift still owns action-row lift activation.
+    for (const action of ['paste','refine','refine-break','draft-max','more','interrupt','refine-view','teams','strip-log']) $(action).addEventListener('pointerdown',event=>{
+      const viewport=window.visualViewport;
+      if (document.activeElement === box && (!viewport || viewport.height < window.innerHeight)) event.preventDefault();
+    });
     // After --- follows the selection through the events the box and the document already fire; no polling.
     for (const kind of ['input','select','focus','blur']) box.addEventListener(kind,markBreakButton);
     document.addEventListener('selectionchange',markBreakButton);

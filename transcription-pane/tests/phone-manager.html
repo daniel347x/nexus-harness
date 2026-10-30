@@ -703,7 +703,7 @@
     await sleep(40);const jThumb=el('thumb'),jConv=el('conversation'),jView=el('scroll'),jShell=el('page'),jDoc=d.scrollingElement,jConvRight=jConv.getBoundingClientRect().right;
     check('the combined view has no thumb strip while the text box is not focused, and the page is an ordinary scrolling document',d.activeElement!==box&&!jThumb.getClientRects().length&&
       w.getComputedStyle(jShell).position==='static'&&w.getComputedStyle(jView).overflowY==='visible'&&w.getComputedStyle(d.body).overflowY!=='hidden');
-    box.focus();await sleep(20);
+    box.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true,button:0}));box.focus();await sleep(20);
     const jTr=jThumb.getBoundingClientRect(),jTx=jTr.left+jTr.width/2,jCovered=['views','glare','managers','new','chat-max','conversation','draft','actions','draft-max','extras-bar']
       .filter(id=>el(id).getBoundingClientRect().right>jTr.left+.5),jHit=d.elementFromPoint(jTx,jTr.top+jTr.height/2);
     check('focused: a thumb-wide strip on the right edge over the whole visible screen, beside the chat, the text box, its buttons and setup, covering none of them'+(jCovered.length?' [covers '+jCovered+']':'')+
@@ -724,6 +724,10 @@
       Math.abs(jShell.getBoundingClientRect().top-20)<=1&&Math.abs(jThumb.getBoundingClientRect().top-20)<=1&&Math.abs(jThumb.getBoundingClientRect().height-540)<=1&&
       Math.abs(el('chat').getBoundingClientRect().height-540)<=1&&jAtHome());
     phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
+    check('measured keyboard hide ends the shell even with the draft still active; no next control tap is needed',d.activeElement===box&&d.body.dataset.thumb!=='on'&&!jThumb.getClientRects().length);
+    // A fresh draft press starts a NEW keyboard session; a late focus notification from a control is not that press.
+    box.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true,button:0}));
+    phoneFixture.viewport.height=540;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
     const jBg=()=>{const s=w.getComputedStyle(jThumb);return [(s.backgroundImage.match(/gradient/g)||[]).length,s.backgroundPosition,s.backgroundSize].join('|');},jBgAt=jBg();
     check('one strip, one grip: a single centred grip line, no divider or second zone ['+jBgAt+']',jBgAt.startsWith('1|')&&jBgAt.includes('50%')&&
       !jThumb.style.getPropertyValue('--m-thumb-split')&&jAtHome());
@@ -750,7 +754,7 @@
     check('the click lands on the button touched (⋯ opens), and then what was held happens: the blur takes the shell away',!el('more-menu').hidden&&
       d.body.dataset.thumb!=='on'&&!jThumb.getClientRects().length&&w.getComputedStyle(jShell).position==='static');
     hBtn.click();el('status').textContent='';phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));w.scrollTo(0,0);
-    box.focus();await sleep(20);
+    box.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true,button:0}));box.focus();await sleep(20);
     check('focused again: the shell back, at home',d.body.dataset.thumb==='on'&&el('more-menu').hidden&&jAtHome());
     hPtr('pointerdown',el('refine'));el('status').textContent='Two\nlines';await sleep(40);
     const hHeld=jAtHome();hPtr('pointercancel',el('refine'));await sleep(20);

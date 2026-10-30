@@ -154,6 +154,8 @@
           follow:api.state.follow,shell:p.shell()};
       };
       p.lineHeight=parseFloat(w.getComputedStyle(p.rows()[0].querySelector('p')||p.rows()[0]).lineHeight)||22;
+      // A fresh deliberate draft tap, unlike iOS re-emitting focus during a CONTROL tap after keyboard dismissal.
+      p.focus=()=>{const r=p.box.getBoundingClientRect();p.box.dispatchEvent(new p.w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true,button:0,clientX:r.left+20,clientY:r.top+20}));p.box.focus();};
       return p;
     }
     // Dan's own scroll on the conversation: a touch (pointer and touch events) that moves it.
@@ -182,7 +184,7 @@
     const IPHONE={up:[[411,340]],down:[[0,0]]};  // his iPhone: Chrome on iOS 27.0.1, one step each way
     async function cycle(p,scenario,{up,down}=IPHONE){
       const line=p.line(),before=p.where(line),open=up.at(-1)[0];
-      p.box.focus();await sleep(200);
+      p.focus();await sleep(200);
       held(p,scenario,'the tap (the shell on, the page narrower)',line,now=>now.shell&&now.width<before.width);
       for(const [h,pan] of up){p.w.__vv(h,pan);await sleep(300);held(p,scenario,'the keyboard coming ('+h+' px visible, panned '+pan+')',line);}
       await sleep(1200);
@@ -218,7 +220,7 @@
     await touchScroll(p,p.conv.scrollTop-300);await touchScroll(p,p.conv.scrollTop+120);
     await cycle(p,'his iPhone · cycle 3, after a small touch scroll');
     // ---- 4 · with the keyboard up Dan scrolls back himself, the keyboard's bar changes, the keyboard goes: his line stays the top line
-    p.box.focus();await sleep(200);p.w.__vv(411,340);await sleep(400);
+    p.focus();await sleep(200);p.w.__vv(411,340);await sleep(400);
     await touchScroll(p,p.conv.scrollTop-1500);
     line=p.line();
     const found=p.where(line);
@@ -248,7 +250,7 @@
     const following=label=>{const n=newest();steps.push({scenario:'following',label,...n});
       record('following · '+label+': the newest message ends on screen and the conversation still follows ['+[n.bottom,n.atEnd,n.follow].join(' / ')+']',n.follow&&n.atEnd<=1&&n.bottom<=12);};
     following('before the tap');
-    p.box.focus();await sleep(200);following('the tap');
+    p.focus();await sleep(200);following('the tap');
     p.w.__vv(470,281);await sleep(200);p.w.__vv(411,340);await sleep(400);following('the keyboard up');
     await sleep(1200);following('1.5 s later');
     p.box.blur();await sleep(60);following('the blur');
@@ -260,7 +262,7 @@
       p=await boot(model,false);await tenUp(p);
       for(let i=1;i<=3;i++){
         const scenario=model+' · retained-focus hide/reopen '+i,line=p.line();
-        if(i===1)p.box.focus();
+        if(i===1)p.focus();
         else{
           const r=p.box.getBoundingClientRect();p.box.dispatchEvent(new p.w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true,button:0,clientX:r.left+20,clientY:r.top+20}));
           p.box.dispatchEvent(new p.w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch',isPrimary:true,button:0,clientX:r.left+20,clientY:r.top+20}));
@@ -283,7 +285,8 @@
       pointer(p,row,'pointerdown',x,y);row.dispatchEvent(new p.w.Event('touchstart',{bubbles:true}));
       // Native panning cancels the button's pointer sequence; its touchmove bubbles through the shell scroller.
       pointer(p,row,'pointercancel',x,y+150);row.dispatchEvent(new p.w.Event('touchmove',{bubbles:true}));
-      p.el('scroll').scrollTop=0;p.el('scroll').dispatchEvent(new p.w.Event('scroll'));
+      if(p.shell()){p.el('scroll').scrollTop=0;p.el('scroll').dispatchEvent(new p.w.Event('scroll'));}
+      else p.w.scrollTo(0,0); // with the keyboard dismissed, the same wanted gesture scrolls the ordinary document
       row.dispatchEvent(new p.w.Event('touchend',{bubbles:true}));await sleep(100);
       return p.api.state.view===was&&p.d.activeElement===p.box;
     };
@@ -323,11 +326,11 @@
       // views row, not a fake keyboard height or a forced app scroll. The native shell scroll then reveals it afresh.
       p.w.scrollTo(0,60);await sleep(100);
       const oldPage=p.w.scrollY;
-      p.box.focus();p.w.__vv(411,340);await sleep(200);if(!keyboard)p.w.__vv(0,0);await sleep(200);
+      p.focus();p.w.__vv(411,340);await sleep(200);if(!keyboard)p.w.__vv(0,0);await sleep(200);
       const label=(native?'trusted mouse default':'iOS late click')+' · '+(keyboard?'keyboard up':'keyboard dismissed')+' · '+name;
-      record(label+' · textarea focus and shell remain (normal document had scrolled '+oldPage+' px); views hidden at home',
+      record(label+' · textarea focus remains; shell matches the measured keyboard (normal document had scrolled '+oldPage+' px); views initially hidden',
         p.rect(p.el('top')).bottom-p.w.visualViewport.offsetTop<=0&&
-        oldPage>20&&p.d.activeElement===p.box&&p.shell());
+        oldPage>20&&p.d.activeElement===p.box&&p.shell()===keyboard);
       record(label+' · a thumb slide on the lower button row reveals the top row without pressing a button or blurring',
         await reveal(p)&&p.rect(p.el('top')).top-p.w.visualViewport.offsetTop>=0);
       const tap=await viewTap(p,name,native);
@@ -342,7 +345,7 @@
     }
     // A cancelled top-row press must not become an activation or strand the shell. This is the native scroll route,
     // not a synthetic view click on pointerup; keyboard/VoiceOver activation still uses the existing click handler.
-    p=await boot('webkit',false);p.box.focus();p.w.__vv(411,340);await sleep(150);p.w.__vv(0,0);await sleep(150);await reveal(p);
+    p=await boot('webkit',false);p.focus();p.w.__vv(411,340);await sleep(150);await reveal(p);
     const tab=p.el('view-programs'),tr=p.rect(tab),tx=tr.left+tr.width/2,ty=tr.top+tr.height/2;
     pointer(p,tab,'pointerdown',tx,ty);p.box.blur();await sleep(50);
     record('cancelled top-row press · blur keeps the shell only while that press is held, with no view chosen',p.shell()&&p.api.state.view==='chat');

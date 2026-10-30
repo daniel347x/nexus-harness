@@ -106,15 +106,16 @@
       record(inputType+' · insertion kept focus, one input and no key events',inserted.focused&&inputs===1&&keys===0&&box.value===text);
       // Hide-keyboard icon: only the viewport restores; no draft.blur(), reveal() or shell/document scroll write.
       w.__vv(751,0);await sleep(150);const hidden=snap('keyboard hidden, no slide');
-      record(inputType+' · keyboard hidden with focus and Following intact',hidden.vvHeight===751&&hidden.vvTop===0&&hidden.focused&&hidden.shell&&hidden.follow&&
+      record(inputType+' · measured keyboard hide ends the shell with focus and Following intact',hidden.vvHeight===751&&hidden.vvTop===0&&hidden.focused&&!hidden.shell&&hidden.follow&&
         Math.abs(hidden.convMax-hidden.convTop)<=1&&hidden.windowY===0&&hidden.documentY===0);
       // This is evidence, not an assertion that Dan did not see the row. A hidden target cannot be genuinely tapped here.
-      const probe={inputType,trace,attempted:false,reproduced:false,reason:'Desktop model did not expose the views without a slide; physical event/geometry capture still needed.'};
+      const probe={inputType,trace,attempted:false,reproduced:false,originalPhoneAccepted:false,reason:'Desktop geometry probe, not Wispr/iPhone acceptance.'};
       if(hidden.tabVisible&&window.nativeTapDriver){
         const r=el('view-programs').getBoundingClientRect(),outer=frame.getBoundingClientRect();window.tapped=false;
-        window.tapAt={x:Math.round(outer.left+r.left+r.width/2),y:Math.round(outer.top+r.top+r.height/2)};
+        window.tapAt={x:Math.round(outer.left+r.left+r.width/2),y:Math.round(outer.top+r.top+r.height/2),kind:'touch'};
         await until(()=>window.tapped,'trusted first Programs tap');await sleep(100);
-        probe.attempted=true;probe.reproduced=api.state.view!=='programs';probe.reason='Trusted desktop click only; not iOS touch or Wispr acceptance.';snap('after trusted first tap');
+        probe.attempted=true;probe.reproduced=api.state.view!=='programs';probe.reason='Trusted desktop touch only; not the physical iPhone/Wispr path.';snap('after trusted first tap');
+        record(inputType+' · the naturally exposed Programs button takes its FIRST trusted tap',api.state.view==='programs');
       }
       steps.push(probe);
       record(inputType+' · probe reports whether a visible target was available, without manufacturing one',hidden.tabVisible||!probe.attempted);
@@ -134,7 +135,7 @@
     // Separate RECORDER control, not Dan's no-slide reproduction: exercise the existing press/blur/cancel path
     // on the naturally visible composer button, then an ordinary accessibility click after the shell has closed.
     {
-      const {w,d,el,box}=await boot();el('strip-log').click();box.focus();w.__vv(411,340);await sleep(100);w.__vv(751,0);await sleep(100);
+      const {w,d,el,box}=await boot();el('strip-log').click();box.focus();w.__vv(411,340);await sleep(100);
       const more=el('more'),fire=kind=>{const r=more.getBoundingClientRect();return more.dispatchEvent(new w.PointerEvent(kind,{bubbles:true,cancelable:true,
         pointerType:'touch',pointerId:17,isPrimary:true,button:0,clientX:r.left+r.width/2,clientY:r.top+r.height/2}));};
       fire('pointerdown');box.blur();fire('pointercancel');
