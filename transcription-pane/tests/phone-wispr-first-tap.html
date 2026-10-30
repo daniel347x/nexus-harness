@@ -135,8 +135,8 @@
     // on the naturally visible composer button, then an ordinary accessibility click after the shell has closed.
     {
       const {w,d,el,box}=await boot();el('strip-log').click();box.focus();w.__vv(411,340);await sleep(100);w.__vv(751,0);await sleep(100);
-      const more=el('more'),r=more.getBoundingClientRect(),fire=kind=>more.dispatchEvent(new w.PointerEvent(kind,{bubbles:true,cancelable:true,
-        pointerType:'touch',pointerId:17,isPrimary:true,button:0,clientX:r.left+r.width/2,clientY:r.top+r.height/2}));
+      const more=el('more'),fire=kind=>{const r=more.getBoundingClientRect();return more.dispatchEvent(new w.PointerEvent(kind,{bubbles:true,cancelable:true,
+        pointerType:'touch',pointerId:17,isPrimary:true,button:0,clientX:r.left+r.width/2,clientY:r.top+r.height/2}));};
       fire('pointerdown');box.blur();fire('pointercancel');
       // The existing action-on-lift swallows its late click before a recorder enabled from the menu can see it.
       // Its OWNER must name that disposition; logging must not change it into a view activation.
