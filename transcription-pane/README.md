@@ -3121,10 +3121,15 @@ keyboard leaves). It measures the screen as `visualViewport.pageTop` less `windo
 both where positions count from the visible screen (iOS WebKit) and where they count from the
 page's layout (Chrome). Your own touch, press or wheel lets the line go, and a conversation
 following its newest message keeps following. A
-finger on one of the text box's buttons (Refine, After ---, ⋯ and its items, Send, maximize) holds the
+finger on one of the text box's buttons (Refine, After ---, ⋯ and its items, Send, maximize) or the
+top view buttons (Chat, Programs, Context, View) holds the
 frame still until that tap's click: the keyboard resizing or the box losing
 focus waits until the click has landed (or the touch was cancelled, or the next touch lands
-elsewhere), so a tap on Refine with the keyboard up lands on Refine. The action row itself
+elsewhere), so a tap on Refine with the keyboard up lands on Refine. This also keeps a revealed top
+view button under the first tap after text-box focus, even when dismissing the keyboard kept focus:
+blur cannot restore the old document scroll before its ordinary click lands. Sliding a thumb on the
+lower button row still scrolls the shell to reveal the top row without pressing a button; neither
+the hidden-by-default top row nor the gesture changes. The action row itself
 (Refine, After ---, ⋯, Send) acts when the touch **lifts** on a button (within 12 px of where it
 went down, inside the button as it was then), not on the click iOS sends afterwards: between the
 two, focus moves (Send leaves the box) and the frame and its strip can come or go, shifting the row
@@ -3434,7 +3439,11 @@ iPhone, one step to 411 px visible with the page panned 340 px, and as Safari's 
 blur with the keyboard still up; the keyboard gone), then back where it was on the screen; three cycles in a row (the
 second untouched, the third after a small touch scroll); Dan's own scroll with the keyboard up kept through a keyboard
 resize and the close; the same with anchoring on (no double correction); and a conversation following its newest
-message following throughout. `?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
+message following throughout. It also replays the first Programs/Context tap after focus: dismiss the
+keyboard while keeping textarea focus, slide on the lower action row to reveal the views, then the
+late compatibility mousedown/blur and fresh click hit-test. A trusted CDP mouse click exercises the
+browser's real focus default too. The row stays under the first tap; a second attempt is never needed.
+`?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
 line lands near the bottom, on closing it jumps about 2,000 px up, and a second untouched cycle carries the stale hold).
 `handle-links.html` runs the actual `handle-links.js` on pane markup (prose from the actual message renderer under
 `sessions.css`, a tool-bar `<button>`, a `<summary>`, a `<pre>`, highlight.js tokens, a pressable row, a link, a text box):

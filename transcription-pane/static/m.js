@@ -3635,7 +3635,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone keyboard shell: while the draft has focus, #m-page is fixed over visualViewport and #m-scroll scrolls inside it, the chat one screen tall, its right-edge strip immovable. stripScroll joins frame, conversation history and rows above into one continuous scroll; a downward flick rests at home with the draft and buttons visible. Nothing moves under the caret-placing focus tap, even when iOS places it later: m.css reserves the strip's room so draft text never rewraps, and opening on focus keeps the box's screen position until a viewport resize brings it home. Home follows layout changes until a drag/touch moves away. A draft showing its end before focus keeps its INNER scroll at the end after viewport size/pan or box-height changes and subsequent fits, normal or maximized; no focus-time scroll, caret write, timer or scroll-event correction. A compact box keeps the opening tap's last-line caret; a tall/maximized editor leaves a caret before nonblank trailing text to native scrolling instead of pinning it off screen. A pre-scrolled-up draft is untouched; its own touchmove/wheel/navigation, second tap, range selection, mid-text input or blur releases the end pin. Independently, the conversation's top visible reading line is taken afresh on each shell opening/closing and restored after sync/off/fit, viewport resize/pan and iOS page scroll-back, using visualViewport.pageTop less window.scrollY for iOS WebKit and Chrome client coordinates. This corrects the shell's conversation rewrap without scroll anchoring; Dan's press/touch/wheel releases that line, and Following keeps following instead. A composer-button press holds frame height/home/blur-shell-off until its click, cancellation or next touch elsewhere; wireTapOnLift acts the action row on lift and its click releases the hold, so iOS cannot move the button away before hit-testing. Only the exact conversation end counts as Following while the strip drives, never rejudged by its delayed scroll event. A strip tap blurs, a drag keeps focus/range; the maximized draft has its own thumb margin.,
+  //   comment=Phone keyboard shell: while the draft has focus, #m-page is fixed over visualViewport and #m-scroll scrolls inside it, the chat one screen tall, its right-edge strip immovable. stripScroll joins frame, conversation history and rows above into one continuous scroll; a downward flick rests at home with the draft and buttons visible. Nothing moves under the caret-placing focus tap, even when iOS places it later: m.css reserves the strip's room so draft text never rewraps, and opening on focus keeps the box's screen position until a viewport resize brings it home. Home follows layout changes until a drag/touch moves away. A draft showing its end before focus keeps its INNER scroll at the end after viewport size/pan or box-height changes and subsequent fits, normal or maximized; no focus-time scroll, caret write, timer or scroll-event correction. A compact box keeps the opening tap's last-line caret; a tall/maximized editor leaves a caret before nonblank trailing text to native scrolling instead of pinning it off screen. A pre-scrolled-up draft is untouched; its own touchmove/wheel/navigation, second tap, range selection, mid-text input or blur releases the end pin. Independently, the conversation's top visible reading line is taken afresh on each shell opening/closing and restored after sync/off/fit, viewport resize/pan and iOS page scroll-back, using visualViewport.pageTop less window.scrollY for iOS WebKit and Chrome client coordinates. This corrects the shell's conversation rewrap without scroll anchoring; Dan's press/touch/wheel releases that line, and Following keeps following instead. Composer and top-view button presses hold frame height/home/blur-shell-off until their ordinary click, cancellation or next press elsewhere, so blur cannot restore the old document scroll and move a revealed view button before hit-testing. Native slides still scroll the shell and cancel the press; no timer, synthetic view click or scroll reversal. wireTapOnLift still acts only the composer action row on lift. Only the exact conversation end counts as Following while the strip drives, never rejudged by its delayed scroll event. A strip tap blurs, a drag keeps focus/range; the maximized draft has its own thumb margin.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -3755,20 +3755,22 @@ const phoneManager = (() => {
       if (!shell) pageScroll=window.scrollY; sync(true,true);
     });
     box.addEventListener('blur',()=>{ releaseDraftEnd(); draftOpening=null; if (press) press.blurred=true; else off(); });
-    // A finger on one of the text box's buttons (or its release link) holds the shell still until that tap's click: no
+    // A finger on a text-box button (or its release link) or a top view button holds the shell until that tap's click: no
     // home keeping (the status line changing size), no new frame height (the keyboard resizing; updatePhoneViewport) and
     // no shell going off on a blur moves the button between the touch and the click, which iOS hit-tests again where the
-    // finger lifted (a button moved away lost its click, and iOS hid the keyboard instead). The click, a cancelled touch
-    // or the next touch elsewhere lets go; what was held back happens then.
+    // finger lifted. With the top row revealed by a native slide, off() would also restore the document's pre-focus scroll
+    // and throw that row off screen before Programs/Context got their click. Keep that same press lifetime for both rows;
+    // their ordinary click still owns the action. A cancelled native scroll or the next press elsewhere lets go too.
     function letGo() {
       const held=press; press=null; if (!held) return;
       if (held.blurred && document.activeElement !== box) off();
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
-      if (shell && event.target.closest?.('#m-composer button, #m-composer a')) press=press || {blurred:false}; else letGo();
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button')) press=press || {blurred:false}; else letGo();
     },true);
-    document.addEventListener('click',letGo); $('composer').addEventListener('pointercancel',letGo);
+    document.addEventListener('click',letGo);
+    for (const node of [$('composer'),$('views')]) node.addEventListener('pointercancel',letGo);
     // One continuous scroll through the combined view read as one document (+ toward the text box, − toward the oldest
     // message): the shell first brings the chat to fill the screen, then the conversation scrolls to its end, then the
     // shell goes on. Each part hands on exactly what it did not move (scrollers snap to whole pixels, WebKit's always);

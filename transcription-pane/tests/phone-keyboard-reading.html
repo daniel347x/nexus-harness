@@ -19,7 +19,10 @@
 // pans. The checks measure the true screen (the visual viewport's part of Chrome's own layout): the line at the top of
 // what is on screen of the conversation (the block there and how far down it) stays within 8 px of that top (the word
 // there within a line) and the turn at the top stays the same, at every step; after each cycle the line is back where it
-// was on the screen before the tap. ?app=PATH loads another m.js (a before/after comparison).
+// was on the screen before the tap. Also replay Dan's first view-switch tap after focus: dismissing the keyboard without
+// blurring, sliding on the composer buttons to reveal the views, then iOS's late compatibility mousedown/blur and click
+// hit-test. The browser's focus default is modelled, not a planted layout change; the actual shell does every scroll.
+// ?app=PATH loads another m.js (a before/after comparison).
 (async()=>{
   const checks=[],steps=[],record=(name,ok)=>checks.push({name,passed:!!ok});
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -250,6 +253,84 @@
     await sleep(1200);following('1.5 s later');
     p.box.blur();await sleep(60);following('the blur');
     p.w.__vv(0,0);await sleep(400);following('the keyboard gone');
+
+    // ---- 9 · Manager-Session-236: keyboard dismissal leaves the draft focused. A slide ON the action row scrolls the
+    // shell (not the conversation and not the button); the first Programs/Context tap must land before blur can reframe it.
+    const pointer=(p,node,kind,x,y)=>node.dispatchEvent(new p.w.PointerEvent(kind,{bubbles:true,cancelable:true,
+      pointerType:'touch',pointerId:91,isPrimary:true,button:0,buttons:kind==='pointerup'?0:1,clientX:x,clientY:y}));
+    const reveal=async p=>{
+      const row=p.el('actions'),r=p.rect(row),x=r.left+20,y=r.top+10-p.w.visualViewport.offsetTop;
+      const was=p.api.state.view;
+      pointer(p,row,'pointerdown',x,y);row.dispatchEvent(new p.w.Event('touchstart',{bubbles:true}));
+      // Native panning cancels the button's pointer sequence; its touchmove bubbles through the shell scroller.
+      pointer(p,row,'pointercancel',x,y+150);row.dispatchEvent(new p.w.Event('touchmove',{bubbles:true}));
+      p.el('scroll').scrollTop=0;p.el('scroll').dispatchEvent(new p.w.Event('scroll'));
+      row.dispatchEvent(new p.w.Event('touchend',{bubbles:true}));await sleep(100);
+      return p.api.state.view===was&&p.d.activeElement===p.box;
+    };
+    const viewTap=async(p,name,native=false)=>{
+      const button=p.el('view-'+name),r=p.rect(button),x=r.left+r.width/2,y=r.top+r.height/2-p.w.visualViewport.offsetTop;
+      const hit=()=>p.d.elementFromPoint(x,y+p.w.visualViewport.offsetTop);
+      const trace=[],note=event=>trace.push({event,top:Math.round(p.rect(button).top-p.w.visualViewport.offsetTop),
+        windowY:p.w.scrollY,viewTop:p.el('scroll').scrollTop,shell:p.shell(),focused:p.d.activeElement===p.box,hit:hit()?.id,view:p.api.state.view});
+      note('before');
+      if(native){
+        const kinds=['pointerdown','pointerup','mousedown','mouseup','click'],listen=e=>note(e.type);
+        for(const kind of kinds)p.d.addEventListener(kind,listen,true);
+        p.box.addEventListener('blur',listen);
+        const f=frame.getBoundingClientRect();window.tapped=false;window.tapAt={x:Math.round(f.left+x),y:Math.round(f.top+y)};
+        await until(()=>window.tapped,'the trusted view-button click');
+        for(const kind of kinds)p.d.removeEventListener(kind,listen,true);
+        p.box.removeEventListener('blur',listen);note('after trusted click');await sleep(100);
+        steps.push({scenario:'trusted first view tap · '+name,trace});
+        return {landed:p.api.state.view===name,stable:trace.filter(t=>t.event!=='after trusted click'&&t.event!=='click').every(t=>Math.abs(t.top-trace[0].top)<=1),trace};
+      }
+      pointer(p,button,'pointerdown',x,y);note('pointerdown');
+      pointer(p,button,'pointerup',x,y);note('pointerup');
+      const down=new p.w.MouseEvent('mousedown',{bubbles:true,cancelable:true,button:0,clientX:x,clientY:y});
+      button.dispatchEvent(down);
+      if(!down.defaultPrevented)p.box.blur(); // iOS's compatibility focus default, after touchend; it need not focus a button
+      note('mousedown/blur');await sleep(50);
+      const under=hit();under?.dispatchEvent(new p.w.MouseEvent('mouseup',{bubbles:true,clientX:x,clientY:y}));
+      if(under===button)button.dispatchEvent(new p.w.MouseEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y}));
+      note('click hit-test');await sleep(100);
+      steps.push({scenario:'first view tap · '+name,trace});
+      return {landed:under===button&&p.api.state.view===name,stable:trace.slice(0,-1).every(t=>Math.abs(t.top-trace[0].top)<=1),trace};
+    };
+    const taps=Q.has('native')?[{native:true}]:[{native:false},...(window.nativeTapDriver?[{native:true}]:[]),{native:false,keyboard:true}];
+    for(const {native,keyboard=false} of taps)for(const name of ['programs','context']){
+      p=await boot('webkit',false);await tenUp(p);
+      // The normal document can already be scrolled when focus saves pageScroll. This is the wanted hidden-by-default
+      // views row, not a fake keyboard height or a forced app scroll. The native shell scroll then reveals it afresh.
+      p.w.scrollTo(0,60);await sleep(100);
+      const oldPage=p.w.scrollY;
+      p.box.focus();p.w.__vv(411,340);await sleep(200);if(!keyboard)p.w.__vv(0,0);await sleep(200);
+      const label=(native?'trusted mouse default':'iOS late click')+' · '+(keyboard?'keyboard up':'keyboard dismissed')+' · '+name;
+      record(label+' · textarea focus and shell remain (normal document had scrolled '+oldPage+' px); views hidden at home',
+        p.rect(p.el('top')).bottom-p.w.visualViewport.offsetTop<=0&&
+        oldPage>20&&p.d.activeElement===p.box&&p.shell());
+      record(label+' · a thumb slide on the lower button row reveals the top row without pressing a button or blurring',
+        await reveal(p)&&p.rect(p.el('top')).top-p.w.visualViewport.offsetTop>=0);
+      const tap=await viewTap(p,name,native);
+      record(label+' · the revealed row stays under the first tap through the compatibility blur ['+JSON.stringify(tap.trace)+']',tap.stable);
+      record(label+' · the FIRST tap chooses '+name+', not a second attempt',tap.landed);
+      p.w.__vv(0,0);await sleep(100);
+      if(!tap.landed){
+        // His identical second try: with focus gone, scroll the ordinary document to reveal the row, then tap again.
+        p.w.scrollTo(0,0);await sleep(100);const second=await viewTap(p,name,native);
+        record(label+' · diagnostic control: the second try works once the draft has lost focus',second.landed);
+      }
+    }
+    // A cancelled top-row press must not become an activation or strand the shell. This is the native scroll route,
+    // not a synthetic view click on pointerup; keyboard/VoiceOver activation still uses the existing click handler.
+    p=await boot('webkit',false);p.box.focus();p.w.__vv(411,340);await sleep(150);p.w.__vv(0,0);await sleep(150);await reveal(p);
+    const tab=p.el('view-programs'),tr=p.rect(tab),tx=tr.left+tr.width/2,ty=tr.top+tr.height/2;
+    pointer(p,tab,'pointerdown',tx,ty);p.box.blur();await sleep(50);
+    record('cancelled top-row press · blur keeps the shell only while that press is held, with no view chosen',p.shell()&&p.api.state.view==='chat');
+    pointer(p,tab,'pointercancel',tx,ty+150);await sleep(100);
+    record('cancelled top-row press · native panning cancels the hold without selecting Programs',!p.shell()&&p.api.state.view==='chat');
+    tab.click();await sleep(100);
+    record('ordinary click without pointer events · keyboard/VoiceOver route still selects Programs',p.api.state.view==='programs');
     record('no real transport was attempted and the actual scripts had no uncaught errors ['+fixture.errors.join('; ')+']',fixture.errors.length===0&&
       fixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/usage')));
   } catch(e) { checks.push({name:e.message,passed:false}); }
