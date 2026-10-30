@@ -103,9 +103,9 @@
       check(label+': nonempty notices still show',visible(el('sessions-notice')));el('sessions-notice').textContent='';
       check(label+': an empty notice takes no row',!visible(el('sessions-notice')));el('sessions-notice').hidden=true;
       show.value='showcase';show.dispatchEvent(new w.Event('change'));await sleep(20);
-      check(label+': Pinned only keeps its home stub, hides unrelated entries and the Manager family',!visible(family)&&
+      check(label+': Pinned only keeps its home section and saved fold, hides unrelated entries and the Manager family',!visible(family)&&
         [...list.children].map(n=>n.dataset.group).join(',')==='programs:showcase,programs:full'&&
-        list.querySelectorAll('.program-head').length===1&&list.querySelectorAll('.session-stub').length===1);
+        list.querySelectorAll('.program-head').length===1&&list.querySelectorAll('.session-stub').length===(api.state.sections.collapsed.has('programs:full')?0:1));
       show.value='all';show.dispatchEvent(new w.Event('change'));await sleep(20);
       check(label+': All brings back the family and all section homes while compacted',visible(family)&&sections.every(s=>[...list.children].some(n=>n.dataset.group===s.dataset.group)));
       const head=list.querySelector('.program-head[data-anchor="p:PINNED"]');head.click();await sleep(10);
