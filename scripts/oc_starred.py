@@ -65,7 +65,7 @@ async def sync_bounded(cores):
 
 
 async def fallback_cards(pins):
-    """Use the boom's ownership/liveness inventory, never infer a death from age."""
+    """Active stars in original timestamp/key order, with boom liveness; never infer death from age."""
     from oc_running import run_running
     from oc_view import PROGRAM_HEADER_RE
     buffer = io.StringIO()
@@ -79,7 +79,8 @@ async def fallback_cards(pins):
               if (match := PROGRAM_HEADER_RE.match(line))}
     cards, seals = ProgramCards(), oc_seal_ledger.read()
     groups = {key: [] for key in GROUPS}
-    for key, pin in pins.items():
+    for key in sorted(pins, key=lambda key: (pins[key]['pinned_at'], key)):
+        pin = pins[key]
         if not key.startswith('program:'):
             continue
         core = core_of(key.split(':', 1)[1])
@@ -123,7 +124,7 @@ def parser():
 #   id=oc-starred@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The agent twin of Cards: ask the pane first or join local cards/stars/seals with boom liveness through the one group rule; Keep/unkeep/bulk Clear mutate SessionPins directly without confirmation, and bounded throwaway sync heals all favorites without stale overwrite.,
+#   comment=The agent twin of Cards: pane first or active local stars in timestamp/key order with cards/seals and boom liveness through the one group rule; Keep/unkeep/Clear use SessionPins directly, whose program Clear retains exact metadata for restar. No confirmation; bounded throwaway sync heals active favorites without stale overwrite.,
 # ]
 async def run(args):
     pins = SessionPins()

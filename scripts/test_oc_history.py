@@ -1150,6 +1150,21 @@ def test_trim_pin_on_any_member_or_program_keeps_whole_program(trim_env, pin):
     assert {r['rule'] for r in trim_rows(plan).values()} == {'R4'}
 
 
+@pytest.mark.parametrize('clear', [False, True])
+def test_trim_pin_on_any_member_retained_program_is_not_protected(trim_env, clear):
+    e = trim_env
+    e.pins.set('program:ABC123')
+    e.pins.mark('program:ABC123', 'keep')
+    if clear:
+        e.pins.remove_many(['program:ABC123'])
+    else:
+        e.pins.set('program:ABC123', False)
+    assert json.loads(e.pins.path.read_text())['retained']['program:ABC123']['mark'] == 'keep'
+    plan = e.plan()
+    assert set(plan['eligible']) == {CC, OC}
+    assert plan['summary']['checks']['pinned_units'] == 0
+
+
 @pytest.mark.parametrize('state', ['live', 'pending', 'not-ended', 'unknown-owner'])
 def test_trim_one_live_or_not_ended_member_keeps_program_whole(trim_env, state):
     e = trim_env

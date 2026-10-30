@@ -23,29 +23,33 @@ _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|session:(?:opencode:ses_[A-Za-z0-
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,
 #   kind=ast,
-#   comment=The one session/program pin store: every mutation takes the in-process lock plus an fcntl sidecar lock, re-reads fresh inside it and atomically replaces a 0600 JSON file in a 0700 folder; set merges and keeps an existing pinned_at and mark, mark sets/removes one keep mark on an existing pin only, and remove_many/restore clear or restore whole entries without overwriting a newer pin; missing or unreadable is empty, unknown schemaVersion stays readable and there is no cap or expiry.,
+#   comment=The one star store: active pins alone reach readers; program unstar/Clear retain the whole entry in the same JSON document and restar restores it exactly. Every mutation keeps both locks and a fresh read plus atomic 0600 replace; Keep never invents a star and Undo never overwrites an active entry. Session pins and opted-out subclasses still delete outright; no cap or expiry.,
 # ]
 class SessionPins:
     """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
 
-    ``set(key, False)`` removes a whole entry; ``set(key)`` stars and, when the
-    entry exists, keeps its ``pinned_at`` and every other field (a mark survives a
-    repeated star). ``mark`` only touches an existing pin, so a Keep can never
-    invent a star, and returns whether the pin exists. ``remove_many``/``restore``
-    are the pane's atomic bulk clear and undo: a key re-starred before the undo
-    keeps its newer fields. Every mutation holds ``self.lock`` and then an
+    ``set(key, False)`` and ``remove_many`` remove active membership, retaining
+    whole program entries under ``retained`` in this same file. ``set(key)``
+    restores that exact entry, or creates a new timestamp if never starred;
+    repeated stars preserve every field. Session pins still delete outright;
+    stores with another payload (Showcase) opt out of retention. ``get``/``all``
+    and ``mark`` see ACTIVE pins only: retained metadata gives no inclusion or
+    trim protection, and a Keep never invents a star. ``restore`` is atomic Undo:
+    a currently active key keeps its newer fields. Every mutation holds ``self.lock`` and then an
     exclusive ``fcntl`` lock on a sidecar file (never the JSON file, which is
     atomically replaced) and reads fresh inside it, so CLI and pane writers never
     lose each other's stars or marks. Reads stay mtime/size cached and accept any
     ``schemaVersion``; there is no cap, expiry, gate or confirmation.
     """
 
+    _retain_programs = True
+
     def __init__(self, path=None, clock=time.time):
         self.path = Path(path if path is not None else oc_history_settings.load().pins_path)
         self.lock_path = self.path.with_name(self.path.name + '.lock')
         self.clock = clock
         self.lock = threading.Lock()
-        self._cache, self._stamp = {}, None
+        self._cache, self._retained, self._stamp = {}, {}, None
 
     @staticmethod
     def _check_key(key):
@@ -56,7 +60,7 @@ class SessionPins:
         try:
             stat = self.path.stat()
         except OSError:
-            self._cache, self._stamp = {}, None
+            self._cache, self._retained, self._stamp = {}, {}, None
             return self._cache
         stamp = (stat.st_mtime_ns, stat.st_size)
         if stamp != self._stamp:
@@ -66,8 +70,14 @@ class SessionPins:
                 self._cache = {key: dict(value) for key, value in pins.items()
                                if isinstance(value, dict) and type(value.get('pinned_at')) in (int, float)} \
                     if isinstance(pins, dict) else {}
+                retained = data.get('retained') if isinstance(data, dict) else None
+                self._retained = {key: dict(value) for key, value in retained.items()
+                                  if key.startswith('program:') and _PIN_KEY.fullmatch(key)
+                                  and key not in self._cache and isinstance(value, dict)
+                                  and type(value.get('pinned_at')) in (int, float)} \
+                    if isinstance(retained, dict) and self._retain_programs else {}
             except (OSError, ValueError):
-                self._cache = {}
+                self._cache, self._retained = {}, {}
             self._stamp = stamp
         return self._cache
 
@@ -88,7 +98,10 @@ class SessionPins:
                 os.close(fd)
 
     def _write(self, pins):
-        body = json.dumps({'schemaVersion': 1, 'pins': pins}, ensure_ascii=False, indent=1).encode('utf-8')
+        data = {'schemaVersion': 1, 'pins': pins}
+        if self._retained:
+            data['retained'] = self._retained
+        body = json.dumps(data, ensure_ascii=False, indent=1).encode('utf-8')
         fd, temp = tempfile.mkstemp(prefix='.session-pins-', dir=str(self.path.parent))
         try:
             with os.fdopen(fd, 'wb') as target:
@@ -123,16 +136,20 @@ class SessionPins:
             return {key: dict(value) for key, value in self._read().items()}
 
     def set(self, key, pinned=True):
-        """Star/unstar a contract-format pin, merging a star into the entry already there."""
+        """Star/unstar; program off/on restores every field, session off still deletes."""
         self._check_key(key)
 
         def change(pins):
             if pinned:
                 if key in pins:  # Keep the entry's exact pinned_at, mark and any other field.
                     return True, False
-                pins[key] = {'pinned_at': self.clock()}
+                entry = self._retained.pop(key, None) if self._retain_programs else None
+                pins[key] = entry if entry is not None else {'pinned_at': self.clock()}
                 return True, True
-            return False, pins.pop(key, None) is not None
+            entry = pins.pop(key, None)
+            if entry is not None and self._retain_programs and key.startswith('program:'):
+                self._retained[key] = dict(entry)
+            return False, entry is not None
 
         return self._change(change)
 
@@ -162,7 +179,7 @@ class SessionPins:
         return self._change(change)
 
     def remove_many(self, keys):
-        """Remove many pins in ONE locked write; returns the removed {key: full entry} mapping."""
+        """Clear in ONE locked write, remembering program entries; return full removed entries."""
         keys = list(keys)
         for key in keys:
             self._check_key(key)
@@ -173,12 +190,14 @@ class SessionPins:
                 entry = pins.pop(key, None)
                 if entry is not None:
                     removed[key] = dict(entry)
+                    if self._retain_programs and key.startswith('program:'):
+                        self._retained[key] = dict(entry)
             return removed, bool(removed)
 
         return self._change(change)
 
     def restore(self, entries):
-        """Merge removed entries back in ONE locked write; an existing pin keeps its newer fields.
+        """Undo in ONE locked write, retiring retained copies; an active pin keeps its newer fields.
 
         Returns the {key: entry} mapping actually restored: a key starred again before
         the undo is left exactly as it now is, so nothing newer is overwritten.
@@ -198,6 +217,7 @@ class SessionPins:
                 if key in pins:
                     continue
                 pins[key] = dict(entry)  # The exact pinned_at and every other field.
+                self._retained.pop(key, None)
                 restored[key] = dict(entry)
             return restored, bool(restored)
 

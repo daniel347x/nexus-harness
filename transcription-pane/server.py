@@ -2282,10 +2282,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._pins_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/pins behind the /m origin guard: GET answers every pin; POST sets/clears a pin or sets/removes its Keep mark through SessionPins without inventing a missing star. Exact schema, no query, no cap and no second store.,
+    #   comment=GET/POST /api/pins behind the /m origin guard: replies contain ACTIVE stars only; program off/on restores the exact retained entry through SessionPins and Keep never invents a star. Exact schema, no query, no cap and no second store.,
     # ]
     def _pins_route(self, query):
-        """The one ★ store: set/unset a pin or mark/unmark an existing pin as Keep."""
+        """Active ★ replies; SessionPins owns lossless program off/on and active-only Keep."""
         store = getattr(self.server, 'session_pins', None) or _session_universe.pins
         try:
             self._claude_origin()
@@ -2362,10 +2362,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._program_cards_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m-guarded card API: favorites and single cards join local files with the one pin store and existing universe/seal evidence through A's group rule. Only a deliberate single fresh read heals through A's locked sync with a two-second fail-soft deadline; atomic Clear/Undo retain exact pin fields and never seal.,
+    #   comment=The /m-guarded card API joins ACTIVE stars and local cards with existing universe/seal evidence through the shared group rule; only a single deliberate fresh read heals with a two-second fail-soft deadline. SessionPins owns lossless Clear/restar and full-entry Undo without clobbering an active star; neither seals.,
     # ]
     def _program_cards_route(self, path, query):
-        """Local quick-glance cards, one bounded fresh read, and the shared store's Clear/Undo."""
+        """Active favorite cards, one bounded fresh read, and lossless program Clear/Undo."""
         try:
             self._claude_origin()
             evidence = getattr(self.server, 'session_universe', _session_universe)

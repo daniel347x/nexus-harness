@@ -79,6 +79,59 @@ def test_keep_unkeep_and_clear_need_no_confirmation_and_preserve_timestamp(env, 
     data = json.loads(capsys.readouterr().out)
     assert data['cleared'] == [{'core': 'DONE01', 'pinned_at': 100}]
     assert env.pins.all() == {}
+    env.pins.clock = lambda: 999
+    env.pins.set('program:DONE01')
+    assert env.pins.get('program:DONE01') == {'pinned_at': 100}  # Unkeep before Clear stays unkept.
+
+
+@pytest.mark.parametrize('action', ['unstar', 'clear', 'undo'])
+def test_fallback_original_chronology_survives_removal_and_reinsertion(env, capsys, action):
+    # Deliberately not JSON insertion order; equal clocks have a stable key tie-break.
+    for core, at in [('CCCCCC', 30), ('BBBBBB', 10), ('AAAAAA', 10)]:
+        env.pins.clock = lambda at=at: at
+        env.seed(core, state='done', owed='none')
+
+    def ordered():
+        assert cli.main(['--json']) == 0
+        return [r['core'] for g in json.loads(capsys.readouterr().out)['groups'] for r in g['programs']]
+
+    expected = ['AAAAAA', 'BBBBBB', 'CCCCCC']
+    assert ordered() == expected
+    original = env.pins.all()
+    for core in expected:
+        key = 'program:' + core
+        if action == 'unstar':
+            env.pins.set(key, False)
+        else:
+            assert cli.main(['--clear', core, '--json']) == 0
+            assert json.loads(capsys.readouterr().out)['cleared'] == [
+                {'core': core, 'pinned_at': original[key]['pinned_at']}]
+        assert ordered() == [c for c in expected if c != core]
+        if action == 'undo':
+            env.pins.restore({key: original[key]})
+        else:
+            SessionPins(env.pins.path, clock=lambda: 9999).set(key)
+        assert ordered() == expected
+
+
+def test_cli_clear_keeps_full_metadata_and_off_keep_cannot_edit_it(env, capsys):
+    env.seed('DONE01', state='done', owed='none')
+    env.pins.mark('program:DONE01', 'keep')
+    # Hand-added fields are not part of the CLI receipt, but survive in the one store.
+    entry = {**env.pins.remove_many(['program:DONE01'])['program:DONE01'], 'extra': {'雪': 1}}
+    env.pins.restore({'program:DONE01': entry})
+    card_bytes = (env.cards.folder / 'DONE01.json').read_bytes()
+    assert cli.main(['--clear', 'DONE01', '--json']) == 0
+    assert json.loads(capsys.readouterr().out)['cleared'] == [{'core': 'DONE01', 'pinned_at': 100}]
+    assert cli.main(['--unkeep', 'DONE01', '--json']) == 0
+    reply = capsys.readouterr()
+    assert 'is not starred; mark unchanged' in reply.err
+    assert rows(json.loads(reply.out)) == {}
+    SessionPins(env.pins.path, clock=lambda: 999).set('program:DONE01')
+    assert env.pins.get('program:DONE01') == entry
+    assert cli.main(['--json']) == 0
+    assert rows(json.loads(capsys.readouterr().out))['DONE01']['reason'] == 'kept'
+    assert (env.cards.folder / 'DONE01.json').read_bytes() == card_bytes
 
 
 def test_clear_only_forgettable_by_default_explicit_core_can_clear_needs_you(env, capsys):

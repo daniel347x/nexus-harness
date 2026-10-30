@@ -212,16 +212,67 @@ class CardsRoutes(unittest.TestCase):
         self.seed('CARD01')
         self.seed('CARD02')
         self.pins.mark('program:CARD01', 'keep')
+        entries = self.pins.remove_many(['program:CARD01', 'program:CARD02'])
+        entries['program:CARD01']['extra'] = {'雪': [1, None]}
+        entries['program:CARD02']['extra'] = ['preserved']
+        self.pins.restore(entries)
         old = self.pins.all()
         code, data = self.change('clear', cores=['CARD01', 'CARD02'])
         self.assertEqual(code, 200)
+        self.assertEqual(data['cleared'], [{'core': key.split(':')[1], **entry} for key, entry in old.items()])
+        self.assertEqual(data['pins'], {})
         self.pins.clock = lambda: 9999
-        self.pins.set('program:CARD02')
+        code, reply = self.request('/api/pins', 'POST', {'schemaVersion': 1, 'key': 'program:CARD02', 'pinned': True})
+        self.assertEqual((code, reply['pins']), (200, {'program:CARD02': old['program:CARD02']}))
+        self.pins.mark('program:CARD02', 'keep')  # Undo must not clobber this newer active edit.
         code, restored = self.change('restore', cleared=data['cleared'])
         self.assertEqual(code, 200)
         self.assertEqual(self.pins.get('program:CARD01'), old['program:CARD01'])
-        self.assertEqual(self.pins.get('program:CARD02'), {'pinned_at': 9999})
+        self.assertEqual(self.pins.get('program:CARD02'), {**old['program:CARD02'], 'mark': 'keep'})
         self.assertEqual([p['core'] for p in restored['restored']], ['CARD01'])
+
+    def test_clear_undo_without_restar_restores_every_field(self):
+        self.seed('CARD01')
+        self.pins.mark('program:CARD01', 'keep')
+        original = self.pins.all()
+        code, cleared = self.change('clear', cores=['CARD01'])
+        self.assertEqual((code, cleared['pins']), (200, {}))
+        code, reply = self.change('restore', cleared=cleared['cleared'])
+        self.assertEqual((code, reply['pins']), (200, original))
+        self.assertEqual(reply['restored'], cleared['cleared'])
+        self.assertEqual(json.loads(self.path.read_text()).get('retained', {}), {})
+
+    def test_off_on_and_clear_restar_return_card_order_and_leave_text_untouched(self):
+        for core, at in [('CARD03', 30), ('CARD02', 10), ('CARD01', 10)]:
+            self.pins.clock = lambda at=at: at
+            self.seed(core)
+            self.pins.mark('program:' + core, 'keep')
+        original = self.pins.all()
+        text = {p.name: p.read_bytes() for p in self.cards.folder.glob('*.json')}
+
+        def ordered():
+            code, data = self.request()
+            self.assertEqual(code, 200)
+            return [p['core'] for g in data['groups'] for p in g['programs']]
+
+        expected = ['CARD01', 'CARD02', 'CARD03']
+        self.assertEqual(ordered(), expected)
+        for clear in (False, True):
+            for core in expected:
+                key = 'program:' + core
+                if clear:
+                    self.assertEqual(self.change('clear', cores=[core])[0], 200)
+                else:
+                    self.assertEqual(self.request('/api/pins', 'POST', {'schemaVersion': 1, 'key': key, 'pinned': False})[0], 200)
+                self.assertEqual(ordered(), [c for c in expected if c != core])
+                single = self.single(core)['program']
+                self.assertEqual((single['starred'], single['mark'], single['group']), (False, None, 'forgettable'))
+                self.httpd.session_pins = SessionPins(self.path, clock=lambda: 9999)
+                code, reply = self.request('/api/pins', 'POST', {'schemaVersion': 1, 'key': key, 'pinned': True})
+                self.assertEqual((code, reply['pins']), (200, original))
+                self.assertEqual(ordered(), expected)
+        self.assertEqual({p.name: p.read_bytes() for p in self.cards.folder.glob('*.json')}, text)
+        self.assertEqual(self.ledger, {})
 
     def test_malformed_queries_and_methods(self):
         for q in ('fresh=1', 'core=', 'core=bad', 'core=CARD01&core=CARD02', 'core=CARD01&fresh=0', 'core=CARD01&x=1'):

@@ -160,16 +160,33 @@ short-circuit the no-current-Result/resume rule, Owed, halt or Keep.
 ## Star store
 
 Every mutation in `SessionPins` uses its in-process lock **and** an fcntl sidecar
-file lock, with a fresh read inside. `set` merges an existing entry and retains
-its `pinned_at`, mark and other fields. `mark(key, 'keep'|None)` changes/removes
-only the mark, and does not create a missing star. Unstar removes the whole
-entry (and its mark). Missing-star mark returns False; otherwise True.
+file lock, with a fresh read inside, then atomically replaces the private 0600 JSON
+file. Active entries live in `pins`; unstar and Clear move whole **program** entries
+to `retained` in that same document (`{schemaVersion: 1, pins, retained?}`). Ordinary
+re-star restores the exact `pinned_at`, Keep and every other field; a never-starred
+program gets a new timestamp. Repeated stars preserve the active entry unchanged.
+`get`/`all` expose only active stars: retained records confer no live-list inclusion
+or history-trim protection and have no cap or expiry. Legacy files without
+`retained` and unknown schema versions remain readable. Session pins still delete
+outright, and the independent visual 📌 Showcase store opts out of retention.
+`mark(key, 'keep'|None)` changes/removes only an active star's mark; a missing star,
+including a retained program, returns False without writing; otherwise True.
 
 `remove_many(keys)` atomically removes those keys and returns their full
 entries keyed by pin key. `restore(entries)` atomically restores them, keeping
 original timestamps/fields. If a star already exists (a deliberate new action
-after Clear), its current fields win. These are storage helpers, not a second
+after Clear), its current fields win; restored entries leave `retained`. These are storage helpers, not a second
 user-facing clearing policy; the pane/CLI selects with the shared group rule.
+Cards and `oc.sh starred` (pane-backed or offline) order each group by original
+`pinned_at`, with the pin key breaking equal-time ties independently of reinsertion.
+Card text and execution are untouched; real work, seals and liveness can still
+change the derived group/colour during an unstarred interval.
+
+Activation requires the guarded pane-server restart, not a page reload; open tabs
+resync themselves, and no browser assets change for this store fix. Fresh CLI
+processes use the new code after integration. Before that restart the old pane
+still destroys entries on unstar and drops `retained` on **any** star-store write;
+its reader never mistakes retained records for active stars.
 
 ## Locked pane API (implemented by piece C)
 
@@ -185,9 +202,10 @@ confirmation dialog or stale-cache refusal.
   on the sidebar cycle. `from_workflowy_at` projects `workflowy_modified`.
 - `POST /api/program-cards/clear`:
   `{schemaVersion: 1, group: "forgettable"}` or `{schemaVersion: 1, cores: […]}`;
-  returns `{cleared: [{core, pinned_at}]}`.
+  returns `{cleared: [{core, pinned_at, …all original pin fields}], pins}`.
 - `POST /api/program-cards/restore`: takes that same cleared list back, restoring
-  the original `pinned_at` (not now).
+  the original entry, including `pinned_at` (not now) and Keep, only if not active.
+  Clear → ordinary ★ on restores that same retained entry without needing Undo.
 - `POST /api/pins`: retain existing set/unset shape; add
   `{schemaVersion: 1, key, mark: "keep"|null}`.
 

@@ -28,7 +28,7 @@ def default_path():
 #   id=opc-pane@Showcase,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The visual-only 📌 store: its own sidebar-showcase.json beside session-pins.json, the one ★ store never read or written — the shared canonical key grammar and SessionPins' locking/atomic-write discipline under its own `showcase` payload, all() and set() for the pane, no cap, expiry or confirmation.,
+#   comment=The visual-only 📌 store: its own sidebar-showcase.json and showcase payload, never the ★ store; inherits SessionPins' key grammar and locking/atomic replace but opts out of program-star retention so unpin still deletes outright. No cap, expiry or confirmation.,
 # ]
 class Showcase(SessionPins):
     """Showcase pins -> {key: {pinned_at: epoch seconds}}, in sidebar-showcase.json beside the stars.
@@ -40,8 +40,11 @@ class Showcase(SessionPins):
     never stars a program, a ★ pin is never a showcase pin, and nothing here reads
     cards, Workflowy or program records. ``all()`` answers every showcase pin,
     ``set(key)`` keeps an existing pin's exact ``pinned_at``, ``set(key, False)``
-    removes the entry, and there is no cap, expiry, gate or confirmation.
+    removes the entry outright (no retained star metadata), and there is no cap,
+    expiry, gate or confirmation.
     """
+
+    _retain_programs = False
 
     def __init__(self, path=None, clock=time.time):
         super().__init__(Path(path) if path is not None else default_path(), clock)

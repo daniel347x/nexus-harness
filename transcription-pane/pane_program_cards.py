@@ -7,7 +7,7 @@ from program_cards import GROUPS, core_of, group
 
 
 def snapshot(cards, pins, evidence, core=None):
-    """Join local files with existing evidence, never consult Workflowy."""
+    """Join active stars in timestamp/key order with local cards/evidence, never Workflowy."""
     stored = cards.all()
     stars = pins.all()
     rows = [row for side in evidence.snapshot() for row in side if type(row.get('live')) is bool]
@@ -34,8 +34,8 @@ def snapshot(cards, pins, evidence, core=None):
     if core is not None:
         return {**answer, 'program': project(core_of(core))}
     grouped = {key: [] for key in GROUPS}
-    # Preserve the original star chronology (Undo restores this order, too).
-    for key in sorted(stars, key=lambda key: stars[key]['pinned_at']):
+    # Restar and Undo preserve chronology; key breaks ties independently of reinsertion.
+    for key in sorted(stars, key=lambda key: (stars[key]['pinned_at'], key)):
         if key.startswith('program:'):
             program = project(key[len('program:'):])
             grouped[program['group']].append(program)

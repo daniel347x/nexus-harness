@@ -170,6 +170,18 @@ class ShowcaseStore(Routes):
             self.assertNotIn(key, reply['showcase'])
         self.assertEqual(self.store.all(), {})
 
+    def test_program_unpin_still_deletes_outright_without_retained_metadata(self):
+        self.store.clock = lambda: 1
+        self.store.set(self.PROGRAM)
+        self.store.set(self.PROGRAM, False)
+        self.assertEqual(json.loads(self.showcase_path.read_text()), {'schemaVersion': 1, 'showcase': {}})
+        fresh = Showcase(self.showcase_path, clock=lambda: 99)
+        fresh.set(self.PROGRAM)
+        self.assertEqual(fresh.get(self.PROGRAM), {'pinned_at': 99})
+        self.assertEqual(json.loads(self.showcase_path.read_text()),
+                         {'schemaVersion': 1, 'showcase': {self.PROGRAM: {'pinned_at': 99}}})
+        self.assertFalse(self.pins_path.exists())
+
     def test_no_cap_and_no_confirmation(self):
         keys = ['program:S%05d' % index for index in range(25)]
         for key in keys:

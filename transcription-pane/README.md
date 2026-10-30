@@ -370,6 +370,11 @@ as soon as its AP-ID is assigned (fork, fresh or scouted, forklifted or not); a 
 `SessionPins` store directly, without a running Manager App. A failed write warns and the launch
 continues; `--dry-run` only says it would star. Unstarring is Dan's alone: resumes, continuation legs,
 promotions, re-launches and seals never re-star, and nothing automatically unstars a program.
+Program ★ off/on restores the exact star entry: Keep, original `pinned_at` and all
+other per-favorite fields. While off, the full entry is remembered under `retained`
+in that same JSON file, not in active `pins`: no favorite, Cards membership,
+live-list star inclusion or history-trim protection. Session stars and the separate
+visual 📌 store keep deleting outright.
 A running favorite's full tree stays in Running now, with its yellow stub at
 the top of Favorite programs; an idle favorite's full tree is in Favorite programs. Both leave a
 yellow stub at home in their newest-created position (starred programs do not get the live-first
@@ -401,9 +406,13 @@ away ones included: Needs you as whole cards, Running with purpose only, the oth
 one-line cards that expand on a tap. Desktop uses two or three columns; phone uses one.
 Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, never seal).
 **Clear all N forgettable** clears exactly the cores shown in that rendered group, even if a
-recommendation changes before the press arrives. **Undo** restores their original `pinned_at` and
-Keep marks without overwriting a deliberately re-starred entry; it remains available if the pop-up
-is closed. No confirmation, favorite cap or expiry.
+recommendation changes before the press arrives. Clear → ordinary ★ on restores the
+same whole star entry as ★ off/on. **Undo** also restores their original fields without
+overwriting an active entry or a newer Keep edit; it remains available if the pop-up
+is closed. Cards and `oc.sh starred`, including its offline fallback, use original
+star chronology within each group (equal timestamps break by pin key). Card text
+and execution never change from these actions; real progress can still change the
+group and star colour. No confirmation, favorite cap or expiry.
 The pane reads `program-cards/CORE.json` beside `session-pins.json`, written by `oc.sh card`;
 `scripts/program_cards.py` supplies the one shared grouping rule over existing live/seal evidence.
 The sidebar's existing ten-second list cycle refreshes local cards only, including an open pop-up,
@@ -412,6 +421,11 @@ card paints local text first, then re-checks only that card in Workflowy within 
 failing soft to the visible local copy and its **from Workflowy** stamp. This heal uses the shared
 per-program lock and never replaces a newer local file with older Workflowy data. The pane never
 writes card text. Activate the API with the guarded pane-server restart, then reload desktop and `/m`.
+The lossless star-store change alone needs that restart but **no page reload**:
+open tabs resync themselves. Until the restart, the old pane still loses metadata
+on unstar and any of its star-store writes drops the new `retained` section.
+Fresh CLI processes use the change after integration; a reload alone cannot load
+the server's new Python.
 An old pane server's `view` 400 retries the legacy list; its pins 404 simply hides stars.
 **📦 History**, the selector's fourth entry, is the permanent log: every archived conversation (the daily sweep's
 archive, below), whole programs newest first, drawn by the same tree, rows and glances. Nothing reads the archive
@@ -876,12 +890,13 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `POST /api/claude/rename` — exactly `schemaVersion` 1, `backend:"claude"`, canonical `uuid`,
   `name` (≤80 printable characters; empty forgets the chosen name); same-origin JSON; writes the
   display-only name store, never identity, Send or a process.
-- `GET /api/pins` — `{schemaVersion:1,pins:{key:{pinned_at:<epoch seconds>}}}` from the one
+- `GET /api/pins` — `{schemaVersion:1,pins:{key:{pinned_at:<epoch seconds>,…}}}` from the one
   `SessionPins` store (settings `pins_path`); a missing file means empty. `POST /api/pins` takes
   exactly `{schemaVersion:1,key,pinned:<Boolean>}` or `{schemaVersion:1,key,mark:"keep"|null}`, same-origin JSON under rename's origin rules,
   and returns the same envelope. Keys are `program:CORE` or `session:claude:cc-UUID`, its
   `/agent-ID` subagent, or `session:opencode:ses_…`. A malformed key is 400. Mark changes only an
-  existing star; a missing star is not created. No cap or expiry.
+  existing active star; a missing star is not created. Replies contain active stars only;
+  program off/on restores the whole retained entry, session off deletes outright. No cap or expiry.
 - `GET /api/showcase` — `{schemaVersion:1,showcase:{key:{pinned_at:<epoch seconds>}}}` from the
   independent `sidebar-showcase.json`. `POST /api/showcase` takes exactly
   `{schemaVersion:1,key,pinned:<Boolean>}` and returns the same envelope. Same canonical
@@ -897,10 +912,12 @@ handling; no cross-origin OPTIONS grant; no-store):
   loopback callers without Origin; no CORS preflight.
 - `POST /api/program-cards/clear` — `{schemaVersion:1,group:"forgettable"}` or
   `{schemaVersion:1,cores:[…]}` unstars through `SessionPins.remove_many`, never seals. Returns
-  `cleared:[{core,pinned_at,…original pin fields}]` and `pins`. The browser sends the exact
+  `cleared:[{core,pinned_at,…original pin fields}]` and active `pins`, retaining whole program
+  entries in the same store so ordinary ★ on also restores them. The browser sends the exact
   rendered `cores`, not the group selector. `POST /api/program-cards/restore` takes
   `{schemaVersion:1,cleared:[…]}` and returns `restored` plus `pins`, restoring original fields
-  only where a star has not since been deliberately re-added. Both use the same-origin JSON policy.
+  only where no star is currently active (never clobbering newer active edits), and removing
+  the restored retained copies. Both use the same-origin JSON policy.
 - `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
   control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
   same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a

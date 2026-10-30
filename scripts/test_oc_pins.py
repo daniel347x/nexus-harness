@@ -273,6 +273,132 @@ def test_set_merges_and_mark_removal_with_unstar(tmp_path):
     pins.mark('program:5CKYAT', 'keep')
     assert pins.set('program:5CKYAT', False) is False
     assert pins.get('program:5CKYAT') is None and pins.all() == {}
+    assert pins.set('program:5CKYAT') is True
+    assert pins.get('program:5CKYAT') == {'pinned_at': 5, 'mark': 'keep'}
+
+
+@pytest.mark.parametrize('clear', [False, True])
+def test_program_off_on_preserves_full_entry_across_cycles_and_processes(tmp_path, clear):
+    path = tmp_path / 'pins.json'
+    key = 'program:5CKYAT'
+    entry = {'pinned_at': 12.345, 'mark': 'keep', 'hand_added': {'雪': [1, None, True]}}
+    unrelated = {SESSION: {'pinned_at': 7, 'note': 'leave alone'},
+                 'program:OTHER1': {'pinned_at': 20}}
+    # Legacy schema 1, with no retained section, loads without migration or field loss.
+    path.write_text(json.dumps({'schemaVersion': 1, 'pins': {key: entry, **unrelated}}))
+    assert SessionPins(path).all() == {key: entry, **unrelated}
+    for cycle in range(3):
+        pins = SessionPins(path, clock=lambda: 9999)
+        if clear:
+            assert pins.remove_many([key, key]) == {key: entry}
+        else:
+            assert pins.set(key, False) is False
+        assert pins.get(key) is None and pins.all() == unrelated
+        assert json.loads(path.read_text())['retained'] == {key: entry}
+        before = path.read_bytes()
+        assert pins.mark(key, 'keep') is False
+        assert pins.mark(key, None) is False
+        assert pins.set(key, False) is False
+        assert pins.remove_many([key]) == {}
+        assert path.read_bytes() == before  # No hidden Keep edit or repeated-off write.
+        if cycle == 1:
+            subprocess.run([sys.executable, '-c',
+                'import sys; sys.path.insert(0, sys.argv[1]); from oc_pins import SessionPins; '
+                'SessionPins(sys.argv[2], clock=lambda: 9999).set(sys.argv[3])',
+                str(SCRIPTS), str(path), key], check=True, timeout=30)
+        else:
+            assert SessionPins(path, clock=lambda: 9999).set(key) is True
+        assert SessionPins(path).all() == {key: entry, **unrelated}
+        assert json.loads(path.read_text()).get('retained', {}) == {}
+
+
+def test_retained_program_entries_survive_fresh_locked_atomic_writes(tmp_path):
+    path = tmp_path / 'private' / 'pins.json'
+    first, stale = SessionPins(path, clock=lambda: 1), SessionPins(path, clock=lambda: 2)
+    first.set('program:FIRST1')
+    first.mark('program:FIRST1', 'keep')
+    original = first.get('program:FIRST1')
+    assert stale.all() == {'program:FIRST1': original}  # Prime an older cache.
+    first.set('program:FIRST1', False)
+    replace = os.replace
+    writes = []
+
+    def observed_replace(source, target):
+        value = json.loads(Path(source).read_text())
+        assert value['retained'] == {'program:FIRST1': original}
+        assert stat.S_IMODE(Path(source).stat().st_mode) == 0o600
+        writes.append(value)
+        replace(source, target)
+
+    with patch('oc_pins.os.replace', side_effect=observed_replace):
+        stale.set('program:SECOND')
+    assert len(writes) == 1 and writes[0]['pins'] == {'program:SECOND': {'pinned_at': 2}}
+    first.set('program:FIRST1')
+    assert first.all() == {'program:FIRST1': original, 'program:SECOND': {'pinned_at': 2}}
+
+
+def test_retained_records_are_not_stars_to_the_base_reader(tmp_path):
+    pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 1)
+    pins.set('program:5CKYAT')
+    pins.mark('program:5CKYAT', 'keep')
+    pins.set(SESSION)
+    pins.set('program:5CKYAT', False)
+    data = json.loads(pins.path.read_text())
+    assert data['retained'] == {'program:5CKYAT': {'pinned_at': 1, 'mark': 'keep'}}
+    # Exact base-3cc52d8 _read acceptance logic, not a new-code active filter.
+    active = data.get('pins') if isinstance(data, dict) else None
+    base_read = {key: dict(value) for key, value in active.items()
+                 if isinstance(value, dict) and type(value.get('pinned_at')) in (int, float)} \
+        if isinstance(active, dict) else {}
+    assert base_read == pins.all() == {SESSION: {'pinned_at': 1}}
+
+
+def test_program_clear_restar_then_undo_keeps_newer_active_fields(tmp_path):
+    pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 1)
+    original = {'pinned_at': 0.5, 'mark': 'keep', 'extra': ['exact']}
+    pins.restore({'program:5CKYAT': original})
+    removed = pins.remove_many(['program:5CKYAT'])
+    pins.clock = lambda: 99
+    pins.set('program:5CKYAT')
+    assert pins.get('program:5CKYAT') == original
+    pins.mark('program:5CKYAT', None)  # A real edit after reactivation wins over old Undo.
+    before = pins.path.read_bytes()
+    assert pins.restore(removed) == {}
+    assert pins.path.read_bytes() == before
+    assert pins.get('program:5CKYAT') == {'pinned_at': 0.5, 'extra': ['exact']}
+    pins.set('program:5CKYAT', False)
+    pins.set('program:5CKYAT')
+    assert pins.get('program:5CKYAT') == {'pinned_at': 0.5, 'extra': ['exact']}
+
+
+def test_session_unstar_still_discards_the_entry(tmp_path):
+    pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 1)
+    pins.restore({SESSION: {'pinned_at': 0, 'mark': 'keep', 'extra': 1}})
+    pins.set(SESSION, False)
+    assert pins.all() == {} and json.loads(pins.path.read_text()).get('retained', {}) == {}
+    pins.set(SESSION)
+    assert pins.get(SESSION) == {'pinned_at': 1}
+
+
+def test_retained_reads_unknown_schema_and_ignores_malformed_entries(tmp_path):
+    path = tmp_path / 'pins.json'
+    original = {'pinned_at': 0, 'mark': 'keep', 'extra': [1]}
+    path.write_text(json.dumps({'schemaVersion': 99, 'pins': {'program:ACTIVE': {'pinned_at': 2}},
+                               'retained': {'program:5CKYAT': original, SESSION: original,
+                                            'program:bad': original, 'program:ACTIVE': original,
+                                            'program:BOOL01': {'pinned_at': True}, 'program:NODICT': []}}))
+    pins = SessionPins(path, clock=lambda: 99)
+    assert pins.all() == {'program:ACTIVE': {'pinned_at': 2}}
+    pins.set('program:5CKYAT')
+    assert pins.get('program:5CKYAT') == original
+    pins.set(SESSION)
+    assert pins.get(SESSION) == {'pinned_at': 99}
+    for body in ('not json', '[]', '{"pins": [], "retained": []}',
+                 '{"pins": {}, "retained": {"program:5CKYAT": {}}}'):
+        path.write_text(body)
+        assert pins.all() == {}
+        pins.set('program:5CKYAT')
+        assert pins.get('program:5CKYAT') == {'pinned_at': 99}
 
 
 def test_mark_never_creates_a_star_and_validates_before_writing(tmp_path):

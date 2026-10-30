@@ -175,6 +175,20 @@ class Pins(Routes):
             self.assertNotIn(key, reply['pins'])
         self.assertEqual(self.pins.all(), {})
 
+    def test_program_off_on_replies_restore_full_entry_across_store_instances(self):
+        original = {'pinned_at': 12.345, 'mark': 'keep', 'hand_added': {'雪': [1, None]}}
+        self.pins.restore({self.PROGRAM: original})
+        for _ in range(3):
+            status, reply = self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'pinned': False})
+            self.assertEqual((status, reply), (200, {'schemaVersion': 1, 'pins': {}}))
+            self.assertEqual(self.request('/api/pins')[1]['pins'], {})
+            before = self.pins_path.read_bytes()
+            self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'mark': None})
+            self.assertEqual(self.pins_path.read_bytes(), before)
+            self.httpd.session_pins = SessionPins(self.pins_path, clock=lambda: 9999)
+            status, reply = self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'pinned': True})
+            self.assertEqual((status, reply), (200, {'schemaVersion': 1, 'pins': {self.PROGRAM: original}}))
+
     def test_a_malformed_key_is_a_400_and_writes_nothing(self):
         for key in ('', 'UHZREM', 'cc-11111111-2222-4333-8444-555555555555', 'program:UHZRE',
                     'program:uhzrem', 'session:claude:cc-NOT-A-UUID', 'session:opencode:ses_',

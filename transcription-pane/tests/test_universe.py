@@ -129,6 +129,20 @@ class UniverseTests(unittest.TestCase):
             pins.set('program:OLD001', False)
             self.assertEqual(state.project('week', NOW)[0], {'session:opencode:' + free})
 
+    def test_retained_program_metadata_has_no_star_inclusion(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            stars = SessionPins(Path(scratch) / 'stars.json')
+            state = UniverseEvidence(settings=self.settings, pins=stars, ledger=lambda: {'OLD001': {}})
+            state.publish('claude', [row('claude:cc-old', program='OLD001')])
+            stars.set('program:OLD001')
+            stars.mark('program:OLD001', 'keep')
+            self.assertEqual(state.project('week', NOW)[0], {'program:OLD001'})
+            stars.set('program:OLD001', False)
+            self.assertIn('retained', stars.path.read_text())
+            self.assertEqual(state.project('week', NOW)[0], set())
+            stars.set('program:OLD001')
+            self.assertEqual(state.project('week', NOW)[0], {'program:OLD001'})
+
 
 if __name__ == '__main__':
     unittest.main()
