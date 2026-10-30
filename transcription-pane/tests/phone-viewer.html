@@ -129,11 +129,15 @@
     el('view-programs').click();
      const item=t=>[...pd.querySelectorAll('#sessions-list .session-item, #sessions-pinned .session-item')].find(n=>n.querySelector('.role-word')?.textContent===t);
     await until(()=>(pd=programs.contentDocument)&&item('Conductor:')&&item('Quick worker:')&&pd.querySelector('.oc-item'),'Programs list');
-    const conductorRow=item('Conductor:'),chip=conductorRow.querySelector(':scope > .session-read'),copy=conductorRow.querySelector('.session-actions > .session-copy');
-    const pw=programs.contentWindow,name=conductorRow.querySelector('.name-text').getBoundingClientRect(),chipBox=chip.getBoundingClientRect();
-    check('Programs: every Claude row has a small Read › chip beside ⧉, clear of the name; OpenCode rows have none on the row',
-      chip?.textContent==='Read ›'&&chip.getAttribute('role')==='button'&&chipBox.right<=copy.getBoundingClientRect().left+1&&name.right<=chipBox.left+1&&
-      !!item('Manager:').querySelector('.session-read')&&!pd.querySelector('.oc-item .session-read')&&pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1);
+    const conductorRow=item('Conductor:'),pw=programs.contentWindow;
+    const readRow=row=>{row.querySelector('.session-menu > .sidebar-menu-toggle').click();const read=pd.querySelector('body > .sidebar-menu-panel > .session-read');read.click();};
+    check('Programs: Claude Managers, Conductors, workers and OpenCode keep Read › in the row menu, never on the row',
+      [item('Manager:'),conductorRow,item('Quick worker:'),pd.querySelector('.oc-item')].every(row=>
+        !row.querySelector(':scope > .session-read')&&row.querySelector('.sidebar-menu-panel > .session-read')?.getAttribute('role')==='menuitem')&&
+      pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1);
+    conductorRow.querySelector('.sidebar-menu-toggle').click();
+    const chip=pd.querySelector('body > .sidebar-menu-panel > .session-read');
+    check('Read menu item is labelled, touch-sized and in the viewport',chip?.dataset.menuLabel==='Read ›'&&chip.getBoundingClientRect().height>=44&&chip.getBoundingClientRect().right<=pd.documentElement.clientWidth);
     const before=fx.programRequests.length;
     chip.click();
     await until(()=>api.state.viewing&&text().includes('CONDUCTOR_ANSWER'),'Conductor view');
@@ -188,7 +192,7 @@
     // A native subagent of the worker: expand it under its row, then its own Read ›.
     el('view-programs').click();item('Quick worker:').querySelector('.session-open').click();
     await until(()=>pd.querySelector('.sidebar-child .session-read'),'subagent chip');
-    pd.querySelector('.sidebar-child .session-read').click();
+    readRow(pd.querySelector('.sidebar-child'));
     await until(()=>text().includes('SUBAGENT_ANSWER'),'subagent view');
     check('Read › on a native subagent views it by its transcript handle; its prompt reads Prompt',api.state.viewing.label==='Subagent'&&!api.state.viewing.executionId&&
       [...el('messages').querySelectorAll('.m-role')].map(n=>n.textContent).join('|')==='Prompt|Subagent'&&el('managers').querySelectorAll('.m-viewer').length===1&&
@@ -263,11 +267,11 @@
     await api.send();
     check('Send then goes to the Manager once, exactly as before',fx.posts.length===1&&fx.posts[0][0]==='/api/claude/send'&&fx.posts[0][1].executionId===selected&&
       fx.posts[0][1].original==='My unsent draft for the Manager 雪'&&box.value==='');
-    el('view-programs').click();item('Conductor:').querySelector(':scope > .session-read').click();
+    el('view-programs').click();readRow(item('Conductor:'));
     await until(()=>api.state.viewing&&text().includes('CONDUCTOR_ANSWER'),'second view');
     el('managers').querySelector('.m-viewer-close').click();await until(()=>!api.state.viewing&&text().includes('MANAGER_ANSWER'),'✕');
     check('✕ also returns to the Manager',api.state.selected===selected&&api.state.selectionRevision===revision);
-    el('view-programs').click();item('Manager:').querySelector(':scope > .session-read').click();await sleep(30);
+    el('view-programs').click();readRow(item('Manager:'));await sleep(30);
     check('Read › on a listed Manager opens it as itself (its chip and composer), never as a viewer',!api.state.viewing&&api.state.view==='chat'&&api.state.selected===selected);
     // Clickable handles (handle-links.js in both frames): a handle opens in the View tab as Node, from Chat and from Programs.
     const para=d.createElement('p');para.textContent='Socket: [ap:TAPME1] for this run';el('messages').append(para);para.scrollIntoView({block:'center'});

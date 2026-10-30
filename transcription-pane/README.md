@@ -268,7 +268,7 @@ children every three seconds (paused while hidden), each shown as its descriptio
 turns recorded (dim: `manager-quick · Opus 5.5 · high`; the type's level suffix is dropped only when it is exactly the
 one level recorded; nothing recorded yet: the type alone; the full `Manager-Session-181 ▸ manager-quick · description` on hover);
 expanding another session reads its children once.
-Click a child's **▤** conversation icon on desktop (Read › on the phone) to follow its recorded messages, thinking summaries and tool calls at
+Click a child's **▤** conversation icon on desktop (**⋯ → Read ›** on the phone) to follow its recorded messages, thinking summaries and tool calls at
 600ms cadence. This is the contained JSONL reader, not another process or viewer;
 native transcripts record completed message blocks, not every streaming token.
 More subagents pages through every discovered child; a later page stays put until
@@ -605,8 +605,8 @@ same display-only `session-names.json` as New Manager. Every row's name line (it
 Claude and OpenCode rows, with a common left gutter; every line of the entry under it (metadata, telemetry, note, waits,
 twin, glance) starts `--row-cont-indent` (16px) further right, just past a child session's name, so an entry's details
 read as its own. The second line is one point larger and a little brighter
-(phone Programs and glare follow). The session's **☆/★** and conversation opener (**▤** on desktop,
-**Read ›** on phone) stay exposed. Its right-hand **⋯** holds **✎ Rename** (desktop Claude only),
+(phone Programs and glare follow). The session's **☆/★** and desktop **▤** conversation opener stay exposed;
+on phone, use **⋯ → Read ›**. The right-hand **⋯** also holds **✎ Rename** (desktop Claude only),
 **⧉ Copy**, **💬 Glance**, and **◉ · ⊞** on every row with sessions beneath it (both backends,
 programs and freestanding trees). The row's **◉** first
 collapses everything beneath it if anything is open; otherwise it opens only the minimal path to
@@ -3393,7 +3393,7 @@ keeping their thumb width and sliding on 390 and 375 px phones, the normal colou
 greys near white, small print larger), a Programs frame and a View frame opened then starting lit with no storage of their own, a tap off
 reaching the frames at once, another tab's change followed, and a reload starting lit before the first paint.
 `phone-viewer.html` loads the actual `/m` page with the actual `/m-programs.html` sidebar in its frame:
-real Read › / Read conversation › taps open a Conductor, a native subagent and an OpenCode session
+real **⋯ → Read ›** / Read conversation › taps open a Conductor, a native subagent and an OpenCode session
 read-only (their readers and role labels, tool bodies from each backend's tool-record, ⤒ First /
 ↓ Latest, a refused other-execution page, the resync after re-issued handles, a message from anywhere
 else ignored; a Claude Write's and an OpenCode multi-file patch's Diff, an OpenCode write's label), while the Manager's draft, selection and Send stay untouched until its chip brings it back; a handle tapped in Chat

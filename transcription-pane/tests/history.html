@@ -130,8 +130,9 @@
     await until(()=>pd.getElementById('sessions-list').textContent.includes('archived program'),'phone History list');
     fx.phoneDrawMs=Math.round(performance.now()-pStart);
     openProgram(pd);
-    let chip;await until(()=>chip=[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('the archived seat'))?.querySelector(':scope > .session-read'),'phone archived seat row');
-    check('phone: an archived row carries the Read › chip',chip?.textContent==='Read ›');
+    let row;await until(()=>row=[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('the archived seat')),'phone archived seat row');
+    row.querySelector('.sidebar-menu-toggle').click();const chip=pd.querySelector('body > .sidebar-menu-panel > .session-read');
+    check('phone: an archived row carries Read › in its menu',chip?.dataset.menuLabel==='Read ›'&&chip.getAttribute('role')==='menuitem');
     const at=fx.requests.length;chip.click();
     await until(()=>papi.state.viewing&&m('messages').textContent.includes('ARCHIVED_ANSWER'),'phone archived Chat');
     check('phone: Read › opens the archived conversation read-only in Chat by its key, never a live read or a Manager',papi.state.viewing.backend==='history'&&papi.state.viewing.key===fx.keys.seat&&

@@ -823,6 +823,20 @@ test('U2.2 stars cover program, Claude, native subagent and OpenCode rows on des
   }
 });
 
+test('compact rows: Read is a phone menu item for Claude, OpenCode and native subagents; desktop keeps its conversation icon',async()=>{
+  for(const sidebarOnly of [false,true]){
+    const c=cond(1,'READ01',1,{capabilities:{subagents:true}}),oc=ocRow('readtask',{program:'READ01'});
+    const child={...host,source:'native',role:'subagent',parentUuid:c.uuid,agentId:'read-child',sessionRef:'read-child',title:'read child'};
+    const f=fixture(sessionsOf(c,child),{sidebarOnly,opencode:()=>ocEnv([oc])});
+    await f.api.list();await f.api.ocList();await f.flush();
+    f.api.state.lineageOpen.set('p:READ01',true);f.api.state.expanded.add(c.sessionRef);f.api.inventory();
+    const reads=find(f.el('sessions-list'),'session-read');
+    assert.equal(reads.length,sidebarOnly?3:0);
+    for(const read of reads){assert.equal(read.parentNode.className,'sidebar-menu-panel');assert.equal(read.getAttribute('role'),'menuitem');assert.equal(read.dataset.menuLabel,'Read ›');}
+    assert.equal(find(f.el('sessions-list'),'session-conversation').length,sidebarOnly?0:3);
+  }
+});
+
 test('U2.2 overlapping star toggles preserve the last intent in the one server store',async()=>{
   let pins={};const actions=[],f=fixture(undefined,{pins:(_url,options)=>{
     if(options.method==='POST'){const body=JSON.parse(options.body);actions.push(body.pinned);if(body.pinned)pins[body.key]={pinned_at:123};else delete pins[body.key];}

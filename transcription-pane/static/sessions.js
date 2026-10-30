@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Shared viewer/sidebar owner: desktop/phone compact headers, one-line sticky program headings and actions menus retain original controls; section and Pinned filters keep whole-view placement and stubs while roles stay flat. Session-star paths reuse scoped folds independently of activity; History uses the ordinary scope selector. Open menus hold replacement; validation pins and detail lanes stay intact.,
+    //   comment=Shared viewer/sidebar owner: phone session Read lives in the actions menu; desktop conversation icons and program controls stay put. Compact headers and section/Pinned filters retain whole-view placement and stubs while roles stay flat. Session-star paths reuse scoped folds independently of activity; open menus hold replacement and detail lanes stay intact.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -1227,19 +1227,19 @@
       button.title=claudeTurnTimes(row)+'\n'+(row.title || type)+(facts?'\n'+facts.title:'')+' · native subagent · view-only; transcript growth is not task acceptance';
       button.setAttribute('aria-pressed',String(isSelected(row)));
       if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
-      if(readable(row)){button.classList.add('readable');button.append(readChip(claudeOpen(row,desc || type)));}
       button.dataset.anchor='a:'+identityOf(parent)+':'+(row.agentId || row.sessionRef);
       const star=starButton(starKey(row));if(star)button.children[0].append(star);
       // Native subagents have no children here: only their icon opens the desktop conversation.
       if(!sidebarOnly)button.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row)));
       const copy=element('span','⧉','session-copy');copy.title='Copy session ID';pressable(copy,()=>copyText(copy,row.uuid || row.agentId || row.sessionRef));
-      button.append(overflowMenu([copy],'Subagent actions','session-menu'));
+      button.append(overflowMenu([readable(row)?readChip(claudeOpen(row,desc || type)):null,copy],'Subagent actions','session-menu'));
       return button;
     }
-    // Phone Programs only: Read › asks the phone page around this frame to open the session read-only
+    // Phone Programs only: the row menu's Read › (or a glance/wait link) asks the phone page around this frame to open the session read-only
     // in its Chat (m.js accepts it only from this frame and origin). The desktop sidebar never shows it.
     function readChip(session,label='Read ›',cls='session-read') {
-      const chip=element('span',label,cls);chip.title='Read this conversation in Chat (read-only)';chip.setAttribute('aria-label',chip.title);
+      const chip=element('span',cls==='session-read'?'▤':label,cls);if(cls==='session-read')chip.dataset.menuLabel=label;
+      chip.title='Read this conversation in Chat (read-only)';chip.setAttribute('aria-label',chip.title);
       pressable(chip,()=>{if(view?.parent && view.parent!==view)view.parent.postMessage({type:'open-session',schemaVersion:1,session:historyOpen(session) || session},origin);});
       return chip;
     }
@@ -2580,7 +2580,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode rows keep their star and conversation opener exposed; copy, glance, visual pin and scoped subtree folds move into the shared actions menu on either device. Row/tree taps, validated Manager targeting and glance/detail lanes remain separate.,
+    //   comment=OpenCode rows keep the desktop conversation icon exposed; phone Read joins copy, glance, visual pin and scoped subtree folds in the shared actions menu. Session stars, row/tree taps, validated Manager targeting and glance/detail lanes remain separate.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),waits=blockingWaits(r);
@@ -2637,7 +2637,7 @@
         item.append(button);
         // Phone: a row with sessions under it opens or closes them; its glance moves to a small chip.
         if(tap){button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));}
-        item.classList.add('readable');item.append(readChip({backend:'opencode',id:r.id,title:r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'}));
+        actions.append(readChip({backend:'opencode',id:r.id,title:r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'}));
       } else {
         // Desktop: row = children, ▤ = conversation/validated Manager target, 💬 = glance.
         const selected=ocSelected(r.id);item.classList.toggle('selected',selected);
@@ -2741,7 +2741,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees with one drawing per entry: section and Pinned filters prune the existing whole-view groups by entry identity retaining headings placement home order and stubs; role filters stay flat. Menus hold replacement. Favorite paths paging login labels scoped folds pins/cards and independent detail/conversation lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees with one drawing per entry and phone Read in each session menu: section and Pinned filters retain headings placement home order and stubs; role filters stay flat. Menus hold replacement. Favorite paths paging login labels scoped folds pins/cards and independent detail/conversation lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -2938,7 +2938,7 @@
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         const actions=element('span',undefined,'session-actions');
-        if(readable(row)){item.classList.add('readable');item.append(readChip(claudeOpen(row,displayName(row))));}
+        if(readable(row))actions.append(readChip(claudeOpen(row,displayName(row))));
         if(!sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
           const pencil=element('span','✎','session-rename');pencil.title='Rename this session (display name only; an empty name restores the automatic one)';
           pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));actions.append(pencil);
