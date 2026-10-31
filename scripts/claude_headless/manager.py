@@ -118,8 +118,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   worker** (no `--forklift`) does one job and launches no program; use it when the job rests on this
   conversation (a fix, a reconnaissance, a job you would otherwise spend minutes briefing), including
   reconnaissance before you seed a full program (its report is a local Anchor Point in the session
-  Dock, `🍴 Result · ‹title›`, `ap_id: auto`; its final message names that AP-ID first: read it and carry
-  what the program needs into the Brief). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
+  Dock, `🍴 Result · ‹title›`: read it and carry what the program needs into the Brief). A **forklift** (`--forklift`; Dan says "forklift …") prepares and
   launches one program for you (a quick program, fresh or scouted, or a full program from Dan's spine),
   writing the program's records as you would; "kick off" or "launch" without it means you launch it
   yourself. On "forklift X", zero preparation: one background call with a title naming its part,
@@ -148,13 +147,17 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   Its start (the proof, the fork; normally under
   10 s) runs in the background before it waits, inside the task's 1 h ceiling. No id: the script finds
   this conversation by the call itself and forks you; the first message says it is a fork doing one
-  job for you: a quick fork worker, or the Manager for its one forklift job. **The call is the doorbell;
-  you set none.** A quick fork worker's rings when it finishes and prints its final message, AP-ID
-  first: read the result Anchor Point and report it to Dan. A forklift's rings
-  once, when the forklift is done: with its program's launch line, or at once if it launched nothing
-  (its final message says why, or asks Dan's decision). Whatever its route, a forklift also leaves one
-  receipt, a local `🚜 Forklift · ‹title›` Anchor Point in the session Dock whose AP-ID leads its final
-  message: read it, as you read a fork's `🍴 Result`. `--doorbell program` (Dan asks to hear when a
+  job for you: a quick fork worker, or the Manager for its one forklift job. **The launch prints the
+  fork's result AP-ID; the fork fills it in.** Before its first message the call makes that Anchor Point
+  in the session Dock (`🍴 Result · ‹title›`, a forklift's receipt `🚜 Forklift · ‹title›`) and prints its
+  AP-ID on its first line, so Residue, a doorbell Anchor Point or the Board can cite it at once; the
+  fork's final message leads with the same ID. Only its `Created by …` line after the fork has ended
+  means the fork died before reporting. A `⚠️ … not pre-created` line means the fork creates its own,
+  AP-ID first in its final message. **The call is the doorbell; you set none.** A quick fork worker's
+  rings when it finishes and prints its final message: read the result Anchor Point and report it to
+  Dan. A forklift's rings once, when the forklift is done: with its program's launch line, or at once if
+  it launched nothing (its final message says why, or asks Dan's decision). Whatever its route, a
+  forklift fills in its receipt: read it, as you read a fork's `🍴 Result`. `--doorbell program` (Dan asks to hear when a
   quick program is done) then waits on that program's Conductor and rings when it stops; `--doorbell
   none` rings nothing. Only your own process ending (a restart, a crash) stops a doorbell unheard, as it
   does every doorbell; the fork runs on, and `oc.sh seat info cc-… --tail 20000` reads its result. Exit 2:

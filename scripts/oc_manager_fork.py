@@ -186,7 +186,7 @@ def context_reading(session):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode backend of oc_seat start_manager_fork: native session env and Manager authority; exact calling-shell history proof; context-status room; under one shared start lock cap and durable per-call claim then native fork before the next message. Preserve agent/model/location and shared opening doctrine; first-prompt failures retain the known fork id and claim. No Claude-host dependency.,
+#   comment=OpenCode backend of oc_seat start_manager_fork: native session env and Manager authority; exact calling-shell history proof; context-status room; under one shared start lock cap and durable per-call claim then native fork before the next message, then the fork's result AP (oc_seat.fork_receipt; no refusal can leave one) on the announce line and in the first message. Preserve agent/model/location and shared opening doctrine; first-prompt failures retain the known fork id and claim. No Claude-host dependency.,
 # ]
 def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None):
     import oc_running
@@ -242,15 +242,17 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
             raise
         claims[call] = {"state": "allocated", "id": sid, "entry": entry}
         save()
+        receipt = oc_seat.fork_receipt(title=title, sid=sid, forklift=forklift, session=number)  # the fork exists
         print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {sid} · fork of {me} "
-              f"(Manager-Session-{number}) · {model_ref_str(model)} · OpenCode · {title}", flush=True)
+              f"(Manager-Session-{number}) · {model_ref_str(model)} · OpenCode · {title}"
+              + (f" · {'receipt' if forklift else 'result'} {receipt}" if receipt else ""), flush=True)
         if variant:
             set_model(sid, model)
         bell = ("none" if doorbell == "none" else "foreground" if not background else
                 (doorbell or "launch") if forklift else "done")
         prompt = oc_seat.manager_fork_prompt(sid=sid, manager=me, session=number, model=model_ref_str(model),
                     effort=model.get("variant") or "default", cwd=session["location"]["directory"], title=title,
-                    tool_use_id=call, forklift=forklift, bell=bell, runtime="opencode")
+                    tool_use_id=call, forklift=forklift, bell=bell, runtime="opencode", receipt=receipt)
         if not background:
             prompt += (" OpenCode copied the completed history of this current turn before the creating foreground "
                        "step (the still-running shell itself is omitted); the creating call is identified above.")

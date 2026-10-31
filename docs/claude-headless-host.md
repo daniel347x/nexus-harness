@@ -1048,8 +1048,12 @@ Manager's whole conversation — this turn's reading included, no cut, a full pr
 top-level quick fork worker: an ordinary `cc-…` seat (role `worker`, the Manager's cwd, model and level
 unless `--variant` changes the fork's launch effort, cache kept,
 its stored system prompt and agent definitions) with no socket, whose job is the conversation. A quick
-fork worker writes its result to a local session-Dock AP (`🍴 Result · ‹title›`, `ap_id: auto`) and names
-that AP-ID first in its final message; the doorbell prints it for the Manager to read and report.
+fork worker writes its result to a local session-Dock AP (`🍴 Result · ‹title›`) and names that AP-ID first
+in its final message; the doorbell prints it for the Manager to read and report. The call pre-creates that AP
+(`oc_seat.fork_receipt`: one stub line naming the fork, in the session Dock the cache shows for certain) and
+prints its AP-ID on the announce line; it is made before `launch`, since the first message names it, and a
+launch refused before the fork exists deletes it. Any doubt or Workflowy failure prints one `⚠️` line, and the
+fork creates its own.
 `wait`, `info`, `steer` and `oc.sh claude follow-up` apply unchanged. The
 Manager is found from the script's own environment (`CC_CONTEXT_EXECUTION_ID`, on its own host), never
 typed, and its `CC_CONTEXT_BINDING` proves the call to the host (`fork_self_binding`). Refused: a caller
@@ -1071,8 +1075,8 @@ reads in its background time, not a new scripted gate: real blockers mean no lau
 final message; minor issues are mentioned there. It writes only its own program records and one Board-row
 insert, edits no other existing AP and never Residue. Useful new local APs in the session Dock are allowed,
 slightly discouraged but encouraged when of clear value, each opening with `Created by forklift "‹title›"
-(cc-…).` Whatever its route, it ends by writing one of them, its receipt `🚜 Forklift · ‹title›` (`ap_id:
-auto`), which holds its report and lists the others; its final message is the receipt's AP-ID, then that
+(cc-…).` Whatever its route, it ends by filling in one of them, its receipt `🚜 Forklift · ‹title›` (pre-created
+by the call, as a quick fork worker's result AP is), which holds its report and lists the others; its final message is the receipt's AP-ID, then that
 same report, and the doorbell prints it as it prints a quick fork worker's. Both fork kinds read PARALLEL PROGRAMS [ap:8TRTVQ]
 before launching or editing code/shared documentation, running `oc.sh view --running --records`,
 `oc.sh view --recent 30 --records` and the clause's git overview fresh, not reusing conversation copies.

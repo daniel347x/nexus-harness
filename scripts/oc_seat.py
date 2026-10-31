@@ -206,10 +206,13 @@ cap. Fall back to a fresh quick worker with context in its socket, or launch the
 quick, forked_from, fork_source manager, fork_point call, manager_session, fork_call (its Bash tool_use id), fork_mode
 (a forklift adds forklift). Its first message (manager_fork_prompt) says it is a fork doing one job for the Manager,
 that the creating call must never run again, and that the quick worker's AGENTS.md is its working rules (the note
-replaces its socket clauses). A quick fork worker writes its result to a local Anchor Point in the session Dock,
-AP-ID first in its final message. A forklift is the Manager for its one job: quick preparatory checks, then one launch;
-its own program records and one Board-row insert only, plus useful new local APs attributed to it, and on every route
-one local receipt AP (`🚜 Forklift · T`) listing them, AP-ID first in its final message, then ROUTE, then the Worker line.
+replaces its socket clauses). Before the first message the call makes the fork's result AP in the session Dock
+(`🍴 Result · T`, a forklift's `🚜 Forklift · T` receipt; one stub line naming the fork), prints its AP-ID on the
+announce line and names it in that message; the fork fills it in, AP-ID first in its final message, then ROUTE, then the
+Worker line. A session Dock the cache does not show for certain, or a Workflowy failure, leaves the fork to create its
+own; a launch refused before the fork exists deletes it. A forklift is the Manager for its one job: quick preparatory
+checks, then one launch; its own program records and one Board-row insert only, plus useful new local APs attributed to
+it, which its receipt lists on every route.
 
 MANIFEST: the ONE fenced block under `## Manifest` on the conductor's seat-base node (oc_pack.parse_manifest):
 `map [ap:…]` (REQUIRED, one or more) · `skyview [ap:…]` (if the program has one) · then note · ap · file · dock ·
@@ -227,7 +230,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
                        oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid,
-                       split_session_turns)
+                       split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,
+                       parse_session_id)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
 from oc_client import OpenCodeError, oc_get, oc_inbox, oc_models  # noqa: E402
@@ -1817,22 +1821,114 @@ FORK_WAIT_MAX = 3000
 FORK_RESULT_TAIL = 20000
 """A fork's result is its final message: both bells print it whole up to this many characters."""
 
+FORK_RECEIPT_WAIT_S = 20.0
+"""How long the one call gives its receipt (the cache-only session-Dock lookup and one capture) before it falls back:
+the fork then creates its own, as its opening note says."""
+
+_SESSION_DOCK_NAME = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?Manager-Session-(\d{1,4})(?:-([a-z]))?(?=\s|$)")
+
+
+def fork_receipt_name(title: str, forklift: bool) -> str:
+    """The fork's one result Anchor Point: a quick fork worker's 🍴 Result, a forklift's 🚜 receipt."""
+    return f"{'🚜 Forklift' if forklift else '🍴 Result'} · {title}"
+
+
+def fork_receipt_stub(title: str, sid: str, forklift: bool) -> str:
+    """The one line the call writes into the receipt; nothing below it once the fork has ended means it died first."""
+    return f"Created by {'forklift' if forklift else 'quick fork worker'} \"{title}\" ({sid})."
+
+
+def session_dock_row(rows, nnn: int, letter: str | None = None) -> dict | None:
+    """Pure. The one uncompleted row named `Manager-Session-NNN` (with letter, `…-NNN-x`); None for none or several."""
+    hits = [r for r in rows or [] if isinstance(r, dict) and not r.get("completed") and r.get("uuid")
+            and (m := _SESSION_DOCK_NAME.match(r.get("name") or "")) and int(m.group(1)) == nnn
+            and (m.group(2) or None) == letter]
+    return hits[0] if len(hits) == 1 else None
+
+
+async def receipt_dock(wf, session: str, deliberate: bool) -> str | None:
+    """The session Dock a fork's receipt goes in, from cache-only child inventories; None unless certain. A primary
+    stamp read from the config must be the newest Manager-Session Dock (a stale number never lands in an older
+    session's Dock); a deliberate --session NNN may be older; a sub-session NNN-x is its sub-Dock inside NNN."""
+    try:
+        nnn, letter = parse_session_id(session)
+    except ValueError:
+        return None
+    _, rows = await cached_children(wf, MANAGER_SESSIONS_DOCK)
+    parent = session_dock_row(rows, int(nnn))
+    if not parent:
+        return None
+    if letter is None:
+        newest = newest_session_index(r.get("name", "") for r in rows)
+        return parent["uuid"] if deliberate or newest == int(nnn) else None
+    _, kids = await cached_children(wf, parent["uuid"])
+    sub = session_dock_row(kids, int(nnn), letter)
+    return sub["uuid"] if sub else None
+
+
+# @beacon[
+#   id=oc-seat@fork_receipt,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Pre-create a Manager fork's result AP (🍴 Result or 🚜 Forklift · title, ap_id auto, one stub line naming the fork) in the session Dock the cache shows for certain; any doubt, failure or timeout falls back with one ⚠️ line and None, so the fork creates its own. Never blocks the fork.,
+# ]
+def fork_receipt(*, title: str, sid: str, forklift: bool, session: str) -> str | None:
+    """The fork's result Anchor Point, made before its first message names it → its AP-ID, or None after one ⚠️ line
+    (no certain session Dock, a Workflowy error, or FORK_RECEIPT_WAIT_S passed): the fork then creates its own."""
+    async def create() -> str:
+        async with Workflowy() as wf:
+            dock = await receipt_dock(wf, session, deliberate=bool(_SESSION_OVERRIDE))
+            if not dock:
+                raise LookupError(f"no certain Manager-Session-{session} Dock in the cache")
+            reply = note_json(await wf.call("anchor", "point.capture", {
+                "parent_handle": dock, "name": fork_receipt_name(title, forklift),
+                "content": fork_receipt_stub(title, sid, forklift), "ap_id": "auto"})) or {}
+            ap = (reply.get("detail") or {}).get("ap_id") or reply.get("ap_id")
+            if reply.get("success") is False or not re.fullmatch(r"\[ap:[A-Z0-9]+\]", str(ap or "")):
+                raise RuntimeError(f"the capture returned no AP-ID: {json.dumps(reply)[:160]}")
+            return ap
+
+    try:
+        return asyncio.run(asyncio.wait_for(create(), FORK_RECEIPT_WAIT_S))
+    except Exception as e:  # noqa: BLE001 — a receipt is never the reason a fork does not start
+        why = (f"no reply within {FORK_RECEIPT_WAIT_S:.0f}s; if an empty one appears, it is this call's"
+               if isinstance(e, asyncio.TimeoutError) else str(e).splitlines()[0][:160] if str(e) else type(e).__name__)
+        print(f"⚠️ {fork_receipt_name(title, forklift)} not pre-created ({why}): the fork creates its own", flush=True)
+        return None
+
+
+def drop_fork_receipt(receipt: str) -> None:
+    """A launch refused before the fork exists deletes the receipt this call made; a failed delete is one ⚠️ line."""
+    async def drop() -> None:
+        async with Workflowy() as wf:
+            reply = note_json(await wf.call("node", "delete", {"node_handle": receipt})) or {}
+            if reply.get("success") is False:
+                raise RuntimeError(json.dumps(reply.get("error"))[:160])
+
+    try:
+        asyncio.run(asyncio.wait_for(drop(), FORK_RECEIPT_WAIT_S))
+    except Exception as e:  # noqa: BLE001
+        print(f"   ⚠️ its pre-created receipt {receipt} could not be deleted ({str(e)[:160] or type(e).__name__}): "
+              "it stays empty", flush=True)
+
 
 # @beacon[
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Shared socketless Manager fork doctrine: preserve FORK and native substitution anchors, fresh overlap routing and five bells; a quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line; forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
+#   comment=Shared socketless Manager fork doctrine: preserve FORK and native substitution anchors, fresh overlap routing and five bells; a quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line. With receipt (pre-created by the call) the fork fills that AP in and creates none; without, it creates its own. Forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
-                        title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude") -> str:
+                        title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
+                        receipt: str | None = None) -> str:
     """Shared socketless opening notes with runtime tool spelling, routing and the same five bell sentences.
     No socket or job is passed: the fork's assignment is the conversation up to its creating call, named by title
     and tool_use id. Quick results live in a local AP; a forklift prepares one launch or records its routing outcome,
-    and whatever its route leaves one local receipt AP. Both kinds' final messages share one first-lines order: the
-    AP-ID, the clause's ROUTE line and comparison, then the Worker line; a forklift's one Dan-facing Purpose (both
-    birth routes) follows that line. Quick cards replace Board rows. This overrides the socket clauses; the
-    reader-keyed FORK prefix stays unchanged."""
+    and whatever its route leaves one local receipt AP. `receipt` is that AP when the call pre-created it
+    (fork_receipt): the fork fills it in below its stub line and never creates another; None keeps create-your-own.
+    Both kinds' final messages share one first-lines order: the AP-ID, the clause's ROUTE line and comparison, then
+    the Worker line; a forklift's one Dan-facing Purpose (both birth routes) follows that line. Quick cards replace
+    Board rows. This overrides the socket clauses; the reader-keyed FORK prefix stays unchanged."""
     def native(text: str) -> str:
         if runtime != "opencode":
             return text
@@ -1841,6 +1937,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
                 .replace("Leave the Agent and SendMessage tools unused", "Leave the `subagent` tool unused (never for program work)")
                 .replace("(Bash `timeout` 300000)", "(the `shell` tool, `timeout: 300000`)")
                 .replace("one `node.edit` search/replace", "one `workflowy_node` (`verb: edit`) search/replace")
+                .replace("(`node.append_note`, then `node.edit`)", "(`workflowy_node`, `verb: append_note`, then `edit`)")
                 + " Use the tools you actually have: `workflowy_node` (`verb: read`/`edit`) and `workflowy_anchor` "
                   "(`verb: point.capture`, with `ap_id: auto`). Long waits use `shell` with `background: true`; "
                   "the completion notification is the doorbell, never a native subagent for program work.")
@@ -1878,6 +1975,9 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             f"`oc.sh seat quick {call} … --title \"{title}\"` call above (tool call {tool_use_id}): it took effect, and "
             f"you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy may show that call as "
             "stopped, interrupted or answered with \"No response requested.\": that is your copy, not the Manager's. ")
+    made = ("the local Anchor Point this call already made for it in this session's Dock: keep its one stub line, "
+            "write below it (`node.append_note`, then `node.edit`) and never create another")
+    first = f", {receipt}," if receipt else ","
     if not forklift:
         return native(head + (
             "Your job is what was asked for just before that call: Dan's request as the conversation up to and including "
@@ -1889,9 +1989,10 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "`context_status` measures you. Your working rules are the "
             f"quick worker's: read {QUICK_RULES} now; where it differs from the Manager instructions in your system "
             "prompt, it and this message win. Where it speaks of your socket, this message replaces it: your prompt "
-            "is that request, and there is nothing to read first; write your result, and any PARTIAL, to a local Anchor "
-            f"Point in this session's Dock (`🍴 Result · {title}`, `ap_id: auto`); "
-            "Anchor Points are encouraged, consolidated there. An account for Dan, if one was asked for, ends that note; "
+            "is that request, and there is nothing to read first; write your result, and any PARTIAL, "
+            + (f"into {receipt} (`🍴 Result · {title}`), {made}; " if receipt else
+               f"to a local Anchor Point in this session's Dock (`🍴 Result · {title}`, `ap_id: auto`); ")
+            + "Anchor Points are encouraged, consolidated there. An account for Dan, if one was asked for, ends that note; "
             "your helpers' sockets go in this session's "
             f"Dock, the one this conversation captures into (its number is {session} by the shared stamp; where they "
             "differ, the Dock this conversation uses and its number win). None of the Manager's duties are yours: "
@@ -1904,7 +2005,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project: use absolute paths in "
             "the repository the request names. In that result Anchor Point put the outcome (done, partial or failed), "
             "what you did and found, the evidence, the files and commits, and anything the Manager must decide or do. "
-            "End with a short final message, under 20,000 characters: its first line is the result's AP-ID, then "
+            f"End with a short final message, under 20,000 characters: its first line is the result's AP-ID{first} then "
             "the clause's ROUTE line and one-sentence comparison, then "
             f"`Worker: {sid} · fork of Manager-Session-{session} ({manager})` and the outcome. "
             "The doorbell prints that message; the Manager reads the Anchor Point and reports it to Dan."))
@@ -1958,14 +2059,17 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "never run it again. You do not talk to Dan, curate, or create a session Dock or sub-session. Never pass "
         f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
         f"`oc.sh seat quick … --parent-seat {sid} --no-wait`. {cwd} is not your project. At the end, whatever your "
-        "route (launched, PROCEED or PROCEED+NOTE, STEERED, WAITING, ASK DAN, refused or blocked), write your receipt: "
-        f"one local Anchor Point in this session's Dock, `🚜 Forklift · {title}` (`ap_id: auto`). After its "
-        "`Created by forklift` line it holds your report: the clause's ROUTE line and one-sentence comparison, then "
+        "route (launched, PROCEED or PROCEED+NOTE, STEERED, WAITING, ASK DAN, refused or blocked), write your receipt"
+        + (f" into {receipt} (`🚜 Forklift · {title}`), {made}. Below that stub, its `Created by forklift` line, it "
+           "holds your report: " if receipt else
+           f": one local Anchor Point in this session's Dock, `🚜 Forklift · {title}` (`ap_id: auto`). After its "
+           "`Created by forklift` line it holds your report: ")
+        + "the clause's ROUTE line and one-sentence comparison, then "
         f"`Worker: {sid} · forklift of Manager-Session-{session} ({manager})`, then the same Purpose paragraph, then the "
         "program root, its job or Brief, the worker and Conductor ids, the launch line, whether the full program's "
         "Board row landed, every other Anchor Point you created, minor issues and the choices you made, or the steer "
         "receipt, named wait event or question for Dan. Then end with your final message, whole and under 20,000 "
-        "characters: its first line is the receipt's AP-ID, then that same report. The doorbell prints that message; "
+        f"characters: its first line is the receipt's AP-ID{first} then that same report. The doorbell prints that message; "
         "the Manager reads the receipt, as it reads a fork's result. STEERED, WAITING or ASK DAN with no launch rings "
         "exit 4 normally; the Manager relays it in one line without redoing your reconnaissance."))
 
@@ -2153,7 +2257,7 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start; Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof and in-lock cap/claim before Max quota. No Workflowy, stdin, socket or job. Each inherits model and level unless --variant; the shared opening doctrine and existing doorbells serve both.,
+#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start; Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof and in-lock cap/claim before Max quota. No stdin, socket or job; its one Workflowy write is the fork's result AP (fork_receipt), made before the prompt names it, shown on the announce line and deleted when the launch is refused before the fork exists (kept on an unknown outcome). Each inherits model and level unless --variant; the shared opening doctrine and existing doorbells serve both.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None) -> "ManagerFork":
@@ -2161,7 +2265,10 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
     host has registered it. The Manager is found from this process's own environment (CC_CONTEXT_EXECUTION_ID, set by
     the host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host
     that the call comes from inside it. Prove this title/kind call, check room, and pass the live-count/claim precheck
-    into oc_claude.start's lock. No socket or job text, no Workflowy call; Unit 2's note uses the conversation as the job.
+    into oc_claude.start's lock. No socket or job text; Unit 2's note uses the conversation as the job. The one
+    Workflowy write is the fork's result AP (fork_receipt), made after the room check because the first message names
+    it; a launch refused before the fork exists deletes it (drop_fork_receipt), an unknown outcome keeps it, and a
+    failed pre-creation leaves the fork to create its own.
     Inherit the Manager's model/level unless variant sets the fork's launch effort (native fork cache kept).
     Returns ManagerFork. Raises SystemExit, or oc_backend.SeatError (5 unknown launch outcome, 6 quota, 7 seat cap,
     8 no usable host). A pre-announcement exit 5 names the allocated id to inspect, never claims Nothing started;
@@ -2235,16 +2342,19 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
         labels["forklift"] = True
     eid = oc_claude.new_execution_id()
     started = []
+    receipt = fork_receipt(title=title, sid=eid, forklift=forklift, session=session)   # the prompt must name it
 
     def announce(execution_id: str, _record: dict) -> None:
         started.append(execution_id)
         print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {execution_id} · fork of {me} (Manager-Session-"
-              f"{session}) · {choice['model_ref']} · Claude Code on Max · {title}", flush=True)
+              f"{session}) · {choice['model_ref']} · Claude Code on Max · {title}"
+              + (f" · {'receipt' if forklift else 'result'} {receipt}" if receipt else ""), flush=True)
 
     bell = ("none" if doorbell == "none" else "foreground" if not background else
             (doorbell or "launch") if forklift else "done")
     prompt = manager_fork_prompt(sid=eid, manager=me, session=session, model=choice["model"], effort=choice["effort"],
-                                 cwd=record["cwd"], title=title, tool_use_id=call, forklift=forklift, bell=bell)
+                                 cwd=record["cwd"], title=title, tool_use_id=call, forklift=forklift, bell=bell,
+                                 receipt=receipt)
     try:
         with claude_hints():
             res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None, prompt=prompt,
@@ -2256,8 +2366,14 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
             exit_code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code
             if exit_code == oc_backend.EXIT_UNKNOWN:
                 print(f"   ⚠️ the launch outcome is unknown: check oc.sh seat info {eid} before calling again.", flush=True)
-            elif "Nothing started" not in str(e):
-                print("   Nothing started.", flush=True)
+                if receipt:
+                    print(f"   its pre-created {fork_receipt_name(title, forklift)} {receipt} is kept: still only its "
+                          "stub line means the fork never started", flush=True)
+            else:
+                if "Nothing started" not in str(e):
+                    print("   Nothing started.", flush=True)
+                if receipt:
+                    drop_fork_receipt(receipt)
         raise
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
@@ -2456,7 +2572,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant. No stdin or Workflowy client. start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own shared fork_doorbell or forklift_wait.,
+#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant. No stdin; its one Workflowy write is the fork's pre-created result AP. start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own shared fork_doorbell or forklift_wait.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).

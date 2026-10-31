@@ -413,6 +413,14 @@ def native(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_pack, "fork_session", fork_session)
     monkeypatch.setattr(oc_pack, "send", send)
     monkeypatch.setattr(oc_pack, "set_model", set_model)
+    state.update(receipt=None, receipts=[])                      # receipt None: the fork creates its own
+
+    def fork_receipt(**kw):                                      # never the real Workflowy write
+        state["receipts"].append(kw)
+        if state["receipt"]:
+            state["events"].append("receipt")
+        return state["receipt"]
+    monkeypatch.setattr(oc_seat, "fork_receipt", fork_receipt)
     state["api"] = api
     return state
 
@@ -456,6 +464,30 @@ def test_start_forks_before_the_exact_next_message_with_native_metadata(native, 
     assert f"🍴 QUICK FORK WORKER {NEW} · fork of {ME} (Manager-Session-227) · " \
            f"openrouter/deepseek-v4.1-flash-1017#high · OpenCode · {TITLE}" in out
     assert f"   first message {FIRST} · context 200,000/1,000,000 · boundary before {NEXT}" in out
+
+
+@pytest.mark.parametrize("forklift", [False, True])
+def test_the_result_ap_is_made_once_the_fork_exists_and_leads_the_announce_line(native, capsys, forklift):
+    native["receipt"] = "[ap:RCPT01]"
+    start(native, forklift=forklift)
+    assert native["receipts"] == [{"title": TITLE, "sid": NEW, "forklift": forklift, "session": "227"}]
+    assert native["events"] == ["fork", "receipt", "send", "patch"]      # after the fork: no refusal can orphan it
+    prompt = native["sends"][0]["prompt"]
+    kind, word = ("🚜 Forklift", "receipt") if forklift else ("🍴 Result", "result")
+    assert f"into [ap:RCPT01] (`{kind} · {TITLE}`), the local Anchor Point this call already made for it" in prompt
+    assert "(`workflowy_node`, `verb: append_note`, then `edit`) and never create another" in prompt
+    assert f"AP-ID, [ap:RCPT01], then" in prompt and f"`{kind} · {TITLE}` (`ap_id: auto`)" not in prompt
+    first = capsys.readouterr().out.splitlines()[0]
+    assert first.startswith(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {NEW} · fork of {ME} ")
+    assert first.endswith(f" · OpenCode · {TITLE} · {word} [ap:RCPT01]")
+
+
+def test_a_refused_native_call_makes_no_result_ap(native):
+    native["receipt"] = "[ap:RCPT01]"
+    native["sessions"] = [{"id": "ses_old", "metadata": {"forked_from": ME, "fork_call": CALL}}]
+    with pytest.raises(SystemExit, match="this call already made a fork"):
+        start(native)
+    assert native["receipts"] == [] and native["forks"] == []
 
 
 def test_a_variant_switches_only_the_forks_own_launch_level(native):

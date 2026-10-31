@@ -471,8 +471,17 @@ a `manager-quick` or native subagent, whose calls live in its own sidechain file
 is an ordinary top-level `cc-…` worker holding the whole conversation (no cut, a full prompt-cache hit),
 role worker in the Manager's cwd at its model and level (`--variant` changes only the fork's level,
 cache kept), with its stored system prompt and agent definitions; it works by `quick-worker/AGENTS.md`.
-A quick fork worker writes its result to a local session-Dock Anchor Point (`🍴 Result · ‹title›`,
-`ap_id: auto`), names that AP-ID first in its final message, and the Manager reads it and reports it.
+A quick fork worker writes its result to a local session-Dock Anchor Point (`🍴 Result · ‹title›`),
+names that AP-ID first in its final message, and the Manager reads it and reports it. The launch prints
+the AP-ID; the fork fills it in: before the first message, `fork_receipt` captures that Anchor Point (a
+forklift's receipt `🚜 Forklift · ‹title›`), holding one stub line, `Created by … "‹title›" (‹fork id›).`,
+in the session Dock the cache shows for certain (a stamp from the config must be the newest
+`Manager-Session-NNN` Dock; a deliberate `--session` may be older; `NNN-x` is its sub-Dock). Its AP-ID
+ends the fork's announce line and the first message names it as the place to write; a stub alone after
+the fork has ended means it died before reporting. No certain Dock, a Workflowy error or 20 s without a
+reply prints one `⚠️ … not pre-created` line, and the fork creates its own. On Claude the receipt is made
+before the launch, because the first message names it, and a launch refused before the fork exists
+deletes it (an unknown outcome keeps it); on OpenCode it is made just after the native fork.
 On "forklift X", the Manager does zero preparation: one background call with a title naming its part,
 a one-line "which title does what" for several, and back to Dan in under 15 s. Any check the forklift
 can do, the Manager does not. The forklift quickly checks both providers' quota (`oc.sh usage`),
@@ -482,8 +491,8 @@ blocker means no launch and an immediate final message; minor issues are mention
 Its writes remain its own program's records and one Board-row insert; no other existing AP, no Residue.
 New APs are allowed, slightly discouraged but encouraged when of clear value: local, in the session
 Dock, each opening with `Created by forklift "‹title›" (cc-…).` Whatever its route (launched, steered,
-waiting, asking Dan, refused or blocked), it ends by writing one of them, its receipt `🚜 Forklift · ‹title›`
-(`ap_id: auto`): ROUTE line and comparison, `Worker:` line, Purpose, then what it launched or steered, the
+waiting, asking Dan, refused or blocked), it ends by filling in its receipt `🚜 Forklift · ‹title›`
+(or, with no pre-created one, capturing it): ROUTE line and comparison, `Worker:` line, Purpose, then what it launched or steered, the
 other APs it created, its choices, minor issues and any question for Dan. Its final message is the
 receipt's AP-ID, then that same report; the Manager reads the receipt as it reads a `🍴 Result`.
 Both fork kinds read PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation:

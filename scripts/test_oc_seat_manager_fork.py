@@ -1,5 +1,7 @@
 """Socketless Manager forks, offline: title/kind proof, claim/age/settle, subagent guard and tripwire, room and
-in-lock admission, exact Unit 2 notes, launch effort, grammar and bells. Fixtures/fakes only: no host, Workflowy, stdin or network."""
+in-lock admission, exact Unit 2 notes, launch effort, grammar and bells, the pre-created result AP (its Dock lookup,
+fallback and deletion on a refused launch). Fixtures/fakes only: no host, Workflowy, stdin or network."""
+import asyncio
 import inspect
 import json
 import sys
@@ -604,6 +606,13 @@ def forking(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_common, "Workflowy", forbidden)
     monkeypatch.setattr(oc_seat, "guard_socket", forbidden)
     monkeypatch.setattr(oc_seat, "SocketRunNumber", forbidden)
+    state.update(receipt=None, receipts=[], dropped=[])          # receipt None: today's create-your-own fallback
+
+    def fork_receipt(**kw):
+        state["receipts"].append(kw)
+        return state["receipt"]
+    monkeypatch.setattr(oc_seat, "fork_receipt", fork_receipt)
+    monkeypatch.setattr(oc_seat, "drop_fork_receipt", state["dropped"].append)
 
     def start(**kw):
         kw["precheck"](kw["host"])
@@ -647,6 +656,188 @@ def test_the_one_call_forks_a_titled_labelled_quick_fork_worker_and_a_forklift(f
             title="X", tool_use_id="toolu_1", forklift=forklift, bell="launch" if forklift else "done")
     out = capsys.readouterr().out
     assert "· X" in out and "socket" not in out and "the-binding" not in out
+
+
+# ------------------------------------------------------------------------------------ the pre-created result AP
+
+RCPT = "[ap:RCPT01]"
+ROOT_ROWS = [{"uuid": "u-res", "name": "[ap:3J7T4A] 📌 RESIDUE — what accompanies the next conversation"},
+             {"uuid": "u-218", "name": "Manager-Session-218 #wfy-ns--local #sift-sessions--expand"},
+             {"uuid": "u-219", "name": "Manager-Session-219 #wfy-ns--local #sift-sessions--expand"}]
+
+
+class FakeWorkflowy:
+    """oc_common.Workflowy, faked: a log of calls and one reply (or exception, or coroutine) per family/verb."""
+
+    def __init__(self, replies, log):
+        self.replies, self.log = replies, log
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def call(self, family, verb, params=None):
+        self.log.append((family, verb, params))
+        reply = self.replies[(family, verb)]
+        if isinstance(reply, Exception):
+            raise reply
+        if callable(reply):
+            reply = await reply()
+        return json.dumps(reply)
+
+
+@pytest.fixture
+def wf(monkeypatch):
+    """The real fork_receipt over a fake Workflowy and cache: Manager-Session-219 newest, 219-b its sub-Dock."""
+    state = {"log": [], "kids": {oc_common.MANAGER_SESSIONS_DOCK: list(ROOT_ROWS),
+                                 "u-219": [{"uuid": "u-219b", "name": "Manager-Session-219-b — a topic #curated--suppress"}]},
+             "replies": {("anchor", "point.capture"): {"success": True, "detail": {"ap_id": RCPT, "uuid": "u-new"}},
+                         ("node", "delete"): {"success": True}}}
+
+    async def children(_wf, handle):
+        state["log"].append(("children", handle))
+        return "root", state["kids"].get(handle, [])
+    monkeypatch.setattr(oc_seat, "cached_children", children)
+    monkeypatch.setattr(oc_seat, "Workflowy", lambda: FakeWorkflowy(state["replies"], state["log"]))
+    monkeypatch.setattr(oc_seat, "_SESSION_OVERRIDE", None)
+    return state
+
+
+def captures(state):
+    return [params for family, verb, params in (e for e in state["log"] if len(e) == 3) if verb == "point.capture"]
+
+
+def test_a_session_dock_row_is_one_exact_uncompleted_name():
+    rows = ROOT_ROWS + [{"uuid": "u-sub", "name": "Manager-Session-219-b #x"},
+                        {"uuid": "u-2190", "name": "Manager-Session-2190 #wfy-ns--local"}]
+    assert oc_seat.session_dock_row(rows, 219)["uuid"] == "u-219"            # not 2190, not the sub-Dock
+    assert oc_seat.session_dock_row(rows, 219, "b")["uuid"] == "u-sub"
+    assert oc_seat.session_dock_row(rows, 217) is None
+    assert oc_seat.session_dock_row(rows + [{"uuid": "u-dup", "name": "Manager-Session-219"}], 219) is None
+    assert oc_seat.session_dock_row([{"uuid": "u-c", "name": "Manager-Session-219", "completed": True}], 219) is None
+
+
+@pytest.mark.parametrize("forklift", [False, True])
+def test_the_receipt_is_captured_in_the_newest_session_dock_with_one_stub_line(wf, capsys, forklift):
+    assert oc_seat.fork_receipt(title="X", sid=NEW, forklift=forklift, session="219") == RCPT
+    kind, who = ("🚜 Forklift", "forklift") if forklift else ("🍴 Result", "quick fork worker")
+    assert captures(wf) == [{"parent_handle": "u-219", "name": f"{kind} · X",
+                             "content": f'Created by {who} "X" ({NEW}).', "ap_id": "auto"}]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("session,override,dock", [("219-b", "219-b", "u-219b"), ("218", "218", "u-218")])
+def test_a_sub_session_or_deliberate_older_session_uses_its_own_dock(wf, monkeypatch, session, override, dock):
+    monkeypatch.setattr(oc_seat, "_SESSION_OVERRIDE", override)
+    assert oc_seat.fork_receipt(title="X", sid=NEW, forklift=True, session=session) == RCPT
+    assert captures(wf)[0]["parent_handle"] == dock
+
+
+@pytest.mark.parametrize("session", ["218", "?", "217", "219-c"])
+def test_no_certain_dock_falls_back_with_one_line_and_no_write(wf, capsys, session):
+    assert oc_seat.fork_receipt(title="X", sid=NEW, forklift=False, session=session) is None
+    assert captures(wf) == []
+    assert capsys.readouterr().out == (f"⚠️ 🍴 Result · X not pre-created (no certain Manager-Session-{session} Dock in "
+                                       "the cache): the fork creates its own\n")
+
+
+def test_a_workflowy_failure_or_slow_reply_falls_back_and_never_raises(wf, monkeypatch, capsys):
+    wf["replies"][("anchor", "point.capture")] = RuntimeError("daemon unreachable")
+    assert oc_seat.fork_receipt(title="X", sid=NEW, forklift=True, session="219") is None
+    assert "🚜 Forklift · X not pre-created (daemon unreachable): the fork creates its own" in capsys.readouterr().out
+    wf["replies"][("anchor", "point.capture")] = {"success": False, "error": {"code": "operation_failed"}}
+    assert oc_seat.fork_receipt(title="X", sid=NEW, forklift=True, session="219") is None
+    assert "the capture returned no AP-ID" in capsys.readouterr().out
+
+    async def slow():
+        await asyncio.sleep(1)
+        return {"success": True, "detail": {"ap_id": RCPT}}
+    wf["replies"][("anchor", "point.capture")] = slow
+    monkeypatch.setattr(oc_seat, "FORK_RECEIPT_WAIT_S", 0.05)
+    assert oc_seat.fork_receipt(title="X", sid=NEW, forklift=True, session="219") is None
+    assert "no reply within 0s; if an empty one appears, it is this call's" in capsys.readouterr().out
+
+
+def test_dropping_a_receipt_deletes_it_and_a_failed_delete_is_one_line(wf, capsys):
+    oc_seat.drop_fork_receipt(RCPT)
+    assert ("node", "delete", {"node_handle": RCPT}) in wf["log"] and capsys.readouterr().out == ""
+    wf["replies"][("node", "delete")] = {"success": False, "error": {"code": "operation_failed"}}
+    oc_seat.drop_fork_receipt(RCPT)
+    assert f"⚠️ its pre-created receipt {RCPT} could not be deleted" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("forklift", [False, True])
+def test_the_call_pre_creates_the_result_ap_prints_it_first_and_names_it_in_the_first_message(
+        forking, monkeypatch, capsys, forklift):
+    forking["receipt"] = RCPT
+    monkeypatch.setattr(oc_claude, "new_execution_id", lambda: NEW)
+    set_call(forking, title="X", forklift=forklift)
+    fork = oc_seat.start_manager_fork(title="X", forklift=forklift, environ=forking["env"])
+    assert fork.eid == NEW and forking["receipts"] == [{"title": "X", "sid": NEW, "forklift": forklift, "session": "219"}]
+    kw = forking["started"][-1]
+    assert kw["prompt"] == oc_seat.manager_fork_prompt(
+        sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max", cwd=kw["cwd"], title="X",
+        tool_use_id="toolu_1", forklift=forklift, bell="launch" if forklift else "done", receipt=RCPT)
+    first = capsys.readouterr().out.splitlines()[0]
+    assert first.startswith(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {NEW} · fork of {MGR} ")
+    assert first.endswith(f" · X · {'receipt' if forklift else 'result'} {RCPT}")
+    assert forking["dropped"] == []
+
+
+@pytest.mark.parametrize("code", [1, 5, 6, 7, 8])
+def test_a_launch_refused_before_the_fork_exists_deletes_its_receipt_and_an_unknown_one_keeps_it(
+        forking, monkeypatch, capsys, code):
+    forking["receipt"] = RCPT
+
+    def fail(**kw):
+        raise oc_backend.SeatError("fixture start error", code)
+    monkeypatch.setattr(oc_claude, "start", fail)
+    with pytest.raises(oc_backend.SeatError):
+        oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
+    unknown = code == oc_backend.EXIT_UNKNOWN
+    assert forking["dropped"] == ([] if unknown else [RCPT])
+    assert ("is kept: still only its stub line means the fork never started" in capsys.readouterr().out) is unknown
+
+
+def test_an_in_lock_refusal_deletes_the_receipt_and_an_earlier_refusal_makes_none(forking):
+    forking["receipt"] = RCPT
+    busy = {"execution_id": "cc-x", "forked_from": MGR, "state": "ready", "owner": "host",
+            "native_session_state": "running", "labels": {"title": "a fork"}}
+    forking["host"].rows = [busy] * oc_seat.MAX_LIVE_MANAGER_FORKS
+    with pytest.raises(SystemExit, match="12 forks of this Manager are still live"):
+        oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
+    assert len(forking["receipts"]) == 1 and forking["dropped"] == [RCPT]
+    forking["host"].ctx = {"ok": True, "fraction_used": 0.61}
+    with pytest.raises(SystemExit, match="past the 55% fork limit"):
+        oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
+    assert len(forking["receipts"]) == 1                     # the room check runs before any write
+
+
+@pytest.mark.parametrize("forklift", [False, True])
+def test_a_pre_created_receipt_changes_only_where_the_fork_writes(forklift):
+    """With the call's AP, the fork fills it in below its stub and creates none; the first-lines order stays."""
+    kw = dict(sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max", cwd="/mnt/e/x/manager-sessions",
+              title="X", tool_use_id="toolu_1", forklift=forklift, bell="done")
+    made = ("the local Anchor Point this call already made for it in this session's Dock: keep its one stub line, "
+            "write below it (`node.append_note`, then `node.edit`) and never create another")
+    text = oc_seat.manager_fork_prompt(**kw)
+    changes = ((("write your receipt: one local Anchor Point in this session's Dock, `🚜 Forklift · X` (`ap_id: auto`). "
+                 "After its `Created by forklift` line it holds your report: ",
+                 f"write your receipt into {RCPT} (`🚜 Forklift · X`), {made}. Below that stub, its `Created by "
+                 "forklift` line, it holds your report: "),
+                ("its first line is the receipt's AP-ID, then", f"its first line is the receipt's AP-ID, {RCPT}, then"))
+               if forklift else
+               (("write your result, and any PARTIAL, to a local Anchor Point in this session's Dock (`🍴 Result · X`, "
+                 "`ap_id: auto`); ", f"write your result, and any PARTIAL, into {RCPT} (`🍴 Result · X`), {made}; "),
+                ("its first line is the result's AP-ID, then", f"its first line is the result's AP-ID, {RCPT}, then")))
+    for old, new in changes:
+        assert text.count(old) == 1
+        text = text.replace(old, new, 1)
+    assert oc_seat.manager_fork_prompt(**kw, receipt=RCPT) == text
+    native = oc_seat.manager_fork_prompt(**kw, receipt=RCPT, runtime="opencode")
+    assert "(`workflowy_node`, `verb: append_note`, then `edit`)" in native and "`node.append_note`" not in native
 
 
 def test_a_subagent_caller_is_refused(forking):
