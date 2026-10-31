@@ -35,6 +35,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                     with its WSL lock (never favorites, cards or Workflowy); same origin policy as /m
   POST /api/showcase             {schemaVersion 1, key, pinned}: set/clear one showcase pin and answer the
                                    store's showcase; same origin policy as /m, no cap or confirmation
+  GET  /api/bookmarks             every 🔖 program find-again mark in program-bookmarks.json; same /m origin policy
+  POST /api/bookmarks             {schemaVersion 1, key program:CORE, pinned}: set/clear one Bookmarks entry,
+                                   shared by live and History; no Cards, live-list or trimming effect
   GET  /api/item-stars[?rev=R]    every active ☆ item favorite (message or tool call) from the Manager Library's
                                   item-favorites/index.json; ?key=K one saved copy; same origin policy as /m
   POST /api/item-stars            {schemaVersion 1, key, ref, starred true[, label]} reads the item again and saves it
