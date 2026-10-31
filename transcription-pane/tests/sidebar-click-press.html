@@ -59,7 +59,12 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
     const ensureOpen=async()=>{for(let i=0;i<4&&headNow()?.getAttribute('aria-expanded')!=='true';i++){headNow()?.click();await sleep(80);}await settle();};
     const program=()=>d.querySelector('#sessions-list .program'),headNow=()=>program()?.querySelector('.program-head');
     const rowOf=text=>[...d.querySelectorAll('#sessions-list .session-item')].find(n=>n.querySelector('.name-text')?.textContent.includes(text));
-    const clickLog=[];d.addEventListener('click',event=>{const marked=event.target.closest?.('.program-head,.session-open,.session-glance-chip');
+    // A row's actions (its 💬 glance among them) live in its ⋯ menu since 46b9585: the ⋯ is the action a press lands
+    // on, and 💬 is then chosen, with a real click, in the menu it opened (a body portal; redraws wait while it is open).
+    const menuOf=row=>row?.querySelector(':scope > .session-actions > .sidebar-overflow > .sidebar-menu-toggle');
+    const chooseGlance=async()=>{const item=api.state.actionMenu?.panel.querySelector('.session-glance-chip');if(!item)return false;
+      const p=center(item);await mouse('move',p);await mouse('press',p);await mouse('release',p);await sleep(120);return true;};
+    const clickLog=[];d.addEventListener('click',event=>{const marked=event.target.closest?.('.program-head,.session-open,.session-glance-chip,.sidebar-menu-toggle');
       clickLog.push({mark:marked?.__pressMark || null,anchor:marked?.dataset?.anchor || null,target:String(event.target.className || event.target.tagName)});},true);
     if(!program() || !headNow() || !rowOf('-002'))
       throw Error('setup: the program, its header or its Conductor row did not draw: '+d.getElementById('sessions-list').textContent.slice(0,300)+
@@ -69,13 +74,13 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
       headNow().getAttribute('aria-expanded')==='true' && rowOf('-002').querySelector('.session-open').getAttribute('aria-expanded')==='true' && !!rowOf('-002').querySelector('.session-copy'));
 
     // The selected Manager family is also replaced by inventory(), but lives ABOVE #sessions-scroll.
-    const managerChip=d.querySelector('#sessions-pinned .session-glance-chip');check('the sticky Manager family has an action above the scroller',!!managerChip);
+    const managerChip=menuOf(d.querySelector('#sessions-pinned .session-item'));check('the sticky Manager family has its ⋯ action above the scroller',!!managerChip);
 
     // 0 · Nothing lies over the sidebar. A closed overlay whose CSS display overrides [hidden] (the ★ Starred pop-over's
     // full-frame backdrop did, 2026-10-31) dims the whole frame and takes every mouse click, while the keyboard still works.
     const shownHidden=[...d.querySelectorAll('[hidden]')].filter(n=>w.getComputedStyle(n).display!=='none').map(n=>n.id || String(n.className) || n.tagName);
     record('nothing the actual markup hides with [hidden] is displayed ['+shownHidden.join(', ')+']',shownHidden.length===0);
-    const covered=[['the sticky Manager action',managerChip],['the program header',headNow()],['the Conductor row',rowOf('-002').querySelector('.session-open')]]
+    const covered=[['the sticky Manager ⋯',managerChip],['the program header',headNow()],['the Conductor row',rowOf('-002').querySelector('.session-open')],['the Conductor row ⋯',menuOf(rowOf('-002'))]]
       .map(([what,n])=>{const r=n.getBoundingClientRect(),hit=d.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
         return n.contains(hit) ? null : what+' → '+(hit ? hit.id || String(hit.className) || hit.tagName : 'nothing');}).filter(Boolean);
     record('a point on each sidebar control hit-tests to that control ['+covered.join('; ')+']',covered.length===0);
@@ -85,7 +90,10 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
     record('a real press above the scroller holds the sticky Manager action through a background redraw',api.state.listPress===true&&managerChip.isConnected);
     await mouse('release',mp);await sleep(120);
     record('the sticky Manager click reached its original action before redraw',clickLog.some(e=>e.mark==='manager'));
-    record('the sticky Manager action opened its glance',d.querySelector('#sessions-pinned .session-glance-chip')?.getAttribute('aria-expanded')==='true');
+    record('the sticky Manager ⋯ opened its menu',api.state.actionMenu?.button===managerChip && !api.state.actionMenu.panel.hidden);
+    record('💬 chosen in that menu opened the sticky Manager\'s glance',await chooseGlance() &&
+      d.querySelector('#sessions-pinned .session-glance-chip')?.getAttribute('aria-expanded')==='true');
+    await settle();
 
     // 1 · A header click while a background inventory() runs between button-down and button-up.
     let head=headNow(),before=head.getAttribute('aria-expanded');head.__pressMark='header';
@@ -111,9 +119,9 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
     record('the row click acted: its children toggled ['+rowBefore+' → '+rowOf('-002')?.querySelector('.session-open')?.getAttribute('aria-expanded')+']',
       rowOf('-002')?.querySelector('.session-open')?.getAttribute('aria-expanded')!==rowBefore);
 
-    // 3 · An action chip (💬) on the row: its state survives the redraw the click itself causes.
+    // 3 · The row's ⋯ action, then 💬 in its menu: the glance's state survives the redraw the choice itself causes.
     await ensureOpen();
-    const chip0=rowOf('-002').querySelector('.session-glance-chip');check('the row has its 💬 action',!!chip0);
+    const chip0=menuOf(rowOf('-002'));check('the row has its ⋯ action',!!chip0);
     chip0.__pressMark='action';const cp=center(chip0);
     await mouse('move',cp);await mouse('press',cp);clickLog.length=0;
     record('a real mouse press on an action chip sets the list hold',api.state.listPress===true);
@@ -121,7 +129,9 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
     record('a background inventory during the press did not rebuild the action under the button',chip0.isConnected);
     await mouse('release',cp);await sleep(120);
     record('the action click was delivered to the pressed node, before the deferred redraw',clickLog.some(e=>e.mark==='action'));
-    record('the action click acted: the glance opened and stayed open through the redraw',
+    record('the action click acted: its menu opened',api.state.actionMenu?.button===chip0 && !api.state.actionMenu.panel.hidden);
+    await chooseGlance();
+    record('💬 chosen in that menu: the glance opened and stayed open through the redraw',
       rowOf('-002')?.querySelector('.session-glance-chip')?.getAttribute('aria-expanded')==='true' && !!rowOf('-002')?.querySelector('.claude-glance'));
 
     // 4 · A release outside the list still lifts the hold, and its deferred redraw lands after it.

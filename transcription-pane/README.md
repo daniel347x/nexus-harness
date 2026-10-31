@@ -3578,7 +3578,8 @@ shell-only redraw/completion, independent conversation evidence and failed/stale
 `sidebar-click-press` first checks that nothing lies over the sidebar (no `[hidden]` element of the actual
 markup displayed, as the closed ★ Starred pop-over's backdrop once was; each control hit-testing to itself), then
 uses real headless CDP mouse-down/up across a forced background redraw on a
-header, session, action and sticky Manager action; it also checks release outside the list,
+header, session, a row's ⋯ and the sticky Manager's ⋯ (each then choosing 💬 in its menu with a real click, the
+glance staying open); it also checks release outside the list,
 cancellation, blur and keyboard activation. Both named browser runners use its trusted-input driver.
 `claude-live-sessions.test.cjs` adds unpaged mixed roots and toggle races; `test_showcase_routes.py`
 checks independent-file persistence and `/m` guards; the focused visual-pin tests in
