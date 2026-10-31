@@ -2242,6 +2242,79 @@ def _restore_rows(con, key, sources):
     return ordered
 
 
+def _original_message_settled(message):
+    """OpenCode 2.0.24 transfer.ts isSettled, for reporting omissions, not dropping stored bytes."""
+    if message['type'] == 'assistant':
+        return 'completed' in (message.get('time') or {})
+    return message['type'] not in ('shell', 'compaction') or message.get('status') != 'running'
+
+
+def _restore_json_differences(original, live, path='$'):
+    """All JSON paths, separating live-only fields from changed/missing original material."""
+    if isinstance(original, dict) and isinstance(live, dict):
+        differences = []
+        for key in original.keys() | live.keys():
+            child = path + '.' + key
+            if key not in original:
+                differences.append({'path': child, 'kind': 'live-only', 'live': live[key]})
+            elif key not in live:
+                differences.append({'path': child, 'kind': 'missing', 'original': original[key]})
+            else:
+                differences.extend(_restore_json_differences(original[key], live[key], child))
+        return sorted(differences, key=lambda d: d['path'])
+    if isinstance(original, list) and isinstance(live, list):
+        differences = []
+        if len(original) != len(live):
+            differences.append({'path': path + '.length', 'kind': 'changed', 'original': len(original), 'live': len(live)})
+        for index, (before, after) in enumerate(zip(original, live)):
+            differences.extend(_restore_json_differences(before, after, f'{path}[{index}]'))
+        return differences
+    if type(original) is not type(live) or original != live:
+        return [{'path': path, 'kind': 'changed', 'original': original, 'live': live}]
+    return []
+
+
+def _restore_opencode(original, sources, item):
+    """One import route, then the same field-by-field verification for imports and existing ids."""
+    info, messages = original['info'], original['messages']
+    imported = False
+    try:
+        live = sources.opencode_session(info['id'])
+    except oc_client.OpenCodeError as error:
+        if error.status != 404:
+            raise
+        status, answer = oc_client.oc_import_session(info, messages, info['location']['directory'])
+        if status >= 400 and status != 409:
+            item['detail'] = f'OpenCode import HTTP {status}: ' + json.dumps(answer, ensure_ascii=True, separators=(',', ':'))
+            item['import_error'] = {'status': status, 'body': answer}
+            return []
+        imported = status != 409
+        live = sources.opencode_session(info['id'])
+    live_messages = sources.opencode_messages(info['id'])
+    expected = [m for m in messages if _original_message_settled(m)]
+    item['not_imported'] = [m['id'] for m in messages if not _original_message_settled(m)]
+    differences = _restore_json_differences(info, live, '$.info')
+    item['differences'].extend(differences)
+    conflicts = [d for d in differences if d['path'] in ('$.info.id', '$.info.parentID')]
+    original_ids, live_ids = [m['id'] for m in expected], [m['id'] for m in live_messages]
+    if live_ids[:len(original_ids)] != original_ids:
+        conflicts.append({'path': '$.messages.ids', 'kind': 'changed', 'original': original_ids,
+                          'live': live_ids[:len(original_ids)]})
+    by_id = {m['id']: m for m in live_messages}
+    for index, message in enumerate(expected):
+        if message['id'] in by_id:
+            delta = _restore_json_differences(message, by_id[message['id']], f'$.messages[{index}]')
+            item['differences'].extend(delta)
+            conflicts.extend(d for d in delta if d['kind'] != 'live-only')
+    if conflicts:
+        item['outcome'] = 'conflict'
+        item['detail'] = 'live conversation differs from the original; existing data was not changed'
+        item['conflicts'] = conflicts
+        return []
+    item['outcome'] = 'restored' if imported else 'already-restored'
+    return [item['key']]
+
+
 # @beacon[
 #   id=opc-history@restore,
 #   slice_labels=opc-history,
@@ -2267,8 +2340,10 @@ def restore(con, settings, key, *, sources=None, host=None):
         result['conversations'].append(item)
         try:
             original = read_original(path)
-            # Backend installation is introduced in the next two implementation gates.
-            item['detail'] = row['backend'] + ' restore is not implemented yet'
+            if row['backend'] == 'opencode':
+                verified_keys.extend(_restore_opencode(original, sources, item))
+            else:
+                item['detail'] = 'claude restore is not implemented yet'
         except Exception as error:
             item['detail'] = str(error)
             if isinstance(error, OriginalUnusable):
@@ -2276,8 +2351,16 @@ def restore(con, settings, key, *, sources=None, host=None):
         if item['outcome'] not in ('restored', 'already-restored'):
             break
     if verified_keys:
-        result['history_cleared'] = _mark_restored(con, verified_keys)
-        result['exports'] = export_archive(con, settings)
+        try:
+            result['history_cleared'] = _mark_restored(con, verified_keys)
+            cleared = set(result['history_cleared'])
+            for item in result['conversations']:
+                if item['key'] in cleared and item['outcome'] == 'already-restored':
+                    item['outcome'] = 'restored'
+            # Also heals H-1, a previous run stopped after reconcile but before export.
+            result['exports'] = export_archive(con, settings)
+        except Exception as error:
+            result['conversations'][-1].update(outcome='failed', detail='native data is back; History reconcile/publication: ' + str(error))
     for item in result['conversations']:
         history_log('restore ' + compact(item), settings)
     return result

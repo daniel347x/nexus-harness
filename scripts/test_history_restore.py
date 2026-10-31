@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tarfile
+import time
 
 # oc_client reads its endpoint/password on import, before pytest fixtures run.
 os.environ['OPENCODE_BASE'] = 'http://127.0.0.1:1'
@@ -138,6 +139,7 @@ def test_read_original_accepts_prune_written_and_restore_finds_path(trim_env, mo
     path = Path(settings.originals_dir) / '2026-10' / (key.replace(':', '-') + '.tar.gz')
     before = path.read_bytes()
     assert h.read_original(path)['manifest']['key'] == key
+    monkeypatch.setattr(h.oc_client, 'oc_request', lambda *args, **kwargs: (503, 'path-rule test only'))
     result = h.restore(e.con, settings, key, sources=e.sources, host=e.host)
     assert result['conversations'][0]['original'] == str(path)
     assert path.read_bytes() == before
@@ -183,3 +185,199 @@ def test_restore_cli_seed_output_exit_and_log(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit) as error:
         h.parser().parse_args(['restore', OC, '--force'])
     assert error.value.code == 2
+
+
+CHILD = 'ses_restorechild'
+CHILD_KEY = 'opencode:' + CHILD
+
+
+@pytest.fixture
+def trimmed(trim_env, monkeypatch):
+    """Real archive/prune originals, including a native child and a Claude subagent."""
+    e = trim_env
+    e.settings = h.oc_history_settings.load()
+    e.sources.infos[0]['location'] = {'directory': '/synthetic'}
+    e.sources.infos[0]['time']['updated'] += 10
+    e.sources.messages[SID][-1]['time']['completed'] = MS + 1001
+    child = {**oc_info(CHILD), 'parentID': SID, 'location': {'directory': '/synthetic'}}
+    e.sources.infos.append(child)
+    e.sources.messages[CHILD] = [{'id': 'child-user', 'type': 'user', 'text': 'child', 'time': {'created': MS}}]
+    e.sources.records[0].update(cwd='/synthetic')
+    run = e.tmp / 'state' / UUID / 'g000001'
+    run.mkdir(parents=True)
+    (run / 'prompt.md').write_text('fixture prompt')
+    (run / 'stdout.bin').write_bytes(b'restored stdout\n')
+    (run / 'stdin.bin').write_bytes(b'restored stdin\n')
+    e.sources.records[0]['run_dir'] = str(run)
+    agent = e.path.with_suffix('') / 'subagents/agent-child.jsonl'
+    jsonl(agent, [record('user', 'child')])
+    agent.with_suffix('.meta.json').write_text('{"agentType":"fixture"}')
+    precise = time.time_ns() + 1000000000
+    os.utime(e.path, ns=(precise, precise))
+    e.sources._transcripts = None
+    archive_and_export(e)
+    e.before_rows = {r['key']: dict(r) for r in e.con.execute('SELECT * FROM sessions')}
+    e.host.implemented = ['forget']
+    fake_oc_delete(e, monkeypatch)
+    assert set(e.run()['deleted']) == {OC, CHILD_KEY, CC, CC + '/agent-child'}
+    return e
+
+
+def fake_import(e, monkeypatch, *, conflict_race=False, info_changes=None, message_changes=None, status=200):
+    calls = []
+
+    def request(method, path, body=None, *args, **kwargs):
+        assert method == 'POST' and path == '/api/experimental/session/import'
+        calls.append(copy.deepcopy(body))
+        assert body['location'] == body['info']['location']
+        if status not in (200, 409):
+            return status, {'message': 'synthetic import refusal'}
+        info = copy.deepcopy(body['info'])
+        if info.get('parentID'):
+            assert any(i['id'] == info['parentID'] for i in e.sources.infos), 'parent must already exist'
+        info.setdefault('time', {})['updated'] = MS + 99999
+        info['slug'] = 'imported-slug'
+        if info_changes:
+            info_changes(info)
+        messages = copy.deepcopy([m for m in body['messages'] if h._original_message_settled(m)])
+        if message_changes:
+            message_changes(messages)
+        e.sources.infos.append(info)
+        e.sources.messages[info['id']] = messages
+        return (409 if conflict_race else 200), info
+    monkeypatch.setattr(h.oc_client, 'oc_request', request)
+    return calls
+
+
+@pytest.mark.parametrize('key', [OC, CHILD_KEY, SID])
+def test_restore_opencode_parent_first_for_child_and_parent_keys(trimmed, monkeypatch, key):
+    e = trimmed
+    calls = fake_import(e, monkeypatch)
+    result = h.restore(e.con, e.settings, key, sources=e.sources, host=e.host)
+    assert [b['info']['id'] for b in calls] == [SID, CHILD]
+    assert [r['key'] for r in result['conversations']] == [OC, CHILD_KEY]
+    assert all(r['outcome'] == 'restored' for r in result['conversations'])
+    assert result['history_cleared'] == [OC, CHILD_KEY]
+    assert all(r['differences'] for r in result['conversations'])  # imported clocks/slug are disclosed
+    for before in e.before_rows.values():
+        if before['backend'] == 'claude':
+            assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (before['key'],)).fetchone()[0] is not None
+
+
+def test_restore_opencode_409_verifies_then_rerun_is_noop(trimmed, monkeypatch):
+    e = trimmed
+    calls = fake_import(e, monkeypatch, conflict_race=True)
+    first = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    assert first['history_cleared'] == [OC, CHILD_KEY]
+    before = restore_snapshot(e)
+    again = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    assert len(calls) == 2 and all(r['outcome'] == 'already-restored' for r in again['conversations'])
+    assert again['history_cleared'] == [] and again['exports']['exported'] == []
+    assert restore_snapshot(e) == before
+
+
+def restore_snapshot(e):
+    files = {str(p): (p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns) for folder in (
+        Path(e.settings.export_dir), e.sources.projects, e.tmp / 'state') for p in folder.rglob('*') if p.is_file()}
+    return {'rows': [dict(r) for r in e.con.execute('SELECT * FROM sessions ORDER BY key')],
+            'files': files, 'infos': copy.deepcopy(e.sources.infos),
+            'messages': copy.deepcopy(e.sources.messages)}
+
+
+@pytest.mark.parametrize('change', ['parent', 'message-id', 'content-id', 'reasoning', 'tool-output', 'message-field'])
+def test_restore_opencode_existing_conflict_does_not_import_or_clear(trimmed, monkeypatch, change):
+    e = trimmed
+    path = Path(e.settings.originals_dir) / '2026-10' / (OC.replace(':', '-') + '.tar.gz')
+    original = h.read_original(path)
+    info, messages = copy.deepcopy(original['info']), copy.deepcopy(original['messages'])
+    if change == 'parent':
+        info['parentID'] = 'ses_other'
+    elif change == 'message-id':
+        messages[0]['id'] = 'different'
+    else:
+        messages[-1]['content'] = [{'type': 'tool', 'id': 'changed', 'state': {'output': 'changed'}, 'reasoning': 'changed'}]
+        if change == 'message-field':
+            messages[-1].pop('model')
+    e.sources.infos = [info]
+    e.sources.messages[SID] = messages
+    before = restore_snapshot(e)
+    result = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    assert [r['outcome'] for r in result['conversations']] == ['conflict']
+    assert result['history_cleared'] == [] and restore_snapshot(e) == before
+
+
+def test_restore_opencode_unsettled_and_live_only_fields_are_disclosed(trimmed, monkeypatch):
+    e = trimmed
+    path = Path(e.settings.originals_dir) / '2026-10' / (OC.replace(':', '-') + '.tar.gz')
+    original = h.read_original(path)
+    messages = original['messages'] + [{'id': 'unsettled', 'type': 'assistant', 'time': {'created': MS}}]
+    manifest = original['manifest']
+    files = dict(original['members'])
+    files['messages.json'] = json.dumps(messages).encode()
+    manifest['files'] = [{'name': n, 'bytes': len(d), 'sha256': hashlib.sha256(d).hexdigest()}
+                         for n, d in files.items() if n != 'manifest.json']
+    files['manifest.json'] = json.dumps(manifest).encode()
+    h._publish_original(path, [(n, d, 1) for n, d in files.items()])
+    fake_import(e, monkeypatch, message_changes=lambda rows: rows[0].update(imported_extra='extra'))
+    result = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    item = result['conversations'][0]
+    assert item['outcome'] == 'restored' and item['not_imported'] == ['unsettled']
+    assert any(d['path'] == '$.messages[0].imported_extra' and d['kind'] == 'live-only' for d in item['differences'])
+
+
+def test_restore_opencode_http_failure_stops_tree(trimmed, monkeypatch):
+    e = trimmed
+    calls = fake_import(e, monkeypatch, status=422)
+    result = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    assert len(calls) == 1 and [r['outcome'] for r in result['conversations']] == ['failed']
+    assert result['conversations'][0]['import_error'] == {'status': 422, 'body': {'message': 'synthetic import refusal'}}
+    assert result['history_cleared'] == []
+
+
+class RestoreInterrupted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize('point', ['first-import', 'all-imports', 'mark-restored'])
+def test_restore_opencode_kill_points_complete_on_rerun(trimmed, monkeypatch, point):
+    e = trimmed
+    fake_import(e, monkeypatch)
+    if point == 'first-import':
+        real = h.oc_client.oc_import_session
+
+        def interrupted(*args):
+            real(*args)
+            raise RestoreInterrupted()
+        monkeypatch.setattr(h.oc_client, 'oc_import_session', interrupted)
+    elif point == 'all-imports':
+        real = h._mark_restored
+
+        def interrupted(*args):
+            raise RestoreInterrupted()
+        monkeypatch.setattr(h, '_mark_restored', interrupted)
+    else:
+        real = h.export_archive
+
+        def interrupted(*args):
+            raise RestoreInterrupted()
+        monkeypatch.setattr(h, 'export_archive', interrupted)
+    with pytest.raises(RestoreInterrupted):
+        h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    if point == 'first-import':
+        monkeypatch.setattr(h.oc_client, 'oc_import_session', real)
+    else:
+        monkeypatch.setattr(h, '_mark_restored' if point == 'all-imports' else 'export_archive', real)
+    result = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    assert all(r['outcome'] in ('restored', 'already-restored') for r in result['conversations'])
+    assert all(r['pruned_at'] is None for r in e.con.execute("SELECT pruned_at FROM sessions WHERE backend='opencode'"))
+    assert h.export_archive(e.con)['exported'] == []
+    assert all(r['outcome'] == 'already-restored' for r in h.restore(
+        e.con, e.settings, OC, sources=e.sources, host=e.host)['conversations'])
+
+
+def test_oc_import_session_wire_shape(monkeypatch):
+    calls = []
+    monkeypatch.setattr(h.oc_client, 'oc_request', lambda *args: (calls.append(args), (409, {'message': 'exists'}))[1])
+    assert h.oc_client.oc_import_session({'id': SID}, [{'id': 'msg-1'}], '/synthetic') == (409, {'message': 'exists'})
+    assert calls == [('POST', '/api/experimental/session/import', {
+        'info': {'id': SID}, 'messages': [{'id': 'msg-1'}], 'location': {'directory': '/synthetic'}})]
