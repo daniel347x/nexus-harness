@@ -1302,7 +1302,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneClassify,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The desktop's turn roles on the phone: your messages green, final answers red (the last prose before your next message or the round's end-of-turn receipt, so a wake-up round's tools never turn the reply before it orange), mid-round prose dim orange, tool records blue and thinking-only records quiet; labels name the actual speaker. Applies the phone's current-round/keep-open thinking rule over the same ordered rows, and lays out the window for the rounds (chat.roundItems: displayed rows with their node, plus chat.marks, in conversation order).,
+  //   comment=The desktop's turn roles on the phone: your messages green, final answers red (the last prose before your next message or the round's end-of-turn receipt, so a wake-up round's tools never turn the reply before it orange), mid-round prose dim orange, tool records blue and thinking-only records quiet; labels name the actual speaker. Applies the phone's current-round/keep-open thinking rule over the same ordered rows, and lays out the window for the rounds (chat.roundItems: displayed rows with their node and star, roundItem, plus chat.marks, in conversation order).,
   // ]
   function classify(ordered, chat) {
     const who=chat.label || 'Manager', you=chat.you || 'You';
