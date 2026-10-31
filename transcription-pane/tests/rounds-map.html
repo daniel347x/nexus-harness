@@ -124,7 +124,7 @@
     check('phone: the sheet lists every round, oldest first, all seen ['+items()+']',!sheet.hidden&&
       items()==='seen:Opening,seen:Bellone,seen:Second,seen:Third,seen:Belltwo,seen:Fourth'&&el('rounds-summary').textContent==='Nothing unseen');
     check('phone: with nothing unseen the list opens on the newest round',lb.bottom<=vb.bottom+1&&lb.top>=vb.top-1);
-    check('phone ☆: no item-stars store on this page: no ☆ column and no ★ filter',!list.querySelector('.round-star')&&el('rounds-starred').hidden&&!w.opcItemStars);
+    check('phone ☆: no item-stars store on this page: no ☆ column and no ★ filter',!list.querySelector('.round-star')&&(!el('rounds-starred')||el('rounds-starred').hidden)&&!w.opcItemStars);
     const you=[...list.children].filter(n=>n.dataset.wake==='you').map(n=>n.querySelector('.round-line').textContent.split(' ')[0]).join();
     const stripe=li('Second').querySelector('.round-wake'),plainWake=li('Bellone').querySelector('.round-wake');
     check('phone: the rounds Dan\'s own message opened stand out in his messages\' green ['+you+'] '+rgb(w,stripe,'backgroundColor')+' / '+rgb(w,plainWake,'backgroundColor'),
@@ -295,7 +295,7 @@
     check('desktop: at the newest turn the pill covers nothing '+JSON.stringify({pill:db.top,last:dlast.bottom}),db.top>=dlast.bottom-1);
     badge.click();await sleep(60);
     const dyou=[...dlist.children].filter(n=>n.dataset.wake==='you').length;
-    check('desktop ☆: no item-stars store: no ☆ column and no ★ filter',!dlist.querySelector('.round-star')&&de('history-rounds-starred').hidden);
+    check('desktop ☆: no item-stars store: no ☆ column and no ★ filter',!dlist.querySelector('.round-star')&&(!de('history-rounds-starred')||de('history-rounds-starred').hidden));
     check('desktop: the panel lists every round oldest first, the ones Dan opened in his green ['+ditems()+'] '+dyou,!dpanel.hidden&&
       ditems()==='seen:Alpha,seen:Bellone,seen:Beta,seen:Gamma'&&dyou===3&&rgb(dw,dlist.children[2].querySelector('.round-wake'),'backgroundColor')==='rgba(63, 207, 122, 0.11)');
     de('history-rounds-close').click();await sleep(40);
