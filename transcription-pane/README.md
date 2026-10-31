@@ -159,7 +159,8 @@ nothing is new; the conversation ends in room for it, so at the newest turn it c
 the phone (the same rounds, seen rule and states, below). Clicking it always opens the rounds panel
 just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.js`: every round of the
 conversation, each of your messages its own row above its round's reply row and every row previewing its
-message's start and end, the rounds above the loaded rows read from its lean outline while the panel is open,
+message's start and end, the rounds above the loaded rows read from its lean outline while the panel is open
+(📦 History uses ordinary archive pages, all its rounds seen and none under way),
 `historyOutline`; the first unseen round ringed and focused, else the list at its newest; a ☆ per row and the ★
 filter as on the phone): a row jumps straight to its message or round (`showTurn`, an instant scroll,
 so the rounds passed over stay unseen); its **↓ Latest** does what the toggle does (the newest turn,
@@ -1136,7 +1137,7 @@ most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `b
   them; one archived before ids has none. Archive version 3's turns: a Claude message delivered mid-turn is a `user`
   row whose `originKind` is `queued`, `steer` or `relay` (a queued task notification a `task` row), an OpenCode notice
   the live notice row (`kind: "synthetic"`, `OpenCode · synthetic` text, meta, no ☆), and an OpenCode turn's stored
-  end-of-turn marker the row's `turnEnd` (its outcome; never a receipt row, so the rounds list does not read it yet).
+  end-of-turn marker the row's `turnEnd` (its outcome; the shared rounds list cuts there without inventing a receipt row).
 
 Member rows keep the live shapes, so the sidebar's renderers draw them unchanged: a host session through
 `host_row_fields` (`/api/claude/sessions`' row), an unmanaged transcript as a native row, a subagent as a
@@ -2997,9 +2998,13 @@ and a ⧉ that copies its own Markdown. Scrolling up pauses following; the **↓
 on screen at the bottom right of the conversation (grey while nothing is new; the conversation ends in
 room for it, so at the newest message it covers nothing), lit as below while finished **rounds** are
 unseen; a tap on it opens the rounds sheet (below), whose own ↓ Latest returns to the newest message.
-A round is the run of rows that ends in its end-of-turn receipt (your message or a wake-up such as a
+A live round is the run of rows that ends in its end-of-turn receipt (your message or a wake-up such as a
 doorbell, a timer or a finished worker; its tool calls; its final reply); `static/seen-latest.js` keeps
-each conversation's rounds in this page's memory by the receipt's uuid (a reload starts fresh). A row
+each conversation's rounds in this page's memory by the closing row's uuid (a reload starts fresh). In 📦 History,
+OpenCode's stored `turnEnd` makes the boundaries exact; a body without that marker uses the reply-without-tools
+heuristic. Claude History uses that heuristic too, closing an unfinished run at the next user or task turn;
+an occasional merged or split Claude round is fine for this map. Every History round counts as seen, so its pill
+is grey, no round is shaded as unseen and none is under way. A row
 counts as seen once its end has been on screen (a zero-height `.seen-end` marker at each row's end,
 watched by one IntersectionObserver), and a round once the end of its final reply has (a round with no
 final reply, an interrupted turn: its last row). Only what was really on screen counts: ↓ Latest, a
@@ -3028,18 +3033,20 @@ lines there) its first two lines, a very small ⋯ row and its last two (a messa
 It opens on the first unseen (ringed, from your message above it), else on the newest; a round arriving while it is open
 is added below, and rounds read into it above keep what is in view where it is. **The whole
 conversation:** while the sheet is open, the rows above the loaded window (and past it after ⤒ First or
-a round read around its position) are read as lean pages (`phoneOutline` in `m.js`: the conversation's
+a round read around its position) are read as lean pages for live conversations (`phoneOutline` in `m.js`: the conversation's
 `/api/claude/events` or `/api/opencode/events` with `lean=1`, by position, a few small requests for a few
 hundred rows; on the server `lean_rows.py` keeps what the rounds read, cuts long text and drops tool
-bodies), and `seen-latest.js` runs the same round code over them: those rounds are listed, born seen (a
+bodies). History reads its ordinary `/api/history/events` pages by `fromSeq` through the conversation's end
+(no `lean=1`, no extra index or store). `seen-latest.js` runs the same round code over either outline: those rounds are listed, born seen (a
 read is not an arrival: the outline never lights the pill, and a round already unseen stays unseen until
 really seen), and a tap on one reads the window around it. A pane server without lean pages (before its
 restart) answers 400 and the sheet quietly lists the loaded rounds, as before. With the item-stars store
 (`opcItemStars`) every row has its own **☆** (★ once starred: the same record as the ☆ on that message in
 the conversation): your message's row stars your message, a reply row the round's final reply; and the
 sheet's head a **★** filter listing the rounds with either row starred, both rows of each (one unstarred
-while it is open stays listed); with no store, neither shows. 📦 History keeps no end-of-turn receipts, so it has no rounds: its pill stays grey and its sheet
-says so. Seen-ness stays in this page's memory: a reload starts fresh. A tap on a row closes the sheet and jumps straight to it
+while it is open stays listed); with no store, neither shows. In History these are the same native-id item stars and
+the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. Seen-ness stays in
+this page's memory: a reload starts fresh. A tap on a row closes the sheet and jumps straight to it
 (`phoneShowTurn`): an instant scroll that puts that message of yours, or the round's final reply (no final reply: its last row; the round
 under way: its first reply row) in the middle of what is on screen of the conversation, a reply taller than
 that from its top, and flashes it, so the rounds passed over stay unseen; a maximized text box gives
@@ -3660,7 +3667,12 @@ seen-ness or scroll changed and the list's view kept, and one older than the win
 (the loaded rounds as before, asked once); a ☆ per row against a stub `opcItemStars` (a reply row's stars the final
 reply alone, a message row's his message alone, rollback on a false answer, a star set on his message itself shown on
 his row, unstar while filtered) and the ★ filter listing the rounds with either row starred, both rows of each; none
-without a store or before it answers; 📦 History with no phantom round. `test_lean_rows.py` checks the projection
+without a store or before it answers. 📦 History cases on both devices cover Claude's heuristic including an interrupt,
+OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordinary outline pages with no `lean`,
+all rounds seen and none under way, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
+and unrelated/concurrent marks retained. `history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
+an earlier outline marker replacing provisional cuts, re-archiving, unchanged live receipts and exact item-star payloads.
+`test_lean_rows.py` checks the projection
 (fields kept, text cut with its end as textEnd, bodies gone, star copied as is, host extras dropped) and both routes
 (`lean=1` projected after the read and never passed to the reader; any other value 400).
 `item-stars` loads the actual `/m` page and the actual desktop viewer (in a frame named as the editor's, so targeting is
