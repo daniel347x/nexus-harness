@@ -140,12 +140,13 @@
     const manager=(n,title)=>{const id=String(n).repeat(8)+'-'+String(n).repeat(4)+'-4'+String(n).repeat(3)+'-8'+String(n).repeat(3)+'-'+String(n).repeat(12);
       return {...A,uuid:id,executionId:'cc-'+id,targetRef:'target-'+id,sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}],title};};
     // R02's reply and R04's message are longer than a lean row's 2000 characters: the outline cuts them and keeps their end.
-    const B=manager(7,'Long Manager'),C=manager(8,'Old-server Manager'),long=()=>{const L=conversation();
+    // F: a third long conversation, its outline first read with the sheet opened ★-only (the sheet's height as rows arrive).
+    const B=manager(7,'Long Manager'),C=manager(8,'Old-server Manager'),F=manager(9,'Starred Manager'),long=()=>{const L=conversation();
       for(let i=1;i<=30;i++)L.round('R'+String(i).padStart(2,'0'),{by:i%3===0?'run-bell':'you',
         ...(i===2?{answer:'R02 answer. '+'Long words that fill the outline row well past its cut. '.repeat(45)+'R02 closing words.'}:{}),
         ...(i===4?{ask:'# R04\nDan asks about R04 at great length. '+'More of his long dictated question goes here. '.repeat(50)+'R04 closing words.'}:{})});return L;};
-    const LB=long(),LC=long();
-    window.phoneFixture={A,E:P.E,archives,hkey,requests:[],errors:[],tasks:{},managers:[A,B,C],convs:{[A.sessionRef]:P.E,[B.sessionRef]:LB.E,[C.sessionRef]:LC.E},oldServer:new Set([C.sessionRef])};
+    const LB=long(),LC=long(),LF=long();
+    window.phoneFixture={A,E:P.E,archives,hkey,requests:[],errors:[],tasks:{},managers:[A,B,C,F],convs:{[A.sessionRef]:P.E,[B.sessionRef]:LB.E,[C.sessionRef]:LC.E,[F.sessionRef]:LF.E},oldServer:new Set([C.sessionRef])};
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -213,7 +214,7 @@
     // The end box shows its text's LAST lines: the text's bottom on the box's bottom, what does not fit cut at the top.
     const atEnd=n=>{const e=n.querySelector('.round-end'),b=e.getBoundingClientRect(),t=e.firstElementChild.getBoundingClientRect();return b.height>0&&Math.abs(t.bottom-b.bottom)<=1&&t.top<=b.top+1;};
 
-    await until(()=>api&&el('managers').children.length===3,'Managers');
+    await until(()=>api&&el('managers').children.length===4,'Managers');
     el('managers').children[0].click();
     await until(()=>chat()?.loaded&&settled()&&has('Fourth answer'),'cold read');await sleep(60);
     check('phone: at the newest message, Following, nothing new: the ↓ Latest pill is on screen anyway, grey, "↓ Latest" '+say(),
@@ -443,6 +444,35 @@
     el('rounds-starred').click();el('rounds-starred').click();await sleep(30);
     check('phone ★ regression: the inverse too, an unstarred reply is absent while its starred question and other stars stay',
       !starOf('R08')&&myStar('R08').textContent==='★'&&starOf('R05').textContent==='★'&&!mine('R05')&&list.children.length===2);
+    el('rounds-starred').click();el('rounds-close').click();await sleep(40);
+    // Dan's case: ★-only remembered with one starred row left, the sheet fitted to that row; turning ★ off must give every
+    // round the sheet's normal height (the CSS cap, 88% of the screen), never that one-row strip; ★ on again fits the row.
+    const panel=el('rounds-panel'),height=()=>panel.getBoundingClientRect().height,cap=()=>Math.floor(sheet.getBoundingClientRect().height*.88);
+    S.external(openerKey('R08'),false);el('rounds-starred').click();pill.click();
+    await until(()=>replies().length===1&&!yours().length,'one starred row');await sleep(40);
+    const oneRow=li('R05').getBoundingClientRect().height,strip=height();
+    check('phone ★ height: opened ★-only with one starred row, the sheet fits that one row '+JSON.stringify({strip,oneRow,cap:cap()}),
+      el('rounds-starred').getAttribute('aria-pressed')==='true'&&items()==='seen:R05'&&strip<cap()/2&&list.scrollHeight<=list.clientHeight+1);
+    el('rounds-starred').click();await sleep(40);
+    const grown=height(),newest=li('R31').getBoundingClientRect(),view=list.getBoundingClientRect();
+    check('phone ★ height: ★ off lists every round in a sheet grown to its normal height, the newest in view '+JSON.stringify({strip,grown,cap:cap(),list:list.clientHeight}),
+      el('rounds-starred').getAttribute('aria-pressed')==='false'&&replies().length===31&&grown>=cap()-2&&list.clientHeight>oneRow*3&&newest.bottom<=view.bottom+1&&newest.top>=view.top-1);
+    el('rounds-starred').click();await sleep(40);
+    check('phone ★ height: ★ on again fits the starred row again '+JSON.stringify({strip,now:height()}),items()==='seen:R05'&&list.children.length===1&&Math.abs(height()-strip)<=1);
+    el('rounds-starred').click();el('rounds-close').click();await sleep(40);
+    // Opened ★-only before the conversation's outline is read: fitted to the one starred row on the page; the starred rows
+    // the outline brings in above grow it to fit them all, the row already in view staying exactly where it was.
+    delete w.opcItemStars;await api.selectManager(F.executionId);  // the stub store has no paint(): rows are read without it, as History's are
+    await until(()=>api.state.chat?.executionId===F.executionId&&chat().loaded&&settled()&&has('R30 answer'),'starred Manager');await sleep(60);w.opcItemStars=S;
+    const keyIn=(kind,start)=>LF.E.find(e=>e.kind===kind&&String(e.text).startsWith(start)).star.key;
+    for(const key of [keyIn('assistant','R02 answer'),keyIn('assistant','R03 answer'),keyIn('user','# R04\n'),keyIn('assistant','R29 answer')])S.external(key,true);
+    el('rounds-starred').click();pill.click();
+    const opened=height(),r29=li('R29')?.getBoundingClientRect().top;
+    await until(()=>list.children.length===4,'the outline\'s starred rows');await sleep(200);
+    check('phone ★ height: opened ★-only before the outline, its starred rows arriving above grow the sheet to fit them all, the row in view unmoved '+
+      JSON.stringify({opened,now:height(),r29,at:li('R29').getBoundingClientRect().top,list:[list.scrollHeight,list.clientHeight]}),
+      items()==='seen:R02,seen:R03,seen:R29'&&mine('R04')&&height()>opened+oneRow&&height()<=cap()+1&&list.scrollHeight<=list.clientHeight+1&&
+      Math.abs(li('R29').getBoundingClientRect().top-r29)<=1);
     el('rounds-starred').click();el('rounds-close').click();await sleep(40);
     for(const [key,E,last] of [[hkey,H.E,'Recovery'],[ockey,O.E,'OClast']])await historyStars({device:'phone',w,key,E,
       open:()=>api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived '+key}}),

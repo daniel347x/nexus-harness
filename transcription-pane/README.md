@@ -3732,7 +3732,9 @@ seen-ness or scroll changed and the list's view kept, and one older than the win
 reply alone, a message row's his message alone, rollback on a false answer, a star set on his message itself shown on
 his row, unstar while filtered) and the ★ filter listing only individually starred rows; an unstarred question stays
 absent after toggling or reopening even when its reply remains starred (and the inverse); none
-without a store or before it answers. 📦 History cases on both devices cover Claude's heuristic including an interrupt,
+without a store or before it answers. The phone sheet's height follows the ★ filter (opened ★-only on one starred row it
+fits that row; ★ off grows it to its cap with the newest in view; ★ on fits the row again), and a sheet opened ★-only
+before the outline grows to fit the starred rows the outline brings in above, the row in view unmoved. 📦 History cases on both devices cover Claude's heuristic including an interrupt,
 OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordinary outline pages with no `lean`,
 all rounds seen and none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
 and unrelated/concurrent marks retained. `history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
