@@ -53,12 +53,13 @@
     const user = rows.find(row => row.kind === 'user' && said(row.text));
     return user ? {icon: '💬', kind: 'you', label: firstLine(user.text)} : null;
   }
-  // One round's facts, from its rows in order (marks and displayed rows; a displayed row carries its node) and its
-  // receipt (null while it streams): its final reply (the last settled assistant prose with no tool call, and no
-  // message of Dan's, after it), the row it is judged and jumped by (the final; without one, its last displayed row; a
-  // streaming round's first), what woke it, its first line, its tool calls and its times.
+  // One round's facts, from its rows in order (marks and displayed rows; a displayed row carries its node, or, read from
+  // the conversation's outline and not on the page, says shown) and its receipt (null while it streams): its final reply
+  // (the last settled assistant prose with no tool call, and no message of Dan's, after it), the row it is judged and
+  // jumped by (the final; without one, its last displayed row; a streaming round's first), what woke it, its first line,
+  // its tool calls and its times. The same judgement by position whether or not a row is on the page.
   function summarize(rows, end, whole, tasks) {
-    const content = rows.filter(row => row.node);
+    const content = rows.filter(row => row.node || row.shown);
     let final = null;
     for (let i = content.length - 1; i >= 0; i--) {
       const row = content[i];
@@ -66,7 +67,7 @@
       if (row.kind === 'assistant' && said(row.text) && !(row.partial && !end)) { final = row; break; }
     }
     const times = rows.map(row => row.time).filter(Number.isFinite), spoke = [...content].reverse().find(row => said(row.text));
-    return {final, target: final || (end ? content.at(-1) : content[0]) || null, whole,
+    return {final, target: final || (end ? content.at(-1) : content[0]) || null, whole, opener: whole && rows[0]?.kind === 'user' ? rows[0] : null,
       wake: wakeOf(whole ? rows[0] : null, rows, end, tasks), line: firstLine((final || spoke)?.text),
       tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
       end: Number.isFinite(end?.time) ? end.time : times.length ? Math.max(...times) : null,
@@ -176,20 +177,29 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The round ledger, recounted at every pill repaint: items are the page's window in conversation order (displayed rows with their node, plus marks: receipts, task and notice rows), split at each result row. A NEW completed round takes its row's state (born seen by a load, unseen if it arrived live off screen); an UNSEEN one turns seen only when its row was really viewed, and a fresh row of it read again (born seen) is put back unseen. Not-loaded rounds count by position (older epochs above). Claude task run ids (task rows' runId, the live background_tasks) label task wake-ups. Answers counts, the streaming round (amber when its unseen rows are below), the first unseen round and the list.,
+    //   comment=The round ledger, recounted at every pill repaint: items are the page's window in conversation order (displayed rows with their node, plus marks: receipts, task and notice rows), split at each result row; the conversation's lean outline (rows not on the page, node-less, shown marking a displayed row) joins them once, when it reaches the window, so every round of the conversation enters the ledger through the same summarize. A NEW completed round takes its row's state (born seen by a load or the outline, unseen if it arrived live off screen); an UNSEEN one turns seen only when its row was really viewed, and a fresh row of it read again (born seen) is put back unseen; a round not on the page keeps its state. Not-loaded rounds count by position against the window (older epochs above). Claude task run ids (task rows' runId, the live background_tasks) label task wake-ups. Each round's info carries its final reply's and opening message's star. Answers counts, the streaming round (amber when its unseen rows are below), the first unseen round and the list.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
-    // its position) has no round under way, its last rows' receipt being beyond it.
-    function rounds(key, items, {epoch = null, tasks = [], end = true} = {}) {
+    // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
+    // conversation's rows from its first up to end (exclusive) as node-less items (the page's own item shape, shown on a
+    // displayed row), read from lean pages; taken ONCE per outline object, and only when it reaches the window (no gap),
+    // its rows outside the window joining the window's in order, so the ledger learns every round through this same code.
+    function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null} = {}) {
       tally();  // whatever is on screen now is seen first
       const ledger = ledgerOf(key), on = shown(), groups = [];
       if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
       for (const task of tasks) if (typeof task?.run_id === 'string' && task.run_id)
         ledger.tasks.set(task.run_id, {description: task.description || task.tool_input?.description || '', command: task.tool_input?.command || '', type: task.task_type});
-      for (const item of items) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
+      const seqs = items.map(item => item.seq).filter(Number.isSafeInteger), lo = seqs.length ? Math.min(...seqs) : Infinity, hi = seqs.length ? Math.max(...seqs) : -Infinity;
+      let all = items;
+      if (outline && outline !== ledger.outline && outline.epoch === epoch && outline.end >= lo) {
+        ledger.outline = outline;
+        all = [...outline.items.filter(item => item.seq < lo || item.seq > hi), ...items].sort((a, b) => a.seq - b.seq);
+      }
+      for (const item of all) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
         ledger.tasks.set(item.runId, {description: taskLabel(item.text), command: '', type: null});
-      let rows = [], whole = items[0]?.seq === 0;
-      for (const item of items) {
+      let rows = [], whole = all[0]?.seq === 0;
+      for (const item of all) {
         if (item.kind !== 'result') { rows.push(item); continue; }
         groups.push({rows, end: item, whole}); rows = []; whole = true;
       }
@@ -199,11 +209,14 @@
         let entry = ledger.entries.get(id);
         if (!entry) ledger.entries.set(id, entry = {id, seen: null, info: null});
         if (!entry.info || group.whole || !entry.info.whole)
-          entry.info = {...facts, final: !!facts.final, target: undefined, seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
+          entry.info = {...facts, final: !!facts.final, target: undefined, opener: facts.opener?.star || null, star: facts.final?.star || null,
+            seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
         entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
         const node = entry.node, record = node && records.get(node);
         if (entry.seen === true || node && !record) continue;  // decided; or its row is not tracked yet (the next repaint)
-        if (!node) entry.seen = true;                          // nothing to read in it
+        // Not on the page (only the outline holds it): a read is not an arrival, so a new one is born seen and an unseen
+        // one stays unseen until really seen; a whole round with nothing to read in it is seen.
+        if (!node) { if (entry.seen === null || group.whole && !facts.target) entry.seen = true; }
         else if (entry.seen === null) entry.seen = !unseen.has(node);
         else if (record.viewed) entry.seen = true;
         else if (!unseen.has(node)) { if (on && endInView(record)) entry.seen = markSeen(node) || true; else unseen.add(node); }
@@ -214,7 +227,6 @@
       const list = [...ledger.entries.values()].filter(entry => entry.info).sort((a, b) => {
         const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1] - y[1];
       });
-      const seqs = items.map(item => item.seq).filter(Number.isSafeInteger), lo = seqs.length ? Math.min(...seqs) : Infinity;
       let above = 0, below = 0, total = 0, first = null; const loose = [];
       for (const entry of list) {
         if (entry.seen !== false) continue;
@@ -233,7 +245,7 @@
       const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
       const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
       return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list,
-        live: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null}};
+        live: live && {...live, final: !!live.final, target: undefined, opener: null, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null}};
     }
     return Object.freeze({enabled: true, track, seenAll, isSeen, below, tally, rounds});
   }

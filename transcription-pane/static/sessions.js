@@ -4137,7 +4137,36 @@
     function historyRounds() {
       if(!state.session || !state.roundItems)return NO_ROUNDS;
       const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;
-      return seen().rounds(roundsKey(),state.roundItems,{epoch:state.epoch,end:!state.next && !archived(state.session),tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[]});
+      return seen().rounds(roundsKey(),state.roundItems,{epoch:state.epoch,end:!state.next && !archived(state.session),outline:state.outlines?.get(roundsKey())?.view,
+        tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[]});
+    }
+    // @beacon[
+    //   id=opc-pane@historyOutline,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=The rounds panel's whole-conversation outline, read while the panel is open: this conversation's rows that are not on the page, from its first row up to the window (on past it when newer pages are not loaded), as lean pages (address + lean=1, by position, one at a time), made into node-less round items by the page's own rules (rowFacts, roundItem) and kept per conversation (state.outlines, this page's memory); historyRounds hands it to seen-latest.js rounds(), which takes it once it reaches the window, so every round is listed. It writes no row, scroll or seen-ness. An old server's 400 (no lean) quietly leaves the loaded rounds for that conversation; any other failure, until the next opening. 📦 History has no rounds to map.,
+    // ]
+    async function historyOutline() {
+      const session=state.session,scope=state.scope,items=state.roundItems || [];
+      if(!session || !scope || archived(session) || !state.epoch || !items.length)return;
+      const key=roundsKey(),outlines=state.outlines || (state.outlines=new Map());
+      let o=outlines.get(key);
+      if(!o || o.epoch!==state.epoch)o={epoch:state.epoch,end:0,items:[],view:null,reading:false,unsupported:false};
+      outlines.delete(key);outlines.set(key,o);while(outlines.size>8)outlines.delete(outlines.keys().next().value);
+      if(o.reading || o.unsupported)return;
+      const stop=()=>state.next?Infinity:Math.min(...(state.roundItems || []).map(item=>item.seq).filter(Number.isSafeInteger));
+      o.reading=true;let grew=false;
+      try {
+        while(state.roundsShown && state.session===session && o.end<stop()) {
+          const data=await json(address({fromSeq:o.end})+'&lean=1');envelope(data,isOpenCode(session)?'opencode':'claude');
+          if(state.session!==session || data.sessionRef!==session.sessionRef || data.scopeRef!==scope.scopeRef || data.fileEpoch!==o.epoch || !Array.isArray(data.events))break;
+          const rows=data.events.filter(e=>Number.isSafeInteger(e?.seq) && e.seq>=o.end),count=v=>Array.isArray(v)?v.length:0;
+          for(const e of rows)o.items.push(roundItem(rowFacts(e,count(e.calls),e.kind==='result'?0:count(e.thinking),count(e.orphanResults)),e.seq,null));
+          if(rows.length){o.end=rows.at(-1).seq+1;grew=true;}
+          if(!rows.length || (data.rowsAhead ?? data.hasMore)===false)break;  // the conversation's newest row
+        }
+      } catch(e) {if(e.code===400)o.unsupported=true;}  // an old pane server has no lean pages: the loaded rounds stay
+      finally {o.reading=false;if(grew){o.view={epoch:o.epoch,end:o.end,items:o.items.slice()};latestBadge();}}  // a new object: rounds() takes each once
     }
     const roundsKey=()=>identityOf(state.session)+'|'+(state.scope?.label || '');
     // live: the rows came from the live tail (Following or not); answers whether new material arrived.
@@ -4164,13 +4193,14 @@
     //   id=opc-pane@historyRoundsPanel,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows, oldest first, unseen ones shaded, the rounds you opened in your messages' colour, and the one under way, with what woke it, its first line, its tool calls and time; the first unseen ringed, focused and in the list's view, else the list at its newest. A round jumps to it (jumpRound through showTurn); ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
+    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, unseen ones shaded, the rounds you opened in your messages' colour, and the one under way, with what woke it, its first line, its tool calls and time; the first unseen ringed, focused and in the list's view, else the list at its newest. A round jumps to it (jumpRound through showTurn); ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
     // ]
     function roundsPanel(open,back=false) {
       const panel=$('history-rounds');if(!panel?.setAttribute || open===!!state.roundsShown)return;
       panel.hidden=!open;state.roundsShown=open?new Set():null;
       const list=$('history-rounds-list');if(open)list.replaceChildren();
       latestBadge();  // paints the open panel
+      if(open)void historyOutline();  // the rounds not on the page join the list as their outline arrives
       if(open) {
         const first=panel.querySelector('[data-state=first] button');
         // The list's own scroll, never the conversation's: the first unseen round in view, else the newest.
@@ -4426,18 +4456,30 @@
       const orphans=listField(event.orphanResults,'orphanResults'),orphan=orphans.length?'Orphan tool results: '+orphans.join(', '):'';
       if(orphan){if(!row.orphan){row.orphan=element('p');node.append(row.orphan);}text(row.orphan,orphan);}
       else if(row.orphan){row.orphan.remove();row.orphan=null;}
-      // Facts for the turn classifier; a record with nothing to read becomes a flag.
-      // Native task observations (a background command finished, a task started) are
-      // bookkeeping, not conversation: always a one-line flag.
-      const empty=event.kind==='task' || (!result && event.partial!==true && typeof event.text==='string' && !event.text.trim() && !calls.length && !thinking.length && !orphans.length);
-      // The rounds (seen-latest.js) read the same facts: its uuid and time, the start of its text (a first line, an
-      // OpenCode notice's command), a receipt's fields and a Claude task's run id (what woke a round).
-      row.facts={kind:event.kind,result,empty,partial:event.partial===true,calls:calls.length,thinking:thinking.length,
-        text:!result && (typeof event.text!=='string' || !!event.text.trim()),toolResults:Number.isSafeInteger(event.toolResults)?event.toolResults:null,
-        oc:oc?ocRowFacts(event,calls.length):null,uuid:typeof event.uuid==='string' && event.uuid?event.uuid:null,time:event.time,
-        head:typeof event.text==='string' && !result?event.text.slice(0,2000):'',receipt:result?event.receipt || {}:null,runId:typeof event.runId==='string'?event.runId:null};
-      if(empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
+      // Facts for the turn classifier and the rounds (rowFacts); a record with nothing to read becomes a flag.
+      row.facts=rowFacts(event,calls.length,thinking.length,orphans.length);
+      if(row.facts.empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
       row.renderedSignature=JSON.stringify(event);row.deferred=null;
+    }
+    // Facts for the turn classifier, from one event and its counted calls, thinking blocks and orphan results; a record
+    // with nothing to read becomes a flag, and native task observations (a background command finished, a task started)
+    // are bookkeeping, not conversation: always a one-line flag. The rounds (seen-latest.js) read the same facts, from a
+    // row on the page or a lean outline row (historyOutline): its uuid and time, the start of its text (a first line, an
+    // OpenCode notice's command), a receipt's fields, a Claude task's run id (what woke a round) and its star.
+    function rowFacts(event,calls,thinking,orphans) {
+      const result=event.kind==='result',empty=event.kind==='task' || (!result && event.partial!==true && typeof event.text==='string' && !event.text.trim() && !calls && !thinking && !orphans);
+      return {kind:event.kind,result,empty,partial:event.partial===true,calls,thinking,
+        text:!result && (typeof event.text!=='string' || !!event.text.trim()),toolResults:Number.isSafeInteger(event.toolResults)?event.toolResults:null,
+        oc:isOpenCode(state.session)?ocRowFacts(event,calls):null,uuid:typeof event.uuid==='string' && event.uuid?event.uuid:null,time:event.time,
+        head:typeof event.text==='string' && !result?event.text.slice(0,2000):'',receipt:result?event.receipt || {}:null,runId:typeof event.runId==='string'?event.runId:null,
+        star:event.star && typeof event.star==='object'?event.star:null};
+    }
+    // One row as the rounds read it (seen-latest.js rounds): a displayed message (yours, the Manager's prose, tools or
+    // thinking) carries its node; a lean outline row has none and says shown instead.
+    function roundItem(f,seq,node) {
+      const content=!f.empty && !!(f.kind==='user'?f.text:f.kind==='assistant');
+      return {seq,kind:f.kind,uuid:f.uuid,time:f.time,text:f.head,partial:f.partial,calls:f.calls,receipt:f.receipt,runId:f.runId,star:f.star,
+        node:content && node || null,...(node?{}:{shown:content})};
     }
     // A message the 🔊 can read aloud: a stored record id to key its saved reading by (and cut the context at), and the
     // shared player loaded (read-aloud.js).
@@ -4698,10 +4740,8 @@
       }
       markRunning(child);
       // The window in conversation order for the rounds (seen-latest.js rounds): every row's facts, and the node of each
-      // displayed message (yours, the Manager's prose, tools or thinking) a round can be read and jumped by.
-      state.roundItems=state.order.map(key=>{const row=state.rows.get(key),f=row?.facts;if(!f)return null;
-        const content=!f.empty && (f.kind==='user'?f.text:f.kind==='assistant');
-        return {seq:row.seq,kind:f.kind,uuid:f.uuid,time:f.time,text:f.head,partial:f.partial,calls:f.calls,receipt:f.receipt,runId:f.runId,node:content?row.node:null};}).filter(Boolean);
+      // displayed message a round can be read and jumped by (roundItem).
+      state.roundItems=state.order.map(key=>{const row=state.rows.get(key);return row?.facts?roundItem(row.facts,row.seq,row.node):null;}).filter(Boolean);
     }
     // @beacon[
     //   id=opc-pane@paintCallTime,
