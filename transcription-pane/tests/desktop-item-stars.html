@@ -197,12 +197,12 @@
     inert.revision++;await hw.opcItemStars.refresh();await api.setView('history');
     const writes=inert.posts.length,jumpStart=inert.requests.length;api.openStars('all');await sleep(30);
     he('item-stars').querySelector('.opc-stars-item[data-key="'+hkey+'"] .opc-stars-show').click();await sleep(200);
-    record('desktop: from ★ in History, live 443 lands on History 230, outside the newest page',!!api.state.archive&&api.state.session?.backend==='history'&&
+    record('desktop: from ★ in History, live 443 lands on History 230, outside the newest page '+JSON.stringify({backend:api.state.session?.backend,key:api.state.session?.key,notice:he('sessions-notice')?.textContent,status:he('history-status')?.textContent,requests:inert.requests.slice(jumpStart),errors:hw.fixture.errors}),!!api.state.archive&&api.state.session?.backend==='history'&&
       api.state.session?.key===hs&&he('history-events').querySelector('.reveal-flash .event-prose')?.textContent.trim()==='Annual report: the exact saved item'&&
       inert.requests.slice(jumpStart).some(([url])=>url.startsWith('/api/history/events?')&&new URL(url,'http://x').searchParams.get('fromSeq')==='210')&&
       inert.stars[hkey].seq===443&&inert.posts.length===writes&&!inert.requests.slice(jumpStart).some(([url])=>/send|inspect|claude\/events/.test(url)));
     const callJump=await api.showStar(hcall,inert.stars[hcall]);await sleep(80);
-    record('desktop: already on screen in the other reader, a starred call flashes its exact History bar',callJump&&api.state.session?.key===hs&&
+    record('desktop: already on screen in the other reader, a starred call flashes its exact History bar '+JSON.stringify({callJump,key:api.state.session?.key,flash:he('history-events').querySelector('.reveal-flash')?.className,notice:he('sessions-notice')?.textContent}),callJump&&api.state.session?.key===hs&&
       he('history-events').querySelector('.reveal-flash')?.matches('.tool-bar')&&he('history-events').querySelector('.reveal-flash .tool-title')?.textContent==='Read'&&
       inert.stars[hcall].seq===455&&inert.posts.length===writes);
     check('actual scripts ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);

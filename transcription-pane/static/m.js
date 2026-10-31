@@ -808,7 +808,8 @@ const phoneManager = (() => {
     }
     if (where.history && await view({backend:'history',key:where.history.key,sessionRef:where.history.sessionRef,scopeRef:where.history.scopeRef,
       title:title || where.history.title || where.history.key,label:'History'}))return true;
-    showPhoneView('chat');notice(failure ? 'Cannot find that starred item: '+failure : missing ?
+    if(state.view !== 'chat')showPhoneView('chat');
+    notice(failure ? 'Cannot find that starred item: '+failure : missing ?
       'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' :
       'That conversation is not available any more; its saved copy stays in the ★ list.',true,'read-status');
     return false;

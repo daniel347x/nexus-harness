@@ -1853,7 +1853,7 @@
           const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
           const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
           if(row && await turn(historySession(row)))return true;
-        } catch(_){/* said below */}
+        } catch(e){if(e.code!==404)failure=e.message;}
       }
       notice(failure?'Cannot find that starred item: '+failure:missing?
         'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':
