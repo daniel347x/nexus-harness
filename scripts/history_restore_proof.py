@@ -474,6 +474,7 @@ print(json.dumps(paths))
                 'location_listing_before': before_dirs, 'location_listing_after': after_dirs}
 
     def claude_checks(self, before, label):
+        """Independent C1-C7, with C4's already-NULL row equality per the Leg 2 ruling."""
         original = self.originals[self.cc_key]
         checks = []
         for name, path, data in self.targets():
@@ -501,8 +502,17 @@ print(json.dumps(paths))
         checks.append(check('C3:refuse_archived', False, refused))
         keys = list(original['manifest']['witnesses'])
         after = self.rows(keys)
-        checks += [check('C4:' + key, True, after[key]['pruned_at'] is None and
-            after[key]['archived_at'] > max(before[key]['archived_at'], before[key]['pruned_at'] or 0)) for key in keys]
+        for key in keys:
+            if before[key]['pruned_at'] is None:
+                c4 = check('C4:' + key, before[key], after[key])
+                c4['rule'] = 'already-null: every row column unchanged'
+            else:
+                c4 = check('C4:' + key, True, after[key]['pruned_at'] is None and
+                    after[key]['archived_at'] > max(before[key]['archived_at'], before[key]['pruned_at']))
+                c4['rule'] = 'previously-pruned: cleared and clock advanced'
+            c4['before_clocks'] = {name: before[key][name] for name in ('pruned_at', 'archived_at')}
+            c4['after_clocks'] = {name: after[key][name] for name in ('pruned_at', 'archived_at')}
+            checks.append(c4)
         image_checks, images = self.image_checks(keys, 'C5')
         checks += image_checks
         recapture, archived = self.recapture(keys, before, label + '-recapture', 'C6')

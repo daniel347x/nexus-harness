@@ -2437,10 +2437,13 @@ def _restore_claude(original, sources, host, item):
 #   id=opc-history@restore,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Restore by permanent History key from a verified read-only full original; backend-native restoration verifies each conversation before the sole trim-guard reconcile and existing export writer, with one result/log line and rerunnable partial progress.,
+#   comment=Restore by permanent History key from a verified read-only full original; backend-native restoration verifies each conversation before the sole trim-guard reconcile and existing export writer. A recovered publication of a verified key's own period reports restored; a completed no-op reports already-restored. One result/log line, no replacement or rollback.,
 # ]
 def restore(con, settings, key, *, sources=None, host=None):
-    """One original per conversation, in parent-first order; nothing ever rolls back native data."""
+    """Parent-first native restore; reconcile or healing its image is restored, a completed re-run is not.
+
+    Publication recovery changes only the outcome label, never the writer rule or native data.
+    """
     sources = sources or Sources()
     result = {'key': key, 'conversations': [], 'history_cleared': [], 'exports': {'exported': [], 'failures': []}}
     try:
@@ -2471,13 +2474,19 @@ def restore(con, settings, key, *, sources=None, host=None):
     if verified_keys:
         try:
             result['history_cleared'] = _mark_restored(con, verified_keys)
-            cleared = set(result['history_cleared'])
-            for item in result['conversations']:
-                if item['outcome'] == 'already-restored' and (item['key'] in cleared or (
-                        item['backend'] == 'claude' and any(key.startswith(item['key'] + '/') for key in cleared))):
-                    item['outcome'] = 'restored'
+            completed = set(result['history_cleared'])
             # Also heals H-1, a previous run stopped after reconcile but before export.
             result['exports'] = export_archive(con, settings)
+            published = {image['period'] for image in result['exports']['exported']}
+            if published:
+                for verified_key in verified_keys:
+                    row = con.execute('SELECT created_at FROM sessions WHERE key=?', (verified_key,)).fetchone()
+                    if row is not None and period_for(row['created_at'], settings.export_grain) in published:
+                        completed.add(verified_key)
+            for item in result['conversations']:
+                if item['outcome'] == 'already-restored' and (item['key'] in completed or (
+                        item['backend'] == 'claude' and any(key.startswith(item['key'] + '/') for key in completed))):
+                    item['outcome'] = 'restored'
         except Exception as error:
             result['conversations'][-1].update(outcome='failed', detail='native data is back; History reconcile/publication: ' + str(error))
     for item in result['conversations']:

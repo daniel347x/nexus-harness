@@ -383,7 +383,7 @@ def test_restore_opencode_kill_points_complete_on_rerun(trimmed, monkeypatch, po
     else:
         monkeypatch.setattr(h, '_mark_restored' if point == 'all-imports' else 'export_archive', real)
     result = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
-    assert all(r['outcome'] in ('restored', 'already-restored') for r in result['conversations'])
+    assert all(r['outcome'] == 'restored' for r in result['conversations'])
     assert all(r['pruned_at'] is None for r in e.con.execute("SELECT pruned_at FROM sessions WHERE backend='opencode'"))
     assert h.export_archive(e.con)['exported'] == []
     assert all(r['outcome'] == 'already-restored' for r in h.restore(
@@ -552,7 +552,7 @@ def test_restore_claude_history_waits_for_non_archived_state(claude_restore, mon
     assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
 
 
-@pytest.mark.parametrize('point', ['first-file', 'all-files', 'reinstate'])
+@pytest.mark.parametrize('point', ['first-file', 'all-files', 'reinstate', 'mark-restored'])
 def test_restore_claude_kill_points_complete_on_rerun(claude_restore, monkeypatch, point):
     e = claude_restore
     if point == 'first-file':
@@ -562,6 +562,12 @@ def test_restore_claude_kill_points_complete_on_rerun(claude_restore, monkeypatc
             real(*args)
             raise RestoreInterrupted()
         monkeypatch.setattr(h, '_restore_link_file', interrupted)
+    elif point == 'mark-restored':
+        real = h.export_archive
+
+        def interrupted(*args):
+            raise RestoreInterrupted()
+        monkeypatch.setattr(h, 'export_archive', interrupted)
     else:
         real = e.restore_host.call
 
@@ -576,6 +582,8 @@ def test_restore_claude_kill_points_complete_on_rerun(claude_restore, monkeypatc
         h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
     if point == 'first-file':
         monkeypatch.setattr(h, '_restore_link_file', real)
+    elif point == 'mark-restored':
+        monkeypatch.setattr(h, 'export_archive', real)
     else:
         monkeypatch.setattr(e.restore_host, 'call', real)
     assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
