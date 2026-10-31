@@ -13,7 +13,7 @@
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
   const fx=window.handleFixture={opened:[],parentOpened:[],windowOpens:[],clipboard:[],rowClicks:0,barClicks:0,errors:[]};
   const UUID='25a49a99-1dbc-4f66-9cd3-d8a9f60ec976';
-  const md=['Read **[ap:X8TYWJ]** first, then the map `9e210387` and the root '+UUID+'.','',
+  const md=['Read **[ap:X8TYWJ]** first, then the map `9e210387` and the root '+UUID+'. Bare **QHUADA** and `RESULT` open too.','',
     '- a session `ses_abc12345` and `cc-1ebeaf49-0d70` are not handles; neither is #3fcf7aff or 0x1234abcd',
     '- the date 20261022 is (any 8 lowercase hex, digits too)','','A [link to 74bd1a7a](https://example.com/74bd1a7a) keeps its own click.'].join('\n');
   let w,d,api;
@@ -22,13 +22,16 @@
     const page=`<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="${S}sessions.css">
       <style>body{margin:0;padding:12px}#out{width:900px;white-space:pre;overflow:hidden}.tok{color:#e9c479}</style></head><body>
       <div id="prose" class="message-body"></div>
-      <button type="button" class="tool-bar" id="bar"><span class="tool-title">Read · done</span><span class="tool-preview">read [ap:K7M2QF] note</span><span class="tool-sizes"><span class="tool-time">2 s</span></span></button>
+      <button type="button" class="tool-bar" id="bar"><span class="tool-title">Read · done</span><span class="tool-preview">read [ap:K7M2QF] note HV018A</span><span class="tool-sizes"><span class="tool-time">2 s</span></span></button>
       <details id="tool"><summary id="sum">Bash · git show 5433067 then 1edcc8a4</summary><pre>OUT</pre></details>
       <pre id="out">first line of output
 the selected handle ends this line 3f3754e2
+bare output 123456
 ${'x'.repeat(30)}</pre>
       <pre id="diff"><span class="hljs-string">"d8a9f60e"</span><span class="hljs-punctuation">,</span><span class="hljs-string">"split</span><span>"</span></pre>
-      <div id="row" role="button" tabindex="0">Session 1ebeaf49 · working</div>
+      <div id="row" role="button" tabindex="0">Session 1ebeaf49 · working · DBOQI4</div>
+      <table><tbody><tr><td id="bare-only">HV018A</td></tr></tbody></table>
+      <div id="bare-no">HV018 HV018AA wordHV018A HV018Aword cc-HV018A ses_HV018A hv018a qhuada</div>
       <textarea id="ta">[ap:EDITME] in a text box</textarea>
       <div id="stream">streaming: nothing yet</div>
       <script src="${S}vendor/marked.umd.js"><\/script><script src="${S}vendor/purify.min.js"><\/script><script src="${S}message-markdown.js"><\/script>
@@ -68,8 +71,8 @@ ${'x'.repeat(30)}</pre>
 
     // ---- decoration: exactly the handles, paint only
     await until(()=>api.stats().ranges>0,'first scan');
-    const want=['[ap:X8TYWJ]','9e210387',UUID,'20261022','[ap:K7M2QF]','1edcc8a4','3f3754e2','d8a9f60e','1ebeaf49'];
-    check('decorated: AP-IDs, whole UUIDs and 8-hex tokens (digits-only included) in prose, code, a tool bar, a <summary>, a <pre>, a hljs token and a row; never in a link, a text box, ses_/cc-/#/0x or a 7-char SHA ['+lit().join(' ')+']',
+    const want=['[ap:X8TYWJ]','9e210387',UUID,'QHUADA','RESULT','20261022','[ap:K7M2QF]','HV018A','1edcc8a4','3f3754e2','123456','d8a9f60e','1ebeaf49','DBOQI4','HV018A'];
+    check('decorated: AP-IDs, bare six-character cores (letters-only and digits-only too), whole UUIDs and 8-hex tokens in prose, code, a tool bar, a <summary>, a <pre>, a hljs token, a row and a six-character-only table cell; never in a link, a text box, ses_/cc-/#/0x, glued/other-length/lowercase cores or a 7-char SHA ['+lit().join(' ')+']',
       JSON.stringify([...lit()].sort())===JSON.stringify([...want].sort()));
     const fresh=d.createElement('div');w.opcMessageMarkdown.render(fresh,md,true);
     check('paint only: the rendered prose is the renderer\'s own DOM, unchanged (no spans, no attributes added)',$('prose').innerHTML===fresh.innerHTML&&!d.querySelector('[data-opc-handle-press]'));
@@ -78,10 +81,15 @@ ${'x'.repeat(30)}</pre>
 
     // ---- hit-test from the text at the point
     const P={ap:at($('prose'),'[ap:X8TYWJ]'),code:at($('prose'),'9e210387'),uuid:at($('prose'),UUID),bar:at($('bar'),'[ap:K7M2QF]'),sum:at($('sum'),'1edcc8a4'),
-      out:at($('out'),'3f3754e2'),tok:at($('diff'),'d8a9f60e'),row:at($('row'),'1ebeaf49'),link:at($('prose'),'link to 74bd1a7a'),ta:$('ta').getBoundingClientRect()};
+      out:at($('out'),'3f3754e2'),tok:at($('diff'),'d8a9f60e'),row:at($('row'),'1ebeaf49'),link:at($('prose'),'link to 74bd1a7a'),ta:$('ta').getBoundingClientRect(),
+      bare:at($('bare-only'),'HV018A'),letters:at($('prose'),'QHUADA'),bareBar:at($('bar'),'HV018A'),bareRow:at($('row'),'DBOQI4'),digits:at($('out'),'123456')};
     check('hit: each handle at its own centre (prose bold, inline code, a whole UUID, the tool bar <button>, the <summary>, the <pre>, an hljs token, a row)',
       [['ap','[ap:X8TYWJ]'],['code','9e210387'],['uuid',UUID],['bar','[ap:K7M2QF]'],['sum','1edcc8a4'],['out','3f3754e2'],['tok','d8a9f60e'],['row','1ebeaf49']]
         .every(([k,h])=>api.handleAt(P[k].x,P[k].y)?.handle===h));
+    check('bare core hit-tests return bracketed handles but span only the six displayed characters',
+      [['bare','HV018A'],['letters','QHUADA'],['bareBar','HV018A'],['bareRow','DBOQI4'],['digits','123456']].every(([k,core])=>{
+        const hit=api.handleAt(P[k].x,P[k].y);return hit?.handle==='[ap:'+core+']'&&hit.end-hit.start===6&&hit.node.data.slice(hit.start,hit.end)===core;
+      }));
     const lineEnd={x:P.out.b.right+300,y:P.out.y};
     check('no hit: past the end of a line that ends in a handle, on a link\'s handle, in a text box, on plain text',
       api.handleAt(lineEnd.x,lineEnd.y)===null&&api.handleAt(P.link.b.right-20,P.link.y)===null&&api.handleAt(P.ta.left+20,P.ta.top+P.ta.height/2)===null&&
@@ -95,6 +103,10 @@ ${'x'.repeat(30)}</pre>
     check('click on a handle in the tool bar and in a pressable row: opened, neither the bar nor the row acted',fx.opened.join()==='1edcc8a4,[ap:K7M2QF],1ebeaf49'&&fx.barClicks===0&&fx.rowClicks===0);
     await tap(P.ap,'touch');
     check('phone tap on a handle: opened the same way',fx.opened.at(-1)==='[ap:X8TYWJ]');
+    fx.opened.length=0;
+    await tap(P.bareBar);await tap(P.bareRow);await tap(P.letters,'touch');await tap(P.digits);await tap(P.bare,'touch');
+    check('bare cores in tool inputs/outputs, session names, prose and a short cell open normalized on click/tap without the row or bar acting',
+      fx.opened.join()==='[ap:HV018A],[ap:DBOQI4],[ap:QHUADA],[ap:123456],[ap:HV018A]'&&fx.barClicks===0&&fx.rowClicks===0);
     fx.opened.length=0;
     const plain=at($('sum'),'Bash');await tap(plain);await tap(at($('row'),'Session'));await tap(at($('bar'),'Read'),'touch');
     check('a tap that is not on a handle behaves exactly as before: the <summary> toggles, the row and the bar act, nothing opens',
@@ -142,6 +154,20 @@ ${'x'.repeat(30)}</pre>
     fire(P.code,'contextmenu');fire(at($('prose'),'first'),'pointerdown');
     check('a press outside closes the menu',!menu());fire(at($('prose'),'first'),'pointerup');
 
+    // ---- bare cores share the hold/right-click menu and its normalized Open/Copy payload
+    fire(P.bare,'pointerdown',{kind:'touch'});await sleep(api.HOLD_MS+80);
+    check('holding a bare core shows the same menu with its bracketed handle',menu()?.dataset.handle==='[ap:HV018A]'&&
+      menu().querySelector('.opc-handle-menu-label').textContent==='[ap:HV018A]'&&fx.opened.length===0);
+    fire(P.bare,'pointerup',{kind:'touch'});fire(P.bare,'click',{kind:'touch'});await sleep(600);
+    menu().querySelector('[data-act="copy"]').click();await until(()=>fx.clipboard.length===2,'bare copy');
+    check('Copy from a bare core menu copies the bracketed form',fx.clipboard.at(-1)==='[ap:HV018A]');
+    await until(()=>!menu(),'bare copy menu close');
+    const bareCm=fire(P.letters,'contextmenu');
+    check('right-clicking an all-letter bare core opens the same normalized menu',bareCm.defaultPrevented&&menu()?.dataset.handle==='[ap:QHUADA]');
+    menu().querySelector('[data-act="view"]').click();
+    check('Open in View from a bare core menu passes the bracketed form',fx.opened.join()==='[ap:QHUADA]'&&!menu());
+    fx.opened.length=0;
+
     // ---- desktop hover cursor
     fire(P.out,'pointermove');await sleep(60);
     const hoverOn=$('out').style.cursor;fire({x:P.out.x,y:at($('out'),'first').y},'pointermove');await sleep(60);
@@ -158,11 +184,11 @@ ${'x'.repeat(30)}</pre>
 
     // ---- routes: this page's own View, else the page around the frame, else one reused View tab
     w.opcOpenInView=undefined;window.opcOpenInView=h=>fx.parentOpened.push(h);
-    await tap(P.code);
+    await tap(P.code);await tap(P.bare);
     window.opcOpenInView=undefined;
-    await tap(P.ap);
+    await tap(P.ap);await tap(P.letters);
     check('Open in View routes: the page around the frame (Programs inside /m), else window.open(/glimpse.html?handle=…, opc-view)',
-      fx.parentOpened.join()==='9e210387'&&JSON.stringify(fx.windowOpens)===JSON.stringify([['/glimpse.html?handle=%5Bap%3AX8TYWJ%5D','opc-view']]));
+      fx.parentOpened.join()==='9e210387,[ap:HV018A]'&&JSON.stringify(fx.windowOpens)===JSON.stringify([['/glimpse.html?handle=%5Bap%3AX8TYWJ%5D','opc-view'],['/glimpse.html?handle=%5Bap%3AQHUADA%5D','opc-view']]));
 
     // ---- giant outputs: decoration capped, the gesture still works
     const big=d.createElement('pre'),chunk=('output line with a handle a1b2c3d4 in it '+'.'.repeat(980)+'\n');

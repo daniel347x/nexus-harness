@@ -25,7 +25,7 @@ test('handles: Anchor Points always, whole UUIDs, standalone 8-hex short UUIDs (
   for (const [text,want] of yes) assert.deepEqual(handles(text),[want],JSON.stringify(text));
 });
 
-test('not handles: prefixes, paths, URLs, assignments, extensions, other lengths, uppercase, plain words',()=>{
+test('not handles: prefixes, paths, URLs, assignments, extensions, other lengths, 8-character uppercase hex, plain words',()=>{
   const no=['[ap:ab]','[ap:]','5433067','123456789','1287025a9a11',
     'a'.repeat(40),'#3fcf7aff','0x1234abcd','https://example.com/adee3c89/x','path/adee3c89','adee3c89.js','id=adee3c89',
     'sha256:adee3c89','opc-pane@adee3c89','ses_adee3c89','cc-1ebeaf49-0d70-4a64','carto-refresh-folder-da9953ab',
@@ -34,11 +34,44 @@ test('not handles: prefixes, paths, URLs, assignments, extensions, other lengths
   for (const text of no) assert.deepEqual(handles(text),[],JSON.stringify(text));
 });
 
+test('bare six-character uppercase base36 AP cores normalize to bracketed handles, with high recall',()=>{
+  const yes=['HV018A','QHUADA','DBOQI4','123456','000000','ABCDEF','RESULT'];
+  for (const core of yes) {
+    for (const text of [core,'see '+core+' here','`'+core+'`','('+core+'),','**'+core+'**',core+'.','['+core+']']) {
+      assert.deepEqual(handles(text),['[ap:'+core+']'],JSON.stringify(text));
+    }
+    assert.deepEqual(handles('[ap:'+core+']'),['[ap:'+core+']'],'bracketed core is matched only once');
+  }
+});
+
+test('bare AP cores keep the standalone exclusions and never match shorter, longer, lowercase or mixed-case tokens',()=>{
+  const no=['HV018','HV018AA','QHUAD','QHUADAA','HV018Aword','wordHV018A','HV018A7','7HV018A',
+    'HV018A_word','word_HV018A','HV018A-suffix','prefix-HV018A','ses_HV018A','cc-HV018A',
+    '#HV018A','0xHV018A','/HV018A','path/HV018A','E:\\x\\HV018A','https://example.com/HV018A',
+    'id=HV018A','@HV018A','opc-pane@HV018A','sha256:HV018A','.HV018A','HV018A.js',
+    'hv018a','qhuada','result','Hv018A','Qhuada','12345','1234567'];
+  for (const text of no) assert.deepEqual(handles(text),[],JSON.stringify(text));
+});
+
 test('offsets and several handles in one text, in order',()=>{
   const text='Read [ap:X8TYWJ] then 9e210387 and '+UUID+'.';
   const found=Array.from(api().findHandles(text),f=>({...f}));
   assert.deepEqual(found.map(f=>f.handle),['[ap:X8TYWJ]','9e210387',UUID]);
   for (const f of found) assert.equal(text.slice(f.start,f.end),f.handle);
+});
+
+test('bare cores keep six-character text offsets alongside unchanged AP, UUID and 8-hex matches',()=>{
+  const text='HV018A [ap:QHUADA] DBOQI4 9e210387 '+UUID+' 123456 RESULT';
+  const found=Array.from(api().findHandles(text),f=>({...f}));
+  const tokens=['HV018A','[ap:QHUADA]','DBOQI4','9e210387',UUID,'123456','RESULT'];
+  assert.deepEqual(found.map(f=>f.handle),['[ap:HV018A]','[ap:QHUADA]','[ap:DBOQI4]','9e210387',UUID,'[ap:123456]','[ap:RESULT]']);
+  let from=0;
+  tokens.forEach((token,i)=>{
+    const start=text.indexOf(token,from),end=start+token.length;
+    assert.deepEqual(found[i],{handle:found[i].handle,start,end});
+    assert.equal(text.slice(found[i].start,found[i].end),token);
+    from=end;
+  });
 });
 
 test('loads without a page: no decoration, no listeners, the API frozen',()=>{

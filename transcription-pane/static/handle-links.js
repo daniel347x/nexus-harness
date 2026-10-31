@@ -1,6 +1,6 @@
 'use strict';
 
-// Clickable Workflowy handles on every pane page: [ap:XXXXXX] Anchor Points, full UUIDs and their 8-hex short form.
+// Clickable Workflowy handles on every pane page: [ap:XXXXXX] or bare XXXXXX Anchor Points, full UUIDs and their 8-hex short form.
 // Nothing is rewritten. Handles are found in the page's own text, marked with the CSS Custom Highlight API (paint
 // only), and hit-tested from the text under the pointer at press time, so every renderer, streaming repaint,
 // selection rule and copy of a message stays exactly as it was. A tap or left-click on a handle opens it in View; a
@@ -10,20 +10,21 @@ const handleLinks = (() => {
   const MAX_TEXT = 1 << 20, MAX_RANGES = 5000;           // decoration caps (the gesture works past them)
   // [data-opc-no-handles]: a region whose whole card is one target (View's history strip and sheet), never a handle.
   const SKIP = 'a[href], textarea, input, select, [contenteditable]:not([contenteditable="false"]), script, style, noscript, .opc-handle-menu, [data-opc-no-handles]';
-  // [ap:…] always; a lowercase-hex 8-token (digits-only too) or a whole UUID only standing alone: not glued to a
-  // prefix (ses_, cc-, #, 0x, a path or URL, =, @, :) and not followed by a word character, a hyphen or a .ext.
-  const SOURCE = '\\[ap:[A-Za-z0-9]{3,16}\\]|(?<![0-9A-Za-z_\\-./#=@:\\\\])[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?(?![0-9A-Za-z_\\-]|\\.\\w)';
+  // [ap:…] always; a lowercase-hex 8-token (digits-only too), a whole UUID or a six-character uppercase base36 AP
+  // core only standing alone: not glued to a prefix (ses_, cc-, #, 0x, a path or URL, =, @, :) and not followed by
+  // a word character, a hyphen or a .ext. Capture bare cores only, to normalize them without changing their text range.
+  const SOURCE = '\\[ap:[A-Za-z0-9]{3,16}\\]|(?<![0-9A-Za-z_\\-./#=@:\\\\])(?:[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?|([A-Z0-9]{6}))(?![0-9A-Za-z_\\-]|\\.\\w)';
 
   // @beacon[
   //   id=opc-pane@findHandles,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one matching rule for clickable handles: every [ap:XXX] (3-16 letters/digits), every whole lowercase UUID, and every standalone 8-character lowercase-hex token (digits-only included; not glued to ses_/cc-/#/0x/paths/URLs/=/@/: and not followed by a word character, hyphen or .ext). Returns {handle, start, end} in text order.,
+  //   comment=The one matching rule for clickable handles: every [ap:XXX] (3-16 letters/digits), whole lowercase UUID, standalone 8-character lowercase-hex token and six-character uppercase base36 AP core (all-letter and all-digit included; bare forms keep the ses_/cc-/#/0x/paths/URLs/=/@/: and suffix exclusions). Returns {handle, start, end} in text order, normalizing bare AP cores to [ap:CORE] while offsets span their six displayed characters.,
   // ]
   function findHandles(text) {
     const out = [], re = new RegExp(SOURCE, 'g');
     let m;
-    while ((m = re.exec(text))) out.push({handle: m[0], start: m.index, end: m.index + m[0].length});
+    while ((m = re.exec(text))) out.push({handle: m[1] ? `[ap:${m[1]}]` : m[0], start: m.index, end: m.index + m[0].length});
     return out;
   }
 
@@ -40,7 +41,7 @@ const handleLinks = (() => {
   function mark(node) {
     unmark(node);
     const text = node.data;
-    if (text.length < 8 || text.length > MAX_TEXT || count >= MAX_RANGES) return;
+    if (text.length < 6 || text.length > MAX_TEXT || count >= MAX_RANGES) return;
     const ranges = [];
     for (const f of findHandles(text)) {
       if (count >= MAX_RANGES) break;

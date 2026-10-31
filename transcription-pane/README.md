@@ -2499,10 +2499,12 @@ it never rewrites a renderer's DOM. Handles get a faint tint and a dotted underl
 `::highlight(opc-handle)`, brighter in glare mode), and the handle under a press is found from the text at that
 point, so selection, copying a whole message, streaming repaints and the readers' selection rules are unchanged.
 
-- **What counts:** `[ap:XXXXXX]` always; a whole lowercase UUID; any standalone 8-character lowercase-hex token,
-  digits-only included (so a date like `20261022` lights up too; opening a non-handle shows View's "did not resolve").
-  Not when glued to `ses_`, `cc-`, `#`, `0x`, a path, URL, `=`, `@` or `:`, nor followed by a word character, hyphen
-  or `.ext`; never inside a link, a text box, uppercase hex or a 7- or 40-character SHA.
+- **What counts:** `[ap:XXXXXX]` always; a standalone six-character uppercase-letter/digit AP core (`HV018A`,
+  all-letter `QHUADA`, digits-only `123456`); a whole lowercase UUID; any standalone 8-character lowercase-hex token,
+  digits-only included. Bare AP cores open and Copy as `[ap:CORE]`. High recall is intentional: `RESULT` or a date
+  fragment can light up too; opening a non-handle shows View's "did not resolve". Bare forms do not match when glued
+  to `ses_`, `cc-`, `#`, `0x`, a path, URL, `=`, `@` or `:`, nor followed by a word character, hyphen or `.ext`;
+  never inside a link or a text box. Eight-character uppercase hex and 7- or 40-character SHAs still do not match.
 - **Desktop:** a left-click opens the handle in View, in place: the View pane in Claude mode (shown if it was hidden), the
   sheet in OpenCode mode (read as Node; View's Node / Subtree / Dock switch changes it). The click does not also open the
   tool bar or row under it;
